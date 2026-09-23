@@ -200,11 +200,353 @@ fn parse_verb_access_inner(
     record: &BTreeMap<String, String>,
     sink_prefix_pattern: &str,
 ) -> Result<VerbAccess, EgressError> {
-    let _ = (connector, raw, record, sink_prefix_pattern);
-    // STUB (U-1 RED phase): always report "no verbAccess", which is wrong for
-    // every test that supplies one. Replaced with the real D1 validation in
-    // the GREEN pass.
-    Err(EgressError::new(egress::EGRESS_CONNECTOR_INVALID, "stub".to_string()))
+    let invalid = |rule: &str, why: String| {
+        EgressError::new(
+            egress::EGRESS_CONNECTOR_INVALID,
+            format!("connector {connector:?}: {why}; rule {rule}"),
+        )
+    };
+    let v: Value = serde_json::from_str(raw)
+        .map_err(|_| invalid("verb-access", "`verbAccess` is not JSON".into()))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| invalid("verb-access", "`verbAccess` is not a JSON object".into()))?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "verbs"
+                | "authors"
+                | "triggers"
+                | "methods"
+                | "contentTypes"
+                | "sinks"
+                | "minIntervalSeconds"
+                | "callsPerTree"
+                | "headers"
+        ) {
+            return Err(invalid(
+                "verb-access-member",
+                format!("unknown `verbAccess` member {key:?}"),
+            ));
+        }
+    }
+
+    // D1: "A connector carrying `verbAccess` MUST also carry `pathPrefixes`."
+    let path_prefixes = parse_path_prefixes(record, &invalid)?;
+    if path_prefixes.is_empty() {
+        return Err(invalid(
+            "path-prefixes",
+            "a connector carrying `verbAccess` must also carry a non-empty `pathPrefixes`".into(),
+        ));
+    }
+
+    // `verbs`
+    let verbs = json_string_array(obj, "verbs", &invalid)?;
+    if verbs.is_empty() {
+        return Err(invalid(
+            "verbs",
+            "`verbAccess.verbs` must be non-empty".into(),
+        ));
+    }
+
+    // `authors`
+    let author_tokens = json_string_array(obj, "authors", &invalid)?;
+    if author_tokens.is_empty() {
+        return Err(invalid(
+            "authors",
+            "`verbAccess.authors` must be non-empty".into(),
+        ));
+    }
+    let authors = policy::parse_subjects(&author_tokens);
+    if authors.iter().any(|s| matches!(s, Subject::Never)) {
+        return Err(invalid(
+            "authors",
+            "`verbAccess.authors` contains an unparseable matcher".into(),
+        ));
+    }
+    if authors.iter().any(|s| matches!(s, Subject::Public)) {
+        return Err(invalid(
+            "authors",
+            "`verbAccess.authors` admits every principal (`public`); authorship must be named"
+                .into(),
+        ));
+    }
+
+    // `triggers`
+    let triggers = json_string_array(obj, "triggers", &invalid)?;
+    if triggers.is_empty() {
+        return Err(invalid(
+            "triggers",
+            "`verbAccess.triggers` must be non-empty".into(),
+        ));
+    }
+    for t in &triggers {
+        if t != "schedule" && t != "request" {
+            return Err(invalid(
+                "triggers",
+                format!("`verbAccess.triggers` entry {t:?} is not \"schedule\" or \"request\""),
+            ));
+        }
+    }
+
+    // `methods`
+    let methods_obj = obj
+        .get("methods")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            invalid(
+                "methods",
+                "`verbAccess.methods` is missing or not a JSON object".into(),
+            )
+        })?;
+    if methods_obj.is_empty() {
+        return Err(invalid(
+            "methods",
+            "`verbAccess.methods` must be non-empty".into(),
+        ));
+    }
+    let mut methods = BTreeMap::new();
+    for (name, prefixes_v) in methods_obj {
+        let method = Method::parse(name).ok_or_else(|| {
+            invalid(
+                "methods",
+                format!("{name:?} is not one of GET/HEAD/POST/PUT/PATCH/DELETE"),
+            )
+        })?;
+        let arr = prefixes_v.as_array().ok_or_else(|| {
+            invalid(
+                "methods",
+                format!("`verbAccess.methods.{name}` is not a JSON array"),
+            )
+        })?;
+        if arr.is_empty() {
+            return Err(invalid(
+                "methods",
+                format!("`verbAccess.methods.{name}` must be non-empty"),
+            ));
+        }
+        let mut prefixes = Vec::new();
+        for item in arr {
+            let p = item.as_str().ok_or_else(|| {
+                invalid(
+                    "methods",
+                    format!("a `verbAccess.methods.{name}` entry is not a string"),
+                )
+            })?;
+            if egress::request_path_ok(p).is_err() {
+                return Err(invalid(
+                    "methods",
+                    format!("`verbAccess.methods.{name}` entry {p:?} is not a usable path"),
+                ));
+            }
+            if !path_prefixes.iter().any(|pp| egress::url_path_under(p, pp)) {
+                return Err(invalid(
+                    "methods",
+                    format!(
+                        "`verbAccess.methods.{name}` entry {p:?} is not under any `pathPrefixes` entry"
+                    ),
+                ));
+            }
+            prefixes.push(p.to_string());
+        }
+        methods.insert(method, prefixes);
+    }
+    let has_body_method = methods.keys().any(|m| m.allows_body());
+
+    // `contentTypes`
+    let content_types = match obj.get("contentTypes") {
+        None => {
+            if has_body_method {
+                return Err(invalid(
+                    "content-types",
+                    "`verbAccess.methods` lists a body-carrying method (POST/PUT/PATCH) so \
+                     `contentTypes` is required"
+                        .into(),
+                ));
+            }
+            Vec::new()
+        }
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                invalid(
+                    "content-types",
+                    "`verbAccess.contentTypes` is not a JSON array".into(),
+                )
+            })?;
+            let mut out = Vec::new();
+            for item in arr {
+                let ct = item.as_str().ok_or_else(|| {
+                    invalid(
+                        "content-types",
+                        "a `contentTypes` entry is not a string".into(),
+                    )
+                })?;
+                if !content_type_ok(ct) {
+                    return Err(invalid(
+                        "content-types",
+                        format!("`contentTypes` entry {ct:?} is not a bare lowercase type/subtype"),
+                    ));
+                }
+                out.push(ct.to_string());
+            }
+            out
+        }
+    };
+
+    // `sinks`
+    let sinks_v = obj.get("sinks").and_then(Value::as_array).ok_or_else(|| {
+        invalid(
+            "sinks",
+            "`verbAccess.sinks` is missing or not a JSON array".into(),
+        )
+    })?;
+    let mut sinks = Vec::new();
+    for item in sinks_v {
+        let s = item
+            .as_str()
+            .ok_or_else(|| invalid("sinks", "a `sinks` entry is not a string".into()))?;
+        if !egress::valid_object_path(s) || !path_on_or_under_prefix_pattern(sink_prefix_pattern, s)
+        {
+            return Err(invalid(
+                "sinks",
+                format!("sink {s:?} is not on or under an instance of the configured sink prefix"),
+            ));
+        }
+        sinks.push(s.to_string());
+    }
+
+    // `minIntervalSeconds`
+    let min_interval_seconds = obj
+        .get("minIntervalSeconds")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n >= MIN_INTERVAL_FLOOR_SECONDS)
+        .ok_or_else(|| {
+            invalid(
+                "min-interval-seconds",
+                format!("`minIntervalSeconds` must be a decimal string >= \"{MIN_INTERVAL_FLOOR_SECONDS}\""),
+            )
+        })?;
+
+    // `callsPerTree`
+    let calls_per_tree = match obj.get("callsPerTree") {
+        None => HOST_CALL_CEILING,
+        Some(v) => v
+            .as_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|n| (1..=HOST_CALL_CEILING).contains(n))
+            .ok_or_else(|| {
+                invalid(
+                    "calls-per-tree",
+                    format!("`callsPerTree` must be a decimal string from \"1\" to \"{HOST_CALL_CEILING}\""),
+                )
+            })?,
+    };
+
+    // The connector's own `splice` (ADR-0094 D1/D4), cross-checked against
+    // this interface's extra rules — reusing `egress::parse_splice` rather
+    // than a second, divergent parser.
+    let splice = match record.get("splice") {
+        None => egress::Splice::default(),
+        Some(raw) => egress::parse_splice(raw).map_err(|why| invalid("splice", why))?,
+    };
+    if !splice.body.is_empty() && !has_body_method {
+        return Err(invalid(
+            "splice-body",
+            "`splice.body` slots exist but `verbAccess.methods` lists no body-carrying method"
+                .into(),
+        ));
+    }
+    for (name, _) in &splice.headers {
+        if matches!(
+            name.as_str(),
+            "content-type"
+                | "if-none-match"
+                | "if-modified-since"
+                | "if-match"
+                | "if-unmodified-since"
+                | "idempotency-key"
+        ) {
+            return Err(invalid(
+                "splice-headers",
+                format!(
+                    "`splice.headers` must not name {name:?}, a typed field this interface sends \
+                     under a fixed name"
+                ),
+            ));
+        }
+    }
+
+    // `headers` (identification only — D1).
+    let headers_obj = match obj.get("headers") {
+        None => serde_json::Map::new(),
+        Some(v) => v.as_object().cloned().ok_or_else(|| {
+            invalid(
+                "headers",
+                "`verbAccess.headers` is not a JSON object".into(),
+            )
+        })?,
+    };
+    let mut headers = Vec::new();
+    for (name, value_v) in &headers_obj {
+        let lname = name.to_ascii_lowercase();
+        if &lname != name {
+            return Err(invalid(
+                "headers",
+                format!("`verbAccess.headers` name {name:?} must be lowercase"),
+            ));
+        }
+        if is_refused_header_name(&lname) {
+            return Err(invalid(
+                "headers",
+                format!("`verbAccess.headers` must not name {lname:?}"),
+            ));
+        }
+        if splice.headers.iter().any(|(n, _)| n == &lname) {
+            return Err(invalid(
+                "headers",
+                format!(
+                    "`verbAccess.headers` name {lname:?} collides with a `splice.headers` slot"
+                ),
+            ));
+        }
+        let value = value_v.as_str().ok_or_else(|| {
+            invalid(
+                "headers",
+                format!("`verbAccess.headers.{lname}` is not a string"),
+            )
+        })?;
+        if !is_printable_ascii_le(value, 1024) {
+            return Err(invalid(
+                "headers",
+                format!(
+                    "`verbAccess.headers.{lname}` is not printable ASCII of at most 1024 bytes"
+                ),
+            ));
+        }
+        if value.contains("${secret:") {
+            return Err(invalid(
+                "headers",
+                format!(
+                    "`verbAccess.headers.{lname}` carries a `${{secret:` placeholder — credentials \
+                     ride `secretRefs`/`splice`"
+                ),
+            ));
+        }
+        headers.push((lname, value.to_string()));
+    }
+
+    Ok(VerbAccess {
+        verbs,
+        authors,
+        triggers,
+        methods,
+        content_types,
+        sinks,
+        min_interval_seconds,
+        calls_per_tree,
+        headers,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -226,21 +568,47 @@ pub(crate) enum ScopeRoot {
 /// that matched a placeholder of `RESTACT_EGRESS_CONNECTOR_PREFIX`" — e.g.
 /// pattern `ws/{ws}/connectors`, connector `ws/a/connectors/nws` → `ws/a`.
 /// Pure: a placeholder-pattern match against two strings, nothing else.
-pub(crate) fn derive_scope_root(_prefix_pattern: &str, _connector_path: &str) -> ScopeRoot {
-    // STUB (U-1 RED phase).
-    ScopeRoot::Vacuous
+pub(crate) fn derive_scope_root(prefix_pattern: &str, connector_path: &str) -> ScopeRoot {
+    let pat: Vec<&str> = prefix_pattern
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(idx) = pat.iter().rposition(|p| is_placeholder_seg(p)) else {
+        return ScopeRoot::Vacuous;
+    };
+    let seg: Vec<&str> = connector_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let take = (idx + 1).min(seg.len());
+    ScopeRoot::Path(seg[..take].join("/"))
 }
 
 /// D3 step 11: does the scope root's owner equal the connector's own owner?
 /// `scope_root_owner` is `None` when the scope root object does not exist —
 /// D1: "an absent scope root refuses."
 pub(crate) fn scope_owner_ok(
-    _scope_root: &ScopeRoot,
-    _scope_root_owner: Option<&str>,
-    _connector_owner: &str,
+    scope_root: &ScopeRoot,
+    scope_root_owner: Option<&str>,
+    connector_owner: &str,
 ) -> Result<(), EgressError> {
-    // STUB (U-1 RED phase).
-    Ok(())
+    match scope_root {
+        ScopeRoot::Vacuous => Ok(()),
+        ScopeRoot::Path(p) => match scope_root_owner {
+            None => Err(outbound_not_admitted(
+                "scope-owner",
+                format!("the scope root {p:?} does not exist"),
+            )),
+            Some(owner) if owner == connector_owner => Ok(()),
+            Some(owner) => Err(outbound_not_admitted(
+                "scope-owner",
+                format!(
+                    "the scope root {p:?} is owned by {owner:?}, not this connector's owner \
+                     {connector_owner:?}"
+                ),
+            )),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -251,13 +619,57 @@ pub(crate) fn scope_owner_ok(
 /// Covers matrix rows 32–35. `target_path` is the bare path (no query) —
 /// query handling is U-3's job, once a real request target is threaded here.
 pub(crate) fn check_request_shape(
-    _va: &VerbAccess,
-    _method: Method,
-    _target_path: &str,
-    _body_present: bool,
-    _content_type: Option<&str>,
+    va: &VerbAccess,
+    method: Method,
+    target_path: &str,
+    body_present: bool,
+    content_type: Option<&str>,
 ) -> Result<(), EgressError> {
-    // STUB (U-1 RED phase).
+    let Some(prefixes) = va.methods.get(&method) else {
+        return Err(outbound_not_admitted(
+            "method",
+            format!(
+                "{:?} is not a key of this connector's `verbAccess.methods`",
+                method.as_str()
+            ),
+        ));
+    };
+    if egress::request_path_ok(target_path).is_err()
+        || !prefixes
+            .iter()
+            .any(|p| egress::url_path_under(target_path, p))
+    {
+        return Err(outbound_not_admitted(
+            "path",
+            format!(
+                "{target_path:?} is not under any of this connector's `methods.{}` prefixes",
+                method.as_str()
+            ),
+        ));
+    }
+    if body_present {
+        if !method.allows_body() {
+            return Err(EgressError::new(
+                OUTBOUND_BODY_NOT_ALLOWED,
+                format!(
+                    "{} may not carry a request body; rule body-method",
+                    method.as_str()
+                ),
+            ));
+        }
+        match content_type {
+            Some(ct) if va.content_types.iter().any(|c| c == ct) => {}
+            _ => {
+                return Err(EgressError::new(
+                    OUTBOUND_CONTENT_TYPE_REFUSED,
+                    format!(
+                        "content type {content_type:?} is not in this connector's `contentTypes`; \
+                         rule content-type"
+                    ),
+                ))
+            }
+        }
+    }
     Ok(())
 }
 
@@ -335,12 +747,170 @@ pub(crate) struct AdmissionRequest {
 /// closing note — "steps 9 → 10–15 are ordered so that a principal who cannot
 /// read the connector learns nothing about its `verbAccess`").
 pub(crate) fn check_admission(
-    _req: &AdmissionRequest,
-    _limiter: &mut LimiterState,
-    _now_ms: u64,
+    req: &AdmissionRequest,
+    limiter: &mut LimiterState,
+    now_ms: u64,
 ) -> Result<(), EgressError> {
-    // STUB (U-1 RED phase): admits everything, which is wrong for every
-    // negative-case test below.
+    // 1 (D7)
+    if req.in_isolation_worker {
+        return Err(EgressError::new(
+            OUTBOUND_ISOLATION,
+            "a typed outbound call is refused inside an isolation worker, before any policy \
+             read (D7)"
+                .to_string(),
+        ));
+    }
+    // 2 (D2.2)
+    if !req.is_action {
+        return Err(EgressError::new(
+            OUTBOUND_FORBIDDEN_SIDE_EFFECT,
+            "a `function` frame may not call `outbound.request` — every method is effectful by \
+             construction (D2.2)"
+                .to_string(),
+        ));
+    }
+    // 3
+    if !req.has_outbound_capability {
+        return Err(EgressError::new(
+            OUTBOUND_FORBIDDEN,
+            "the frame's effective capability set does not include `outbound`".to_string(),
+        ));
+    }
+    // 4 (D8)
+    if !req.feature_enabled {
+        return Err(EgressError::new(
+            OUTBOUND_UNAVAILABLE,
+            "the `outbound-connector` feature is not configured on this host (D8)".to_string(),
+        ));
+    }
+    // 5
+    if !req.is_tree_root {
+        return Err(outbound_not_admitted(
+            "not-root",
+            "a listed verb invoked as a composed callee is never the tree root",
+        ));
+    }
+    // 6: the HOST ceiling, checked before the connector record is even read.
+    if req.tree_attempt_count > HOST_CALL_CEILING {
+        return Err(EgressError::new(
+            OUTBOUND_CALLS_EXCEEDED,
+            format!(
+                "the tree has attempted {} outbound calls; the host ceiling is {HOST_CALL_CEILING}",
+                req.tree_attempt_count
+            ),
+        ));
+    }
+    // 7
+    if req.other_connector_already_used {
+        return Err(outbound_not_admitted(
+            "second-connector",
+            "the tree has already called through a different connector; only one connector per \
+             tree",
+        ));
+    }
+    // 8 (D4 ¶1)
+    if req.frame_is_anonymous_or_subtoken
+        || (req.invoker_differs_from_frame && req.invoker_is_anonymous_or_subtoken)
+    {
+        return Err(EgressError::new(
+            egress::EGRESS_DENIED,
+            "an anonymous or path-scoped sub-token principal may not cause a typed outbound \
+             call; rule anonymous-or-subtoken"
+                .to_string(),
+        ));
+    }
+    // 9 (D4 ¶2 — dual admission's `read` half; deliberately indistinguishable
+    // across "lacks read", "read only inherited", and "connector absent").
+    if !req.frame_admitted_by_connector_read {
+        return Err(EgressError::new(
+            egress::EGRESS_DENIED,
+            format!(
+                "no connector readable at {:?} for this principal",
+                req.calling_route
+            ),
+        ));
+    }
+    if req.invoker_differs_from_frame && !req.invoker_admitted_by_connector_read {
+        return Err(EgressError::new(
+            egress::EGRESS_DENIED,
+            "the real caller (invoker) is not admitted by the connector's own `read`; rule \
+             real-caller"
+                .to_string(),
+        ));
+    }
+    // 10
+    let va = match &req.verb_access {
+        VerbAccessOutcome::Absent => {
+            return Err(outbound_not_admitted(
+                "verb-access-off",
+                "the connector carries no `verbAccess`",
+            ))
+        }
+        VerbAccessOutcome::Invalid(e) => return Err(e.clone()),
+        VerbAccessOutcome::Valid(va) => va,
+    };
+    // 11
+    scope_owner_ok(
+        &req.scope_root,
+        req.scope_root_owner.as_deref(),
+        &req.connector_owner,
+    )?;
+    // 12
+    if !va.verbs.iter().any(|v| v == &req.calling_route) {
+        return Err(outbound_not_admitted(
+            "verb-not-listed",
+            format!(
+                "{:?} is not in this connector's `verbAccess.verbs`",
+                req.calling_route
+            ),
+        ));
+    }
+    let registrant = crate::wasm_exec::registrant_principal(&req.deployed_owner);
+    if !va
+        .authors
+        .iter()
+        .any(|s| s.matches(&registrant, &req.connector_owner))
+    {
+        return Err(outbound_not_admitted(
+            "verb-author",
+            format!(
+                "the deployed owner {:?} is not admitted by this connector's `verbAccess.authors`",
+                req.deployed_owner
+            ),
+        ));
+    }
+    // 13
+    if !req.origin_in_triggers {
+        return Err(outbound_not_admitted(
+            "trigger",
+            "this tree's origin is not a member of this connector's `verbAccess.triggers`",
+        ));
+    }
+    // 14 (D2.1)
+    check_request_shape(
+        va,
+        req.method,
+        &req.target_path,
+        req.body_present,
+        req.content_type.as_deref(),
+    )?;
+    // 15 (D5): the connector's OWN `callsPerTree`, then the admission floor /
+    // upstream block.
+    if req.tree_attempt_count > va.calls_per_tree {
+        return Err(EgressError::new(
+            OUTBOUND_CALLS_EXCEEDED,
+            format!(
+                "the tree has attempted {} calls through this connector; its own `callsPerTree` \
+                 is {}",
+                req.tree_attempt_count, va.calls_per_tree
+            ),
+        ));
+    }
+    limiter.admit(req.is_first_call_in_tree, va.min_interval_seconds, now_ms)?;
+    // 16: ADR-0094's remaining refusals, pre-resolved by the caller.
+    if let Some(e) = &req.adr0094_refusal {
+        return Err(e.clone());
+    }
     Ok(())
 }
 
@@ -368,22 +938,39 @@ impl LimiterState {
     /// proceeds (D5: "later calls in the same tree proceed").
     pub(crate) fn admit(
         &mut self,
-        _is_first_call_in_tree: bool,
-        _min_interval_seconds: u64,
-        _now_ms: u64,
+        is_first_call_in_tree: bool,
+        min_interval_seconds: u64,
+        now_ms: u64,
     ) -> Result<(), EgressError> {
-        // STUB (U-1 RED phase): never blocks.
+        if !is_first_call_in_tree {
+            return Ok(());
+        }
+        if let Some(until) = self.blocked_until_ms {
+            if now_ms < until {
+                let wait = (until - now_ms).div_ceil(1000).max(1);
+                return Err(too_soon(wait));
+            }
+        }
+        if let Some(last) = self.last_admission_ms {
+            let elapsed_ms = now_ms.saturating_sub(last);
+            let floor_ms = min_interval_seconds.saturating_mul(1000);
+            if elapsed_ms < floor_ms {
+                let wait = (floor_ms - elapsed_ms).div_ceil(1000).max(1);
+                return Err(too_soon(wait));
+            }
+        }
+        self.last_admission_ms = Some(now_ms);
         Ok(())
     }
 
     /// D5: record an upstream `429`/`503`'s `Retry-After`, already resolved to
     /// a (capped) second count by [`parse_retry_after_seconds`].
-    pub(crate) fn record_retry_after_seconds(&mut self, _seconds: u64, _now_ms: u64) {
-        // STUB (U-1 RED phase): no-op.
+    pub(crate) fn record_retry_after_seconds(&mut self, seconds: u64, now_ms: u64) {
+        let capped = seconds.min(MAX_RETRY_AFTER_SECONDS);
+        self.blocked_until_ms = Some(now_ms.saturating_add(capped.saturating_mul(1000)));
     }
 }
 
-#[allow(dead_code)]
 fn too_soon(wait_seconds: u64) -> EgressError {
     EgressError::new(
         OUTBOUND_TOO_SOON,
@@ -397,9 +984,18 @@ fn too_soon(wait_seconds: u64) -> EgressError {
 /// No date-parsing crate: this is the one format this host ever needs to read
 /// from this one header, so a small dependency-free parser stays a smaller
 /// surface than a new dependency for it.
-pub(crate) fn parse_retry_after_seconds(_value: &str, _now_ms: u64) -> Option<u64> {
-    // STUB (U-1 RED phase).
-    None
+pub(crate) fn parse_retry_after_seconds(value: &str, now_ms: u64) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(secs.min(MAX_RETRY_AFTER_SECONDS));
+    }
+    let when = parse_http_date_seconds_since_epoch(value)?;
+    let now_secs = (now_ms / 1000) as i64;
+    let delta = when - now_secs;
+    if delta <= 0 {
+        return Some(0);
+    }
+    Some((delta as u64).min(MAX_RETRY_AFTER_SECONDS))
 }
 
 // ---------------------------------------------------------------------------
