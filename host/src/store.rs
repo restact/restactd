@@ -1280,11 +1280,14 @@ pub struct FsStore {
 /// A missing file is an empty index; a corrupt or unreadable file
 /// degrades to empty **with a warning** rather than failing — the object *data*
 /// under `state/` is intact, and entries re-appear as each object is next written
-/// (review OPS-2). `eprintln!` (stderr) keeps the worker stdout path clean.
+/// (review OPS-2). A `tracing::warn!` event (ADR-0100 B.6, `restact.store`
+/// target, stderr-only) keeps the worker stdout path clean, same as the raw
+/// stderr print it replaced.
 fn read_object_index(path: &Path) -> BTreeSet<String> {
     match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data).unwrap_or_else(|e| {
-            eprintln!(
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
                 "warning: {} is corrupt ({e}); object listing starts empty until objects are re-written",
                 path.display()
             );
@@ -1292,7 +1295,11 @@ fn read_object_index(path: &Path) -> BTreeSet<String> {
         }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
         Err(e) => {
-            eprintln!("warning: could not read {} ({e}); object listing starts empty", path.display());
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "warning: could not read {} ({e}); object listing starts empty",
+                path.display()
+            );
             BTreeSet::new()
         }
     }
@@ -1338,7 +1345,8 @@ impl FsStore {
             }
         } else {
             if manifest_path.is_file() || objects_path.is_file() {
-                eprintln!(
+                tracing::info!(
+                    target: crate::telemetry::facade::TARGET_STORE,
                     "restact: adopting pre-stamp state store at {} (writing format.json)",
                     root.display()
                 );

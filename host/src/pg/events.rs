@@ -44,13 +44,19 @@ impl PgEventTransport {
                 let mut listener = match PgListener::connect_with(&listen_pool).await {
                     Ok(l) => l,
                     Err(e) => {
-                        eprintln!("event listener connect failed: {e}; retrying");
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_STORE_PG,
+                            "event listener connect failed: {e}; retrying"
+                        );
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         continue;
                     }
                 };
                 if let Err(e) = listener.listen("restact_events").await {
-                    eprintln!("event LISTEN failed: {e}; retrying");
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_STORE_PG,
+                        "event LISTEN failed: {e}; retrying"
+                    );
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -62,7 +68,10 @@ impl PgEventTransport {
                         // any notification coalescing/loss.
                         Ok(_notif) => deliver_since(&pool, &event_bus, &mut last_seen).await,
                         Err(e) => {
-                            eprintln!("event LISTEN dropped: {e}; reconnecting");
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_STORE_PG,
+                                "event LISTEN dropped: {e}; reconnecting"
+                            );
                             break;
                         }
                     }
@@ -87,13 +96,19 @@ impl PgEventTransport {
                 let mut listener = match PgListener::connect_with(&pool).await {
                     Ok(l) => l,
                     Err(e) => {
-                        eprintln!("deployment listener connect failed: {e}; retrying");
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_STORE_PG,
+                            "deployment listener connect failed: {e}; retrying"
+                        );
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         continue;
                     }
                 };
                 if let Err(e) = listener.listen("restact_deployments").await {
-                    eprintln!("deployment LISTEN failed: {e}; retrying");
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_STORE_PG,
+                        "deployment LISTEN failed: {e}; retrying"
+                    );
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -116,7 +131,10 @@ impl PgEventTransport {
                             .await;
                         }
                         Err(e) => {
-                            eprintln!("deployment LISTEN dropped: {e}; reconnecting");
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_STORE_PG,
+                                "deployment LISTEN dropped: {e}; reconnecting"
+                            );
                             break;
                         }
                     }
@@ -132,6 +150,13 @@ impl PgEventTransport {
     /// the shared store so a schedule registered elsewhere becomes known here and can fail
     /// over (review 1B-H1). Full reconcile on every (re)connect covers a missed
     /// notification. The (sync, store-bridging) reload runs on a blocking thread.
+    ///
+    /// This loop's three diagnostics target `restact.registrations`, not
+    /// `restact.store.pg` (this file's usual cluster default) — target-coherence
+    /// ruling (2026-09-23): this is the RECEIVE side of the same registrations
+    /// reload/notify path whose SEND side (`PgCoordinator::notify_registration_change`)
+    /// and whose FS-backend `postgres`-feature sibling (`registrations.rs`'s
+    /// `reload_failed`, cluster 1) both target `restact.registrations`.
     pub(crate) fn spawn_registration_listener(
         &self,
         regs: Arc<crate::registrations::RegState>,
@@ -142,13 +167,19 @@ impl PgEventTransport {
                 let mut listener = match PgListener::connect_with(&pool).await {
                     Ok(l) => l,
                     Err(e) => {
-                        eprintln!("registration listener connect failed: {e}; retrying");
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                            "registration listener connect failed: {e}; retrying"
+                        );
                         tokio::time::sleep(Duration::from_secs(1)).await;
                         continue;
                     }
                 };
                 if let Err(e) = listener.listen("restact_registrations").await {
-                    eprintln!("registration LISTEN failed: {e}; retrying");
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                        "registration LISTEN failed: {e}; retrying"
+                    );
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -162,7 +193,10 @@ impl PgEventTransport {
                                 tokio::task::spawn_blocking(move || regs.reload_from_store()).await;
                         }
                         Err(e) => {
-                            eprintln!("registration LISTEN dropped: {e}; reconnecting");
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                                "registration LISTEN dropped: {e}; reconnecting"
+                            );
                             break;
                         }
                     }
@@ -188,7 +222,10 @@ async fn deliver_since(pool: &sqlx::PgPool, bus: &EventBus, last_seen: &mut i64)
                 *last_seen = seq;
             }
         }
-        Err(e) => eprintln!("event catch-up query failed: {e}"),
+        Err(e) => tracing::warn!(
+            target: crate::telemetry::facade::TARGET_STORE_PG,
+            "event catch-up query failed: {e}"
+        ),
     }
 }
 
@@ -220,7 +257,10 @@ impl EventTransport for PgEventTransport {
         });
         r.unwrap_or_else(|e| {
             // Best-effort (events are push notifications): log + 0 (un-persisted).
-            eprintln!("event publish failed: {e}");
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "event publish failed: {e}"
+            );
             0
         })
     }
@@ -251,7 +291,10 @@ impl EventTransport for PgEventTransport {
                 .collect())
         });
         r.unwrap_or_else(|e| {
-            eprintln!("event replay failed: {e}");
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE_PG,
+                "event replay failed: {e}"
+            );
             Vec::new()
         })
     }

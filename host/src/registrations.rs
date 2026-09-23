@@ -231,7 +231,11 @@ impl RegState {
         let recs = match self.store.registrations() {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("{} reload_failed err={e}", crate::telemetry::facade::LOG_PG_REGISTRATIONS);
+                tracing::error!(
+                    target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                    "{} reload_failed err={e}",
+                    crate::telemetry::facade::LOG_PG_REGISTRATIONS
+                );
                 return;
             }
         };
@@ -591,7 +595,8 @@ pub(crate) async fn subscription_item(
 async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
     let registrant = registrant_principal(&rec.owner);
     if state.exec.quota_exceeded(&rec.owner).is_some() {
-        eprintln!(
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_REGISTRATIONS,
             "[{} {}] not fired: registrant '{}' over quota",
             rec.kind, rec.id, rec.owner
         );
@@ -605,11 +610,16 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
     .await;
     match res {
         Ok(Ok(_)) => {}
-        Ok(Err(e)) => eprintln!(
+        Ok(Err(e)) => tracing::error!(
+            target: crate::telemetry::facade::TARGET_GUEST_REGISTRATIONS,
             "[{} {} -> {}] firing failed: {e}",
             rec.kind, rec.id, rec.target
         ),
-        Err(e) => eprintln!("[{} {}] firing task failed: {e}", rec.kind, rec.id),
+        Err(e) => tracing::error!(
+            target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+            "[{} {}] firing task failed: {e}",
+            rec.kind, rec.id
+        ),
     }
 }
 
@@ -670,7 +680,11 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
             }
             // Another node claimed this firing (advanced `last_fired` first).
             Ok(false) => {}
-            Err(e) => eprintln!("[schedule {}] claim/persist failed: {e}", rec.id),
+            Err(e) => tracing::error!(
+                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                "[schedule {}] claim/persist failed: {e}",
+                rec.id
+            ),
         }
     }
     fired
@@ -707,7 +721,8 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
             let lf = state.regs.sub_last_fired.lock_safe();
             if let Some(prev) = lf.get(&rec.id) {
                 if std::time::Instant::now().duration_since(*prev) < gap {
-                    eprintln!(
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_REGISTRATIONS,
                         "[subscription {}] dropped a firing inside the {}ms min gap",
                         rec.id, state.regs.sub_min_gap_ms
                     );
@@ -781,7 +796,10 @@ pub(crate) fn spawn_subscription_loop(state: Arc<AppState>) {
                     deliver_event(&state, &ev).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    eprintln!("subscription delivery lagged; {n} events skipped");
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                        "subscription delivery lagged; {n} events skipped"
+                    );
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
