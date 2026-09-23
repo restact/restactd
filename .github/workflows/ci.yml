@@ -145,8 +145,18 @@ jobs:
       # test -p restact-host --features postgres` likewise). Runs here, right
       # after the required js-runner build above, with RESTACT_REQUIRE_JS=1 so
       # a missing/broken artifact is a hard failure, not a false green.
+      # `description` (ADR-0102 fix-forward, R1): the same gap bit the two
+      # JS-path description tests (`http_tests.rs`'s
+      # `description_lifecycle_over_the_js_source_path`,
+      # `wasm_exec/deploy.rs`'s
+      # `description_survives_a_reload_for_a_source_backed_verb_too`) — every
+      # hosted job printed "(skip) js-runner unavailable" for both, since this
+      # was the only step that ever builds the runner first. Both test names
+      # contain "description", so this filter's OR-of-substrings semantics
+      # (`cargo test -- a b c` runs a test matching ANY of a/b/c) picks them
+      # up for free.
       - name: ADR-0095 llm conformance (JS + process-isolation) — required
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- llm message_cap
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- llm message_cap description
       # ADR-0100 stage A (guest-log limiter + access-log escaping): this
       # file's tests spawn the real binary and read its process-level
       # stderr, so like the llm conformance step above they need the built
