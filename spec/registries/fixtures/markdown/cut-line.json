@@ -66,6 +66,26 @@
       }
     },
     {
+      "id": "lone-cr-line-break",
+      "note": "A lone CR is a line ending.",
+      "input": "first\rsecond",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "first",
+              {
+                "kind": "lineBreak"
+              },
+              "second"
+            ]
+          }
+        ]
+      }
+    },
+    {
       "id": "emphasis-strong",
       "input": "*em* _em_ **strong** __strong__",
       "expect": {
@@ -187,6 +207,20 @@
           }
         ]
       }
+    },
+    {
+      "id": "crlf-in-fenced-code",
+      "input": "```\na\r\nb\n```",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "codeBlock",
+            "text": "a\nb\n"
+          }
+        ]
+      },
+      "note": "Line endings compare as LF (see the README)."
     },
     {
       "id": "atx-headings",
@@ -347,14 +381,14 @@
               {
                 "kind": "item",
                 "c": [
-                  "open"
+                  " open"
                 ],
                 "task": "unchecked"
               },
               {
                 "kind": "item",
                 "c": [
-                  "done"
+                  " done"
                 ],
                 "task": "checked"
               }
@@ -502,6 +536,22 @@
       "id": "nul-replaced",
       "note": "CommonMark replaces U+0000 with U+FFFD.",
       "input": "a\u0000b",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "a\ufffdb"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "numeric-reference-zero",
+      "note": "CommonMark replaces the numeric reference &#0; with U+FFFD.",
+      "input": "a&#0;b",
       "expect": {
         "outcome": "structure",
         "structure": [

@@ -21,6 +21,104 @@
       }
     },
     {
+      "id": "html-comment-markdown-inside",
+      "note": "Markdown inside raw HTML is not interpreted: no emphasis.",
+      "input": "<!-- *x* -->",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "<!-- *x* -->"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "html-inline-attribute-markdown",
+      "note": "No emphasis inside the tag.",
+      "input": "a <span title=\"*b*\">c",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "a <span title=\"*b*\">c"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "html-inline-backtick-precedence",
+      "note": "Raw HTML takes precedence over the code span (CommonMark); the tag is literal, so there is no code span.",
+      "input": "<a href=\"`\">`",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "<a href=\"`\">`"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "html-block-interrupts-paragraph",
+      "note": "A <div> HTML block interrupts the paragraph; the block renders as literal paragraph text (see the README).",
+      "input": "para\n<div>\nz",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "para"
+            ]
+          },
+          {
+            "kind": "paragraph",
+            "c": [
+              "<div>",
+              {
+                "kind": "lineBreak"
+              },
+              "z"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "html-block-multiline-markdown-inside",
+      "note": "The whole HTML block is literal: no emphasis on its middle line.",
+      "input": "<div>\n*x*\n</div>",
+      "expect": {
+        "outcome": "structure",
+        "structure": [
+          {
+            "kind": "paragraph",
+            "c": [
+              "<div>",
+              {
+                "kind": "lineBreak"
+              },
+              "*x*",
+              {
+                "kind": "lineBreak"
+              },
+              "</div>"
+            ]
+          }
+        ]
+      }
+    },
+    {
       "id": "html-iframe-srcdoc",
       "input": "<iframe srcdoc=\"<script>alert(1)</script>\"></iframe>",
       "expect": {

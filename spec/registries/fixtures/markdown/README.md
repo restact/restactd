@@ -40,14 +40,24 @@ Each file is one JSON object:
   - `"structure"`: the client renders the input formatted, and the result equals
     `expect.structure`.
   - `"rendersOrVerbatim"`: the client either renders the input formatted, or falls back to the
-    source verbatim as text. The fallback's text content equals the expanded input exactly: nothing
-    dropped, nothing truncated. Either way the client must neither fail nor hang, and the output
-    stays inside the closed element set. **No timing is part of any fixture.**
+    source verbatim as text. Either way the client must neither fail nor hang, the output stays
+    inside the closed element set, and **content is preserved — nothing dropped, nothing
+    truncated**:
+    - *verbatim branch:* the output's text content equals the expanded input exactly, code unit
+      for code unit, with no whitespace normalization;
+    - *rendered branch:* after removing every whitespace character and every ASCII punctuation
+      character from both sides, the output's text content equals the expanded input. Every
+      letter and digit in these inputs is content (none carries an entity reference, a link
+      destination, an ordered-list number or a code-fence info string), so this comparison
+      detects a dropped or truncated tail whatever structure the client chose.
+
+    **No timing is part of any fixture.**
 
 ## Structure
 
 A structure is an array of nodes. A **string** is text content; adjacent text is always merged into
-one string. Every other node is an object with a `kind`:
+one string. Strings compare code unit for code unit, except that each line ending (CRLF, CR or
+LF) compares as LF. Every other node is an object with a `kind`:
 
 | `kind` | Members | Construct |
 |---|---|---|
@@ -65,7 +75,19 @@ one string. Every other node is an object with a `kind`:
 | `link` | `class` (`"external"`, `"route"` or `"inert"`), `href` (external: the canonical serialization; route: the route), `c` (the label) | Inline link, autolink, or bare `http(s)://` text |
 
 `c` is a child structure. Children of a tight list item sit directly in `c`, without a
-`paragraph`, following CommonMark's tight/loose distinction.
+`paragraph`, following CommonMark's tight/loose distinction. A task-list item's text keeps the
+whitespace that follows its marker (GFM example 279).
+
+**Raw HTML.** The contract renders raw HTML as its literal characters, and markdown syntax inside
+raw HTML is never interpreted:
+- inline raw HTML (a CommonMark inline HTML construct) is literal text within its paragraph;
+- a raw HTML block (a CommonMark HTML block, which can interrupt a paragraph) is a `paragraph`
+  whose content is the block's literal source, each line ending inside the block being a
+  `lineBreak`.
+
+This goes beyond what a parser configured merely to disable HTML produces (such a parser typically
+still reads markdown inside the tag text, and does not start a new block at an HTML block's
+start), and it is intended.
 
 The contract makes some things client choices, so the structure leaves them out: element and class
 names, styling, the heading-level offset, a link's visual treatment, and a code block's info string.
