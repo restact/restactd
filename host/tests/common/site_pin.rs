@@ -59,8 +59,11 @@
 //! `fragment` can ever byte-match), a hashed raw string (`r#"…"#`) written
 //! out in full, continuation included, in `fragment` itself. A production
 //! literal that instead wraps across lines with a `\`+newline continuation,
-//! or uses a `\"`/`\n`/etc. escape, has NO `fragment` spelling this helper
-//! can match — cluster 6 accepted this constraint outright rather than
+//! or uses a `\"`/`\n`/etc. escape, can only be matched by a `fragment`
+//! that embeds that exact SOURCE text, escapes, backslash-newline and the
+//! next line's indentation included (cluster 2's `pg/mod.rs` pins do this) —
+//! a fragment derived from the evaluated message never matches it. Cluster 6
+//! accepted this constraint rather than
 //! reverting its flattened literals (review-B6-c6.md's Check 2
 //! recommendation); a small EVALUATING helper (unescape-then-compare
 //! instead of match-raw-text) that would retire this constraint and let
