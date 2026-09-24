@@ -198,10 +198,11 @@
 #[path = "common/site_pin.rs"]
 mod site_pin;
 
-use std::io::Read;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -902,6 +903,33 @@ fn b6c7a_json_format_secrets_url_unknown_scheme_is_an_error_event_on_restact_sec
     assert_json_line(&stderr, &expected, "restact.secrets", "ERROR");
 }
 
+/// review-B6-c7b-sec.md m-2: `redact_url`'s `userinfo_prefix` requires a
+/// literal `"://"` before it will look for userinfo at all -- a SCHEME-LESS
+/// (or typo'd-scheme, single-slash) `RESTACT_SECRETS_URL` carries its
+/// `user:password@` straight through to this fatal line's `{u}`
+/// byte-for-byte, defeating the "defence in depth" redaction the
+/// `FatalUnknownScheme` arm added for P-4. Feature-independent: `decide()`
+/// classifies the scheme BEFORE the `openbao` Cargo feature is consulted.
+#[test]
+fn sec_m2_secrets_url_unknown_scheme_fatal_never_carries_a_scheme_less_urls_userinfo() {
+    let url = "c7ru:SENTINEL@bao.internal:8200/secret";
+    let (code, stderr) = run_to_exit(
+        &[("RESTACT_SECRETS_URL", url), ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}")],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    // Presence control, same payload: the fatal line still fires and still
+    // names the (safe) host/mount portion.
+    assert!(
+        stderr.lines().any(|l| l.contains("has an unrecognized scheme")),
+        "presence control: no unrecognized-scheme fatal line; full stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("SENTINEL"),
+        "a scheme-less URL's userinfo must never reach the fatal line raw; full stderr:\n{stderr}"
+    );
+}
+
 /// `#[cfg(not(feature = "openbao"))]`: this fatal refusal is reachable only
 /// in a build WITHOUT the `openbao` Cargo feature (`decide`'s
 /// `openbao_compiled: false` arm) -- with the feature compiled,
@@ -1125,6 +1153,228 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
     let v = found.unwrap_or_else(|| panic!("no JSON line's message started with {prefix:?}; full stderr:\n{stderr}"));
     assert_eq!(v["target"], "restact.secrets", "wrong target: {v}");
     assert_eq!(v["level"], "ERROR", "wrong level: {v}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// review-B6-c7b-sec.md, orchestrator ruling 9 (2026-09-24, round 1) -- B-1:
+// `redact_url_in`'s raw-string replace only matches the userinfo's UNENCODED
+// spelling; `ureq`'s `Transport` `Display` always reproduces `url::Url`'s
+// serialization, which percent-encodes the WHATWG userinfo set
+// (`: ; = @ [ \ ] ^ | / ?`, space, `"`, `< >`, backtick, `{ }`). A password
+// containing any of those bytes therefore rides straight through the boot
+// check's fatal line -- RED here proves the same class of leak the P-3/P-4
+// round already closed for the UNENCODED case. Absence is keyed on the stem
+// "SENTINEL" alone (never the full password): the percent-encoded spelling
+// changes only the special byte, never the leading ASCII letters, so the
+// stem is present under every encoding a fix could produce.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[cfg(feature = "openbao")]
+#[test]
+fn b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_password() {
+    let (_dir, token_file) = make_token_file();
+    let closed = free_port();
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("http://c7ru:SENTINEL=PW@127.0.0.1:{closed}/secret")),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    // Presence control, same payload: the boot-check-failed line still fires.
+    assert!(
+        stderr.lines().any(|l| l.starts_with(openbao_ping_failed_prefix())),
+        "presence control: no line starts {:?}; full stderr:\n{stderr}",
+        openbao_ping_failed_prefix()
+    );
+    assert!(
+        !stderr.contains("SENTINEL"),
+        "the password stem must never reach stderr, raw or percent-normalized; full \
+         stderr:\n{stderr}"
+    );
+}
+
+/// A tiny loopback HTTP/1.1 server dedicated to OpenBao's KV v2 shape,
+/// stoppable mid-test so a runtime call can be driven against a boot that
+/// already succeeded and a backend that has since gone unreachable --
+/// review-B6-c7b-sec.md's own B-1 live repro ("the host booted against a
+/// stub, the stub was then stopped"). One connection per request
+/// (`Connection: close`), same wire-level parsing as the sibling `Stub` in
+/// `adr0100_b6_sec_log_hygiene.rs` (duplicated rather than shared across
+/// test binaries, which cannot share non-`common/` modules).
+struct OpenBaoStub {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OpenBaoStub {
+    fn start(respond: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("stub addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let respond = Arc::new(respond);
+        let handle = std::thread::spawn(move || {
+            loop {
+                if stop2.load(Ordering::SeqCst) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let respond = respond.clone();
+                        std::thread::spawn(move || openbao_serve_one(conn, &*respond));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(listener);
+        });
+        Self { port, stop, handle: Some(handle) }
+    }
+
+    /// Stop accepting and close the listening socket, so a SUBSEQUENT
+    /// connect attempt to this port gets a real "connection refused" --
+    /// not merely a hung/absent server, but one that WAS reachable and now
+    /// is not, matching the review's own repro shape.
+    fn stop_and_join(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn openbao_serve_one(mut conn: TcpStream, respond: &dyn Fn(&str, &str) -> (u16, String)) {
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match conn.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let content_length = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < head_end + content_length {
+        match conn.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let mut first = head.lines().next().unwrap_or("").split(' ');
+    let method = first.next().unwrap_or("").to_string();
+    let path = first.next().unwrap_or("").to_string();
+    let (code, body) = respond(&method, &path);
+    let resp = format!(
+        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = conn.write_all(resp.as_bytes());
+}
+
+/// The OpenBao KV v2 shapes this cluster's live pins need: `lookup-self`
+/// (ping) always 200s; `POST .../data/...` (a write) always 200s with a
+/// minimal ack; `GET .../metadata/...` answers whatever `meta_body` holds
+/// (mutable so `m-1`'s test can serve a malformed body from the SAME
+/// server the runtime-leak test's boot check used).
+fn openbao_kv_respond(meta_body: Arc<Mutex<String>>) -> impl Fn(&str, &str) -> (u16, String) + Send + Sync {
+    move |method, path| {
+        if path.starts_with("/v1/auth/token/lookup-self") {
+            (200, r#"{"data":{"id":"c7b-dummy"}}"#.to_string())
+        } else if path.contains("/metadata/") {
+            (200, meta_body.lock().expect("meta_body mutex").clone())
+        } else if path.contains("/data/") && method == "POST" {
+            (200, r#"{"data":{"version":1}}"#.to_string())
+        } else if path.contains("/data/") && method == "GET" {
+            (200, r#"{"data":{"data":{"value_b64":"AA=="}}}"#.to_string())
+        } else {
+            (404, "{}".to_string())
+        }
+    }
+}
+
+/// B-1, the runtime shape: boot succeeds against a live stub (so the
+/// process is up and serving HTTP), the stub is then STOPPED, and an
+/// anonymous caller's PUT answers 503 via `map_ureq_err`'s Transport arm --
+/// `wasm_exec/data.rs`'s `"secrets backend unreachable for '{object_path}':
+/// {e}"` is what carries `e` into the HTTP `problem+json` `detail`.
+#[cfg(feature = "openbao")]
+#[test]
+fn sec_b1_openbao_runtime_transport_error_never_leaks_a_percent_normalized_password_in_the_503_detail(
+) {
+    let (_dir, token_file) = make_token_file();
+    let meta_body = Arc::new(Mutex::new(r#"{"data":{"current_version":"1","versions":{"1":{"created_time":"2020-01-01T00:00:00Z"}}}}"#.to_string()));
+    let stub = OpenBaoStub::start(openbao_kv_respond(meta_body));
+    let port = stub.port;
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("http://c7ru:SENTINEL=PW@127.0.0.1:{port}/secret")),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+    ]);
+    stub.stop_and_join();
+    let (status, body) = host.put_full("ws/w1/secrets/k1", r#"{"value":"x"}"#);
+    assert_eq!(status, 503, "expected the backend-unreachable 503; body:\n{body}");
+    // Presence control: the host-authored prefix (naming the object path,
+    // never a secret byte) is still there -- this proves the RIGHT
+    // mechanism fired, not some unrelated failure.
+    assert!(
+        body.contains("secrets backend unreachable for 'ws/w1/secrets/k1'"),
+        "presence control missing; body:\n{body}"
+    );
+    assert!(
+        !body.contains("SENTINEL"),
+        "the password stem must never reach an anonymous caller's 503 detail, raw or \
+         percent-normalized; body:\n{body}"
+    );
+}
+
+/// m-1: the OpenBao metadata PARSE arm (`secrets_openbao.rs`'s
+/// `KvMetadataResponse` deserialize) puts a 200-body scalar straight into
+/// the caller's 503 `detail` on a shape mismatch -- exercised with the
+/// review's own fixture (`current_version` typed as a string).
+#[cfg(feature = "openbao")]
+#[test]
+fn sec_m1_openbao_metadata_parse_arm_never_echoes_the_response_body_into_the_503_detail() {
+    let (_dir, token_file) = make_token_file();
+    let meta_body =
+        Arc::new(Mutex::new(r#"{"data":{"current_version":"SENTINEL-BODY-META","versions":{}}}"#.to_string()));
+    let stub = OpenBaoStub::start(openbao_kv_respond(meta_body));
+    let port = stub.port;
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("http://127.0.0.1:{port}/secret")),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+    ]);
+    let (status, body) = host.put_full("ws/w1/secrets/k1", r#"{"value":"x"}"#);
+    assert_eq!(status, 503, "expected the backend-unreachable 503; body:\n{body}");
+    assert!(
+        body.contains("secrets backend unreachable for 'ws/w1/secrets/k1'"),
+        "presence control missing; body:\n{body}"
+    );
+    assert!(
+        !body.contains("SENTINEL-BODY-META"),
+        "a non-conformant server's 200-body scalar must never reach the caller's 503 detail; \
+         body:\n{body}"
+    );
+    stub.stop_and_join();
 }
 
 // ═════════════════════════════════════════════════════════════════════════

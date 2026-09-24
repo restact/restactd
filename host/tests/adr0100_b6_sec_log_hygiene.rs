@@ -330,6 +330,17 @@ impl HostProc {
         body_of(ureq::post(&format!("{}/v1/{raw_route}", self.base)).send_string(body))
     }
 
+    /// Like `post`, but with one extra request header -- needed for B-2's
+    /// two-principal governed-tree scenario (`sec_b2_*`), the `hook_over_
+    /// quota` precedent's `put_with_header` shape, ported to POST.
+    fn post_with(&self, raw_route: &str, body: &str, header: Option<(&str, &str)>) -> (u16, String) {
+        let mut req = ureq::post(&format!("{}/v1/{raw_route}", self.base));
+        if let Some((h, v)) = header {
+            req = req.set(h, v);
+        }
+        body_of(req.send_string(body))
+    }
+
     fn put_json(&self, raw_path: &str, body: &str, header: Option<(&str, &str)>) -> u16 {
         let mut req = ureq::put(&format!("{}/v1/{raw_path}", self.base))
             .set("Content-Type", "application/json");
@@ -731,6 +742,114 @@ fn sec_p1_governed_create_drop_ordinary_path_byte_identical() {
     assert!(
         has_line(&stderr, &expected),
         "expected {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// review-B6-c7b-sec.md, orchestrator ruling 9 (2026-09-24, round 1) -- B-2:
+// the P-1 fix at these two sites (`management.rs:668`, `wasm_exec.rs:807-
+// 808`/`:1048-1049`) scrubs only a NAMED value via a targeted
+// `.replace(known_value, esc)` -- but `{e}`'s own `Display` can carry a
+// DIFFERENT raw value the targeted replace never named: `management.rs`'s
+// site never escapes ANY part of `check_creation_gate`'s own message text
+// (only the OUTER `'{obj}'` quoting), and `wasm_exec.rs`'s targeted replace
+// only matches the CALLER's own (longer) path, never the ANCESTOR anchor
+// path `check_creation_gate`'s anchor branch prints, nor `principal.
+// label()`. Both must instead escape the WHOLE rendered `{e}` once.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// `management.rs:668`, B-2(a): the NO-ANCHOR branch of
+/// `check_creation_gate` (governed-creation on, no marked anchor) is
+/// reached via the DEPLOYER's own auto-create path (`RESTACT_OBJECT_
+/// BINDING=auto-create`) rather than a bound `object.set` -- today only the
+/// outer `'{obj}'` is escaped; `{e}`'s own `forbidden: creating '...'
+/// requires a governing anchor...` text still carries the raw path a
+/// second time, unescaped.
+fn auto_create_governed_creation_denied(route: &str, stem: &str) -> String {
+    let Some(runner) = js_runner() else {
+        return String::new();
+    };
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
+        ("RESTACT_OBJECT_BINDING", "auto-create"),
+        ("RESTACT_GOVERNED_CREATION", "1"),
+        ("RESTACT_POLICY_INHERITANCE", "1"),
+    ]);
+    assert_eq!(
+        host.deploy_js(route, r#"function invoke(i){ return "ok"; }"#),
+        201,
+        "the deploy itself lands (auto-create failure is best-effort, never blocks the deploy)"
+    );
+    host.stderr_when(record_seen(stem))
+}
+
+#[test]
+fn sec_b2_auto_create_governed_creation_denial_scrubs_the_whole_error_line() {
+    if js_runner().is_none() {
+        return;
+    }
+    let stderr = auto_create_governed_creation_denied(
+        "ac/x\nfatal c7sforged:go",
+        "warning: auto-create object 'ac/x",
+    );
+    assert!(
+        !stderr.lines().any(|l| l.starts_with(FORGED_PREFIX)),
+        "B-2: no stderr line may start with the forged prefix {FORGED_PREFIX:?} (the SECOND, \
+         unescaped occurrence inside `{{e}}`'s own text); full stderr:\n{stderr}"
+    );
+    // Presence control, same payload: the mechanism actually fired.
+    assert!(
+        stderr.contains("warning: auto-create object") && stderr.contains("requires a governing anchor"),
+        "presence control missing; full stderr:\n{stderr}"
+    );
+}
+
+/// `wasm_exec.rs:807-808`, B-2(b): the ANCHOR branch of
+/// `check_creation_gate` -- a real marked anchor exists (alice's own
+/// `$policy`), and a DIFFERENT principal (bob) is denied under it. The
+/// denial's text names the ANCESTOR anchor path (a strict prefix of bob's
+/// own path, so the targeted `.replace(d.object_path, esc)` never matches
+/// it) and `principal.label()` ("bob"), neither scrubbed today.
+#[test]
+fn sec_b2_governed_tree_admission_denied_anchor_branch_scrubs_the_whole_error_line() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
+        ("RESTACT_POLICY_INHERITANCE", "1"),
+        ("RESTACT_TRUSTED_IDENTITY_HEADER", ID_HEADER),
+    ]);
+    // alice creates the governing anchor at a path carrying a raw newline
+    // (percent-encoded on the wire, decoded server-side -- the F-1 shape).
+    assert_eq!(
+        host.put_json(
+            FORGED_PATH_WIRE,
+            r#"{"$policy":{"inherit":true,"read":["public"],"write":["owner"],"delete":["owner"]}}"#,
+            Some((ID_HEADER, "alice")),
+        ),
+        204,
+        "alice creates the governing anchor"
+    );
+    assert_eq!(
+        host.deploy_js_with("things/{a}/{b}:touch", TOUCH_JS, &[], Some((ID_HEADER, "alice"))),
+        201
+    );
+    // bob (not the anchor's owner, but admitted to READ it) triggers a
+    // bound create UNDER the anchor -- denied, dropped, but the invocation
+    // itself still answers 200 "ok" (best-effort).
+    let (status, body) =
+        host.post_with(&format!("{FORGED_PATH_WIRE}/c:touch"), "", Some((ID_HEADER, "bob")));
+    assert_eq!((status, body.as_str()), (200, "ok"));
+    let stderr =
+        host.stderr_when(|s| s.contains("governed-tree admission denied") && s.contains(MARK));
+    assert!(
+        !stderr.lines().any(|l| l.starts_with(FORGED_PREFIX)),
+        "B-2: no stderr line may start with the forged prefix {FORGED_PREFIX:?} (the ANCESTOR \
+         path inside `{{e}}`'s own 'governed prefix' text); full stderr:\n{stderr}"
+    );
+    // Presence control, same payload: the mechanism actually fired.
+    assert!(
+        stderr.contains("may not create objects under governed prefix"),
+        "presence control missing; full stderr:\n{stderr}"
     );
 }
 
@@ -1433,8 +1552,30 @@ fn escapes(text: &str, value: &str) -> bool {
 
 /// These sites cannot be driven cheaply (see the header). The structural
 /// requirement: the named value reaches the message through
-/// `escape_field`, either inside the call, or rebound through it in the
-/// lines just above the call. RED now: no such site escapes anything.
+/// `escape_field`, either inside the call, or rebound through a `let` in
+/// the SAME statement-scope as the call -- not merely somewhere in the
+/// 40-line prelude window. RED now: no such site escapes anything.
+///
+/// review-B6-c7b-sec.md m-3: a plain "any `let` in the window" scan is
+/// maskable -- a SIBLING branch's own escaping `let` (for the SAME value
+/// name, e.g. `wasm_exec.rs`'s "final property" and "racing undeclared
+/// write" arms both rebind `name`/`object_path_esc`) sits inside the same
+/// 40-line window and falsely satisfies this site even after ITS OWN `let`
+/// is deleted and the call is fed the raw value (the reviewer's MUT-D/
+/// MUT-E). The fix: scan the prelude NEAREST-LINE-FIRST (reverse order) and
+/// stop the instant a bare scope-closing `}` line is crossed -- a sibling
+/// branch is only reachable by crossing the `}` that closes ITS enclosing
+/// block, so this correctly excludes it while every real site's own `let`
+/// (always in the same block, at most a few comment lines above its call)
+/// is still found before any such boundary.
+fn escaping_let_in_same_scope(prelude: &str, value: &str) -> bool {
+    prelude
+        .lines()
+        .rev()
+        .take_while(|l| l.trim() != "}")
+        .any(|l| l.contains("let ") && escapes(l, value))
+}
+
 #[test]
 fn sec_p1_undriven_sites_route_their_value_through_escape_field() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1444,9 +1585,7 @@ fn sec_p1_undriven_sites_route_their_value_through_escape_field() {
             std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"));
         let (call, prelude) = call_and_prelude(&src, fragment);
         let in_call = escapes(&call, value);
-        let rebound = prelude
-            .lines()
-            .any(|l| l.contains("let ") && escapes(l, value));
+        let rebound = escaping_let_in_same_scope(&prelude, value);
         if !(in_call || rebound) {
             missing.push(format!(
                 "{file}: {fragment:?} -- `{value}` is interpolated unescaped"
@@ -1599,6 +1738,21 @@ fn sec_p3_insecure_jwks_url_boot_error_never_carries_a_user_only_userinfo() {
     );
 }
 
+/// review-B6-c7b-sec.md m-2: `redact_url`'s `userinfo_prefix` requires a
+/// literal `"://"` before it will look for userinfo at all -- a
+/// SCHEME-LESS `RESTACT_OIDC_JWKS_URL` fails `jwks_url_is_secure` (not
+/// `https://`, not loopback `http://`) and reaches this same fatal line
+/// with its userinfo carried straight through, byte for byte.
+#[test]
+fn sec_m2_insecure_jwks_url_boot_error_never_carries_a_scheme_less_urls_userinfo() {
+    let stderr = insecure_jwks_boot("c7ru:SENTINEL@jwks.c7s.example/keys/jwks", false);
+    let line = assert_absent_with_presence(&stderr, "SENTINEL", INSECURE_JWKS_ERROR, false);
+    assert!(
+        line.contains("jwks.c7s.example/keys/jwks"),
+        "(c) the line still names host and path: {line:?}"
+    );
+}
+
 /// Presence control, GREEN now: a URL with no userinfo prints today's
 /// line byte for byte.
 #[test]
@@ -1647,6 +1801,65 @@ fn sec_p3_json_format_jwks_fetch_error_never_carries_the_userinfo_password() {
     assert!(
         msg.contains(&format!("127.0.0.1:{closed}/keys/jwks")),
         "(c) host and path stay: {msg:?}"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// review-B6-c7b-sec.md, orchestrator ruling 9 (2026-09-24, round 1) -- B-1:
+// `redact_url_in`'s raw-string replace only matches the userinfo's
+// UNENCODED spelling. `ureq`'s `Transport` error `Display` always
+// reproduces `url::Url`'s serialization of the request URL, which
+// percent-encodes the WHATWG userinfo-percent-encode set
+// (`: ; = @ [ \ ] ^ | / ?`, space, `"`, `< >`, backtick, `{ }`) -- so a
+// password containing any of those bytes never matches the raw-prefix
+// replace and rides through unredacted (only its special byte is
+// re-spelled). Absence is keyed on the stem "SENTINEL" alone, never the
+// full password: percent-encoding changes only the special byte, never the
+// leading ASCII letters, so the stem survives under every encoding a
+// (still-broken) fix could produce.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_equals_sign_password() {
+    let closed = free_port();
+    let stderr = oidc_reject(&format!("http://c7ru:SENTINEL=PW@127.0.0.1:{closed}/jwks"), false);
+    let line = assert_absent_with_presence(&stderr, "SENTINEL", JWKS_FETCH, false);
+    assert!(
+        line.contains(&format!("127.0.0.1:{closed}/jwks")),
+        "host and path stay: {line:?}"
+    );
+}
+
+#[test]
+fn sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_colon_password() {
+    let closed = free_port();
+    let stderr = oidc_reject(&format!("http://c7ru:SENTINEL:PW@127.0.0.1:{closed}/jwks"), false);
+    let line = assert_absent_with_presence(&stderr, "SENTINEL", JWKS_FETCH, false);
+    assert!(
+        line.contains(&format!("127.0.0.1:{closed}/jwks")),
+        "host and path stay: {line:?}"
+    );
+}
+
+#[test]
+fn sec_b1_jwks_fetch_error_never_carries_a_percent_normalized_at_sign_password() {
+    let closed = free_port();
+    let stderr = oidc_reject(&format!("http://c7ru:SENTINEL@PW@127.0.0.1:{closed}/jwks"), false);
+    let line = assert_absent_with_presence(&stderr, "SENTINEL", JWKS_FETCH, false);
+    assert!(
+        line.contains(&format!("127.0.0.1:{closed}/jwks")),
+        "host and path stay: {line:?}"
+    );
+}
+
+#[test]
+fn sec_b1_json_format_jwks_fetch_error_never_carries_a_percent_normalized_equals_sign_password() {
+    let closed = free_port();
+    let stderr = oidc_reject(&format!("http://c7ru:SENTINEL=PW@127.0.0.1:{closed}/jwks"), true);
+    let msg = assert_absent_with_presence(&stderr, "SENTINEL", JWKS_FETCH, true);
+    assert!(
+        msg.contains(&format!("127.0.0.1:{closed}/jwks")),
+        "host and path stay: {msg:?}"
     );
 }
 
@@ -1792,6 +2005,34 @@ fn sec_b1_oidc_banner_jwks_url_user_only_userinfo_never_reaches_stdout() {
 /// Presence control, GREEN both before and after: no userinfo anywhere ->
 /// today's bytes, byte for byte (the default header, `authorization`,
 /// included).
+/// review-B6-c7b-sec.md m-2: `redact_url`'s authority scan ends at the
+/// first `/`/`?`/`#` -- an UNENCODED one of those bytes inside the
+/// userinfo itself (legal in a raw, not-yet-percent-encoded env value)
+/// shortens `userinfo_prefix`'s authority slice before the closing `@`,
+/// so the whole userinfo -- including this special byte and everything
+/// before it -- is never recognized as userinfo at all and prints raw.
+#[test]
+fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_hash_in_the_userinfo() {
+    let stdout = oidc_boot_stdout(
+        "https://issuer.c7s.example",
+        "https://u:SENTINEL#PW@jwks.c7s.example/keys/jwks",
+    );
+    let line = assert_absent_with_presence(&stdout, "SENTINEL", OIDC_BANNER, false);
+    assert!(
+        line.contains("jwks.c7s.example/keys/jwks"),
+        "(c) host and path stay: {line:?}"
+    );
+}
+
+#[test]
+fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_question_mark_in_the_userinfo() {
+    let stdout = oidc_boot_stdout(
+        "https://issuer.c7s.example",
+        "https://u:SENTINEL?PW@jwks.c7s.example/keys/jwks",
+    );
+    assert_absent_with_presence(&stdout, "SENTINEL", OIDC_BANNER, false);
+}
+
 #[test]
 fn sec_b1_oidc_banner_without_userinfo_byte_identical() {
     let stdout = oidc_boot_stdout("https://issuer.c7s.example", "http://127.0.0.1:1/jwks");

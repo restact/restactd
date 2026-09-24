@@ -521,4 +521,112 @@ mod tests {
         let io_err = map_deployment_row_err(e);
         assert!(io_err.to_string().contains("EOF"), "{io_err}");
     }
+
+    /// B-3/m-5 (review-B6-c7b-sec.md, orchestrator ruling 9): the mapper is
+    /// `Category::Data`-safe for EVERY JSON shape a stored row can go wrong
+    /// in, not just a wrong-typed string -- a numeric, bool, null, array or
+    /// nested-object value, and a missing field entirely, must all collapse
+    /// to the same fixed, position-free message.
+    #[test]
+    fn map_deployment_row_err_never_echoes_any_category_data_json_value_type() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Probe {
+            #[allow(dead_code)]
+            n: u64,
+        }
+        let cases: &[(&str, serde_json::Value)] = &[
+            ("string", serde_json::json!({"n": "SENTINEL-STRING"})),
+            ("float", serde_json::json!({"n": 3.25})),
+            ("bool", serde_json::json!({"n": true})),
+            ("null", serde_json::json!({"n": null})),
+            ("array", serde_json::json!({"n": ["SENTINEL-ARRAY"]})),
+            ("nested object", serde_json::json!({"n": {"k": "SENTINEL-OBJECT"}})),
+            ("missing field", serde_json::json!({})),
+        ];
+        for (label, v) in cases {
+            let e = serde_json::from_value::<Probe>(v.clone())
+                .err()
+                .unwrap_or_else(|| panic!("{label}: must fail to parse"));
+            assert_eq!(
+                e.classify(),
+                serde_json::error::Category::Data,
+                "{label}: wrong error category"
+            );
+            let io_err = map_deployment_row_err(e);
+            assert_eq!(
+                io_err.to_string(),
+                "invalid deployments record (schema mismatch)",
+                "{label}: must collapse to the fixed, position-free message"
+            );
+        }
+    }
+
+    /// B-3/m-5: `map_deployment_row_err` is proved safe for every JSON type
+    /// above, but it is USED at only two of the five `serde_json::from_value`
+    /// call sites in this file (`deployments()`/`deployment()`, `:150`/
+    /// `:169`) -- `get_attrs` (`:215`, object attrs), the `query` row mapper
+    /// (`:382`, arbitrary object attrs pages) and the registrations reader
+    /// (`:432`, `RegistrationRecord`: registrant-chosen `target`/`owner`/
+    /// input) still call the naked, echoing `.map_err(to_io)`. No PostgreSQL
+    /// instance exists on this box to drive these live, so this raw-
+    /// source-text structural scan is the bar B-3's fix must clear: every
+    /// `serde_json::from_value` call in this file's PRODUCTION code (the
+    /// `#[cfg(test)] mod tests` block below this line is excluded, since its
+    /// own probe calls are test fixtures, not stored-row sites) must have
+    /// `map_deployment_row_err` somewhere in its own statement -- proving
+    /// each of the three open sites is routed through it (or an eventual
+    /// shared/renamed form covering the same `Category::Data` cases proved
+    /// above). A revert of ANY of the five sites to a naked `to_io` is
+    /// caught the same way (m-5's own named residual: reverting `:150` or
+    /// `:169` must go RED here too, not just leave `map_deployment_row_err`'s
+    /// own direct-call unit tests passing).
+    #[test]
+    fn every_serde_json_from_value_call_site_in_this_file_routes_through_the_shared_mapper() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pg/store.rs");
+        let full_src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        // Strip the `#[cfg(test)] mod tests { ... }` block (this very
+        // module) before scanning -- the P-1 undriven-source-scan / c1
+        // `count_production_eprintln` precedent for "production code only".
+        let mut production = String::with_capacity(full_src.len());
+        let lines: Vec<&str> = full_src.lines().collect();
+        let mut in_test_mod = false;
+        for (i, line) in lines.iter().enumerate() {
+            if in_test_mod {
+                if line == &"}" {
+                    in_test_mod = false;
+                }
+                continue;
+            }
+            let next_is_mod_tests =
+                lines.get(i + 1).is_some_and(|n| n.trim_start() == "mod tests {");
+            if line.trim() == "#[cfg(test)]" && next_is_mod_tests {
+                in_test_mod = true;
+                continue;
+            }
+            production.push_str(line);
+            production.push('\n');
+        }
+        let mut unmapped = Vec::new();
+        for (idx, _) in production.match_indices("serde_json::from_value(") {
+            let window_end = (idx + 400).min(production.len());
+            let window = &production[idx..window_end];
+            // Cut at the statement-ending `;` so a LATER unrelated call
+            // never contaminates this one's own chain (the query-rows
+            // closure wraps the call in `.map(...)` before `.map_err(...)`,
+            // so the window must be generous enough to reach past that).
+            let stmt = window.split(';').next().unwrap_or(window);
+            if !stmt.contains("map_deployment_row_err") {
+                let line_no = production[..idx].matches('\n').count() + 1;
+                unmapped.push(format!("line {line_no}: {stmt:?}"));
+            }
+        }
+        assert!(
+            unmapped.is_empty(),
+            "B-3: every `serde_json::from_value` call in pg/store.rs must route its \
+             `Category::Data` case through `map_deployment_row_err` (or its eventual \
+             shared/renamed form) -- unmapped call site(s):\n{}",
+            unmapped.join("\n")
+        );
+    }
 }

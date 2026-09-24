@@ -6725,4 +6725,45 @@ mod tests {
             "the embedded raw newline is escaped; the space is not"
         );
     }
+
+    /// review-B6-c7b-sec.md m-6: the Owned path (`out.push(b as char)` per
+    /// BYTE) treats every non-control BYTE of a multi-byte UTF-8 sequence
+    /// as its own standalone codepoint once ANY control byte forces that
+    /// path -- corrupting every guest error that legitimately mixes a raw
+    /// newline (routine: a JS stack trace) with non-ASCII text (a thrown
+    /// message in any language other than English). The fix iterates
+    /// `chars()`, as `escape_field` already does: non-ASCII passes through
+    /// bit-for-bit, whole.
+    #[test]
+    fn escape_for_audit_leaves_multibyte_utf8_intact_once_a_control_byte_forces_the_owned_path() {
+        let input = "\u{9519}\u{8bef}: échec\nnaïve \u{2713}";
+        let escaped = escape_for_audit(input);
+        assert_eq!(
+            escaped,
+            "\u{9519}\u{8bef}: échec\\x0anaïve \u{2713}",
+            "every non-ASCII character must survive whole, byte for byte; only the \\n is escaped"
+        );
+    }
+
+    /// review-B6-c7b-sec.md m-6: C0 (e.g. `\n`) and DEL are already escaped
+    /// today (via `u8::is_ascii_control`), but a C1 control (U+0080-U+009F,
+    /// e.g. U+0085 NEL) is invisible to that ASCII-only byte check -- a
+    /// string containing ONLY a C1 control and otherwise plain ASCII takes
+    /// the no-op fast path today and returns the raw control byte
+    /// unescaped, which a Unicode-aware line-oriented reader treats as a
+    /// line terminator (the same forging class C0's `\n` exists to close).
+    /// The orchestrator's ruling (m-6) is explicit: C0, DEL AND C1 must all
+    /// be escaped by this function specifically (its sibling `escape_field`
+    /// keeps its own, narrower ASCII-only definition -- n-5, routed
+    /// separately, not fixed in this round).
+    #[test]
+    fn escape_for_audit_escapes_a_c1_control_not_just_c0_and_del() {
+        let input = "a\u{0085}b caf\u{00e9}\u{007f}c";
+        let escaped = escape_for_audit(input);
+        assert_eq!(
+            escaped,
+            "a\\x85b caf\u{00e9}\\x7fc",
+            "the C1 control (\\x85) and DEL (\\x7f) are both escaped; café's é is untouched"
+        );
+    }
 }
