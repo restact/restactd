@@ -173,10 +173,12 @@
 //!
 //! Every test here that needs the JS runner SKIPs (and passes) when the
 //! artifact is absent and `RESTACT_REQUIRE_JS` is unset -- the state of
-//! hosted CI's `cargo test --workspace` step. The close-out must add a
-//! `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test
-//! adr0100_b6_c7b_final_sites` step after the runner build, or the rule-8
-//! sentinel twins and the worker pin never run in CI.
+//! hosted CI's `cargo test --workspace` step (`lint-test` job, before any
+//! runner build). Close-out (2026-09-24, review-B6-c7b.md m-7): `ci.yml`'s
+//! `suites` job now runs `RESTACT_REQUIRE_JS=1 cargo test -p restact-host
+//! --test adr0100_b6_c7b_final_sites --test adr0100_b6_c7a_secrets_bootstrap
+//! -- --test-threads=4` after its required js-runner build, so the rule-8
+//! sentinel twins and the worker pin run for real in hosted CI.
 //!
 //! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
 //! adr0100_b6_c7b_final_sites -- --test-threads=4`.

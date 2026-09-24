@@ -179,8 +179,12 @@ impl Quotas {
     /// One startup line echoing the resolved quota posture, plus a warning when
     /// `RESTACT_QUOTA_WINDOW_SECS` is set but unusable — otherwise a typo (`1h`,
     /// `-1`, an absurd magnitude) silently reverts to the lifetime lockout the
-    /// operator set the var to escape. Called once by the parent `run` (not the
-    /// worker, which would duplicate it per invocation).
+    /// operator set the var to escape. Called once by the parent `serve` (not
+    /// the worker, which would duplicate it per invocation). The posture line
+    /// is INFO, so an explicit `RESTACT_LOG=warn` hides it while leaving the
+    /// window warning (WARN) visible — a pin already asserts this
+    /// (`adr0100_b6_c7b_final_sites.rs`'s
+    /// `b6c7b_restact_log_warn_hides_the_quota_posture_info_line_but_not_the_window_warning`).
     pub fn log_config(&self) {
         if let Err(raw) = window_secs_from_env() {
             // Flattened onto one line (ADR-0100 B.6 site_pin.rs's raw-source

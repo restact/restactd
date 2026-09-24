@@ -434,7 +434,7 @@ review B6-c34.md — fix round 1 conflated these two facts as one mechanism). So
 (`egress-audit:`/`llm-audit:` and, since B.6 cluster 7a, `secrets-audit:` on
 `restact.guest.audit.secrets`) and every `restact.guest.wasm` line (`wasm_exec.rs`'s host
 diagnostics whose message can carry a guest-chosen path or property name, fix round 1, m-4, review
-B6-c5.md, and, since B.6 cluster 7b, `wasm_exec/lifecycle.rs`'s three route-echoing rehydration
+B6-c5.md, and, since B.6 cluster 7b, `wasm_exec/lifecycle.rs`'s four route-echoing rehydration
 warnings and `wasm_exec/data.rs`'s `store_error`/`scan_cap_hit` query diagnostics, whose `prefix`
 is a guest-chosen value on the verb-tier `object.query` capability), every `restact.guest.boot` line
 (`bootstrap.rs`'s two example-verb bootstrap-failure
@@ -450,8 +450,10 @@ guest-target paragraph below).
 (d) **The stdout `println!` residual.** ADR-0100's rolling `eprintln!` conversion never touched
 `println!` — the boot/config summary banners (`bootstrap.rs`, `checkpoint.rs`, `egress.rs`,
 `secrets.rs`, `lib.rs`) and the `RESTACT_WORKER` child's own response writer stay `println!` on
-purpose: they are the server process's operator-facing startup summary (never `RESTACT_LOG`-
-filtered or JSON-wrapped, same posture as D3's one `telemetry:` boot line) or, for the worker
+purpose: they are boot/config summary banners, re-printed by `POST /admin/reset`'s reseed
+(`bootstrap_all`, `admin.rs:136`), plus the listen banner (`lib.rs`'s `REST/ACT host (spike) on
+http://{addr}`) and the shutdown banner (`lib.rs`'s `shutdown complete`) — never `RESTACT_LOG`-
+filtered or JSON-wrapped, same posture as D3's one `telemetry:` boot line — or, for the worker
 response, the one stdout write rule 6 (D9) requires to exist at all. Enumerated, with the
 structural pin that keeps it from growing silently, in
 `host/tests/adr0100_b6_c7b_print_allowlist.rs`'s `STDOUT_RESIDUAL_D3` (30 `println!` sites plus
@@ -788,7 +790,7 @@ EnvFilter's own (wider) rule, also silences `restact.guest.audit.egress`/`restac
 (2026-09-23), `restact.guest.wasm` too — `wasm_exec.rs`'s own hook-failure/racing-write/atomic-
 commit-discard diagnostics, whose message can carry a caller- or guest-chosen concrete object path
 or an undeclared property name (fix round 1, m-4, review B6-c5.md), and, since B.6 cluster 7b
-(2026-09-24), `wasm_exec/lifecycle.rs`'s three route-echoing rehydration warnings and
+(2026-09-24), `wasm_exec/lifecycle.rs`'s four route-echoing rehydration warnings and
 `wasm_exec/data.rs`'s `store_error`/`scan_cap_hit` query diagnostics (whose `prefix` is a
 guest-chosen value on the verb-tier `object.query` capability) — and, since B.6 cluster 7a
 (2026-09-23), `restact.guest.boot` too (`bootstrap.rs`'s two example-verb bootstrap-failure warnings,
@@ -1183,7 +1185,14 @@ stored/deployment content verbatim.
   on a mismatch (guards against a raw byte, e.g. a backslash inside a special-scheme authority,
   silently shifting where the real host is). `redact_url_in` (the sibling for text that EMBEDS a
   URL, e.g. a `ureq` transport error) is unchanged by round 2 — it is, and always was, a purely
-  generic `://…@` scrub; it never parses with `url::Url` at all.
+  generic `://…@` scrub; it never parses with `url::Url` at all. **Two limits (fix round 3,
+  review-B6-c7b-sec.md R3-n1/R3-n3), the ruling's accepted cost, not a defect:** (a) step 2's test
+  cannot distinguish "the userinfo landed in the wrong span" from an ordinary URL that legitimately
+  carries a bare `@` outside the authority — `https://host/a@b`, `https://host/jwks?tenant=a@b`, and
+  `https://@host/jwks` all print as `<unparseable url>` too, mangling a value that held no
+  credential at all; the ruling prefers the placeholder over any risk of a leak. (b) `redact_url`
+  strips **userinfo only** — a credential an operator instead puts in the query string, e.g.
+  `?token=SENTPW`, is not this function's business and prints unchanged.
 - **F-2/m-1 (stored-content echo).** `FsStore::get_attrs`, `pg/store.rs`'s `get_attrs()`/`query()`/
   `registrations()`/`deployments()`/`deployment()`, and the OpenBao metadata/timestamp response
   parse each mapped a `serde_json` (or, for the timestamp, an RFC3339) parse/shape error through

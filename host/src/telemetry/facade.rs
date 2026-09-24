@@ -964,15 +964,18 @@ pub(crate) const TARGET_WASM: &str = "restact.wasm";
 /// proven live (the `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm` pin) — not merely
 /// caller-chosen, so "paths are host text" does not cover them.
 ///
-/// ADR-0100 B.6 cluster 7b adds five more sites, all guest/caller-chosen on
-/// the ROUTE or the verb-tier `object.query` PREFIX (rule 8): three
+/// ADR-0100 B.6 cluster 7b adds six more sites, all guest/caller-chosen on
+/// the ROUTE or the verb-tier `object.query` PREFIX (rule 8): four
 /// `wasm_exec/lifecycle.rs` rehydration warnings that echo a deployer-chosen
-/// route (`registry reload of '{route}'`, `skip '{route}'`, a missing or
-/// unreadable blob for `'{route}'`), and `wasm_exec/data.rs`'s two
+/// route (`registry reload of '{route}' failed to read store: {e}`, `skip
+/// '{route}': {e:?}`, `blob {sha256} missing for '{route}'`, `blob read
+/// failed for '{route}': {e}`), and `wasm_exec/data.rs`'s two
 /// `query_objects_capped` diagnostics, whose `prefix` is either `""` (the
-/// plain `GET /v1` listing) or a GUEST-chosen prefix from `obj.query`
-/// (`store_error`, ERROR — the store read itself failed, fail-closed;
-/// `scan_cap_hit`, WARN — a degraded short page, not a failure).
+/// plain `GET /v1` listing), a GUEST-chosen prefix from `obj.query`, or an
+/// embedder native verb's own prefix (`NativeCtx::query`, the public
+/// `query_objects`) (`store_error`, ERROR — the store read itself failed,
+/// fail-closed; `scan_cap_hit`, WARN — a degraded short page, not a
+/// failure).
 pub(crate) const TARGET_GUEST_WASM: &str = "restact.guest.wasm";
 /// ADR-0100 B.6 cluster 5: `guest_log.rs`'s drop marker (`emit_marker`) —
 /// ruled a HOST target, not a guest one: `route` is the host-minted
@@ -1004,7 +1007,9 @@ pub(crate) const TARGET_TELEMETRY: &str = "restact.telemetry";
 /// `RESTACT_ADMIN_CHECKPOINT`) — every interpolated value on these is
 /// OPERATOR-supplied env (the raw var value, or `env_key` itself, a
 /// hardcoded `"RESTACT_ADMIN_RESET"`/`"RESTACT_ADMIN_CHECKPOINT"`) or a
-/// host-computed number/constant, same as every other site on this target.
+/// host-computed number/constant/environment value — the general rule for
+/// this target; the one documented exception is bootstrap's
+/// `DisallowedImport` names, below.
 pub(crate) const TARGET_BOOT: &str = "restact.boot";
 /// ADR-0100 B.6 cluster 6: `lib.rs`'s process-lifecycle notices — today,
 /// only the shutdown-signal-received drain notice (`shutdown_signal`).
