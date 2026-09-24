@@ -257,6 +257,16 @@ fn has_json_message(stderr: &str, expected: &str) -> bool {
         .any(|v| v.get("message").and_then(|m| m.as_str()) == Some(expected))
 }
 
+/// Barrier twin of [`assert_json_line_masked`] -- masks each candidate
+/// line's `message` (via `mask_verb_line_col`, defined further below) before
+/// comparing, so [`HostProc::stderr_when`]'s wait condition matches exactly
+/// what the assertion reads.
+fn has_json_message_masked(stderr: &str, expected: &str) -> bool {
+    stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|v| {
+        v.get("message").and_then(|m| m.as_str()).map(mask_verb_line_col) == Some(expected.to_string())
+    })
+}
+
 struct HostProc {
     child: Child,
     base: String,
@@ -496,6 +506,84 @@ fn mask_audit_ts(line: &str) -> String {
         }
         _ => line.to_string(),
     }
+}
+
+/// Mask ONLY the digit runs of an interpreter-produced `at verb:<line>:<col>`
+/// suffix -- "mask digits only" (pin brief item 2), same discipline as
+/// [`mask_os_error_code`]. The QuickJS-family parser's reported column (and,
+/// in principle, line) is a property of the INTERPRETER BUILD, not of the
+/// behavior under test: two js_runner.wasm binaries built from different
+/// commits of `examples/js-runner` can report different columns for the
+/// byte-identical syntax error (observed live: a runner built from a sibling
+/// checkout reported `at verb:1:27`/`at verb:1:5` where this worktree's own
+/// build reports `at verb:1:9`/`at verb:1:1` for the same two fixtures).
+/// Everything else -- the `at verb:` prefix, the separating colon, the
+/// trailing newline, and every other byte on the line -- stays exact; only
+/// the two digit runs become `#`. An `at verb:` occurrence NOT immediately
+/// followed by `<digits>:<digits>` is left untouched rather than mis-masked,
+/// so a shape change (not just a digit change) still fails byte comparison.
+fn mask_verb_line_col(s: &str) -> String {
+    const NEEDLE: &str = "at verb:";
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(NEEDLE) {
+        out.push_str(&rest[..i]);
+        out.push_str(NEEDLE);
+        let after = &rest[i + NEEDLE.len()..];
+        let line_digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let masked = line_digits > 0 && after.as_bytes().get(line_digits) == Some(&b':');
+        if masked {
+            let after_colon = &after[line_digits + 1..];
+            let col_digits = after_colon.bytes().take_while(u8::is_ascii_digit).count();
+            if col_digits > 0 {
+                out.push_str("#:#");
+                rest = &after_colon[col_digits..];
+                continue;
+            }
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// JSON twin of [`assert_json_line`] for a `message` carrying an
+/// interpreter-produced `at verb:<line>:<col>` suffix: masks that suffix
+/// (via [`mask_verb_line_col`]) in each candidate line's `message` field
+/// before comparing to `expected_message`, which must itself already carry
+/// the masked `at verb:#:#` placeholder. This is a presence control, not
+/// just a convenience: masking normalizes ONLY an exact `at verb:<digits>:
+/// <digits>` shape, so a line whose `at verb:` suffix is missing, malformed,
+/// or whose message text differs anywhere else never masks down to
+/// `expected_message` and the search below finds nothing -- the same
+/// failure a byte-for-byte pin would give.
+fn assert_json_line_masked(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
+    assert!(
+        expected_message.contains("at verb:#:#"),
+        "test bug: expected_message passed to assert_json_line_masked must carry the masked \
+         at verb:#:# placeholder, got {expected_message:?}"
+    );
+    let mut found = None;
+    for line in stderr.lines() {
+        if line.starts_with("telemetry: off") || line.starts_with("warning: could not bootstrap demo") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("message").and_then(|m| m.as_str()).map(mask_verb_line_col) == Some(expected_message.to_string()) {
+            found = Some(v);
+            break;
+        }
+    }
+    let v = found.unwrap_or_else(|| {
+        panic!(
+            "RESTACT_LOG_FORMAT=json: no JSON line had a (line/column-masked) message == \
+             {expected_message:?}; full stderr:\n{stderr}"
+        )
+    });
+    assert_eq!(v["target"], expected_target, "wrong target for {expected_message:?}: {v}");
+    assert_eq!(v["level"], expected_level, "wrong level for {expected_message:?}: {v}");
 }
 
 fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
@@ -1791,13 +1879,14 @@ fn b6c7a_js_example_bootstrap_failure_carries_the_js_interpreters_own_error_text
         ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
     ]);
-    let expected_block =
-        "warning: could not bootstrap JS example 'hello:greet': invalid source: Error: expecting ';'\n    at verb:1:9\n";
-    let stderr = host.stderr_when(|s| s.contains(expected_block));
+    let expected_block = "warning: could not bootstrap JS example 'hello:greet': invalid source: \
+                           Error: expecting ';'\n    at verb:#:#\n";
+    let stderr = host.stderr_when(|s| mask_verb_line_col(s).contains(expected_block));
+    let masked_stderr = mask_verb_line_col(&stderr);
     assert!(
-        stderr.contains(expected_block),
-        "expected the byte-identical (guest-interpreter-produced) block {expected_block:?}; full \
-         stderr:\n{stderr}"
+        masked_stderr.contains(expected_block),
+        "expected the byte-identical (guest-interpreter-produced, line/column masked) block \
+         {expected_block:?}; masked stderr:\n{masked_stderr}\nraw stderr:\n{stderr}"
     );
 }
 
@@ -1829,10 +1918,10 @@ fn b6c7a_json_format_js_example_bootstrap_failure_is_a_warn_event_on_restact_gue
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let expected =
-        "warning: could not bootstrap JS example 'hello:greet': invalid source: Error: expecting ';'\n    at verb:1:9\n";
-    let stderr = host.stderr_when(|s| has_json_message(s, expected));
-    assert_json_line(&stderr, expected, "restact.guest.boot", "WARN");
+    let expected = "warning: could not bootstrap JS example 'hello:greet': invalid source: Error: \
+                     expecting ';'\n    at verb:#:#\n";
+    let stderr = host.stderr_when(|s| has_json_message_masked(s, expected));
+    assert_json_line_masked(&stderr, expected, "restact.guest.boot", "WARN");
 }
 
 /// m-1 item 3's rule-8 sentinel twin: a `hello.js` whose SOURCE itself
@@ -1928,12 +2017,13 @@ fn b6c7a_python_example_bootstrap_failure_carries_the_js_interpreters_own_error_
         ("RESTACT_PY_RUNNER_WASM", runner.to_str().expect("utf8 path")),
     ]);
     let expected_block = "warning: could not bootstrap Python example 'hello-py:greet': invalid \
-                           source: Error: expecting ';'\n    at verb:1:1\n";
-    let stderr = host.stderr_when(|s| s.contains(expected_block));
+                           source: Error: expecting ';'\n    at verb:#:#\n";
+    let stderr = host.stderr_when(|s| mask_verb_line_col(s).contains(expected_block));
+    let masked_stderr = mask_verb_line_col(&stderr);
     assert!(
-        stderr.contains(expected_block),
-        "expected the byte-identical (guest-interpreter-produced) block {expected_block:?}; full \
-         stderr:\n{stderr}"
+        masked_stderr.contains(expected_block),
+        "expected the byte-identical (guest-interpreter-produced, line/column masked) block \
+         {expected_block:?}; masked stderr:\n{masked_stderr}\nraw stderr:\n{stderr}"
     );
 }
 
@@ -1961,9 +2051,9 @@ fn b6c7a_json_format_python_example_bootstrap_failure_is_a_warn_event_on_restact
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
     let expected = "warning: could not bootstrap Python example 'hello-py:greet': invalid source: \
-                     Error: expecting ';'\n    at verb:1:1\n";
-    let stderr = host.stderr_when(|s| has_json_message(s, expected));
-    assert_json_line(&stderr, expected, "restact.guest.boot", "WARN");
+                     Error: expecting ';'\n    at verb:#:#\n";
+    let stderr = host.stderr_when(|s| has_json_message_masked(s, expected));
+    assert_json_line_masked(&stderr, expected, "restact.guest.boot", "WARN");
 }
 
 /// The docs:renderHTML sibling of the registration-failure pin above --
