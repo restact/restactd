@@ -1591,6 +1591,85 @@ fn sec_p3_jwks_parse_error_never_quotes_a_body_value() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
+// B-1 -- the OIDC/JWKS success banner (review-B6-c7b.md B-1, `lib.rs:1110-
+// 1114`, stdout): printed the configured issuer and JWKS URL VERBATIM,
+// userinfo included, on every successful OIDC boot -- no request, no
+// rejection needed; the banner fires as soon as config validation passes.
+// Live proof (review-B6-c7b.md): `RESTACT_OIDC_JWKS_URL=http://c7buser:
+// C7BREV-SENTINEL-PW@127.0.0.1:1/jwks` printed the password on stdout.
+// ═════════════════════════════════════════════════════════════════════════
+
+const OIDC_BANNER: &str = "auth: OIDC/JWKS verification enabled (issuer '";
+
+fn oidc_boot_stdout(issuer: &str, jwks_url: &str) -> String {
+    let host = HostProc::start(&[
+        ("RESTACT_OIDC_ISSUER", issuer),
+        ("RESTACT_OIDC_AUDIENCE", "c7s-aud"),
+        ("RESTACT_OIDC_JWKS_URL", jwks_url),
+    ]);
+    host.stdout_when(|s| s.contains(OIDC_BANNER))
+}
+
+#[test]
+fn sec_b1_oidc_banner_jwks_url_never_carries_the_userinfo_password() {
+    let stdout = oidc_boot_stdout(
+        "https://issuer.c7s.example",
+        "http://c7suser:SENTINELPW@127.0.0.1:1/jwks",
+    );
+    let line = assert_absent_with_presence(&stdout, "SENTINELPW", OIDC_BANNER, false);
+    assert!(
+        line.contains("127.0.0.1:1/jwks"),
+        "(c) host and path stay: {line:?}"
+    );
+    assert!(
+        !line.contains("c7suser"),
+        "the whole userinfo is stripped, the user too: {line:?}"
+    );
+}
+
+#[test]
+fn sec_b1_oidc_banner_issuer_never_carries_the_userinfo_password() {
+    let stdout = oidc_boot_stdout(
+        "https://c7suser:SENTINELPW@issuer.c7s.example",
+        "http://127.0.0.1:1/jwks",
+    );
+    let line = assert_absent_with_presence(&stdout, "SENTINELPW", OIDC_BANNER, false);
+    assert!(
+        line.contains("issuer.c7s.example"),
+        "(c) the issuer host stays: {line:?}"
+    );
+    assert!(
+        !line.contains("c7suser"),
+        "the whole userinfo is stripped, the user too: {line:?}"
+    );
+}
+
+/// The narrower-fix variant: a user-only userinfo (no `:password`) on the
+/// JWKS URL -- a fix that only strips after a `:` stays RED.
+#[test]
+fn sec_b1_oidc_banner_jwks_url_user_only_userinfo_never_reaches_stdout() {
+    let stdout = oidc_boot_stdout(
+        "https://issuer.c7s.example",
+        "http://SENTINELUSER@127.0.0.1:1/jwks",
+    );
+    assert_absent_with_presence(&stdout, "SENTINELUSER", OIDC_BANNER, false);
+}
+
+/// Presence control, GREEN both before and after: no userinfo anywhere ->
+/// today's bytes, byte for byte (the default header, `authorization`,
+/// included).
+#[test]
+fn sec_b1_oidc_banner_without_userinfo_byte_identical() {
+    let stdout = oidc_boot_stdout("https://issuer.c7s.example", "http://127.0.0.1:1/jwks");
+    let expected = "auth: OIDC/JWKS verification enabled (issuer 'https://issuer.c7s.example', \
+                     aud 'c7s-aud', header 'authorization', jwks 'http://127.0.0.1:1/jwks')";
+    assert!(
+        has_line(&stdout, expected),
+        "expected {expected:?}; full stdout:\n{stdout}"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
 // P-4 -- OpenBao (`--features openbao`): URL userinfo and error bodies
 // ═════════════════════════════════════════════════════════════════════════
 

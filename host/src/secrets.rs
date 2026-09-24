@@ -492,6 +492,10 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
             std::process::exit(1);
         }
         Selection::FatalUnknownScheme(u) => {
+            // ADR-0100 ruling 9 (2026-09-24, P-4): defence in depth — an
+            // operator-chosen `RESTACT_SECRETS_URL` can carry a userinfo even
+            // on a scheme this host doesn't recognize.
+            let u = crate::telemetry::redact_url(&u);
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_SECRETS,
                 "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)"
@@ -523,6 +527,11 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
     let backend =
         crate::secrets_openbao::OpenBaoSecretsBackend::open(&url, &token_file).unwrap_or_else(
             |e| {
+                // ADR-0100 ruling 9 (2026-09-24, P-4): `url` may carry a
+                // `user:password@` userinfo; `e` itself is `parse_openbao_url`'s
+                // own error (already redacted at its source) once that fix
+                // lands. Redact this line's own copy of `url` too.
+                let url = crate::telemetry::redact_url(&url);
                 tracing::error!(
                     target: crate::telemetry::facade::TARGET_SECRETS,
                     "fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"
@@ -537,6 +546,11 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
         );
         std::process::exit(1);
     }
+    // ADR-0100 ruling 9 (2026-09-24, P-4/B-1-style stdout fix): shadow with the
+    // redacted form so this boot banner's userinfo never reaches stdout, while
+    // keeping the named-capture format string's literal source text (and this
+    // site's `STDOUT_RESIDUAL_D3` allowlist fragment) unchanged.
+    let url = crate::telemetry::redact_url(&url);
     println!("secrets: openbao backend at {url} (ADR-0087)");
     Some(Arc::new(backend))
 }

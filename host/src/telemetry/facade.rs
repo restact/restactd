@@ -930,7 +930,17 @@ pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
 /// exists) — every interpolated value on these is host/store-layer error
 /// text, a `&'static str` store label, or a host-computed count, never a
 /// caller/guest byte — and `wasm_exec/native.rs`'s `NativeCtx::block_on`
-/// async-context refusal (fully static text).
+/// async-context refusal (fully static text). ADR-0100 ruling 9 (2026-09-24,
+/// m-1, review-B6-c7b.md): this "never a caller/guest byte" claim was FALSE
+/// for the registry-reconcile store-error warnings until this fix —
+/// `pg/store.rs`'s `deployments()`/`deployment()` passed a `serde_json`
+/// `Category::Data` error through verbatim, and that error's `Display`
+/// quotes the offending DEPLOYER-chosen scalar (`route`, `owner`, a policy
+/// subject, an `allowed_calls`/`imports` entry) from the malformed
+/// deployment record. `pg/store.rs::map_deployment_row_err` now replaces a
+/// `Category::Data` error with a fixed, position-only message before it
+/// reaches this target, matching F-2/`secrets.rs::read_map`'s S-1 shape —
+/// `Category::Syntax`/`Category::Eof` never quoted input and are unchanged.
 pub(crate) const TARGET_WASM: &str = "restact.wasm";
 /// ADR-0100 B.6 cluster 5, rule 8 (fix round 1, review B6-c5.md's B-1):
 /// every `wasm_exec.rs` diagnostic whose message can carry a byte the

@@ -143,7 +143,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/egress.rs", r#""mediated egress: on for {} destination(s), connectors under '{}'{} (ADR-0094)""#, "D3 residual: egress posture"),
     // -- secrets.rs (2) --
     ("src/secrets.rs", r#""secrets: file backend at {path} (ADR-0087)""#, "D3 residual: secrets backend posture (file)"),
-    ("src/secrets.rs", r#""secrets: openbao backend at {url} (ADR-0087)""#, "D3 residual: secrets backend posture (openbao; echoes the raw URL, review-B6-c7a.md R2-n4)"),
+    ("src/secrets.rs", r#""secrets: openbao backend at {url} (ADR-0087)""#, "D3 residual: secrets backend posture (openbao; ADR-0100 ruling 9/P-4, 2026-09-24: `url` is now the userinfo-redacted form, shadowed just above this call — no longer the raw URL review-B6-c7a.md R2-n4 flagged)"),
     // -- lib.rs (20 println! + the worker response writer) --
     ("src/lib.rs", r#""store: postgresql (durable, active-active capable; ADR-0050)""#, "D3 residual: store posture (pg)"),
     ("src/lib.rs", r#""store: filesystem (durable) at {dir}""#, "D3 residual: store posture (fs)"),
@@ -151,7 +151,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/lib.rs", r#""isolation: per-request worker process (ADR-0019){}""#, "D3 residual: isolation posture"),
     ("src/lib.rs", r#""auth: {}""#, "D3 residual: auth posture"),
     ("src/lib.rs", r#""auth: trusted identity header '{h}' enabled (Phase 1, no signature — "#, "D3 residual: trusted-header auth notice (a `\\`-continued literal; this fragment is its first source line)"),
-    ("src/lib.rs", r#""auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}')""#, "D3 residual: OIDC auth posture"),
+    ("src/lib.rs", r#""auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}')""#, "D3 residual: OIDC auth posture (ADR-0100 ruling 9/B-1, 2026-09-24: `issuer` and `jwks` are now redact_url()'d at the call site — this banner printed a userinfo-bearing JWKS URL and issuer verbatim on every successful OIDC boot until this fix, review-B6-c7b.md B-1)"),
     ("src/lib.rs", r#""mcp facet: {} (ADR-0093; set RESTACT_MCP=1 to enable)""#, "D3 residual: MCP facet posture"),
     ("src/lib.rs", r#""object binding: {} (ADR-0030)""#, "D3 residual: object-binding posture"),
     ("src/lib.rs", r#""accessor dispatch: {} (ADR-0031)""#, "D3 residual: accessor-dispatch posture"),

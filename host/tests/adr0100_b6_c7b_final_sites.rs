@@ -73,10 +73,10 @@
 //! | Site | Level | Target | Pre-init | Rule-8 trace | Why |
 //! |---|---|---|---|---|---|
 //! | `lifecycle.rs:96` `"warning: pooling allocator unavailable ({e}); using on-demand"` | WARN | `TARGET_WASM` | NO | `{e}` is `wasmtime::Engine::new`'s own error text over the host's pool config, whose only variable input is the OPERATOR's `RESTACT_MAX_VERB_MEMORY_MB` (live: `maximum memory size of 0x5f5e10000000 bytes exceeds the configured memory reservation of 0x100000000 bytes`) -- host. | Degraded (falls back to on-demand), not a failure. **Worker-reachable** (every worker builds its own engine). |
-//! | `lifecycle.rs:205` `"warning: could not read deployments from store: {e}"` | WARN | `TARGET_WASM` | NO | `{e}` is `Store::deployments()`'s error: `FsStore`/`MemStore` read an in-memory manifest and never fail; only the PG backend can (`sqlx` text) -- host. | Lost work: the verb index starts empty. Worker-reachable. |
+//! | `lifecycle.rs:205` `"warning: could not read deployments from store: {e}"` | WARN | `TARGET_WASM` | NO | `{e}` is `Store::deployments()`'s error: `FsStore`/`MemStore` read an in-memory manifest and never fail; only the PG backend can. **Corrected 2026-09-24 (ruling 9, m-1, review-B6-c7b.md):** this row previously said "(`sqlx` text)" as if that were the only shape -- FALSE. `pg/store.rs::deployments()` also surfaces a `serde_json` error over each row's stored JSON; a `Category::Data` mismatch Displayed the offending DEPLOYER-chosen scalar (`route`, `owner`, a policy subject, an `allowed_calls`/`imports` entry) verbatim -- a live leak on this HOST target. Fixed by `pg/store.rs::map_deployment_row_err` (the F-2/`secrets.rs::read_map` S-1 shape): a `Category::Data` error is now a fixed position-only message; `sqlx` text and `Category::Syntax`/`Eof` text are unchanged (neither ever quoted input). -- host (now, in every case). | Lost work: the verb index starts empty. Worker-reachable. |
 //! | `lifecycle.rs:212` `"restored {loaded} verb(s) from {}"` (arg `self.store.label()`) | INFO | `TARGET_WASM` | NO | `{loaded}` a count; `label()` a `&'static str` (`"filesystem (durable)"`, …) -- host. | A success notice ("everything else"). **Worker-reachable -- fires on EVERY worker spawn once a verb exists** (the rule-6 pin below). |
 //! | `lifecycle.rs:230` `"warning: registry reload of '{route}' failed to read store: {e}"` | WARN | `TARGET_GUEST_WASM` | NO | `{route}` is a PEER's `pg_notify` payload = the route a DEPLOYER chose on `POST /v1/modules` -> caller-chosen (rule 8); `{e}` `sqlx` text. | Lost work (the route stays stale). postgres listener only. |
-//! | `lifecycle.rs:256` `"warning: registry reconcile failed to read store: {e}"` | WARN | `TARGET_WASM` | NO | `{e}` `sqlx` text only -- host. | Lost work. postgres listener only. |
+//! | `lifecycle.rs:256` `"warning: registry reconcile failed to read store: {e}"` | WARN | `TARGET_WASM` | NO | **Corrected 2026-09-24 (ruling 9, m-1, review-B6-c7b.md):** this row previously said "`{e}` `sqlx` text only" -- FALSE, same defect as `:205` above: `pg/store.rs::deployment()` also surfaces a `serde_json` `Category::Data` error that Displayed a deployer-chosen record scalar verbatim. Fixed by the same `pg/store.rs::map_deployment_row_err` mapping. `{e}` is now always `sqlx` text or a fixed position-only/`Category::Syntax`/`Eof` message -- host. | Lost work. postgres listener only. |
 //! | `lifecycle.rs:283` `"warning: skip '{}': {e:?}"` (arg `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen (rule 8); `{e:?}` is `index_record`'s `DeployError` Debug -- the fixed retired-core-module text, or `compile_code`'s wasmtime/`DisallowedImport(name)` text (a component author's own import name, review-B6-c7a.md m-6). | Lost work (verb not indexed). Worker-reachable. |
 //! | `lifecycle.rs:288` `"warning: blob {} missing for '{}'"` (args `rec.sha256, rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.sha256` host-computed hex; `rec.route` deployer-chosen (rule 8). | Lost work. Worker-reachable. |
 //! | `lifecycle.rs:292` `"warning: blob read failed for '{}': {e}"` (arg `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen; `{e}` is `FsStore::get_blob`'s `io::Error` -- the content-address message (two host-computed hexes) or a filesystem error naming the blob's own path. | Lost work. Worker-reachable. |
@@ -131,7 +131,11 @@
 //! line 1 column 6`). Reaching it needs on-disk corruption (the host only
 //! writes valid state), and the guest target keeps it off exporters, but
 //! stderr would carry it. The S-1 shape (review-B6-c7a.md), much lower
-//! stakes: object data, not secrets.
+//! stakes: object data, not secrets. **FIXED 2026-09-24 (ruling 9):**
+//! `FsStore::get_attrs` now maps a `Category::Data` error to a fixed
+//! position-only message (`secrets.rs::read_map`'s S-1 shape); `Category::
+//! Syntax`/`Eof` keep serde's own text (`adr0100_b6_sec_log_hygiene.rs`'s
+//! `sec_f2_*` pins).
 //!
 //! ## Drive-ability
 //!

@@ -106,7 +106,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             .set("X-Vault-Token", self.token.as_str())
             .set("Content-Type", "application/json")
             .send_bytes(&body_json)
-            .map_err(map_ureq_err);
+            .map_err(|e| map_ureq_err(e, &self.base_url));
         body_json.zeroize();
         result?;
         // The write response echoes only {"data":{"version":N,...}} — re-read the
@@ -129,7 +129,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         {
             Ok(r) => r,
             Err(ureq::Error::Status(404, _)) => return Ok(None),
-            Err(e) => return Err(map_ureq_err(e)),
+            Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
         let body = Self::read_body(resp)?;
         let parsed: KvMetadataResponse = serde_json::from_str(&body).map_err(io::Error::other)?;
@@ -173,7 +173,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         {
             Ok(_) => Ok(()),
             Err(ureq::Error::Status(404, _)) => Ok(()),
-            Err(e) => Err(map_ureq_err(e)),
+            Err(e) => Err(map_ureq_err(e, &self.base_url)),
         }
     }
 
@@ -186,7 +186,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         {
             Ok(r) => r,
             Err(ureq::Error::Status(404, _)) => return Ok(None),
-            Err(e) => return Err(map_ureq_err(e)),
+            Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
         let body = Self::read_body(resp)?;
         let parsed: KvDataReadResponse = serde_json::from_str(&body).map_err(io::Error::other)?;
@@ -224,7 +224,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             .get(&format!("{}/v1/auth/token/lookup-self", self.base_url))
             .set("X-Vault-Token", self.token.as_str())
             .call()
-            .map_err(map_ureq_err)?;
+            .map_err(|e| map_ureq_err(e, &self.base_url))?;
         Ok(())
     }
 
@@ -243,6 +243,14 @@ impl SecretsBackend for OpenBaoSecretsBackend {
 /// a distinct thing entirely — the mediated object-path pattern (D4, tranche c) —
 /// and is not consulted here.
 fn parse_openbao_url(url: &str) -> io::Result<(String, String)> {
+    // ADR-0100 ruling 9 (2026-09-24, P-4): every error path below quotes the
+    // operator's URL back at them; `redacted` is a display-only copy so a
+    // `RESTACT_SECRETS_URL` with an embedded `user:password@` never reaches
+    // an error message (and, transitively, `open_openbao_backend`'s "cannot
+    // open" fatal line in `secrets.rs`, which quotes `e`'s `Display`). The
+    // real `url` is left untouched for the actual scheme/host/mount split —
+    // this is a logging fix, not a change to what gets parsed or connected.
+    let redacted = crate::telemetry::redact_url(url);
     let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
         ("https://", r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -250,14 +258,14 @@ fn parse_openbao_url(url: &str) -> io::Result<(String, String)> {
     } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("RESTACT_SECRETS_URL='{url}' has an unrecognized scheme (expected http:// or https://)"),
+            format!("RESTACT_SECRETS_URL='{redacted}' has an unrecognized scheme (expected http:// or https://)"),
         ));
     };
     let slash = rest.find('/').ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "RESTACT_SECRETS_URL='{url}' must include the KV v2 mount path after the \
+                "RESTACT_SECRETS_URL='{redacted}' must include the KV v2 mount path after the \
                  host, e.g. https://vault.internal:8200/secret (ADR-0087 D2)"
             ),
         )
@@ -268,7 +276,7 @@ fn parse_openbao_url(url: &str) -> io::Result<(String, String)> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "RESTACT_SECRETS_URL='{url}' must include both a host and the KV v2 mount \
+                "RESTACT_SECRETS_URL='{redacted}' must include both a host and the KV v2 mount \
                  path, e.g. https://vault.internal:8200/secret (ADR-0087 D2)"
             ),
         ));
@@ -302,14 +310,39 @@ fn read_token_file(path: &str) -> io::Result<Zeroizing<String>> {
     Ok(token)
 }
 
-fn map_ureq_err(e: ureq::Error) -> io::Error {
+/// Map a `ureq` error from a live OpenBao call to an `io::Error` fit to reach
+/// stderr AND, via `InvokeError::Unavailable`, an HTTP 503 `detail` seen by
+/// any caller. ADR-0100 ruling 9 (2026-09-24, P-4):
+/// - a `Status` error's response BODY is operator/OpenBao-controlled content
+///   (e.g. a policy-engine error naming an internal path) that this adapter
+///   has no business echoing to an arbitrary invoker; replaced with the HTTP
+///   status code plus a short FIXED class, never the body text itself.
+/// - a `Transport` error's `Display` reproduces the exact request URL it was
+///   given, verbatim -- `base_url` is `self.base_url`, so any userinfo it
+///   carries is scrubbed the same way `redact_url_in` scrubs a JWKS fetch
+///   error in `oidc.rs`.
+fn map_ureq_err(e: ureq::Error, base_url: &str) -> io::Error {
     match e {
-        ureq::Error::Status(code, resp) => {
-            let body = resp.into_string().unwrap_or_default();
-            let truncated: String = body.chars().take(500).collect();
-            io::Error::other(format!("openbao: HTTP {code}: {truncated}"))
-        }
-        ureq::Error::Transport(t) => io::Error::other(format!("openbao: {t}")),
+        ureq::Error::Status(code, _resp) => io::Error::other(format!(
+            "openbao: status={code} ({})",
+            openbao_status_class(code)
+        )),
+        ureq::Error::Transport(t) => io::Error::other(format!(
+            "openbao: {}",
+            crate::telemetry::redact_url_in(&t.to_string(), base_url)
+        )),
+    }
+}
+
+/// A short, fixed class name for an OpenBao HTTP status — never the response
+/// body, which may quote policy paths or other operator-controlled content.
+fn openbao_status_class(code: u16) -> &'static str {
+    match code {
+        403 => "permission denied",
+        404 => "not found",
+        503 => "sealed",
+        500..=599 => "server error",
+        _ => "request denied",
     }
 }
 

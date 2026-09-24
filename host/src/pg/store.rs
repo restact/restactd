@@ -18,6 +18,30 @@ use crate::store::{
 
 use super::{to_io, PgBackend};
 
+/// ADR-0100 ruling 9 (2026-09-24, m-1/review-B6-c7b.md): `deployments()`/
+/// `deployment()` deserialize a stored `jsonb` row via `serde_json::from_value`.
+/// A `Category::Data` error (`invalid type`/`invalid value`/`missing field`)
+/// Displays the offending scalar VERBATIM -- reachable via row corruption or the
+/// schema drift a rolling upgrade produces (a newer node widens a `String`
+/// field, an older node reads the row) -- and the record's strings are all
+/// DEPLOYER-chosen: `route`, `owner`, the policy subjects, `allowed_calls`,
+/// `imports`. That error reaches `restact.wasm`, a HOST target the exporter
+/// does not exclude (`facade.rs`'s `TARGET_WASM` doc). `from_value` has no
+/// line/column (it parses an already-decoded `Value`, not raw bytes), so the
+/// substitute names no position, only the shape -- mirroring `secrets.rs`'s
+/// `FileSecretsBackend::read_map` S-1 pattern. Every OTHER category (there are
+/// none reachable from `from_value` today, but this stays defensive) keeps
+/// `to_io`'s ordinary `Display` -- this substitution is for `Category::Data`
+/// only, and never touches an actual `sqlx` query-execution error (the
+/// `.map_err(to_io)` calls around the `SELECT`s above are untouched).
+fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
+    if e.classify() == serde_json::error::Category::Data {
+        io::Error::other("invalid deployments record (schema mismatch)")
+    } else {
+        to_io(e)
+    }
+}
+
 /// Escape LIKE metacharacters (`\`, `%`, `_`) in a path prefix and append `%`, so a
 /// `Query.prefix` is matched as a literal prefix (Postgres' default `\` escape).
 fn like_prefix(prefix: &str) -> String {
@@ -123,7 +147,7 @@ impl Store for PgStore {
                     .map_err(to_io)?;
             let mut out = Vec::with_capacity(rows.len());
             for v in rows {
-                out.push(serde_json::from_value(v).map_err(to_io)?);
+                out.push(serde_json::from_value(v).map_err(map_deployment_row_err)?);
             }
             Ok(out)
         })
@@ -142,7 +166,7 @@ impl Store for PgStore {
                     .await
                     .map_err(to_io)?;
             match row {
-                Some(v) => Ok(Some(serde_json::from_value(v).map_err(to_io)?)),
+                Some(v) => Ok(Some(serde_json::from_value(v).map_err(map_deployment_row_err)?)),
                 None => Ok(None),
             }
         })
@@ -459,5 +483,42 @@ impl Store for PgStore {
         // checkpoint does not apply, so discovery must NOT advertise `admin-checkpoint`
         // on this backend (else the endpoint would 500 on a token a client trusted).
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_deployment_row_err;
+
+    /// ADR-0100 ruling 9 (2026-09-24, m-1/review-B6-c7b.md): a `Category::Data`
+    /// error never echoes the offending scalar. Exercised directly against the
+    /// mapping function -- `serde_json`'s error classification doesn't depend
+    /// on a live PostgreSQL connection, so a PG-gated live pin would prove no
+    /// more than this unit test does (the review's own offered alternative).
+    #[test]
+    fn map_deployment_row_err_never_echoes_a_category_data_scalar() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Probe {
+            #[allow(dead_code)]
+            n: u64,
+        }
+        let v = serde_json::json!({"n": "SENTINEL-DEPLOY-ROUTE"});
+        let e = serde_json::from_value::<Probe>(v).expect_err("wrong type must fail to parse");
+        assert_eq!(e.classify(), serde_json::error::Category::Data);
+        let io_err = map_deployment_row_err(e);
+        let text = io_err.to_string();
+        assert!(!text.contains("SENTINEL-DEPLOY-ROUTE"), "{text:?}");
+        assert_eq!(text, "invalid deployments record (schema mismatch)");
+    }
+
+    /// A category this mapping does NOT special-case stays on `to_io`'s
+    /// ordinary `Display` (defensive -- `from_value` never actually produces
+    /// Syntax/Eof, since it parses an already-decoded `Value`, not raw bytes).
+    #[test]
+    fn map_deployment_row_err_keeps_non_data_categories_as_is() {
+        let e = serde_json::from_str::<serde_json::Value>("").expect_err("empty input");
+        assert_eq!(e.classify(), serde_json::error::Category::Eof);
+        let io_err = map_deployment_row_err(e);
+        assert!(io_err.to_string().contains("EOF"), "{io_err}");
     }
 }

@@ -18,6 +18,64 @@ use tracing::field::{Field, Visit};
 /// ADR-0100 D4 — the attribute facade: the ONE place a `restact.`-prefixed
 /// or semconv attribute key is minted. See `facade.rs`'s own header comment.
 pub(crate) mod facade;
+
+/// ADR-0100 ruling 9 (2026-09-24, security round, P-3/P-4/B-1): the ONE place
+/// an operator-configured URL's userinfo is stripped before it can reach a log
+/// line, a boot banner, or an HTTP `detail`. `RESTACT_OIDC_JWKS_URL`,
+/// `RESTACT_OIDC_ISSUER` and `RESTACT_SECRETS_URL` may all carry
+/// `user[:password]@` (a bearer credential riding as HTTP Basic auth, or a
+/// bare token spelled as the username) -- every site that ever echoed one of
+/// these verbatim now routes through here.
+///
+/// The scheme, host, port, path, query and fragment are UNCHANGED; only the
+/// authority's `user[:password]@` prefix is removed. A URL with no userinfo
+/// returns `Cow::Borrowed` unchanged, so every existing byte-identical
+/// presence control (a URL with no userinfo) holds without a special case.
+pub(crate) fn redact_url(s: &str) -> std::borrow::Cow<'_, str> {
+    let prefix = userinfo_prefix(s);
+    if prefix.is_empty() {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.replacen(prefix, "", 1))
+    }
+}
+
+/// The sibling of [`redact_url`] for text that EMBEDS a URL rather than
+/// being one -- `ureq`'s `Display` for a transport/status error reproduces
+/// the exact request URL it was given, verbatim, anywhere in its message.
+/// `raw_url` is the caller's own known, unredacted URL (the one actually
+/// used for the request); every literal occurrence of ITS userinfo prefix
+/// inside `text` is stripped. A `raw_url` with no userinfo leaves `text`
+/// untouched (`Cow::Borrowed`).
+pub(crate) fn redact_url_in<'a>(text: &'a str, raw_url: &str) -> std::borrow::Cow<'a, str> {
+    let prefix = userinfo_prefix(raw_url);
+    if prefix.is_empty() || !text.contains(prefix) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.replace(prefix, ""))
+    }
+}
+
+/// The exact `user[:password]@` (or bare `user@`) substring `url` carries
+/// immediately after its `scheme://`, INCLUDING the trailing `@` -- empty
+/// when `url` has no `://` or no userinfo. The LAST `@` before the next
+/// `/`/`?`/`#` (or the URL's end) is the authority/userinfo boundary, so a
+/// password that itself contains `@` is still handled correctly.
+fn userinfo_prefix(url: &str) -> &str {
+    let Some(scheme_end) = url.find("://") else {
+        return "";
+    };
+    let authority_start = scheme_end + 3;
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| authority_start + i);
+    let authority = &url[authority_start..authority_end];
+    match authority.rfind('@') {
+        Some(at) => &authority[..=at],
+        None => "",
+    }
+}
+
 use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
@@ -965,5 +1023,55 @@ mod tests {
              \"restact.\" prefix match should pass, and restact_host=info does not cover it \
              either (it starts with \"restact_host\", not \"restact_other\"): {text:?}"
         );
+    }
+
+    // ── ADR-0100 ruling 9 (2026-09-24): redact_url / redact_url_in ─────────
+
+    #[test]
+    fn redact_url_strips_user_and_password() {
+        assert_eq!(
+            redact_url("https://u:p@host.example:8443/a/b?q=1#f"),
+            "https://host.example:8443/a/b?q=1#f"
+        );
+    }
+
+    #[test]
+    fn redact_url_strips_a_user_only_userinfo() {
+        assert_eq!(redact_url("http://tok@127.0.0.1/x"), "http://127.0.0.1/x");
+    }
+
+    #[test]
+    fn redact_url_is_a_no_op_and_borrowed_with_no_userinfo() {
+        let url = "https://host.example/keys/jwks";
+        assert!(matches!(redact_url(url), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(redact_url(url), url);
+    }
+
+    #[test]
+    fn redact_url_handles_a_password_containing_at() {
+        // The LAST `@` before the path is the authority boundary.
+        assert_eq!(
+            redact_url("https://u:p@ss@host.example/x"),
+            "https://host.example/x"
+        );
+    }
+
+    #[test]
+    fn redact_url_in_strips_every_occurrence_of_the_known_urls_userinfo() {
+        let raw = "http://u:SENTINEL@127.0.0.1:1/secret";
+        let text = format!("fetch: {raw}: connection refused (retried {raw})");
+        let out = redact_url_in(&text, raw);
+        assert!(!out.contains("SENTINEL"), "{out:?}");
+        assert!(out.contains("127.0.0.1:1/secret"), "{out:?}");
+    }
+
+    #[test]
+    fn redact_url_in_is_a_no_op_and_borrowed_when_the_known_url_has_no_userinfo() {
+        let raw = "http://127.0.0.1:1/secret";
+        let text = format!("fetch: {raw}: connection refused");
+        assert!(matches!(
+            redact_url_in(&text, raw),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }
