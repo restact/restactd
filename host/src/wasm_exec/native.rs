@@ -218,7 +218,10 @@ impl NativeCtx {
 /// guard never fires in correct use.
 pub(crate) fn run_off_reactor<F: std::future::Future>(fut: F) -> Option<F::Output> {
     if tokio::runtime::Handle::try_current().is_ok() {
-        eprintln!("restact: NativeCtx::block_on called from an async context; refusing (would panic)");
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_WASM,
+            "restact: NativeCtx::block_on called from an async context; refusing (would panic)"
+        );
         return None;
     }
     tokio::runtime::Builder::new_current_thread()

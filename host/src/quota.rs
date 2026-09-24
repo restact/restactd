@@ -183,14 +183,19 @@ impl Quotas {
     /// worker, which would duplicate it per invocation).
     pub fn log_config(&self) {
         if let Err(raw) = window_secs_from_env() {
-            eprintln!(
-                "warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of \
-                 seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"
+            // Flattened onto one line (ADR-0100 B.6 site_pin.rs's raw-source
+            // layout constraint) — the runtime bytes are unchanged, since a
+            // `\`+newline continuation elides to the same string at compile
+            // time as the equivalent single-line literal.
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"
             );
         }
         if self.enabled() || self.max_storage.is_some() {
             let show = |v: Option<u64>| v.map_or("off".to_string(), |n| n.to_string());
-            eprintln!(
+            tracing::info!(
+                target: crate::telemetry::facade::TARGET_BOOT,
                 "quota: fuel={} calls={} storage_bytes={} window={}",
                 show(self.max_fuel),
                 show(self.max_calls),

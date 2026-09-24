@@ -434,14 +434,28 @@ review B6-c34.md — fix round 1 conflated these two facts as one mechanism). So
 (`egress-audit:`/`llm-audit:` and, since B.6 cluster 7a, `secrets-audit:` on
 `restact.guest.audit.secrets`) and every `restact.guest.wasm` line (`wasm_exec.rs`'s host
 diagnostics whose message can carry a guest-chosen path or property name, fix round 1, m-4, review
-B6-c5.md), every `restact.guest.boot` line (`bootstrap.rs`'s two example-verb bootstrap-failure
+B6-c5.md, and, since B.6 cluster 7b, `wasm_exec/lifecycle.rs`'s three route-echoing rehydration
+warnings and `wasm_exec/data.rs`'s `store_error`/`scan_cap_hit` query diagnostics, whose `prefix`
+is a guest-chosen value on the verb-tier `object.query` capability), every `restact.guest.boot` line
+(`bootstrap.rs`'s two example-verb bootstrap-failure
 warnings, since B.6 cluster 7a), along with the `[guest …]` verb log it was aimed at — the spelling
 that keeps the audit lines while quieting the guest log is
 `…,restact.guest=off,restact.guest.audit=info` (one directive for every `restact.guest.audit.*`
 sub-target), and `…,restact.guest=off,restact.guest.wasm=warn`
-keeps the `restact.guest.wasm` lines too, and `…,restact.guest=off,restact.guest.boot=warn` keeps the
+keeps the `restact.guest.wasm` lines too (cluster 7b's `store_error` line is ERROR, so this
+directive also keeps it — only `off` at the leaf would drop it), and `…,restact.guest=off,restact.guest.boot=warn` keeps the
 `restact.guest.boot` lines (m-2, review B6-c34.md; m-4, review B6-c5.md; see D6's own
 guest-target paragraph below).
+
+(d) **The stdout `println!` residual.** ADR-0100's rolling `eprintln!` conversion never touched
+`println!` — the boot/config summary banners (`bootstrap.rs`, `checkpoint.rs`, `egress.rs`,
+`secrets.rs`, `lib.rs`) and the `RESTACT_WORKER` child's own response writer stay `println!` on
+purpose: they are the server process's operator-facing startup summary (never `RESTACT_LOG`-
+filtered or JSON-wrapped, same posture as D3's one `telemetry:` boot line) or, for the worker
+response, the one stdout write rule 6 (D9) requires to exist at all. Enumerated, with the
+structural pin that keeps it from growing silently, in
+`host/tests/adr0100_b6_c7b_print_allowlist.rs`'s `STDOUT_RESIDUAL_D3` (30 `println!` sites plus
+the worker's response writer, closed out at B.6 cluster 7b, 2026-09-24).
 
 ### D4 — The span tree, the facade, and the attribute allowlist
 
@@ -773,14 +787,18 @@ EnvFilter's own (wider) rule, also silences `restact.guest.audit.egress`/`restac
 `path`/`object_path` is the concrete object path the caller asked to mount) and, since B.6 cluster 5
 (2026-09-23), `restact.guest.wasm` too — `wasm_exec.rs`'s own hook-failure/racing-write/atomic-
 commit-discard diagnostics, whose message can carry a caller- or guest-chosen concrete object path
-or an undeclared property name (fix round 1, m-4, review B6-c5.md) — and, since B.6 cluster 7a
+or an undeclared property name (fix round 1, m-4, review B6-c5.md), and, since B.6 cluster 7b
+(2026-09-24), `wasm_exec/lifecycle.rs`'s three route-echoing rehydration warnings and
+`wasm_exec/data.rs`'s `store_error`/`scan_cap_hit` query diagnostics (whose `prefix` is a
+guest-chosen value on the verb-tier `object.query` capability) — and, since B.6 cluster 7a
 (2026-09-23), `restact.guest.boot` too (`bootstrap.rs`'s two example-verb bootstrap-failure warnings,
 whose message can carry the JS/Python interpreter's own guest-authored parse-error text) — unless
 the operator's directive also names the relevant sub-target explicitly: the audit-preserving spelling
 is `…,restact.guest=off,restact.guest.audit=info` (D3 residual (c), m-2, review B6-c34.md — one
 directive admits every `restact.guest.audit.*` sub-target, egress/llm/secrets alike); keeping
 `restact.guest.wasm`'s own host-side diagnostics while still quieting the verb log needs
-`…,restact.guest=off,restact.guest.wasm=warn`, and keeping `restact.guest.boot`'s needs
+`…,restact.guest=off,restact.guest.wasm=warn` (cluster 7b's `store_error` line is ERROR, so this
+directive also keeps it), and keeping `restact.guest.boot`'s needs
 `…,restact.guest=off,restact.guest.boot=warn` (all combinable:
 `…,restact.guest=off,restact.guest.audit=info,restact.guest.wasm=warn,restact.guest.boot=warn`).
 Separately,

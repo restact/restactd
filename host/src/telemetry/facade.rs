@@ -922,15 +922,24 @@ pub(crate) const TARGET_GUEST_AUDIT_LLM: &str = "restact.guest.audit.llm";
 /// moved the ten sites whose message could carry a caller- or
 /// guest-chosen concrete object path or property name onto
 /// [`TARGET_GUEST_WASM`] below instead, so this target's remaining
-/// occupants are narrower than the cluster's original brief.
+/// occupants are narrower than the cluster's original brief. ADR-0100 B.6
+/// cluster 7b adds: `wasm_exec/lifecycle.rs`'s engine-construction pooling-
+/// allocator fallback, its deployments-read/registry-reconcile store-error
+/// warnings, and its "restored N verb(s)" startup notice (INFO — the only
+/// success notice on this target; fires on every worker spawn once a verb
+/// exists) — every interpolated value on these is host/store-layer error
+/// text, a `&'static str` store label, or a host-computed count, never a
+/// caller/guest byte — and `wasm_exec/native.rs`'s `NativeCtx::block_on`
+/// async-context refusal (fully static text).
 pub(crate) const TARGET_WASM: &str = "restact.wasm";
 /// ADR-0100 B.6 cluster 5, rule 8 (fix round 1, review B6-c5.md's B-1):
 /// every `wasm_exec.rs` diagnostic whose message can carry a byte the
 /// CALLER or GUEST chose at runtime rides this `restact.guest.`-prefixed
 /// target, so `export_filter`'s wholesale `restact.guest.` exclusion (D4
-/// never-list) keeps it off any exporter — even though every one of these
-/// sites is only WARN level (a best-effort hook/write/commit skipped,
-/// never a failure of the triggering request). That covers: the
+/// never-list) keeps it off any exporter — even though cluster 5's own
+/// sites are all WARN level (a best-effort hook/write/commit skipped,
+/// never a failure of the triggering request; cluster 7b below is the
+/// exception, at ERROR). That covers: the
 /// max-hook-depth and over-quota hook skips and `:485`'s hook `{e}` line
 /// (`object_path`/`owner` and the hook verb's own thrown/trapped text);
 /// the bound-`object.set` create/racing-write/racing-undeclared-write
@@ -944,6 +953,16 @@ pub(crate) const TARGET_WASM: &str = "restact.wasm";
 /// composed frame — the parent verb's own `compose()`/`setAt()` argument,
 /// proven live (the `b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_guest_wasm` pin) — not merely
 /// caller-chosen, so "paths are host text" does not cover them.
+///
+/// ADR-0100 B.6 cluster 7b adds five more sites, all guest/caller-chosen on
+/// the ROUTE or the verb-tier `object.query` PREFIX (rule 8): three
+/// `wasm_exec/lifecycle.rs` rehydration warnings that echo a deployer-chosen
+/// route (`registry reload of '{route}'`, `skip '{route}'`, a missing or
+/// unreadable blob for `'{route}'`), and `wasm_exec/data.rs`'s two
+/// `query_objects_capped` diagnostics, whose `prefix` is either `""` (the
+/// plain `GET /v1` listing) or a GUEST-chosen prefix from `obj.query`
+/// (`store_error`, ERROR — the store read itself failed, fail-closed;
+/// `scan_cap_hit`, WARN — a degraded short page, not a failure).
 pub(crate) const TARGET_GUEST_WASM: &str = "restact.guest.wasm";
 /// ADR-0100 B.6 cluster 5: `guest_log.rs`'s drop marker (`emit_marker`) —
 /// ruled a HOST target, not a guest one: `route` is the host-minted
@@ -968,7 +987,14 @@ pub(crate) const TARGET_TELEMETRY: &str = "restact.telemetry";
 /// builds around the operator's own lock-dir path, `coordinator.rs:331-336`
 /// — NOT a `Display` of `FileLockCoordinator` itself; review-B6-c6.md n-6)
 /// — never guest- or caller-authored bytes, so rule 8 never applies to
-/// this target.
+/// this target. ADR-0100 B.6 cluster 7b adds `quota.rs`'s two boot-time
+/// diagnostics (the `RESTACT_QUOTA_WINDOW_SECS` unparseable-window warning
+/// and the resolved fuel/calls/storage/window posture notice) and
+/// `policy.rs`'s admin-matcher parse warning (`RESTACT_ADMIN_RESET`/
+/// `RESTACT_ADMIN_CHECKPOINT`) — every interpolated value on these is
+/// OPERATOR-supplied env (the raw var value, or `env_key` itself, a
+/// hardcoded `"RESTACT_ADMIN_RESET"`/`"RESTACT_ADMIN_CHECKPOINT"`) or a
+/// host-computed number/constant, same as every other site on this target.
 pub(crate) const TARGET_BOOT: &str = "restact.boot";
 /// ADR-0100 B.6 cluster 6: `lib.rs`'s process-lifecycle notices — today,
 /// only the shutdown-signal-received drain notice (`shutdown_signal`).
