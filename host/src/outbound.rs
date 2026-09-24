@@ -206,6 +206,21 @@ fn parse_verb_access_inner(
             format!("connector {connector:?}: {why}; rule {rule}"),
         )
     };
+    // Fix round 1 (SHOULD, D1 parse refusals): "a connector whose `kind` is
+    // absent or `\"http\"` MAY carry `verbAccess`" — a typed connector (e.g.
+    // `kind:"llm"`, ADR-0095) must not, reusing the exact "http" literal the
+    // base ADR-0094 surface checks.
+    if let Some(kind) = record.get("kind") {
+        if kind != "http" {
+            return Err(invalid(
+                "kind",
+                format!(
+                    "a connector of kind {kind:?} may not carry `verbAccess` — only an absent \
+                     `kind` or \"http\" may (D1)"
+                ),
+            ));
+        }
+    }
     let v: Value = serde_json::from_str(raw)
         .map_err(|_| invalid("verb-access", "`verbAccess` is not JSON".into()))?;
     let obj = v
@@ -355,17 +370,7 @@ fn parse_verb_access_inner(
 
     // `contentTypes`
     let content_types = match obj.get("contentTypes") {
-        None => {
-            if has_body_method {
-                return Err(invalid(
-                    "content-types",
-                    "`verbAccess.methods` lists a body-carrying method (POST/PUT/PATCH) so \
-                     `contentTypes` is required"
-                        .into(),
-                ));
-            }
-            Vec::new()
-        }
+        None => Vec::new(),
         Some(v) => {
             let arr = v.as_array().ok_or_else(|| {
                 invalid(
@@ -392,6 +397,18 @@ fn parse_verb_access_inner(
             out
         }
     };
+    // Fix round 1 (SHOULD, D1 parse refusals): a body-carrying method with
+    // `contentTypes` PRESENT but empty (`[]`) is just as unusable as an
+    // absent one — a record that can never admit a single request should
+    // refuse at parse time, not at every subsequent call.
+    if has_body_method && content_types.is_empty() {
+        return Err(invalid(
+            "content-types",
+            "`verbAccess.methods` lists a body-carrying method (POST/PUT/PATCH) so \
+             `contentTypes` must be present and non-empty"
+                .into(),
+        ));
+    }
 
     // `sinks`
     let sinks_v = obj.get("sinks").and_then(Value::as_array).ok_or_else(|| {
@@ -416,10 +433,14 @@ fn parse_verb_access_inner(
     }
 
     // `minIntervalSeconds`
+    // Fix round 1 (SHOULD): `.parse::<uNN>()` alone accepts a leading `+`
+    // (std's unsigned-integer `FromStr` allows one) — "a decimal string" means
+    // `1*DIGIT`, never a sign, so both numeral members below go through
+    // `parse_strict_decimal_*` instead of a bare `.parse().ok()`.
     let min_interval_seconds = obj
         .get("minIntervalSeconds")
         .and_then(Value::as_str)
-        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(parse_strict_decimal_u64)
         .filter(|n| *n >= MIN_INTERVAL_FLOOR_SECONDS)
         .ok_or_else(|| {
             invalid(
@@ -433,7 +454,7 @@ fn parse_verb_access_inner(
         None => HOST_CALL_CEILING,
         Some(v) => v
             .as_str()
-            .and_then(|s| s.parse::<u32>().ok())
+            .and_then(parse_strict_decimal_u32)
             .filter(|n| (1..=HOST_CALL_CEILING).contains(n))
             .ok_or_else(|| {
                 invalid(
@@ -489,13 +510,21 @@ fn parse_verb_access_inner(
     };
     let mut headers = Vec::new();
     for (name, value_v) in &headers_obj {
-        let lname = name.to_ascii_lowercase();
-        if &lname != name {
+        // Fix round 1 (SHOULD, D1 parse refusals): reuse `splice.headers`'
+        // OWN name charset (`egress::is_lowercase_header_name`) rather than
+        // this member's own narrower "already lowercase" check, which let a
+        // name carry CR/LF, be empty, or contain `${secret:` — none of those
+        // are in the shared alphanumeric/hyphen/underscore allowlist.
+        if !egress::is_lowercase_header_name(name) {
             return Err(invalid(
                 "headers",
-                format!("`verbAccess.headers` name {name:?} must be lowercase"),
+                format!(
+                    "`verbAccess.headers` name {name:?} is not a lowercase, non-empty, \
+                     alphanumeric/hyphen/underscore header name"
+                ),
             ));
         }
+        let lname = name.clone();
         if is_refused_header_name(&lname) {
             return Err(invalid(
                 "headers",
@@ -562,12 +591,28 @@ pub(crate) enum ScopeRoot {
     Vacuous,
     /// The derived scope-root object path.
     Path(String),
+    /// Fix round 1 (SHOULD): the connector's own path does not literally
+    /// match `RESTACT_EGRESS_CONNECTOR_PREFIX`'s non-placeholder segments at
+    /// their positions — too few segments, or a literal segment differs — so
+    /// no scope root can be derived at all. Refused the same way an absent
+    /// scope root is (`outbound-not-admitted`, rule `scope-owner`); see the
+    /// `state-U1.md` fix-round-1 note on whether the approved ADR-0104 text
+    /// already covers this case.
+    NotUnderPrefix,
 }
 
 /// D1: "the object at the connector's path truncated after the last segment
 /// that matched a placeholder of `RESTACT_EGRESS_CONNECTOR_PREFIX`" — e.g.
 /// pattern `ws/{ws}/connectors`, connector `ws/a/connectors/nws` → `ws/a`.
 /// Pure: a placeholder-pattern match against two strings, nothing else.
+///
+/// Fix round 1 (SHOULD): a placeholder segment matches anything, but a
+/// LITERAL pattern segment must match the connector path's own segment at
+/// that same position — the original version only checked segment COUNT via
+/// `.min(seg.len())`, so a connector with no relation at all to the pattern's
+/// literal segments (e.g. `apps/evil` against `ws/{ws}/connectors`) still
+/// produced a `Path`, silently treating the whole connector path as its own
+/// scope root.
 pub(crate) fn derive_scope_root(prefix_pattern: &str, connector_path: &str) -> ScopeRoot {
     let pat: Vec<&str> = prefix_pattern
         .split('/')
@@ -580,8 +625,15 @@ pub(crate) fn derive_scope_root(prefix_pattern: &str, connector_path: &str) -> S
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    let take = (idx + 1).min(seg.len());
-    ScopeRoot::Path(seg[..take].join("/"))
+    if seg.len() <= idx {
+        return ScopeRoot::NotUnderPrefix;
+    }
+    for (p, s) in pat.iter().zip(seg.iter()).take(idx + 1) {
+        if !is_placeholder_seg(p) && p != s {
+            return ScopeRoot::NotUnderPrefix;
+        }
+    }
+    ScopeRoot::Path(seg[..=idx].join("/"))
 }
 
 /// D3 step 11: does the scope root's owner equal the connector's own owner?
@@ -594,6 +646,11 @@ pub(crate) fn scope_owner_ok(
 ) -> Result<(), EgressError> {
     match scope_root {
         ScopeRoot::Vacuous => Ok(()),
+        ScopeRoot::NotUnderPrefix => Err(outbound_not_admitted(
+            "scope-owner",
+            "the connector's own path does not match `RESTACT_EGRESS_CONNECTOR_PREFIX`'s \
+             literal segments, so no scope root can be derived",
+        )),
         ScopeRoot::Path(p) => match scope_root_owner {
             None => Err(outbound_not_admitted(
                 "scope-owner",
@@ -711,6 +768,14 @@ pub(crate) struct AdmissionRequest {
     /// Step 9: the invoker (when it differs) is admitted by the connector's
     /// own explicit `read` — the "real caller" half of dual admission.
     pub(crate) invoker_admitted_by_connector_read: bool,
+    /// Step 9 (fix round 1, B2): ADR-0094's own D1/D3 connector-policy checks
+    /// — governedness (D1 rule 1/3, `egress-connector-ungoverned`) and the
+    /// `read` use-grant being explicit (`egress-denied` rule
+    /// `read-not-explicit`) — pre-resolved by the caller via
+    /// `egress::connector_own_policy_checks`, the SAME predicate ADR-0094's
+    /// own mediated-call surface runs, never re-derived here. `Ok(())` when
+    /// governed and explicit.
+    pub(crate) connector_own_policy: Result<(), EgressError>,
     /// Step 10.
     pub(crate) verb_access: VerbAccessOutcome,
     /// Step 11: this connector's own derived scope root.
@@ -808,10 +873,11 @@ pub(crate) fn check_admission(
              tree",
         ));
     }
-    // 8 (D4 ¶1)
-    if req.frame_is_anonymous_or_subtoken
-        || (req.invoker_differs_from_frame && req.invoker_is_anonymous_or_subtoken)
-    {
+    // 8 (D4 ¶1): "refuse an anonymous or sub-token FRAME PRINCIPAL OR
+    // INVOKER" — unconditional (fix round 1, SHOULD): the frame-vs-invoker
+    // DIFFERENCE gates D4 ¶2's dual READ-admission check below, never this
+    // anonymous/sub-token gate, which D4's own text never conditions on it.
+    if req.frame_is_anonymous_or_subtoken || req.invoker_is_anonymous_or_subtoken {
         return Err(EgressError::new(
             egress::EGRESS_DENIED,
             "an anonymous or path-scoped sub-token principal may not cause a typed outbound \
@@ -819,8 +885,13 @@ pub(crate) fn check_admission(
                 .to_string(),
         ));
     }
-    // 9 (D4 ¶2 — dual admission's `read` half; deliberately indistinguishable
-    // across "lacks read", "read only inherited", and "connector absent").
+    // 9 (D4 ¶2's dual `read` admission, PLUS ADR-0094's own D1/D3 connector-
+    // policy checks — "the connector's own-policy checks of ADR-0094 D1/D3,
+    // unchanged and still absent-indistinguishable"; fix round 1, B2, folds
+    // governedness into this SAME step, ahead of `verbAccess`, rather than
+    // leaking it out through step 16). Deliberately indistinguishable across
+    // "lacks read", "read only inherited", "connector absent" and
+    // "connector ungoverned".
     if !req.frame_admitted_by_connector_read {
         return Err(EgressError::new(
             egress::EGRESS_DENIED,
@@ -837,6 +908,9 @@ pub(crate) fn check_admission(
              real-caller"
                 .to_string(),
         ));
+    }
+    if let Err(e) = &req.connector_own_policy {
+        return Err(e.clone());
     }
     // 10
     let va = match &req.verb_access {
@@ -906,9 +980,16 @@ pub(crate) fn check_admission(
             ),
         ));
     }
+    // Fix round 1 (SHOULD, slot metering): snapshot the limiter before
+    // claiming the floor, so a LATER refusal (step 16) can roll the claim
+    // back — D5's floor is claimed by a call that is truly admitted; a call
+    // this function goes on to refuse never was, and a refused tree must not
+    // block the NEXT tree's otherwise-legitimate first call.
+    let pre_admit = limiter.clone();
     limiter.admit(req.is_first_call_in_tree, va.min_interval_seconds, now_ms)?;
     // 16: ADR-0094's remaining refusals, pre-resolved by the caller.
     if let Some(e) = &req.adr0094_refusal {
+        *limiter = pre_admit;
         return Err(e.clone());
     }
     Ok(())
@@ -933,23 +1014,27 @@ impl LimiterState {
         Self::default()
     }
 
-    /// D5: checked (and, on success, CLAIMED) only for the first call of a
-    /// tree through this connector — `is_first_call_in_tree == false` always
-    /// proceeds (D5: "later calls in the same tree proceed").
+    /// D5: the upstream `Retry-After` block applies to EVERY call while it is
+    /// active — "blocks `C` until then, by the same refusal", no exception for
+    /// a tree's later calls (fix round 1, B3) — checked unconditionally,
+    /// before the first-call-only floor below. The floor itself is checked
+    /// (and, on success, CLAIMED) only for the first call of a tree through
+    /// this connector — `is_first_call_in_tree == false` always proceeds past
+    /// the floor (D5: "later calls in the same tree proceed").
     pub(crate) fn admit(
         &mut self,
         is_first_call_in_tree: bool,
         min_interval_seconds: u64,
         now_ms: u64,
     ) -> Result<(), EgressError> {
-        if !is_first_call_in_tree {
-            return Ok(());
-        }
         if let Some(until) = self.blocked_until_ms {
             if now_ms < until {
                 let wait = (until - now_ms).div_ceil(1000).max(1);
                 return Err(too_soon(wait));
             }
+        }
+        if !is_first_call_in_tree {
+            return Ok(());
         }
         if let Some(last) = self.last_admission_ms {
             let elapsed_ms = now_ms.saturating_sub(last);
@@ -986,16 +1071,34 @@ fn too_soon(wait_seconds: u64) -> EgressError {
 /// surface than a new dependency for it.
 pub(crate) fn parse_retry_after_seconds(value: &str, now_ms: u64) -> Option<u64> {
     let value = value.trim();
-    if let Ok(secs) = value.parse::<u64>() {
-        return Some(secs.min(MAX_RETRY_AFTER_SECONDS));
+    // `delta-seconds = 1*DIGIT` (RFC 9110 §10.2.3) — no sign, so this is
+    // decided on the BYTES first, never handed to `.parse::<u64>()` alone
+    // (fix round 1, SHOULD): that would accept a leading `+`, and would
+    // reject (rather than cap) a numeral too large to fit `u64`, silently
+    // falling through to date-parsing instead of the 24h cap it should get.
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(
+            value
+                .parse::<u64>()
+                .map_or(MAX_RETRY_AFTER_SECONDS, |secs| {
+                    secs.min(MAX_RETRY_AFTER_SECONDS)
+                }),
+        );
     }
+    // i128 throughout: an upstream-supplied year of absurd length (but still
+    // fitting `i64`, since that's what `parts.next()?.parse().ok()?` accepts)
+    // must never PANIC on overflow (fix round 1, SHOULD) — i128's range holds
+    // every product this arithmetic can produce for any `i64` year with room
+    // to spare, so this is "checked" by construction rather than by
+    // `checked_mul`/`checked_add` calls.
     let when = parse_http_date_seconds_since_epoch(value)?;
-    let now_secs = (now_ms / 1000) as i64;
+    let now_secs = i128::from(now_ms / 1000);
     let delta = when - now_secs;
     if delta <= 0 {
         return Some(0);
     }
-    Some((delta as u64).min(MAX_RETRY_AFTER_SECONDS))
+    let delta_u64 = u64::try_from(delta).unwrap_or(u64::MAX);
+    Some(delta_u64.min(MAX_RETRY_AFTER_SECONDS))
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,26 +1227,53 @@ fn is_printable_ascii_le(s: &str, max_bytes: usize) -> bool {
     s.len() <= max_bytes && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
-/// Days since 1970-01-01 for a Gregorian civil date. Howard Hinnant's
-/// `days_from_civil` (public-domain algorithm) — the one piece of date
-/// arithmetic this host needs, for one header, kept dependency-free.
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+/// Fix round 1 (SHOULD): a "decimal string" is `1*DIGIT` — never a sign, so
+/// `.parse::<u64>()` alone is too permissive (std accepts a leading `+`).
+/// Shared by `minIntervalSeconds` and `callsPerTree`.
+fn parse_strict_decimal_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_strict_decimal_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Days since 1970-01-01 for a Gregorian civil date, in `i128` throughout
+/// (fix round 1, SHOULD: no overflow panic or wrap — an `i64`-fitting but
+/// absurd year, e.g. `999999999999`, must never panic this arithmetic, and
+/// i128's range holds every product a valid `i64` year can produce here with
+/// enormous room to spare). Howard Hinnant's `days_from_civil` (public-domain
+/// algorithm) — the one piece of date arithmetic this host needs, for one
+/// header, kept dependency-free.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i128 {
+    let y = i128::from(y);
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400; // [0, 399]
-    let mp = (i64::from(m) + 9) % 12; // [0, 11]: Mar = 0 .. Feb = 11
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1; // [0, 365]
+    let mp = (i128::from(m) + 9) % 12; // [0, 11]: Mar = 0 .. Feb = 11
+    let doy = (153 * mp + 2) / 5 + i128::from(d) - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
     era * 146_097 + doe - 719_468
 }
 
 /// Parse an IMF-fixdate HTTP-date (`"Wed, 21 Oct 2015 07:28:00 GMT"`) into
-/// seconds since the Unix epoch. `None` on anything else — this host reads no
-/// other HTTP-date variant.
-fn parse_http_date_seconds_since_epoch(s: &str) -> Option<i64> {
+/// seconds since the Unix epoch, as `i128`. `None` on anything else — this
+/// host reads no other HTTP-date variant, and a day outside `1..=31` (fix
+/// round 1, SHOULD: "day 99 is not a date") is refused rather than fed to the
+/// arithmetic below.
+fn parse_http_date_seconds_since_epoch(s: &str) -> Option<i128> {
     let (_, rest) = s.trim().split_once(", ")?;
     let mut parts = rest.split_whitespace();
     let day: u32 = parts.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
     let month = match parts.next()? {
         "Jan" => 1,
         "Feb" => 2,
@@ -1165,9 +1295,9 @@ fn parse_http_date_seconds_since_epoch(s: &str) -> Option<i64> {
         return None;
     }
     let mut t = time.split(':');
-    let hh: i64 = t.next()?.parse().ok()?;
-    let mm: i64 = t.next()?.parse().ok()?;
-    let ss: i64 = t.next()?.parse().ok()?;
+    let hh: i128 = t.next()?.parse().ok()?;
+    let mm: i128 = t.next()?.parse().ok()?;
+    let ss: i128 = t.next()?.parse().ok()?;
     if t.next().is_some()
         || !(0..24).contains(&hh)
         || !(0..60).contains(&mm)
@@ -1642,6 +1772,7 @@ mod tests {
             invoker_is_anonymous_or_subtoken: false,
             frame_admitted_by_connector_read: true,
             invoker_admitted_by_connector_read: true,
+            connector_own_policy: Ok(()),
             verb_access: VerbAccessOutcome::Valid(baseline_va()),
             scope_root: ScopeRoot::Path("ws/a".to_string()),
             scope_root_owner: Some("alice".to_string()),
@@ -1976,5 +2107,576 @@ mod tests {
     fn principal_helper_is_reachable() {
         let p: Principal = crate::wasm_exec::registrant_principal("anonymous");
         assert!(p.is_anonymous());
+    }
+
+    // =========================================================================
+    // Fix round 1 (opus review, u1rev-*): B1-B4 blocking, SHOULD, NITS.
+    // =========================================================================
+
+    // -- B1: D3 order is pinned by two-steps-fail-at-once, asserting the
+    //    FIRST step's code. --------------------------------------------------
+
+    #[test]
+    fn d3_order_step9_read_wins_over_step10_verb_access_absent() {
+        // 9 vs 10 (D3's closing-note leak): an unreadable connector AND an
+        // absent `verbAccess` both fail. The read-admission refusal (step 9)
+        // must win — a principal who cannot read the connector must learn
+        // nothing about whether `verbAccess` exists.
+        let req = AdmissionRequest {
+            frame_admitted_by_connector_read: false,
+            verb_access: VerbAccessOutcome::Absent,
+            ..passing_admission()
+        };
+        let err = admits(&req).unwrap_err();
+        assert_eq!(err.code, egress::EGRESS_DENIED, "{}", err.detail);
+    }
+
+    #[test]
+    fn d3_order_step9_governance_wins_over_step10_verb_access_absent() {
+        // The SAME closing-note leak, through B2's new governance sub-check:
+        // an ungoverned connector AND an absent `verbAccess` both fail —
+        // governance wins.
+        let req = AdmissionRequest {
+            connector_own_policy: Err(EgressError::new(
+                egress::EGRESS_CONNECTOR_UNGOVERNED,
+                "the connector carries no `$policy` of its own; rule own-policy".to_string(),
+            )),
+            verb_access: VerbAccessOutcome::Absent,
+            ..passing_admission()
+        };
+        let err = admits(&req).unwrap_err();
+        assert_eq!(
+            err.code,
+            egress::EGRESS_CONNECTOR_UNGOVERNED,
+            "{}",
+            err.detail
+        );
+    }
+
+    #[test]
+    fn d3_order_step6_host_ceiling_wins_over_step10_verb_access_absent() {
+        // The step-6 host ceiling is checked BEFORE the connector record is
+        // even read: over-ceiling AND an absent `verbAccess` both fail — the
+        // ceiling wins.
+        let req = AdmissionRequest {
+            tree_attempt_count: HOST_CALL_CEILING + 1,
+            verb_access: VerbAccessOutcome::Absent,
+            ..passing_admission()
+        };
+        let err = admits(&req).unwrap_err();
+        assert_eq!(err.code, OUTBOUND_CALLS_EXCEEDED, "{}", err.detail);
+    }
+
+    #[test]
+    fn d3_order_step11_scope_owner_wins_over_step13_trigger() {
+        // 11 vs 13: a scope-owner mismatch AND an origin not in `triggers`
+        // both fail — scope-owner (11) must win over trigger (13).
+        let req = AdmissionRequest {
+            scope_root_owner: Some("nathan".to_string()),
+            origin_in_triggers: false,
+            ..passing_admission()
+        };
+        let err = admits(&req).unwrap_err();
+        assert!(err.detail.contains("scope-owner"), "{}", err.detail);
+        assert!(!err.detail.contains("rule trigger"), "{}", err.detail);
+    }
+
+    // -- B2: the governance check fires at step 9, not step 16. -------------
+
+    #[test]
+    fn b2_governed_connector_refusal_fires_at_step9_not_step16() {
+        // A record that is otherwise fully admissible EXCEPT for governance
+        // (via `connector_own_policy`) must refuse with governance's own
+        // code, never reach `verbAccess`/scope/trigger/method checks, and
+        // never consult `adr0094_refusal` (step 16) at all.
+        let req = AdmissionRequest {
+            connector_own_policy: Err(EgressError::new(
+                egress::EGRESS_DENIED,
+                "the connector at \"ws/a/connectors/nws\" carries no explicit `read` list; rule \
+                 read-not-explicit"
+                    .to_string(),
+            )),
+            adr0094_refusal: Some(EgressError::new("should-never-be-reached", "boom")),
+            ..passing_admission()
+        };
+        let err = admits(&req).unwrap_err();
+        assert_eq!(err.code, egress::EGRESS_DENIED);
+        assert!(err.detail.contains("read-not-explicit"), "{}", err.detail);
+        assert!(err.detail.contains("ws/a/connectors/nws"), "{}", err.detail);
+    }
+
+    #[test]
+    fn b2_governed_connector_positive_control_still_admits() {
+        assert!(admits(&passing_admission()).is_ok());
+    }
+
+    // -- B3: an upstream Retry-After block applies to EVERY call in the tree,
+    //    including later (non-first) calls. -------------------------------
+
+    #[test]
+    fn b3_retry_after_block_binds_later_calls_in_the_same_tree() {
+        let mut l = LimiterState::new();
+        assert!(l.admit(true, 10, 0).is_ok());
+        l.record_retry_after_seconds(3600, 1_000);
+        // A LATER call in the SAME tree (`is_first_call_in_tree == false`)
+        // must still be blocked — the early return that skipped the block
+        // check for non-first calls is the exact bug fix round 1 removes.
+        assert!(
+            l.admit(false, 10, 2_000).is_err(),
+            "a same-tree later call proceeded through an active Retry-After block"
+        );
+    }
+
+    // -- B4: an INDEPENDENT D5 oracle, written from the spec TEXT, not from
+    //    `LimiterState`'s own code. -----------------------------------------
+
+    /// A from-scratch model of D5, written directly from the ADR-0104 D5 text
+    /// ("the first admitted request of a tree ... is refused if fewer than
+    /// `minIntervalSeconds` have elapsed ... otherwise it claims the slot,
+    /// and later calls in the same tree proceed" / "a 429 or 503 carrying
+    /// `Retry-After` ... blocks C until then, by the same refusal") —
+    /// deliberately NOT sharing any code with [`LimiterState`], so a mutation
+    /// to `LimiterState`'s internals cannot silently defeat both sides of a
+    /// comparison at once (the self-referential-oracle finding).
+    struct D5OracleFromText {
+        last_admit_ms: Option<u64>,
+        blocked_until_ms: Option<u64>,
+    }
+
+    impl D5OracleFromText {
+        fn new() -> Self {
+            Self {
+                last_admit_ms: None,
+                blocked_until_ms: None,
+            }
+        }
+
+        /// Returns `true` iff the text's own rules admit this call.
+        fn admit(&mut self, is_first: bool, min_interval_s: u64, now_ms: u64) -> bool {
+            // "blocks C until then" — every call, first or not.
+            if let Some(block) = self.blocked_until_ms {
+                if now_ms < block {
+                    return false;
+                }
+            }
+            // "later calls in the same tree proceed" — no floor check at all.
+            if !is_first {
+                return true;
+            }
+            let floor_ms = min_interval_s * 1000;
+            let admitted = match self.last_admit_ms {
+                Some(last) => now_ms.saturating_sub(last) >= floor_ms,
+                None => true,
+            };
+            if admitted {
+                self.last_admit_ms = Some(now_ms);
+            }
+            admitted
+        }
+
+        fn retry_after(&mut self, seconds: u64, now_ms: u64) {
+            let capped = seconds.min(24 * 60 * 60);
+            self.blocked_until_ms = Some(now_ms + capped * 1000);
+        }
+    }
+
+    #[test]
+    fn b4_limiter_matches_an_independent_oracle_written_from_d5_text() {
+        struct Lcg(u32);
+        impl Lcg {
+            fn next_u32(&mut self) -> u32 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                self.0 = x;
+                x
+            }
+            fn range(&mut self, n: u32) -> u32 {
+                self.next_u32() % n
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Event {
+            Attempt {
+                now_ms: u64,
+                is_first: bool,
+                min_interval_s: u64,
+            },
+            Retry {
+                now_ms: u64,
+                retry_s: u64,
+            },
+        }
+
+        let mut rng = Lcg(0xFACADE);
+        let mut events = Vec::new();
+        let mut t: u64 = 0;
+        for _ in 0..300 {
+            t += u64::from(rng.range(2000));
+            if rng.range(4) == 0 {
+                events.push(Event::Retry {
+                    now_ms: t,
+                    retry_s: u64::from(rng.range(30)),
+                });
+            } else {
+                events.push(Event::Attempt {
+                    now_ms: t,
+                    is_first: rng.range(3) != 0,
+                    min_interval_s: 10 + u64::from(rng.range(5)),
+                });
+            }
+        }
+
+        let mut real = LimiterState::new();
+        let mut oracle = D5OracleFromText::new();
+        for (i, ev) in events.iter().enumerate() {
+            match *ev {
+                Event::Retry { now_ms, retry_s } => {
+                    real.record_retry_after_seconds(retry_s, now_ms);
+                    oracle.retry_after(retry_s, now_ms);
+                }
+                Event::Attempt {
+                    now_ms,
+                    is_first,
+                    min_interval_s,
+                } => {
+                    let real_result = real.admit(is_first, min_interval_s, now_ms).is_ok();
+                    let oracle_result = oracle.admit(is_first, min_interval_s, now_ms);
+                    assert_eq!(
+                        real_result, oracle_result,
+                        "event {i} at {now_ms}ms diverged from the independent D5 oracle: \
+                         real={real_result} oracle={oracle_result}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b4_oracle_catches_admit_always_ok() {
+        // A mutant that always admits diverges from the oracle on the very
+        // first over-floor attempt.
+        let mut oracle = D5OracleFromText::new();
+        assert!(oracle.admit(true, 10, 0));
+        assert!(!oracle.admit(true, 10, 1_000)); // 1s < 10s floor: refused.
+    }
+
+    #[test]
+    fn b4_oracle_catches_floor_never_refreshed() {
+        let mut oracle = D5OracleFromText::new();
+        assert!(oracle.admit(true, 10, 0));
+        assert!(oracle.admit(true, 10, 20_000)); // 20s >= 10s: admitted, refreshes.
+        assert!(!oracle.admit(true, 10, 21_000)); // 1s since the LATEST: refused.
+    }
+
+    // -- SHOULD: D4's anonymous/sub-token gate is unconditional. -------------
+
+    #[test]
+    fn should_subtoken_invoker_refused_even_when_it_equals_the_frame() {
+        // D4 ¶1: "refuse an anonymous or sub-token FRAME PRINCIPAL OR
+        // INVOKER" — no "only when it differs" clause.
+        let req = AdmissionRequest {
+            invoker_differs_from_frame: false,
+            invoker_is_anonymous_or_subtoken: true,
+            ..passing_admission()
+        };
+        let err = admits(&req).unwrap_err();
+        assert_eq!(err.code, egress::EGRESS_DENIED, "{}", err.detail);
+    }
+
+    // -- SHOULD: Retry-After parsing hardening. ------------------------------
+
+    #[test]
+    fn should_retry_after_huge_delta_is_capped_not_ignored() {
+        assert_eq!(
+            parse_retry_after_seconds("99999999999999999999999", 0),
+            Some(MAX_RETRY_AFTER_SECONDS)
+        );
+    }
+
+    #[test]
+    fn should_retry_after_plus_sign_delta_is_refused() {
+        assert_eq!(parse_retry_after_seconds("+5", 0), None);
+    }
+
+    #[test]
+    fn should_retry_after_huge_year_http_date_does_not_panic() {
+        let r = std::panic::catch_unwind(|| {
+            parse_retry_after_seconds("Wed, 21 Oct 999999999999 07:28:00 GMT", 0)
+        });
+        assert!(
+            r.is_ok(),
+            "parse_retry_after_seconds PANICKED on an upstream-supplied date"
+        );
+    }
+
+    #[test]
+    fn should_retry_after_day_99_is_not_a_date() {
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 99 Oct 2030 07:28:00 GMT", 0),
+            None
+        );
+    }
+
+    #[test]
+    fn should_retry_after_record_uncapped_input_is_still_capped() {
+        // M5: `record_retry_after_seconds` itself must cap, not just the
+        // header-value PARSER above it.
+        let mut l = LimiterState::new();
+        l.record_retry_after_seconds(u64::MAX, 0);
+        // At exactly 24h + 1s, the cap must already have lapsed.
+        assert!(l
+            .admit(true, 10, (MAX_RETRY_AFTER_SECONDS + 1) * 1000)
+            .is_ok());
+    }
+
+    // -- SHOULD: `derive_scope_root` refuses a connector off the pattern. ----
+
+    #[test]
+    fn should_scope_root_off_pattern_connector_is_not_under_prefix() {
+        assert_eq!(
+            derive_scope_root("ws/{ws}/connectors", "apps/evil"),
+            ScopeRoot::NotUnderPrefix
+        );
+        assert_eq!(
+            derive_scope_root("ws/{ws}/connectors", "other/x/connectors/nws"),
+            ScopeRoot::NotUnderPrefix
+        );
+        assert_eq!(
+            derive_scope_root("ws/{ws}/connectors", "nws"),
+            ScopeRoot::NotUnderPrefix
+        );
+    }
+
+    #[test]
+    fn should_scope_owner_ok_refuses_not_under_prefix() {
+        assert!(scope_owner_ok(&ScopeRoot::NotUnderPrefix, Some("alice"), "alice").is_err());
+    }
+
+    #[test]
+    fn should_scope_root_first_placeholder_is_not_used_last_is() {
+        // M17: the scope root must use the LAST placeholder segment, not the
+        // first, when the pattern carries more than one.
+        assert_eq!(
+            derive_scope_root("ws/{a}/x/{b}/connectors", "ws/1/x/2/connectors/nws"),
+            ScopeRoot::Path("ws/1/x/2".to_string())
+        );
+    }
+
+    // -- SHOULD: D1 parse refusals reusing egress.rs's own checks. -----------
+
+    #[test]
+    fn should_body_method_with_empty_content_types_array_is_refused() {
+        assert_invalid(
+            parse(&record(&[(
+                "verbAccess",
+                &va_json(&[
+                    ("methods", r#"{"POST":["/points"]}"#),
+                    ("contentTypes", "[]"),
+                ]),
+            )])),
+            "content-types",
+        );
+    }
+
+    #[test]
+    fn should_kind_llm_with_verb_access_is_refused() {
+        assert_invalid(parse(&record(&[("kind", "llm")])), "kind");
+    }
+
+    #[test]
+    fn should_kind_http_with_verb_access_still_parses() {
+        assert!(matches!(
+            parse(&record(&[("kind", "http")])),
+            VerbAccessOutcome::Valid(_)
+        ));
+    }
+
+    #[test]
+    fn should_verb_access_header_name_crlf_secret_or_empty_is_refused() {
+        assert_invalid(
+            parse(&record_va(&[("headers", "{\"x-a\\r\\nevil\":\"v\"}")])),
+            "headers",
+        );
+        assert_invalid(
+            parse(&record_va(&[(
+                "headers",
+                r#"{"${secret:ws/a/secrets/k}":"v"}"#,
+            )])),
+            "headers",
+        );
+        assert_invalid(parse(&record_va(&[("headers", r#"{"":"v"}"#)])), "headers");
+    }
+
+    #[test]
+    fn should_min_interval_seconds_plus_sign_is_refused() {
+        assert_invalid(
+            parse(&record_va(&[("minIntervalSeconds", r#""+10""#)])),
+            "min-interval-seconds",
+        );
+    }
+
+    // -- SHOULD / pin-the-unpinned-edges: every refused header name, --------
+    // -- individually, plus positive controls. -------------------------------
+
+    #[test]
+    fn every_refused_verb_access_header_name_individually() {
+        for bad in [
+            "host",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "upgrade",
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "content-type",
+            "if-none-match",
+            "if-modified-since",
+            "if-match",
+            "if-unmodified-since",
+            "idempotency-key",
+        ] {
+            assert!(is_refused_header_name(bad), "{bad} should be refused");
+        }
+        for ok in ["user-agent", "x-api-key", "accept"] {
+            assert!(!is_refused_header_name(ok), "{ok} should NOT be refused");
+        }
+    }
+
+    #[test]
+    fn every_typed_field_name_is_refused_in_splice_headers() {
+        for name in [
+            "content-type",
+            "if-none-match",
+            "if-modified-since",
+            "if-match",
+            "if-unmodified-since",
+            "idempotency-key",
+        ] {
+            let mut rec = record(&[]);
+            rec.insert(
+                "splice".to_string(),
+                format!(r#"{{"headers":{{"{name}":"${{secret:ws/a/secrets/k}}"}}}}"#),
+            );
+            rec.insert(
+                "secretRefs".to_string(),
+                r#"["ws/a/secrets/k"]"#.to_string(),
+            );
+            assert_invalid(parse(&rec), "splice-headers");
+        }
+    }
+
+    #[test]
+    fn sink_matches_segment_wise_not_by_byte_prefix() {
+        // M8: a byte-`starts_with` would wrongly admit `ws/a/feedsx` under
+        // the sink prefix pattern `ws/{ws}/feeds`.
+        for bad in ["ws/a/feedsx", "ws/a", "ws/a/feeds/../x", "ws//a/feeds"] {
+            assert_invalid(
+                parse(&record_va(&[("sinks", &format!("[{bad:?}]"))])),
+                "sinks",
+            );
+        }
+        // Positive control: the sink MAY equal the instance itself.
+        assert!(matches!(
+            parse(&record_va(&[("sinks", r#"["ws/a/feeds"]"#)])),
+            VerbAccessOutcome::Valid(_)
+        ));
+    }
+
+    // -- boundaries: callsPerTree, the host ceiling, the block end, and -----
+    // -- minIntervalSeconds. --------------------------------------------------
+
+    #[test]
+    fn calls_per_tree_boundary_exact_is_admitted_one_more_is_refused() {
+        let va = assert_valid(parse(&record_va(&[("callsPerTree", r#""3""#)])));
+        let req_ok = AdmissionRequest {
+            tree_attempt_count: 3,
+            verb_access: VerbAccessOutcome::Valid(va.clone()),
+            ..passing_admission()
+        };
+        assert!(admits(&req_ok).is_ok());
+        let req_over = AdmissionRequest {
+            tree_attempt_count: 4,
+            verb_access: VerbAccessOutcome::Valid(va),
+            ..passing_admission()
+        };
+        assert_eq!(admits(&req_over).unwrap_err().code, OUTBOUND_CALLS_EXCEEDED);
+    }
+
+    #[test]
+    fn host_ceiling_boundary_exact_is_admitted_one_more_is_refused() {
+        let va = assert_valid(parse(&record_va(&[("callsPerTree", r#""8""#)])));
+        let req_ok = AdmissionRequest {
+            tree_attempt_count: HOST_CALL_CEILING,
+            verb_access: VerbAccessOutcome::Valid(va.clone()),
+            ..passing_admission()
+        };
+        assert!(admits(&req_ok).is_ok());
+        let req_over = AdmissionRequest {
+            tree_attempt_count: HOST_CALL_CEILING + 1,
+            verb_access: VerbAccessOutcome::Valid(va),
+            ..passing_admission()
+        };
+        assert_eq!(admits(&req_over).unwrap_err().code, OUTBOUND_CALLS_EXCEEDED);
+    }
+
+    #[test]
+    fn retry_after_block_end_is_exclusive_admitted_exactly_at_boundary() {
+        // M16: `now_ms == blocked_until_ms` must be ADMITTED (the block is
+        // `now_ms < until`, not `<=`).
+        let mut l = LimiterState::new();
+        l.record_retry_after_seconds(120, 1_000_000);
+        assert!(l.admit(true, 10, 1_000_000 + 120_000).is_ok());
+        assert!(l.admit(true, 10, 1_000_000 + 119_999).is_err());
+    }
+
+    #[test]
+    fn min_interval_seconds_boundary_exactly_the_floor_is_valid() {
+        // M19: exactly the floor (`"10"`) must parse VALID; one below must not
+        // (already pinned by `row7_min_interval_seconds_below_floor_is_refused`).
+        let va = assert_valid(parse(&record_va(&[("minIntervalSeconds", r#""10""#)])));
+        assert_eq!(va.min_interval_seconds, MIN_INTERVAL_FLOOR_SECONDS);
+    }
+
+    #[test]
+    fn calls_per_tree_boundary_of_one_is_valid() {
+        // M20: `"1"` (the low end of `1..=HOST_CALL_CEILING`) must be VALID.
+        let va = assert_valid(parse(&record_va(&[("callsPerTree", r#""1""#)])));
+        assert_eq!(va.calls_per_tree, 1);
+    }
+
+    // -- Slot metering: a step-16 refusal does not consume the floor. -------
+
+    #[test]
+    fn a_step16_refusal_does_not_block_the_next_trees_first_call() {
+        let mut l = LimiterState::new();
+        let refused = AdmissionRequest {
+            adr0094_refusal: Some(EgressError::new("some-adr0094-code", "over quota")),
+            ..passing_admission()
+        };
+        assert!(check_admission(&refused, &mut l, 1_000_000).is_err());
+        // The NEXT tree's first call, shortly after, must not be blocked by
+        // the refused tree's tentative floor claim.
+        let next = passing_admission();
+        assert!(
+            check_admission(&next, &mut l, 1_000_000 + 1_000).is_ok(),
+            "a step-16-refused tree blocked the next tree's first call"
+        );
+    }
+
+    // -- NIT: a clock rollback reports a conservative (not shorter) wait. ---
+
+    #[test]
+    fn nit_clock_rollback_reports_the_full_conservative_floor_wait() {
+        let mut l = LimiterState::new();
+        assert!(l.admit(true, 10, 3_600_000).is_ok());
+        let e = l.admit(true, 10, 0).unwrap_err();
+        // A rolled-back clock must never produce a SHORTER wait than the
+        // full floor — `saturating_sub` floors elapsed time at zero rather
+        // than treating the rollback as forward elapsed time.
+        assert!(e.detail.contains("wait 10s"), "{}", e.detail);
     }
 }

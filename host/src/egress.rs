@@ -2195,24 +2195,11 @@ fn validate(
                 ),
             )
         })?;
-    // D1 rules 1 + 3, as amended by A3.
-    let policy = connector_policy(
-        state.exec.object_own_policy_raw(&req.connector),
-        &req.connector,
-    )?;
-    // D3 again: the use-grant is the connector's own EXPLICIT `read` list. An
-    // omitted dimension resolves to the host default (public read) — not a list
-    // anyone wrote — and a capability is never granted by a default.
-    if policy.read.is_empty() {
-        return Err(denied(
-            "read-not-explicit",
-            &format!(
-                "the connector at {:?} carries no explicit `read` list; an inherited or \
-                 defaulted read is never a use-grant",
-                req.connector
-            ),
-        ));
-    }
+    // D1 rules 1 + 3 (governedness) plus the explicit-`read` check, as amended
+    // by A3 — both bundled in `connector_own_policy_checks`, ADR-0104 U-1's
+    // own step 9 reuses the SAME bundle. The parsed policy itself is not
+    // needed past this point — only that it validates.
+    connector_own_policy_checks(state.exec.object_own_policy_raw(&req.connector), &req.connector)?;
     let parsed = validate_record(cfg, &req.connector, &record, path)?;
     Ok(Prepared {
         connector: req.connector.clone(),
@@ -2275,6 +2262,32 @@ pub(crate) fn connector_policy(
         ));
     }
     Ok(rec)
+}
+
+/// D3 step 9 (ADR-0104's own numbering): "the connector's own-policy checks of
+/// ADR-0094 D1/D3, unchanged and still absent-indistinguishable" — governedness
+/// ([`connector_policy`]) AND the `read` use-grant being explicit, run
+/// together exactly as [`validate`] already runs them, because ADR-0104 U-1
+/// (`outbound.rs`) needs this SAME bundle at its own step 9, reusing it rather
+/// than re-deriving it (fix round 1, B2). `pub(crate)` for that reuse.
+pub(crate) fn connector_own_policy_checks(
+    raw_policy: Option<String>,
+    connector: &str,
+) -> Result<ObjectPolicyRecord, EgressError> {
+    let policy = connector_policy(raw_policy, connector)?;
+    // D3 again: the use-grant is the connector's own EXPLICIT `read` list. An
+    // omitted dimension resolves to the host default (public read) — not a list
+    // anyone wrote — and a capability is never granted by a default.
+    if policy.read.is_empty() {
+        return Err(EgressError::new(
+            EGRESS_DENIED,
+            format!(
+                "the connector at {connector:?} carries no explicit `read` list; an inherited or \
+                 defaulted read is never a use-grant; rule read-not-explicit"
+            ),
+        ));
+    }
+    Ok(policy)
 }
 
 /// D1: the connector record's host-read members. Every other member is the
@@ -2602,12 +2615,7 @@ pub(crate) fn parse_splice(raw: &str) -> Result<Splice, String> {
             .as_object()
             .ok_or_else(|| "`splice.headers` is not a JSON object".to_string())?;
         for (name, template) in map {
-            if name.is_empty()
-                || name != &name.to_ascii_lowercase()
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            {
+            if !is_lowercase_header_name(name) {
                 return Err(format!(
                     "`splice.headers` name {name:?} is not a lowercase header name"
                 ));
@@ -2635,6 +2643,21 @@ pub(crate) fn parse_splice(raw: &str) -> Result<Splice, String> {
         }
     }
     Ok(out)
+}
+
+/// A lowercase, non-empty, alphanumeric/hyphen/underscore header name. This
+/// single charset allowlist is what already refuses CR/LF, an empty name, and
+/// the byte sequence `${secret:` in a name — none of `$`, `{`, `:`, `\r`,
+/// `\n` are in the allowed set. `pub(crate)` since ADR-0104 U-1
+/// (`outbound.rs`) needs the SAME check for `verbAccess.headers`' own names
+/// (fix round 1, D1-parse-refusals), reusing it rather than a second,
+/// divergent charset.
+pub(crate) fn is_lowercase_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name == name.to_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// D4's placeholder grammar, `\$\{secret:([^}]+)\}`, scanned over ONE
