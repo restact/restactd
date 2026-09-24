@@ -586,18 +586,21 @@ fn parse_verb_access_inner(
 /// `RESTACT_EGRESS_CONNECTOR_PREFIX` (D1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScopeRoot {
-    /// The prefix pattern carries no placeholder segment — D1: "the rule is
-    /// vacuous" (always admitted).
+    /// The prefix pattern carries no placeholder segment and the connector's
+    /// own path literally matches it — D1: "the rule is vacuous" (always
+    /// admitted).
     Vacuous,
     /// The derived scope-root object path.
     Path(String),
-    /// Fix round 1 (SHOULD): the connector's own path does not literally
-    /// match `RESTACT_EGRESS_CONNECTOR_PREFIX`'s non-placeholder segments at
-    /// their positions — too few segments, or a literal segment differs — so
-    /// no scope root can be derived at all. Refused the same way an absent
-    /// scope root is (`outbound-not-admitted`, rule `scope-owner`); see the
-    /// `state-U1.md` fix-round-1 note on whether the approved ADR-0104 text
-    /// already covers this case.
+    /// The connector's own path does not literally match
+    /// `RESTACT_EGRESS_CONNECTOR_PREFIX`'s non-placeholder segments at their
+    /// positions (too few segments, a literal segment differs, or the path
+    /// itself is not a well-formed object path) — so no scope root can be
+    /// derived at all. Refused the same way an absent scope root is
+    /// (`outbound-not-admitted`, rule `scope-owner`). Chris approved this
+    /// clarifying sentence for ADR-0104's scope-root definition, applying
+    /// equally whether or not the pattern carries a placeholder (fix round
+    /// 3, S-C.2 — see `state-U1.md`'s orchestrator ruling).
     NotUnderPrefix,
 }
 
@@ -614,39 +617,63 @@ pub(crate) enum ScopeRoot {
 /// produced a `Path`, silently treating the whole connector path as its own
 /// scope root.
 ///
-/// Fix round 2 (S1, Chris-approved ADR-0104 clarifying sentence — see the
-/// scope-root definition above): fix round 1 still only checked literal
-/// segments up to and including the LAST placeholder, and only required
-/// `seg.len() > idx`, not `seg.len() > pat.len()`. Two holes that left open:
-/// a literal segment AFTER the last placeholder (e.g. the trailing
-/// `connectors` in `ws/{ws}/connectors`) was never checked at all, so
-/// `ws/a/pages/x` still derived a scope root; and a connector path of
-/// EXACTLY the pattern's own length (`ws/a/connectors`, matching every
-/// literal position) also derived one, even though it has no segment of its
-/// own beyond the pattern's literal terminus — it IS the container the
-/// pattern describes, not a connector living under it (contrast the D1
-/// worked example, `ws/a/connectors/nws`, one segment longer). Every
-/// non-placeholder segment of the FULL pattern must now match, and the
-/// connector path must be strictly longer than the whole pattern.
+/// Fix round 2 (S1): fix round 1 still only checked literal segments up to
+/// and including the LAST placeholder, so a literal segment AFTER it (e.g.
+/// the trailing `connectors` in `ws/{ws}/connectors`) was never checked —
+/// `ws/a/pages/x` still derived a scope root. Every non-placeholder segment
+/// of the FULL pattern is now checked.
+///
+/// Fix round 3 (S-B, S-C — the orchestrator's ruling on both, no ADR edit
+/// beyond the round-2 sentence already applied): three corrections to round
+/// 2's version.
+/// - **S-B**: round 2 checked SEGMENTS, never whether `connector_path` was a
+///   well-formed object path at all — `ws/../connectors/x`, `ws//a/…`,
+///   `ws/a%2Fb/…`, a leading/trailing `/`, and a trailing `:verb` suffix
+///   (`ws/a/connectors/nws:refresh`) all still derived a `Path`, the same
+///   hole ADR-0094's own mediated-call surface closes with
+///   [`egress::valid_object_path`] before any read. Reused here rather than
+///   re-derived, refusing anything that function refuses.
+/// - **S-C.1**: round 2 required `seg.len() > pat.len()` (strictly longer
+///   than the WHOLE pattern), reasoning that a connector at exactly the
+///   pattern's own length has no identity segment of its own. Chris ruled
+///   this reasoning does not survive contact with the approved ADR-0104
+///   text: `ws/a/connectors` (exactly `ws/{ws}/connectors`'s length) matches
+///   every non-placeholder segment, so its scope root IS `ws/a`, full stop —
+///   relaxed to `seg.len() >= pat.len()`.
+/// - **S-C.2**: round 2 always returned `Vacuous` for a no-placeholder
+///   pattern, regardless of whether `connector_path` matched it at all —
+///   `derive_scope_root("connectors", "apps/x/nws")` was `Vacuous`. Chris
+///   ruled the approved sentence governs a no-placeholder pattern too: a
+///   non-matching connector refuses (`NotUnderPrefix`); only a MATCHING one
+///   stays `Vacuous`.
 pub(crate) fn derive_scope_root(prefix_pattern: &str, connector_path: &str) -> ScopeRoot {
+    if !egress::valid_object_path(connector_path) {
+        return ScopeRoot::NotUnderPrefix;
+    }
     let pat: Vec<&str> = prefix_pattern
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    let Some(idx) = pat.iter().rposition(|p| is_placeholder_seg(p)) else {
-        return ScopeRoot::Vacuous;
-    };
     let seg: Vec<&str> = connector_path
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    if seg.len() <= pat.len() {
+    if seg.len() < pat.len() {
         return ScopeRoot::NotUnderPrefix;
     }
-    for (p, s) in pat.iter().zip(seg.iter()) {
-        if !is_placeholder_seg(p) && p != s {
-            return ScopeRoot::NotUnderPrefix;
-        }
+    let literal_match = pat
+        .iter()
+        .zip(seg.iter())
+        .all(|(p, s)| is_placeholder_seg(p) || p == s);
+    let Some(idx) = pat.iter().rposition(|p| is_placeholder_seg(p)) else {
+        return if literal_match {
+            ScopeRoot::Vacuous
+        } else {
+            ScopeRoot::NotUnderPrefix
+        };
+    };
+    if !literal_match {
+        return ScopeRoot::NotUnderPrefix;
     }
     ScopeRoot::Path(seg[..=idx].join("/"))
 }
@@ -793,6 +820,12 @@ pub(crate) struct AdmissionRequest {
     pub(crate) connector_own_policy: Result<(), EgressError>,
     /// Step 10.
     pub(crate) verb_access: VerbAccessOutcome,
+    /// This connector's own object path — e.g. `ws/a/connectors/nws`. Fix
+    /// round 3 (S-A): the identity a [`FloorClaim`] is bound to, so a claim
+    /// genuinely won for one connector can never be mistaken for one held
+    /// against a different connector (even if the caller's own step-7 "only
+    /// one connector per tree" bookkeeping is itself wrong).
+    pub(crate) connector: String,
     /// Step 11: this connector's own derived scope root.
     pub(crate) scope_root: ScopeRoot,
     /// Step 11: the scope root object's `$owner`, `None` if it does not exist.
@@ -817,11 +850,8 @@ pub(crate) struct AdmissionRequest {
     pub(crate) adr0094_refusal: Option<EgressError>,
 }
 
-/// An unforgeable proof that this connector's D5 admission floor has already
-/// been claimed by a genuinely ADMITTED call earlier in this tree. The
-/// private field means the only way to produce one is for [`check_admission`]
-/// to grant it — on the FINAL `Ok`, after every later step (16) has also
-/// passed — never a caller.
+/// A proof that THIS connector's D5 admission floor has already been claimed
+/// by a genuinely ADMITTED call earlier in this tree.
 ///
 /// Fix round 2, B1 (BLOCKING): the deleted `is_first_call_in_tree: bool`
 /// field let a caller assert "not the tree's first call" independently of
@@ -834,13 +864,39 @@ pub(crate) struct AdmissionRequest {
 /// floor with no claim ever held by either. Both trace to the same root
 /// cause: "first call" was a caller-supplied bool, not a fact this module
 /// tracked. Each tree now holds its own `&mut Option<FloorClaim>` across
-/// calls: the floor is checked only while it is `None`, and it is set only
-/// once, on the call that is genuinely admitted end-to-end — so a refused
-/// attempt (whether refused by the floor itself or by a later step) can
-/// never be mistaken for a claim, and a retry is floor-checked exactly like
-/// a first attempt, because as far as this module can tell, it is one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FloorClaim(());
+/// calls: the floor is checked only while it holds no claim FOR THIS
+/// CONNECTOR, and a claim is set only once, on the call that is genuinely
+/// admitted end-to-end — so a refused attempt (whether refused by the floor
+/// itself or by a later step) can never be mistaken for a claim, and a retry
+/// is floor-checked exactly like a first attempt, because as far as this
+/// module can tell, it is one.
+///
+/// Fix round 3 (S-A): what this actually enforces, precisely — no more, no
+/// less. `check_admission` is the only function IN THIS FILE that
+/// constructs one, on the final `Ok`; every other function in this module
+/// only reads `floor_claim`'s `Option`, never constructs a `FloorClaim`
+/// itself. It carries no `Clone`/`PartialEq`/`Eq` (fix round 3: the reviewer
+/// cloned one claim into a second tree's slot and reused a saved one across
+/// trees — both produced a wrongly-admitted call; neither is possible
+/// without a working `.clone()`/`==`, so removing them removes both). It
+/// stores the connector's own path, so a claim genuinely won for one
+/// connector is never mistaken for one held against a different connector
+/// (see the cross-connector match below) — this is a SEPARATE, independent
+/// backstop to step 7's "only one connector per tree" check, for a caller
+/// whose own step-7 bookkeeping is itself wrong. It does **not** prevent
+/// something being constructed as `FloorClaim(some_string)` by other code
+/// inside this same source file (Rust's module privacy, not a stronger
+/// guarantee) — the actual backstop against a bad U-3 caller is that
+/// `check_admission` is the only real caller, and `LimiterState::admit` is
+/// private to this module, so nothing outside `outbound.rs` can drive either
+/// half of the floor directly.
+///
+/// **U-3 MUST**: the `Option<FloorClaim>` slot's lifetime is exactly one
+/// tree's — never persisted across trees (e.g. never kept inside
+/// `LimiterState` or anywhere per-connector), and never reused by cloning or
+/// copying a saved value into a later tree's slot.
+#[derive(Debug)]
+pub(crate) struct FloorClaim(String);
 
 /// D3: the 16-step admission precedence predicate, pure. Returns the FIRST
 /// step's refusal in order — never a later one, even when several steps would
@@ -927,16 +983,24 @@ pub(crate) fn check_admission(
     }
     // 9 (D4 ¶2's dual `read` admission, PLUS ADR-0094's own D1/D3 connector-
     // policy checks, folded into this SAME step, ahead of `verbAccess`,
-    // rather than leaking it out through step 16 — fix round 1, B2). Fix
-    // round 2 correction: this step is NOT fully indistinguishable, and the
-    // detail below must not leak the connector path either. "Lacks read",
-    // "read only inherited/defaulted" (rule `read-not-explicit`), and "no
-    // connector at this path" all share the SAME `egress-denied` code and a
-    // path-free detail — that trio is deliberately absent-indistinguishable.
-    // An UNGOVERNED connector is a DIFFERENT case: it refuses with the
-    // distinct `egress-connector-ungoverned` code (ADR-0094 D1 rule 1/3) —
-    // governedness was never meant to hide behind the read-admission signal,
-    // only the read-vs-absent distinction is.
+    // rather than leaking it out through step 16 — fix round 1, B2).
+    //
+    // Fix round 3 correction (N-b): the round-2 comment here overclaimed.
+    // Only the two READ-ADMISSION checks immediately below (`frame_admitted_
+    // by_connector_read`, `invoker_admitted_by_connector_read`) are the
+    // existence oracle — a principal who lacks read must learn nothing, so
+    // BOTH their details stay generic and path-free, indistinguishable from
+    // "no connector at this path at all". `connector_own_policy`'s checks
+    // are reached only AFTER those read checks already passed, so by
+    // construction the caller has ALREADY proven it can read this connector
+    // — its detail (`egress.rs`'s `connector_own_policy_checks`, rule
+    // `read-not-explicit`) DOES name the connector path, and that is not an
+    // oracle leak, because nothing new is disclosed to a principal who
+    // couldn't otherwise have learned the connector exists. The DISTINCT
+    // error code between an ungoverned connector (`egress-connector-
+    // ungoverned`) and a plain read failure (`egress-denied`) is a separate,
+    // narrower fact fix round 2 already established and is unaffected by
+    // this correction.
     if !req.frame_admitted_by_connector_read {
         return Err(EgressError::new(
             egress::EGRESS_DENIED,
@@ -1022,24 +1086,32 @@ pub(crate) fn check_admission(
             ),
         ));
     }
-    // Fix round 1 (SHOULD, slot metering) + fix round 2 (B1, BLOCKING):
-    // snapshot the limiter before tentatively claiming the floor, so a LATER
-    // refusal (step 16) can roll it back — D5's floor is claimed by a call
-    // that is truly admitted; a call this function goes on to refuse never
-    // was, and a refused tree must not block the NEXT tree's otherwise-
-    // legitimate first call. `is_first_call_in_tree` is derived from
-    // `floor_claim`, never from a caller-supplied bool (see [`FloorClaim`]):
-    // tentative here at step 15, committed only after step 16 also passes.
+    // Fix round 1 (SHOULD, slot metering) + fix round 2 (B1, BLOCKING) + fix
+    // round 3 (S-A, connector binding): snapshot the limiter before
+    // tentatively claiming the floor, so a LATER refusal (step 16) can roll
+    // it back — D5's floor is claimed by a call that is truly admitted; a
+    // call this function goes on to refuse never was, and a refused tree
+    // must not block the NEXT tree's otherwise-legitimate first call.
+    // `is_first_call_in_tree` is derived from `floor_claim`, never from a
+    // caller-supplied bool (see [`FloorClaim`]) — AND a claim held for a
+    // DIFFERENT connector than this one is treated exactly like no claim at
+    // all, never as "later call in tree, skip the floor": tentative here at
+    // step 15, committed (bound to `req.connector`) only after step 16 also
+    // passes.
     let pre_admit = limiter.clone();
-    let is_first_call_in_tree = floor_claim.is_none();
+    let claim_is_for_this_connector = matches!(
+        floor_claim.as_ref(),
+        Some(FloorClaim(claimed)) if *claimed == req.connector
+    );
+    let is_first_call_in_tree = !claim_is_for_this_connector;
     limiter.admit(is_first_call_in_tree, va.min_interval_seconds, now_ms)?;
     // 16: ADR-0094's remaining refusals, pre-resolved by the caller.
     if let Some(e) = &req.adr0094_refusal {
         *limiter = pre_admit;
         return Err(e.clone());
     }
-    if floor_claim.is_none() {
-        *floor_claim = Some(FloorClaim(()));
+    if is_first_call_in_tree {
+        *floor_claim = Some(FloorClaim(req.connector.clone()));
     }
     Ok(())
 }
@@ -1076,7 +1148,12 @@ impl LimiterState {
     /// what it asked for. [`check_admission`]'s [`FloorClaim`] is what makes
     /// the overall admission path safe against that (fix round 2, B1); this
     /// method never re-derives the claim itself.
-    pub(crate) fn admit(
+    ///
+    /// Fix round 3 (S-A): private, not `pub(crate)` — nothing outside this
+    /// module ever called it directly, so nothing outside this module can
+    /// bypass `check_admission`'s `FloorClaim` gate by driving the limiter
+    /// on its own.
+    fn admit(
         &mut self,
         is_first_call_in_tree: bool,
         min_interval_seconds: u64,
@@ -1114,9 +1191,20 @@ impl LimiterState {
 
     /// D5: record an upstream `429`/`503`'s `Retry-After`, already resolved to
     /// a (capped) second count by [`parse_retry_after_seconds`].
+    ///
+    /// Fix round 3 (N-d): takes the MAX of the new block end and any block
+    /// already in effect, rather than unconditionally overwriting — two
+    /// in-flight `429`s (e.g. one with a long `Retry-After`, a second racing
+    /// in shortly after with a short one) must not let the shorter one
+    /// shorten a block the first one already extended. The conservative
+    /// choice is the LONGER wait.
     pub(crate) fn record_retry_after_seconds(&mut self, seconds: u64, now_ms: u64) {
         let capped = seconds.min(MAX_RETRY_AFTER_SECONDS);
-        self.blocked_until_ms = Some(now_ms.saturating_add(capped.saturating_mul(1000)));
+        let candidate = now_ms.saturating_add(capped.saturating_mul(1000));
+        self.blocked_until_ms = Some(match self.blocked_until_ms {
+            Some(existing) => existing.max(candidate),
+            None => candidate,
+        });
     }
 }
 
@@ -1331,10 +1419,25 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i128 {
 /// host reads no other HTTP-date variant, and a day outside `1..=31` (fix
 /// round 1, SHOULD: "day 99 is not a date") is refused rather than fed to the
 /// arithmetic below.
+/// Fix round 3 (N-a): the IMF-fixdate grammar (RFC 9110 §5.6.7) is exact
+/// digit counts, never a sign — `day`/`hour`/`minute`/`second` are `2DIGIT`,
+/// `year` is `4DIGIT`. Fix round 2 only closed the year's SIGN half
+/// (`+2099`); every other field still parsed via a bare, sign-and-length-
+/// permissive `.parse()`, so `Wed, +1 Oct 2099 …` (a signed day),
+/// `Wed, 21 Oct 2099 -0:+0:+0 GMT` (signed time fields), and
+/// `Wed, 21 Oct 20990 …` (a 5-digit year) all still parsed as if valid. One
+/// exact-count, no-sign check, shared by every field.
+fn parse_exact_digit_field(s: &str, digits: usize) -> Option<i128> {
+    if s.len() != digits || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
 fn parse_http_date_seconds_since_epoch(s: &str) -> Option<i128> {
     let (_, rest) = s.trim().split_once(", ")?;
     let mut parts = rest.split_whitespace();
-    let day: u32 = parts.next()?.parse().ok()?;
+    let day = parse_exact_digit_field(parts.next()?, 2)?;
     if !(1..=31).contains(&day) {
         return None;
     }
@@ -1353,23 +1456,16 @@ fn parse_http_date_seconds_since_epoch(s: &str) -> Option<i128> {
         "Dec" => 12,
         _ => return None,
     };
-    // Fix round 2 (nit): the IMF-fixdate year is `4DIGIT` (RFC 9110), never
-    // signed — bare `.parse::<i64>()` accepts a leading `+` (e.g. `+2099`),
-    // same class of bug as the delta-seconds/`minIntervalSeconds`/
-    // `callsPerTree` cases fix round 1 already closed.
-    let year_str = parts.next()?;
-    if year_str.is_empty() || !year_str.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let year: i64 = year_str.parse().ok()?;
+    let year = parse_exact_digit_field(parts.next()?, 4)?;
+    let year = i64::try_from(year).ok()?;
     let time = parts.next()?;
     if parts.next()? != "GMT" || parts.next().is_some() {
         return None;
     }
     let mut t = time.split(':');
-    let hh: i128 = t.next()?.parse().ok()?;
-    let mm: i128 = t.next()?.parse().ok()?;
-    let ss: i128 = t.next()?.parse().ok()?;
+    let hh = parse_exact_digit_field(t.next()?, 2)?;
+    let mm = parse_exact_digit_field(t.next()?, 2)?;
+    let ss = parse_exact_digit_field(t.next()?, 2)?;
     if t.next().is_some()
         || !(0..24).contains(&hh)
         || !(0..60).contains(&mm)
@@ -1377,6 +1473,7 @@ fn parse_http_date_seconds_since_epoch(s: &str) -> Option<i128> {
     {
         return None;
     }
+    let day = u32::try_from(day).ok()?;
     let days = days_from_civil(year, month, day);
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
 }
@@ -1845,6 +1942,7 @@ mod tests {
             frame_admitted_by_connector_read: true,
             invoker_admitted_by_connector_read: true,
             connector_own_policy: Ok(()),
+            connector: CONNECTOR.to_string(),
             verb_access: VerbAccessOutcome::Valid(baseline_va()),
             scope_root: ScopeRoot::Path("ws/a".to_string()),
             scope_root_owner: Some("alice".to_string()),
@@ -1965,15 +2063,26 @@ mod tests {
         // Fix round 2 correction: round 1's state file claimed this was
         // already fixed; it was not — the detail still interpolated
         // `req.calling_route`. Pinning it now.
+        //
+        // Fix round 3 (N-b): the reviewer's narrow-pin probe found that ONLY
+        // `calling_route` was checked — a mutation naming `req.scope_root`
+        // instead survived, 90/90. Both are pinned now, over a scope root
+        // distinctive enough that a Debug-formatted leak is unmistakable.
         let req = AdmissionRequest {
             frame_admitted_by_connector_read: false,
             calling_route: "ws/a/feeds/nws:refresh".to_string(),
+            scope_root: ScopeRoot::Path("ws/distinctive-scope-root-marker".to_string()),
             ..passing_admission()
         };
         let err = admits(&req).unwrap_err();
         assert!(
             !err.detail.contains("ws/a/feeds/nws:refresh"),
             "step 9's read refusal must not leak the connector's own route: {}",
+            err.detail
+        );
+        assert!(
+            !err.detail.contains("distinctive-scope-root-marker"),
+            "step 9's read refusal must not leak the scope root: {}",
             err.detail
         );
     }
@@ -2212,6 +2321,40 @@ mod tests {
         assert!(claim.is_none());
         assert!(check_admission(&passing_admission(), &mut limiter, &mut claim, 2_000).is_err());
         assert!(claim.is_none());
+    }
+
+    #[test]
+    fn s_a_floor_claim_for_one_connector_is_ignored_for_a_different_connector() {
+        // Fix round 3, S-A — the reviewer's cross-connector probe: a claim
+        // slot handed, by caller bug, to a SECOND connector's
+        // `check_admission` call must never be trusted as "later call in
+        // tree, skip the floor" for that second connector — it is bound to
+        // the FIRST connector's identity and is ignored here, so the second
+        // connector's OWN floor (already genuinely claimed by an unrelated
+        // tree) still refuses.
+        let mut c1 = LimiterState::new();
+        let mut c2 = LimiterState::new();
+        const OTHER_CONNECTOR: &str = "ws/b/connectors/other";
+
+        // An unrelated tree genuinely claims c2's floor at t=0.
+        let req_c2 = AdmissionRequest {
+            connector: OTHER_CONNECTOR.to_string(),
+            ..passing_admission()
+        };
+        let mut other_claim: Option<FloorClaim> = None;
+        assert!(check_admission(&req_c2, &mut c2, &mut other_claim, 0).is_ok());
+
+        // Tree X genuinely claims c1's floor at t=0 (a DIFFERENT connector —
+        // `passing_admission()`'s default `connector`, `CONNECTOR`).
+        let mut x_claim: Option<FloorClaim> = None;
+        assert!(check_admission(&passing_admission(), &mut c1, &mut x_claim, 0).is_ok());
+
+        // Tree X's own claim, bound to c1, is then (by caller bug) handed to
+        // a call against c2 at 1s — step 7's "only one connector per tree"
+        // is the FIRST line of defense against this and is not modeled here;
+        // this is the independent backstop for when it fails.
+        let r = check_admission(&req_c2, &mut c2, &mut x_claim, 1_000);
+        assert_eq!(r.unwrap_err().code, OUTBOUND_TOO_SOON);
     }
 
     // -- D5 limiter: hand cases + a small oracle model -----------------------
@@ -2496,8 +2639,15 @@ mod tests {
         }
 
         fn retry_after(&mut self, seconds: u64, now_ms: u64) {
+            // Fix round 3 (N-d): a shorter, later Retry-After must not
+            // shorten a longer block already in effect — the conservative
+            // choice is the MAX of the two candidate block ends.
             let capped = seconds.min(24 * 60 * 60);
-            self.blocked_until_ms = Some(now_ms + capped * 1000);
+            let candidate = now_ms + capped * 1000;
+            self.blocked_until_ms = Some(match self.blocked_until_ms {
+                Some(existing) => existing.max(candidate),
+                None => candidate,
+            });
         }
     }
 
@@ -2663,6 +2813,47 @@ mod tests {
     }
 
     #[test]
+    fn n_a_http_date_day_is_refused_when_signed() {
+        // Fix round 3, N-a — the reviewer's first input: a signed day.
+        assert_eq!(
+            parse_retry_after_seconds("Wed, +1 Oct 2099 07:28:00 GMT", 0),
+            None
+        );
+    }
+
+    #[test]
+    fn n_a_http_date_time_fields_are_refused_when_signed() {
+        // Fix round 3, N-a — the reviewer's second input: signed
+        // hour/minute/second, all at once.
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 21 Oct 2099 -0:+0:+0 GMT", 0),
+            None
+        );
+    }
+
+    #[test]
+    fn n_a_http_date_year_wrong_digit_count_is_refused() {
+        // Fix round 3, N-a — the reviewer's third input: a 5-digit year, all
+        // digits, no sign — the length half of `4DIGIT`, distinct from the
+        // sign half `should_retry_after_http_date_year_plus_sign_is_refused`
+        // already pins.
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 21 Oct 20990 07:28:00 GMT", 0),
+            None
+        );
+    }
+
+    #[test]
+    fn n_a_http_date_day_wrong_digit_count_is_refused() {
+        // A single-digit day (`2DIGIT` requires exactly two) is refused —
+        // the same length requirement as the year, for the day field.
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 1 Oct 2099 07:28:00 GMT", 0),
+            None
+        );
+    }
+
+    #[test]
     fn should_retry_after_record_uncapped_input_is_still_capped() {
         // M5: `record_retry_after_seconds` itself must cap, not just the
         // header-value PARSER above it.
@@ -2672,6 +2863,21 @@ mod tests {
         assert!(l
             .admit(true, 10, (MAX_RETRY_AFTER_SECONDS + 1) * 1000)
             .is_ok());
+    }
+
+    #[test]
+    fn n_d_record_retry_after_seconds_keeps_the_longer_of_two_in_flight_blocks() {
+        // A long block recorded first (e.g. from one in-flight 429), then a
+        // SHORTER one races in (a second in-flight 429/503) — the shorter
+        // one must never shorten the block a longer one already set.
+        let mut l = LimiterState::new();
+        l.record_retry_after_seconds(3600, 0); // blocked until 3_600_000ms
+        l.record_retry_after_seconds(60, 1_000); // would only block until 61_000ms
+        assert!(
+            l.admit(true, 10, 61_000).is_err(),
+            "a shorter, later Retry-After must not shorten an existing longer block"
+        );
+        assert!(l.admit(true, 10, 3_600_000).is_ok());
     }
 
     // -- SHOULD: `derive_scope_root` refuses a connector off the pattern. ----
@@ -2705,21 +2911,21 @@ mod tests {
         );
         // - `ws/a`: too few segments even to complete a literal check across
         //   the WHOLE pattern (already refused before this fix too, but for
-        //   the wrong reason — `seg.len() <= idx`, not `<= pat.len()`).
+        //   the wrong reason — `seg.len() <= idx`, not `< pat.len()`).
         assert_eq!(
             derive_scope_root("ws/{ws}/connectors", "ws/a"),
             ScopeRoot::NotUnderPrefix
         );
-        // - `ws/a/connectors`: matches every literal position, but has NO
-        //   segment of its own beyond the pattern's own literal terminus —
-        //   it IS the container the pattern describes, not a connector
-        //   living under it.
+        // - `ws/a/connectors`: fix round 3, S-C.1 (Chris's ruling) — a
+        //   connector at EXACTLY the pattern's own length, matching every
+        //   literal position, DOES derive `ws/a` per the approved ADR text.
+        //   Fix round 2 wrongly required a segment beyond the whole pattern;
+        //   relaxed here to `seg.len() >= pat.len()`.
         assert_eq!(
             derive_scope_root("ws/{ws}/connectors", "ws/a/connectors"),
-            ScopeRoot::NotUnderPrefix
+            ScopeRoot::Path("ws/a".to_string())
         );
-        // The legitimate match — one segment LONGER than the whole pattern,
-        // matching every literal position — still derives its scope root.
+        // The one-segment-longer case still derives the same scope root.
         assert_eq!(
             derive_scope_root("ws/{ws}/connectors", "ws/a/connectors/nws"),
             ScopeRoot::Path("ws/a".to_string())
@@ -2729,6 +2935,50 @@ mod tests {
     #[test]
     fn should_scope_owner_ok_refuses_not_under_prefix() {
         assert!(scope_owner_ok(&ScopeRoot::NotUnderPrefix, Some("alice"), "alice").is_err());
+    }
+
+    #[test]
+    fn s_b_derive_scope_root_refuses_a_connector_path_that_is_not_a_valid_object_path() {
+        // Fix round 3, S-B — the reviewer's table: every one of these still
+        // derived a `Path` under fix round 2's SEGMENT-only check, none of
+        // them is a well-formed object path `egress::valid_object_path`
+        // would ever admit.
+        const PAT: &str = "ws/{ws}/connectors";
+        for bad in [
+            "ws/m/connectors/../../a/connectors/evil", // interior `..`
+            "ws/../connectors/x",                      // interior `..`
+            "ws/./connectors/x",                       // interior `.`
+            "ws//a/connectors/nws",                    // `//` (empty segment)
+            "/ws/a/connectors/nws/",                   // leading AND trailing `/`
+            "ws/%2e%2e/connectors/x",                  // `%2e%2e` (percent-escape)
+            "ws/a%2Fb/connectors/x",                   // `%2F` (percent-escape)
+            "ws/a/connectors/nws:refresh",             // `:` (verb separator)
+        ] {
+            assert_eq!(
+                derive_scope_root(PAT, bad),
+                ScopeRoot::NotUnderPrefix,
+                "input {bad:?} should refuse, not derive a scope root"
+            );
+        }
+    }
+
+    #[test]
+    fn s_c2_no_placeholder_pattern_refuses_a_non_matching_connector_stays_vacuous_for_a_matching_one(
+    ) {
+        // Fix round 3, S-C.2 (Chris's ruling, no ADR edit): the approved
+        // sentence governs a no-placeholder pattern too.
+        assert_eq!(
+            derive_scope_root("connectors", "apps/x/nws"),
+            ScopeRoot::NotUnderPrefix
+        );
+        assert_eq!(
+            derive_scope_root("connectors", "connectors/nws"),
+            ScopeRoot::Vacuous
+        );
+        assert_eq!(
+            derive_scope_root("connectors", "connectors"),
+            ScopeRoot::Vacuous
+        );
     }
 
     #[test]
