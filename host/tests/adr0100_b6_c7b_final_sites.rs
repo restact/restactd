@@ -251,6 +251,22 @@ fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> Arc<Mutex<Vec<u8>>> {
     log
 }
 
+/// The bound on [`HostProc::stderr_when`] / [`HostProc::wait_for_line`]'s
+/// condition wait (review-B6-c7b.md m-8; the same bound as c7a's
+/// `STDERR_WAIT`, 4b47a14).
+const STDERR_WAIT: Duration = Duration::from_secs(30);
+
+/// Exact-line presence, over COMPLETE lines only.
+fn has_line(stderr: &str, expected: &str) -> bool {
+    stderr.lines().any(|l| l == expected)
+}
+
+/// JSON-line presence: some complete line parses as JSON with this exact
+/// `message` field.
+fn has_json_message(stderr: &str, expected: &str) -> bool {
+    json_lines(stderr).into_iter().any(|v| v.get("message").and_then(|m| m.as_str()) == Some(expected))
+}
+
 struct HostProc {
     child: Child,
     base: String,
@@ -300,8 +316,16 @@ impl HostProc {
         Self { child, base, err, out, _owned: None }
     }
 
-    /// Poll until BOTH captured streams stop growing (review-B6-c7a.md n-2:
-    /// never read straight after `/healthz`).
+    /// Poll until BOTH captured streams stop growing. review-B6-c7b.md m-8:
+    /// this is a STOP-GROWING heuristic, not a condition wait -- if the
+    /// reader thread is starved for as little as 200ms while bytes sit in
+    /// the pipe, it returns early and a presence assertion downstream reads
+    /// a short buffer. Kept ONLY for genuine ABSENCE assertions (a line that
+    /// must never appear regardless of how long we wait), each paired with
+    /// a presence control in the same test; every PRESENCE assertion below
+    /// uses [`Self::stderr_when`] / [`Self::wait_for_line`] instead, which
+    /// wait on the EXACT condition the assertion reads (review-B6-c7a.md
+    /// R2-n3's mechanism, commit 4b47a14).
     fn settle(&self) {
         let len = || self.err.lock().expect("log mutex").len() + self.out.lock().expect("log mutex").len();
         let mut last = len();
@@ -317,6 +341,33 @@ impl HostProc {
                 last = now;
             }
         }
+    }
+
+    /// review-B6-c7b.md m-8 (the c7a R2-n3 / 4b47a14 mechanism): poll for
+    /// `ready` over the captured stderr's COMPLETE LINES ONLY (a half-read
+    /// event can neither satisfy nor falsify it), bounded by
+    /// [`STDERR_WAIT`]. Returns the text either way, so a condition that
+    /// NEVER holds fails the caller's own assertion after the deadline
+    /// instead of hanging forever.
+    fn stderr_when(&self, ready: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + STDERR_WAIT;
+        loop {
+            let text = {
+                let b = self.err.lock().expect("log mutex");
+                let end = b.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+                String::from_utf8_lossy(&b[..end]).into_owned()
+            };
+            if ready(&text) || Instant::now() > deadline {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Convenience over [`Self::stderr_when`]: wait for one EXACT stderr
+    /// line -- the shape most presence assertions in this file read.
+    fn wait_for_line(&self, needle: &str) -> String {
+        self.stderr_when(|s| has_line(s, needle))
     }
 
     fn stderr_text(&self) -> String {
@@ -459,13 +510,14 @@ const QUOTA_WINDOW_WARNING: &str = "warning: RESTACT_QUOTA_WINDOW_SECS='1h' is n
 #[test]
 fn b6c7b_quota_window_warning_byte_identical() {
     let host = HostProc::start(&[("RESTACT_QUOTA_WINDOW_SECS", "1h")]);
-    assert_line_count(&host.stderr_text(), QUOTA_WINDOW_WARNING, 1);
+    assert_line_count(&host.wait_for_line(QUOTA_WINDOW_WARNING), QUOTA_WINDOW_WARNING, 1);
 }
 
 #[test]
 fn b6c7b_json_format_quota_window_warning_is_a_warn_event_on_restact_boot() {
     let host = HostProc::start(&[("RESTACT_QUOTA_WINDOW_SECS", "1h"), ("RESTACT_LOG_FORMAT", "json")]);
-    assert_json_line(&host.stderr_text(), QUOTA_WINDOW_WARNING, "restact.boot", "WARN");
+    let stderr = host.stderr_when(|s| has_json_message(s, QUOTA_WINDOW_WARNING));
+    assert_json_line(&stderr, QUOTA_WINDOW_WARNING, "restact.boot", "WARN");
 }
 
 const QUOTA_POSTURE_LINE: &str = "quota: fuel=1000 calls=off storage_bytes=off window=60s";
@@ -473,7 +525,7 @@ const QUOTA_POSTURE_LINE: &str = "quota: fuel=1000 calls=off storage_bytes=off w
 #[test]
 fn b6c7b_quota_posture_line_byte_identical() {
     let host = HostProc::start(&[("RESTACT_QUOTA_FUEL", "1000"), ("RESTACT_QUOTA_WINDOW_SECS", "60")]);
-    assert_line_count(&host.stderr_text(), QUOTA_POSTURE_LINE, 1);
+    assert_line_count(&host.wait_for_line(QUOTA_POSTURE_LINE), QUOTA_POSTURE_LINE, 1);
 }
 
 #[test]
@@ -483,7 +535,8 @@ fn b6c7b_json_format_quota_posture_line_is_an_info_event_on_restact_boot() {
         ("RESTACT_QUOTA_WINDOW_SECS", "60"),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    assert_json_line(&host.stderr_text(), QUOTA_POSTURE_LINE, "restact.boot", "INFO");
+    let stderr = host.stderr_when(|s| has_json_message(s, QUOTA_POSTURE_LINE));
+    assert_json_line(&stderr, QUOTA_POSTURE_LINE, "restact.boot", "INFO");
 }
 
 const ADMIN_RESET_WARNING: &str = "warning: RESTACT_ADMIN_RESET='owner' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF";
@@ -492,7 +545,7 @@ const ADMIN_CHECKPOINT_WARNING: &str = "warning: RESTACT_ADMIN_CHECKPOINT='prop:
 #[test]
 fn b6c7b_admin_matcher_warning_byte_identical_for_both_env_keys() {
     let host = HostProc::start(&[("RESTACT_ADMIN_RESET", "owner"), ("RESTACT_ADMIN_CHECKPOINT", "prop:x,role:ops")]);
-    let stderr = host.stderr_text();
+    let stderr = host.stderr_when(|s| has_line(s, ADMIN_RESET_WARNING) && has_line(s, ADMIN_CHECKPOINT_WARNING));
     assert_line_count(&stderr, ADMIN_RESET_WARNING, 1);
     assert_line_count(&stderr, ADMIN_CHECKPOINT_WARNING, 1);
 }
@@ -504,7 +557,8 @@ fn b6c7b_json_format_admin_matcher_warning_is_a_warn_event_on_restact_boot() {
         ("RESTACT_ADMIN_CHECKPOINT", "prop:x,role:ops"),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let stderr = host.stderr_text();
+    let stderr =
+        host.stderr_when(|s| has_json_message(s, ADMIN_RESET_WARNING) && has_json_message(s, ADMIN_CHECKPOINT_WARNING));
     assert_json_line(&stderr, ADMIN_RESET_WARNING, "restact.boot", "WARN");
     assert_json_line(&stderr, ADMIN_CHECKPOINT_WARNING, "restact.boot", "WARN");
 }
@@ -523,13 +577,14 @@ const POOL_WARNING: &str = "warning: pooling allocator unavailable (maximum memo
 #[test]
 fn b6c7b_pooling_allocator_fallback_warning_byte_identical() {
     let host = HostProc::start(&[POOL_ENV]);
-    assert_line_count(&host.stderr_text(), POOL_WARNING, 1);
+    assert_line_count(&host.wait_for_line(POOL_WARNING), POOL_WARNING, 1);
 }
 
 #[test]
 fn b6c7b_json_format_pooling_allocator_fallback_is_a_warn_event_on_restact_wasm() {
     let host = HostProc::start(&[POOL_ENV, ("RESTACT_LOG_FORMAT", "json")]);
-    assert_json_line(&host.stderr_text(), POOL_WARNING, "restact.wasm", "WARN");
+    let stderr = host.stderr_when(|s| has_json_message(s, POOL_WARNING));
+    assert_json_line(&stderr, POOL_WARNING, "restact.wasm", "WARN");
 }
 
 const TRIVIAL_JS: &str = r#"function invoke(i){ return "ok"; }"#;
@@ -572,7 +627,7 @@ fn b6c7b_restored_verbs_notice_byte_identical_on_restart() {
     let Some(runner) = js_runner() else { return };
     let (dir, _) = store_with_one_js_verb(&runner, "c7b-restore:go");
     let host = HostProc::start_at(dir.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
-    assert_line_count(&host.stderr_text(), RESTORED_LINE, 1);
+    assert_line_count(&host.wait_for_line(RESTORED_LINE), RESTORED_LINE, 1);
 }
 
 #[test]
@@ -583,7 +638,8 @@ fn b6c7b_json_format_restored_verbs_notice_is_an_info_event_on_restact_wasm() {
         dir.path(),
         &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")), ("RESTACT_LOG_FORMAT", "json")],
     );
-    assert_json_line(&host.stderr_text(), RESTORED_LINE, "restact.wasm", "INFO");
+    let stderr = host.stderr_when(|s| has_json_message(s, RESTORED_LINE));
+    assert_json_line(&stderr, RESTORED_LINE, "restact.wasm", "INFO");
 }
 
 #[test]
@@ -592,7 +648,8 @@ fn b6c7b_blob_missing_warning_byte_identical() {
     let (dir, sha) = store_with_one_js_verb(&runner, "c7b-missing:go");
     std::fs::remove_file(blob_file(dir.path(), &sha)).expect("delete the blob");
     let host = HostProc::start_at(dir.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
-    assert_line_count(&host.stderr_text(), &format!("warning: blob {sha} missing for 'c7b-missing:go'"), 1);
+    let expected = format!("warning: blob {sha} missing for 'c7b-missing:go'");
+    assert_line_count(&host.wait_for_line(&expected), &expected, 1);
 }
 
 /// JSON twin AND rule-8 sentinel twin: the route is the DEPLOYER's choice.
@@ -606,8 +663,9 @@ fn b6c7b_json_format_blob_missing_is_a_warn_event_on_restact_guest_wasm_and_the_
         dir.path(),
         &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")), ("RESTACT_LOG_FORMAT", "json")],
     );
-    let stderr = host.stderr_text();
-    assert_json_line(&stderr, &format!("warning: blob {sha} missing for '{route}'"), "restact.guest.wasm", "WARN");
+    let expected = format!("warning: blob {sha} missing for '{route}'");
+    let stderr = host.stderr_when(|s| has_json_message(s, &expected));
+    assert_json_line(&stderr, &expected, "restact.guest.wasm", "WARN");
     assert_sentinel_only_on_guest_targets(&stderr, "C7B-SENTINEL-ROUTE");
 }
 
@@ -626,7 +684,8 @@ fn b6c7b_blob_read_failed_warning_byte_identical() {
     let (dir, sha) = store_with_one_js_verb(&runner, "c7b-corrupt:go");
     std::fs::write(blob_file(dir.path(), &sha), CORRUPT_BLOB_BYTES).expect("corrupt the blob");
     let host = HostProc::start_at(dir.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
-    assert_line_count(&host.stderr_text(), &blob_read_failed_line("c7b-corrupt:go", &sha), 1);
+    let expected = blob_read_failed_line("c7b-corrupt:go", &sha);
+    assert_line_count(&host.wait_for_line(&expected), &expected, 1);
 }
 
 #[test]
@@ -638,12 +697,9 @@ fn b6c7b_json_format_blob_read_failed_is_a_warn_event_on_restact_guest_wasm() {
         dir.path(),
         &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")), ("RESTACT_LOG_FORMAT", "json")],
     );
-    assert_json_line(
-        &host.stderr_text(),
-        &blob_read_failed_line("c7b-corrupt-json:go", &sha),
-        "restact.guest.wasm",
-        "WARN",
-    );
+    let expected = blob_read_failed_line("c7b-corrupt-json:go", &sha);
+    let stderr = host.stderr_when(|s| has_json_message(s, &expected));
+    assert_json_line(&stderr, &expected, "restact.guest.wasm", "WARN");
 }
 
 /// Point the record at a content-addressed blob that is NOT a component and
@@ -679,7 +735,8 @@ fn b6c7b_index_record_skip_warning_byte_identical() {
     let (dir, _) = store_with_one_js_verb(&runner, "c7b-skip:go");
     make_record_a_retired_core_module(dir.path(), "c7b-skip:go");
     let host = HostProc::start_at(dir.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
-    assert_line_count(&host.stderr_text(), &skip_line("c7b-skip:go"), 1);
+    let expected = skip_line("c7b-skip:go");
+    assert_line_count(&host.wait_for_line(&expected), &expected, 1);
 }
 
 #[test]
@@ -691,7 +748,9 @@ fn b6c7b_json_format_index_record_skip_is_a_warn_event_on_restact_guest_wasm() {
         dir.path(),
         &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")), ("RESTACT_LOG_FORMAT", "json")],
     );
-    assert_json_line(&host.stderr_text(), &skip_line("c7b-skip-json:go"), "restact.guest.wasm", "WARN");
+    let expected = skip_line("c7b-skip-json:go");
+    let stderr = host.stderr_when(|s| has_json_message(s, &expected));
+    assert_json_line(&stderr, &expected, "restact.guest.wasm", "WARN");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -733,7 +792,7 @@ fn b6c7b_query_store_error_on_get_v1_listing_byte_identical() {
     let dir = store_error_store();
     let host = HostProc::start_at(dir.path(), &[]);
     assert_eq!(host.get_body("/v1").0, 200, "the listing fails closed to a short page, not an error");
-    assert_line_count(&host.stderr_text(), STORE_ERROR_LISTING, 1);
+    assert_line_count(&host.wait_for_line(STORE_ERROR_LISTING), STORE_ERROR_LISTING, 1);
 }
 
 #[test]
@@ -741,7 +800,8 @@ fn b6c7b_json_format_query_store_error_is_an_error_event_on_restact_guest_wasm()
     let dir = store_error_store();
     let host = HostProc::start_at(dir.path(), &[("RESTACT_LOG_FORMAT", "json")]);
     assert_eq!(host.get_body("/v1").0, 200);
-    assert_json_line(&host.stderr_text(), STORE_ERROR_LISTING, "restact.guest.wasm", "ERROR");
+    let stderr = host.stderr_when(|s| has_json_message(s, STORE_ERROR_LISTING));
+    assert_json_line(&stderr, STORE_ERROR_LISTING, "restact.guest.wasm", "ERROR");
 }
 
 /// The GUEST chooses the prefix on the verb tier (`obj.query`), so the
@@ -754,11 +814,8 @@ fn b6c7b_query_store_error_carries_the_guest_chosen_prefix_byte_identical() {
     let host = HostProc::start_at(dir.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("c7bq:go", &query_verb_src(PFX_SENTINEL)), 201);
     assert_eq!(host.post_route_body("c7bq:go"), (200, "n=0".to_string()), "presence control: the verb ran its query");
-    assert_line_count(
-        &host.stderr_text(),
-        &format!(r#"restact.query store_error prefix="{PFX_SENTINEL}" err=expected value at line 1 column 1"#),
-        1,
-    );
+    let expected = format!(r#"restact.query store_error prefix="{PFX_SENTINEL}" err=expected value at line 1 column 1"#);
+    assert_line_count(&host.wait_for_line(&expected), &expected, 1);
 }
 
 #[test]
@@ -771,7 +828,8 @@ fn b6c7b_json_format_query_store_error_guest_prefix_never_rides_a_host_target() 
     );
     assert_eq!(host.deploy_js("c7bq:go", &query_verb_src(PFX_SENTINEL)), 201);
     assert_eq!(host.post_route_body("c7bq:go"), (200, "n=0".to_string()));
-    assert_sentinel_only_on_guest_targets(&host.stderr_text(), "C7B-SENTINEL-PFX");
+    let stderr = host.stderr_when(|s| s.contains("C7B-SENTINEL-PFX"));
+    assert_sentinel_only_on_guest_targets(&stderr, "C7B-SENTINEL-PFX");
 }
 
 const CAP_SENTINEL: &str = "C7B-SENTINEL-CAP/";
@@ -792,7 +850,7 @@ fn b6c7b_query_scan_cap_hit_on_get_v1_listing_byte_identical() {
     let (status, body) = host.get_body("/v1");
     assert_eq!(status, 200);
     assert!(body.contains("nextPageToken"), "presence control: a capped page carries a continuation: {body}");
-    assert_line_count(&host.stderr_text(), SCAN_CAP_LISTING, 1);
+    assert_line_count(&host.wait_for_line(SCAN_CAP_LISTING), SCAN_CAP_LISTING, 1);
 }
 
 #[test]
@@ -800,7 +858,8 @@ fn b6c7b_json_format_query_scan_cap_hit_is_a_warn_event_on_restact_guest_wasm() 
     let dir = scan_cap_store();
     let host = HostProc::start_at(dir.path(), &[("RESTACT_LOG_FORMAT", "json")]);
     assert_eq!(host.get_body("/v1").0, 200);
-    assert_json_line(&host.stderr_text(), SCAN_CAP_LISTING, "restact.guest.wasm", "WARN");
+    let stderr = host.stderr_when(|s| has_json_message(s, SCAN_CAP_LISTING));
+    assert_json_line(&stderr, SCAN_CAP_LISTING, "restact.guest.wasm", "WARN");
 }
 
 #[test]
@@ -810,11 +869,8 @@ fn b6c7b_query_scan_cap_hit_carries_the_guest_chosen_prefix_byte_identical() {
     let host = HostProc::start_at(dir.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("c7bcap:go", &query_verb_src(CAP_SENTINEL)), 201);
     assert_eq!(host.post_route_body("c7bcap:go"), (200, "n=0".to_string()));
-    assert_line_count(
-        &host.stderr_text(),
-        &format!(r#"restact.query scan_cap_hit prefix="{CAP_SENTINEL}" scanned=10000 returned=0"#),
-        1,
-    );
+    let expected = format!(r#"restact.query scan_cap_hit prefix="{CAP_SENTINEL}" scanned=10000 returned=0"#);
+    assert_line_count(&host.wait_for_line(&expected), &expected, 1);
 }
 
 #[test]
@@ -827,13 +883,14 @@ fn b6c7b_json_format_query_scan_cap_hit_guest_prefix_never_rides_a_host_target()
     );
     assert_eq!(host.deploy_js("c7bcap:go", &query_verb_src(CAP_SENTINEL)), 201);
     assert_eq!(host.post_route_body("c7bcap:go"), (200, "n=0".to_string()));
-    let stderr = host.stderr_text();
+    let verb_tier_hit = |v: &serde_json::Value| {
+        v["message"].as_str().is_some_and(|m| m.contains(r#"scan_cap_hit prefix="C7B-SENTINEL-CAP/""#))
+    };
+    let stderr = host.stderr_when(|s| json_lines(s).iter().any(verb_tier_hit));
     // Presence of the VERB-tier line specifically (the objects.json paths
     // themselves never reach stderr, so any sentinel hit is this line).
     assert!(
-        json_lines(&stderr).iter().any(|v| v["message"]
-            .as_str()
-            .is_some_and(|m| m.contains(r#"scan_cap_hit prefix="C7B-SENTINEL-CAP/""#))),
+        json_lines(&stderr).iter().any(verb_tier_hit),
         "presence control: the verb-tier scan-cap line must be a JSON event; full stderr:\n{stderr}"
     );
     assert_sentinel_only_on_guest_targets(&stderr, "C7B-SENTINEL-CAP");
@@ -853,20 +910,32 @@ fn b6c7b_worker_path_sites_never_reach_worker_stdout_and_do_reach_stderr() {
         POOL_ENV,
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
     ]);
-    // The parent booted over an EMPTY store: no `restored` line yet.
+    // The parent booted over an EMPTY store: no `restored` line yet. A
+    // structural absence (nothing to restore, ever, regardless of timing),
+    // so `settle()`'s stop-growing heuristic is fine here; its presence
+    // control is the wait immediately below, once a verb HAS been deployed.
     assert_line_count(&host.stderr_text(), RESTORED_LINE, 0);
     assert_eq!(host.deploy_js("c7bworker:go", TRIVIAL_JS), 201);
     // A 200 "ok" is only possible if the parent decoded the worker's
     // stdout as a clean WireResponse -- any diagnostic written to the
     // worker's stdout would corrupt it.
     assert_eq!(host.post_route_body("c7bworker:go"), (200, "ok".to_string()), "worker stdout must stay clean");
-    let stderr = host.stderr_text();
+    let stderr =
+        host.stderr_when(|s| has_line(s, RESTORED_LINE) && s.lines().filter(|l| *l == POOL_WARNING).count() >= 2);
     assert_line_count(&stderr, RESTORED_LINE, 1); // the worker's own rehydration
     assert_line_count(&stderr, POOL_WARNING, 2); // parent boot + the worker's engine
     let stdout = host.stdout_text();
+    // n-7 (review-B6-c7b.md): THIS check sees only the PARENT's stdout --
+    // `HostProc` never captures the worker child's own stdout stream
+    // separately. The worker half of "no diagnostic may ever reach
+    // stdout" is proven above instead: a `200 "ok"` is only reachable if
+    // the parent decoded the worker's stdout as a clean `WireResponse`
+    // with no diagnostic bytes mixed in (any would have corrupted the
+    // decode into a 500, per Check 7 / mutation MB1).
     assert!(
         !stdout.contains("restored ") && !stdout.contains("pooling allocator"),
-        "no diagnostic may ever reach stdout (parent or worker); stdout:\n{stdout}"
+        "no diagnostic may ever reach the PARENT's stdout (the worker's stdout cleanliness is proven \
+         separately, by the 200 \"ok\" decode above); stdout:\n{stdout}"
     );
 }
 
@@ -881,12 +950,15 @@ fn b6c7b_json_format_worker_path_sites_are_events_on_restact_wasm() {
     ]);
     assert_eq!(host.deploy_js("c7bworker-json:go", TRIVIAL_JS), 201);
     assert_eq!(host.post_route_body("c7bworker-json:go"), (200, "ok".to_string()));
-    let stderr = host.stderr_text();
+    let pool_event_count = |s: &str| {
+        json_lines(s)
+            .into_iter()
+            .filter(|v| v["message"] == POOL_WARNING && v["target"] == "restact.wasm" && v["level"] == "WARN")
+            .count()
+    };
+    let stderr = host.stderr_when(|s| has_json_message(s, RESTORED_LINE) && pool_event_count(s) >= 2);
     assert_json_line(&stderr, RESTORED_LINE, "restact.wasm", "INFO");
-    let pool_events = json_lines(&stderr)
-        .into_iter()
-        .filter(|v| v["message"] == POOL_WARNING && v["target"] == "restact.wasm" && v["level"] == "WARN")
-        .count();
+    let pool_events = pool_event_count(&stderr);
     assert_eq!(pool_events, 2, "both the parent's and the worker's pooling fallback are events; stderr:\n{stderr}");
 }
 
@@ -904,11 +976,14 @@ fn b6c7b_restact_log_warn_hides_the_quota_posture_info_line_but_not_the_window_w
     let posture = "quota: fuel=1000 calls=off storage_bytes=off window=lifetime";
     let mut quiet_env = env.to_vec();
     quiet_env.push(("RESTACT_LOG", "warn"));
-    let stderr = HostProc::start(&quiet_env).stderr_text();
+    // Wait on the line this SAME boot still emits (the WARN window
+    // warning) -- its arrival is the sync point proving the buffer already
+    // holds everything the filtered-out posture line would have joined.
+    let stderr = HostProc::start(&quiet_env).wait_for_line(QUOTA_WINDOW_WARNING);
     assert_line_count(&stderr, posture, 0);
     assert_line_count(&stderr, QUOTA_WINDOW_WARNING, 1);
     // Presence control: RESTACT_LOG unset -- the only difference.
-    let stderr = HostProc::start(&env).stderr_text();
+    let stderr = HostProc::start(&env).wait_for_line(posture);
     assert_line_count(&stderr, posture, 1);
 }
 
@@ -922,7 +997,16 @@ fn b6c7b_restact_boot_off_silences_the_quota_and_admin_warnings() {
         if let Some(l) = log {
             e.push(("RESTACT_LOG", l));
         }
-        let stderr = HostProc::start(&e).stderr_text();
+        let host = HostProc::start(&e);
+        // Present cases wait on BOTH lines (same target, same boot phase);
+        // the absent case (`restact.boot=off`) can wait on neither, so it
+        // keeps the settle-based read -- its presence control is the OTHER
+        // two iterations of this same loop.
+        let stderr = if expect >= 1 {
+            host.stderr_when(|s| has_line(s, QUOTA_WINDOW_WARNING) && has_line(s, ADMIN_RESET_WARNING))
+        } else {
+            host.stderr_text()
+        };
         assert_line_count(&stderr, QUOTA_WINDOW_WARNING, expect);
         assert_line_count(&stderr, ADMIN_RESET_WARNING, expect);
     }
@@ -937,7 +1021,9 @@ fn b6c7b_restact_wasm_off_silences_the_pooling_fallback_warning() {
         if let Some(l) = log {
             e.push(("RESTACT_LOG", l));
         }
-        assert_line_count(&HostProc::start(&e).stderr_text(), POOL_WARNING, expect);
+        let host = HostProc::start(&e);
+        let stderr = if expect >= 1 { host.wait_for_line(POOL_WARNING) } else { host.stderr_text() };
+        assert_line_count(&stderr, POOL_WARNING, expect);
     }
 }
 
@@ -951,7 +1037,8 @@ fn b6c7b_restact_guest_wasm_off_silences_the_query_store_error_line() {
         let e: Vec<(&str, &str)> = log.map(|l| ("RESTACT_LOG", l)).into_iter().collect();
         let host = HostProc::start_at(dir.path(), &e);
         assert_eq!(host.get_body("/v1").0, 200, "the listing itself is the presence of the payload");
-        assert_line_count(&host.stderr_text(), STORE_ERROR_LISTING, expect);
+        let stderr = if expect >= 1 { host.wait_for_line(STORE_ERROR_LISTING) } else { host.stderr_text() };
+        assert_line_count(&stderr, STORE_ERROR_LISTING, expect);
     }
 }
 

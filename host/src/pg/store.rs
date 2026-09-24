@@ -700,13 +700,32 @@ mod tests {
         production
     }
 
-    /// Every `serde_json::from_value` occurrence in `production`, boundary-
-    /// checked (R2-m3: accepts a bare call OR a turbofish, and excludes a
+    /// Every `from_value` occurrence in `production`, boundary-checked
+    /// (R2-m3: accepts a bare call OR a turbofish, and excludes a
     /// hypothetical `from_valueX`), as `(byte_index, statement_text)`.
+    ///
+    /// review-B6-c7b-sec.md R3-n2: the needle used to be the QUALIFIED
+    /// `serde_json::from_value`, so a site reached via `use
+    /// serde_json::from_value;` and called BARE (`from_value(v)`, no
+    /// `serde_json::` prefix) would evade this scan entirely -- the same
+    /// masked-mutation shape R2-m3 already fixed for the turbofish
+    /// spelling. The needle is now the bare identifier `from_value`, with a
+    /// LEFT boundary check added (the character immediately before it must
+    /// not be alphanumeric/`_`) so this can never match INSIDE a longer
+    /// identifier; a `::`-qualified call still matches (the qualifying
+    /// path's own `:` is not an identifier byte), so every existing site
+    /// is still found exactly as before.
     fn from_value_call_sites(production: &str) -> Vec<(usize, &str)> {
-        const NEEDLE: &str = "serde_json::from_value";
+        const NEEDLE: &str = "from_value";
         let mut out = Vec::new();
         for (idx, _) in production.match_indices(NEEDLE) {
+            let before_is_ident = production[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if before_is_ident {
+                continue;
+            }
             let after = &production[idx + NEEDLE.len()..];
             let is_ident_continuation = after
                 .chars()
@@ -728,6 +747,29 @@ mod tests {
             out.push((idx, stmt));
         }
         out
+    }
+
+    #[test]
+    fn from_value_call_sites_also_catches_an_imported_bare_call_review_b6_c7b_sec_r3_n2() {
+        // review-B6-c7b-sec.md R3-n2: a hypothetical site reached via `use
+        // serde_json::from_value;` and called BARE, with no `serde_json::`
+        // prefix, must still be found -- not just the qualified spelling.
+        let synthetic = "fn deployments() -> Result<(), std::io::Error> {\n    \
+                          let x = from_value(v).map_err(to_io)?;\n\
+                          }\n";
+        let sites = from_value_call_sites(synthetic);
+        assert_eq!(sites.len(), 1, "a bare, imported `from_value(` call must be found too: {sites:?}");
+        assert!(sites[0].1.contains("from_value(v)"), "{sites:?}");
+        // And a hypothetical `xfrom_value(` (an unrelated identifier merely
+        // ENDING the same way) must NOT be mistaken for one -- the added
+        // left-boundary check.
+        let unrelated = "fn deployments() -> Result<(), std::io::Error> {\n    \
+                          let x = xfrom_value(v).map_err(to_io)?;\n\
+                          }\n";
+        assert!(
+            from_value_call_sites(unrelated).is_empty(),
+            "`xfrom_value(` must not be mistaken for a `from_value` call site"
+        );
     }
 
     #[test]

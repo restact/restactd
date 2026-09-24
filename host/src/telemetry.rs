@@ -1357,6 +1357,60 @@ mod tests {
     }
 
     #[test]
+    fn redact_url_returns_the_placeholder_for_a_credential_retention_shape_review_b6_c7b_sec_r3_m2() {
+        // review-B6-c7b-sec.md R3-m2 / MUT-L (weakening this file's step-3
+        // check from full `Url` equality to `host_str() == host_str()`):
+        // every OTHER pin here happens to reach step 3 through a host-SHIFT
+        // shape (the splice cuts a DIFFERENT span than the real userinfo, so
+        // the reparsed host itself changes) -- none of them exercises a
+        // CREDENTIAL-RETENTION shape, where the splice cuts the WRONG span
+        // but the host is untouched either way, so a host-only comparison
+        // wrongly agrees.
+        //
+        // This input has no `//` after its scheme (`https:u:SENTINEL@…`),
+        // which `url::Url::parse` still accepts for a special scheme (WHATWG
+        // leniency) with username "u"/password "SENTINEL"/host
+        // "host.example" -- but the RAW textual scan in `splice_userinfo`
+        // finds its "authority" at the FIRST literal `"://"` in the whole
+        // string, which here is the query's OWN embedded URL
+        // (`r=http://a@b`), not the real scheme separator. It then treats
+        // `"a@b"` as a userinfo span and cuts `"a@"`, leaving the REAL
+        // `"u:SENTINEL@"` untouched in the splice result
+        // (`"https:u:SENTINEL@host.example/x?r=http://b"`). Reparsing that
+        // result yields the credential BACK (username "u", password
+        // "SENTINEL" again, both non-empty) -- so it fails a full-equality
+        // compare against `cleared` (empty username/password) correctly,
+        // but its HOST ("host.example") still matches `cleared`'s host,
+        // because the host was never touched by either splice. A
+        // host-only step-3 check therefore wrongly accepts the spliced
+        // result, and the credential reaches the caller verbatim --
+        // empirically confirmed live against this exact input with the
+        // MUT-L mutation applied (mutation table, close-out brief R3-m2).
+        assert_eq!(
+            redact_url("https:u:SENTINEL@host.example/x?r=http://a@b"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_an_at_sign_outside_the_authority_review_b6_c7b_sec_r3_n1() {
+        // review-B6-c7b-sec.md R3-n1 (RULED accepted cost, pinned here): an
+        // ordinary URL with a literal `@` in its PATH or QUERY -- never
+        // userinfo at all -- is syntactically indistinguishable from
+        // `scheme://user[:pass]@host` at the point `url::Url::parse` has
+        // already consumed it (`https://host/a@b` parses with an EMPTY
+        // username and no password, the SAME shape `redact_url` step 2
+        // uses to detect "the `@` is unaccounted for"). The ruling prefers
+        // returning the placeholder over ANY risk of instead printing a
+        // wrongly-scrubbed (or entirely unscrubbed) URL that turns out to
+        // carry a real credential -- so an ordinary `@`-bearing path or
+        // query is mangled to the placeholder too, a known and accepted
+        // cost, not a bug.
+        assert_eq!(redact_url("https://host.example/a@b/jwks"), "<unparseable url>");
+        assert_eq!(redact_url("https://host.example/jwks?tenant=a@b"), "<unparseable url>");
+    }
+
+    #[test]
     fn redact_url_preserves_the_operators_own_spelling_case_and_path_bytes() {
         // R2-n1: redact_url must NOT re-serialize through url::Url (which
         // lowercases the host and resolves ".." segments) -- only the

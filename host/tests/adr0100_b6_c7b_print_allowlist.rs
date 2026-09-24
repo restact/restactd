@@ -17,14 +17,39 @@
 //!
 //! ## What counts as a production region
 //!
-//! Every `.rs` file under `host/src`, walked recursively, EXCEPT:
-//! - a file whose name ends in `_tests.rs` (e.g. `http_tests.rs`,
-//!   `spans_tests.rs`, both `#[cfg(test)] mod …;` in `lib.rs`); and
-//! - a file declared out-of-line behind `#[cfg(test)]` (`#[cfg(test)] mod
-//!   test_capture;` in `telemetry.rs` -> `telemetry/test_capture.rs`) --
-//!   resolved from the DECLARATION, so a renamed test file is still found;
-//!   an unresolvable declaration panics rather than silently counting or
-//!   skipping anything.
+//! Every `.rs` file under `host/src`, walked recursively, EXCEPT a file
+//! declared out-of-line behind `#[cfg(test)]` (`#[cfg(test)] mod
+//! test_capture;` in `telemetry.rs` -> `telemetry/test_capture.rs`, or
+//! `#[cfg(test)] mod http_tests;` / `#[cfg(test)] mod spans_tests;` in
+//! `lib.rs`) -- resolved from the DECLARATION, never from the file's own
+//! name (m-3, review-B6-c7b.md: a production file merely NAMED `*_tests.rs`
+//! but declared as an ordinary `mod foo_tests;` with no `#[cfg(test)]`
+//! attribute is scanned like any other production file -- the prior name-based
+//! exclusion missed exactly that shape, attack A18). An unresolvable
+//! declaration panics rather than silently counting or skipping anything.
+//!
+//! ## Named blind spots (m-3, not closed here)
+//!
+//! The scanner still cannot see: a raw fd write (`libc::write(2, …)` or
+//! equivalent), a literal `/dev/stderr`/`/dev/stdout` path open, an
+//! `include!`-spliced print, or a `#[path = "…"]` attribute pointing a
+//! module at a file outside its normal directory (which could point a
+//! declared-production module at print-bearing code the walker never
+//! visits under `host/src` in path order, or vice versa smuggle a
+//! `#[cfg(test)]` file's on-disk name past the by-name conventions this
+//! file no longer relies on). None of these has ever been seen in this
+//! crate; they are named here, per review-B6-c7b.md m-3 item 5, so a future
+//! author who reaches for one knows the pin will not catch it.
+//!
+//! Two spellings are LOUD false REDs, not silent slips, and so are safe
+//! (n-9): `#[cfg(all(test))] mod …` (the attribute-equality check in
+//! [`find_test_items`] only recognizes the exact `#[cfg(test)]` spelling, so
+//! this reads as ordinary production code and any print inside it is
+//! counted) and a file whose OWN first line is `#![cfg(test)]` declared as a
+//! plain (non-`#[cfg(test)]`) `mod` (the inner attribute means the whole
+//! file compiles test-only, but this scanner only recognizes `#[cfg(test)]`
+//! at the DECLARATION site, so it scans the file's prints as production
+//! too). Both fail loud, in the safe direction, never silently.
 //!
 //! Inside a production file, a `#[cfg(test)]`-attributed `mod … { … }`,
 //! `fn … { … }` or `impl … { … }` item is skipped **by brace depth** -- the
@@ -46,14 +71,22 @@
 //!
 //! ## Allowlist matching
 //!
-//! Each allowlist entry is (file, literal fragment, one-line reason) --
-//! never a line number. The fragment is matched against the RAW source text
-//! of the site's own macro call (or, for a bare handle, its source line),
-//! so it follows `site_pin.rs`'s layout constraint: it must be spelled
-//! exactly as the source spells it. Every entry must match EXACTLY ONE
-//! site (review-B6-c6.md n-1: "some allowlisted substring" is not enough),
-//! so a stale entry fails, and a second site sharing an entry's fragment
-//! fails too.
+//! Each allowlist entry is (file, fragment, one-line reason) -- never a line
+//! number. Every entry must match EXACTLY ONE site (review-B6-c6.md n-1:
+//! "some allowlisted substring" is not enough), so a stale entry fails, and
+//! a second site sharing an entry's fragment fails too.
+//!
+//! The two lists match differently (m-5, review-B6-c7b.md: the STDOUT list
+//! was tight on the literal but blind to the argument list -- a site could
+//! gain an unreviewed new argument, including a leaked secret, and stay
+//! GREEN, attack A25):
+//! - **STDERR_ALLOWLIST**: the fragment is a SUBSTRING of the site's own raw
+//!   source text (the macro call, or a bare handle's source line).
+//! - **STDOUT_RESIDUAL_D3**: the fragment is matched by WHITESPACE-NORMALIZED
+//!   EQUALITY against the site's whole raw source text -- literal plus every
+//!   argument, so a call spelled with the same literal but a changed,
+//!   dropped or added argument list is a new, unlisted offender rather than
+//!   a silent match.
 //!
 //! ## The stderr allowlist (ruled P sites, plus the formatter's own writer)
 //!
@@ -72,8 +105,10 @@
 //!
 //! **Cluster 7b's own re-inventory (`adr0100_b6_c7b_final_sites.rs`'s
 //! header) found NO pre-init-reachable site, so it PROPOSES no addition to
-//! this list.** Today this pin's stderr test is RED, naming exactly the 14
-//! cluster-7b sites; it goes GREEN when the implementer converts them.
+//! this list.** This pin's stderr test was RED before cluster 7b's
+//! conversion landed, naming exactly the 14 cluster-7b sites (n-6,
+//! review-B6-c7b.md: stale in the present tense at the implementation
+//! commit); it is GREEN now that they are `tracing` events.
 //!
 //! ## The stdout D3 residual allowlist
 //!
@@ -131,40 +166,124 @@ const STDERR_ALLOWLIST: &[Entry] = &[
 /// writer itself (rule 6: that path's stdout carries ONLY the response).
 const STDOUT_RESIDUAL_D3: &[Entry] = &[
     // -- bootstrap.rs (6): bootstrap success summaries, serve() only --
-    ("src/bootstrap.rs", r#""bootstrapped verbs: demo:run -> {{demo:other}}, demo:other""#, "D3 residual: demo bootstrap success summary"),
-    ("src/bootstrap.rs", r#""registered JavaScript runtime: {}…""#, "D3 residual: JS runtime registration success"),
-    ("src/bootstrap.rs", r#""registered Python runtime: {}…""#, "D3 residual: Python runtime registration success"),
-    ("src/bootstrap.rs", r#""bootstrapped JavaScript examples: {}""#, "D3 residual: JS examples bootstrap summary"),
-    ("src/bootstrap.rs", r#""bootstrapped Python examples: {}""#, "D3 residual: Python examples bootstrap summary"),
-    ("src/bootstrap.rs", r#""bootstrapped docs (docs:renderHTML): {}""#, "D3 residual: docs seed summary"),
+    ("src/bootstrap.rs", r#"println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other")"#, "D3 residual: demo bootstrap success summary"),
+    ("src/bootstrap.rs", r#"println!("registered JavaScript runtime: {}…", &sha[..12.min(sha.len())])"#, "D3 residual: JS runtime registration success"),
+    ("src/bootstrap.rs", r#"println!("registered Python runtime: {}…", &sha[..12.min(sha.len())])"#, "D3 residual: Python runtime registration success"),
+    ("src/bootstrap.rs", r#"println!("bootstrapped JavaScript examples: {}", done.join(", "))"#, "D3 residual: JS examples bootstrap summary"),
+    ("src/bootstrap.rs", r#"println!("bootstrapped Python examples: {}", done.join(", "))"#, "D3 residual: Python examples bootstrap summary"),
+    ("src/bootstrap.rs", r#"println!("bootstrapped docs (docs:renderHTML): {}", loaded.join(", "))"#, "D3 residual: docs seed summary"),
     // -- checkpoint.rs (1) --
-    ("src/checkpoint.rs", r#""interval checkpoints: every {secs}s (ADR-0048)""#, "D3 residual: interval-checkpoint posture"),
+    ("src/checkpoint.rs", r#"println!("interval checkpoints: every {secs}s (ADR-0048)")"#, "D3 residual: interval-checkpoint posture"),
     // -- egress.rs (1) --
-    ("src/egress.rs", r#""mediated egress: on for {} destination(s), connectors under '{}'{} (ADR-0094)""#, "D3 residual: egress posture"),
+    (
+        "src/egress.rs",
+        r#"println!(
+                "mediated egress: on for {} destination(s), connectors under '{}'{} (ADR-0094)",
+                config.allow.len(),
+                config.connector_prefix,
+                if config.allow_loopback {
+                    ", loopback acknowledged"
+                } else {
+                    ""
+                }
+            )"#,
+        "D3 residual: egress posture",
+    ),
     // -- secrets.rs (2) --
-    ("src/secrets.rs", r#""secrets: file backend at {path} (ADR-0087)""#, "D3 residual: secrets backend posture (file)"),
-    ("src/secrets.rs", r#""secrets: openbao backend at {url} (ADR-0087)""#, "D3 residual: secrets backend posture (openbao; ADR-0100 ruling 9/P-4, 2026-09-24: `url` is now the userinfo-redacted form, shadowed just above this call — no longer the raw URL review-B6-c7a.md R2-n4 flagged)"),
+    ("src/secrets.rs", r#"println!("secrets: file backend at {path} (ADR-0087)")"#, "D3 residual: secrets backend posture (file)"),
+    ("src/secrets.rs", r#"println!("secrets: openbao backend at {url} (ADR-0087)")"#, "D3 residual: secrets backend posture (openbao; ADR-0100 ruling 9/P-4, 2026-09-24: `url` is now the userinfo-redacted form, shadowed just above this call — no longer the raw URL review-B6-c7a.md R2-n4 flagged)"),
     // -- lib.rs (20 println! + the worker response writer) --
-    ("src/lib.rs", r#""store: postgresql (durable, active-active capable; ADR-0050)""#, "D3 residual: store posture (pg)"),
-    ("src/lib.rs", r#""store: filesystem (durable) at {dir}""#, "D3 residual: store posture (fs)"),
-    ("src/lib.rs", r#""store: in-memory (ephemeral); set RESTACT_DATA_DIR to persist""#, "D3 residual: store posture (mem)"),
-    ("src/lib.rs", r#""isolation: per-request worker process (ADR-0019){}""#, "D3 residual: isolation posture"),
-    ("src/lib.rs", r#""auth: {}""#, "D3 residual: auth posture"),
-    ("src/lib.rs", r#""auth: trusted identity header '{h}' enabled (Phase 1, no signature — "#, "D3 residual: trusted-header auth notice (a `\\`-continued literal; this fragment is its first source line)"),
-    ("src/lib.rs", r#""auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}')""#, "D3 residual: OIDC auth posture (ADR-0100 ruling 9/B-1, 2026-09-24: `issuer` and `jwks` are now redact_url()'d at the call site — this banner printed a userinfo-bearing JWKS URL and issuer verbatim on every successful OIDC boot until this fix, review-B6-c7b.md B-1)"),
-    ("src/lib.rs", r#""mcp facet: {} (ADR-0093; set RESTACT_MCP=1 to enable)""#, "D3 residual: MCP facet posture"),
-    ("src/lib.rs", r#""object binding: {} (ADR-0030)""#, "D3 residual: object-binding posture"),
-    ("src/lib.rs", r#""accessor dispatch: {} (ADR-0031)""#, "D3 residual: accessor-dispatch posture"),
-    ("src/lib.rs", r#""lifecycle hooks: {} (ADR-0035/0039)""#, "D3 residual: lifecycle-hooks posture"),
-    ("src/lib.rs", r#""admin reset: on for [{}] (POST /admin/reset, ADR-0047)""#, "D3 residual: admin-reset posture (on)"),
-    ("src/lib.rs", r#""admin reset: off (RESTACT_ADMIN_RESET unset)""#, "D3 residual: admin-reset posture (off)"),
-    ("src/lib.rs", r#""admin checkpoint: on for [{}] → {} (POST /admin/checkpoint, ADR-0048)""#, "D3 residual: admin-checkpoint posture (on)"),
-    ("src/lib.rs", r#""admin checkpoint: off (RESTACT_ADMIN_CHECKPOINT unset)""#, "D3 residual: admin-checkpoint posture (off)"),
-    ("src/lib.rs", r#""openapi: merging operator base spec from {path} (ADR-0055)""#, "D3 residual: openapi base-spec merge notice"),
-    ("src/lib.rs", r#""schedules: on (ADR-0045; RESTACT_DISABLE_SCHEDULES=1 to disable)""#, "D3 residual: schedules posture (on)"),
-    ("src/lib.rs", r#""schedules: off (RESTACT_DISABLE_SCHEDULES)""#, "D3 residual: schedules posture (off)"),
-    ("src/lib.rs", r#""REST/ACT host (spike) on http://{addr}""#, "D3 residual: the bind banner"),
-    ("src/lib.rs", r#""shutdown complete""#, "D3 residual: the shutdown banner"),
+    ("src/lib.rs", r#"println!("store: postgresql (durable, active-active capable; ADR-0050)")"#, "D3 residual: store posture (pg)"),
+    ("src/lib.rs", r#"println!("store: filesystem (durable) at {dir}")"#, "D3 residual: store posture (fs)"),
+    ("src/lib.rs", r#"println!("store: in-memory (ephemeral); set RESTACT_DATA_DIR to persist")"#, "D3 residual: store posture (mem)"),
+    (
+        "src/lib.rs",
+        r#"println!(
+            "isolation: per-request worker process (ADR-0019){}",
+            if pg_active { ", postgresql-backed (ADR-0050)" } else { "" }
+        )"#,
+        "D3 residual: isolation posture",
+    ),
+    (
+        "src/lib.rs",
+        r#"println!(
+        "auth: {}",
+        if jwt_secret.is_some() {
+            "HS256 bearer tokens"
+        } else {
+            "anonymous-only (set RESTACT_JWT_SECRET)"
+        }
+    )"#,
+        "D3 residual: auth posture",
+    ),
+    (
+        "src/lib.rs",
+        r#"println!(
+            "auth: trusted identity header '{h}' enabled (Phase 1, no signature — \
+             only safe behind a trusted proxy that sets/strips it)"
+        )"#,
+        "D3 residual: trusted-header auth notice",
+    ),
+    (
+        "src/lib.rs",
+        r#"println!(
+            "auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}')",
+            crate::telemetry::redact_url(&cfg.issuer),
+            cfg.audience,
+            cfg.header,
+            crate::telemetry::redact_url(&cfg.jwks_url)
+        )"#,
+        "D3 residual: OIDC auth posture (ADR-0100 ruling 9/B-1, 2026-09-24: `issuer` and `jwks` are now redact_url()'d at the call site -- this banner printed a userinfo-bearing JWKS URL and issuer verbatim on every successful OIDC boot until this fix, review-B6-c7b.md B-1)",
+    ),
+    (
+        "src/lib.rs",
+        r#"println!(
+        "mcp facet: {} (ADR-0093; set RESTACT_MCP=1 to enable)",
+        if mcp_enabled { "on at /mcp" } else { "off" }
+    )"#,
+        "D3 residual: MCP facet posture",
+    ),
+    ("src/lib.rs", r#"println!("object binding: {} (ADR-0030)", object_binding.as_str())"#, "D3 residual: object-binding posture"),
+    (
+        "src/lib.rs",
+        r#"println!(
+        "accessor dispatch: {} (ADR-0031)",
+        if accessor_dispatch { "on" } else { "off" }
+    )"#,
+        "D3 residual: accessor-dispatch posture",
+    ),
+    (
+        "src/lib.rs",
+        r#"println!(
+        "lifecycle hooks: {} (ADR-0035/0039)",
+        if lifecycle_hooks { "on" } else { "off" }
+    )"#,
+        "D3 residual: lifecycle-hooks posture",
+    ),
+    (
+        "src/lib.rs",
+        r#"println!(
+            "admin reset: on for [{}] (POST /admin/reset, ADR-0047)",
+            policy::render_subjects(subs).join(", ")
+        )"#,
+        "D3 residual: admin-reset posture (on)",
+    ),
+    ("src/lib.rs", r#"println!("admin reset: off (RESTACT_ADMIN_RESET unset)")"#, "D3 residual: admin-reset posture (off)"),
+    (
+        "src/lib.rs",
+        r#"println!(
+            "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint, ADR-0048)",
+            policy::render_subjects(subs).join(", "),
+            checkpoint_dir.display()
+        )"#,
+        "D3 residual: admin-checkpoint posture (on)",
+    ),
+    ("src/lib.rs", r#"println!("admin checkpoint: off (RESTACT_ADMIN_CHECKPOINT unset)")"#, "D3 residual: admin-checkpoint posture (off)"),
+    ("src/lib.rs", r#"println!("openapi: merging operator base spec from {path} (ADR-0055)")"#, "D3 residual: openapi base-spec merge notice"),
+    ("src/lib.rs", r#"println!("schedules: on (ADR-0045; RESTACT_DISABLE_SCHEDULES=1 to disable)")"#, "D3 residual: schedules posture (on)"),
+    ("src/lib.rs", r#"println!("schedules: off (RESTACT_DISABLE_SCHEDULES)")"#, "D3 residual: schedules posture (off)"),
+    ("src/lib.rs", r#"println!("REST/ACT host (spike) on http://{addr}")"#, "D3 residual: the bind banner"),
+    ("src/lib.rs", r#"println!("shutdown complete")"#, "D3 residual: the shutdown banner"),
     ("src/lib.rs", "let mut out = std::io::stdout();", "rule 6: run_worker's response writer -- the ONLY stdout the RESTACT_WORKER path may ever write"),
 ];
 
@@ -357,6 +476,15 @@ fn skip_ws(code: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// Walk `i` BACKWARD over whitespace (a blanked comment reads as spaces, so
+/// this also walks back over one, m-3 item 1: `std::io::/*c*/stderr()`).
+fn skip_ws_back(code: &[u8], mut i: usize) -> usize {
+    while i > 0 && code[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
 fn read_ident(code: &[u8], i: usize) -> (String, usize) {
     let mut j = i;
     while j < code.len() && is_ident_byte(code[j]) {
@@ -484,6 +612,13 @@ fn scan_source(file: &str, src: &str) -> (Vec<PrintSite>, Vec<String>) {
             "println" | "print" => Some(Family::Stdout),
             _ => None,
         };
+        // Whole-line text for a bare handle or a rename statement (neither is
+        // delimiter-bounded the way a macro call is).
+        let whole_line = |start: usize| {
+            let ls = src[..start].rfind('\n').map_or(0, |p| p + 1);
+            let le = src[start..].find('\n').map_or(src.len(), |p| start + p);
+            src[ls..le].trim().to_string()
+        };
         if let Some(family) = macro_family {
             let k = skip_ws(b, after);
             if k < b.len() && b[k] == b'!' && b.get(k + 1) != Some(&b'=') {
@@ -501,6 +636,18 @@ fn scan_source(file: &str, src: &str) -> (Vec<PrintSite>, Vec<String>) {
                     family,
                     text: src[start..=end].to_string(),
                 });
+            } else {
+                // m-3 item 3 (closes A02): `std::eprintln`/`std::println`/etc
+                // with NO `!` following, itself preceded by `::`, is a `use …
+                // as` rename (`use std::eprintln as c7b_say;`) that would let
+                // production code invoke the macro under an unknown alias.
+                // The alias call itself (`c7b_say!(...)`) is unrecognizable by
+                // name, so this flags the rename statement, which is the one
+                // place the real macro name is still visible.
+                let before = skip_ws_back(b, start);
+                if before >= 2 && &b[before - 2..before] == b"::" {
+                    sites.push(PrintSite { file: file.to_string(), line: line_of(start), family, text: whole_line(start) });
+                }
             }
             continue;
         }
@@ -510,15 +657,24 @@ fn scan_source(file: &str, src: &str) -> (Vec<PrintSite>, Vec<String>) {
             _ => None,
         };
         if let Some(family) = handle_family {
-            if start >= 2 && &b[start - 2..start] == b"::" {
-                let ls = src[..start].rfind('\n').map_or(0, |p| p + 1);
-                let le = src[start..].find('\n').map_or(src.len(), |p| start + p);
-                sites.push(PrintSite {
-                    file: file.to_string(),
-                    line: line_of(start),
-                    family,
-                    text: src[ls..le].trim().to_string(),
-                });
+            // m-3 item 1 (closes A09, A10): walk back over whitespace --
+            // a blanked comment reads as whitespace too -- before testing for
+            // `::`, so `std::io:: stderr()` and `std::io::/*c*/stderr()` are
+            // still recognized as the qualified handle.
+            let before = skip_ws_back(b, start);
+            let double_colon_before = before >= 2 && &b[before - 2..before] == b"::";
+            // m-3 item 2 (closes A07, A08, A27): a BARE `stderr`/`stdout`
+            // call reachable via `use std::io::{stderr}` or `use std::io::*`
+            // (no `::` immediately before it) is flagged too, as long as it
+            // is CALLED (`(` follows) and is not itself a field read or a
+            // builder argument (`.stderr(Stdio::…)`, `output.stderr`) --
+            // both of those are excluded by requiring no `.` immediately
+            // before the identifier.
+            let dot_before = before >= 1 && b[before - 1] == b'.';
+            let after_ws = skip_ws(b, after);
+            let paren_after = after_ws < b.len() && b[after_ws] == b'(';
+            if double_colon_before || (!dot_before && paren_after) {
+                sites.push(PrintSite { file: file.to_string(), line: line_of(start), family, text: whole_line(start) });
             }
         }
     }
@@ -569,19 +725,21 @@ fn child_module_file(decl_file: &Path, name: &str) -> PathBuf {
 
 /// Every production print site under `host/src`, plus the set of files
 /// excluded as test-only (for the self-checks below).
-fn production_print_sites() -> (Vec<PrintSite>, BTreeSet<PathBuf>) {
-    let src_dir = host_dir().join("src");
+/// `src_dir` is walked for `.rs` files; `base` is stripped as the prefix for
+/// each file's label (normally `src_dir`'s parent, so labels read
+/// `src/foo.rs`). A file is excluded ONLY by a `#[cfg(test)] mod NAME;`
+/// DECLARATION resolving to it -- NEVER by its own name (m-3, review-B6-c7b.md:
+/// the prior name-based `*_tests.rs` shortcut missed a production file
+/// merely NAMED that way but declared as an ordinary `mod foo_tests;`,
+/// attack A18; `production_print_sites_in`'s own test below proves it).
+fn production_print_sites_in(src_dir: &Path, base: &Path) -> (Vec<PrintSite>, BTreeSet<PathBuf>) {
     let mut files = Vec::new();
-    walk_rs(&src_dir, &mut files);
-    let mut excluded: BTreeSet<PathBuf> = files
-        .iter()
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("_tests.rs")))
-        .cloned()
-        .collect();
+    walk_rs(src_dir, &mut files);
+    let mut excluded: BTreeSet<PathBuf> = BTreeSet::new();
     let mut scanned = Vec::new();
     for f in &files {
         let src = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("read {}: {e}", f.display()));
-        let rel = f.strip_prefix(host_dir()).expect("under host/").to_string_lossy().into_owned();
+        let rel = f.strip_prefix(base).expect("under base").to_string_lossy().into_owned();
         let (sites, test_mods) = scan_source(&rel, &src);
         for m in test_mods {
             excluded.insert(child_module_file(f, &m));
@@ -596,11 +754,32 @@ fn production_print_sites() -> (Vec<PrintSite>, BTreeSet<PathBuf>) {
     (sites, excluded)
 }
 
+fn production_print_sites() -> (Vec<PrintSite>, BTreeSet<PathBuf>) {
+    production_print_sites_in(&host_dir().join("src"), &host_dir())
+}
+
 /// Sites of `family` not matched by any `allow` entry, plus every entry
 /// that does not match EXACTLY one site of that family.
+/// Collapse every run of whitespace to a single space, so a multi-line
+/// call's own source layout never matters to an equality check.
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// (m-5, review-B6-c7b.md) The two lists match differently. STDERR_ALLOWLIST
+/// matches a fragment as a SUBSTRING of the site's raw text (some stderr
+/// entries are deliberately partial: a bare handle reference, or a
+/// `\`-continued literal's first line). STDOUT_RESIDUAL_D3 matches by
+/// WHITESPACE-NORMALIZED EQUALITY against the site's WHOLE call text, literal
+/// plus every argument, so a call that keeps its literal but gains, drops or
+/// changes an argument (attack A25: a secret env var appended as a second
+/// argument) is a new, unlisted offender rather than a silent match.
 fn check_family(sites: &[PrintSite], family: Family, allow: &[Entry]) -> (Vec<String>, Vec<String>) {
     let fam: Vec<&PrintSite> = sites.iter().filter(|s| s.family == family).collect();
-    let matches = |e: &Entry, s: &PrintSite| s.file == e.0 && s.text.contains(e.1);
+    let matches = |e: &Entry, s: &PrintSite| {
+        s.file == e.0
+            && if family == Family::Stdout { normalize_ws(&s.text) == normalize_ws(e.1) } else { s.text.contains(e.1) }
+    };
     let offenders = fam
         .iter()
         .filter(|s| !allow.iter().any(|e| matches(e, s)))
@@ -773,4 +952,132 @@ fn b6c7b_scanner_skips_cfg_test_fns_and_impls_but_not_other_cfg_test_items() {
                #[cfg(not(test))]\n\
                fn not_test() { eprintln!(\"counted\"); }\n";
     assert_eq!(scan(src), vec![(8, Family::Stderr), (13, Family::Stderr)]);
+}
+
+// ── m-3 (review-B6-c7b.md): self-tests for each new scanner rule ──────────
+
+#[test]
+fn b6c7b_scanner_walks_back_over_whitespace_and_a_blanked_comment_before_double_colon() {
+    // m-3 item 1: closes A09 (a space after `::`) and A10 (a comment between
+    // `::` and the handle, which the comment blanker turns into whitespace).
+    let src = "fn f() {\n\
+                   let _a = std::io:: stderr();\n\
+                   let _b = std::io::/*c*/stdout();\n\
+               }\n";
+    assert_eq!(scan(src), vec![(2, Family::Stderr), (3, Family::Stdout)]);
+}
+
+#[test]
+fn b6c7b_scanner_flags_a_bare_imported_handle_call_but_not_a_dotted_builder_or_field_read() {
+    // m-3 item 2: closes A07/A08 (`use std::io::{stderr}` / `use
+    // std::io::*;` then a bare `stderr()` call) and A27 (the same shape for
+    // `stdout`). A dotted builder call (`.stderr(Stdio::inherit())`) and a
+    // field read (`output.stderr`) must both stay clean.
+    let src = "use std::io::{Write, stderr};\n\
+               fn f() {\n\
+                   stderr().write_all(b\"x\").ok();\n\
+                   std::process::Command::new(\"x\").stderr(Stdio::inherit());\n\
+                   let _f = output.stderr;\n\
+               }\n";
+    assert_eq!(scan(src), vec![(3, Family::Stderr)]);
+}
+
+#[test]
+fn b6c7b_scanner_flags_a_use_as_rename_of_a_print_macro_with_no_bang_following() {
+    // m-3 item 3: closes A02. `use std::eprintln as c7b_say;` is flagged at
+    // the rename statement itself -- the alias's own later invocation
+    // (`c7b_say!(...)`) is unrecognizable by name and stays a documented
+    // blind spot (see the header's "Named blind spots").
+    let src = "use std::eprintln as c7b_say;\n\
+               fn f() { c7b_say!(\"x\"); }\n";
+    assert_eq!(scan(src), vec![(1, Family::Stderr)]);
+}
+
+#[test]
+fn b6c7b_production_print_sites_scans_a_tests_rs_named_file_not_declared_under_cfg_test() {
+    // m-3 item 4 / attack A18: a production file whose NAME ends in
+    // `_tests.rs` but is declared as an ORDINARY `mod plain_tests;` (no
+    // `#[cfg(test)]`) must be scanned like any other production file, never
+    // excluded by name alone.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(root.join("lib.rs"), "mod plain_tests;\n").expect("write lib.rs");
+    std::fs::write(root.join("plain_tests.rs"), "pub fn f() { eprintln!(\"leak\"); }\n").expect("write plain_tests.rs");
+    let (sites, excluded) = production_print_sites_in(root, root);
+    assert!(
+        !excluded.contains(&root.join("plain_tests.rs")),
+        "a `_tests.rs`-named file declared WITHOUT #[cfg(test)] must not be excluded by name alone"
+    );
+    assert_eq!(
+        sites.iter().filter(|s| s.file == "plain_tests.rs").count(),
+        1,
+        "the production print inside it must be scanned: {sites:#?}"
+    );
+}
+
+// ── m-4 (review-B6-c7b.md): self-tests for BOTH halves of the matcher ─────
+
+#[test]
+fn b6c7b_check_family_flags_a_duplicated_allowlisted_fragment_shared_by_two_sites() {
+    // m-4 / attack A24, masked by mutation N1 (`hits != 1` -> `hits == 0`):
+    // an allowlist entry that now matches TWO sites (a duplicated
+    // allowlisted eprintln!) must be reported as a bad entry, not silently
+    // accepted.
+    let allow: &[Entry] = &[("a.rs", r#"eprintln!("dup")"#, "test entry")];
+    let sites = vec![
+        PrintSite { file: "a.rs".to_string(), line: 1, family: Family::Stderr, text: r#"eprintln!("dup")"#.to_string() },
+        PrintSite { file: "a.rs".to_string(), line: 2, family: Family::Stderr, text: r#"eprintln!("dup")"#.to_string() },
+    ];
+    let (offenders, bad) = check_family(&sites, Family::Stderr, allow);
+    assert!(offenders.is_empty(), "both sites match the allowlist fragment, so neither is an offender: {offenders:?}");
+    assert_eq!(bad.len(), 1, "the duplicated entry must be flagged as matching more than one site: {bad:?}");
+    assert!(bad[0].contains("matched 2 site(s)"), "{bad:?}");
+}
+
+#[test]
+fn b6c7b_check_family_requires_the_entrys_own_file_not_just_a_matching_fragment() {
+    // m-4 / mutation N6 (drops the file check from `matches`): a site whose
+    // TEXT matches an entry's fragment but whose FILE differs must be an
+    // offender (no entry covers it), and the entry itself must be reported
+    // as matching zero sites -- never silently satisfied by a site in a
+    // different file.
+    let allow: &[Entry] = &[("a.rs", r#"eprintln!("shared")"#, "test entry")];
+    let sites = vec![PrintSite {
+        file: "b.rs".to_string(),
+        line: 1,
+        family: Family::Stderr,
+        text: r#"eprintln!("shared")"#.to_string(),
+    }];
+    let (offenders, bad) = check_family(&sites, Family::Stderr, allow);
+    assert_eq!(offenders.len(), 1, "the b.rs site is not covered by any allowlist entry naming a.rs: {offenders:?}");
+    assert_eq!(bad.len(), 1, "the a.rs entry matched zero sites (b.rs is the wrong file): {bad:?}");
+    assert!(bad[0].contains("matched 0 site(s)"), "{bad:?}");
+}
+
+// ── m-5 (review-B6-c7b.md): the stdout residual pins the whole call ───────
+
+#[test]
+fn b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silently_accepted() {
+    // m-5 / attack A25: appending a secret env var as a second argument to
+    // an otherwise-allowlisted println! literal must be a new, unlisted
+    // offender -- the entry only covers the call it was written against.
+    let allow: &[Entry] = &[("a.rs", r#"println!("object binding: {} (ADR-0030)", posture)"#, "test entry")];
+    let unchanged = PrintSite {
+        file: "a.rs".to_string(),
+        line: 1,
+        family: Family::Stdout,
+        text: r#"println!("object binding: {} (ADR-0030)", posture)"#.to_string(),
+    };
+    let (offenders, bad) = check_family(std::slice::from_ref(&unchanged), Family::Stdout, allow);
+    assert!(offenders.is_empty() && bad.is_empty(), "the unchanged call must still match: {offenders:?} {bad:?}");
+
+    let leaked = PrintSite {
+        file: "a.rs".to_string(),
+        line: 2,
+        family: Family::Stdout,
+        text: r#"println!("object binding: {} (ADR-0030)", posture, std::env::var("SENTINEL").unwrap_or_default())"#
+            .to_string(),
+    };
+    let (offenders2, _) = check_family(&[leaked], Family::Stdout, allow);
+    assert_eq!(offenders2.len(), 1, "a call with a new argument must be an offender, not silently matched: {offenders2:?}");
 }
