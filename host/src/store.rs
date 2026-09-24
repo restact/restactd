@@ -1305,6 +1305,45 @@ fn read_object_index(path: &Path) -> BTreeSet<String> {
     }
 }
 
+/// Parse a whole-file JSON manifest (`deployments.json`/`registrations.json`),
+/// refusing rather than silently substituting an empty list when the file is
+/// PRESENT but fails to parse (ADR-0100 ruling F-2, 2026-09-24). A MISSING
+/// file still means "no records" — unchanged — only a present-but-corrupt one
+/// is an error. Shared by `FsStore::open` (the initial load) and the
+/// read-before-write tripwire in `put_deployment`/`delete_deployment`/
+/// `put_registration`/`delete_registration`: each of these manifests holds
+/// EVERY record of its kind in one file, so a caller that silently treated
+/// corruption as "empty" and then wrote would permanently destroy every
+/// pre-corruption record with no signal (the sibling `format.json` stamp and
+/// `get_attrs` already refuse instead of defaulting). The message never
+/// echoes the file's own bytes — a deployer's own route/policy/subject
+/// strings live in these files — only the path, the serde error's category,
+/// and its line/column (mirrors `get_attrs`'s position-only substitution and
+/// PG's `map_deployment_row_err`), plus the operator remediation.
+fn read_manifest_or_refuse<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    kind: &str,
+) -> io::Result<Vec<T>> {
+    match fs::read(path) {
+        Ok(data) => serde_json::from_slice(&data).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{kind} manifest at {} is corrupt ({:?} error at line {} column {}); \
+                     refusing to load — restore {kind} from a backup, or move the file aside \
+                     to start with no {kind}",
+                    path.display(),
+                    e.classify(),
+                    e.line(),
+                    e.column(),
+                ),
+            )
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
 impl FsStore {
     /// Open (creating if needed) a store rooted at `root`, loading any existing
     /// manifest.
@@ -1358,21 +1397,20 @@ impl FsStore {
                     .as_bytes(),
             )?;
         }
-        let manifest = if manifest_path.exists() {
-            let data = fs::read(&manifest_path)?;
-            let recs: Vec<DeploymentRecord> = serde_json::from_slice(&data).unwrap_or_default();
-            recs.into_iter().map(|r| (r.route.clone(), r)).collect()
-        } else {
-            HashMap::new()
-        };
+        // F-2 (2026-09-24): a present-but-unparseable manifest is refused, not
+        // silently loaded as empty — see `read_manifest_or_refuse`'s doc comment.
+        // A missing file is unchanged: still "no records".
+        let manifest: HashMap<String, DeploymentRecord> =
+            read_manifest_or_refuse::<DeploymentRecord>(&manifest_path, "deployments")?
+                .into_iter()
+                .map(|r| (r.route.clone(), r))
+                .collect();
         let regs_path = root.join("registrations.json");
-        let regs = if regs_path.exists() {
-            let data = fs::read(&regs_path)?;
-            let recs: Vec<RegistrationRecord> = serde_json::from_slice(&data).unwrap_or_default();
-            recs.into_iter().map(|r| (r.id.clone(), r)).collect()
-        } else {
-            HashMap::new()
-        };
+        let regs: HashMap<String, RegistrationRecord> =
+            read_manifest_or_refuse::<RegistrationRecord>(&regs_path, "registrations")?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
         let objects = read_object_index(&objects_path);
         Ok(Self {
             blobs_dir,
@@ -1503,6 +1541,16 @@ impl Store for FsStore {
     }
     fn put_deployment(&self, rec: &DeploymentRecord) -> io::Result<()> {
         let mut map = self.manifest.lock_safe();
+        // F-2 (2026-09-24) tamper/corruption tripwire: re-read and parse the
+        // on-disk manifest before writing. This does NOT feed `map` — the
+        // in-memory cache (loaded at `open`, kept live by every prior
+        // put/delete) stays the sole source of the content this call writes;
+        // the re-read exists only to refuse a write that would otherwise
+        // silently clobber a manifest corrupted since `open` (external edit,
+        // disk corruption, a concurrent process) with no error and no trace.
+        // Checked BEFORE mutating `map` so a refusal leaves the in-memory
+        // cache exactly as it was — never insert-then-fail-to-persist.
+        read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments")?;
         map.insert(rec.route.clone(), rec.clone());
         self.write_manifest(&map)
     }
@@ -1516,13 +1564,19 @@ impl Store for FsStore {
     }
     fn delete_deployment(&self, route: &str) -> io::Result<()> {
         let mut map = self.manifest.lock_safe();
-        if map.remove(route).is_some() {
-            self.write_manifest(&map)?;
+        if !map.contains_key(route) {
+            return Ok(()); // no-op: nothing would be written, so no tripwire needed
         }
-        Ok(())
+        // Same tripwire as `put_deployment`, checked before removing from `map`.
+        read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments")?;
+        map.remove(route);
+        self.write_manifest(&map)
     }
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
         let mut map = self.regs.lock_safe();
+        // Same tripwire as `put_deployment` — `registrations.json` has the
+        // identical whole-file-manifest shape and the identical risk (F-2).
+        read_manifest_or_refuse::<RegistrationRecord>(&self.regs_path, "registrations")?;
         map.insert(rec.id.clone(), rec.clone());
         self.write_regs(&map)
     }
@@ -1533,10 +1587,12 @@ impl Store for FsStore {
     }
     fn delete_registration(&self, id: &str) -> io::Result<()> {
         let mut map = self.regs.lock_safe();
-        if map.remove(id).is_some() {
-            self.write_regs(&map)?;
+        if !map.contains_key(id) {
+            return Ok(());
         }
-        Ok(())
+        read_manifest_or_refuse::<RegistrationRecord>(&self.regs_path, "registrations")?;
+        map.remove(id);
+        self.write_regs(&map)
     }
     fn label(&self) -> &'static str {
         "filesystem (durable)"
@@ -2677,6 +2733,32 @@ mod tests {
         );
     }
 
+    /// Ruling F-2 #2 names BOTH `put_deployment` and `delete_deployment` for the
+    /// read-before-write tripwire — this is `delete_deployment`'s half, mirroring
+    /// the `put_deployment` pin above (no separate pin existed before this fix).
+    #[test]
+    fn fsstore_delete_deployment_refuses_to_overwrite_externally_corrupted_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_deployment(&rec("a:b", "h1")).unwrap();
+        s.put_deployment(&rec("c:d", "h2")).unwrap();
+        let manifest_path = dir.path().join("deployments.json");
+        let corrupt = corrupt_manifest_bytes();
+        fs::write(&manifest_path, &corrupt).unwrap();
+
+        let result = s.delete_deployment("a:b");
+        assert!(
+            result.is_err(),
+            "delete_deployment must refuse to write once the on-disk manifest fails to parse, \
+             not silently overwrite it"
+        );
+        let after = fs::read(&manifest_path).unwrap();
+        assert_eq!(
+            after, corrupt,
+            "a refused delete-write must leave the corrupted manifest byte-for-byte untouched"
+        );
+    }
+
     // ---- F-2 (2026-09-24): `registrations.json` has the IDENTICAL bug -------
     // ---- (state-F2.md's read-site map, line ~1371) — same two rules --------
     //
@@ -2756,6 +2838,31 @@ mod tests {
         assert_eq!(
             after, corrupt,
             "a refused write must leave the corrupted manifest byte-for-byte untouched"
+        );
+    }
+
+    /// `delete_registration`'s half of the same tripwire (ruling F-2 #3: the
+    /// identical two rules as deployments, including the delete path).
+    #[test]
+    fn fsstore_delete_registration_refuses_to_overwrite_externally_corrupted_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_registration(&sample_registration("sch-1")).unwrap();
+        s.put_registration(&sample_registration("sch-2")).unwrap();
+        let manifest_path = dir.path().join("registrations.json");
+        let corrupt = corrupt_regs_bytes();
+        fs::write(&manifest_path, &corrupt).unwrap();
+
+        let result = s.delete_registration("sch-1");
+        assert!(
+            result.is_err(),
+            "delete_registration must refuse to write once the on-disk manifest fails to parse, \
+             not silently overwrite it"
+        );
+        let after = fs::read(&manifest_path).unwrap();
+        assert_eq!(
+            after, corrupt,
+            "a refused delete-write must leave the corrupted manifest byte-for-byte untouched"
         );
     }
 

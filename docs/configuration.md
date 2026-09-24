@@ -293,10 +293,27 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   mismatch instead DOES name a position — "openbao: unexpected response shape at line {} column
   {}" — because it is parsed from raw bytes off the wire, not from an already-decoded value; only
   the OpenBao *timestamp* check (an RFC3339 parse) is position-free, naming just "not a valid
-  RFC3339 UTC timestamp". **Pre-existing, not changed by this fix:** a corrupt filesystem-stored
-  deployment manifest is not reported by position at all — `FsStore` reads it with
-  `serde_json::from_slice(&data).unwrap_or_default()`, so a corrupt manifest is silently read as
-  zero deployments, with no error surfaced anywhere.
+  RFC3339 UTC timestamp". **Fixed 2026-09-24 (ADR-0100 ruling F-2):** a present-but-unparseable
+  filesystem-stored `deployments.json`/`registrations.json` used to be read as silently empty
+  (`unwrap_or_default()`) — the very next deploy or registration write would then serialize that
+  wrongly-empty in-memory map back over the file, permanently destroying every pre-corruption
+  record with no signal at all. `FsStore::open` now REFUSES to load such a file: it returns an
+  error naming the file's path, the serde error's category, and its line/column — never the
+  record's own content, which may hold a deployer's route/policy/subject strings — plus the
+  remediation (restore from backup, or move the file aside to start with no deployments/
+  registrations). `put_deployment`/`delete_deployment`/`put_registration`/`delete_registration`
+  now re-read and parse the on-disk manifest before writing and refuse — leaving the file
+  byte-for-byte untouched — if it no longer parses, rather than blindly overwriting a manifest
+  corrupted since `open` (external edit, disk corruption, a concurrent process); a missing file is
+  unchanged and still means "no records". At boot, `FsStore::open`'s error is handled by
+  `open_backends` exactly like any other unreadable/unwritable data dir (see the bind-mounted data
+  dir note below): a `warning:` line on stderr naming the failure, then a fallback to the
+  ephemeral in-memory store — a corrupt manifest is now LOUD (a warning plus a visibly-empty
+  store) instead of SILENT (an empty store with no signal at all), but it does not by itself halt
+  the process. A REFUSED MID-LIFE write (an already-running host, manifest corrupted under a live
+  store) surfaces differently: it reaches the deploy/rollback HTTP surface as the same 500
+  `store-error` any other store fault gives (`DeployError::Io`), matching the PostgreSQL backend's
+  own shape-mismatch handling above.
 
 > ⚠️ **Object data plane.** The data plane is **first-writer-owns**: the first writer of an object
 > owns it (`$owner`) and only the owner may write its *undeclared* properties (ADR-0023). But under
