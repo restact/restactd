@@ -1,0 +1,2057 @@
+//! ADR-0100 B.6 cluster 7b security round -- log-hygiene pins (Chris's
+//! ruling 9, 2026-09-24: "yes, I'm happy with those as recommended"). Tests
+//! only; written BEFORE the fix (TDD), so the pins marked RED below fail
+//! against the current binary FOR THE DEFECT, and every presence control is
+//! GREEN now and must stay GREEN (ordinary bytes stay identical -- the
+//! rule-1 exception ruling 9 grants covers ONLY the hostile bytes).
+//!
+//! The four findings:
+//! - **P-1 -- log-line forgery.** A caller-, guest- or deployer-chosen path,
+//!   route, name or key is interpolated raw, so a percent-decoded `%0A` (or
+//!   a guest's own `\n`) starts a second, attacker-authored stderr line in
+//!   TEXT mode. Fix: `crate::egress::escape_field` on the value (the D10
+//!   `access_log` / c7a `secrets-audit` precedent).
+//! - **P-3 -- auth secrets.** `RESTACT_OIDC_JWKS_URL`'s userinfo is echoed
+//!   by the boot `error:` line and by every runtime `jwks unavailable:
+//!   fetch:` line (ureq's error Display carries the full URL), and a JWKS
+//!   `oct` key's `k` is echoed by `pin_algorithm`'s `{other:?}`.
+//! - **P-4 -- OpenBao** (`--features openbao`). `RESTACT_SECRETS_URL`'s
+//!   userinfo is echoed by the fatal lines AND the stdout boot line
+//!   (`secrets.rs:540`), and `map_ureq_err` echoes up to 500 chars of the
+//!   server's error body (a reflected `X-Vault-Token` would ride it).
+//! - **F-2 -- stored-content echo.** `FsStore::get_attrs` maps a
+//!   `serde_json` `Category::Data` error verbatim, which QUOTES the stored
+//!   value (`invalid type: string "…"` / ``integer `…` ``); it reaches
+//!   `data.rs:839`'s `store_error` line and `wasm_exec.rs`'s two
+//!   `reload failed: {e}` lines (`:834` and the atomic `:931`).
+//!
+//! ## RED / GREEN by design
+//!
+//! RED now (the defect): every `sec_p1_*_is_one_escaped_record`,
+//! `sec_p1_undriven_sites_route_their_value_through_escape_field`, every
+//! `sec_p3_*_never_carries_*`, every `sec_p4_*_never_carries_*` (openbao
+//! build only), every `sec_f2_*_never_echoes_*`.
+//! GREEN now and after (presence controls): every
+//! `sec_p1_*_ordinary_*_byte_identical`, `sec_f2_*_http_*` (the HTTP bodies
+//! already carry no stored value -- a regression guard).
+//!
+//! ## P-1 site inventory (production `tracing::` calls in `host/src`)
+//!
+//! Escaped ALREADY (recorded, not pinned here): `guest_log.rs:366` (the
+//! drop marker's `route=`), `guest_log.rs:388` (`{raw}`), `wasm_exec.rs:1127`
+//! (the `[guest …]` line's route), `lib.rs:2527-2528` (`access` path and
+//! subject), `secrets.rs:699-700` (`secrets-audit` path and principal),
+//! `egress.rs:1530`/`llm.rs:757` (the audit lines, `escape_for_audit`), and
+//! `data.rs:839`/`:918` (`prefix={prefix:?}` -- Debug quoting turns a raw
+//! newline into `\n`, so no line can be forged; F-2 is about their `{e}`).
+//!
+//! Host-only values (operator env, fixed text, counts, server ids -- no
+//! caller byte reaches them): `bootstrap.rs` (routes and `docs/{stem}` from
+//! the operator's own `RESTACT_SITE_DIR`/`RESTACT_DOCS_DIR`), `lib.rs`'s boot
+//! lines, `store.rs:1289`/`:1298`/`:1348` (the data dir), `quota.rs`,
+//! `policy.rs`, `pg/mod.rs`, `pg/events.rs`, `invoke.rs` (counts),
+//! `registrations.rs:618`/`:683`/`:724` (server-minted ids),
+//! `pg/coordinator.rs:178` (a server-minted subscription id),
+//! `pg/shared.rs:241` (settle: a server-minted op id).
+//!
+//! NEEDS FIX, driven live below (each proved with a probe, then pinned):
+//! | Site | Value | Who chooses it | Payload |
+//! |---|---|---|---|
+//! | `wasm_exec.rs:760` dropped bound create | `d.object_path` (twice: `'{}'` and inside `{e}`) | caller (`%0A` in the route) AND guest (`compose("things/" + input …)`) | `things/x%0Afatal%20c7sforged:touch`; relay body `g\nfatal c7sforged` |
+//! | `wasm_exec.rs:824` persist failed | `d.object_path` | caller | same |
+//! | `wasm_exec.rs:834` persist skipped | `d.object_path` | caller | same |
+//! | `wasm_exec.rs:931` atomic commit DISCARDED | `p.key` | caller | same |
+//! | `wasm_exec.rs:440` hook max depth | `object_path` | caller (the written object) | `PUT /v1/things/x%0Afatal%20c7sforged` |
+//! | `wasm_exec.rs:452` hook over quota | `object_path`, `owner` | caller; `owner` = the registrant's principal label (a trusted-identity-header value, spaces included) | same, owner `owner c7s` |
+//! | `wasm_exec.rs:489` hook not fired | `route` (= `object_path:hook`) | caller | same |
+//! | `management.rs:663` auto-create failed | `obj` | deployer (the route's object path) | `POST /v1/modules?verb=ac/x%0Afatal%20c7sforged:go` |
+//! | `lifecycle.rs:299`/`:307`/`:314` (F-1) | `rec.route` | deployer (`POST /v1/modules?verb=c7s%0Afatal%20c7sforged:go` answers 201) | restart over a faulted record |
+//!
+//! NEEDS FIX, not driven (source-scan pin
+//! `sec_p1_undriven_sites_route_their_value_through_escape_field`):
+//! - `wasm_exec.rs:714`/`:732` -- `key` = `@shared/{def_path}`, the DEPLOYED
+//!   route's object pattern (deployer-chosen, F-1 shows it can hold `\n`);
+//!   reaching it needs a shared-scope property write plus a store fault.
+//! - `wasm_exec.rs:780`/`:806` -- `name` (guest-chosen property name) and
+//!   `d.object_path`; reachable only by winning a write race.
+//! - `wasm_exec.rs:974`/`:989` -- `p.key` (caller path); needs a policy flip
+//!   under the lock or a size-cap fault inside an atomic commit.
+//! - `lifecycle.rs:240` -- `route`, a PEER's `pg_notify` payload = a
+//!   deployer's route; postgres listener only, after a post-connect failure.
+//! - `pg/coordinator.rs:201` -- `route` (deployer); needs a failing NOTIFY.
+//! - `pg/shared.rs:210`/`:285` -- `id` is the CALLER's
+//!   `/v1/operations/{id}` path segment (get/cancel); needs a DB failure.
+//! - `pg/shared.rs:385`/`:432` -- `tenant` = the principal label; needs a DB
+//!   failure.
+//! - `registrations.rs:598` -- `rec.owner` (principal label); `:613` --
+//!   `rec.target` (a registrant-chosen route). Need a firing schedule.
+//!
+//! Residual NOT pinned here (needs a ruling -- escaping would change the
+//! bytes of ordinary multi-line guest errors): the GUEST'S OWN `{e}` text on
+//! `wasm_exec.rs:489` (`[hook …] not fired: {e}`) and
+//! `registrations.rs:613` (`firing failed: {e}`) is already multi-line (a
+//! QuickJS stack trace), so a guest `throw new Error("x\nfatal: y")` prints
+//! a line starting `fatal: y`. Same class as review-B6-c7a.md m-5's
+//! `restact.guest.boot` echo. Both ride `restact.guest.*` (JSON mode and
+//! exporters are safe).
+//!
+//! ## Pin shape (c7a's m-4 pin: one real record, never two)
+//! A forged payload `x\nfatal c7sforged` is driven through each site, then:
+//! exactly ONE stderr line carries the marker `c7sforged`; that line starts
+//! with the site's head spelled with the ESCAPED value
+//! (`x\x0afatal\x20c7sforged`); and no line starts with the forged prefix
+//! `fatal c7sforged`. The payload carries no `:` because the router splits a
+//! decoded `%3A` as the verb separator (probed: `things/a%0Afatal%3A%20x:touch`
+//! answers 501 before any write). Each site also has a same-shape PRESENCE
+//! control with an ordinary value, full-line byte equality (os-error digits
+//! masked only), GREEN now and after.
+//!
+//! ## Barriers
+//! Every assertion reads stderr only after [`HostProc::stderr_when`] has
+//! seen the condition the assertion keys on (the record's own head, or the
+//! presence line an absence assertion is paired with), bounded by
+//! [`WAIT`]; no fixed sleep. A condition that never holds fails the
+//! assertion after the deadline instead of hanging.
+//!
+//! Run with `cd host && umask 022 && RESTACT_REQUIRE_JS=1 cargo test --test
+//! adr0100_b6_sec_log_hygiene -- --test-threads=4` (add `--features openbao`
+//! for the P-4 pins).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// ═════════════════════════════════════════════════════════════════════════
+// Harness
+// ═════════════════════════════════════════════════════════════════════════
+
+/// The bound on every condition wait. Generous for a loaded gate box; a
+/// condition that never holds turns the pin RED after this, never hangs it.
+const WAIT: Duration = Duration::from_secs(30);
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
+    l.local_addr().expect("local_addr").port()
+}
+
+fn strip_env(cmd: &mut Command) {
+    for k in [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_SDK_DISABLED",
+        "RESTACT_LOG",
+        "RESTACT_LOG_FORMAT",
+        "RESTACT_ISOLATION",
+        "RESTACT_DATABASE_URL",
+        "RESTACT_CONSISTENCY",
+        "RESTACT_OBJECT_BINDING",
+        "RESTACT_GOVERNED_CREATION",
+        "RESTACT_POLICY_INHERITANCE",
+        "RESTACT_LIFECYCLE_HOOKS",
+        "RESTACT_TRUSTED_IDENTITY_HEADER",
+        "RESTACT_JWT_SECRET",
+        "RESTACT_OIDC_ISSUER",
+        "RESTACT_OIDC_JWKS_URL",
+        "RESTACT_OIDC_AUDIENCE",
+        "RESTACT_OIDC_JWT_HEADER",
+        "RESTACT_OIDC_SUBJECT_CLAIM",
+        "RESTACT_OIDC_JWKS_TTL_SECS",
+        "RESTACT_SECRETS_URL",
+        "RESTACT_SECRETS_MOUNT",
+        "RESTACT_SECRETS_TOKEN_FILE",
+        "RESTACT_QUOTA_FUEL",
+        "RESTACT_QUOTA_CALLS",
+        "RESTACT_QUOTA_STORAGE_BYTES",
+        "RESTACT_QUOTA_WINDOW_SECS",
+        "RESTACT_JS_RUNNER_WASM",
+        "RESTACT_JS_RUNNER_SHA",
+        "RESTACT_PY_RUNNER_WASM",
+        "RESTACT_SITE_DIR",
+        "RESTACT_DEMO_WASM",
+        "RESTACT_RENDER_WASM",
+        "RESTACT_DOCS_DIR",
+        "RESTACT_DEMO_NATIVE",
+    ] {
+        cmd.env_remove(k);
+    }
+}
+
+fn spawn_reader<R: Read + Send + 'static>(mut pipe: R) -> Arc<Mutex<Vec<u8>>> {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
+            }
+        }
+    });
+    log
+}
+
+/// The captured text up to and including its LAST newline -- a condition
+/// is only ever evaluated over complete lines, so a half-read event can
+/// neither satisfy nor falsify it.
+fn complete_lines(buf: &Arc<Mutex<Vec<u8>>>) -> String {
+    let b = buf.lock().expect("log mutex");
+    let end = b.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+/// Poll `buf` until `ready` holds over its complete lines, or [`WAIT`]
+/// passes. Returns the text either way: the caller's own assertion then
+/// reports the failure, with the full capture.
+fn wait_for(buf: &Arc<Mutex<Vec<u8>>>, ready: &dyn Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let text = complete_lines(buf);
+        if ready(&text) || Instant::now() > deadline {
+            return text;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+struct HostProc {
+    child: Child,
+    base: String,
+    err: Arc<Mutex<Vec<u8>>>,
+    out: Arc<Mutex<Vec<u8>>>,
+    _owned: Option<tempfile::TempDir>,
+    data_dir: PathBuf,
+}
+
+impl HostProc {
+    fn start(extra_env: &[(&str, &str)]) -> Self {
+        let data = tempfile::tempdir().expect("tempdir");
+        let path = data.path().to_path_buf();
+        let mut h = Self::start_at(&path, extra_env);
+        h._owned = Some(data);
+        h
+    }
+
+    fn start_at(data_dir: &Path, extra_env: &[(&str, &str)]) -> Self {
+        let port = free_port();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-host"));
+        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+            .env("RESTACT_DATA_DIR", data_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        strip_env(&mut cmd);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn restact-host");
+        let err = spawn_reader(child.stderr.take().expect("piped stderr"));
+        let out = spawn_reader(child.stdout.take().expect("piped stdout"));
+        let base = format!("http://127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+                break;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                let so_far = String::from_utf8_lossy(&err.lock().expect("log mutex")).into_owned();
+                panic!("restact-host exited ({status}) before becoming healthy; stderr:\n{so_far}");
+            }
+            if Instant::now() > deadline {
+                let so_far = String::from_utf8_lossy(&err.lock().expect("log mutex")).into_owned();
+                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Self {
+            child,
+            base,
+            err,
+            out,
+            _owned: None,
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+
+    /// Stderr, read once `ready` holds over its complete lines (or [`WAIT`]).
+    fn stderr_when(&self, ready: impl Fn(&str) -> bool) -> String {
+        wait_for(&self.err, &ready)
+    }
+
+    /// Stdout, read once `ready` holds over its complete lines (or [`WAIT`]).
+    fn stdout_when(&self, ready: impl Fn(&str) -> bool) -> String {
+        wait_for(&self.out, &ready)
+    }
+
+    fn deploy_js_with(
+        &self,
+        route: &str,
+        src: &str,
+        extra_query: &[(&str, &str)],
+        header: Option<(&str, &str)>,
+    ) -> u16 {
+        let mut req = ureq::post(&format!("{}/v1/modules", self.base))
+            .set("Content-Type", "text/javascript")
+            .query("verb", route)
+            .query("kind", "action")
+            .query("lang", "text/javascript")
+            .query("wall_ms", "20000");
+        for (k, v) in extra_query {
+            req = req.query(k, v);
+        }
+        if let Some((h, v)) = header {
+            req = req.set(h, v);
+        }
+        status_of(req.send_string(src))
+    }
+
+    fn deploy_js(&self, route: &str, src: &str) -> u16 {
+        self.deploy_js_with(route, src, &[], None)
+    }
+
+    /// `POST /v1/{raw_route}` -- `raw_route` is sent AS WRITTEN, so a `%0A`
+    /// in it reaches the host percent-encoded.
+    fn post(&self, raw_route: &str, body: &str) -> (u16, String) {
+        body_of(ureq::post(&format!("{}/v1/{raw_route}", self.base)).send_string(body))
+    }
+
+    fn put_json(&self, raw_path: &str, body: &str, header: Option<(&str, &str)>) -> u16 {
+        let mut req = ureq::put(&format!("{}/v1/{raw_path}", self.base))
+            .set("Content-Type", "application/json");
+        if let Some((h, v)) = header {
+            req = req.set(h, v);
+        }
+        status_of(req.send_string(body))
+    }
+
+    fn get_with(&self, path_and_query: &str, header: Option<(&str, &str)>) -> (u16, String) {
+        let mut req = ureq::get(&format!("{}{path_and_query}", self.base));
+        if let Some((h, v)) = header {
+            req = req.set(h, v);
+        }
+        body_of(req.call())
+    }
+}
+
+impl Drop for HostProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+    match r {
+        Ok(resp) => resp.status(),
+        Err(ureq::Error::Status(code, _)) => code,
+        Err(e) => panic!("request failed to even get a status: {e}"),
+    }
+}
+
+fn body_of(r: Result<ureq::Response, ureq::Error>) -> (u16, String) {
+    match r {
+        Ok(resp) => {
+            let status = resp.status();
+            (status, resp.into_string().unwrap_or_default())
+        }
+        Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
+        Err(e) => panic!("request failed to even get a status: {e}"),
+    }
+}
+
+/// Spawn the binary, wait for it to EXIT (a fatal boot refusal), and return
+/// `(exit code, stderr, stdout)`. The reader threads are joined, so both
+/// captures are complete when the assertion reads them.
+fn run_to_exit(extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
+    let data = tempfile::tempdir().expect("tempdir");
+    let port = free_port();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-host"));
+    cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        .env("RESTACT_DATA_DIR", data.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    strip_env(&mut cmd);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn restact-host");
+    let mut err_pipe = child.stderr.take().expect("piped stderr");
+    let mut out_pipe = child.stdout.take().expect("piped stdout");
+    let err_t = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = err_pipe.read_to_end(&mut s);
+        s
+    });
+    let out_t = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        let _ = out_pipe.read_to_end(&mut s);
+        s
+    });
+    let end = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            let e = String::from_utf8_lossy(&err_t.join().expect("stderr reader")).into_owned();
+            panic!("restact-host did not exit within 60s; stderr:\n{e}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let e = String::from_utf8_lossy(&err_t.join().expect("stderr reader")).into_owned();
+    let o = String::from_utf8_lossy(&out_t.join().expect("stdout reader")).into_owned();
+    (status.code(), e, o)
+}
+
+/// Mask ONLY the digit run inside `(os error N)`.
+fn mask_os_error(s: &str) -> String {
+    const NEEDLE: &str = "(os error ";
+    if let Some(i) = s.find(NEEDLE) {
+        let after = &s[i + NEEDLE.len()..];
+        if let Some(j) = after.find(')') {
+            if after[..j].bytes().all(|b| b.is_ascii_digit()) {
+                return format!("{}#{}", &s[..i + NEEDLE.len()], &after[j..]);
+            }
+        }
+    }
+    s.to_string()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn js_runner() -> Option<PathBuf> {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let default =
+        manifest.join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+    let runner = std::env::var("RESTACT_JS_RUNNER_WASM")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .unwrap_or(default);
+    if runner.exists() {
+        return Some(runner);
+    }
+    let msg = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm is missing -- set \
+               RESTACT_JS_RUNNER_WASM or run `scripts/build-js-runner.sh` before this test.";
+    if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+        panic!("RESTACT_REQUIRE_JS=1 but {msg}");
+    }
+    eprintln!("SKIP: {msg}");
+    None
+}
+
+fn has_line(stderr: &str, expected: &str) -> bool {
+    stderr.lines().any(|l| l == expected)
+}
+
+fn has_masked_line(stderr: &str, expected: &str) -> bool {
+    stderr.lines().any(|l| mask_os_error(l) == expected)
+}
+
+fn json_lines(stderr: &str) -> Vec<serde_json::Value> {
+    stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect()
+}
+
+fn json_message_starting(stderr: &str, prefix: &str) -> Option<serde_json::Value> {
+    json_lines(stderr).into_iter().find(|v| {
+        v.get("message")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| m.starts_with(prefix))
+    })
+}
+
+/// A tiny loopback HTTP/1.1 server: `respond(method, path)` picks the
+/// `(status, body)` of every request. One connection per request
+/// (`Connection: close`). Lives until the test process exits.
+struct Stub {
+    port: u16,
+}
+
+impl Stub {
+    fn start(respond: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        let port = listener.local_addr().expect("stub addr").port();
+        let respond = Arc::new(respond);
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(conn) = conn else { continue };
+                let respond = respond.clone();
+                std::thread::spawn(move || serve_one(conn, &*respond));
+            }
+        });
+        Self { port }
+    }
+}
+
+fn serve_one(mut conn: TcpStream, respond: &dyn Fn(&str, &str) -> (u16, String)) {
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match conn.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let content_length = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < head_end + content_length {
+        match conn.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let mut first = head.lines().next().unwrap_or("").split(' ');
+    let method = first.next().unwrap_or("").to_string();
+    let path = first.next().unwrap_or("").to_string();
+    let (code, body) = respond(&method, &path);
+    let resp = format!(
+        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = conn.write_all(resp.as_bytes());
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// P-1 -- log-line forgery
+// ═════════════════════════════════════════════════════════════════════════
+
+/// The marker every forged payload carries (one word, no `:`).
+const MARK: &str = "c7sforged";
+/// What a forged line would start with, in text mode.
+const FORGED_PREFIX: &str = "fatal c7sforged";
+/// The caller's object path, percent-encoded as sent on the wire.
+const FORGED_PATH_WIRE: &str = "things/x%0Afatal%20c7sforged";
+/// The same path, percent-decoded (what the host holds).
+const FORGED_PATH_RAW: &str = "things/x\nfatal c7sforged";
+/// The same path through `escape_field`.
+const FORGED_PATH_ESC: &str = "things/x\\x0afatal\\x20c7sforged";
+
+/// c7a m-4's shape. `head` is what the ONE real record must start with,
+/// spelled with the escaped value; `exact` demands full-line equality
+/// (sites whose line carries no `{e}`). Masks os-error digits only.
+fn assert_one_escaped_record(stderr: &str, head: &str, exact: bool) {
+    let carrying: Vec<String> = stderr
+        .lines()
+        .filter(|l| l.contains(MARK))
+        .map(mask_os_error)
+        .collect();
+    assert!(
+        !stderr.lines().any(|l| l.starts_with(FORGED_PREFIX)),
+        "P-1: a caller/guest/deployer-chosen value forged a stderr line starting {FORGED_PREFIX:?}; \
+         full stderr:\n{stderr}"
+    );
+    assert_eq!(
+        carrying.len(),
+        1,
+        "P-1: exactly ONE stderr line may carry the forged value ({MARK:?}) -- one real record, \
+         never split into two; carrying lines: {carrying:#?}\nfull stderr:\n{stderr}"
+    );
+    let line = &carrying[0];
+    if exact {
+        assert_eq!(
+            line, head,
+            "P-1: the record must carry the value escaped (\\x0a, \\x20); full stderr:\n{stderr}"
+        );
+    } else {
+        assert!(
+            line.starts_with(head),
+            "P-1: the record must start with {head:?} (the value escaped: \\x0a, \\x20); got \
+             {line:?}\nfull stderr:\n{stderr}"
+        );
+    }
+}
+
+/// The wait condition every forgery pin shares: some complete line carries
+/// the marker AND starts with the site's value-free stem -- true both
+/// before the fix (the truncated first half of a split record) and after
+/// (the escaped record), so the barrier never decides the verdict.
+fn record_seen(stem: &str) -> impl Fn(&str) -> bool + '_ {
+    move |s: &str| s.lines().any(|l| l.starts_with(stem)) && s.contains(MARK)
+}
+
+const TOUCH_JS: &str = r#"function invoke(i){ obj.set("x","y"); return "ok"; }"#;
+
+fn governed_env(runner: &Path) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "RESTACT_JS_RUNNER_WASM",
+            runner.to_str().expect("utf8").to_string(),
+        ),
+        ("RESTACT_GOVERNED_CREATION", "1".to_string()),
+        ("RESTACT_POLICY_INHERITANCE", "1".to_string()),
+    ]
+}
+
+fn as_refs<'a>(v: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    v.iter().map(|(k, s)| (*k, s.as_str())).collect()
+}
+
+fn governed_drop_line(path: &str) -> String {
+    format!(
+        "warning: dropped bound object.set create of '{path}' (governed-tree admission denied: \
+         forbidden: creating '{path}' requires a governing anchor or a '$policy' in the creating write)"
+    )
+}
+
+/// `wasm_exec.rs:760`, CALLER-chosen: a `%0A` in the invoked route's object
+/// path. The value appears twice (the `'{}'` and inside `{e}`); both must
+/// stay on one line.
+#[test]
+fn sec_p1_governed_create_drop_caller_path_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let env = governed_env(&runner);
+    let host = HostProc::start(&as_refs(&env));
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    assert_eq!(
+        host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""),
+        (200, "ok".to_string())
+    );
+    let stem = "warning: dropped bound object.set create of 'things/x";
+    let stderr = host.stderr_when(record_seen(stem));
+    assert_one_escaped_record(
+        &stderr,
+        &format!("warning: dropped bound object.set create of '{FORGED_PATH_ESC}' (governed-tree admission denied: "),
+        false,
+    );
+}
+
+/// `wasm_exec.rs:760`, GUEST-chosen: the relay verb composes
+/// `"things/" + input`, and the input carries a RAW newline (no URL
+/// decoding involved -- the guest's own bytes).
+#[test]
+fn sec_p1_governed_create_drop_guest_composed_path_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let env = governed_env(&runner);
+    let host = HostProc::start(&as_refs(&env));
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    assert_eq!(
+        host.deploy_js_with(
+            "relay:go",
+            r#"function invoke(i){ return compose("things/" + i + ":touch", ""); }"#,
+            &[("calls", "*:touch")],
+            None
+        ),
+        201
+    );
+    assert_eq!(
+        host.post("relay:go", "g\nfatal c7sforged"),
+        (200, "ok".to_string())
+    );
+    let stem = "warning: dropped bound object.set create of 'things/g";
+    let stderr = host.stderr_when(record_seen(stem));
+    assert_one_escaped_record(
+        &stderr,
+        "warning: dropped bound object.set create of 'things/g\\x0afatal\\x20c7sforged' (governed-tree admission denied: ",
+        false,
+    );
+}
+
+/// Presence control for both pins above: an ordinary path prints the
+/// byte-identical line (full-line equality).
+#[test]
+fn sec_p1_governed_create_drop_ordinary_path_byte_identical() {
+    let Some(runner) = js_runner() else { return };
+    let env = governed_env(&runner);
+    let host = HostProc::start(&as_refs(&env));
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    assert_eq!(host.post("things/plain:touch", ""), (200, "ok".to_string()));
+    let expected = governed_drop_line("things/plain");
+    let stderr = host.stderr_when(|s| has_line(s, &expected));
+    assert!(
+        has_line(&stderr, &expected),
+        "expected {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+/// Replace `objects.json` with a non-empty DIRECTORY: `put_attrs` writes the
+/// state file, then its index `write_atomic` rename onto a non-empty
+/// directory fails -- as root too (a `chmod` fixture would not).
+fn block_the_object_index(data_dir: &Path) {
+    let oj = data_dir.join("objects.json");
+    if oj.exists() {
+        std::fs::remove_file(&oj).expect("remove objects.json");
+    }
+    std::fs::create_dir_all(oj.join("blocker")).expect("objects.json as a non-empty dir");
+}
+
+/// `wasm_exec.rs:824` -- `put_attrs` failed for the caller's path.
+#[test]
+fn sec_p1_persist_failed_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    block_the_object_index(&host.data_dir);
+    assert_eq!(
+        host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""),
+        (200, "ok".to_string())
+    );
+    let stderr = host.stderr_when(record_seen(
+        "warning: object-data persist failed for 'things/x",
+    ));
+    assert_one_escaped_record(
+        &stderr,
+        &format!("warning: object-data persist failed for '{FORGED_PATH_ESC}': Is a directory (os error #)"),
+        true,
+    );
+}
+
+#[test]
+fn sec_p1_persist_failed_ordinary_path_byte_identical() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    block_the_object_index(&host.data_dir);
+    assert_eq!(host.post("things/plain:touch", ""), (200, "ok".to_string()));
+    let expected =
+        "warning: object-data persist failed for 'things/plain': Is a directory (os error #)";
+    let stderr = host.stderr_when(|s| has_masked_line(s, expected));
+    assert!(
+        has_masked_line(&stderr, expected),
+        "expected {expected:?} (os-error masked); full stderr:\n{stderr}"
+    );
+}
+
+/// A state file for `path` holding `content` (the host names state files by
+/// the path's sha256).
+fn write_state_file(data_dir: &Path, path: &str, content: &[u8]) {
+    let state = data_dir.join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    std::fs::write(
+        state.join(format!("{}.json", sha256_hex(path.as_bytes()))),
+        content,
+    )
+    .expect("write state file");
+}
+
+const NOT_JSON: &[u8] = b"c7s-not-json";
+
+/// `wasm_exec.rs:834` -- the reload under the lock failed for the caller's
+/// path (a non-JSON state file: `{e}` is serde's position-only text here).
+#[test]
+fn sec_p1_persist_skipped_reload_failed_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    write_state_file(&host.data_dir, FORGED_PATH_RAW, NOT_JSON);
+    assert_eq!(
+        host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""),
+        (200, "ok".to_string())
+    );
+    let stderr = host.stderr_when(record_seen(
+        "warning: object-data persist skipped for 'things/x",
+    ));
+    assert_one_escaped_record(
+        &stderr,
+        &format!(
+            "warning: object-data persist skipped for '{FORGED_PATH_ESC}' (reload failed: expected value at line 1 column 1)"
+        ),
+        true,
+    );
+}
+
+#[test]
+fn sec_p1_persist_skipped_ordinary_path_byte_identical() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    write_state_file(&host.data_dir, "things/plain", NOT_JSON);
+    assert_eq!(host.post("things/plain:touch", ""), (200, "ok".to_string()));
+    let expected = "warning: object-data persist skipped for 'things/plain' (reload failed: expected value at line 1 column 1)";
+    let stderr = host.stderr_when(|s| has_line(s, expected));
+    assert!(
+        has_line(&stderr, expected),
+        "expected {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+/// `wasm_exec.rs:931` -- under `RESTACT_CONSISTENCY=atomic-invocation`, the
+/// commit's reload of the caller's path failed.
+#[test]
+fn sec_p1_atomic_commit_discarded_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
+        ("RESTACT_CONSISTENCY", "atomic-invocation"),
+    ]);
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    write_state_file(&host.data_dir, FORGED_PATH_RAW, NOT_JSON);
+    assert_eq!(
+        host.post(&format!("{FORGED_PATH_WIRE}:touch"), ""),
+        (200, "ok".to_string())
+    );
+    let stderr = host.stderr_when(record_seen(
+        "warning: atomic-invocation commit DISCARDED (reload of 'things/x",
+    ));
+    assert_one_escaped_record(
+        &stderr,
+        &format!(
+            "warning: atomic-invocation commit DISCARDED (reload of '{FORGED_PATH_ESC}' failed: expected value at line 1 column 1)"
+        ),
+        true,
+    );
+}
+
+#[test]
+fn sec_p1_atomic_commit_discarded_ordinary_path_byte_identical() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
+        ("RESTACT_CONSISTENCY", "atomic-invocation"),
+    ]);
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    write_state_file(&host.data_dir, "things/plain", NOT_JSON);
+    assert_eq!(host.post("things/plain:touch", ""), (200, "ok".to_string()));
+    let expected =
+        "warning: atomic-invocation commit DISCARDED (reload of 'things/plain' failed: expected value at line 1 column 1)";
+    let stderr = host.stderr_when(|s| has_line(s, expected));
+    assert!(
+        has_line(&stderr, expected),
+        "expected {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+/// A hook that writes its own object recurses until `MAX_HOOK_DEPTH`.
+const SELF_WRITING_HOOK: &str =
+    r#"function invoke(i){ obj.set("n", String(Date.now())); return "ok"; }"#;
+
+/// `wasm_exec.rs:440` -- the hook depth skip names the CALLER's written path.
+#[test]
+fn sec_p1_hook_max_depth_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
+    assert_eq!(
+        host.deploy_js("things/{id}:onChange", SELF_WRITING_HOOK),
+        201
+    );
+    assert_eq!(
+        host.put_json(FORGED_PATH_WIRE, r#"{"a":"b"}"#, None),
+        204,
+        "create (onCreate: no hook)"
+    );
+    assert_eq!(
+        host.put_json(FORGED_PATH_WIRE, r#"{"a":"c"}"#, None),
+        204,
+        "change (onChange recurses)"
+    );
+    let stderr = host.stderr_when(record_seen("[hook things/x"));
+    assert_one_escaped_record(
+        &stderr,
+        &format!("[hook {FORGED_PATH_ESC}:onChange] not fired: max hook depth 4 reached"),
+        true,
+    );
+}
+
+#[test]
+fn sec_p1_hook_max_depth_ordinary_path_byte_identical() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
+    assert_eq!(
+        host.deploy_js("things/{id}:onChange", SELF_WRITING_HOOK),
+        201
+    );
+    assert_eq!(host.put_json("things/plain", r#"{"a":"b"}"#, None), 204);
+    assert_eq!(host.put_json("things/plain", r#"{"a":"c"}"#, None), 204);
+    let expected = "[hook things/plain:onChange] not fired: max hook depth 4 reached";
+    let stderr = host.stderr_when(|s| has_line(s, expected));
+    assert!(
+        has_line(&stderr, expected),
+        "expected {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+const ID_HEADER: &str = "x-c7s-user";
+
+/// Registrant `owner` deploys an `onCreate` hook (its one allowed call,
+/// `RESTACT_QUOTA_CALLS=1`, is the deploy), then a DIFFERENT principal's
+/// create fires it: the registrant is over quota.
+fn hook_over_quota(owner: &str, raw_path: &str) -> String {
+    let Some(runner) = js_runner() else {
+        return String::new();
+    };
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
+        ("RESTACT_QUOTA_CALLS", "1"),
+        ("RESTACT_TRUSTED_IDENTITY_HEADER", ID_HEADER),
+    ]);
+    assert_eq!(
+        host.deploy_js_with(
+            "things/{id}:onCreate",
+            r#"function invoke(i){ return "ok"; }"#,
+            &[],
+            Some((ID_HEADER, owner))
+        ),
+        201
+    );
+    assert_eq!(
+        host.put_json(raw_path, r#"{"a":"b"}"#, Some((ID_HEADER, "writer"))),
+        204
+    );
+    // True before the fix (the split record's second half) and after (the
+    // one escaped record) alike.
+    host.stderr_when(|s| {
+        s.contains("[hook things/") && s.lines().any(|l| l.ends_with("over quota"))
+    })
+}
+
+/// `wasm_exec.rs:452` -- names the caller's path AND the registrant's
+/// principal label (a trusted-header value; a space in it is a field
+/// boundary to a naive reader, the c7a principal precedent). A fix that
+/// escapes only one of the two stays RED here.
+#[test]
+fn sec_p1_hook_over_quota_path_and_owner_are_one_escaped_record() {
+    if js_runner().is_none() {
+        return;
+    }
+    let stderr = hook_over_quota("owner c7s", FORGED_PATH_WIRE);
+    assert_one_escaped_record(
+        &stderr,
+        &format!(
+            "[hook {FORGED_PATH_ESC}:onCreate] not fired: registrant 'owner\\x20c7s' over quota"
+        ),
+        true,
+    );
+}
+
+#[test]
+fn sec_p1_hook_over_quota_ordinary_path_and_owner_byte_identical() {
+    if js_runner().is_none() {
+        return;
+    }
+    let stderr = hook_over_quota("ownerc7s", "things/plain");
+    let expected = "[hook things/plain:onCreate] not fired: registrant 'ownerc7s' over quota";
+    assert!(
+        has_line(&stderr, expected),
+        "expected {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+const THROWING_HOOK: &str = r#"function invoke(i){ throw new Error("hookboom"); }"#;
+
+/// `wasm_exec.rs:489` -- `[hook {route}] not fired: {e}`; `route` is the
+/// caller's path plus the hook name. The guest error itself is a
+/// multi-line QuickJS trace (see the header's unpinned residual), so this
+/// pin keys on the record's HEAD line.
+#[test]
+fn sec_p1_hook_not_fired_route_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
+    assert_eq!(host.deploy_js("things/{id}:onCreate", THROWING_HOOK), 201);
+    assert_eq!(host.put_json(FORGED_PATH_WIRE, r#"{"a":"b"}"#, None), 204);
+    let stderr =
+        host.stderr_when(|s| record_seen("[hook things/x")(s) && s.contains("at invoke ("));
+    assert_one_escaped_record(
+        &stderr,
+        &format!("[hook {FORGED_PATH_ESC}:onCreate] not fired: script-error: Error: hookboom"),
+        true,
+    );
+}
+
+#[test]
+fn sec_p1_hook_not_fired_ordinary_route_byte_identical() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
+    assert_eq!(host.deploy_js("things/{id}:onCreate", THROWING_HOOK), 201);
+    assert_eq!(host.put_json("things/plain", r#"{"a":"b"}"#, None), 204);
+    let block = "\n[hook things/plain:onCreate] not fired: script-error: Error: hookboom\n    at invoke (eval_script:1:30)\n";
+    let stderr = host.stderr_when(|s| s.contains(block));
+    assert!(
+        stderr.contains(block),
+        "expected the byte-identical block {block:?}; full stderr:\n{stderr}"
+    );
+}
+
+/// `management.rs:663` -- the DEPLOYER's route names an absent object
+/// (`RESTACT_OBJECT_BINDING=auto-create`) and minting it fails.
+fn auto_create_failure(route: &str, stem: &str) -> String {
+    let Some(runner) = js_runner() else {
+        return String::new();
+    };
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
+        ("RESTACT_OBJECT_BINDING", "auto-create"),
+    ]);
+    block_the_object_index(&host.data_dir);
+    assert_eq!(
+        host.deploy_js(route, r#"function invoke(i){ return "ok"; }"#),
+        201,
+        "the deploy itself lands"
+    );
+    host.stderr_when(|s| s.lines().any(|l| l.starts_with(stem)) && s.contains("os error"))
+}
+
+#[test]
+fn sec_p1_auto_create_failed_is_one_escaped_record() {
+    if js_runner().is_none() {
+        return;
+    }
+    let stderr = auto_create_failure(
+        "ac/x\nfatal c7sforged:go",
+        "warning: auto-create object 'ac/x",
+    );
+    assert_one_escaped_record(
+        &stderr,
+        "warning: auto-create object 'ac/x\\x0afatal\\x20c7sforged' failed: trap: Is a directory (os error #)",
+        true,
+    );
+}
+
+#[test]
+fn sec_p1_auto_create_failed_ordinary_path_byte_identical() {
+    if js_runner().is_none() {
+        return;
+    }
+    let stderr = auto_create_failure("ac/plain:go", "warning: auto-create object 'ac/plain'");
+    let expected =
+        "warning: auto-create object 'ac/plain' failed: trap: Is a directory (os error #)";
+    assert!(
+        has_masked_line(&stderr, expected),
+        "expected {expected:?} (os-error masked); full stderr:\n{stderr}"
+    );
+}
+
+// ── F-1: lifecycle.rs's rehydration lines, a DEPLOYER-chosen route ────────
+// Presence controls for ordinary routes (byte-identical today) are
+// `adr0100_b6_c7b_final_sites.rs`'s `b6c7b_blob_missing_warning_byte_identical`,
+// `b6c7b_blob_read_failed_warning_byte_identical` and
+// `b6c7b_index_record_skip_warning_byte_identical` -- not duplicated here.
+
+const FORGED_ROUTE: &str = "c7s\nfatal c7sforged:go";
+const FORGED_ROUTE_ESC: &str = "c7s\\x0afatal\\x20c7sforged:go";
+
+/// First boot: deploy one JS verb at `FORGED_ROUTE` (the deploy answers
+/// 201 -- F-1), stop. Returns the store dir and the record's `sha256`.
+fn store_with_forged_route(runner: &Path) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let host = HostProc::start_at(
+            dir.path(),
+            &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))],
+        );
+        assert_eq!(
+            host.deploy_js(FORGED_ROUTE, r#"function invoke(i){ return "ok"; }"#),
+            201,
+            "F-1: the deploy lands"
+        );
+    }
+    let man: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("deployments.json")).expect("read deployments.json"),
+    )
+    .expect("deployments.json is JSON");
+    let sha = man
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|r| r["route"] == FORGED_ROUTE)
+        .unwrap_or_else(|| panic!("no record for the forged route: {man}"))["sha256"]
+        .as_str()
+        .expect("sha256")
+        .to_string();
+    (dir, sha)
+}
+
+fn restart_over(dir: &Path, runner: &Path, stem: &str) -> String {
+    let host = HostProc::start_at(
+        dir,
+        &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))],
+    );
+    host.stderr_when(record_seen(stem))
+}
+
+/// `lifecycle.rs:307` -- `warning: blob {sha} missing for '{route}'`.
+#[test]
+fn sec_p1_f1_blob_missing_route_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let (dir, sha) = store_with_forged_route(&runner);
+    std::fs::remove_file(dir.path().join("blobs").join(format!("{sha}.wasm")))
+        .expect("delete the blob");
+    let stderr = restart_over(
+        dir.path(),
+        &runner,
+        &format!("warning: blob {sha} missing for 'c7s"),
+    );
+    assert_one_escaped_record(
+        &stderr,
+        &format!("warning: blob {sha} missing for '{FORGED_ROUTE_ESC}'"),
+        true,
+    );
+}
+
+/// `lifecycle.rs:314` -- `warning: blob read failed for '{route}': {e}`.
+#[test]
+fn sec_p1_f1_blob_read_failed_route_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let (dir, sha) = store_with_forged_route(&runner);
+    const CORRUPT: &[u8] = b"c7s-corrupt";
+    std::fs::write(
+        dir.path().join("blobs").join(format!("{sha}.wasm")),
+        CORRUPT,
+    )
+    .expect("corrupt the blob");
+    let stderr = restart_over(dir.path(), &runner, "warning: blob read failed for 'c7s");
+    assert_one_escaped_record(
+        &stderr,
+        &format!(
+            "warning: blob read failed for '{FORGED_ROUTE_ESC}': blob {sha} failed content-address verification (on-disk hash {})",
+            sha256_hex(CORRUPT)
+        ),
+        true,
+    );
+}
+
+/// `lifecycle.rs:299` -- `warning: skip '{route}': {e:?}` (the retired
+/// core-module refusal, `adr0100_b6_c7b_final_sites.rs`'s fixture).
+#[test]
+fn sec_p1_f1_index_record_skip_route_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let (dir, _) = store_with_forged_route(&runner);
+    const NOT_A_COMPONENT: &[u8] = b"c7s-not-a-component";
+    let h = sha256_hex(NOT_A_COMPONENT);
+    std::fs::write(
+        dir.path().join("blobs").join(format!("{h}.wasm")),
+        NOT_A_COMPONENT,
+    )
+    .expect("write blob");
+    let man_path = dir.path().join("deployments.json");
+    let mut man: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&man_path).expect("read")).expect("json");
+    let rec = man
+        .as_array_mut()
+        .expect("array")
+        .iter_mut()
+        .find(|r| r["route"] == FORGED_ROUTE)
+        .expect("record");
+    rec["sha256"] = serde_json::Value::String(h);
+    rec["source_sha256"] = serde_json::Value::Null;
+    std::fs::write(&man_path, serde_json::to_vec(&man).expect("serialize"))
+        .expect("write deployments.json");
+    let stderr = restart_over(dir.path(), &runner, "warning: skip 'c7s");
+    assert_one_escaped_record(
+        &stderr,
+        &format!(
+            "warning: skip '{FORGED_ROUTE_ESC}': InvalidComponent(\"uses the retired core-module execution path (pre-ADR-0024); re-deploy as wasm or text/javascript\")"
+        ),
+        true,
+    );
+}
+
+// ── P-1, undriven sites: a source scan ────────────────────────────────────
+
+/// Each undriven needs-fix site: `(file under host/src, a unique fragment of
+/// its message literal, the value expression that must be escaped)`.
+const UNDRIVEN: &[(&str, &str, &str)] = &[
+    (
+        "wasm_exec.rs",
+        "object-data persist skipped for '{key}' (reload failed",
+        "key",
+    ),
+    (
+        "wasm_exec.rs",
+        "object-data persist failed for '{key}'",
+        "key",
+    ),
+    (
+        "wasm_exec.rs",
+        "dropped a racing write to final property",
+        "name",
+    ),
+    (
+        "wasm_exec.rs",
+        "dropped a racing write to final property",
+        "object_path",
+    ),
+    (
+        "wasm_exec.rs",
+        "dropped a racing undeclared write to",
+        "name",
+    ),
+    (
+        "wasm_exec.rs",
+        "dropped a racing undeclared write to",
+        "object_path",
+    ),
+    ("wasm_exec.rs", "became inadmissible under the lock", "key"),
+    ("wasm_exec.rs", "over the size caps", "key"),
+    (
+        "wasm_exec/lifecycle.rs",
+        "registry reload of '{route}'",
+        "route",
+    ),
+    (
+        "pg/coordinator.rs",
+        "deployment NOTIFY for '{route}'",
+        "route",
+    ),
+    ("pg/shared.rs", "async-op get failed for '{id}'", "id"),
+    ("pg/shared.rs", "async-op cancel failed for '{id}'", "id"),
+    (
+        "pg/shared.rs",
+        "read_failed fail_open=true tenant={tenant}",
+        "tenant",
+    ),
+    (
+        "pg/shared.rs",
+        "quota debit failed for '{tenant}'",
+        "tenant",
+    ),
+    (
+        "registrations.rs",
+        "not fired: registrant '{}' over quota",
+        "owner",
+    ),
+    ("registrations.rs", "firing failed: {e}", "target"),
+];
+
+/// The site's enclosing `tracing::<lvl>!(…)` call text plus the 40 source
+/// lines before it (where a `let x = escape_field(x);` rebinding lives).
+fn call_and_prelude(src: &str, fragment: &str) -> (String, String) {
+    let hits: Vec<usize> = src.match_indices(fragment).map(|(i, _)| i).collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "fragment {fragment:?} must occur exactly once (moved or reworded?)"
+    );
+    let at = hits[0];
+    let start = src[..at]
+        .rfind("tracing::")
+        .unwrap_or_else(|| panic!("no tracing:: call before {fragment:?}"));
+    let mut depth = 0i32;
+    let mut end = start;
+    for (i, c) in src[start..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = start + i + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let call = src[start..end].to_string();
+    let line_start = src[..start].rfind('\n').unwrap_or(0);
+    let prelude_start = src[..line_start]
+        .match_indices('\n')
+        .rev()
+        .nth(39)
+        .map_or(0, |(i, _)| i);
+    (call, src[prelude_start..start].to_string())
+}
+
+/// True iff some `escape_field(…)` argument list in `text` mentions `value`.
+fn escapes(text: &str, value: &str) -> bool {
+    text.match_indices("escape_field(").any(|(i, m)| {
+        let args = &text[i + m.len()..];
+        let mut depth = 1i32;
+        let mut end = args.len();
+        for (j, c) in args.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = j;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        args[..end].contains(value)
+    })
+}
+
+/// These sites cannot be driven cheaply (see the header). The structural
+/// requirement: the named value reaches the message through
+/// `escape_field`, either inside the call, or rebound through it in the
+/// lines just above the call. RED now: no such site escapes anything.
+#[test]
+fn sec_p1_undriven_sites_route_their_value_through_escape_field() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut missing = Vec::new();
+    for (file, fragment, value) in UNDRIVEN {
+        let src =
+            std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"));
+        let (call, prelude) = call_and_prelude(&src, fragment);
+        let in_call = escapes(&call, value);
+        let rebound = prelude
+            .lines()
+            .any(|l| l.contains("let ") && escapes(l, value));
+        if !(in_call || rebound) {
+            missing.push(format!(
+                "{file}: {fragment:?} -- `{value}` is interpolated unescaped"
+            ));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "P-1: {} undriven site value(s) not escaped:\n{}",
+        missing.len(),
+        missing.join("\n")
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// P-3 -- OIDC: JWKS URL userinfo and JWK key material
+// ═════════════════════════════════════════════════════════════════════════
+
+fn b64url(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for k in 0..=chunk.len() {
+            out.push(T[((n >> (18 - 6 * k)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// A syntactically valid RS256 JWT carrying `kid: "k1"` -- enough to make
+/// the verifier look the key up in the JWKS (the signature is never
+/// reached on the paths below).
+fn token_with_kid() -> String {
+    let h = b64url(br#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#);
+    let p = b64url(br#"{"sub":"s","iss":"c7s-iss","aud":"c7s-aud","exp":9999999999}"#);
+    format!("{h}.{p}.AAAA")
+}
+
+const OIDC_REJECT: &str = "auth: OIDC rejected token: ";
+
+/// Boot with OIDC on `jwks_url`, present one token, and return stderr once
+/// the rejection line is there.
+fn oidc_reject(jwks_url: &str, json: bool) -> String {
+    let mut env = vec![
+        ("RESTACT_OIDC_ISSUER", "c7s-iss"),
+        ("RESTACT_OIDC_AUDIENCE", "c7s-aud"),
+        ("RESTACT_OIDC_JWKS_URL", jwks_url),
+    ];
+    if json {
+        env.push(("RESTACT_LOG_FORMAT", "json"));
+    }
+    let host = HostProc::start(&env);
+    let auth = format!("Bearer {}", token_with_kid());
+    assert_eq!(
+        host.get_with("/v1", Some(("Authorization", &auth))).0,
+        401,
+        "the token is refused"
+    );
+    host.stderr_when(|s| s.contains(OIDC_REJECT))
+}
+
+/// `sentinel` is nowhere in `stderr` (text or JSON), while the line keyed
+/// by `prefix` IS there (the same-payload presence control).
+fn assert_absent_with_presence(stderr: &str, sentinel: &str, prefix: &str, json: bool) -> String {
+    let line = if json {
+        json_message_starting(stderr, prefix)
+            .unwrap_or_else(|| panic!("presence control: no JSON event's message starts {prefix:?}; full stderr:\n{stderr}"))["message"]
+            .as_str()
+            .expect("message")
+            .to_string()
+    } else {
+        stderr
+            .lines()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| {
+                panic!("presence control: no line starts {prefix:?}; full stderr:\n{stderr}")
+            })
+            .to_string()
+    };
+    assert!(
+        !stderr.contains(sentinel),
+        "{sentinel:?} must never reach stderr; full stderr:\n{stderr}"
+    );
+    line
+}
+
+// (a) the boot `error:` for an insecure JWKS URL (`lib.rs:2000`).
+
+const INSECURE_JWKS_ERROR: &str = "error: RESTACT_OIDC_JWKS_URL must be https://";
+
+fn insecure_jwks_boot(url: &str, json: bool) -> String {
+    let mut env = vec![
+        ("RESTACT_OIDC_ISSUER", "c7s-iss"),
+        ("RESTACT_OIDC_AUDIENCE", "c7s-aud"),
+        ("RESTACT_OIDC_JWKS_URL", url),
+    ];
+    if json {
+        env.push(("RESTACT_LOG_FORMAT", "json"));
+    }
+    let host = HostProc::start(&env);
+    host.stderr_when(|s| s.contains(INSECURE_JWKS_ERROR))
+}
+
+#[test]
+fn sec_p3_insecure_jwks_url_boot_error_never_carries_the_userinfo_password() {
+    let stderr = insecure_jwks_boot(
+        "http://c7suser:SENTINELPW@jwks.c7s.example:8443/keys/jwks",
+        false,
+    );
+    let line = assert_absent_with_presence(&stderr, "SENTINELPW", INSECURE_JWKS_ERROR, false);
+    assert!(
+        line.contains("jwks.c7s.example:8443/keys/jwks"),
+        "(c) the line still names host and path: {line:?}"
+    );
+    assert!(
+        !line.contains("c7suser"),
+        "the whole userinfo is stripped, the user too: {line:?}"
+    );
+}
+
+#[test]
+fn sec_p3_json_format_insecure_jwks_url_boot_error_never_carries_the_userinfo_password() {
+    let stderr = insecure_jwks_boot(
+        "http://c7suser:SENTINELPW@jwks.c7s.example:8443/keys/jwks",
+        true,
+    );
+    let msg = assert_absent_with_presence(&stderr, "SENTINELPW", INSECURE_JWKS_ERROR, true);
+    assert!(
+        msg.contains("jwks.c7s.example:8443/keys/jwks"),
+        "(c) the event still names host and path: {msg:?}"
+    );
+}
+
+/// Narrower-fix variant: a USER-only userinfo (a token spelled as the
+/// username is a credential too). A fix that strips only `:password`
+/// stays RED here.
+#[test]
+fn sec_p3_insecure_jwks_url_boot_error_never_carries_a_user_only_userinfo() {
+    let stderr = insecure_jwks_boot("http://SENTINELUSER@jwks.c7s.example/keys/jwks", false);
+    let line = assert_absent_with_presence(&stderr, "SENTINELUSER", INSECURE_JWKS_ERROR, false);
+    assert!(
+        line.contains("jwks.c7s.example/keys/jwks"),
+        "(c) the line still names host and path: {line:?}"
+    );
+}
+
+/// Presence control, GREEN now: a URL with no userinfo prints today's
+/// line byte for byte.
+#[test]
+fn sec_p3_insecure_jwks_url_boot_error_without_userinfo_byte_identical() {
+    let stderr = insecure_jwks_boot("http://jwks.c7s.example:8443/keys/jwks", false);
+    let expected = "error: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test) — a plaintext \
+                    JWKS fetch is MITM-able and would substitute the crypto trust root; OIDC verification stays OFF \
+                    (got 'http://jwks.c7s.example:8443/keys/jwks')";
+    assert!(
+        has_line(&stderr, expected),
+        "expected {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+// (a) the runtime `jwks unavailable: fetch:` line (ureq's error Display
+// carries the whole URL). Loopback http is allowed, userinfo included.
+
+const JWKS_FETCH: &str = "auth: OIDC rejected token: jwks unavailable: fetch: ";
+
+#[test]
+fn sec_p3_jwks_fetch_error_never_carries_the_userinfo_password() {
+    let closed = free_port();
+    let stderr = oidc_reject(
+        &format!("http://c7suser:SENTINELPW@127.0.0.1:{closed}/keys/jwks"),
+        false,
+    );
+    let line = assert_absent_with_presence(&stderr, "SENTINELPW", JWKS_FETCH, false);
+    assert!(
+        line.contains(&format!("127.0.0.1:{closed}/keys/jwks")),
+        "(c) host and path stay: {line:?}"
+    );
+    assert!(
+        !line.contains("c7suser"),
+        "the whole userinfo is stripped: {line:?}"
+    );
+}
+
+#[test]
+fn sec_p3_json_format_jwks_fetch_error_never_carries_the_userinfo_password() {
+    let closed = free_port();
+    let stderr = oidc_reject(
+        &format!("http://c7suser:SENTINELPW@127.0.0.1:{closed}/keys/jwks"),
+        true,
+    );
+    let msg = assert_absent_with_presence(&stderr, "SENTINELPW", JWKS_FETCH, true);
+    assert!(
+        msg.contains(&format!("127.0.0.1:{closed}/keys/jwks")),
+        "(c) host and path stay: {msg:?}"
+    );
+}
+
+/// The status-error branch (a loopback stub answering 404), user-only
+/// userinfo: the narrower-fix variant on the runtime path.
+#[test]
+fn sec_p3_jwks_status_error_never_carries_a_user_only_userinfo() {
+    let stub = Stub::start(|_, _| (404, "{}".to_string()));
+    let stderr = oidc_reject(
+        &format!("http://SENTINELUSER@127.0.0.1:{}/keys/jwks", stub.port),
+        false,
+    );
+    let line = assert_absent_with_presence(&stderr, "SENTINELUSER", JWKS_FETCH, false);
+    assert!(line.contains("404"), "(c) the status stays: {line:?}");
+}
+
+/// Presence control, GREEN now: no userinfo -> today's bytes.
+#[test]
+fn sec_p3_jwks_status_error_without_userinfo_byte_identical() {
+    let stub = Stub::start(|_, _| (404, "{}".to_string()));
+    let stderr = oidc_reject(&format!("http://127.0.0.1:{}/keys/jwks", stub.port), false);
+    let expected = format!(
+        "{JWKS_FETCH}http://127.0.0.1:{}/keys/jwks: status code 404",
+        stub.port
+    );
+    assert!(
+        has_line(&stderr, &expected),
+        "expected {expected:?}; full stderr:\n{stderr}"
+    );
+}
+
+// (b) JWK key material: an `oct` key's `k` (`pin_algorithm`'s `{other:?}`),
+// a numeric `k` (the `Other` variant's field dump), and a quoted JWKS body
+// value (`parse: {e}`, serde's `Category::Data` quoting).
+
+fn jwks_stub(body: &'static str) -> Stub {
+    Stub::start(move |_, _| (200, body.to_string()))
+}
+
+const UNSUPPORTED_KEY: &str = "auth: OIDC rejected token: unsupported signing key: ";
+
+#[test]
+fn sec_p3_oct_jwk_k_never_reaches_stderr() {
+    let stub = jwks_stub(r#"{"keys":[{"kty":"oct","kid":"k1","k":"SENTINELKEYMATERIAL"}]}"#);
+    let stderr = oidc_reject(&format!("http://127.0.0.1:{}/jwks", stub.port), false);
+    assert_absent_with_presence(&stderr, "SENTINELKEYMATERIAL", UNSUPPORTED_KEY, false);
+}
+
+#[test]
+fn sec_p3_json_format_oct_jwk_k_never_reaches_stderr() {
+    let stub = jwks_stub(r#"{"keys":[{"kty":"oct","kid":"k1","k":"SENTINELKEYMATERIAL"}]}"#);
+    let stderr = oidc_reject(&format!("http://127.0.0.1:{}/jwks", stub.port), true);
+    assert_absent_with_presence(&stderr, "SENTINELKEYMATERIAL", UNSUPPORTED_KEY, true);
+}
+
+/// Narrower-fix variant: a NUMERIC `k` parses as the `Other` variant, whose
+/// Debug dumps every field. A fix that special-cases `OctetKey` stays RED.
+#[test]
+fn sec_p3_numeric_jwk_k_never_reaches_stderr() {
+    let stub = jwks_stub(r#"{"keys":[{"kty":"oct","kid":"k1","k":8675309424242}]}"#);
+    let stderr = oidc_reject(&format!("http://127.0.0.1:{}/jwks", stub.port), false);
+    assert_absent_with_presence(&stderr, "8675309424242", UNSUPPORTED_KEY, false);
+}
+
+/// A JWKS body value quoted by serde's `Category::Data` error.
+#[test]
+fn sec_p3_jwks_parse_error_never_quotes_a_body_value() {
+    let stub = jwks_stub(r#"{"keys":"SENTINELKEYMATERIAL"}"#);
+    let stderr = oidc_reject(&format!("http://127.0.0.1:{}/jwks", stub.port), false);
+    assert_absent_with_presence(
+        &stderr,
+        "SENTINELKEYMATERIAL",
+        "auth: OIDC rejected token: jwks unavailable: parse: ",
+        false,
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// P-4 -- OpenBao (`--features openbao`): URL userinfo and error bodies
+// ═════════════════════════════════════════════════════════════════════════
+
+#[cfg(feature = "openbao")]
+mod openbao {
+    use super::*;
+
+    const MOUNT: &str = "ws/{ws}/secrets/{name}";
+
+    fn make_token_file() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        let path = dir.path().join("token");
+        std::fs::write(&path, b"s.c7s-dummy-token\n").expect("write token file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        let path_str = path.display().to_string();
+        (dir, path_str)
+    }
+
+    fn boot_to_exit(url: &str, json: bool) -> (Option<i32>, String, String) {
+        let (_dir, token) = make_token_file();
+        let mut env = vec![
+            ("RESTACT_SECRETS_URL", url),
+            ("RESTACT_SECRETS_MOUNT", MOUNT),
+            ("RESTACT_SECRETS_TOKEN_FILE", token.as_str()),
+        ];
+        if json {
+            env.push(("RESTACT_LOG_FORMAT", "json"));
+        }
+        run_to_exit(&env)
+    }
+
+    const CANNOT_OPEN: &str =
+        "fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL=";
+    const BOOT_CHECK: &str = "fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: ";
+
+    /// `secrets.rs:526` -- the URL (no mount path, so `parse_openbao_url`
+    /// refuses it and ITS error quotes the URL a second time).
+    #[test]
+    fn sec_p4_cannot_open_fatal_never_carries_the_userinfo_password() {
+        let (code, stderr, _) = boot_to_exit("http://c7suser:SENTINELPW@127.0.0.1:1", false);
+        assert_eq!(code, Some(1), "stderr:\n{stderr}");
+        let line = assert_absent_with_presence(&stderr, "SENTINELPW", CANNOT_OPEN, false);
+        assert!(line.contains("127.0.0.1:1"), "(c) the host stays: {line:?}");
+        assert!(
+            !line.contains("c7suser"),
+            "the whole userinfo is stripped: {line:?}"
+        );
+    }
+
+    #[test]
+    fn sec_p4_json_format_cannot_open_fatal_never_carries_the_userinfo_password() {
+        let (code, stderr, _) = boot_to_exit("http://c7suser:SENTINELPW@127.0.0.1:1", true);
+        assert_eq!(code, Some(1), "stderr:\n{stderr}");
+        assert_absent_with_presence(&stderr, "SENTINELPW", CANNOT_OPEN, true);
+    }
+
+    /// Narrower-fix variant: user-only userinfo.
+    #[test]
+    fn sec_p4_cannot_open_fatal_never_carries_a_user_only_userinfo() {
+        let (code, stderr, _) = boot_to_exit("http://SENTINELUSER@127.0.0.1:1", false);
+        assert_eq!(code, Some(1), "stderr:\n{stderr}");
+        assert_absent_with_presence(&stderr, "SENTINELUSER", CANNOT_OPEN, false);
+    }
+
+    /// `secrets.rs:534` via `map_ureq_err`'s Transport arm (a closed port):
+    /// ureq's transport error carries the request URL.
+    #[test]
+    fn sec_p4_boot_check_transport_error_never_carries_the_userinfo_password() {
+        let closed = free_port();
+        let (code, stderr, _) = boot_to_exit(
+            &format!("http://c7suser:SENTINELPW@127.0.0.1:{closed}/secret"),
+            false,
+        );
+        assert_eq!(code, Some(1), "stderr:\n{stderr}");
+        let line = assert_absent_with_presence(&stderr, "SENTINELPW", BOOT_CHECK, false);
+        assert!(
+            !line.contains("c7suser"),
+            "the whole userinfo is stripped: {line:?}"
+        );
+    }
+
+    #[test]
+    fn sec_p4_json_format_boot_check_transport_error_never_carries_the_userinfo_password() {
+        let closed = free_port();
+        let (code, stderr, _) = boot_to_exit(
+            &format!("http://c7suser:SENTINELPW@127.0.0.1:{closed}/secret"),
+            true,
+        );
+        assert_eq!(code, Some(1), "stderr:\n{stderr}");
+        assert_absent_with_presence(&stderr, "SENTINELPW", BOOT_CHECK, true);
+    }
+
+    /// True iff `line` carries `code` as a whole number (not inside a longer
+    /// digit run) -- the SHAPE of "the line names the status", whatever
+    /// wording the implementer picks around it.
+    fn names_status(line: &str, code: &str) -> bool {
+        line.split(|c: char| !c.is_ascii_digit()).any(|t| t == code)
+    }
+
+    fn boot_check_status_error(body: &'static str, json: bool) -> String {
+        let stub = Stub::start(move |_, _| (403, body.to_string()));
+        let (code, stderr, _) =
+            boot_to_exit(&format!("http://127.0.0.1:{}/secret", stub.port), json);
+        assert_eq!(code, Some(1), "stderr:\n{stderr}");
+        stderr
+    }
+
+    /// `map_ureq_err`'s Status arm: a JSON error body. The line keeps the
+    /// status code and drops the body.
+    #[test]
+    fn sec_p4_boot_check_status_error_never_carries_a_json_error_body() {
+        let stderr =
+            boot_check_status_error(r#"{"errors":["SENTINEL-BODY permission denied"]}"#, false);
+        let line = assert_absent_with_presence(&stderr, "SENTINEL-BODY", BOOT_CHECK, false);
+        assert!(
+            names_status(&line, "403"),
+            "the line still names the status (403): {line:?}"
+        );
+    }
+
+    #[test]
+    fn sec_p4_json_format_boot_check_status_error_never_carries_a_json_error_body() {
+        let stderr =
+            boot_check_status_error(r#"{"errors":["SENTINEL-BODY permission denied"]}"#, true);
+        let msg = assert_absent_with_presence(&stderr, "SENTINEL-BODY", BOOT_CHECK, true);
+        assert!(
+            names_status(&msg, "403"),
+            "the event still names the status (403): {msg:?}"
+        );
+    }
+
+    /// Narrower-fix variant: a PLAIN-TEXT body (a fix that only strips a
+    /// parsed JSON `errors` array stays RED here).
+    #[test]
+    fn sec_p4_boot_check_status_error_never_carries_a_plain_text_body() {
+        let stderr = boot_check_status_error("SENTINEL-BODY upstream proxy says no", false);
+        let line = assert_absent_with_presence(&stderr, "SENTINEL-BODY", BOOT_CHECK, false);
+        assert!(
+            names_status(&line, "403"),
+            "the line still names the status (403): {line:?}"
+        );
+    }
+
+    /// A stub that passes the boot ping (`lookup-self` -> 200) and answers
+    /// every other request with `(status, body)`.
+    fn healthy_then(status: u16, body: &'static str) -> Stub {
+        Stub::start(move |_, path| {
+            if path.ends_with("/v1/auth/token/lookup-self") {
+                (200, r#"{"data":{}}"#.to_string())
+            } else {
+                (status, body.to_string())
+            }
+        })
+    }
+
+    fn boot_healthy(url: &str) -> (HostProc, tempfile::TempDir) {
+        let (dir, token) = make_token_file();
+        let host = HostProc::start(&[
+            ("RESTACT_SECRETS_URL", url),
+            ("RESTACT_SECRETS_MOUNT", MOUNT),
+            ("RESTACT_SECRETS_TOKEN_FILE", token.as_str()),
+        ]);
+        (host, dir)
+    }
+
+    const BOOT_STDOUT: &str = "secrets: openbao backend at ";
+
+    /// `secrets.rs:540` -- the STDOUT boot line on every successful boot.
+    #[test]
+    fn sec_p4_stdout_boot_line_never_carries_the_userinfo_password() {
+        let stub = healthy_then(404, "{}");
+        let (host, _t) = boot_healthy(&format!(
+            "http://c7suser:SENTINELPW@127.0.0.1:{}/secret",
+            stub.port
+        ));
+        let stdout = host.stdout_when(|s| s.contains(BOOT_STDOUT));
+        let line = stdout
+            .lines()
+            .find(|l| l.starts_with(BOOT_STDOUT))
+            .unwrap_or_else(|| {
+                panic!("presence control: no stdout line starts {BOOT_STDOUT:?}; stdout:\n{stdout}")
+            });
+        assert!(
+            !stdout.contains("SENTINELPW"),
+            "the userinfo password must never reach stdout; stdout:\n{stdout}"
+        );
+        assert!(
+            !line.contains("c7suser"),
+            "the whole userinfo is stripped: {line:?}"
+        );
+        assert!(
+            line.contains(&format!("127.0.0.1:{}/secret", stub.port)),
+            "(c) host and mount stay: {line:?}"
+        );
+    }
+
+    /// Narrower-fix variant on stdout: user-only userinfo.
+    #[test]
+    fn sec_p4_stdout_boot_line_never_carries_a_user_only_userinfo() {
+        let stub = healthy_then(404, "{}");
+        let (host, _t) = boot_healthy(&format!(
+            "http://SENTINELUSER@127.0.0.1:{}/secret",
+            stub.port
+        ));
+        let stdout = host.stdout_when(|s| s.contains(BOOT_STDOUT));
+        assert!(
+            stdout.lines().any(|l| l.starts_with(BOOT_STDOUT)),
+            "presence control; stdout:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("SENTINELUSER"),
+            "a user-only userinfo must never reach stdout; stdout:\n{stdout}"
+        );
+    }
+
+    /// Presence control, GREEN now: no userinfo -> today's stdout bytes.
+    #[test]
+    fn sec_p4_stdout_boot_line_without_userinfo_byte_identical() {
+        let stub = healthy_then(404, "{}");
+        let url = format!("http://127.0.0.1:{}/secret", stub.port);
+        let (host, _t) = boot_healthy(&url);
+        let expected = format!("secrets: openbao backend at {url} (ADR-0087)");
+        let stdout = host.stdout_when(|s| has_line(s, &expected));
+        assert!(
+            has_line(&stdout, &expected),
+            "expected {expected:?}; stdout:\n{stdout}"
+        );
+    }
+
+    /// Runtime: a caller's secret write reaches the stub, which answers 403
+    /// with a body. That error rides the 503 `detail` to the CALLER; the
+    /// body must reach neither the caller nor stderr.
+    #[test]
+    fn sec_p4_runtime_status_error_body_never_reaches_the_http_detail_or_stderr() {
+        let stub = healthy_then(403, r#"{"errors":["SENTINEL-BODY permission denied"]}"#);
+        let (host, _t) = boot_healthy(&format!("http://127.0.0.1:{}/secret", stub.port));
+        let (status, body) = body_of(
+            ureq::put(&format!("{}/v1/ws/w1/secrets/k1", host.base))
+                .set("Content-Type", "application/json")
+                .send_string(r#"{"value":"v"}"#),
+        );
+        assert!(
+            status >= 400,
+            "presence control: the write must fail ({status}): {body}"
+        );
+        assert!(
+            names_status(&body, "403"),
+            "the detail still names the upstream status (403): {body}"
+        );
+        assert!(
+            !body.contains("SENTINEL-BODY"),
+            "the upstream body must never reach the caller: {body}"
+        );
+        let stderr = host.stderr_when(|s| s.contains("secrets-audit"));
+        assert!(
+            !stderr.contains("SENTINEL-BODY"),
+            "nor stderr; full stderr:\n{stderr}"
+        );
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// F-2 -- a corrupt state file's STORED value is never echoed
+// ═════════════════════════════════════════════════════════════════════════
+
+/// A wrong-typed STRING where the map belongs: serde quotes it
+/// (`invalid type: string "…", expected a map`).
+const STORED_STRING: &[u8] = br#""SENTINEL-STORED""#;
+const STORED_STRING_SENTINEL: &str = "SENTINEL-STORED";
+/// A wrong-typed NUMBER where a string belongs: serde quotes it too
+/// (``invalid type: integer `…`, expected a string``). The c7a lesson: a
+/// string-only fix passed every pin until a numeric fixture was added.
+const STORED_NUMBER: &[u8] = br#"{"k":8675309424242}"#;
+const STORED_NUMBER_SENTINEL: &str = "8675309424242";
+
+/// A store dir whose `objects.json` lists `path`, with `path`'s state file
+/// holding `content` (the `adr0100_b6_c7b_final_sites.rs` seeded-store
+/// shape).
+fn seeded_store(path: &str, content: &[u8]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("blobs")).expect("mkdir blobs");
+    std::fs::write(
+        dir.path().join("format.json"),
+        br#"{"format":"restact-fsstore/1"}"#,
+    )
+    .expect("format.json");
+    std::fs::write(
+        dir.path().join("objects.json"),
+        serde_json::to_vec(&[path]).expect("json"),
+    )
+    .expect("objects.json");
+    write_state_file(dir.path(), path, content);
+    dir
+}
+
+const STORE_ERROR_LISTING: &str = r#"restact.query store_error prefix="" err="#;
+
+/// `data.rs:839` on the `GET /v1` listing: absent from stderr and from the
+/// HTTP body; the `store_error` line itself is the presence control.
+fn listing_store_error(content: &[u8], sentinel: &str, json: bool) {
+    let dir = seeded_store("f2/obj", content);
+    let env: &[(&str, &str)] = if json {
+        &[("RESTACT_LOG_FORMAT", "json")]
+    } else {
+        &[]
+    };
+    let host = HostProc::start_at(dir.path(), env);
+    let (status, body) = host.get_with("/v1", None);
+    assert_eq!(
+        status, 200,
+        "the listing fails closed to a short page: {body}"
+    );
+    assert!(
+        !body.contains(sentinel),
+        "the HTTP body never carries the stored value: {body}"
+    );
+    let stderr = host.stderr_when(|s| s.contains("store_error"));
+    assert_absent_with_presence(&stderr, sentinel, STORE_ERROR_LISTING, json);
+}
+
+#[test]
+fn sec_f2_listing_store_error_never_echoes_a_stored_string() {
+    listing_store_error(STORED_STRING, STORED_STRING_SENTINEL, false);
+}
+
+#[test]
+fn sec_f2_json_format_listing_store_error_never_echoes_a_stored_string() {
+    listing_store_error(STORED_STRING, STORED_STRING_SENTINEL, true);
+}
+
+#[test]
+fn sec_f2_listing_store_error_never_echoes_a_stored_number() {
+    listing_store_error(STORED_NUMBER, STORED_NUMBER_SENTINEL, false);
+}
+
+#[test]
+fn sec_f2_json_format_listing_store_error_never_echoes_a_stored_number() {
+    listing_store_error(STORED_NUMBER, STORED_NUMBER_SENTINEL, true);
+}
+
+/// The VERB read: a JS verb's `obj.query` over the same store hits the same
+/// line; the verb's HTTP response carries no stored value either.
+fn verb_query_store_error(content: &[u8], sentinel: &str) {
+    let Some(runner) = js_runner() else { return };
+    let dir = seeded_store("f2/obj", content);
+    let host = HostProc::start_at(
+        dir.path(),
+        &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))],
+    );
+    assert_eq!(
+        host.deploy_js("f2q:go", r#"function invoke(i){ const p = obj.query({prefix: "f2/"}); return "n=" + p.objects.length; }"#),
+        201
+    );
+    let (status, body) = host.post("f2q:go", "");
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "n=0"),
+        "presence control: the verb ran its query"
+    );
+    let stderr = host.stderr_when(|s| s.contains("store_error"));
+    assert_absent_with_presence(
+        &stderr,
+        sentinel,
+        r#"restact.query store_error prefix="f2/" err="#,
+        false,
+    );
+}
+
+#[test]
+fn sec_f2_verb_query_store_error_never_echoes_a_stored_string() {
+    verb_query_store_error(STORED_STRING, STORED_STRING_SENTINEL);
+}
+
+#[test]
+fn sec_f2_verb_query_store_error_never_echoes_a_stored_number() {
+    verb_query_store_error(STORED_NUMBER, STORED_NUMBER_SENTINEL);
+}
+
+/// The verb WRITE path's reload (`wasm_exec.rs:834`, and `:931` under
+/// atomic-invocation) prints the same `{e}`.
+fn verb_write_reload_failed(content: &[u8], sentinel: &str, atomic: bool, json: bool) {
+    let Some(runner) = js_runner() else { return };
+    let mut env = vec![("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))];
+    if atomic {
+        env.push(("RESTACT_CONSISTENCY", "atomic-invocation"));
+    }
+    if json {
+        env.push(("RESTACT_LOG_FORMAT", "json"));
+    }
+    let host = HostProc::start(&env);
+    assert_eq!(host.deploy_js("things/{id}:touch", TOUCH_JS), 201);
+    write_state_file(&host.data_dir, "things/f2", content);
+    let (status, body) = host.post("things/f2:touch", "");
+    assert_eq!(status, 200, "the invocation itself succeeds: {body}");
+    assert!(
+        !body.contains(sentinel),
+        "the HTTP body never carries the stored value: {body}"
+    );
+    let prefix = if atomic {
+        "warning: atomic-invocation commit DISCARDED (reload of 'things/f2' failed: "
+    } else {
+        "warning: object-data persist skipped for 'things/f2' (reload failed: "
+    };
+    let stderr = host.stderr_when(|s| s.contains("reload"));
+    assert_absent_with_presence(&stderr, sentinel, prefix, json);
+}
+
+#[test]
+fn sec_f2_verb_write_reload_failed_never_echoes_a_stored_string() {
+    verb_write_reload_failed(STORED_STRING, STORED_STRING_SENTINEL, false, false);
+}
+
+#[test]
+fn sec_f2_json_format_verb_write_reload_failed_never_echoes_a_stored_string() {
+    verb_write_reload_failed(STORED_STRING, STORED_STRING_SENTINEL, false, true);
+}
+
+#[test]
+fn sec_f2_verb_write_reload_failed_never_echoes_a_stored_number() {
+    verb_write_reload_failed(STORED_NUMBER, STORED_NUMBER_SENTINEL, false, false);
+}
+
+#[test]
+fn sec_f2_atomic_commit_reload_failed_never_echoes_a_stored_string() {
+    verb_write_reload_failed(STORED_STRING, STORED_STRING_SENTINEL, true, false);
+}
+
+#[test]
+fn sec_f2_atomic_commit_reload_failed_never_echoes_a_stored_number() {
+    verb_write_reload_failed(STORED_NUMBER, STORED_NUMBER_SENTINEL, true, false);
+}
+
+/// GREEN now and after (a regression guard): a direct `GET` of the corrupt
+/// object answers without echoing the stored value.
+#[test]
+fn sec_f2_http_object_read_never_echoes_a_stored_value() {
+    for (content, sentinel) in [
+        (STORED_STRING, STORED_STRING_SENTINEL),
+        (STORED_NUMBER, STORED_NUMBER_SENTINEL),
+    ] {
+        let dir = seeded_store("f2/obj", content);
+        let host = HostProc::start_at(dir.path(), &[]);
+        let (status, body) = host.get_with("/v1/f2/obj", None);
+        assert!(
+            status >= 400,
+            "a corrupt object is not served as data ({status}): {body}"
+        );
+        assert!(
+            !body.contains(sentinel),
+            "the HTTP body never carries the stored value: {body}"
+        );
+    }
+}
