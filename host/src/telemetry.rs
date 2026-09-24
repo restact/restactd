@@ -1333,6 +1333,30 @@ mod tests {
     }
 
     #[test]
+    fn redact_url_returns_the_placeholder_for_a_second_at_sign_past_a_backslash_host_confusion() {
+        // ROUND 2 GAP (self-found in Phase B mutation verification, not in
+        // the review): every OTHER placeholder pin above happens to be
+        // caught at step 2 (parse fails, or username/password both empty)
+        // -- none of them actually reaches step 3's re-parse-and-compare
+        // check, so skipping that check entirely left every existing pin
+        // GREEN (a masked mutation). This input is engineered to reach
+        // step 3 with parsed username "u"/password "SENTINEL" both
+        // non-empty (a backslash terminates the AUTHORITY for a special
+        // scheme, same as '/', at "ho", so url::Url::parse succeeds with
+        // host "ho"), while the naive raw splice -- whose own authority
+        // terminator set is only '/'/'?'/'#', never backslash -- keeps
+        // scanning past the backslash and finds a SECOND, later '@' as
+        // "the last one", cutting through "ho\x@" instead of "u:SENTINEL@"
+        // and silently returning "https://evil.example/path" -- the WRONG
+        // host -- if the equality check is skipped. The step-3 check
+        // catches the mismatch and forces the placeholder instead.
+        assert_eq!(
+            redact_url("https://u:SENTINEL@ho\\x@evil.example/path"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
     fn redact_url_preserves_the_operators_own_spelling_case_and_path_bytes() {
         // R2-n1: redact_url must NOT re-serialize through url::Url (which
         // lowercases the host and resolves ".." segments) -- only the
