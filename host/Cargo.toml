@@ -143,6 +143,13 @@ base64 = "0.23"
 getrandom = "0.4"
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
 ureq = { version = "2", features = ["tls"] }
+# ADR-0100 ruling 9 (2026-09-24, security round, B-1(a)): already in the
+# dependency tree transitively (ureq's own TLS/URL handling, and
+# wasmtime-wasi), pinned at the SAME locked version and added here directly
+# so `telemetry.rs::redact_url` can parse a configured URL with the
+# spec-correct implementation instead of a hand-rolled scanner. Adds zero new
+# crates (`cargo tree -d url` is unchanged by this).
+url = "2.5.8"
 
 # Zeroize-on-drop buffers for secret VALUES in memory (ADR-0087 D1/D2): already in
 # the dependency tree transitively (RustCrypto's jsonwebtoken/hmac chain), added

@@ -212,7 +212,14 @@ impl Store for PgStore {
                     .await
                     .map_err(to_io)?;
             match row {
-                Some(v) => serde_json::from_value(v).map_err(to_io),
+                // B-3 (review-B6-c7b-sec.md, orchestrator ruling 9,
+                // 2026-09-24): a stored object's attrs are CALLER-chosen
+                // content; a `Category::Data` shape mismatch must not echo
+                // it. Routed through the same fixed, position-free mapper
+                // `deployments()`/`deployment()` already use (n-4: it names
+                // no line/column, unlike the JWKS/OpenBao position-only
+                // siblings).
+                Some(v) => serde_json::from_value(v).map_err(map_deployment_row_err),
                 None => Ok(BTreeMap::new()),
             }
         })
@@ -379,7 +386,12 @@ impl Store for PgStore {
             let rows: Vec<QueryRow> = raw
                 .into_iter()
                 .map(|(path, v)| {
-                    serde_json::from_value(v).map(|attrs| QueryRow { path, attrs }).map_err(to_io)
+                    // B-3 (review-B6-c7b-sec.md, orchestrator ruling 9,
+                    // 2026-09-24): an arbitrary object's attrs page --
+                    // CALLER-chosen content, same mapper as `get_attrs`.
+                    serde_json::from_value(v)
+                        .map(|attrs| QueryRow { path, attrs })
+                        .map_err(map_deployment_row_err)
                 })
                 .collect::<io::Result<_>>()?;
             Ok(page_from_sorted(rows, &q))
@@ -429,7 +441,12 @@ impl Store for PgStore {
                     .map_err(to_io)?;
             let mut out = Vec::with_capacity(rows.len());
             for (v, last_fired) in rows {
-                let mut rec: RegistrationRecord = serde_json::from_value(v).map_err(to_io)?;
+                // B-3/m-5 (review-B6-c7b-sec.md, orchestrator ruling 9,
+                // 2026-09-24): a registration record holds REGISTRANT-chosen
+                // `target`/`owner`/input; same fixed, position-free mapper
+                // as the deployments reader (n-4: names no line/column).
+                let mut rec: RegistrationRecord =
+                    serde_json::from_value(v).map_err(map_deployment_row_err)?;
                 rec.last_fired_unix = last_fired as u64;
                 out.push(rec);
             }

@@ -19,55 +19,120 @@ use tracing::field::{Field, Visit};
 /// or semconv attribute key is minted. See `facade.rs`'s own header comment.
 pub(crate) mod facade;
 
-/// ADR-0100 ruling 9 (2026-09-24, security round, P-3/P-4/B-1): the ONE place
-/// an operator-configured URL's userinfo is stripped before it can reach a log
-/// line, a boot banner, or an HTTP `detail`. `RESTACT_OIDC_JWKS_URL`,
-/// `RESTACT_OIDC_ISSUER` and `RESTACT_SECRETS_URL` may all carry
-/// `user[:password]@` (a bearer credential riding as HTTP Basic auth, or a
-/// bare token spelled as the username) -- every site that ever echoed one of
-/// these verbatim now routes through here.
+/// ADR-0100 ruling 9 (2026-09-24, security round, P-3/P-4/B-1, round-1 fix
+/// B-1(a)/m-2): the ONE place an operator-configured URL's userinfo is
+/// stripped before it can reach a log line, a boot banner, or an HTTP
+/// `detail`. `RESTACT_OIDC_JWKS_URL`, `RESTACT_OIDC_ISSUER` and
+/// `RESTACT_SECRETS_URL` may all carry `user[:password]@` (a bearer
+/// credential riding as HTTP Basic auth, or a bare token spelled as the
+/// username) -- every site that ever echoed one of these verbatim now routes
+/// through here.
+///
+/// Parses with `url::Url` first (already in the dependency tree via `ureq`;
+/// pinned here at the SAME locked version, so this adds zero new crates) --
+/// the spec-correct path for a well-formed URL, including shapes a hand
+/// scanner gets wrong (IDNA, IPv6 literals, a password containing its own
+/// `@`). When that parse doesn't yield a real host (a missing/typo'd scheme,
+/// e.g. `c7ru:user@host/path` with no `//`) OR fails outright (a RAW,
+/// not-yet-percent-encoded `#`/`?` byte inside the userinfo itself, which
+/// `url::Url` reads as the start of the fragment/query and rejects as an
+/// invalid authority) -- review-B6-c7b-sec.md m-2's two gaps -- this falls
+/// back to a lenient hand scan that still finds and strips a `user[:pass]@`
+/// prefix by hand, tolerating those raw bytes (a raw config value is not a
+/// serialized URL, so `url::Url`'s percent-encoding rules don't apply to it).
 ///
 /// The scheme, host, port, path, query and fragment are UNCHANGED; only the
 /// authority's `user[:password]@` prefix is removed. A URL with no userinfo
-/// returns `Cow::Borrowed` unchanged, so every existing byte-identical
-/// presence control (a URL with no userinfo) holds without a special case.
+/// returns `Cow::Borrowed` unchanged (never re-serialized through `url::Url`,
+/// which could otherwise change bytes `url::Url` treats as equivalent but
+/// are not identical), so every existing byte-identical presence control (a
+/// URL with no userinfo) holds without a special case.
 pub(crate) fn redact_url(s: &str) -> std::borrow::Cow<'_, str> {
-    let prefix = userinfo_prefix(s);
-    if prefix.is_empty() {
-        std::borrow::Cow::Borrowed(s)
-    } else {
-        std::borrow::Cow::Owned(s.replacen(prefix, "", 1))
+    if let Ok(mut parsed) = url::Url::parse(s) {
+        if parsed.has_host() {
+            if parsed.username().is_empty() && parsed.password().is_none() {
+                return std::borrow::Cow::Borrowed(s);
+            }
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            return std::borrow::Cow::Owned(parsed.to_string());
+        }
+    }
+    match lenient_userinfo_prefix(s) {
+        "" => std::borrow::Cow::Borrowed(s),
+        prefix => std::borrow::Cow::Owned(s.replacen(prefix, "", 1)),
     }
 }
 
 /// The sibling of [`redact_url`] for text that EMBEDS a URL rather than
 /// being one -- `ureq`'s `Display` for a transport/status error reproduces
-/// the exact request URL it was given, verbatim, anywhere in its message.
-/// `raw_url` is the caller's own known, unredacted URL (the one actually
-/// used for the request); every literal occurrence of ITS userinfo prefix
-/// inside `text` is stripped. A `raw_url` with no userinfo leaves `text`
-/// untouched (`Cow::Borrowed`).
-pub(crate) fn redact_url_in<'a>(text: &'a str, raw_url: &str) -> std::borrow::Cow<'a, str> {
-    let prefix = userinfo_prefix(raw_url);
-    if prefix.is_empty() || !text.contains(prefix) {
-        std::borrow::Cow::Borrowed(text)
-    } else {
-        std::borrow::Cow::Owned(text.replace(prefix, ""))
+/// the exact request URL it was given as `url::Url`'s OWN serialization,
+/// which percent-encodes the WHATWG userinfo-percent-encode set
+/// (`: ; = @ [ \ ] ^ | / ?`, space, `"`, `< >`, backtick, `{ }`) -- so a
+/// raw-prefix match keyed on the CONFIGURED (unencoded) userinfo misses a
+/// password containing any of those bytes (review-B6-c7b-sec.md B-1).
+///
+/// A GENERIC scrub instead: for every `://` found in `text`, drop everything
+/// from there up to the LAST `@` before the next `/`, `?`, `#`, whitespace,
+/// or the end of `text` -- covering both the raw and the percent-normalized
+/// spellings alike, and every embedded occurrence, not just the first.
+/// `raw_url` is unused by the mechanism itself (kept for call-site
+/// compatibility -- every caller already has it in hand from its own
+/// request); text with no `://`, or no userinfo on any embedded URL, is
+/// returned untouched (`Cow::Borrowed`).
+pub(crate) fn redact_url_in<'a>(text: &'a str, _raw_url: &str) -> std::borrow::Cow<'a, str> {
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let Some(rel) = text[cursor..].find("://") else {
+            break;
+        };
+        let scheme_marker = cursor + rel;
+        let authority_start = scheme_marker + 3;
+        if authority_start > text.len() {
+            break;
+        }
+        let authority_end = text[authority_start..]
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .map_or(text.len(), |i| authority_start + i);
+        let authority = &text[authority_start..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            cuts.push((authority_start, authority_start + at + 1));
+        }
+        cursor = if authority_end > authority_start { authority_end } else { authority_start + 1 };
     }
+    if cuts.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for (start, end) in cuts {
+        result.push_str(&text[last..start]);
+        last = end;
+    }
+    result.push_str(&text[last..]);
+    std::borrow::Cow::Owned(result)
 }
 
-/// The exact `user[:password]@` (or bare `user@`) substring `url` carries
-/// immediately after its `scheme://`, INCLUDING the trailing `@` -- empty
-/// when `url` has no `://` or no userinfo. The LAST `@` before the next
-/// `/`/`?`/`#` (or the URL's end) is the authority/userinfo boundary, so a
+/// [`redact_url`]'s fallback for a `url` that `url::Url` either rejects
+/// outright or parses with no real host (review-B6-c7b-sec.md m-2): the
+/// exact `user[:password]@` (or bare `user@`) substring `url` carries
+/// immediately after its `scheme://` (or, absent one, from the very start of
+/// `url`), INCLUDING the trailing `@` -- empty when there is none. Unlike
+/// [`redact_url_in`]'s scrub, this scan does NOT stop at a raw `?` or `#` --
+/// this branch exists precisely because such a byte inside a RAW,
+/// operator-typed userinfo is legal (unlike inside a serialized URL, where
+/// it would already be percent-encoded), so it must not be mistaken for the
+/// start of a query/fragment here. The LAST `@` before the next `/`,
+/// whitespace, or `url`'s end is the authority/userinfo boundary, so a
 /// password that itself contains `@` is still handled correctly.
-fn userinfo_prefix(url: &str) -> &str {
-    let Some(scheme_end) = url.find("://") else {
+fn lenient_userinfo_prefix(url: &str) -> &str {
+    let authority_start = url.find("://").map_or(0, |i| i + 3);
+    if authority_start > url.len() {
         return "";
-    };
-    let authority_start = scheme_end + 3;
+    }
     let authority_end = url[authority_start..]
-        .find(['/', '?', '#'])
+        .find(|c: char| c == '/' || c.is_whitespace())
         .map_or(url.len(), |i| authority_start + i);
     let authority = &url[authority_start..authority_end];
     match authority.rfind('@') {
@@ -1073,5 +1138,61 @@ mod tests {
             redact_url_in(&text, raw),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    // ── B-1(b) (2026-09-24, round-1 fix): redact_url_in is a GENERIC scrub —
+    // structural (find the authority's last `@`), never a known-prefix
+    // `.replace()` of `_raw_url`'s own userinfo. These pin that genericity
+    // directly; every one already passes against the round-1 implementation
+    // above (GREEN by design, per the brief's Phase A convention — the
+    // structural scan never special-cases `_raw_url`'s spelling, so a
+    // percent-encoded or differently-spelled userinfo scrubs the same way).
+
+    #[test]
+    fn redact_url_in_strips_a_percent_encoded_userinfo_the_raw_url_never_names() {
+        // `_raw_url` names a DIFFERENT (unencoded) userinfo; the text under
+        // scrub carries a percent-encoded one instead. A known-prefix
+        // `.replace()` of `_raw_url`'s own userinfo would miss this entirely.
+        let raw = "http://tok@127.0.0.1:1/secret";
+        let text = "fetch: http://user%3Aname%40x:p%3Dss@127.0.0.1:1/secret: refused";
+        let out = redact_url_in(text, raw);
+        assert!(!out.contains("user%3Aname%40x"), "{out:?}");
+        assert!(!out.contains("p%3Dss"), "{out:?}");
+        assert!(out.contains("127.0.0.1:1/secret"), "{out:?}");
+    }
+
+    #[test]
+    fn redact_url_in_strips_userinfo_from_two_differently_spelled_urls_in_one_text() {
+        let raw = "http://ignored@example.invalid/unused";
+        let text = "first http://a:SECRET1@host-one/x then http://SECRET2@host-two/y";
+        let out = redact_url_in(text, raw);
+        assert!(!out.contains("SECRET1"), "{out:?}");
+        assert!(!out.contains("SECRET2"), "{out:?}");
+        assert!(out.contains("host-one/x"), "{out:?}");
+        assert!(out.contains("host-two/y"), "{out:?}");
+    }
+
+    #[test]
+    fn redact_url_in_leaves_an_at_sign_after_the_authority_untouched() {
+        // `@` here is in the path/query, past the authority boundary (the
+        // first `/`/`?`/`#`/whitespace after `://`) — never userinfo.
+        let raw = "http://h/p?a=b@c";
+        let text = "fetch: http://h/p?a=b@c: refused";
+        assert!(matches!(
+            redact_url_in(text, raw),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(redact_url_in(text, raw), text);
+    }
+
+    #[test]
+    fn redact_url_in_is_byte_identical_when_the_text_has_no_scheme_separator_at_all() {
+        let raw = "http://tok@127.0.0.1:1/secret";
+        let text = "fetch failed: connection refused, no URL in this message";
+        assert!(matches!(
+            redact_url_in(text, raw),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(redact_url_in(text, raw), text);
     }
 }

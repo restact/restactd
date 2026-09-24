@@ -1145,24 +1145,46 @@ stored/deployment content verbatim.
   `host/tests/adr0100_b6_sec_log_hygiene.rs`'s header inventory now routes its interpolated value
   through `escape_field` (a value with more fields after it on the line) or `escape_for_audit`
   (the line's last, free-form field) before the `tracing::` call — the same D10 mechanism, applied
-  crate-wide rather than to the access log alone. This closes a residual D10 itself did not fix: a
-  guest's own thrown error text (`wasm_exec.rs`'s `[hook …] not fired: {e}`, `registrations.rs`'s
-  `firing failed: {e}`) can carry a raw newline directly in the THROWN message, not merely in an
-  already-multi-line stack trace — `escape_for_audit` closes it to one line the same way it closes
-  the access log's `path`/`subject`.
+  to every site that inventory names, not the access log alone. This closes a residual D10 itself
+  did not fix: a guest's own thrown error text (`wasm_exec.rs`'s `[hook …] not fired: {e}`,
+  `registrations.rs`'s `firing failed: {e}`) can carry a raw newline directly in the THROWN
+  message, not merely in an already-multi-line stack trace — `escape_for_audit` closes it to one
+  line using the audit-line variant of the same escape D10 established for the access log's
+  `path`/`subject` (those two fields use `escape_field`, not `escape_for_audit`; the two functions
+  share a mechanism, not an implementation). **Round-1 fix (2026-09-24, security review):** the
+  first pass left two driven sites on a targeted `.replace()` of one named value instead of the
+  whole rendered error (`management.rs`'s auto-create-object warning, `wasm_exec.rs`'s bound
+  object.set drop and atomic-commit-discard warnings at two sites) — a second caller-controlled
+  value elsewhen in the same error text passed through unescaped. Both now escape the whole `{e}`
+  via `escape_for_audit` before formatting it into the line, closing that gap; also fixed in the
+  same round: `escape_for_audit`/`escape_field` now treat U+0085 (NEL), U+2028 (LINE SEPARATOR) and
+  U+2029 (PARAGRAPH SEPARATOR) as forge vectors alongside the ASCII/C1 control ranges, since a
+  Unicode-aware line splitter treats them as line breaks too; ordinary non-ASCII text is untouched.
 - **P-3/P-4/B-1 (operator-URL userinfo).** `RESTACT_OIDC_JWKS_URL`, `RESTACT_SECRETS_URL`, and the
   OIDC success banner's `issuer`/`jwks` fields can carry a `user:password@`/`user@` userinfo an
   operator embedded for their own reasons; `telemetry::redact_url`/`redact_url_in`
   (`host/src/telemetry.rs`) strip it before any boot line, error, or OpenBao status message quotes
   the URL back. A JWK's own key material (`AlgorithmParameters::OctetKey`/`OctetKeyPair`/`Other`)
-  is never `{:?}`-dumped; only the key's kind is named.
-- **F-2/m-1 (stored-content echo).** `FsStore::get_attrs` and `pg/store.rs`'s
-  `deployments()`/`deployment()` mapped a `serde_json` deserialization error through verbatim; a
-  `Category::Data` error Displays the offending scalar from the record itself. Both now map that
-  ONE category to a fixed, position-only message (line/column, never the value) — `Category::
-  Syntax`/`Category::Eof` never quoted input and keep serde's own text. This is the same shape
-  `secrets.rs::read_map`'s `FileSecretsBackend` already used for a corrupt secrets file; the fix
-  generalizes it to the object store and the deployment registry.
+  is never `{:?}`-dumped; only the key's kind is named. **Round-1 fix:** the first pass matched only
+  a known-literal userinfo prefix, missing a `ureq`/`url::Url` percent-normalized re-serialization
+  of the same userinfo, a raw (non-percent-encoded) `#`/`?` byte inside it, and a missing/typo'd URL
+  scheme. `redact_url` now parses with `url::Url` (added as a direct dependency, same locked
+  version already in the tree transitively) and clears username/password when parsing succeeds
+  with a host; `redact_url`/`redact_url_in` both fall back to a generic userinfo-shaped scrub,
+  never a known-prefix replace, when the input doesn't parse as a normal URL.
+- **F-2/m-1 (stored-content echo).** `FsStore::get_attrs`, `pg/store.rs`'s `get_attrs()`/`query()`/
+  `registrations()`, and the OpenBao metadata/timestamp response parse each mapped a `serde_json`
+  (or, for the timestamp, an RFC3339) parse/shape error through verbatim; a `Category::Data` error
+  Displays the offending scalar from the record itself. These do **not** collapse to one identical
+  message shape: `FsStore::get_attrs` and the OpenBao response-shape mismatch report a fixed
+  message that names the parse **position** (line/column), never the value — the same shape
+  `secrets.rs::read_map`'s `FileSecretsBackend` already used for a corrupt secrets file, generalized
+  here to the object store and to the OpenBao backend. `pg/store.rs`'s three call sites (now unified
+  behind one `map_deployment_row_err` mapper, added in the round-1 fix so `get_attrs`/`query`/
+  `registrations` can't drift from each other) report a **fixed, position-free** message instead —
+  `serde_json::from_value` parses an already-decoded `Value`, which carries no line/column to name.
+  `Category::Syntax`/`Category::Eof` are unaffected throughout and keep serde's own text, since
+  that text never quotes the input.
 - **P-4 (OpenBao error bodies).** An OpenBao HTTP error response's body (JSON or plain text) is
   OpenBao/policy-engine-controlled content this host has no business echoing to an arbitrary
   invoker or to stderr; `map_ureq_err` now reports only the status code plus a short fixed class
@@ -1171,7 +1193,9 @@ stored/deployment content verbatim.
 None of this widens D10's own switches or line grammar — `RESTACT_ACCESS_LOG`/
 `RESTACT_ACCESS_LOG_INVOCATIONS` are unaffected. `docs/configuration.md`'s "Log hygiene" note
 (Security section) is the operator-facing summary; the full site inventory and pin list live in
-`host/tests/adr0100_b6_sec_log_hygiene.rs`.
+`host/tests/adr0100_b6_sec_log_hygiene.rs`, `host/tests/adr0100_b6_c7b_final_sites.rs`, and (for the
+round-1 fix itself) the same two files' updated pins plus `host/src/telemetry.rs`'s and
+`host/src/egress.rs`'s unit tests.
 
 ### D11 — Surfacing a trace id to a user: `Server-Timing: trace`, phase 3, errors only
 

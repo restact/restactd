@@ -132,7 +132,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
         let body = Self::read_body(resp)?;
-        let parsed: KvMetadataResponse = serde_json::from_str(&body).map_err(io::Error::other)?;
+        let parsed: KvMetadataResponse = serde_json::from_str(&body).map_err(map_openbao_parse_err)?;
         let data = parsed.data;
         let current_key = data.current_version.to_string();
         let current_created = data
@@ -189,7 +189,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
         let body = Self::read_body(resp)?;
-        let parsed: KvDataReadResponse = serde_json::from_str(&body).map_err(io::Error::other)?;
+        let parsed: KvDataReadResponse = serde_json::from_str(&body).map_err(map_openbao_parse_err)?;
         // `data.data` is JSON `null` for a soft-deleted version; this adapter never
         // produces that state (delete() always fully purges), but treat it as
         // absent defensively rather than erroring.
@@ -334,6 +334,29 @@ fn map_ureq_err(e: ureq::Error, base_url: &str) -> io::Error {
     }
 }
 
+/// Map a `serde_json::Error` from parsing a 200-body OpenBao response
+/// (review-B6-c7b-sec.md m-1, orchestrator ruling 9, 2026-09-24) to an
+/// `io::Error` fit to reach the same two destinations `map_ureq_err`'s
+/// errors reach (stderr, and an anonymous caller's HTTP 503 `detail`). A
+/// `Category::Data` error (a wrong-typed field, e.g. `current_version` sent
+/// as a string) Displays the offending 200-body SCALAR verbatim -- content a
+/// non-conformant server or proxy controls, not this adapter -- so it is
+/// replaced with a shape-only, position-only message, the same S-1 pattern
+/// `oidc.rs::fetch`'s JWKS parse arm and `pg/store.rs::map_deployment_row_err`
+/// use. Every other category (`Syntax`/`Eof`) never quotes input scalars, so
+/// those keep serde's own text.
+fn map_openbao_parse_err(e: serde_json::Error) -> io::Error {
+    if e.classify() == serde_json::error::Category::Data {
+        io::Error::other(format!(
+            "openbao: unexpected response shape at line {} column {}",
+            e.line(),
+            e.column()
+        ))
+    } else {
+        io::Error::other(format!("openbao: malformed response: {e}"))
+    }
+}
+
 /// A short, fixed class name for an OpenBao HTTP status — never the response
 /// body, which may quote policy paths or other operator-controlled content.
 fn openbao_status_class(code: u16) -> &'static str {
@@ -400,7 +423,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// `SecretMeta` timestamps are second-resolution, matching the file backend's
 /// `store::now_unix()`).
 fn parse_rfc3339_to_unix(s: &str) -> io::Result<u64> {
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, format!("openbao: not a valid RFC3339 UTC timestamp: {s}"));
+    // review-B6-c7b-sec.md m-1 (orchestrator ruling 9, 2026-09-24): `s` is a
+    // 200-body scalar a non-conformant server or proxy controls -- never
+    // echoed, matching `map_openbao_parse_err`'s shape-only sibling.
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "openbao: not a valid RFC3339 UTC timestamp");
     let s = s.strip_suffix('Z').ok_or_else(bad)?;
     let (date, time) = s.split_once('T').ok_or_else(bad)?;
     let mut date_parts = date.splitn(3, '-');

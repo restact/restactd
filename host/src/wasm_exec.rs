@@ -793,19 +793,25 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     // gate off / already owned.
                     if created {
                         if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal, false) {
-                            // ADR-0100 ruling 9 (2026-09-24, P-1): `d.object_path`
-                            // is the CALLER's written path (directly, or via a
-                            // guest-composed route) -- can carry a raw newline,
-                            // and it appears TWICE here: once quoted, and again
-                            // inside `check_creation_gate`'s own error text. Scrub
-                            // both raw occurrences from the printed LINE, rather
-                            // than the error VALUE itself -- its `Display` also
-                            // reaches a live HTTP 403 `detail` on the synchronous
-                            // PUT path, which must stay byte-identical. `e` is
-                            // shadowed to that scrubbed text so the `{e}` fragment
-                            // stays unchanged.
+                            // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix
+                            // B-2(b)): `d.object_path` is the CALLER's written
+                            // path (directly, or via a guest-composed route)
+                            // -- can carry a raw newline, and it appears
+                            // TWICE here: once quoted, and again inside
+                            // `check_creation_gate`'s own error text -- whose
+                            // ANCHOR branch also names the (different,
+                            // ancestor) governing prefix and the denied
+                            // principal's label, neither of them named by
+                            // `d.object_path` at all, so a targeted replace
+                            // of just that one value can never scrub them.
+                            // Escape the WHOLE rendered `e` once instead
+                            // (`escape_for_audit`) -- this is a NEW, local
+                            // copy of the text for THIS printed line only;
+                            // the error VALUE itself is untouched, so its
+                            // `Display` still reaches the synchronous PUT
+                            // path's live HTTP 403 `detail` byte-identically.
                             let object_path_esc = crate::egress::escape_field(&d.object_path);
-                            let e = e.to_string().replace(d.object_path.as_str(), &object_path_esc);
+                            let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
                             tracing::warn!(
                                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
                                 "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
@@ -1039,14 +1045,19 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     })
                 {
                     drop(effective);
-                    // ADR-0100 ruling 9 (2026-09-24, P-1): `p.key` echoes
-                    // TWICE here (once quoted, once inside `e`'s own Display,
-                    // the same `check_creation_gate` double-echo the buffered
-                    // path has) -- scrub the printed LINE, not the error
-                    // VALUE (its `Display` also reaches a live HTTP 403
-                    // `detail`, unchanged).
+                    // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix
+                    // B-2(b)): `p.key` echoes TWICE here (once quoted, once
+                    // inside `e`'s own Display), but `e` can ALSO be
+                    // `check_object_write`'s error, which can carry a
+                    // guest's own foreign `setAt` property name -- neither
+                    // of those is `p.key`, so a targeted replace of only
+                    // `p.key` can never scrub them. Escape the WHOLE
+                    // rendered `e` once instead (`escape_for_audit`) -- a
+                    // NEW, local copy for THIS printed line only; the error
+                    // VALUE itself is untouched, so its `Display` still
+                    // reaches a live HTTP 403 `detail` byte-identically.
                     let key_esc = crate::egress::escape_field(&p.key);
-                    let e = e.to_string().replace(p.key.as_str(), &key_esc);
+                    let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",

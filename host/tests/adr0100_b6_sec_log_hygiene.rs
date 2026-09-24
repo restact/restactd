@@ -1150,7 +1150,7 @@ fn sec_p1_hook_not_fired_route_is_one_escaped_record() {
 /// raw guest error would print) -- proving ruling 6's fix applies uniformly,
 /// not only when a forged marker is present.
 #[test]
-fn sec_p1_hook_not_fired_ordinary_route_byte_identical() {
+fn sec_p1_hook_not_fired_ordinary_route_single_escaped_record() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:onCreate", THROWING_HOOK), 201);
@@ -2286,10 +2286,17 @@ mod openbao {
     }
 
     /// Runtime: a caller's secret write reaches the stub, which answers 403
-    /// with a body. That error rides the 503 `detail` to the CALLER; the
-    /// body must reach neither the caller nor stderr.
+    /// with a body. That error rides the 503 `detail` to the CALLER.
+    ///
+    /// review-B6-c7b-sec.md m-4 (orchestrator ruling 9, 2026-09-24): this
+    /// test used to ALSO assert `!stderr.contains("SENTINEL-BODY")` on the
+    /// `secrets-audit` line -- a barrier that can never fail, because the
+    /// runtime write path never puts `{e}` on that line at all (it carries
+    /// no error text), so the assertion proved nothing. Dropped, along with
+    /// the `_or_stderr` half of this test's name -- it now names, and
+    /// proves, only what it actually drives: the HTTP `detail`.
     #[test]
-    fn sec_p4_runtime_status_error_body_never_reaches_the_http_detail_or_stderr() {
+    fn sec_p4_runtime_status_error_body_never_reaches_the_http_detail() {
         let stub = healthy_then(403, r#"{"errors":["SENTINEL-BODY permission denied"]}"#);
         let (host, _t) = boot_healthy(&format!("http://127.0.0.1:{}/secret", stub.port));
         let (status, body) = body_of(
@@ -2308,11 +2315,6 @@ mod openbao {
         assert!(
             !body.contains("SENTINEL-BODY"),
             "the upstream body must never reach the caller: {body}"
-        );
-        let stderr = host.stderr_when(|s| s.contains("secrets-audit"));
-        assert!(
-            !stderr.contains("SENTINEL-BODY"),
-            "nor stderr; full stderr:\n{stderr}"
         );
     }
 }

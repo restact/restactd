@@ -260,13 +260,23 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   multi-tenant deployment.
 - **Log hygiene.** Every caller-, guest- and deployer-chosen value the host interpolates into a
   log line is escaped before it reaches stderr (`escape_field`/`escape_for_audit`, ADR-0100
-  ruling 9) — a route, object path, principal label, or a guest's own thrown error text can never
-  forge a second stderr line or quote stored/secret content back out. Operator-configured URLs
-  (`RESTACT_OIDC_JWKS_URL`, `RESTACT_SECRETS_URL`) have any `user:password@`/`user@` userinfo
-  stripped before appearing in a boot line, an error, or an OpenBao backend's status message; a
-  JWK's own key material is never logged, named only by kind (`oct`/`OKP`/unrecognized). A
-  corrupted on-disk object or deployment record is reported by position (line/column), never by
-  quoting the record's own content back to whoever triggered the read.
+  ruling 9, round-1 security fix) — a route, object path, principal label, or a guest's own
+  thrown error text can never forge a second stderr line (both escapers cover ASCII
+  control/newline bytes, `escape_for_audit`'s C1-control range, and the Unicode
+  U+0085/U+2028/U+2029 line-break vector) or quote stored/secret content back out. When an
+  underlying error's rendered text embeds more than one caller-controlled value (for example a
+  governed-tree denial naming both the caller's path and an ancestor anchor), the whole rendered
+  error text is escaped as one unit rather than a single value picked out of it. Operator-configured
+  URLs (`RESTACT_OIDC_JWKS_URL`, `RESTACT_SECRETS_URL`) have any `user:password@`/`user@` userinfo
+  stripped before appearing in a boot line, an error, or an OpenBao backend's status message —
+  covering the userinfo's raw spelling, a percent-normalized re-serialization of it, a raw
+  (non-percent-encoded) `#`/`?` byte inside it, and a missing/typo'd URL scheme; a JWK's own key
+  material is never logged, named only by kind (`oct`/`OKP`/unrecognized). A corrupted on-disk
+  object, a filesystem-stored deployment record, or an OpenBao response-body shape mismatch is
+  reported by position (line/column), never by quoting the record's own content back to whoever
+  triggered the read — except a PostgreSQL-backed deployment/registration/attrs row's shape
+  mismatch, which collapses to one fixed, position-free message (`serde_json::from_value` parses
+  an already-decoded value, which carries no line/column to report).
 
 > ⚠️ **Object data plane.** The data plane is **first-writer-owns**: the first writer of an object
 > owns it (`$owner`) and only the owner may write its *undeclared* properties (ADR-0023). But under

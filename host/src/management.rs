@@ -660,11 +660,19 @@ async fn upload_module_inner(
         .map_err(GateOrDeploy::Deploy)?;
         if let Some(obj) = auto_obj {
             if let Err(e) = exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None) {
-                // ADR-0100 ruling 9 (2026-09-24, P-1): `obj` is the DEPLOYER's
-                // own route's object path (`RESTACT_OBJECT_BINDING=auto-
-                // create`) -- can carry a raw newline (F-1 class), escaped
-                // before this line prints.
+                // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix B-2(a)):
+                // `obj` is the DEPLOYER's own route's object path
+                // (`RESTACT_OBJECT_BINDING=auto-create`) -- can carry a raw
+                // newline (F-1 class). It is escaped for the outer `'{obj}'`
+                // quoting, but under `RESTACT_GOVERNED_CREATION=1` the SAME
+                // raw path reaches this line a SECOND time, unescaped,
+                // inside `{e}`'s own `check_creation_gate` text -- a
+                // targeted replace of `obj` alone never named that second
+                // occurrence. Escape the WHOLE rendered `e` once instead
+                // (`escape_for_audit`, never `.to_string()` echoed raw) so
+                // every embedded newline anywhere in it is closed.
                 let obj = crate::egress::escape_field(&obj);
+                let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_MGMT,
                     "warning: auto-create object '{obj}' failed: {e}"
