@@ -9374,6 +9374,27 @@ fn oidc_jwks_url_scheme_gate_remote_ip_literals_refused() {
     assert!(!ok("http://[::ffff:127.0.0.1]/jwks"));
 }
 
+/// F1 review m-1 (Minor): the accept->refuse flip (an `https://`-prefixed
+/// URL that fails `url::Url::parse` outright, e.g. a raw unencoded `#`/`?`/
+/// `/` inside userinfo) was previously pinned ONLY by three slow
+/// integration tests in adr0100_b6_sec_log_hygiene.rs (each waits on a real
+/// subprocess boot, ~10s apiece). These fast `--lib` pins cover the same
+/// class directly against `jwks_url_is_secure`, so the flip is caught in
+/// milliseconds, not tens of seconds.
+#[test]
+fn oidc_jwks_url_scheme_gate_unparseable_https_refused() {
+    use crate::jwks_url_is_secure as ok;
+
+    // A raw `#` inside what would be the password -- `url::Url::parse`
+    // rejects this outright (the authority is cut at the byte before it,
+    // leaving an invalid, host-less remainder).
+    assert!(!ok("https://u:p#w@idp.example/jwks"));
+    // An out-of-range port fails to parse as a URL at all.
+    assert!(!ok("https://idp.example:99999/jwks"));
+    // No host at all.
+    assert!(!ok("https://"));
+}
+
 // =========================================================================
 // OPTIONS on verbs + repo-doc fallback
 // =========================================================================
