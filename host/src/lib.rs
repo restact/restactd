@@ -1108,9 +1108,18 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // issuer + JWKS URL + audience are all set (audience validation is
     // mandatory); a partial config is refused (fail-safe — never half-on).
     let oidc = build_oidc_config().map(|cfg| {
+        // ADR-0100 ruling 9 (2026-09-24, B-1): this boot banner printed the
+        // configured issuer and JWKS URL verbatim on every successful OIDC
+        // boot -- either can carry a `user:password@` userinfo (a loopback
+        // `http://` JWKS URL is permitted for dev/test). Redact both before
+        // they reach stdout; every other field here is a short fixed/operator
+        // string with no credential shape.
         println!(
             "auth: OIDC/JWKS verification enabled (issuer '{}', aud '{}', header '{}', jwks '{}')",
-            cfg.issuer, cfg.audience, cfg.header, cfg.jwks_url
+            crate::telemetry::redact_url(&cfg.issuer),
+            cfg.audience,
+            cfg.header,
+            crate::telemetry::redact_url(&cfg.jwks_url)
         );
         std::sync::Arc::new(oidc::OidcVerifier::from_config(&cfg))
     });
@@ -1997,6 +2006,11 @@ fn build_oidc_config() -> Option<oidc::OidcConfig> {
             // (an on-path attacker substitutes signing keys and forges any token).
             // Require HTTPS, except explicit loopback for the dev/test harness.
             if !jwks_url_is_secure(&jwks_url) {
+                // ADR-0100 ruling 9 (2026-09-24, P-3): scoped shadow so the
+                // outer `jwks_url` (moved into `OidcConfig` below on the
+                // secure path) stays untouched; only this log line's copy is
+                // redacted.
+                let jwks_url = crate::telemetry::redact_url(&jwks_url);
                 tracing::error!(
                     target: telemetry::facade::TARGET_BOOT,
                     "error: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test) — a plaintext JWKS fetch is MITM-able and would substitute the crypto trust root; OIDC verification stays OFF (got '{jwks_url}')"

@@ -835,8 +835,10 @@ impl ExecCtx {
                     Err(e) => {
                         // A transient store error yields a short page (fail-closed), but is
                         // logged rather than silently swallowed (review M2). Stdout is sacred
-                        // on the worker path, so diagnostics go to stderr.
-                        eprintln!(
+                        // on the worker path, so this is a `tracing` event on stderr
+                        // (conditional on `RESTACT_LOG`), never stdout.
+                        tracing::error!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
                             "{} store_error prefix={prefix:?} err={e}",
                             crate::telemetry::facade::LOG_QUERY
                         );
@@ -913,9 +915,11 @@ impl ExecCtx {
         } else if capped {
             // Short page because the scan cap was hit, not because the data is exhausted:
             // emit a cursor at the last examined row so the caller continues the scan.
-            // Logged (stderr — worker stdout is sacred) so a low-yield query that keeps
+            // A `tracing` event on stderr (conditional on `RESTACT_LOG`; worker
+            // stdout is sacred, so never stdout) so a low-yield query that keeps
             // hitting the cap is observable rather than a silent latency floor.
-            eprintln!(
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
                 "{} scan_cap_hit prefix={prefix:?} scanned={scanned} returned={}",
                 crate::telemetry::facade::LOG_QUERY,
                 out.len()

@@ -193,17 +193,42 @@ impl HttpJwksProvider {
 
     /// Fetch + parse the JWKS, size-capped.
     fn fetch(&self) -> Result<JwkSet, JwksError> {
-        let resp = self
-            .agent
-            .get(&self.url)
-            .call()
-            .map_err(|e| JwksError(format!("fetch: {e}")))?;
+        // ADR-0100 ruling 9 (2026-09-24, P-3): `ureq`'s `Error` `Display`
+        // reproduces the exact request URL, verbatim -- userinfo included
+        // when `self.url` carries one (a loopback `http://user:pass@…` is
+        // permitted by `jwks_url_is_secure`). Scrub every occurrence of
+        // `self.url`'s own userinfo from the resulting text before it can
+        // reach `OidcError::Jwks`'s `Display` (stderr, JSON mode alike).
+        let resp = self.agent.get(&self.url).call().map_err(|e| {
+            JwksError(
+                crate::telemetry::redact_url_in(&format!("fetch: {e}"), &self.url).into_owned(),
+            )
+        })?;
         let mut body = String::new();
         resp.into_reader()
             .take(MAX_JWKS_BYTES)
             .read_to_string(&mut body)
-            .map_err(|e| JwksError(format!("read: {e}")))?;
-        serde_json::from_str(&body).map_err(|e| JwksError(format!("parse: {e}")))
+            .map_err(|e| {
+                JwksError(
+                    crate::telemetry::redact_url_in(&format!("read: {e}"), &self.url).into_owned(),
+                )
+            })?;
+        serde_json::from_str(&body).map_err(|e| {
+            // ADR-0100 ruling 9 (2026-09-24, P-3(b)): a `Category::Data` error
+            // (e.g. `{"keys":"…"}`) Displays the offending JWKS body content
+            // VERBATIM -- a position-only message here, the same S-1 shape as
+            // F-2/`secrets.rs`'s `read_map`. `Category::Syntax`/`Category::Eof`
+            // never quote input, so those keep serde's own text.
+            if e.classify() == serde_json::error::Category::Data {
+                JwksError(format!(
+                    "parse: invalid JWKS shape at line {} column {}",
+                    e.line(),
+                    e.column()
+                ))
+            } else {
+                JwksError(format!("parse: {e}"))
+            }
+        })
     }
 }
 
@@ -405,7 +430,24 @@ fn pin_algorithm(jwk: &Jwk) -> Result<Algorithm, OidcError> {
             }
             Ok(Algorithm::ES256)
         }
-        other => Err(OidcError::UnsupportedKey(format!("{other:?}"))),
+        // ADR-0100 ruling 9 (2026-09-24, P-3(b)): `AlgorithmParameters`'s other
+        // variants (`OctetKey`/`OctetKeyPair`/`Other`) carry raw key material
+        // (`k`, oct or numeric) in their own `Debug` — never Debug-dump `other`
+        // itself. Name only the variant KIND; no key bytes ever reach the log.
+        AlgorithmParameters::OctetKey(_) => Err(OidcError::UnsupportedKey(
+            "unsupported key type: oct (symmetric), no key material logged".to_string(),
+        )),
+        AlgorithmParameters::OctetKeyPair(_) => Err(OidcError::UnsupportedKey(
+            "unsupported key type: OKP, no key material logged".to_string(),
+        )),
+        AlgorithmParameters::Other(_) => Err(OidcError::UnsupportedKey(
+            "unsupported key type: unrecognized, no key material logged".to_string(),
+        )),
+        // `AlgorithmParameters` is `#[non_exhaustive]` upstream; a future
+        // added variant falls here. Same rule: name the kind, never `{:?}`.
+        _ => Err(OidcError::UnsupportedKey(
+            "unsupported key type: unrecognized, no key material logged".to_string(),
+        )),
     }
 }
 

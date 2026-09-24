@@ -18,6 +18,140 @@ use tracing::field::{Field, Visit};
 /// ADR-0100 D4 — the attribute facade: the ONE place a `restact.`-prefixed
 /// or semconv attribute key is minted. See `facade.rs`'s own header comment.
 pub(crate) mod facade;
+
+/// ADR-0100 ruling 9 (2026-09-24, security round, P-3/P-4/B-1, round-1 fix
+/// B-1(a)/m-2, ROUND 2 R2-B1): the ONE place an operator-configured URL's
+/// userinfo is stripped before it can reach a log line, a boot banner, or an
+/// HTTP `detail`. `RESTACT_OIDC_JWKS_URL`, `RESTACT_OIDC_ISSUER` and
+/// `RESTACT_SECRETS_URL` may all carry `user[:password]@` (a bearer
+/// credential riding as HTTP Basic auth, or a bare token spelled as the
+/// username) -- every site that ever echoed one of these verbatim now routes
+/// through here.
+///
+/// R2-B1's decision, and ONLY this decision (the round-1 lenient hand-scan
+/// fallback is DELETED -- it echoed the input, which is exactly the leak
+/// this function exists to close):
+/// 1. If `s` contains no `@` at all, return it UNCHANGED (`Cow::Borrowed`,
+///    byte identity -- no re-serialization, no lowercasing, no dot-segment
+///    resolution, even for a well-formed URL with no userinfo).
+/// 2. Else parse with `url::Url` (already in the dependency tree via
+///    `ureq`, at the SAME locked version, so this adds zero new crates).
+///    If the parse fails outright, OR the parsed URL has an EMPTY username
+///    AND no password (the `@` is unaccounted for -- e.g. `https://u/PW@host`
+///    parses fine with host "u", but the whole userinfo landed in the path),
+///    return the fixed literal `<unparseable url>`, NEVER any byte of `s`.
+/// 3. Else splice the RAW string: cut the userinfo span out of `s` itself
+///    (from just after `://` through the last `@` before the first `/`,
+///    `?` or `#` that follows the authority) -- this is what keeps the
+///    operator's own spelling (case, unresolved `..` segments) instead of
+///    re-serializing through `url::Url` (R2-n1). Re-parse the spliced
+///    result and check it equals the originally parsed URL with username
+///    and password cleared; a mismatch (e.g. a raw backslash inside a
+///    special-scheme authority silently shifting where the real host is)
+///    also falls back to the placeholder rather than risk printing a
+///    wrong-but-plausible-looking URL.
+pub(crate) fn redact_url(s: &str) -> std::borrow::Cow<'_, str> {
+    const PLACEHOLDER: &str = "<unparseable url>";
+    if !s.contains('@') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let Ok(mut parsed) = url::Url::parse(s) else {
+        return std::borrow::Cow::Owned(PLACEHOLDER.to_string());
+    };
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return std::borrow::Cow::Owned(PLACEHOLDER.to_string());
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    let cleared = parsed;
+    match splice_userinfo(s) {
+        Some(spliced) => match url::Url::parse(&spliced) {
+            Ok(reparsed) if reparsed == cleared => std::borrow::Cow::Owned(spliced),
+            _ => std::borrow::Cow::Owned(PLACEHOLDER.to_string()),
+        },
+        None => std::borrow::Cow::Owned(PLACEHOLDER.to_string()),
+    }
+}
+
+/// [`redact_url`] step 3's splice: cut `s`'s userinfo span out of the RAW
+/// string (preserving the operator's own spelling) rather than
+/// re-serializing through `url::Url`. The span runs from just after the
+/// first `://` through the LAST `@` found before the first `/`, `?` or `#`
+/// that follows the authority -- the same authority-terminator set
+/// `redact_url_in` uses, minus whitespace (a raw, operator-typed value has
+/// no percent-encoding to protect a space with, but this function is only
+/// ever reached once `url::Url` has already accepted `s`, so an unescaped
+/// space cannot appear inside its authority). Returns `None` when `s` has
+/// no `"://"` or the authority (as delimited above) carries no `@` --
+/// [`redact_url`] treats either as the placeholder case.
+fn splice_userinfo(s: &str) -> Option<String> {
+    let scheme_marker = s.find("://")?;
+    let authority_start = scheme_marker + 3;
+    if authority_start > s.len() {
+        return None;
+    }
+    let authority_end = s[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(s.len(), |i| authority_start + i);
+    let authority = &s[authority_start..authority_end];
+    let at = authority.rfind('@')?;
+    let cut_end = authority_start + at + 1;
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..authority_start]);
+    out.push_str(&s[cut_end..]);
+    Some(out)
+}
+
+/// The sibling of [`redact_url`] for text that EMBEDS a URL rather than
+/// being one -- `ureq`'s `Display` for a transport/status error reproduces
+/// the exact request URL it was given as `url::Url`'s OWN serialization,
+/// which percent-encodes the WHATWG userinfo-percent-encode set
+/// (`: ; = @ [ \ ] ^ | / ?`, space, `"`, `< >`, backtick, `{ }`) -- so a
+/// raw-prefix match keyed on the CONFIGURED (unencoded) userinfo misses a
+/// password containing any of those bytes (review-B6-c7b-sec.md B-1).
+///
+/// A GENERIC scrub instead: for every `://` found in `text`, drop everything
+/// from there up to the LAST `@` before the next `/`, `?`, `#`, whitespace,
+/// or the end of `text` -- covering both the raw and the percent-normalized
+/// spellings alike, and every embedded occurrence, not just the first.
+/// `raw_url` is unused by the mechanism itself (kept for call-site
+/// compatibility -- every caller already has it in hand from its own
+/// request); text with no `://`, or no userinfo on any embedded URL, is
+/// returned untouched (`Cow::Borrowed`).
+pub(crate) fn redact_url_in<'a>(text: &'a str, _raw_url: &str) -> std::borrow::Cow<'a, str> {
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let Some(rel) = text[cursor..].find("://") else {
+            break;
+        };
+        let scheme_marker = cursor + rel;
+        let authority_start = scheme_marker + 3;
+        if authority_start > text.len() {
+            break;
+        }
+        let authority_end = text[authority_start..]
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .map_or(text.len(), |i| authority_start + i);
+        let authority = &text[authority_start..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            cuts.push((authority_start, authority_start + at + 1));
+        }
+        cursor = if authority_end > authority_start { authority_end } else { authority_start + 1 };
+    }
+    if cuts.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut result = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for (start, end) in cuts {
+        result.push_str(&text[last..start]);
+        last = end;
+    }
+    result.push_str(&text[last..]);
+    std::borrow::Cow::Owned(result)
+}
+
 use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
@@ -964,6 +1098,327 @@ mod tests {
              this crate's own module path must NOT be admitted by restact.=info — only a literal \
              \"restact.\" prefix match should pass, and restact_host=info does not cover it \
              either (it starts with \"restact_host\", not \"restact_other\"): {text:?}"
+        );
+    }
+
+    // ── ADR-0100 ruling 9 (2026-09-24): redact_url / redact_url_in ─────────
+
+    #[test]
+    fn redact_url_strips_user_and_password() {
+        assert_eq!(
+            redact_url("https://u:p@host.example:8443/a/b?q=1#f"),
+            "https://host.example:8443/a/b?q=1#f"
+        );
+    }
+
+    #[test]
+    fn redact_url_strips_a_user_only_userinfo() {
+        assert_eq!(redact_url("http://tok@127.0.0.1/x"), "http://127.0.0.1/x");
+    }
+
+    #[test]
+    fn redact_url_is_a_no_op_and_borrowed_with_no_userinfo() {
+        let url = "https://host.example/keys/jwks";
+        assert!(matches!(redact_url(url), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(redact_url(url), url);
+    }
+
+    #[test]
+    fn redact_url_handles_a_password_containing_at() {
+        // The LAST `@` before the path is the authority boundary.
+        assert_eq!(
+            redact_url("https://u:p@ss@host.example/x"),
+            "https://host.example/x"
+        );
+    }
+
+    #[test]
+    fn redact_url_in_strips_every_occurrence_of_the_known_urls_userinfo() {
+        let raw = "http://u:SENTINEL@127.0.0.1:1/secret";
+        let text = format!("fetch: {raw}: connection refused (retried {raw})");
+        let out = redact_url_in(&text, raw);
+        assert!(!out.contains("SENTINEL"), "{out:?}");
+        assert!(out.contains("127.0.0.1:1/secret"), "{out:?}");
+    }
+
+    #[test]
+    fn redact_url_in_is_a_no_op_and_borrowed_when_the_known_url_has_no_userinfo() {
+        let raw = "http://127.0.0.1:1/secret";
+        let text = format!("fetch: {raw}: connection refused");
+        assert!(matches!(
+            redact_url_in(&text, raw),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    // ── B-1(b) (2026-09-24, round-1 fix): redact_url_in is a GENERIC scrub —
+    // structural (find the authority's last `@`), never a known-prefix
+    // `.replace()` of `_raw_url`'s own userinfo. These pin that genericity
+    // directly; every one already passes against the round-1 implementation
+    // above (GREEN by design, per the brief's Phase A convention — the
+    // structural scan never special-cases `_raw_url`'s spelling, so a
+    // percent-encoded or differently-spelled userinfo scrubs the same way).
+
+    #[test]
+    fn redact_url_in_strips_a_percent_encoded_userinfo_the_raw_url_never_names() {
+        // `_raw_url` names a DIFFERENT (unencoded) userinfo; the text under
+        // scrub carries a percent-encoded one instead. A known-prefix
+        // `.replace()` of `_raw_url`'s own userinfo would miss this entirely.
+        let raw = "http://tok@127.0.0.1:1/secret";
+        let text = "fetch: http://user%3Aname%40x:p%3Dss@127.0.0.1:1/secret: refused";
+        let out = redact_url_in(text, raw);
+        assert!(!out.contains("user%3Aname%40x"), "{out:?}");
+        assert!(!out.contains("p%3Dss"), "{out:?}");
+        assert!(out.contains("127.0.0.1:1/secret"), "{out:?}");
+    }
+
+    #[test]
+    fn redact_url_in_strips_userinfo_from_two_differently_spelled_urls_in_one_text() {
+        let raw = "http://ignored@example.invalid/unused";
+        let text = "first http://a:SECRET1@host-one/x then http://SECRET2@host-two/y";
+        let out = redact_url_in(text, raw);
+        assert!(!out.contains("SECRET1"), "{out:?}");
+        assert!(!out.contains("SECRET2"), "{out:?}");
+        assert!(out.contains("host-one/x"), "{out:?}");
+        assert!(out.contains("host-two/y"), "{out:?}");
+    }
+
+    #[test]
+    fn redact_url_in_leaves_an_at_sign_after_the_authority_untouched() {
+        // `@` here is in the path/query, past the authority boundary (the
+        // first `/`/`?`/`#`/whitespace after `://`) — never userinfo.
+        let raw = "http://h/p?a=b@c";
+        let text = "fetch: http://h/p?a=b@c: refused";
+        assert!(matches!(
+            redact_url_in(text, raw),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(redact_url_in(text, raw), text);
+    }
+
+    #[test]
+    fn redact_url_in_is_byte_identical_when_the_text_has_no_scheme_separator_at_all() {
+        let raw = "http://tok@127.0.0.1:1/secret";
+        let text = "fetch failed: connection refused, no URL in this message";
+        assert!(matches!(
+            redact_url_in(text, raw),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(redact_url_in(text, raw), text);
+    }
+
+    // ── review-B6-c7b-sec.md Round 2, R2-B1 (2026-09-24): the lenient hand-
+    // scan fallback is DELETED. `redact_url`'s decision is EXACTLY: (1) no
+    // `@` in raw -> return raw unchanged; (2) parse fails, OR the parsed URL
+    // has empty username AND no password despite raw carrying an `@` (the
+    // `@` is unaccounted for) -> the fixed literal `<unparseable url>`,
+    // NEVER any of the input; (3) else splice the RAW string (preserving
+    // the operator's own spelling) and verify the splice by re-parsing it
+    // and comparing to the parsed URL with credentials cleared -- a mismatch
+    // also falls back to the placeholder. These are the cheap (`--lib`,
+    // no process) direct pins; `adr0100_b6_sec_log_hygiene.rs` pins the
+    // live surfaces (banner/error-line/secrets-fatal) for a subset of the
+    // same repros.
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_an_unencoded_slash_in_the_password() {
+        // `url::Url::parse` rejects this outright (InvalidPort: the
+        // authority is cut at the raw, unencoded `/`, leaving "u:SENT" as an
+        // invalid host:port).
+        assert_eq!(
+            redact_url("https://u:SENT/PW@host.example/jwks"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_missing_scheme_colon() {
+        // No "://" at all -> url::Url::parse fails (RelativeUrlWithoutBase).
+        assert_eq!(
+            redact_url("https//u:SENTPW@host.example/jwks"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_single_slash_after_the_scheme() {
+        // `vault+https` is not a WHATWG special scheme, so "vault+https:/…"
+        // parses as cannot-be-a-base with NO host -- the '@' inside it is
+        // never recognized as userinfo (unaccounted for).
+        assert_eq!(
+            redact_url("vault+https:/c7ru:SENTPW@bao/x"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_an_unencoded_slash_in_an_s3_password() {
+        assert_eq!(
+            redact_url("s3://c7ru:SENT/PW@bucket/key"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_when_the_at_sign_is_unaccounted_for() {
+        // The ruling's own example: "u" parses as the whole authority (host
+        // "u"), so username/password are both empty even though raw carries
+        // an '@' -- it landed in the path ("/SENTPW@host"), never userinfo.
+        assert_eq!(redact_url("https://u/SENTPW@host"), "<unparseable url>");
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_raw_hash_in_the_userinfo() {
+        // review-B6-c7b-sec.md m-2's original repro, re-pinned to the R2-B1
+        // ruling: an unencoded '#' inside the userinfo is InvalidPort, same
+        // family as the slash case above.
+        assert_eq!(
+            redact_url("https://u:SENTINEL#PW@jwks.c7s.example/keys/jwks"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_raw_question_mark_in_the_userinfo() {
+        assert_eq!(
+            redact_url("https://u:SENTINEL?PW@jwks.c7s.example/keys/jwks"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_scheme_less_url() {
+        // "c7ru:SENTINEL@…" has no "//" -> cannot-be-a-base, no host; the
+        // '@' is unaccounted for, same family as the vault+https case.
+        assert_eq!(
+            redact_url("c7ru:SENTINEL@jwks.c7s.example/keys/jwks"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_when_a_raw_backslash_would_mismatch_the_splice() {
+        // A backslash terminates the AUTHORITY for a special scheme
+        // (WHATWG) exactly like '/', but the ruling's own splice boundary
+        // ("through the last '@' before the first '/', '?', or '#'") is
+        // spelled only in terms of those three bytes. A raw scan that
+        // forgets the backslash would keep looking past it, misidentify
+        // "host\u:p@" as the userinfo span to cut, and silently rewrite the
+        // REAL host ("host") to the attacker-chosen one after the '@'
+        // ("evil.example") -- exactly the host-confusion the step-3
+        // re-parse-and-compare check exists to catch (the mismatch forces
+        // the placeholder instead of a wrong-but-plausible-looking URL).
+        let out = redact_url("https://host\\u:p@evil.example/x");
+        assert_eq!(out, "<unparseable url>");
+        assert!(
+            !out.contains("evil.example"),
+            "must never silently swap in the wrong host: {out:?}"
+        );
+    }
+
+    #[test]
+    fn redact_url_with_no_at_sign_is_byte_identical_uppercase_host_included() {
+        // No '@' at all -> step 1 returns raw UNCHANGED without ever calling
+        // url::Url::parse -- no lowercasing, no dot-segment resolution.
+        let url = "http://Host.Example:443/a/../keys";
+        assert!(matches!(redact_url(url), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(redact_url(url), url);
+    }
+
+    #[test]
+    fn redact_url_with_no_at_sign_is_byte_identical_trailing_dot_included() {
+        let url = "http://host.example./a";
+        assert!(matches!(redact_url(url), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(redact_url(url), url);
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_second_at_sign_past_a_backslash_host_confusion() {
+        // ROUND 2 GAP (self-found in Phase B mutation verification, not in
+        // the review): every OTHER placeholder pin above happens to be
+        // caught at step 2 (parse fails, or username/password both empty)
+        // -- none of them actually reaches step 3's re-parse-and-compare
+        // check, so skipping that check entirely left every existing pin
+        // GREEN (a masked mutation). This input is engineered to reach
+        // step 3 with parsed username "u"/password "SENTINEL" both
+        // non-empty (a backslash terminates the AUTHORITY for a special
+        // scheme, same as '/', at "ho", so url::Url::parse succeeds with
+        // host "ho"), while the naive raw splice -- whose own authority
+        // terminator set is only '/'/'?'/'#', never backslash -- keeps
+        // scanning past the backslash and finds a SECOND, later '@' as
+        // "the last one", cutting through "ho\x@" instead of "u:SENTINEL@"
+        // and silently returning "https://evil.example/path" -- the WRONG
+        // host -- if the equality check is skipped. The step-3 check
+        // catches the mismatch and forces the placeholder instead.
+        assert_eq!(
+            redact_url("https://u:SENTINEL@ho\\x@evil.example/path"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_credential_retention_shape_review_b6_c7b_sec_r3_m2() {
+        // review-B6-c7b-sec.md R3-m2 / MUT-L (weakening this file's step-3
+        // check from full `Url` equality to `host_str() == host_str()`):
+        // every OTHER pin here happens to reach step 3 through a host-SHIFT
+        // shape (the splice cuts a DIFFERENT span than the real userinfo, so
+        // the reparsed host itself changes) -- none of them exercises a
+        // CREDENTIAL-RETENTION shape, where the splice cuts the WRONG span
+        // but the host is untouched either way, so a host-only comparison
+        // wrongly agrees.
+        //
+        // This input has no `//` after its scheme (`https:u:SENTINEL@…`),
+        // which `url::Url::parse` still accepts for a special scheme (WHATWG
+        // leniency) with username "u"/password "SENTINEL"/host
+        // "host.example" -- but the RAW textual scan in `splice_userinfo`
+        // finds its "authority" at the FIRST literal `"://"` in the whole
+        // string, which here is the query's OWN embedded URL
+        // (`r=http://a@b`), not the real scheme separator. It then treats
+        // `"a@b"` as a userinfo span and cuts `"a@"`, leaving the REAL
+        // `"u:SENTINEL@"` untouched in the splice result
+        // (`"https:u:SENTINEL@host.example/x?r=http://b"`). Reparsing that
+        // result yields the credential BACK (username "u", password
+        // "SENTINEL" again, both non-empty) -- so it fails a full-equality
+        // compare against `cleared` (empty username/password) correctly,
+        // but its HOST ("host.example") still matches `cleared`'s host,
+        // because the host was never touched by either splice. A
+        // host-only step-3 check therefore wrongly accepts the spliced
+        // result, and the credential reaches the caller verbatim --
+        // empirically confirmed live against this exact input with the
+        // MUT-L mutation applied (mutation table, close-out brief R3-m2).
+        assert_eq!(
+            redact_url("https:u:SENTINEL@host.example/x?r=http://a@b"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_an_at_sign_outside_the_authority_review_b6_c7b_sec_r3_n1() {
+        // review-B6-c7b-sec.md R3-n1 (RULED accepted cost, pinned here): an
+        // ordinary URL with a literal `@` in its PATH or QUERY -- never
+        // userinfo at all -- is syntactically indistinguishable from
+        // `scheme://user[:pass]@host` at the point `url::Url::parse` has
+        // already consumed it (`https://host/a@b` parses with an EMPTY
+        // username and no password, the SAME shape `redact_url` step 2
+        // uses to detect "the `@` is unaccounted for"). The ruling prefers
+        // returning the placeholder over ANY risk of instead printing a
+        // wrongly-scrubbed (or entirely unscrubbed) URL that turns out to
+        // carry a real credential -- so an ordinary `@`-bearing path or
+        // query is mangled to the placeholder too, a known and accepted
+        // cost, not a bug.
+        assert_eq!(redact_url("https://host.example/a@b/jwks"), "<unparseable url>");
+        assert_eq!(redact_url("https://host.example/jwks?tenant=a@b"), "<unparseable url>");
+    }
+
+    #[test]
+    fn redact_url_preserves_the_operators_own_spelling_case_and_path_bytes() {
+        // R2-n1: redact_url must NOT re-serialize through url::Url (which
+        // lowercases the host and resolves ".." segments) -- only the
+        // userinfo span is cut from the RAW string; the operator's own
+        // case and an unresolved ".." segment both survive byte for byte.
+        assert_eq!(
+            redact_url("https://u:p@Host.Example:8443/a/../keys"),
+            "https://Host.Example:8443/a/../keys"
         );
     }
 }

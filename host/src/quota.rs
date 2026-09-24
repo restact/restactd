@@ -179,18 +179,27 @@ impl Quotas {
     /// One startup line echoing the resolved quota posture, plus a warning when
     /// `RESTACT_QUOTA_WINDOW_SECS` is set but unusable — otherwise a typo (`1h`,
     /// `-1`, an absurd magnitude) silently reverts to the lifetime lockout the
-    /// operator set the var to escape. Called once by the parent `run` (not the
-    /// worker, which would duplicate it per invocation).
+    /// operator set the var to escape. Called once by the parent `serve` (not
+    /// the worker, which would duplicate it per invocation). The posture line
+    /// is INFO, so an explicit `RESTACT_LOG=warn` hides it while leaving the
+    /// window warning (WARN) visible — a pin already asserts this
+    /// (`adr0100_b6_c7b_final_sites.rs`'s
+    /// `b6c7b_restact_log_warn_hides_the_quota_posture_info_line_but_not_the_window_warning`).
     pub fn log_config(&self) {
         if let Err(raw) = window_secs_from_env() {
-            eprintln!(
-                "warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of \
-                 seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"
+            // Flattened onto one line (ADR-0100 B.6 site_pin.rs's raw-source
+            // layout constraint) — the runtime bytes are unchanged, since a
+            // `\`+newline continuation elides to the same string at compile
+            // time as the equivalent single-line literal.
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_BOOT,
+                "warning: RESTACT_QUOTA_WINDOW_SECS='{raw}' is not a whole number of seconds in 1..={MAX_WINDOW_SECS}; quota window OFF — caps are lifetime cumulative"
             );
         }
         if self.enabled() || self.max_storage.is_some() {
             let show = |v: Option<u64>| v.map_or("off".to_string(), |n| n.to_string());
-            eprintln!(
+            tracing::info!(
+                target: crate::telemetry::facade::TARGET_BOOT,
                 "quota: fuel={} calls={} storage_bytes={} window={}",
                 show(self.max_fuel),
                 show(self.max_calls),

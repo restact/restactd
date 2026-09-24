@@ -289,7 +289,8 @@ pub fn render_subjects(subs: &[Subject]) -> Vec<String> {
 /// Parse a `RESTACT_ADMIN_*` env value into admin-endpoint matchers (ADR-0047/
 /// ADR-0048). Admin endpoints have NO resource context, so `owner`/`prop:` are
 /// meaningless there; fail-closed: any empty, unknown, or unsupported token
-/// disables the feature entirely (`None`, with a stderr warning) — an admin
+/// disables the feature entirely (`None`, with a `tracing::warn!` event on
+/// stderr, conditional on `RESTACT_LOG`) — an admin
 /// gate is never half-configured.
 pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
     let raw = std::env::var(env_key).ok().filter(|s| !s.is_empty())?;
@@ -299,9 +300,13 @@ pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
     let unsupported =
         subs.iter().any(|s| matches!(s, Subject::Never | Subject::Owner | Subject::Prop(_)));
     if subs.is_empty() || unsupported {
-        eprintln!(
-            "warning: {env_key}='{raw}' contains an empty/unsupported matcher \
-             (owner/prop:/unknown); the feature stays OFF"
+        // Flattened onto one line (ADR-0100 B.6 site_pin.rs's raw-source
+        // layout constraint) — the runtime bytes are unchanged, since a
+        // `\`+newline continuation elides to the same string at compile
+        // time as the equivalent single-line literal.
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_BOOT,
+            "warning: {env_key}='{raw}' contains an empty/unsupported matcher (owner/prop:/unknown); the feature stays OFF"
         );
         None
     } else {

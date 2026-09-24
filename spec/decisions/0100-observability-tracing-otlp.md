@@ -434,14 +434,30 @@ review B6-c34.md — fix round 1 conflated these two facts as one mechanism). So
 (`egress-audit:`/`llm-audit:` and, since B.6 cluster 7a, `secrets-audit:` on
 `restact.guest.audit.secrets`) and every `restact.guest.wasm` line (`wasm_exec.rs`'s host
 diagnostics whose message can carry a guest-chosen path or property name, fix round 1, m-4, review
-B6-c5.md), every `restact.guest.boot` line (`bootstrap.rs`'s two example-verb bootstrap-failure
+B6-c5.md, and, since B.6 cluster 7b, `wasm_exec/lifecycle.rs`'s four route-echoing rehydration
+warnings and `wasm_exec/data.rs`'s `store_error`/`scan_cap_hit` query diagnostics, whose `prefix`
+is a guest-chosen value on the verb-tier `object.query` capability), every `restact.guest.boot` line
+(`bootstrap.rs`'s two example-verb bootstrap-failure
 warnings, since B.6 cluster 7a), along with the `[guest …]` verb log it was aimed at — the spelling
 that keeps the audit lines while quieting the guest log is
 `…,restact.guest=off,restact.guest.audit=info` (one directive for every `restact.guest.audit.*`
 sub-target), and `…,restact.guest=off,restact.guest.wasm=warn`
-keeps the `restact.guest.wasm` lines too, and `…,restact.guest=off,restact.guest.boot=warn` keeps the
+keeps the `restact.guest.wasm` lines too (cluster 7b's `store_error` line is ERROR, so this
+directive also keeps it — only `off` at the leaf would drop it), and `…,restact.guest=off,restact.guest.boot=warn` keeps the
 `restact.guest.boot` lines (m-2, review B6-c34.md; m-4, review B6-c5.md; see D6's own
 guest-target paragraph below).
+
+(d) **The stdout `println!` residual.** ADR-0100's rolling `eprintln!` conversion never touched
+`println!` — the boot/config summary banners (`bootstrap.rs`, `checkpoint.rs`, `egress.rs`,
+`secrets.rs`, `lib.rs`) and the `RESTACT_WORKER` child's own response writer stay `println!` on
+purpose: they are boot/config summary banners, re-printed by `POST /admin/reset`'s reseed
+(`bootstrap_all`, `admin.rs:136`), plus the listen banner (`lib.rs`'s `REST/ACT host (spike) on
+http://{addr}`) and the shutdown banner (`lib.rs`'s `shutdown complete`) — never `RESTACT_LOG`-
+filtered or JSON-wrapped, same posture as D3's one `telemetry:` boot line — or, for the worker
+response, the one stdout write rule 6 (D9) requires to exist at all. Enumerated, with the
+structural pin that keeps it from growing silently, in
+`host/tests/adr0100_b6_c7b_print_allowlist.rs`'s `STDOUT_RESIDUAL_D3` (30 `println!` sites plus
+the worker's response writer, closed out at B.6 cluster 7b, 2026-09-24).
 
 ### D4 — The span tree, the facade, and the attribute allowlist
 
@@ -773,14 +789,18 @@ EnvFilter's own (wider) rule, also silences `restact.guest.audit.egress`/`restac
 `path`/`object_path` is the concrete object path the caller asked to mount) and, since B.6 cluster 5
 (2026-09-23), `restact.guest.wasm` too — `wasm_exec.rs`'s own hook-failure/racing-write/atomic-
 commit-discard diagnostics, whose message can carry a caller- or guest-chosen concrete object path
-or an undeclared property name (fix round 1, m-4, review B6-c5.md) — and, since B.6 cluster 7a
+or an undeclared property name (fix round 1, m-4, review B6-c5.md), and, since B.6 cluster 7b
+(2026-09-24), `wasm_exec/lifecycle.rs`'s four route-echoing rehydration warnings and
+`wasm_exec/data.rs`'s `store_error`/`scan_cap_hit` query diagnostics (whose `prefix` is a
+guest-chosen value on the verb-tier `object.query` capability) — and, since B.6 cluster 7a
 (2026-09-23), `restact.guest.boot` too (`bootstrap.rs`'s two example-verb bootstrap-failure warnings,
 whose message can carry the JS/Python interpreter's own guest-authored parse-error text) — unless
 the operator's directive also names the relevant sub-target explicitly: the audit-preserving spelling
 is `…,restact.guest=off,restact.guest.audit=info` (D3 residual (c), m-2, review B6-c34.md — one
 directive admits every `restact.guest.audit.*` sub-target, egress/llm/secrets alike); keeping
 `restact.guest.wasm`'s own host-side diagnostics while still quieting the verb log needs
-`…,restact.guest=off,restact.guest.wasm=warn`, and keeping `restact.guest.boot`'s needs
+`…,restact.guest=off,restact.guest.wasm=warn` (cluster 7b's `store_error` line is ERROR, so this
+directive also keeps it), and keeping `restact.guest.boot`'s needs
 `…,restact.guest=off,restact.guest.boot=warn` (all combinable:
 `…,restact.guest=off,restact.guest.audit=info,restact.guest.wasm=warn,restact.guest.boot=warn`).
 Separately,
@@ -1116,6 +1136,97 @@ U+00A0, U+2028 or U+3000 is not escaped and passes through a value verbatim, so 
 tokenizer (Python's `str.split()`, JS's `/\s+/`, Rust's `split_whitespace`) can still be shadowed by
 one of those; a parser must split on the single ASCII space specifically, as this residual already
 says, not on "whitespace" generally.
+
+**Amendment (2026-09-24, B.6 cluster 7b security round, ruling 9).** D10's "escape first" mechanism
+extends past the access log to every remaining site in the crate that interpolates a caller-,
+guest- or deployer-chosen value into a `tracing` line, plus three adjacent leaks the same review
+found: a boot/error line that logs an operator-configured URL, and a store-layer error that echoes
+stored/deployment content verbatim.
+
+- **P-1 (log-line forgery).** Every driven and undriven cluster-7b site named in
+  `host/tests/adr0100_b6_sec_log_hygiene.rs`'s header inventory now routes its interpolated value
+  through `escape_field` (a value with more fields after it on the line) or `escape_for_audit`
+  (the line's last, free-form field) before the `tracing::` call — the same D10 mechanism, applied
+  to every site that inventory names, not the access log alone. This closes a residual D10 itself
+  did not fix: a guest's own thrown error text (`wasm_exec.rs`'s `[hook …] not fired: {e}`,
+  `registrations.rs`'s `firing failed: {e}`) can carry a raw newline directly in the THROWN
+  message, not merely in an already-multi-line stack trace — `escape_for_audit` closes it to one
+  line using the audit-line variant of the same escape D10 established for the access log's
+  `path`/`subject` (those two fields use `escape_field`, not `escape_for_audit`; the two functions
+  share a mechanism, not an implementation). **Round-1 fix (2026-09-24, security review):** the
+  first pass left two driven sites on a targeted `.replace()` of one named value instead of the
+  whole rendered error (`management.rs`'s auto-create-object warning, `wasm_exec.rs`'s bound
+  object.set drop and atomic-commit-discard warnings at two sites) — a second caller-controlled
+  value elsewhere in the same error text passed through unescaped. Both now escape the whole `{e}`
+  via `escape_for_audit` before formatting it into the line, closing that gap; also fixed in the
+  same round: `escape_for_audit`/`escape_field` now treat U+0085 (NEL), U+2028 (LINE SEPARATOR) and
+  U+2029 (PARAGRAPH SEPARATOR) as forge vectors alongside the ASCII/C1 control ranges, since a
+  Unicode-aware line splitter treats them as line breaks too; ordinary non-ASCII text is untouched.
+- **P-3/P-4/B-1 (operator-URL userinfo).** `RESTACT_OIDC_JWKS_URL`, `RESTACT_SECRETS_URL`, and the
+  OIDC success banner's `issuer`/`jwks` fields can carry a `user:password@`/`user@` userinfo an
+  operator embedded for their own reasons; `telemetry::redact_url`/`redact_url_in`
+  (`host/src/telemetry.rs`) strip it before any boot line, error, or OpenBao status message quotes
+  the URL back. A JWK's own key material (`AlgorithmParameters::OctetKey`/`OctetKeyPair`/`Other`)
+  is never `{:?}`-dumped; only the key's kind is named. **Round-1 fix:** the first pass matched only
+  a known-literal userinfo prefix, missing a `ureq`/`url::Url` percent-normalized re-serialization
+  of the same userinfo, a raw (non-percent-encoded) `#`/`?` byte inside it, and a missing/typo'd URL
+  scheme. `redact_url` began parsing with `url::Url` (added as a direct dependency, same locked
+  version already in the tree transitively) and clearing username/password when parsing succeeds
+  with a host, but fell back to a lenient hand scan — which still echoed the input — for anything
+  `url::Url` rejected or found no host in. **Round-2 fix (2026-09-24, review-B6-c7b-sec.md R2-B1):**
+  the lenient fallback is deleted. `redact_url`'s decision is now exactly: (1) no `@` at all in the
+  raw value → unchanged, byte-identical (no re-serialization); (2) `url::Url::parse` fails, OR the
+  parsed URL has an empty username AND no password despite the raw value carrying an `@` (the `@`
+  is unaccounted for — e.g. `https://u/PW@host` parses fine with host `u`, but the whole userinfo
+  landed in the path) → the fixed literal `<unparseable url>`, **never any byte of the input**;
+  (3) otherwise splice the userinfo span out of the RAW string (keeping the operator's own
+  spelling — case, path bytes, unresolved `..` segments) and verify the splice by re-parsing it and
+  comparing to the originally parsed URL with credentials cleared, falling back to the placeholder
+  on a mismatch (guards against a raw byte, e.g. a backslash inside a special-scheme authority,
+  silently shifting where the real host is). `redact_url_in` (the sibling for text that EMBEDS a
+  URL, e.g. a `ureq` transport error) is unchanged by round 2 — it is, and always was, a purely
+  generic `://…@` scrub; it never parses with `url::Url` at all. **Two limits (fix round 3,
+  review-B6-c7b-sec.md R3-n1/R3-n3), the ruling's accepted cost, not a defect:** (a) step 2's test
+  cannot distinguish "the userinfo landed in the wrong span" from an ordinary URL that legitimately
+  carries a bare `@` outside the authority — `https://host/a@b`, `https://host/jwks?tenant=a@b`, and
+  `https://@host/jwks` all print as `<unparseable url>` too, mangling a value that held no
+  credential at all; the ruling prefers the placeholder over any risk of a leak. (b) `redact_url`
+  strips **userinfo only** — a credential an operator instead puts in the query string, e.g.
+  `?token=SENTPW`, is not this function's business and prints unchanged.
+- **F-2/m-1 (stored-content echo).** `FsStore::get_attrs`, `pg/store.rs`'s `get_attrs()`/`query()`/
+  `registrations()`/`deployments()`/`deployment()`, and the OpenBao metadata/timestamp response
+  parse each mapped a `serde_json` (or, for the timestamp, an RFC3339) parse/shape error through
+  verbatim; a `Category::Data` error Displays the offending scalar from the record itself. These do
+  **not** collapse to one identical message shape: `FsStore::get_attrs` and the OpenBao
+  response-shape mismatch report a fixed message that names the parse **position** (line/column),
+  never the value — the same shape `secrets.rs::read_map`'s `FileSecretsBackend` already used for a
+  corrupt secrets file, generalized here to the object store and to the OpenBao backend; the OpenBao
+  *timestamp* error (as opposed to the response-shape one) names no position at all, only its own
+  fixed text ("not a valid RFC3339 UTC timestamp"). `pg/store.rs` has **five** `serde_json::from_value`
+  call sites, not a single unified mapper: `deployments()`/`deployment()` keep their own
+  `map_deployment_row_err`, whose fixed text names the record "deployments" (accurate for those two
+  — this is genuinely a deployments record). **Round-2 fix (review-B6-c7b-sec.md R2-m2):**
+  `get_attrs()`/`query()` (object attrs) and `registrations()` were also routed through
+  `map_deployment_row_err` in the round-1 fix, so a corrupt attrs or registration row was
+  misreported as "invalid deployments record" — a neutral sibling, `map_stored_row_err(e, kind)`,
+  now reports "invalid object record"/"invalid registration record" for those three sites instead;
+  `FsStore::get_attrs` keeps its own, unrelated position-only mapping (line/column) and was never
+  meant to share a mapper with the PostgreSQL store — round 1's "one shared mapper" wording covering
+  both stores was a documentation error, corrected here. Every PG mapper's message is
+  **fixed and position-free** — `serde_json::from_value` parses an already-decoded `Value`, which
+  carries no line/column to name. `Category::Syntax`/`Category::Eof` are unaffected throughout and
+  keep serde's own text, since that text never quotes the input.
+- **P-4 (OpenBao error bodies).** An OpenBao HTTP error response's body (JSON or plain text) is
+  OpenBao/policy-engine-controlled content this host has no business echoing to an arbitrary
+  invoker or to stderr; `map_ureq_err` now reports only the status code plus a short fixed class
+  (`permission denied`, `not found`, `sealed`, `server error`, `request denied`), never the body.
+
+None of this widens D10's own switches or line grammar — `RESTACT_ACCESS_LOG`/
+`RESTACT_ACCESS_LOG_INVOCATIONS` are unaffected. `docs/configuration.md`'s "Log hygiene" note
+(Security section) is the operator-facing summary; the full site inventory and pin list live in
+`host/tests/adr0100_b6_sec_log_hygiene.rs`, `host/tests/adr0100_b6_c7b_final_sites.rs`, and (for the
+round-1 fix itself) the same two files' updated pins plus `host/src/telemetry.rs`'s and
+`host/src/egress.rs`'s unit tests.
 
 ### D11 — Surfacing a trace id to a user: `Server-Timing: trace`, phase 3, errors only
 

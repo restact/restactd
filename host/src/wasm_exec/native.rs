@@ -218,7 +218,10 @@ impl NativeCtx {
 /// guard never fires in correct use.
 pub(crate) fn run_off_reactor<F: std::future::Future>(fut: F) -> Option<F::Output> {
     if tokio::runtime::Handle::try_current().is_ok() {
-        eprintln!("restact: NativeCtx::block_on called from an async context; refusing (would panic)");
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_WASM,
+            "restact: NativeCtx::block_on called from an async context; refusing (would panic)"
+        );
         return None;
     }
     tokio::runtime::Builder::new_current_thread()
@@ -327,5 +330,37 @@ mod tests {
         // Building a runtime inside an entered one would panic — the guard returns None
         // instead, so a misuse degrades gracefully rather than crashing the process.
         assert_eq!(run_off_reactor(async { 42 }), None);
+    }
+
+    /// review-B6-c7b.md n-8: `native.rs:221`'s ERROR event (the same guard
+    /// clause the sibling test above exercises) is UNDRIVEN by any of this
+    /// crate's `HostProc`-based integration pins -- only the source-level
+    /// `SITE_TABLE` scan in `adr0100_b6_c7b_final_sites.rs` catches a
+    /// level/target/text mutation there (mutation MA5). This cheap in-crate
+    /// pin drives the real guard clause with a scoped `CaptureLayer`
+    /// subscriber and asserts the actual emitted event -- level, target and
+    /// message -- byte for byte.
+    #[tokio::test]
+    async fn run_off_reactor_refuses_inside_a_runtime_records_one_error_event_on_restact_wasm() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let result = {
+            let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+            run_off_reactor(async { 42 })
+        };
+        assert_eq!(result, None, "fixture premise: called from inside an entered runtime");
+        let events: Vec<_> = layer
+            .events()
+            .into_iter()
+            .filter(|e| e.target == crate::telemetry::facade::TARGET_WASM && e.level == "ERROR")
+            .collect();
+        assert_eq!(events.len(), 1, "expected exactly one ERROR event on TARGET_WASM: {events:?}");
+        assert_eq!(
+            events[0].fields.get("message").map(String::as_str),
+            Some("restact: NativeCtx::block_on called from an async context; refusing (would panic)"),
+            "{:?}",
+            events[0]
+        );
     }
 }

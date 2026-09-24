@@ -198,10 +198,11 @@
 #[path = "common/site_pin.rs"]
 mod site_pin;
 
-use std::io::Read;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -238,6 +239,33 @@ fn strip_telemetry_env(cmd: &mut Command) {
 }
 
 // ── Harness: spawn the real restact-host binary, capture its stderr ───────
+
+/// The bound on [`HostProc::stderr_when`]'s condition wait.
+const STDERR_WAIT: Duration = Duration::from_secs(30);
+
+/// Condition helpers for [`HostProc::stderr_when`] -- each mirrors one
+/// assertion shape used below, so the barrier waits on exactly what the
+/// assertion reads.
+fn has_line(stderr: &str, expected: &str) -> bool {
+    stderr.lines().any(|l| l == expected)
+}
+
+fn has_json_message(stderr: &str, expected: &str) -> bool {
+    stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .any(|v| v.get("message").and_then(|m| m.as_str()) == Some(expected))
+}
+
+/// Barrier twin of [`assert_json_line_masked`] -- masks each candidate
+/// line's `message` (via `mask_verb_line_col`, defined further below) before
+/// comparing, so [`HostProc::stderr_when`]'s wait condition matches exactly
+/// what the assertion reads.
+fn has_json_message_masked(stderr: &str, expected: &str) -> bool {
+    stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|v| {
+        v.get("message").and_then(|m| m.as_str()).map(mask_verb_line_col) == Some(expected.to_string())
+    })
+}
 
 struct HostProc {
     child: Child,
@@ -292,6 +320,29 @@ impl HostProc {
 
     fn stderr_text(&self) -> String {
         String::from_utf8_lossy(&self.log.lock().expect("log mutex")).into_owned()
+    }
+
+    /// review-B6-c7a.md R2-n3 (the settle flake, 7b security round): the
+    /// bootstrap lines are written before the bind, but the ASSERTION reads
+    /// the reader thread's buffer, which nothing waited for. Poll until
+    /// `ready` -- the very condition the caller's assertion keys on --
+    /// holds over the buffer's COMPLETE lines (a half-read event can
+    /// neither satisfy nor falsify it), bounded by `STDERR_WAIT`. Returns
+    /// the text either way, so a condition that never holds fails the
+    /// caller's own assertion after the deadline instead of hanging.
+    fn stderr_when(&self, ready: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + STDERR_WAIT;
+        loop {
+            let text = {
+                let b = self.log.lock().expect("log mutex");
+                let end = b.iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+                String::from_utf8_lossy(&b[..end]).into_owned()
+            };
+            if ready(&text) || Instant::now() > deadline {
+                return text;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn stderr_len(&self) -> usize {
@@ -455,6 +506,84 @@ fn mask_audit_ts(line: &str) -> String {
         }
         _ => line.to_string(),
     }
+}
+
+/// Mask ONLY the digit runs of an interpreter-produced `at verb:<line>:<col>`
+/// suffix -- "mask digits only" (pin brief item 2), same discipline as
+/// [`mask_os_error_code`]. The QuickJS-family parser's reported column (and,
+/// in principle, line) is a property of the INTERPRETER BUILD, not of the
+/// behavior under test: two js_runner.wasm binaries built from different
+/// commits of `examples/js-runner` can report different columns for the
+/// byte-identical syntax error (observed live: a runner built from a sibling
+/// checkout reported `at verb:1:27`/`at verb:1:5` where this worktree's own
+/// build reports `at verb:1:9`/`at verb:1:1` for the same two fixtures).
+/// Everything else -- the `at verb:` prefix, the separating colon, the
+/// trailing newline, and every other byte on the line -- stays exact; only
+/// the two digit runs become `#`. An `at verb:` occurrence NOT immediately
+/// followed by `<digits>:<digits>` is left untouched rather than mis-masked,
+/// so a shape change (not just a digit change) still fails byte comparison.
+fn mask_verb_line_col(s: &str) -> String {
+    const NEEDLE: &str = "at verb:";
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(NEEDLE) {
+        out.push_str(&rest[..i]);
+        out.push_str(NEEDLE);
+        let after = &rest[i + NEEDLE.len()..];
+        let line_digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let masked = line_digits > 0 && after.as_bytes().get(line_digits) == Some(&b':');
+        if masked {
+            let after_colon = &after[line_digits + 1..];
+            let col_digits = after_colon.bytes().take_while(u8::is_ascii_digit).count();
+            if col_digits > 0 {
+                out.push_str("#:#");
+                rest = &after_colon[col_digits..];
+                continue;
+            }
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// JSON twin of [`assert_json_line`] for a `message` carrying an
+/// interpreter-produced `at verb:<line>:<col>` suffix: masks that suffix
+/// (via [`mask_verb_line_col`]) in each candidate line's `message` field
+/// before comparing to `expected_message`, which must itself already carry
+/// the masked `at verb:#:#` placeholder. This is a presence control, not
+/// just a convenience: masking normalizes ONLY an exact `at verb:<digits>:
+/// <digits>` shape, so a line whose `at verb:` suffix is missing, malformed,
+/// or whose message text differs anywhere else never masks down to
+/// `expected_message` and the search below finds nothing -- the same
+/// failure a byte-for-byte pin would give.
+fn assert_json_line_masked(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
+    assert!(
+        expected_message.contains("at verb:#:#"),
+        "test bug: expected_message passed to assert_json_line_masked must carry the masked \
+         at verb:#:# placeholder, got {expected_message:?}"
+    );
+    let mut found = None;
+    for line in stderr.lines() {
+        if line.starts_with("telemetry: off") || line.starts_with("warning: could not bootstrap demo") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("message").and_then(|m| m.as_str()).map(mask_verb_line_col) == Some(expected_message.to_string()) {
+            found = Some(v);
+            break;
+        }
+    }
+    let v = found.unwrap_or_else(|| {
+        panic!(
+            "RESTACT_LOG_FORMAT=json: no JSON line had a (line/column-masked) message == \
+             {expected_message:?}; full stderr:\n{stderr}"
+        )
+    });
+    assert_eq!(v["target"], expected_target, "wrong target for {expected_message:?}: {v}");
+    assert_eq!(v["level"], expected_level, "wrong level for {expected_message:?}: {v}");
 }
 
 fn assert_json_line(stderr: &str, expected_message: &str, expected_target: &str, expected_level: &str) {
@@ -862,6 +991,33 @@ fn b6c7a_json_format_secrets_url_unknown_scheme_is_an_error_event_on_restact_sec
     assert_json_line(&stderr, &expected, "restact.secrets", "ERROR");
 }
 
+/// review-B6-c7b-sec.md m-2: `redact_url`'s `userinfo_prefix` requires a
+/// literal `"://"` before it will look for userinfo at all -- a SCHEME-LESS
+/// (or typo'd-scheme, single-slash) `RESTACT_SECRETS_URL` carries its
+/// `user:password@` straight through to this fatal line's `{u}`
+/// byte-for-byte, defeating the "defence in depth" redaction the
+/// `FatalUnknownScheme` arm added for P-4. Feature-independent: `decide()`
+/// classifies the scheme BEFORE the `openbao` Cargo feature is consulted.
+#[test]
+fn sec_m2_secrets_url_unknown_scheme_fatal_never_carries_a_scheme_less_urls_userinfo() {
+    let url = "c7ru:SENTINEL@bao.internal:8200/secret";
+    let (code, stderr) = run_to_exit(
+        &[("RESTACT_SECRETS_URL", url), ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}")],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    // Presence control, same payload: the fatal line still fires and still
+    // names the (safe) host/mount portion.
+    assert!(
+        stderr.lines().any(|l| l.contains("has an unrecognized scheme")),
+        "presence control: no unrecognized-scheme fatal line; full stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("SENTINEL"),
+        "a scheme-less URL's userinfo must never reach the fatal line raw; full stderr:\n{stderr}"
+    );
+}
+
 /// `#[cfg(not(feature = "openbao"))]`: this fatal refusal is reachable only
 /// in a build WITHOUT the `openbao` Cargo feature (`decide`'s
 /// `openbao_compiled: false` arm) -- with the feature compiled,
@@ -1088,6 +1244,228 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
 }
 
 // ═════════════════════════════════════════════════════════════════════════
+// review-B6-c7b-sec.md, orchestrator ruling 9 (2026-09-24, round 1) -- B-1:
+// `redact_url_in`'s raw-string replace only matches the userinfo's UNENCODED
+// spelling; `ureq`'s `Transport` `Display` always reproduces `url::Url`'s
+// serialization, which percent-encodes the WHATWG userinfo set
+// (`: ; = @ [ \ ] ^ | / ?`, space, `"`, `< >`, backtick, `{ }`). A password
+// containing any of those bytes therefore rides straight through the boot
+// check's fatal line -- RED here proves the same class of leak the P-3/P-4
+// round already closed for the UNENCODED case. Absence is keyed on the stem
+// "SENTINEL" alone (never the full password): the percent-encoded spelling
+// changes only the special byte, never the leading ASCII letters, so the
+// stem is present under every encoding a fix could produce.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[cfg(feature = "openbao")]
+#[test]
+fn b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_password() {
+    let (_dir, token_file) = make_token_file();
+    let closed = free_port();
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("http://c7ru:SENTINEL=PW@127.0.0.1:{closed}/secret")),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    // Presence control, same payload: the boot-check-failed line still fires.
+    assert!(
+        stderr.lines().any(|l| l.starts_with(openbao_ping_failed_prefix())),
+        "presence control: no line starts {:?}; full stderr:\n{stderr}",
+        openbao_ping_failed_prefix()
+    );
+    assert!(
+        !stderr.contains("SENTINEL"),
+        "the password stem must never reach stderr, raw or percent-normalized; full \
+         stderr:\n{stderr}"
+    );
+}
+
+/// A tiny loopback HTTP/1.1 server dedicated to OpenBao's KV v2 shape,
+/// stoppable mid-test so a runtime call can be driven against a boot that
+/// already succeeded and a backend that has since gone unreachable --
+/// review-B6-c7b-sec.md's own B-1 live repro ("the host booted against a
+/// stub, the stub was then stopped"). One connection per request
+/// (`Connection: close`), same wire-level parsing as the sibling `Stub` in
+/// `adr0100_b6_sec_log_hygiene.rs` (duplicated rather than shared across
+/// test binaries, which cannot share non-`common/` modules).
+struct OpenBaoStub {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OpenBaoStub {
+    fn start(respond: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("stub addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let respond = Arc::new(respond);
+        let handle = std::thread::spawn(move || {
+            loop {
+                if stop2.load(Ordering::SeqCst) {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        let _ = conn.set_nonblocking(false);
+                        let respond = respond.clone();
+                        std::thread::spawn(move || openbao_serve_one(conn, &*respond));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(listener);
+        });
+        Self { port, stop, handle: Some(handle) }
+    }
+
+    /// Stop accepting and close the listening socket, so a SUBSEQUENT
+    /// connect attempt to this port gets a real "connection refused" --
+    /// not merely a hung/absent server, but one that WAS reachable and now
+    /// is not, matching the review's own repro shape.
+    fn stop_and_join(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn openbao_serve_one(mut conn: TcpStream, respond: &dyn Fn(&str, &str) -> (u16, String)) {
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match conn.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let content_length = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < head_end + content_length {
+        match conn.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let mut first = head.lines().next().unwrap_or("").split(' ');
+    let method = first.next().unwrap_or("").to_string();
+    let path = first.next().unwrap_or("").to_string();
+    let (code, body) = respond(&method, &path);
+    let resp = format!(
+        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = conn.write_all(resp.as_bytes());
+}
+
+/// The OpenBao KV v2 shapes this cluster's live pins need: `lookup-self`
+/// (ping) always 200s; `POST .../data/...` (a write) always 200s with a
+/// minimal ack; `GET .../metadata/...` answers whatever `meta_body` holds
+/// (mutable so `m-1`'s test can serve a malformed body from the SAME
+/// server the runtime-leak test's boot check used).
+fn openbao_kv_respond(meta_body: Arc<Mutex<String>>) -> impl Fn(&str, &str) -> (u16, String) + Send + Sync {
+    move |method, path| {
+        if path.starts_with("/v1/auth/token/lookup-self") {
+            (200, r#"{"data":{"id":"c7b-dummy"}}"#.to_string())
+        } else if path.contains("/metadata/") {
+            (200, meta_body.lock().expect("meta_body mutex").clone())
+        } else if path.contains("/data/") && method == "POST" {
+            (200, r#"{"data":{"version":1}}"#.to_string())
+        } else if path.contains("/data/") && method == "GET" {
+            (200, r#"{"data":{"data":{"value_b64":"AA=="}}}"#.to_string())
+        } else {
+            (404, "{}".to_string())
+        }
+    }
+}
+
+/// B-1, the runtime shape: boot succeeds against a live stub (so the
+/// process is up and serving HTTP), the stub is then STOPPED, and an
+/// anonymous caller's PUT answers 503 via `map_ureq_err`'s Transport arm --
+/// `wasm_exec/data.rs`'s `"secrets backend unreachable for '{object_path}':
+/// {e}"` is what carries `e` into the HTTP `problem+json` `detail`.
+#[cfg(feature = "openbao")]
+#[test]
+fn sec_b1_openbao_runtime_transport_error_never_leaks_a_percent_normalized_password_in_the_503_detail(
+) {
+    let (_dir, token_file) = make_token_file();
+    let meta_body = Arc::new(Mutex::new(r#"{"data":{"current_version":"1","versions":{"1":{"created_time":"2020-01-01T00:00:00Z"}}}}"#.to_string()));
+    let stub = OpenBaoStub::start(openbao_kv_respond(meta_body));
+    let port = stub.port;
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("http://c7ru:SENTINEL=PW@127.0.0.1:{port}/secret")),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+    ]);
+    stub.stop_and_join();
+    let (status, body) = host.put_full("ws/w1/secrets/k1", r#"{"value":"x"}"#);
+    assert_eq!(status, 503, "expected the backend-unreachable 503; body:\n{body}");
+    // Presence control: the host-authored prefix (naming the object path,
+    // never a secret byte) is still there -- this proves the RIGHT
+    // mechanism fired, not some unrelated failure.
+    assert!(
+        body.contains("secrets backend unreachable for 'ws/w1/secrets/k1'"),
+        "presence control missing; body:\n{body}"
+    );
+    assert!(
+        !body.contains("SENTINEL"),
+        "the password stem must never reach an anonymous caller's 503 detail, raw or \
+         percent-normalized; body:\n{body}"
+    );
+}
+
+/// m-1: the OpenBao metadata PARSE arm (`secrets_openbao.rs`'s
+/// `KvMetadataResponse` deserialize) puts a 200-body scalar straight into
+/// the caller's 503 `detail` on a shape mismatch -- exercised with the
+/// review's own fixture (`current_version` typed as a string).
+#[cfg(feature = "openbao")]
+#[test]
+fn sec_m1_openbao_metadata_parse_arm_never_echoes_the_response_body_into_the_503_detail() {
+    let (_dir, token_file) = make_token_file();
+    let meta_body =
+        Arc::new(Mutex::new(r#"{"data":{"current_version":"SENTINEL-BODY-META","versions":{}}}"#.to_string()));
+    let stub = OpenBaoStub::start(openbao_kv_respond(meta_body));
+    let port = stub.port;
+    let host = HostProc::start(&[
+        ("RESTACT_SECRETS_URL", &format!("http://127.0.0.1:{port}/secret")),
+        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+        ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+    ]);
+    let (status, body) = host.put_full("ws/w1/secrets/k1", r#"{"value":"x"}"#);
+    assert_eq!(status, 503, "expected the backend-unreachable 503; body:\n{body}");
+    assert!(
+        body.contains("secrets backend unreachable for 'ws/w1/secrets/k1'"),
+        "presence control missing; body:\n{body}"
+    );
+    assert!(
+        !body.contains("SENTINEL-BODY-META"),
+        "a non-conformant server's 200-body scalar must never reach the caller's 503 detail; \
+         body:\n{body}"
+    );
+    stub.stop_and_join();
+}
+
+// ═════════════════════════════════════════════════════════════════════════
 // secrets.rs -- the D8 audit line (`secrets-audit:`), driven end-to-end
 // through the HTTP data-plane PUT/DELETE mediation, default build.
 // ═════════════════════════════════════════════════════════════════════════
@@ -1305,12 +1683,12 @@ fn b6c7a_js_runner_sha_mismatch_warning_byte_identical() {
         ("RESTACT_JS_RUNNER_WASM", path.to_str().expect("utf8 path")),
         ("RESTACT_JS_RUNNER_SHA", &wrong_sha),
     ]);
-    let stderr = host.stderr_text();
     let expected = format!(
         "warning: JS runner at {} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {wrong_sha}; \
          refusing to register (JavaScript tier disabled)",
         path.display()
     );
+    let stderr = host.stderr_when(|s| has_line(s, &expected));
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -1330,12 +1708,12 @@ fn b6c7a_json_format_js_runner_sha_mismatch_is_a_warn_event_on_restact_boot() {
         ("RESTACT_JS_RUNNER_SHA", &wrong_sha),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let stderr = host.stderr_text();
     let expected = format!(
         "warning: JS runner at {} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {wrong_sha}; \
          refusing to register (JavaScript tier disabled)",
         path.display()
     );
+    let stderr = host.stderr_when(|s| has_json_message(s, &expected));
     assert_json_line(&stderr, &expected, "restact.boot", "WARN");
 }
 
@@ -1352,12 +1730,12 @@ fn b6c7a_py_runner_sha_mismatch_warning_byte_identical() {
         ("RESTACT_PY_RUNNER_WASM", path.to_str().expect("utf8 path")),
         ("RESTACT_PY_RUNNER_SHA", &wrong_sha),
     ]);
-    let stderr = host.stderr_text();
     let expected = format!(
         "warning: Python runner at {} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins \
          {wrong_sha}; refusing to register (Python tier disabled)",
         path.display()
     );
+    let stderr = host.stderr_when(|s| has_line(s, &expected));
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -1379,12 +1757,12 @@ fn b6c7a_json_format_py_runner_sha_mismatch_is_a_warn_event_on_restact_boot() {
         ("RESTACT_PY_RUNNER_SHA", &wrong_sha),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let stderr = host.stderr_text();
     let expected = format!(
         "warning: Python runner at {} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins \
          {wrong_sha}; refusing to register (Python tier disabled)",
         path.display()
     );
+    let stderr = host.stderr_when(|s| has_json_message(s, &expected));
     assert_json_line(&stderr, &expected, "restact.boot", "WARN");
 }
 
@@ -1403,8 +1781,8 @@ fn b6c7a_js_runner_registration_failure_warning_byte_identical() {
     let path = dir.path().join("not-a-wasm-component.bin");
     write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-pin");
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", path.to_str().expect("utf8 path"))]);
-    let stderr = host.stderr_text();
     let expected = registration_failure_line("JS", &path.display().to_string());
+    let stderr = host.stderr_when(|s| has_line(s, &expected));
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -1420,8 +1798,8 @@ fn b6c7a_json_format_js_runner_registration_failure_is_a_warn_event_on_restact_b
         ("RESTACT_JS_RUNNER_WASM", path.to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let stderr = host.stderr_text();
     let expected = registration_failure_line("JS", &path.display().to_string());
+    let stderr = host.stderr_when(|s| has_json_message(s, &expected));
     assert_json_line(&stderr, &expected, "restact.boot", "WARN");
 }
 
@@ -1431,8 +1809,8 @@ fn b6c7a_py_runner_registration_failure_warning_byte_identical() {
     let path = dir.path().join("not-a-wasm-component.bin");
     write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-pin-py");
     let host = HostProc::start(&[("RESTACT_PY_RUNNER_WASM", path.to_str().expect("utf8 path"))]);
-    let stderr = host.stderr_text();
     let expected = registration_failure_line("Python", &path.display().to_string());
+    let stderr = host.stderr_when(|s| has_line(s, &expected));
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -1450,8 +1828,8 @@ fn b6c7a_json_format_py_runner_registration_failure_is_a_warn_event_on_restact_b
         ("RESTACT_PY_RUNNER_WASM", path.to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let stderr = host.stderr_text();
     let expected = registration_failure_line("Python", &path.display().to_string());
+    let stderr = host.stderr_when(|s| has_json_message(s, &expected));
     assert_json_line(&stderr, &expected, "restact.boot", "WARN");
 }
 
@@ -1501,13 +1879,14 @@ fn b6c7a_js_example_bootstrap_failure_carries_the_js_interpreters_own_error_text
         ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
     ]);
-    let stderr = host.stderr_text();
-    let expected_block =
-        "warning: could not bootstrap JS example 'hello:greet': invalid source: Error: expecting ';'\n    at verb:1:9\n";
+    let expected_block = "warning: could not bootstrap JS example 'hello:greet': invalid source: \
+                           Error: expecting ';'\n    at verb:#:#\n";
+    let stderr = host.stderr_when(|s| mask_verb_line_col(s).contains(expected_block));
+    let masked_stderr = mask_verb_line_col(&stderr);
     assert!(
-        stderr.contains(expected_block),
-        "expected the byte-identical (guest-interpreter-produced) block {expected_block:?}; full \
-         stderr:\n{stderr}"
+        masked_stderr.contains(expected_block),
+        "expected the byte-identical (guest-interpreter-produced, line/column masked) block \
+         {expected_block:?}; masked stderr:\n{masked_stderr}\nraw stderr:\n{stderr}"
     );
 }
 
@@ -1539,10 +1918,10 @@ fn b6c7a_json_format_js_example_bootstrap_failure_is_a_warn_event_on_restact_gue
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let stderr = host.stderr_text();
-    let expected =
-        "warning: could not bootstrap JS example 'hello:greet': invalid source: Error: expecting ';'\n    at verb:1:9\n";
-    assert_json_line(&stderr, expected, "restact.guest.boot", "WARN");
+    let expected = "warning: could not bootstrap JS example 'hello:greet': invalid source: Error: \
+                     expecting ';'\n    at verb:#:#\n";
+    let stderr = host.stderr_when(|s| has_json_message_masked(s, expected));
+    assert_json_line_masked(&stderr, expected, "restact.guest.boot", "WARN");
 }
 
 /// m-1 item 3's rule-8 sentinel twin: a `hello.js` whose SOURCE itself
@@ -1578,7 +1957,13 @@ fn b6c7a_json_format_js_example_bootstrap_failure_sentinel_always_rides_a_guest_
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let stderr = host.stderr_text();
+    // Wait for what both assertions below read: a complete JSON event whose
+    // message carries the sentinel.
+    let stderr = host.stderr_when(|s| {
+        s.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|v| {
+            v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.contains("C7A_SENTINEL"))
+        })
+    });
     assert!(
         stderr.contains("C7A_SENTINEL"),
         "presence control: the guest-chosen identifier must appear somewhere on stderr; full \
@@ -1631,13 +2016,14 @@ fn b6c7a_python_example_bootstrap_failure_carries_the_js_interpreters_own_error_
         ("RESTACT_SITE_DIR", site_dir.path().to_str().expect("utf8 path")),
         ("RESTACT_PY_RUNNER_WASM", runner.to_str().expect("utf8 path")),
     ]);
-    let stderr = host.stderr_text();
     let expected_block = "warning: could not bootstrap Python example 'hello-py:greet': invalid \
-                           source: Error: expecting ';'\n    at verb:1:1\n";
+                           source: Error: expecting ';'\n    at verb:#:#\n";
+    let stderr = host.stderr_when(|s| mask_verb_line_col(s).contains(expected_block));
+    let masked_stderr = mask_verb_line_col(&stderr);
     assert!(
-        stderr.contains(expected_block),
-        "expected the byte-identical (guest-interpreter-produced) block {expected_block:?}; full \
-         stderr:\n{stderr}"
+        masked_stderr.contains(expected_block),
+        "expected the byte-identical (guest-interpreter-produced, line/column masked) block \
+         {expected_block:?}; masked stderr:\n{masked_stderr}\nraw stderr:\n{stderr}"
     );
 }
 
@@ -1664,10 +2050,10 @@ fn b6c7a_json_format_python_example_bootstrap_failure_is_a_warn_event_on_restact
         ("RESTACT_PY_RUNNER_WASM", runner.to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let stderr = host.stderr_text();
     let expected = "warning: could not bootstrap Python example 'hello-py:greet': invalid source: \
-                     Error: expecting ';'\n    at verb:1:1\n";
-    assert_json_line(&stderr, expected, "restact.guest.boot", "WARN");
+                     Error: expecting ';'\n    at verb:#:#\n";
+    let stderr = host.stderr_when(|s| has_json_message_masked(s, expected));
+    assert_json_line_masked(&stderr, expected, "restact.guest.boot", "WARN");
 }
 
 /// The docs:renderHTML sibling of the registration-failure pin above --
@@ -1681,9 +2067,9 @@ fn b6c7a_deploy_renderer_failure_warning_byte_identical() {
     let path = dir.path().join("not-a-wasm-component.bin");
     write_fixed_bytes(&path, b"this is definitely not a wasm component c7a-render-pin");
     let host = HostProc::start(&[("RESTACT_RENDER_WASM", path.to_str().expect("utf8 path"))]);
-    let stderr = host.stderr_text();
     let expected = "warning: could not deploy docs:renderHTML: invalid component: failed to \
                      parse WebAssembly module";
+    let stderr = host.stderr_when(|s| has_line(s, expected));
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -1699,9 +2085,9 @@ fn b6c7a_json_format_deploy_renderer_failure_is_a_warn_event_on_restact_boot() {
         ("RESTACT_RENDER_WASM", path.to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let stderr = host.stderr_text();
     let expected = "warning: could not deploy docs:renderHTML: invalid component: failed to \
                      parse WebAssembly module";
+    let stderr = host.stderr_when(|s| has_json_message(s, expected));
     assert_json_line(&stderr, expected, "restact.boot", "WARN");
 }
 
@@ -1729,9 +2115,9 @@ fn b6c7a_docs_seed_reserved_at_namespace_refusal_warning_byte_identical() {
         ("RESTACT_RENDER_WASM", render_path.to_str().expect("utf8 path")),
         ("RESTACT_DOCS_DIR", docs_dir.path().to_str().expect("utf8 path")),
     ]);
-    let stderr = host.stderr_text();
     let expected = "warning: could not seed docs/@evil: Forbidden(\"object path is empty or uses \
                      the reserved '@' namespace\")";
+    let stderr = host.stderr_when(|s| has_line(s, expected));
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -1753,9 +2139,9 @@ fn b6c7a_json_format_docs_seed_reserved_at_namespace_refusal_is_a_warn_event_on_
         ("RESTACT_DOCS_DIR", docs_dir.path().to_str().expect("utf8 path")),
         ("RESTACT_LOG_FORMAT", "json"),
     ]);
-    let stderr = host.stderr_text();
     let expected = "warning: could not seed docs/@evil: Forbidden(\"object path is empty or uses \
                      the reserved '@' namespace\")";
+    let stderr = host.stderr_when(|s| has_json_message(s, expected));
     assert_json_line(&stderr, expected, "restact.boot", "WARN");
 }
 
@@ -1770,9 +2156,9 @@ fn demo_bootstrap_failure_prefix(demo_path: &str) -> String {
 #[test]
 fn b6c7a_demo_bootstrap_default_missing_wasm_warning_byte_pinned() {
     let host = HostProc::start(&[]);
-    let stderr = host.stderr_text();
     let default_path = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
     let expected = format!("{}No such file or directory (os error #)", demo_bootstrap_failure_prefix(default_path));
+    let stderr = host.stderr_when(|s| s.lines().any(|l| mask_os_error_code(l) == expected));
     let masked: Vec<String> = stderr.lines().map(mask_os_error_code).collect();
     assert!(
         masked.iter().any(|l| l == &expected),
@@ -1784,9 +2170,13 @@ fn b6c7a_demo_bootstrap_default_missing_wasm_warning_byte_pinned() {
 #[test]
 fn b6c7a_json_format_demo_bootstrap_default_missing_wasm_is_a_warn_event_on_restact_boot() {
     let host = HostProc::start(&[("RESTACT_LOG_FORMAT", "json")]);
-    let stderr = host.stderr_text();
     let default_path = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
     let prefix = demo_bootstrap_failure_prefix(default_path);
+    let stderr = host.stderr_when(|s| {
+        s.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|v| {
+            v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&prefix))
+        })
+    });
     let found = stderr.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| {
         v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&prefix))
     });
@@ -1813,11 +2203,11 @@ fn b6c7a_demo_bootstrap_disallowed_import_warning_byte_identical() {
     let path = dir.path().join("demo.wasm");
     std::fs::write(&path, &component_bytes).expect("write the demo component");
     let host = HostProc::start(&[("RESTACT_DEMO_WASM", path.to_str().expect("utf8 path"))]);
-    let stderr = host.stderr_text();
     let expected = format!(
         "{}disallowed import: c7ar:sentinel/evil@0.1.0",
         demo_bootstrap_failure_prefix(path.to_str().expect("utf8 path"))
     );
+    let stderr = host.stderr_when(|s| has_line(s, &expected));
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -1837,6 +2227,10 @@ fn b6c7a_restact_log_error_hides_the_bootstrap_warn_but_not_the_secrets_fatal() 
     // Half 1: RESTACT_LOG=error hides the bootstrap WARN (the default
     // demo-missing-wasm line).
     let host = HostProc::start(&[("RESTACT_LOG", "error")]);
+    // An ABSENCE has no condition of its own to wait on: wait for the
+    // capture to stop growing (the pre-existing barrier), and the presence
+    // control below waits on its own line.
+    host.settle();
     let stderr = host.stderr_text();
     assert!(
         !stderr.lines().any(|l| l.starts_with("warning: could not bootstrap demo from ")),
@@ -1846,9 +2240,9 @@ fn b6c7a_restact_log_error_hides_the_bootstrap_warn_but_not_the_secrets_fatal() 
     // Presence control: a second host differing ONLY in RESTACT_LOG (unset)
     // must print the byte-identical line.
     let host2 = HostProc::start(&[]);
-    let stderr2 = host2.stderr_text();
     let default_path = "examples/demo/target/wasm32-wasip1/release/demo.wasm";
     let prefix = demo_bootstrap_failure_prefix(default_path);
+    let stderr2 = host2.stderr_when(|s| s.lines().any(|l| l.starts_with(&prefix)));
     assert!(
         stderr2.lines().any(|l| l.starts_with(&prefix)),
         "presence control: with RESTACT_LOG unset (the ONLY difference from the host above), \

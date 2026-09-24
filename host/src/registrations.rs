@@ -595,10 +595,13 @@ pub(crate) async fn subscription_item(
 async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
     let registrant = registrant_principal(&rec.owner);
     if state.exec.quota_exceeded(&rec.owner).is_some() {
+        // ADR-0100 ruling 9 (2026-09-24, P-1): `rec.owner` is a registrant-
+        // chosen principal label (the c7a precedent: a space in it is
+        // already a field boundary to a naive reader).
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_REGISTRATIONS,
             "[{} {}] not fired: registrant '{}' over quota",
-            rec.kind, rec.id, rec.owner
+            rec.kind, rec.id, crate::egress::escape_field(&rec.owner)
         );
         return;
     }
@@ -610,11 +613,21 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
     .await;
     match res {
         Ok(Ok(_)) => {}
-        Ok(Err(e)) => tracing::error!(
-            target: crate::telemetry::facade::TARGET_GUEST_REGISTRATIONS,
-            "[{} {} -> {}] firing failed: {e}",
-            rec.kind, rec.id, rec.target
-        ),
+        Ok(Err(e)) => {
+            // ADR-0100 ruling 9 (2026-09-24, P-1 / ruling 6 guest-error-text
+            // residual): `rec.target` is the registrant's own route, and a
+            // failing invocation's `e` can itself carry a guest-thrown raw
+            // newline (the `[hook …] not fired: {e}` precedent) -- both
+            // escaped before this line prints.
+            let target = crate::egress::escape_field(&rec.target);
+            let e_str = e.to_string();
+            let e = crate::egress::escape_for_audit(&e_str);
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_GUEST_REGISTRATIONS,
+                "[{} {} -> {}] firing failed: {e}",
+                rec.kind, rec.id, target
+            );
+        }
         Err(e) => tracing::error!(
             target: crate::telemetry::facade::TARGET_REGISTRATIONS,
             "[{} {}] firing task failed: {e}",

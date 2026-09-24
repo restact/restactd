@@ -435,8 +435,17 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
         Some(x) => x,
         None => return,
     };
+    // ADR-0100 ruling 9 (2026-09-24, P-1): `object_path` is the CALLER's
+    // written path -- a raw newline/space in it would otherwise start a
+    // second, attacker-authored stderr line (or shadow a following field) on
+    // every line below. Escaped, SCOPED to each early-return branch (a
+    // top-level shadow would also reach `route` below, which the real
+    // dispatch needs unescaped) via `escape_field`, preserving each
+    // fragment's own literal source text (`object_path`/`owner`) for the
+    // structural site pin.
     let depth = HOOK_DEPTH.with(|d| d.get());
     if depth >= MAX_HOOK_DEPTH {
+        let object_path = crate::egress::escape_field(object_path);
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
             "[hook {object_path}:{hook}] not fired: max hook depth {MAX_HOOK_DEPTH} reached"
@@ -449,6 +458,11 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     let registrant = registrant_principal(&owner);
     // Cost is charged to the registrant; fail-closed if they are over quota.
     if ctx.quotas.is_exceeded(&owner) {
+        // `owner` is a trusted-identity-header value (ADR-0026 Phase 1): a
+        // registrant-chosen label a space in which is already a field
+        // boundary to a naive reader (the c7a principal precedent).
+        let object_path = crate::egress::escape_field(object_path);
+        let owner = crate::egress::escape_field(&owner);
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
             "[hook {object_path}:{hook}] not fired: registrant '{owner}' over quota"
@@ -486,6 +500,21 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     // for a hook verb that logs — mirroring the quota debit just above).
     ctx.guest_log_limiter.flush_drops();
     if let Err(e) = result {
+        // ADR-0100 ruling 9 (2026-09-24, P-1): `route` (dispatch already
+        // happened above, so shadowing it here is safe) carries the same
+        // caller-chosen `object_path` -- escaped via `escape_field`, in
+        // place, so the log line below keeps its literal source text.
+        let route = crate::egress::escape_field(&route);
+        // ADR-0100 ruling 9 (2026-09-24, P-1 guest-error-text residual): a
+        // guest's own thrown error text can itself carry a raw newline (a
+        // multi-line stack trace is the common case, but `throw new
+        // Error("x\nfatal: y")` is an ordinary guest choice too) -- escaped
+        // to ONE line with the same free-form-trailing-field treatment the
+        // `[guest …]` log line's own message already gets (`escape_for_
+        // audit`: closes the newline vector, leaves spaces alone since
+        // nothing follows this field).
+        let e_str = e.to_string();
+        let e = crate::egress::escape_for_audit(&e_str);
         tracing::warn!(
             target: crate::telemetry::facade::TARGET_GUEST_WASM,
             "[hook {route}] not fired: {e}"
@@ -711,6 +740,11 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             let mut fresh = match ctx.store.get_attrs(key) {
                 Ok(m) => m,
                 Err(e) => {
+                    // ADR-0100 ruling 9 (2026-09-24, P-1): `key` is
+                    // `@shared/{def_path}` -- the DEPLOYED route's object
+                    // pattern (deployer-chosen; F-1 shows it can hold a raw
+                    // newline).
+                    let key = crate::egress::escape_field(key);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_WASM,
                         "warning: object-data persist skipped for '{key}' (reload failed: {e})"
@@ -729,6 +763,8 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
             let _op_entered = op_span.enter();
             if let Err(e) = ctx.store.put_attrs(key, &fresh) {
+                // ADR-0100 ruling 9 (2026-09-24, P-1): see the reload arm above.
+                let key = crate::egress::escape_field(key);
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_WASM,
                     "warning: object-data persist failed for '{key}': {e}"
@@ -757,10 +793,29 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     // gate off / already owned.
                     if created {
                         if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal, false) {
+                            // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix
+                            // B-2(b)): `d.object_path` is the CALLER's written
+                            // path (directly, or via a guest-composed route)
+                            // -- can carry a raw newline, and it appears
+                            // TWICE here: once quoted, and again inside
+                            // `check_creation_gate`'s own error text -- whose
+                            // ANCHOR branch also names the (different,
+                            // ancestor) governing prefix and the denied
+                            // principal's label, neither of them named by
+                            // `d.object_path` at all, so a targeted replace
+                            // of just that one value can never scrub them.
+                            // Escape the WHOLE rendered `e` once instead
+                            // (`escape_for_audit`) -- this is a NEW, local
+                            // copy of the text for THIS printed line only;
+                            // the error VALUE itself is untouched, so its
+                            // `Display` still reaches the synchronous PUT
+                            // path's live HTTP 403 `detail` byte-identically.
+                            let object_path_esc = crate::egress::escape_field(&d.object_path);
+                            let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
                             tracing::warn!(
                                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
                                 "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
-                                d.object_path
+                                object_path_esc
                             );
                             return Ok(());
                         }
@@ -777,10 +832,17 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                         let final_already_set =
                             fresh.contains_key(name) && prop.as_ref().map(|(p, _, _)| p.final_).unwrap_or(false);
                         if final_already_set {
+                            // ADR-0100 ruling 9 (2026-09-24, P-1): `name` (a
+                            // guest-chosen property name) and `d.object_path`
+                            // (the caller's written path) can both carry a raw
+                            // newline. `name` is shadowed in place so the
+                            // `'{name}'` fragment stays unchanged.
+                            let name = crate::egress::escape_field(name);
+                            let object_path_esc = crate::egress::escape_field(&d.object_path);
                             tracing::warn!(
                                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
                                 "warning: dropped a racing write to final property '{name}' on '{}' (already set)",
-                                d.object_path
+                                object_path_esc
                             );
                             continue;
                         }
@@ -803,10 +865,14 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             // the lock — if the object became write-protected (own
                             // `$policy` or a governing anchor) mid-invocation, drop
                             // the racing undeclared write.
+                            // ADR-0100 ruling 9 (2026-09-24, P-1): as above,
+                            // `name` shadowed in place.
+                            let name = crate::egress::escape_field(name);
+                            let object_path_esc = crate::egress::escape_field(&d.object_path);
                             tracing::warn!(
                                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
                                 "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
-                                d.object_path
+                                object_path_esc
                             );
                             continue;
                         }
@@ -821,20 +887,24 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
                 let _op_entered = op_span.enter();
                 if let Err(e) = ctx.store.put_attrs(&d.object_path, &fresh) {
+                    // ADR-0100 ruling 9 (2026-09-24, P-1): `d.object_path`.
+                    let object_path_esc = crate::egress::escape_field(&d.object_path);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: object-data persist failed for '{}': {e}",
-                        d.object_path
+                        object_path_esc
                     );
                 } else {
                     instance_change = Some(created);
                 }
             }
             Err(e) => {
+                // ADR-0100 ruling 9 (2026-09-24, P-1): `d.object_path`.
+                let object_path_esc = crate::egress::escape_field(&d.object_path);
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_GUEST_WASM,
                     "warning: object-data persist skipped for '{}' (reload failed: {e})",
-                    d.object_path
+                    object_path_esc
                 );
             }
         }
@@ -928,10 +998,14 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             let fresh = match ctx.store.get_attrs(&p.key) {
                 Ok(m) => m,
                 Err(e) => {
+                    // ADR-0100 ruling 9 (2026-09-24, P-1): `p.key` is a
+                    // caller-chosen object path (bound instance or a foreign
+                    // `set-at` target).
+                    let key_esc = crate::egress::escape_field(&p.key);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
-                        p.key
+                        key_esc
                     );
                     return Err(InvokeError::Trap("atomic-invocation reload failed".into()));
                 }
@@ -971,10 +1045,23 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     })
                 {
                     drop(effective);
+                    // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix
+                    // B-2(b)): `p.key` echoes TWICE here (once quoted, once
+                    // inside `e`'s own Display), but `e` can ALSO be
+                    // `check_object_write`'s error, which can carry a
+                    // guest's own foreign `setAt` property name -- neither
+                    // of those is `p.key`, so a targeted replace of only
+                    // `p.key` can never scrub them. Escape the WHOLE
+                    // rendered `e` once instead (`escape_for_audit`) -- a
+                    // NEW, local copy for THIS printed line only; the error
+                    // VALUE itself is untouched, so its `Display` still
+                    // reaches a live HTTP 403 `detail` byte-identically.
+                    let key_esc = crate::egress::escape_field(&p.key);
+                    let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
-                        p.key
+                        key_esc
                     );
                     return Err(InvokeError::Trap("atomic-invocation write inadmissible".into()));
                 }
@@ -986,10 +1073,12 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
                 }
                 if let Err(e) = data::check_object_size(&merged) {
+                    // ADR-0100 ruling 9 (2026-09-24, P-1): `p.key`.
+                    let key_esc = crate::egress::escape_field(&p.key);
                     tracing::warn!(
                         target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
-                        p.key
+                        key_esc
                     );
                     return Err(InvokeError::Trap("atomic-invocation over size caps".into()));
                 }

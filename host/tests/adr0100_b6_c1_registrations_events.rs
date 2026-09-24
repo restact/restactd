@@ -1099,7 +1099,10 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         fragment: "[{} {}] not fired: registrant '{}' over quota",
         level: "warn",
         target: "TARGET_REGISTRATIONS",
-        args: "rec.kind, rec.id, rec.owner",
+        // ADR-0100 ruling 9 (2026-09-24, P-1): `rec.owner` is a registrant-
+        // chosen principal label -- now escaped inline at the call site
+        // (`escape_field`), same shape as `fire_hook`'s over-quota warn.
+        args: "rec.kind, rec.id, crate::egress::escape_field(&rec.owner)",
     },
     site_pin::SitePin {
         file: "src/registrations.rs",
@@ -1109,7 +1112,12 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         // `InvokeError`'s Display) — targets the guest-text literal,
         // minted as `TARGET_GUEST_REGISTRATIONS` (8bd15bb).
         target: "restact.guest.registrations",
-        args: "rec.kind, rec.id, rec.target",
+        // ADR-0100 ruling 9 (2026-09-24, P-1/ruling 6): `rec.target` is now
+        // escaped once into the local `target` binding (`escape_field`);
+        // `e` is shadowed in place to its `escape_for_audit`'d form (the
+        // guest-error-text residual fix) -- same local name, so the `{e}`
+        // fragment text is unchanged.
+        args: "rec.kind, rec.id, target",
     },
     site_pin::SitePin {
         file: "src/registrations.rs",

@@ -52,6 +52,13 @@ jobs:
           python-version: '3.x'
       - name: clippy (workspace, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The `openbao` feature has its own lint surface (secrets_openbao.rs); the
+      # default workspace clippy above does NOT compile it (ADR-0087 D2, review-
+      # B6-c7b.md m-7). It needs no external service (unlike `postgres`, gated
+      # in its own job with a Docker sidecar), so a plain clippy step here is
+      # cheapest.
+      - name: clippy (--features openbao, warnings are errors)
+        run: cargo clippy -p restact-host --features openbao --all-targets -- -D warnings
       # restact-sdk examples (ADR-0036) build with PLAIN cargo (no cargo-component),
       # so build them here — before the workspace tests — so the SDK integration
       # tests (restact_sdk_*) run for real instead of skipping on a missing artifact.
@@ -166,6 +173,16 @@ jobs:
       # its own ephemeral port; serial keeps this shared-runner box quiet.
       - name: ADR-0100 stage A guest-log/access-log (JS, process-level stderr) — required
         run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0100_guestlog_accesslog -- --test-threads=1
+      # ADR-0100 B.6 cluster 7b close-out (review-B6-c7b.md m-7): both files
+      # spawn the real binary and need the js-runner artifact built above,
+      # same reason as the guest-log/access-log step — lint-test's `cargo
+      # test --workspace` runs before any runner build, so 14 of
+      # final_sites's 32 tests (the rule-8 sentinel twins, both worker pins)
+      # and secrets_bootstrap's JS-path tests silently SKIP there.
+      # `--test-threads=4`: each test spawns its own host on its own
+      # ephemeral port.
+      - name: ADR-0100 B.6 cluster 7b close-out (JS, process-level stderr) — required
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0100_b6_c7b_final_sites --test adr0100_b6_c7a_secrets_bootstrap -- --test-threads=4
       # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
       # monty git dep), so a broken pin fails here with a clear message.
       - name: Build Python runner (TCB) — required

@@ -1546,11 +1546,21 @@ fn audit(
 /// where nothing follows to be shadowed. A field that precedes another
 /// field in a space-delimited `key=value …` grammar needs the stricter
 /// [`escape_field`] below instead (fix round 2, review B4 / ruling R8),
-/// which also closes the space and `=`-shadowing vector; do not widen this
-/// function to do that — [`escape_field`] iterates `char`s so multibyte
-/// UTF-8 survives its `Owned` path, and this function's byte loop does NOT
-/// (`b as char` on a continuation byte mangles it), so the two are not
-/// interchangeable on non-ASCII input either.
+/// which also closes the space and `=`-shadowing vector.
+///
+/// review-B6-c7b-sec.md m-6 (2026-09-24): a C1 control (U+0080-U+009F, e.g.
+/// U+0085 NEL) is invisible to an ASCII-only `is_ascii_control` check and is
+/// itself a line terminator to a Unicode-aware line-oriented reader, so it
+/// is escaped here too, on the same `\xNN` footing as a C0 control or DEL.
+/// Iterates `chars()`, not bytes — a byte loop's `b as char` on a multibyte
+/// UTF-8 continuation byte treats it as its own standalone (wrong) codepoint
+/// the instant ANY control byte forces the `Owned` path, corrupting every
+/// non-ASCII character in the whole string, not just the control byte —
+/// exactly the class of guest error this function exists to make safe (a
+/// thrown message in any language other than English, mixed with a raw
+/// newline from its own stack trace). This now matches [`escape_field`]'s
+/// char-based approach; the two remain otherwise distinct (this function
+/// still passes a literal space, tab and backslash through unchanged).
 ///
 /// Callers today: [`audit_line`] below (the original caller — `connector`,
 /// `method`, `path_and_query`, none of them followed by another field this
@@ -1563,18 +1573,48 @@ fn audit(
 /// `guest_log.rs`, and the env value `guest_log.rs`'s `parse_u64_warn`
 /// interpolates) moved to [`escape_field`] in fix round 2.
 pub(crate) fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.bytes().all(|b| !b.is_ascii_control() || b == b'\t') {
+    fn needs_escape(c: char) -> bool {
+        (c.is_ascii() && c.is_ascii_control() && c != '\t')
+            || ('\u{80}'..='\u{9f}').contains(&c)
+            || c == LINE_SEPARATOR
+            || c == PARAGRAPH_SEPARATOR
+    }
+    if !s.chars().any(needs_escape) {
         return std::borrow::Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_control() && b != b'\t' {
-            out.push_str(&format!("\\x{b:02x}"));
+    for c in s.chars() {
+        if needs_escape(c) {
+            push_hex_escape(&mut out, c);
         } else {
-            out.push(b as char);
+            out.push(c);
         }
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// review-B6-c7b-sec.md n-5 item 2, orchestrator addendum (2026-09-24):
+/// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are treated as line
+/// breaks by a Unicode-aware line-oriented reader (unlike a byte-oriented
+/// one, which stops only at `\n`/`\r`) -- [`escape_for_audit`] and
+/// [`escape_field`] both close this vector now, alongside their existing
+/// control-byte (and, for `escape_for_audit`, C1) coverage.
+const LINE_SEPARATOR: char = '\u{2028}';
+const PARAGRAPH_SEPARATOR: char = '\u{2029}';
+
+/// Shared by [`escape_for_audit`] and [`escape_field`]: renders `c` as
+/// `\xNN` when it fits a byte (every C0/C1 control, DEL, space, backslash —
+/// everything either escaper's own `needs_escape` admits below `u+0100`),
+/// or as `\u{XXXX}` (the four-hex-digit Rust-char-literal spelling,
+/// unambiguous against `\x`'s fixed two digits) for a wider code point —
+/// today, only [`LINE_SEPARATOR`]/[`PARAGRAPH_SEPARATOR`].
+fn push_hex_escape(out: &mut String, c: char) {
+    let cp = c as u32;
+    if cp <= 0xff {
+        out.push_str(&format!("\\x{cp:02x}"));
+    } else {
+        out.push_str(&format!("\\u{{{cp:04x}}}"));
+    }
 }
 
 /// Fix round 2, R8 (review B4): the stricter sibling of [`escape_for_audit`]
@@ -1588,15 +1628,22 @@ pub(crate) fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
 /// function escapes every ASCII control byte (0x00-0x1F, 0x7F) —
 /// INCLUDING TAB, unlike `escape_for_audit` — plus the space (0x20) and the
 /// backslash (0x5C, so a value can never forge a literal `\xNN` escape
-/// sequence of its own) as `\xNN`; every other character, INCLUDING
-/// multibyte UTF-8, passes through unchanged. Iterates `chars()`, not
-/// bytes — unlike `escape_for_audit`'s byte loop, which mangles multibyte
-/// text once it takes its `Owned` path; do not copy that bug here. The
-/// result: a value that used this escaper contains no space, tab,
-/// backslash or control byte, so it is exactly ONE token, and a parser may
-/// split a line on single ASCII spaces and read each field at its FIRST
-/// occurrence — true now, not merely "unsplittable" (ADR-0100 D10's
-/// superseded wording).
+/// sequence of its own), the FULL C1 range (U+0080-U+009F, matching
+/// `escape_for_audit` — review-B6-c7b-sec.md Round 2 nit, 2026-09-24: CSI
+/// (U+009B) and OSC (U+009D) are live terminal-control-injection vectors
+/// on a terminal, not merely line-forgery on a line-oriented reader, so
+/// the whole range is covered, not only U+0085 NEL), and U+2028/U+2029
+/// (review-B6-c7b-sec.md n-5 item 2, orchestrator addendum 2026-09-24: each
+/// is a line break to a Unicode-aware line-oriented reader, not just a
+/// byte-oriented one) — ordinary multibyte UTF-8 outside those ranges
+/// (e.g. an accented letter) still passes through unchanged. Iterates
+/// `chars()`, not bytes, so it survives non-ASCII input intact (the same
+/// char-based approach `escape_for_audit` also uses since its own m-6
+/// fix). The result: a value that used this escaper contains no space,
+/// tab, backslash, control byte, or Unicode line-break character, so it
+/// is exactly ONE token, and a parser may split a line on single ASCII
+/// spaces and read each field at its FIRST occurrence — true now, not
+/// merely "unsplittable" (ADR-0100 D10's superseded wording).
 ///
 /// Applied at: `access_log`'s `path=`/`subject=` (`lib.rs`, the one place
 /// every `access ` line is built — every call site inherits it), the guest
@@ -1607,10 +1654,12 @@ pub(crate) fn escape_for_audit(s: &str) -> std::borrow::Cow<'_, str> {
 /// into its `warning:` line.
 pub(crate) fn escape_field(s: &str) -> std::borrow::Cow<'_, str> {
     fn needs_escape(c: char) -> bool {
-        c.is_ascii() && {
+        (c.is_ascii() && {
             let b = c as u8;
             b.is_ascii_control() || b == b' ' || b == b'\\'
-        }
+        }) || ('\u{80}'..='\u{9f}').contains(&c)
+            || c == LINE_SEPARATOR
+            || c == PARAGRAPH_SEPARATOR
     }
     if !s.chars().any(needs_escape) {
         return std::borrow::Cow::Borrowed(s);
@@ -1618,7 +1667,7 @@ pub(crate) fn escape_field(s: &str) -> std::borrow::Cow<'_, str> {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if needs_escape(c) {
-            out.push_str(&format!("\\x{:02x}", c as u8));
+            push_hex_escape(&mut out, c);
         } else {
             out.push(c);
         }
@@ -6685,5 +6734,160 @@ mod tests {
             "multibyte UTF-8 (é, ö) survives intact — only the ASCII space is escaped"
         );
         assert_eq!(escape_field("").as_ref(), "", "an empty value stays empty");
+    }
+
+    /// review-B6-c7b-sec.md n-5 item 2, orchestrator addendum (2026-09-24):
+    /// `escape_field`'s `needs_escape` gates every check on `c.is_ascii()`,
+    /// so U+0085 NEL, U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR
+    /// -- each a line break to a Unicode-aware line-oriented reader, even
+    /// though none of them is `\n`/`\r` -- pass through completely raw
+    /// today. Escaped the same way as `escape_for_audit`'s sibling fix:
+    /// `\xNN` for U+0085 (fits a byte), `\u{XXXX}` for U+2028/U+2029
+    /// (above `u8::MAX`). Ordinary non-ASCII (café's é) stays untouched.
+    #[test]
+    fn escape_field_escapes_nel_and_line_and_paragraph_separators() {
+        assert_eq!(escape_field("a\u{0085}b").as_ref(), "a\\x85b", "U+0085 NEL is escaped");
+        assert_eq!(
+            escape_field("a\u{2028}b\u{2029}c").as_ref(),
+            "a\\u{2028}b\\u{2029}c",
+            "U+2028 and U+2029 are escaped"
+        );
+        assert_eq!(
+            escape_field("caf\u{00e9}").as_ref(),
+            "caf\u{00e9}",
+            "ordinary non-ASCII stays byte-identical"
+        );
+    }
+
+    /// review-B6-c7b-sec.md Round 2 nit (2026-09-24): `escape_field`'s
+    /// `needs_escape` special-cases only U+0085 NEL from the C1 range
+    /// (U+0080-U+009F), unlike `escape_for_audit`, which escapes the whole
+    /// range. CSI (U+009B) and OSC (U+009D) are both live terminal-control-
+    /// injection vectors (not merely line-forgery, since a terminal, unlike
+    /// a line-oriented reader, acts on them directly) and pass through raw
+    /// today.
+    #[test]
+    fn escape_field_escapes_the_full_c1_range_matching_escape_for_audit() {
+        for cp in 0x80u32..=0x9f {
+            let c = char::from_u32(cp).expect("valid C1 code point");
+            let input = format!("a{c}b");
+            let escaped = escape_field(&input);
+            assert_eq!(
+                escaped.as_ref(),
+                format!("a\\x{cp:02x}b"),
+                "C1 control U+{cp:04X} must be escaped"
+            );
+        }
+        // CSI (U+009B) and OSC (U+009D) named explicitly, per the ruling.
+        assert_eq!(escape_field("\u{009b}").as_ref(), "\\x9b", "CSI (U+009B) is escaped");
+        assert_eq!(escape_field("\u{009d}").as_ref(), "\\x9d", "OSC (U+009D) is escaped");
+        // Ordinary non-ASCII (outside C0/C1/DEL/line-separators) stays
+        // byte-identical.
+        assert_eq!(
+            escape_field("caf\u{00e9}").as_ref(),
+            "caf\u{00e9}",
+            "ordinary non-ASCII stays byte-identical"
+        );
+    }
+
+    #[test]
+    fn escape_for_audit_is_a_byte_identical_no_op_with_no_control_bytes() {
+        // ADR-0100 ruling 9 (2026-09-24, ruling 6, guest-error-text residual):
+        // the CONTROL for `wasm_exec.rs::fire_hook` and
+        // `registrations.rs::fire` routing a guest invocation error's `{e}`
+        // through `escape_for_audit` — this must be a true no-op (and,
+        // implementation detail, the `Cow::Borrowed` fast path, never an
+        // allocation) on text with no control byte to escape, so the fix
+        // does not mangle the ordinary single-line guest-error case. A space
+        // is deliberately included (unlike `escape_field`, this function
+        // leaves it alone — it is always the LAST field on its line).
+        let single_line = "script-error: Error: ordinary failure, nothing to escape here";
+        let escaped = escape_for_audit(single_line);
+        assert_eq!(
+            escaped.as_ref(),
+            single_line,
+            "escape_for_audit must be byte-identical when there is no control byte"
+        );
+        assert!(
+            matches!(escaped, std::borrow::Cow::Borrowed(_)),
+            "the no-op path must borrow, not allocate a copy"
+        );
+    }
+
+    #[test]
+    fn escape_for_audit_escapes_a_guests_embedded_newline_but_leaves_the_space() {
+        // The positive half of the same control: a guest's own thrown Error
+        // text CAN carry a raw newline (`throw new Error("x\nfatal ...")`,
+        // not merely a multi-line stack trace) — closed to one line, with
+        // the space this function deliberately leaves alone (it is always
+        // the last, free-form field on its line, so nothing follows it to
+        // shadow).
+        assert_eq!(
+            escape_for_audit("x\nfatal c7sforged").as_ref(),
+            "x\\x0afatal c7sforged",
+            "the embedded raw newline is escaped; the space is not"
+        );
+    }
+
+    /// review-B6-c7b-sec.md m-6: the Owned path (`out.push(b as char)` per
+    /// BYTE) treats every non-control BYTE of a multi-byte UTF-8 sequence
+    /// as its own standalone codepoint once ANY control byte forces that
+    /// path -- corrupting every guest error that legitimately mixes a raw
+    /// newline (routine: a JS stack trace) with non-ASCII text (a thrown
+    /// message in any language other than English). The fix iterates
+    /// `chars()`, as `escape_field` already does: non-ASCII passes through
+    /// bit-for-bit, whole.
+    #[test]
+    fn escape_for_audit_leaves_multibyte_utf8_intact_once_a_control_byte_forces_the_owned_path() {
+        let input = "\u{9519}\u{8bef}: échec\nnaïve \u{2713}";
+        let escaped = escape_for_audit(input);
+        assert_eq!(
+            escaped,
+            "\u{9519}\u{8bef}: échec\\x0anaïve \u{2713}",
+            "every non-ASCII character must survive whole, byte for byte; only the \\n is escaped"
+        );
+    }
+
+    /// review-B6-c7b-sec.md m-6: C0 (e.g. `\n`) and DEL are already escaped
+    /// today (via `u8::is_ascii_control`), but a C1 control (U+0080-U+009F,
+    /// e.g. U+0085 NEL) is invisible to that ASCII-only byte check -- a
+    /// string containing ONLY a C1 control and otherwise plain ASCII takes
+    /// the no-op fast path today and returns the raw control byte
+    /// unescaped, which a Unicode-aware line-oriented reader treats as a
+    /// line terminator (the same forging class C0's `\n` exists to close).
+    /// The orchestrator's ruling (m-6) is explicit: C0, DEL AND C1 must all
+    /// be escaped by this function specifically. (Round 1's comment here
+    /// said `escape_field` kept its own narrower ASCII-only definition,
+    /// "routed separately, not fixed in this round" -- Round 2's nit closes
+    /// that gap too; see `escape_field_escapes_the_full_c1_range_matching_
+    /// escape_for_audit` below.)
+    #[test]
+    fn escape_for_audit_escapes_a_c1_control_not_just_c0_and_del() {
+        let input = "a\u{0085}b caf\u{00e9}\u{007f}c";
+        let escaped = escape_for_audit(input);
+        assert_eq!(
+            escaped,
+            "a\\x85b caf\u{00e9}\\x7fc",
+            "the C1 control (\\x85) and DEL (\\x7f) are both escaped; café's é is untouched"
+        );
+    }
+
+    /// review-B6-c7b-sec.md n-5 item 2, orchestrator addendum (2026-09-24):
+    /// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are treated as
+    /// line breaks by a Unicode-aware line splitter (unlike a byte-oriented
+    /// reader, which only stops at `\n`/`\r`) -- a value carrying one of
+    /// these can still forge a line for such a reader even after `\n`
+    /// itself is closed. Both are above `u8::MAX`, so they need a WIDER
+    /// escape than this function's existing `\xNN` (byte) form; escaped as
+    /// `\u{XXXX}`, the four-hex-digit Rust-char-literal spelling, distinct
+    /// from `\x` so the two forms can never be confused.
+    #[test]
+    fn escape_for_audit_escapes_line_and_paragraph_separators() {
+        let input = "a\u{2028}b\u{2029}caf\u{00e9}c";
+        let escaped = escape_for_audit(input);
+        assert_eq!(
+            escaped, "a\\u{2028}b\\u{2029}caf\u{00e9}c",
+            "U+2028 and U+2029 are escaped; café's é is untouched"
+        );
     }
 }

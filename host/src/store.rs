@@ -1551,7 +1551,32 @@ impl Store for FsStore {
             // Propagate a parse failure rather than defaulting to an empty map: a
             // corrupt/truncated state file is an error, not "no data" — masking
             // it lets the next write truncate the object (review H2).
-            Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other),
+            //
+            // ADR-0100 ruling 9 (2026-09-24, F-2, S-1 shape): a `Category::Data`
+            // error (`invalid type`/`invalid value`/`missing field`) Displays the
+            // offending JSON content VERBATIM -- a hand-corrupted (or, on a
+            // rolling-upgrade schema drift, legitimately mismatched) state file
+            // would otherwise quote the STORED value's own bytes into this fn's
+            // `io::Error`, which reaches every caller: `data.rs`'s query/listing
+            // `store_error` line, `wasm_exec.rs`'s two `reload failed`/`DISCARDED`
+            // lines, and (via those) an HTTP response. Substitute a
+            // position-only message here, mirroring `secrets.rs`'s
+            // `FileSecretsBackend::read_map`; `Category::Syntax`/`Category::Eof`
+            // never quote input (`"EOF while parsing a value at line 1 column
+            // 0"`, `"expected value"`, ...), so those keep `serde_json`'s own
+            // `Display` unchanged -- every existing byte pin for an
+            // empty/malformed-syntax state file stays byte-identical.
+            Ok(data) => serde_json::from_slice(&data).map_err(|e| {
+                if e.classify() == serde_json::error::Category::Data {
+                    io::Error::other(format!(
+                        "invalid stored-object record at line {} column {}",
+                        e.line(),
+                        e.column()
+                    ))
+                } else {
+                    io::Error::other(e)
+                }
+            }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
             Err(e) => Err(e),
         }

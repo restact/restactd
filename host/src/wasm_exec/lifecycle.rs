@@ -93,7 +93,10 @@ impl WasmtimeExecutor {
         let engine = match Engine::new(&config) {
             Ok(e) => e,
             Err(e) => {
-                eprintln!("warning: pooling allocator unavailable ({e}); using on-demand");
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WASM,
+                    "warning: pooling allocator unavailable ({e}); using on-demand"
+                );
                 config.allocation_strategy(InstanceAllocationStrategy::OnDemand);
                 Engine::new(&config)?
             }
@@ -202,14 +205,21 @@ impl WasmtimeExecutor {
         let recs = match self.store.deployments() {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("warning: could not read deployments from store: {e}");
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WASM,
+                    "warning: could not read deployments from store: {e}"
+                );
                 return;
             }
         };
         let loaded = recs.iter().filter(|rec| self.index_one(rec)).count();
         if loaded > 0 {
-            // stderr, not stdout: a `--worker` process writes only its response to stdout.
-            eprintln!("restored {loaded} verb(s) from {}", self.store.label());
+            // A `tracing` event on stderr (conditional on `RESTACT_LOG`), never
+            // stdout: a `--worker` process writes only its response to stdout.
+            tracing::info!(
+                target: crate::telemetry::facade::TARGET_WASM,
+                "restored {loaded} verb(s) from {}", self.store.label()
+            );
         }
     }
 
@@ -227,7 +237,15 @@ impl WasmtimeExecutor {
         let rec = match self.store.deployment(route) {
             Ok(rec) => rec,
             Err(e) => {
-                eprintln!("warning: registry reload of '{route}' failed to read store: {e}");
+                // ADR-0100 ruling 9 (2026-09-24, P-1, m-2/review-B6-c7b.md):
+                // `route` is a PEER's `pg_notify` payload -- a deployer's own
+                // route, verbatim (`pg/events.rs`'s listener), so it carries
+                // the same forgery risk F-1 proved for the durable record.
+                let route = crate::egress::escape_field(route);
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                    "warning: registry reload of '{route}' failed to read store: {e}"
+                );
                 return;
             }
         };
@@ -253,7 +271,10 @@ impl WasmtimeExecutor {
         let recs = match self.store.deployments() {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("warning: registry reconcile failed to read store: {e}");
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_WASM,
+                    "warning: registry reconcile failed to read store: {e}"
+                );
                 return;
             }
         };
@@ -276,20 +297,33 @@ impl WasmtimeExecutor {
     /// the cross-node reload paths, so they can't drift (review M-B). Returns whether a
     /// verb was indexed (for the startup count).
     fn index_one(&self, rec: &DeploymentRecord) -> bool {
+        // ADR-0100 ruling 9 (2026-09-24, P-1/F-1): `rec.route` is the
+        // DEPLOYER's own route (F-1 proved a `%0A`-bearing one deploys with
+        // 201) -- escaped once for all three rehydration warnings below.
+        let route_esc = crate::egress::escape_field(&rec.route);
         let indexed = match self.store.get_blob(&rec.sha256) {
             Ok(Some(bytes)) => match self.index_record(rec, &bytes) {
                 Ok(()) => true,
                 Err(e) => {
-                    eprintln!("warning: skip '{}': {e:?}", rec.route);
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: skip '{}': {e:?}", route_esc
+                    );
                     false
                 }
             },
             Ok(None) => {
-                eprintln!("warning: blob {} missing for '{}'", rec.sha256, rec.route);
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                    "warning: blob {} missing for '{}'", rec.sha256, route_esc
+                );
                 false
             }
             Err(e) => {
-                eprintln!("warning: blob read failed for '{}': {e}", rec.route);
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                    "warning: blob read failed for '{}': {e}", route_esc
+                );
                 false
             }
         };
