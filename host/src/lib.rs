@@ -2068,29 +2068,39 @@ fn build_oidc_config() -> Option<oidc::OidcConfig> {
 /// Whether a JWKS URL is acceptable: `https://` always, or plaintext `http://`
 /// only for explicit loopback (so the dev/test harness can serve JWKS locally
 /// without TLS). A remote plaintext URL is refused — the JWKS is the trust root.
+///
+/// Decided entirely by `url::Url::parse` — the SAME parser `ureq` (the crate
+/// that actually fetches the JWKS) uses internally; `cargo tree -i url` resolves
+/// both `restact-host` and `ureq` to one `url` version in the dependency graph.
+/// A hand-written string scan previously did this job and disagreed with
+/// `url::Url::parse` on what a URL's *authority* is whenever the input carried
+/// a `#` fragment, a `?` query, or a literal `\` before an `@`-delimited tail
+/// — each of those ends the authority under RFC 3986 / the WHATWG URL spec
+/// (which `url`/ureq follow), but the hand scan's `/`-only split read past them
+/// and found the smuggled loopback literal placed after the delimiter. That let
+/// e.g. `http://evil.invalid#@127.0.0.1/` pass as loopback-secure while ureq
+/// actually dialed `evil.invalid` in the clear — a JWKS MITM. Parsing with the
+/// real parser closes that class by construction: there is no second,
+/// independent notion of "the host" left to disagree with the one that gets
+/// dialed.
 fn jwks_url_is_secure(url: &str) -> bool {
-    // URL schemes are case-insensitive (RFC 3986); lowercasing also normalizes the
-    // host for the loopback literal comparison (host names are case-insensitive).
-    // Only scheme + host drive the decision, so lowercasing the whole string is
-    // safe here.
-    let url = url.to_ascii_lowercase();
-    if url.starts_with("https://") {
-        return true;
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false; // unparseable → refused (fail-closed)
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => match parsed.host() {
+            // `url` already normalizes a domain host to lowercase ASCII, so a
+            // literal string comparison is case-insensitive by construction.
+            // A trailing-dot FQDN (`localhost.`) is a DIFFERENT domain string
+            // and is refused here, not inferred as an alias via DNS.
+            Some(url::Host::Domain(d)) => d == "localhost",
+            Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+            Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+            None => false,
+        },
+        _ => false, // any other scheme (or none) → refused
     }
-    if let Some(rest) = url.strip_prefix("http://") {
-        // Authority is up to the first '/'. Strip any userinfo first — the host is
-        // after the LAST '@' (`user@host`) — so a `localhost@evil.com` or
-        // `[::1]@evil.com` smuggle resolves to the real remote host and is refused
-        // (fail-closed). Then drop any `:port`, handling the bracketed IPv6 form.
-        let authority = rest.split('/').next().unwrap_or("");
-        let hostport = authority.rsplit('@').next().unwrap_or("");
-        let host = match hostport.strip_prefix('[') {
-            Some(v6) => v6.split(']').next().unwrap_or(""), // IPv6: up to ']'
-            None => hostport.split(':').next().unwrap_or(""), // host[:port]
-        };
-        return matches!(host, "127.0.0.1" | "localhost" | "::1");
-    }
-    false
 }
 
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (container stop /

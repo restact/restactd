@@ -9299,6 +9299,47 @@ fn oidc_jwks_url_scheme_gate_no_change_cases() {
     assert!(!ok("not a url at all")); // unparseable → refused
 }
 
+/// F1: verdicts that FLIP from the old hand-scan (refused) to the ruled
+/// `url::Url::parse`-based fix (accepted). The `url` crate normalizes each of
+/// these alternate loopback encodings to a genuine loopback `Ipv4`/`Ipv6`
+/// host — confirmed directly against `url::Url::parse` in a scratch binary —
+/// so the fetcher (ureq, via the same `url` crate) really does dial loopback
+/// for all three. This is an intentional, safe widening (refuse → accept is
+/// the safe direction; a MITM needs the accept → refuse direction, which does
+/// not happen here), not a regression: none of these could ever resolve to a
+/// remote host.
+#[test]
+fn oidc_jwks_url_scheme_gate_safe_widening_flips() {
+    use crate::jwks_url_is_secure as ok;
+
+    // Hex-octet-dotted IPv4 (`0x7f` = 127, shorthand `.1` = `.0.0.1`): url
+    // normalizes to `Ipv4(127.0.0.1)`. Old hand-scan: false (not a literal
+    // "127.0.0.1"/"localhost"/"::1" string) → refused. New: true.
+    assert!(ok("http://0x7f.1/jwks"));
+    // Shorthand dotted-quad IPv4 (`127.1` = `127.0.0.1`): url normalizes to
+    // `Ipv4(127.0.0.1)`. Old: false → refused. New: true.
+    assert!(ok("http://127.1/jwks"));
+    // Full (unabbreviated) IPv6 loopback: url normalizes to `Ipv6(::1)`. Old:
+    // false (hand-scan only matched the literal string "::1") → refused.
+    // New: true.
+    assert!(ok("http://[0:0:0:0:0:0:0:1]/jwks"));
+}
+
+/// F1: a trailing-dot FQDN (`localhost.`) is a DIFFERENT domain string from
+/// `localhost` under `url::Url::parse` (`Domain("localhost.")`, not
+/// `Domain("localhost")`) — so the ruled fix's literal-string comparison
+/// refuses it, same verdict as the old hand-scan (which also never matched
+/// "localhost." against its "localhost" literal). Not a flip: many resolvers
+/// treat a trailing dot as an alias for the same name, but this decision is
+/// made from the parsed host string alone, never DNS, so no inference is
+/// drawn from that alias — fail-closed on the literal mismatch.
+#[test]
+fn oidc_jwks_url_scheme_gate_trailing_dot_localhost_refused() {
+    use crate::jwks_url_is_secure as ok;
+
+    assert!(!ok("http://localhost./jwks"));
+}
+
 // =========================================================================
 // OPTIONS on verbs + repo-doc fallback
 // =========================================================================

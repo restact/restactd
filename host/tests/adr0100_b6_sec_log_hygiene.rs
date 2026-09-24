@@ -2152,26 +2152,42 @@ fn sec_b1_oidc_banner_jwks_url_user_only_userinfo_never_reaches_stdout() {
 /// building a lenient hand-scan fallback instead. `url::Url::parse` rejects
 /// a raw, unencoded `#` inside the userinfo outright (`InvalidPort`, since
 /// the authority is cut at the byte before it).
+///
+/// RE-TARGETED for F1 (ADR-0100 observability program, 2026-09-24):
+/// `jwks_url_is_secure` now decides via `url::Url::parse` itself (the
+/// hand-rolled string scan it replaced only ever checked the `https://`
+/// prefix, so ANY string starting with it -- however malformed after that
+/// -- was accepted as "secure"). This URL fails `url::Url::parse` outright
+/// (the same `InvalidPort` this test's own doc comment already names), so
+/// `jwks_url_is_secure` now correctly refuses it at BOOT instead of
+/// accepting a URL that could never actually be dialed -- OIDC never
+/// enables, so the success banner this test used to key on is never
+/// printed at all. The security property this test exists to pin (the
+/// secret userinfo never reaches ANY output, redacted to the fixed
+/// `<unparseable url>` placeholder) is unchanged and, if anything, is now
+/// enforced earlier and more strongly (no live JWKS-fetch path even
+/// exists for this input); only the codepath moved, from the success
+/// banner (`oidc_boot_stdout`/`OIDC_BANNER`) to the boot refusal
+/// (`insecure_jwks_boot`/`INSECURE_JWKS_ERROR`) already covered by
+/// `sec_m2_insecure_jwks_url_boot_error_never_carries_a_scheme_less_urls_userinfo`.
 #[test]
 fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_hash_in_the_userinfo() {
-    let stdout = oidc_boot_stdout(
-        "https://issuer.c7s.example",
-        "https://u:SENTINEL#PW@jwks.c7s.example/keys/jwks",
-    );
-    let line = assert_absent_with_presence(&stdout, "SENTINEL", OIDC_BANNER, false);
+    let stderr = insecure_jwks_boot("https://u:SENTINEL#PW@jwks.c7s.example/keys/jwks", false);
+    let line = assert_absent_with_presence(&stderr, "SENTINEL", INSECURE_JWKS_ERROR, false);
     assert!(
         line.contains("<unparseable url>"),
         "an unparseable JWKS URL must print the fixed placeholder, never any of the input: {line:?}"
     );
 }
 
+/// RE-TARGETED for F1, same mechanism as the `#`-in-userinfo test above:
+/// `url::Url::parse` fails this URL outright, so `jwks_url_is_secure`
+/// refuses it at boot (never reaching the success banner) instead of the
+/// old hand-scan's blind `https://`-prefix accept.
 #[test]
 fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_question_mark_in_the_userinfo() {
-    let stdout = oidc_boot_stdout(
-        "https://issuer.c7s.example",
-        "https://u:SENTINEL?PW@jwks.c7s.example/keys/jwks",
-    );
-    let line = assert_absent_with_presence(&stdout, "SENTINEL", OIDC_BANNER, false);
+    let stderr = insecure_jwks_boot("https://u:SENTINEL?PW@jwks.c7s.example/keys/jwks", false);
+    let line = assert_absent_with_presence(&stderr, "SENTINEL", INSECURE_JWKS_ERROR, false);
     assert!(
         line.contains("<unparseable url>"),
         "an unparseable JWKS URL must print the fixed placeholder, never any of the input: {line:?}"
@@ -2180,13 +2196,14 @@ fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_question_mark_in_the_userinfo
 
 /// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the stdout banner
 /// surface for an unencoded slash inside the password (`InvalidPort`).
+/// RE-TARGETED for F1, same mechanism as the two tests above: this URL
+/// also fails `url::Url::parse` outright, so `jwks_url_is_secure` now
+/// refuses it at boot rather than accepting it on the old hand-scan's
+/// blind `https://`-prefix match.
 #[test]
 fn sec_r2b1_oidc_banner_never_carries_an_unencoded_slash_in_the_password() {
-    let stdout = oidc_boot_stdout(
-        "https://issuer.c7s.example",
-        "https://u:SENT/PW@host.example/jwks",
-    );
-    let line = assert_absent_with_presence(&stdout, "SENT", OIDC_BANNER, false);
+    let stderr = insecure_jwks_boot("https://u:SENT/PW@host.example/jwks", false);
+    let line = assert_absent_with_presence(&stderr, "SENT", INSECURE_JWKS_ERROR, false);
     assert!(
         line.contains("<unparseable url>"),
         "an unparseable JWKS URL must print the fixed placeholder, never any of the input: {line:?}"
