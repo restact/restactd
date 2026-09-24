@@ -6686,4 +6686,43 @@ mod tests {
         );
         assert_eq!(escape_field("").as_ref(), "", "an empty value stays empty");
     }
+
+    #[test]
+    fn escape_for_audit_is_a_byte_identical_no_op_with_no_control_bytes() {
+        // ADR-0100 ruling 9 (2026-09-24, ruling 6, guest-error-text residual):
+        // the CONTROL for `wasm_exec.rs::fire_hook` and
+        // `registrations.rs::fire` routing a guest invocation error's `{e}`
+        // through `escape_for_audit` — this must be a true no-op (and,
+        // implementation detail, the `Cow::Borrowed` fast path, never an
+        // allocation) on text with no control byte to escape, so the fix
+        // does not mangle the ordinary single-line guest-error case. A space
+        // is deliberately included (unlike `escape_field`, this function
+        // leaves it alone — it is always the LAST field on its line).
+        let single_line = "script-error: Error: ordinary failure, nothing to escape here";
+        let escaped = escape_for_audit(single_line);
+        assert_eq!(
+            escaped.as_ref(),
+            single_line,
+            "escape_for_audit must be byte-identical when there is no control byte"
+        );
+        assert!(
+            matches!(escaped, std::borrow::Cow::Borrowed(_)),
+            "the no-op path must borrow, not allocate a copy"
+        );
+    }
+
+    #[test]
+    fn escape_for_audit_escapes_a_guests_embedded_newline_but_leaves_the_space() {
+        // The positive half of the same control: a guest's own thrown Error
+        // text CAN carry a raw newline (`throw new Error("x\nfatal ...")`,
+        // not merely a multi-line stack trace) — closed to one line, with
+        // the space this function deliberately leaves alone (it is always
+        // the last, free-form field on its line, so nothing follows it to
+        // shadow).
+        assert_eq!(
+            escape_for_audit("x\nfatal c7sforged").as_ref(),
+            "x\\x0afatal c7sforged",
+            "the embedded raw newline is escaped; the space is not"
+        );
+    }
 }

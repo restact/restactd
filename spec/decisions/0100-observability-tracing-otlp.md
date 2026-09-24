@@ -1135,6 +1135,44 @@ tokenizer (Python's `str.split()`, JS's `/\s+/`, Rust's `split_whitespace`) can 
 one of those; a parser must split on the single ASCII space specifically, as this residual already
 says, not on "whitespace" generally.
 
+**Amendment (2026-09-24, B.6 cluster 7b security round, ruling 9).** D10's "escape first" mechanism
+extends past the access log to every remaining site in the crate that interpolates a caller-,
+guest- or deployer-chosen value into a `tracing` line, plus three adjacent leaks the same review
+found: a boot/error line that logs an operator-configured URL, and a store-layer error that echoes
+stored/deployment content verbatim.
+
+- **P-1 (log-line forgery).** Every driven and undriven cluster-7b site named in
+  `host/tests/adr0100_b6_sec_log_hygiene.rs`'s header inventory now routes its interpolated value
+  through `escape_field` (a value with more fields after it on the line) or `escape_for_audit`
+  (the line's last, free-form field) before the `tracing::` call — the same D10 mechanism, applied
+  crate-wide rather than to the access log alone. This closes a residual D10 itself did not fix: a
+  guest's own thrown error text (`wasm_exec.rs`'s `[hook …] not fired: {e}`, `registrations.rs`'s
+  `firing failed: {e}`) can carry a raw newline directly in the THROWN message, not merely in an
+  already-multi-line stack trace — `escape_for_audit` closes it to one line the same way it closes
+  the access log's `path`/`subject`.
+- **P-3/P-4/B-1 (operator-URL userinfo).** `RESTACT_OIDC_JWKS_URL`, `RESTACT_SECRETS_URL`, and the
+  OIDC success banner's `issuer`/`jwks` fields can carry a `user:password@`/`user@` userinfo an
+  operator embedded for their own reasons; `telemetry::redact_url`/`redact_url_in`
+  (`host/src/telemetry.rs`) strip it before any boot line, error, or OpenBao status message quotes
+  the URL back. A JWK's own key material (`AlgorithmParameters::OctetKey`/`OctetKeyPair`/`Other`)
+  is never `{:?}`-dumped; only the key's kind is named.
+- **F-2/m-1 (stored-content echo).** `FsStore::get_attrs` and `pg/store.rs`'s
+  `deployments()`/`deployment()` mapped a `serde_json` deserialization error through verbatim; a
+  `Category::Data` error Displays the offending scalar from the record itself. Both now map that
+  ONE category to a fixed, position-only message (line/column, never the value) — `Category::
+  Syntax`/`Category::Eof` never quoted input and keep serde's own text. This is the same shape
+  `secrets.rs::read_map`'s `FileSecretsBackend` already used for a corrupt secrets file; the fix
+  generalizes it to the object store and the deployment registry.
+- **P-4 (OpenBao error bodies).** An OpenBao HTTP error response's body (JSON or plain text) is
+  OpenBao/policy-engine-controlled content this host has no business echoing to an arbitrary
+  invoker or to stderr; `map_ureq_err` now reports only the status code plus a short fixed class
+  (`permission denied`, `not found`, `sealed`, `server error`, `request denied`), never the body.
+
+None of this widens D10's own switches or line grammar — `RESTACT_ACCESS_LOG`/
+`RESTACT_ACCESS_LOG_INVOCATIONS` are unaffected. `docs/configuration.md`'s "Log hygiene" note
+(Security section) is the operator-facing summary; the full site inventory and pin list live in
+`host/tests/adr0100_b6_sec_log_hygiene.rs`.
+
 ### D11 — Surfacing a trace id to a user: `Server-Timing: trace`, phase 3, errors only
 
 **Mechanism (phase 3, not this phase).** When telemetry is enabled, the host emits

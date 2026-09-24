@@ -86,14 +86,21 @@
 //! - `registrations.rs:598` -- `rec.owner` (principal label); `:613` --
 //!   `rec.target` (a registrant-chosen route). Need a firing schedule.
 //!
-//! Residual NOT pinned here (needs a ruling -- escaping would change the
-//! bytes of ordinary multi-line guest errors): the GUEST'S OWN `{e}` text on
-//! `wasm_exec.rs:489` (`[hook …] not fired: {e}`) and
-//! `registrations.rs:613` (`firing failed: {e}`) is already multi-line (a
-//! QuickJS stack trace), so a guest `throw new Error("x\nfatal: y")` prints
-//! a line starting `fatal: y`. Same class as review-B6-c7a.md m-5's
-//! `restact.guest.boot` echo. Both ride `restact.guest.*` (JSON mode and
-//! exporters are safe).
+//! **Ruling 6 (2026-09-24) resolved the residual below: FIXED, not merely
+//! recorded.** The GUEST'S OWN `{e}` text on `wasm_exec.rs:489`
+//! (`[hook …] not fired: {e}`) and `registrations.rs:613`
+//! (`firing failed: {e}`) is already multi-line (a QuickJS stack trace), so
+//! a guest `throw new Error("x\nfatal: y")` would print a line starting
+//! `fatal: y` in TEXT mode -- same class as review-B6-c7a.md m-5's
+//! `restact.guest.boot` echo. Both sites now route `e.to_string()` through
+//! `escape_for_audit` (closes the newline vector to one line; leaves spaces
+//! alone, since nothing follows this field) before the log line is built --
+//! `sec_p1_hook_error_message_newline_is_one_escaped_record` and
+//! `sec_p1_schedule_firing_failed_error_message_newline_is_one_escaped_record`
+//! below drive both live, plus the `escape_for_audit_*` unit tests in
+//! `host/src/egress.rs` for the byte-identical-when-ordinary control. Both
+//! ride `restact.guest.*` regardless (JSON mode and exporters were always
+//! safe; TEXT-mode stderr was the open vector this ruling closes).
 //!
 //! ## Pin shape (c7a's m-4 pin: one real record, never two)
 //! A forged payload `x\nfatal c7sforged` is driven through each site, then:
@@ -338,6 +345,35 @@ impl HostProc {
             req = req.set(h, v);
         }
         body_of(req.call())
+    }
+
+    /// `POST /v1/schedules` -- returns `(status, id)`, `id` being the
+    /// `Location` response header's last path segment (the schedule id).
+    /// ADR-0100 ruling 9 (2026-09-24, ruling 6): the schedule-driving
+    /// mechanism from `adr0100_b6_c1_registrations_events.rs`'s
+    /// `HostProc::post_json`, ported here for the guest-error-through-a-
+    /// schedule pin.
+    fn post_schedule(&self, body: &str) -> (u16, Option<String>) {
+        match ureq::post(&format!("{}/v1/schedules", self.base))
+            .set("Content-Type", "application/json")
+            .send_string(body)
+        {
+            Ok(resp) => {
+                let loc = resp
+                    .header("Location")
+                    .and_then(|l| l.rsplit('/').next())
+                    .map(str::to_string);
+                (resp.status(), loc)
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let loc = resp
+                    .header("Location")
+                    .and_then(|l| l.rsplit('/').next())
+                    .map(str::to_string);
+                (code, loc)
+            }
+            Err(e) => panic!("POST /v1/schedules failed to even get a status: {e}"),
+        }
     }
 }
 
@@ -966,6 +1002,12 @@ const THROWING_HOOK: &str = r#"function invoke(i){ throw new Error("hookboom"); 
 /// caller's path plus the hook name. The guest error itself is a
 /// multi-line QuickJS trace (see the header's unpinned residual), so this
 /// pin keys on the record's HEAD line.
+/// ADR-0100 ruling 9 (2026-09-24, ruling 6, guest-error-text residual): the
+/// guest's thrown error text -- a multi-line QuickJS stack trace -- is
+/// escaped to ONE line via `escape_for_audit` (closes the newline vector;
+/// leaves spaces alone, since nothing follows this field), the same
+/// treatment the `[guest …]` audit line already gets. This test now pins the
+/// FULL escaped record (the stack-trace suffix included), not just its head.
 #[test]
 fn sec_p1_hook_not_fired_route_is_one_escaped_record() {
     let Some(runner) = js_runner() else { return };
@@ -976,24 +1018,116 @@ fn sec_p1_hook_not_fired_route_is_one_escaped_record() {
         host.stderr_when(|s| record_seen("[hook things/x")(s) && s.contains("at invoke ("));
     assert_one_escaped_record(
         &stderr,
-        &format!("[hook {FORGED_PATH_ESC}:onCreate] not fired: script-error: Error: hookboom"),
+        &format!(
+            "[hook {FORGED_PATH_ESC}:onCreate] not fired: script-error: Error: hookboom\\x0a    at invoke (eval_script:1:30)\\x0a"
+        ),
         true,
     );
 }
 
+/// The ordinary-route control: an UNFORGED route's guest error text still
+/// gets the SAME escape treatment (the real `\n` stack-trace newline becomes
+/// `\x0a`, so this is now a single stderr line, not the three-line block a
+/// raw guest error would print) -- proving ruling 6's fix applies uniformly,
+/// not only when a forged marker is present.
 #[test]
 fn sec_p1_hook_not_fired_ordinary_route_byte_identical() {
     let Some(runner) = js_runner() else { return };
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:onCreate", THROWING_HOOK), 201);
     assert_eq!(host.put_json("things/plain", r#"{"a":"b"}"#, None), 204);
-    let block = "\n[hook things/plain:onCreate] not fired: script-error: Error: hookboom\n    at invoke (eval_script:1:30)\n";
-    let stderr = host.stderr_when(|s| s.contains(block));
+    let expected = "[hook things/plain:onCreate] not fired: script-error: Error: hookboom\\x0a    at invoke (eval_script:1:30)\\x0a";
+    let stderr = host.stderr_when(|s| has_line(s, expected));
     assert!(
-        stderr.contains(block),
-        "expected the byte-identical block {block:?}; full stderr:\n{stderr}"
+        has_line(&stderr, expected),
+        "expected the byte-identical (now single-line, escaped) record {expected:?}; full stderr:\n{stderr}"
+    );
+    // The unescaped multi-line form must never appear -- the fix is not a
+    // no-op that leaves the raw newline in place alongside an escaped copy.
+    assert!(
+        !stderr.contains("hookboom\n    at invoke"),
+        "the guest's raw multi-line error text must never reach stderr unescaped; full stderr:\n{stderr}"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────
+// Ruling 6 (2026-09-24, guest-error-text residual): a GUEST can put its own
+// raw newline directly in the THROWN error text (not merely in a route/
+// object-path the host echoes) -- e.g. `throw new Error("x\nfatal ...")`.
+// Two independent live pins below drive this through the two production
+// call sites that print a guest-invocation error's `{e}` verbatim: a
+// lifecycle HOOK (`wasm_exec.rs::fire_hook`) and a SCHEDULE firing
+// (`registrations.rs::fire`). Both were RED before the `escape_for_audit`
+// fix (the forged marker would have opened a second, attacker-authored
+// stderr line starting `FORGED_PREFIX`); both are GREEN now.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// A hook whose thrown Error's MESSAGE (not the caller's path) carries the
+/// forged marker behind a raw newline.
+const THROWING_HOOK_FORGED_MESSAGE: &str =
+    r#"function invoke(i){ throw new Error("x\nfatal c7sforged"); }"#;
+
+/// `wasm_exec.rs::fire_hook`'s `"not fired: {e}"` line: the guest's own
+/// thrown Error MESSAGE (not merely its object path) carries a raw newline
+/// plus the forged marker. Before ruling 6's fix this newline would have
+/// opened a second, attacker-authored stderr line starting `FORGED_PREFIX`.
+#[test]
+fn sec_p1_hook_error_message_newline_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
+    assert_eq!(
+        host.deploy_js("c7shookmsg/{id}:onCreate", THROWING_HOOK_FORGED_MESSAGE),
+        201
+    );
+    assert_eq!(host.put_json("c7shookmsg/plain", r#"{"a":"b"}"#, None), 204);
+    let stderr = host.stderr_when(|s| s.contains(MARK));
+    assert_one_escaped_record(
+        &stderr,
+        "[hook c7shookmsg/plain:onCreate] not fired: script-error: Error: x\\x0afatal c7sforged",
+        false,
+    );
+}
+
+/// A schedule target whose thrown Error's MESSAGE carries the forged marker
+/// behind a raw newline. Driven the same way as
+/// `adr0100_b6_c1_registrations_events.rs`'s `b6c1_firing_failed_stderr_
+/// byte_identical` -- `RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1` +
+/// `POST /v1/schedules` -- but this time the target THROWS instead of
+/// mismatching kinds, so `registrations.rs::fire`'s `Ok(Err(e))` arm
+/// carries the guest's own multi-line message.
+#[test]
+fn sec_p1_schedule_firing_failed_error_message_newline_is_one_escaped_record() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
+        ("RESTACT_SCHEDULE_MIN_INTERVAL_SECS", "1"),
+    ]);
+    assert_eq!(
+        host.deploy_js("c7ssched:go", THROWING_HOOK_FORGED_MESSAGE),
+        201
+    );
+    let (status, id) = host.post_schedule(r#"{"target":"c7ssched:go","intervalSeconds":1}"#);
+    assert_eq!(status, 201);
+    let id = id.expect("Location header must carry the schedule id");
+    let stderr = host.stderr_when(|s| s.contains(MARK));
+    assert_one_escaped_record(
+        &stderr,
+        &format!(
+            "[schedule {id} -> c7ssched:go] firing failed: script-error: Error: x\\x0afatal c7sforged"
+        ),
+        false,
+    );
+}
+
+// The ruling-6 CONTROL ("single-line guest error text stays byte-identical")
+// lives as a DIRECT unit test on `escape_for_audit` itself --
+// `escape_for_audit_is_a_byte_identical_no_op_with_no_control_bytes` in
+// `host/src/egress.rs`'s `mod tests` -- not here. `escape_for_audit` is
+// `pub(crate)`, unreachable from this external test binary, and a real guest
+// `Error`'s `Display` always appends `\n<stack>` once quickjs captures one
+// (the `hookboom` precedent above), so no LIVE drive through this harness can
+// produce a stack-free guest error text to assert byte-identity against --
+// only a direct call on the function reached by both fixes above can.
 
 /// `management.rs:663` -- the DEPLOYER's route names an absent object
 /// (`RESTACT_OBJECT_BINDING=auto-create`) and minting it fails.

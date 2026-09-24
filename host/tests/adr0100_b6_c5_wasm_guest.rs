@@ -574,9 +574,15 @@ fn b6c5_json_format_governed_creation_denial_guest_chosen_path_rides_restact_gue
     let stderr = host.stderr_text();
 
     let object_path = format!("things/{guest_id}");
+    // ADR-0100 ruling 9 (2026-09-24, P-1): this site's `object_path` (and its
+    // double-echoed copy inside `check_creation_gate`'s own `Forbidden`
+    // text) is now escaped before the line is built (`escape_field`) --
+    // the guest's raw `\n` becomes the literal four-character `\x0a`, never
+    // a real newline that could start a second, attacker-authored line.
+    let object_path_esc = object_path.replace('\n', "\\x0a");
     let expected_message = format!(
-        "warning: dropped bound object.set create of '{object_path}' (governed-tree admission \
-         denied: forbidden: creating '{object_path}' requires a governing anchor or a '$policy' \
+        "warning: dropped bound object.set create of '{object_path_esc}' (governed-tree admission \
+         denied: forbidden: creating '{object_path_esc}' requires a governing anchor or a '$policy' \
          in the creating write)"
     );
     assert_json_line(&stderr, &expected_message, "restact.guest.wasm", "WARN");
@@ -806,73 +812,88 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1), PROVEN LIVE: `d.object_path` is guest-chosen
-        // on a composed frame (review B6-c5).
+        // on a composed frame (review B6-c5). ADR-0100 ruling 9 (2026-09-24,
+        // P-1): now passed escaped, as `object_path_esc` (`escape_field`);
+        // `e` is shadowed in place to its scrubbed text so the `{e}`
+        // fragment itself is unchanged.
         fragment: "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "d.object_path",
+        args: "object_path_esc",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): `d.object_path` is guest-chosen, same as `:754`.
+        // ADR-0100 ruling 9 (2026-09-24, P-1): `name` is now shadowed to its
+        // escaped form in place (fragment's `{name}` unchanged); `d.object_path`
+        // is passed escaped as `object_path_esc`.
         fragment: "warning: dropped a racing write to final property '{name}' on '{}' (already set)",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "d.object_path",
+        args: "object_path_esc",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): `name` here is UNDECLARED — an arbitrary
         // string a guest passed to `obj.set`, not a path segment; plus the
-        // same guest-chosen `d.object_path`.
+        // same guest-chosen `d.object_path`. ADR-0100 ruling 9 (2026-09-24,
+        // P-1): same shadow/escape treatment as the sibling site above.
         fragment: "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "d.object_path",
+        args: "object_path_esc",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): `d.object_path` is the guest-chosen instance
         // path (unlike the merge closure's deployer-authored `@shared/…`).
+        // ADR-0100 ruling 9 (2026-09-24, P-1): now `object_path_esc`.
         fragment: "warning: object-data persist failed for '{}': {e}",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "d.object_path",
+        args: "object_path_esc",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
-        // Fix round 1 (B-1): same guest-chosen `d.object_path`.
+        // Fix round 1 (B-1): same guest-chosen `d.object_path`. ADR-0100
+        // ruling 9 (2026-09-24, P-1): now `object_path_esc`.
         fragment: "warning: object-data persist skipped for '{}' (reload failed: {e})",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "d.object_path",
+        args: "object_path_esc",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): `p.key` can be a FOREIGN `obj.setAt(path, …)`
-        // target — the guest's own string argument.
+        // target — the guest's own string argument. ADR-0100 ruling 9
+        // (2026-09-24, P-1): now `key_esc` (`escape_field`).
         fragment: "warning: atomic-invocation commit DISCARDED (reload of '{}' failed: {e})",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "p.key",
+        args: "key_esc",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
         // Fix round 1 (B-1): same guest-chosen `p.key`; `{e}` can also
         // carry a guest's own foreign `setAt` property name
         // (`check_object_write`'s `PropertyFinal`/`Forbidden` text).
+        // ADR-0100 ruling 9 (2026-09-24, P-1): `p.key` now `key_esc`; `e`
+        // shadowed in place to its scrubbed text (the same double-echo
+        // pattern as the governed-create-drop site above), so `{e}` itself
+        // is unchanged.
         fragment: "warning: atomic-invocation commit DISCARDED ('{}' became inadmissible under the lock: {e})",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "p.key",
+        args: "key_esc",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",
-        // Fix round 1 (B-1): same guest-chosen `p.key`.
+        // Fix round 1 (B-1): same guest-chosen `p.key`. ADR-0100 ruling 9
+        // (2026-09-24, P-1): now `key_esc`.
         fragment: "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "p.key",
+        args: "key_esc",
     },
     site_pin::SitePin {
         file: "src/wasm_exec.rs",

@@ -198,6 +198,9 @@ impl Coordinator for PgCoordinator {
         if let Err(e) = r {
             // Best-effort: the deployment record is already committed, so peers still
             // converge on their next (re)connect reconcile even if this NOTIFY is lost.
+            // ADR-0100 ruling 9 (2026-09-24, P-1): `route` is the deployer's
+            // own route (same forgery risk as `lifecycle.rs`'s F-1 sites).
+            let route = crate::egress::escape_field(&route);
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE_PG,
                 "warning: deployment NOTIFY for '{route}' failed: {e}"

@@ -258,6 +258,15 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   does not exist until `RESTACT_ADMIN_RESET` names who may trigger it; configuring `public` on an
   exposed host hands every visitor a wipe-the-world button — gate it on a role/subject in any
   multi-tenant deployment.
+- **Log hygiene.** Every caller-, guest- and deployer-chosen value the host interpolates into a
+  log line is escaped before it reaches stderr (`escape_field`/`escape_for_audit`, ADR-0100
+  ruling 9) — a route, object path, principal label, or a guest's own thrown error text can never
+  forge a second stderr line or quote stored/secret content back out. Operator-configured URLs
+  (`RESTACT_OIDC_JWKS_URL`, `RESTACT_SECRETS_URL`) have any `user:password@`/`user@` userinfo
+  stripped before appearing in a boot line, an error, or an OpenBao backend's status message; a
+  JWK's own key material is never logged, named only by kind (`oct`/`OKP`/unrecognized). A
+  corrupted on-disk object or deployment record is reported by position (line/column), never by
+  quoting the record's own content back to whoever triggered the read.
 
 > ⚠️ **Object data plane.** The data plane is **first-writer-owns**: the first writer of an object
 > owns it (`$owner`) and only the owner may write its *undeclared* properties (ADR-0023). But under

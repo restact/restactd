@@ -77,9 +77,9 @@
 //! | `lifecycle.rs:212` `"restored {loaded} verb(s) from {}"` (arg `self.store.label()`) | INFO | `TARGET_WASM` | NO | `{loaded}` a count; `label()` a `&'static str` (`"filesystem (durable)"`, …) -- host. | A success notice ("everything else"). **Worker-reachable -- fires on EVERY worker spawn once a verb exists** (the rule-6 pin below). |
 //! | `lifecycle.rs:230` `"warning: registry reload of '{route}' failed to read store: {e}"` | WARN | `TARGET_GUEST_WASM` | NO | `{route}` is a PEER's `pg_notify` payload = the route a DEPLOYER chose on `POST /v1/modules` -> caller-chosen (rule 8); `{e}` `sqlx` text. | Lost work (the route stays stale). postgres listener only. |
 //! | `lifecycle.rs:256` `"warning: registry reconcile failed to read store: {e}"` | WARN | `TARGET_WASM` | NO | **Corrected 2026-09-24 (ruling 9, m-1, review-B6-c7b.md):** this row previously said "`{e}` `sqlx` text only" -- FALSE, same defect as `:205` above: `pg/store.rs::deployment()` also surfaces a `serde_json` `Category::Data` error that Displayed a deployer-chosen record scalar verbatim. Fixed by the same `pg/store.rs::map_deployment_row_err` mapping. `{e}` is now always `sqlx` text or a fixed position-only/`Category::Syntax`/`Eof` message -- host. | Lost work. postgres listener only. |
-//! | `lifecycle.rs:283` `"warning: skip '{}': {e:?}"` (arg `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen (rule 8); `{e:?}` is `index_record`'s `DeployError` Debug -- the fixed retired-core-module text, or `compile_code`'s wasmtime/`DisallowedImport(name)` text (a component author's own import name, review-B6-c7a.md m-6). | Lost work (verb not indexed). Worker-reachable. |
-//! | `lifecycle.rs:288` `"warning: blob {} missing for '{}'"` (args `rec.sha256, rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.sha256` host-computed hex; `rec.route` deployer-chosen (rule 8). | Lost work. Worker-reachable. |
-//! | `lifecycle.rs:292` `"warning: blob read failed for '{}': {e}"` (arg `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen; `{e}` is `FsStore::get_blob`'s `io::Error` -- the content-address message (two host-computed hexes) or a filesystem error naming the blob's own path. | Lost work. Worker-reachable. |
+//! | `lifecycle.rs:283` `"warning: skip '{}': {e:?}"` (arg `route_esc`, was `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen (rule 8; F-1 fixed 2026-09-24, ruling 9 -- `index_one` now escapes it once, `route_esc`, shared by all three rows here); `{e:?}` is `index_record`'s `DeployError` Debug -- the fixed retired-core-module text, or `compile_code`'s wasmtime/`DisallowedImport(name)` text (a component author's own import name, review-B6-c7a.md m-6). | Lost work (verb not indexed). Worker-reachable. |
+//! | `lifecycle.rs:288` `"warning: blob {} missing for '{}'"` (args `rec.sha256, route_esc`, was `rec.sha256, rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.sha256` host-computed hex; `rec.route` deployer-chosen (rule 8), escaped. | Lost work. Worker-reachable. |
+//! | `lifecycle.rs:292` `"warning: blob read failed for '{}': {e}"` (arg `route_esc`, was `rec.route`) | WARN | `TARGET_GUEST_WASM` | NO | `rec.route` deployer-chosen, escaped; `{e}` is `FsStore::get_blob`'s `io::Error` -- the content-address message (two host-computed hexes) or a filesystem error naming the blob's own path. | Lost work. Worker-reachable. |
 //! | `data.rs:839` `"{} store_error prefix={prefix:?} err={e}"` (arg `crate::telemetry::facade::LOG_QUERY`) | ERROR | `TARGET_GUEST_WASM` | NO | `{prefix:?}` is GUEST-chosen on the verb tier (`obj.query({prefix})`, live-probed with a sentinel below) and `""` on `GET /v1`; Debug-escaped, so no raw newline. `{e}` is the store's query error: `FsStore::get_attrs`'s `serde_json` error over a corrupt per-object state file (finding F-2: a `Category::Data` error quotes stored object content), or `sqlx` text. | The store read FAILED (fail-closed short page); `error` by rule 2, matching cluster 2's `claim_failed fail_closed=true` precedent. **Level is a judgment -- flagged for ruling** (WARN is defensible as "lost work"). Worker-reachable. |
 //! | `data.rs:918` `"{} scan_cap_hit prefix={prefix:?} scanned={scanned} returned={}"` (args `crate::telemetry::facade::LOG_QUERY, out.len()`) | WARN | `TARGET_GUEST_WASM` | NO | `{prefix:?}` guest-chosen (verb tier, live-probed) or `""`; the rest host counts. | Degraded (a short page); **flagged for ruling** (INFO is defensible). Worker-reachable. |
 //! | `native.rs:221` `"restact: NativeCtx::block_on called from an async context; refusing (would panic)"` | ERROR | `TARGET_WASM` | NO | Fully static. | The requested operation did not happen (refused) -- `error` by rule 2; **flagged** (WARN defensible: it degrades to `None` instead of panicking). Worker-reachable (native verbs run in the worker). |
@@ -114,15 +114,23 @@
 //!
 //! ## Findings (pre-existing; recorded, not fixed -- rule 1)
 //!
-//! **F-1 -- a deployer can put a raw newline in a route, and three
+//! **F-1 -- a deployer can put a raw newline in a route, and FOUR
 //! lifecycle lines echo the route unescaped.** Live: `POST
-//! /v1/modules?verb=c7b%0Afatal%20x:go` answers `201`. `:283`/`:288`/`:292`
-//! print `'{route}'` verbatim, so in TEXT mode a blob fault on that verb
-//! prints a second, deployer-authored line (`fatal x:go'`). The guest
-//! target keeps it off any exporter and JSON mode escapes it; the forged
-//! line cannot open `fatal:` because `:` is the verb separator. Same class
-//! as review-B6-c7a.md m-4 (fixed there with `escape_field`); recommend a
-//! ruling or a DEFERRED row.
+//! /v1/modules?verb=c7b%0Afatal%20x:go` answers `201`. `:230`/`:283`/`:288`/`:292`
+//! print `'{route}'` verbatim, so in TEXT mode a blob fault (or a registry
+//! reload, `:230`) on that verb prints a second, deployer-authored line
+//! (`fatal x:go'`). The guest target keeps it off any exporter and JSON mode
+//! escapes it; the forged line cannot open `fatal:` because `:` is the verb
+//! separator. Same class as review-B6-c7a.md m-4 (fixed there with
+//! `escape_field`). **Corrected 2026-09-24 (ruling 9, m-2, review-B6-c7b.md):**
+//! this row originally said "three" and named only `:283`/`:288`/`:292` --
+//! FALSE, it omitted `:230`'s own `'{route}'` interpolation (the SAME
+//! deployer-chosen `pg_notify` payload, on the registry-reload path).
+//! **FIXED**, not merely recorded: all four now route their `route`/`rec.route`
+//! value through `escape_field` (`:230` via a same-name shadow so the
+//! `sec_p1_undriven_sites_route_their_value_through_escape_field` structural
+//! pin's literal-fragment match on `"registry reload of '{route}'"` still
+//! finds it; `:283`/`:288`/`:292` via `index_one`'s `route_esc`).
 //!
 //! **F-2 -- `data.rs:839`'s `{e}` can quote stored object content.**
 //! `FsStore::get_attrs` maps any `serde_json` error verbatim; a
@@ -994,21 +1002,24 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         fragment: "warning: skip '{}': {e:?}",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "rec.route",
+        // ADR-0100 ruling 9 (2026-09-24, P-1/F-1): was `rec.route` -- now the
+        // ESCAPED copy `index_one` computes once at the top of the function
+        // (`escape_field(&rec.route)`), shared by all three sites below.
+        args: "route_esc",
     },
     site_pin::SitePin {
         file: "src/wasm_exec/lifecycle.rs",
         fragment: "warning: blob {} missing for '{}'",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "rec.sha256, rec.route",
+        args: "rec.sha256, route_esc",
     },
     site_pin::SitePin {
         file: "src/wasm_exec/lifecycle.rs",
         fragment: "warning: blob read failed for '{}': {e}",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "rec.route",
+        args: "route_esc",
     },
     // -- wasm_exec/data.rs (2) --
     site_pin::SitePin {

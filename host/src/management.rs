@@ -660,6 +660,11 @@ async fn upload_module_inner(
         .map_err(GateOrDeploy::Deploy)?;
         if let Some(obj) = auto_obj {
             if let Err(e) = exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None) {
+                // ADR-0100 ruling 9 (2026-09-24, P-1): `obj` is the DEPLOYER's
+                // own route's object path (`RESTACT_OBJECT_BINDING=auto-
+                // create`) -- can carry a raw newline (F-1 class), escaped
+                // before this line prints.
+                let obj = crate::egress::escape_field(&obj);
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_MGMT,
                     "warning: auto-create object '{obj}' failed: {e}"
