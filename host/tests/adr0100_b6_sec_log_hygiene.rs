@@ -1594,22 +1594,92 @@ fn escaping_let_binding_in_same_scope(prelude: &str, value: &str) -> Option<Stri
         })
 }
 
-/// True iff `name` occurs in `text` as a whole identifier (not as a
-/// substring of a longer one) -- so a binding `object_path_esc` is never
-/// satisfied by a call that only mentions `object_path` (the shorter,
-/// UNESCAPED source value MUT-J feeds raw).
+/// True iff `name` occurs in `text` as a whole, STANDALONE identifier (not
+/// as a substring of a longer one, and not as a field-access suffix) -- so
+/// a binding `object_path_esc` is never satisfied by a call that only
+/// mentions `object_path` (the shorter, UNESCAPED source value MUT-J feeds
+/// raw), AND a binding `target` is never satisfied by `rec.target` (the
+/// shorter, UNESCAPED raw field access MUT-M feeds instead of the escaped
+/// local variable of the same name -- review-B6-c7b-sec.md R3-m3: a `.` is
+/// not an identifier character, so the OLD boundary check alone treated
+/// `.target` as a standalone match for `target`, and `contains_identifier`
+/// accepted a raw field read as if it were the escaped binding).
 fn contains_identifier(text: &str, name: &str) -> bool {
     fn is_ident_char(c: char) -> bool {
         c.is_alphanumeric() || c == '_'
     }
     text.match_indices(name).any(|(i, _)| {
-        let before_ok = text[..i].chars().next_back().is_none_or(|c| !is_ident_char(c));
+        let before_ok =
+            text[..i].chars().next_back().is_none_or(|c| !is_ident_char(c) && c != '.');
         let after_ok = text[i + name.len()..]
             .chars()
             .next()
             .is_none_or(|c| !is_ident_char(c));
         before_ok && after_ok
     })
+}
+
+/// The part of a `tracing::LEVEL!(…)` call's text AFTER its format-string
+/// literal's closing quote -- i.e. the trailing, comma-separated argument
+/// list. review-B6-c7b-sec.md R3-m3 (second half): every one of these calls
+/// opens with `target: …` (and sometimes other keyword parameters) BEFORE
+/// the format string, so a plain [`contains_identifier`] scan over the
+/// WHOLE call text matches the macro's OWN `target:` keyword itself for
+/// `name == "target"`, independent of whatever the trailing arguments
+/// actually interpolate -- a second, unrelated way MUT-M's `rec.target`
+/// substitution stayed masked (the dot-adjacency fix on `contains_identifier`
+/// alone reaches only the FIRST way). Restricting the search to strictly
+/// after the message literal removes every keyword-parameter false
+/// positive, because a keyword parameter is syntactically ALWAYS emitted
+/// before the format string in every call this crate writes.
+fn args_after_message(call: &str) -> &str {
+    let Some(start) = call.find('"') else { return "" };
+    let bytes = call.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+    &call[i.min(call.len())..]
+}
+
+/// review-B6-c7b-sec.md R3-m3, reproduced synthetically (no real source
+/// file needed) -- MUT-M's exact shape: a `target: …` keyword parameter
+/// BEFORE the format string, and a raw `rec.target` field read AFTER it,
+/// standing in for the escaped local `target` binding the mutation deletes.
+#[test]
+fn r3_m3_mut_m_shape_is_masked_by_a_whole_call_scan_but_caught_by_the_fix() {
+    let call = r#"tracing::error!(
+            target: crate::telemetry::facade::TARGET_GUEST_REGISTRATIONS,
+            "[{} {} -> {}] firing failed: {e}",
+            rec.kind, rec.id, rec.target
+        )"#;
+    let name = "target";
+    assert!(
+        contains_identifier(call, name),
+        "documents the OLD masking mechanism: a whole-call scan matches the macro's own \
+         `target:` keyword, independent of the raw `rec.target` substitution downstream"
+    );
+    let fixed = contains_identifier(args_after_message(call), name) || call.contains(&format!("{{{name}}}"));
+    assert!(!fixed, "the fix must reject this call: `target` is never a standalone argument or a `{{target}}` capture");
+}
+
+/// The fix's two accepted shapes both still work: a bare trailing argument,
+/// and a `{name}` inline capture inside the format string (the shape ten of
+/// the eleven other UNDRIVEN sites use, e.g. `"…'{key}'…"`).
+#[test]
+fn rebound_check_accepts_both_a_bare_trailing_argument_and_a_name_inline_capture() {
+    let bare = "tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, \"posture\", rec.kind, target)";
+    assert!(contains_identifier(args_after_message(bare), "target") || bare.contains("{target}"));
+    let capture = r#"tracing::warn!(target: crate::telemetry::facade::TARGET_WASM, "persist failed for '{key}'")"#;
+    assert!(contains_identifier(args_after_message(capture), "key") || capture.contains("{key}"));
 }
 
 #[test]
@@ -1624,8 +1694,15 @@ fn sec_p1_undriven_sites_route_their_value_through_escape_field() {
         // R2-m1: a rebound `let` only counts if the CALL itself interpolates
         // that let's own escaped binding -- not merely if such a `let`
         // exists somewhere in scope (see `escaping_let_binding_in_same_scope`).
-        let rebound = escaping_let_binding_in_same_scope(&prelude, value)
-            .is_some_and(|name| contains_identifier(&call, &name));
+        // R3-m3: the binding must appear either as a trailing POSITIONAL
+        // argument (searched AFTER the format string only, so a `target: …`
+        // -style keyword parameter before it can never be mistaken for one)
+        // or as a `{name}` INLINE capture inside the format string itself
+        // (`escapes_field`'s own captured-identifier callers, e.g.
+        // `"…'{key}'…"`, never appear in the trailing argument list at all).
+        let rebound = escaping_let_binding_in_same_scope(&prelude, value).is_some_and(|name| {
+            contains_identifier(args_after_message(&call), &name) || call.contains(&format!("{{{name}}}"))
+        });
         if !(in_call || rebound) {
             missing.push(format!(
                 "{file}: {fragment:?} -- `{value}` is interpolated unescaped"
