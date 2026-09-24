@@ -34,9 +34,38 @@ use super::{to_io, PgBackend};
 /// `to_io`'s ordinary `Display` -- this substitution is for `Category::Data`
 /// only, and never touches an actual `sqlx` query-execution error (the
 /// `.map_err(to_io)` calls around the `SELECT`s above are untouched).
+///
+/// Kept as the two `deployments()`/`deployment()` call sites' OWN mapper,
+/// UNCHANGED (R2-m2 keeps its fixed "invalid deployments record" text
+/// exactly as is -- deployments really is the right noun there). See
+/// [`map_stored_row_err`] for the sibling used by every OTHER
+/// `serde_json::from_value` call site in this file.
 fn map_deployment_row_err(e: serde_json::Error) -> io::Error {
     if e.classify() == serde_json::error::Category::Data {
         io::Error::other("invalid deployments record (schema mismatch)")
+    } else {
+        to_io(e)
+    }
+}
+
+/// review-B6-c7b-sec.md Round 2, R2-m2 (2026-09-24): `get_attrs`/the `query`
+/// row mapper (object attrs) and `registrations()` (registration records)
+/// were routed through [`map_deployment_row_err`] too, so a corrupt object-
+/// attrs or registration row was misreported as "invalid deployments
+/// record (schema mismatch)" -- an operator chasing a corrupt attrs row was
+/// told it is a deployments record. This sibling takes the record's own
+/// `kind` (`"object"` or `"registration"`, the caller's choice, one per
+/// call site) and never emits "deployments" text. Same `Category::Data`-
+/// only, position-free substitution as `map_deployment_row_err`; every
+/// other category keeps `to_io`'s ordinary `Display`.
+///
+/// (The filesystem store, `FsStore`, keeps its OWN, unrelated position-only
+/// mapping keyed on line/column -- round 1's "one shared mapper" wording
+/// covering both stores was corrected in the same ruling; `FsStore::get_attrs`
+/// is unaffected by either mapper here.)
+fn map_stored_row_err(e: serde_json::Error, kind: &str) -> io::Error {
+    if e.classify() == serde_json::error::Category::Data {
+        io::Error::other(format!("invalid {kind} record (schema mismatch)"))
     } else {
         to_io(e)
     }
@@ -505,7 +534,7 @@ impl Store for PgStore {
 
 #[cfg(test)]
 mod tests {
-    use super::map_deployment_row_err;
+    use super::{map_deployment_row_err, map_stored_row_err};
 
     /// ADR-0100 ruling 9 (2026-09-24, m-1/review-B6-c7b.md): a `Category::Data`
     /// error never echoes the offending scalar. Exercised directly against the
@@ -537,6 +566,42 @@ mod tests {
         assert_eq!(e.classify(), serde_json::error::Category::Eof);
         let io_err = map_deployment_row_err(e);
         assert!(io_err.to_string().contains("EOF"), "{io_err}");
+    }
+
+    /// review-B6-c7b-sec.md Round 2, R2-m2: an OBJECT-ATTRS row's mapping
+    /// must name the record kind accurately -- never the "deployments" text
+    /// (an operator chasing a corrupt attrs row must not be told it is a
+    /// deployments record).
+    #[test]
+    fn map_deployment_row_err_object_kind_names_the_record_kind_accurately() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Probe {
+            #[allow(dead_code)]
+            n: u64,
+        }
+        let v = serde_json::json!({"n": "SENTINEL-OBJECT-ATTR"});
+        let e = serde_json::from_value::<Probe>(v).expect_err("wrong type must fail to parse");
+        let text = map_stored_row_err(e, "object").to_string();
+        assert!(!text.contains("SENTINEL-OBJECT-ATTR"), "{text:?}");
+        assert!(!text.contains("deployments"), "{text:?}");
+        assert_eq!(text, "invalid object record (schema mismatch)");
+    }
+
+    /// review-B6-c7b-sec.md Round 2, R2-m2: a REGISTRATION row's mapping
+    /// must likewise name its own kind, never "deployments".
+    #[test]
+    fn map_deployment_row_err_registration_kind_names_the_record_kind_accurately() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Probe {
+            #[allow(dead_code)]
+            n: u64,
+        }
+        let v = serde_json::json!({"n": "SENTINEL-REGISTRATION"});
+        let e = serde_json::from_value::<Probe>(v).expect_err("wrong type must fail to parse");
+        let text = map_stored_row_err(e, "registration").to_string();
+        assert!(!text.contains("SENTINEL-REGISTRATION"), "{text:?}");
+        assert!(!text.contains("deployments"), "{text:?}");
+        assert_eq!(text, "invalid registration record (schema mismatch)");
     }
 
     /// B-3/m-5 (review-B6-c7b-sec.md, orchestrator ruling 9): the mapper is
@@ -578,33 +643,36 @@ mod tests {
         }
     }
 
-    /// B-3/m-5: `map_deployment_row_err` is proved safe for every JSON type
-    /// above, but it is USED at only two of the five `serde_json::from_value`
-    /// call sites in this file (`deployments()`/`deployment()`, `:150`/
-    /// `:169`) -- `get_attrs` (`:215`, object attrs), the `query` row mapper
-    /// (`:382`, arbitrary object attrs pages) and the registrations reader
-    /// (`:432`, `RegistrationRecord`: registrant-chosen `target`/`owner`/
-    /// input) still call the naked, echoing `.map_err(to_io)`. No PostgreSQL
-    /// instance exists on this box to drive these live, so this raw-
-    /// source-text structural scan is the bar B-3's fix must clear: every
-    /// `serde_json::from_value` call in this file's PRODUCTION code (the
-    /// `#[cfg(test)] mod tests` block below this line is excluded, since its
-    /// own probe calls are test fixtures, not stored-row sites) must have
-    /// `map_deployment_row_err` somewhere in its own statement -- proving
-    /// each of the three open sites is routed through it (or an eventual
-    /// shared/renamed form covering the same `Category::Data` cases proved
-    /// above). A revert of ANY of the five sites to a naked `to_io` is
-    /// caught the same way (m-5's own named residual: reverting `:150` or
-    /// `:169` must go RED here too, not just leave `map_deployment_row_err`'s
-    /// own direct-call unit tests passing).
-    #[test]
-    fn every_serde_json_from_value_call_site_in_this_file_routes_through_the_shared_mapper() {
+    /// B-3/m-5: `map_deployment_row_err`/`map_stored_row_err` are proved safe
+    /// for every JSON type above, but every `serde_json::from_value` call
+    /// site in this file's PRODUCTION code (the `#[cfg(test)] mod tests`
+    /// block below this line is excluded, since its own probe calls are
+    /// test fixtures, not stored-row sites) must route through ONE of them
+    /// -- proving each open site is mapped, not left on a naked, echoing
+    /// `.map_err(to_io)`. A revert of ANY site to a naked `to_io` is caught
+    /// the same way (m-5's own named residual: reverting a mapped site must
+    /// go RED here too, not just leave the mappers' own direct-call unit
+    /// tests passing).
+    ///
+    /// review-B6-c7b-sec.md Round 2, R2-m3: the round-1 scan matched only
+    /// the literal `serde_json::from_value(` substring, so a turbofish
+    /// spelling -- `serde_json::from_value::<T>(v)` -- has NO `(` directly
+    /// after `from_value` (the generic argument list sits in between) and
+    /// evaded detection entirely (the reviewer's MUT-G: `get_attrs`
+    /// rewritten with a turbofish and a naked `.map_err(to_io)` stayed
+    /// GREEN). The scan now matches the bare `serde_json::from_value`
+    /// identifier and accepts EITHER an immediate `(` or a turbofish
+    /// `::<` after it, with a boundary check so a hypothetical
+    /// `from_valueSomethingElse` (an unrelated identifier merely starting
+    /// the same way) is never mistaken for a call.
+    /// Shared by both structural scans below: the file's own source with the
+    /// `#[cfg(test)] mod tests { ... }` block (this very module) stripped --
+    /// the P-1 undriven-source-scan / c1 `count_production_eprintln`
+    /// precedent for "production code only".
+    fn production_src() -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pg/store.rs");
         let full_src = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        // Strip the `#[cfg(test)] mod tests { ... }` block (this very
-        // module) before scanning -- the P-1 undriven-source-scan / c1
-        // `count_production_eprintln` precedent for "production code only".
         let mut production = String::with_capacity(full_src.len());
         let lines: Vec<&str> = full_src.lines().collect();
         let mut in_test_mod = false;
@@ -624,8 +692,27 @@ mod tests {
             production.push_str(line);
             production.push('\n');
         }
-        let mut unmapped = Vec::new();
-        for (idx, _) in production.match_indices("serde_json::from_value(") {
+        production
+    }
+
+    /// Every `serde_json::from_value` occurrence in `production`, boundary-
+    /// checked (R2-m3: accepts a bare call OR a turbofish, and excludes a
+    /// hypothetical `from_valueX`), as `(byte_index, statement_text)`.
+    fn from_value_call_sites(production: &str) -> Vec<(usize, &str)> {
+        const NEEDLE: &str = "serde_json::from_value";
+        let mut out = Vec::new();
+        for (idx, _) in production.match_indices(NEEDLE) {
+            let after = &production[idx + NEEDLE.len()..];
+            let is_ident_continuation = after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if is_ident_continuation {
+                continue;
+            }
+            if !(after.starts_with('(') || after.starts_with("::<")) {
+                continue;
+            }
             let window_end = (idx + 400).min(production.len());
             let window = &production[idx..window_end];
             // Cut at the statement-ending `;` so a LATER unrelated call
@@ -633,7 +720,17 @@ mod tests {
             // closure wraps the call in `.map(...)` before `.map_err(...)`,
             // so the window must be generous enough to reach past that).
             let stmt = window.split(';').next().unwrap_or(window);
-            if !stmt.contains("map_deployment_row_err") {
+            out.push((idx, stmt));
+        }
+        out
+    }
+
+    #[test]
+    fn every_serde_json_from_value_call_site_in_this_file_routes_through_the_shared_mapper() {
+        let production = production_src();
+        let mut unmapped = Vec::new();
+        for (idx, stmt) in from_value_call_sites(&production) {
+            if !(stmt.contains("map_deployment_row_err") || stmt.contains("map_stored_row_err")) {
                 let line_no = production[..idx].matches('\n').count() + 1;
                 unmapped.push(format!("line {line_no}: {stmt:?}"));
             }
@@ -641,9 +738,74 @@ mod tests {
         assert!(
             unmapped.is_empty(),
             "B-3: every `serde_json::from_value` call in pg/store.rs must route its \
-             `Category::Data` case through `map_deployment_row_err` (or its eventual \
-             shared/renamed form) -- unmapped call site(s):\n{}",
+             `Category::Data` case through `map_deployment_row_err`/`map_stored_row_err` \
+             (or an eventual shared/renamed form) -- unmapped call site(s):\n{}",
             unmapped.join("\n")
+        );
+    }
+
+    /// review-B6-c7b-sec.md Round 2, R2-m2 (2026-09-24): being ROUTED through
+    /// *a* mapper (the scan above) is not enough -- the mapper used at each
+    /// site must name that record's own kind. The nearest enclosing `fn` name
+    /// before each `serde_json::from_value` occurrence identifies its site;
+    /// `deployments`/`deployment` must keep `map_deployment_row_err`
+    /// UNCHANGED, and `get_attrs`/`query` (object attrs) and `registrations`
+    /// must call `map_stored_row_err` with the literal `"object"` /
+    /// `"registration"` respectively -- so a corrupt attrs or registration
+    /// row is never misreported as a "deployments" record.
+    #[test]
+    fn every_serde_json_from_value_call_site_in_this_file_names_its_own_record_kind() {
+        let production = production_src();
+        let mut wrong = Vec::new();
+        for (idx, stmt) in from_value_call_sites(&production) {
+            let enclosing_fn = production[..idx]
+                .rmatch_indices("    fn ")
+                .next()
+                .map(|(fn_idx, _)| {
+                    let after = &production[fn_idx + "    fn ".len()..];
+                    after
+                        .split(|c: char| c == '(' || c == '<')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                })
+                .unwrap_or("<unknown>");
+            let (expect_mapper, forbid, require): (&str, &[&str], &[&str]) = match enclosing_fn {
+                "deployments" | "deployment" => {
+                    ("map_deployment_row_err", &["\"object\"", "\"registration\""], &[])
+                }
+                "get_attrs" | "query" => ("map_stored_row_err", &[], &["\"object\""]),
+                "registrations" => ("map_stored_row_err", &[], &["\"registration\""]),
+                other => panic!(
+                    "unexpected enclosing fn {other:?} for a from_value call -- this test's \
+                     per-site table needs a new arm: {stmt:?}"
+                ),
+            };
+            if !stmt.contains(expect_mapper) {
+                wrong.push(format!(
+                    "fn {enclosing_fn}: expected `{expect_mapper}`, statement was {stmt:?}"
+                ));
+                continue;
+            }
+            for f in forbid {
+                if stmt.contains(f) {
+                    wrong.push(format!(
+                        "fn {enclosing_fn}: must never pass {f} as its kind: {stmt:?}"
+                    ));
+                }
+            }
+            for r in require {
+                if !stmt.contains(r) {
+                    wrong.push(format!(
+                        "fn {enclosing_fn}: must pass {r} as its kind: {stmt:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "R2-m2: every from_value call site must name its own record kind accurately:\n{}",
+            wrong.join("\n")
         );
     }
 }

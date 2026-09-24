@@ -6754,6 +6754,37 @@ mod tests {
         );
     }
 
+    /// review-B6-c7b-sec.md Round 2 nit (2026-09-24): `escape_field`'s
+    /// `needs_escape` special-cases only U+0085 NEL from the C1 range
+    /// (U+0080-U+009F), unlike `escape_for_audit`, which escapes the whole
+    /// range. CSI (U+009B) and OSC (U+009D) are both live terminal-control-
+    /// injection vectors (not merely line-forgery, since a terminal, unlike
+    /// a line-oriented reader, acts on them directly) and pass through raw
+    /// today.
+    #[test]
+    fn escape_field_escapes_the_full_c1_range_matching_escape_for_audit() {
+        for cp in 0x80u32..=0x9f {
+            let c = char::from_u32(cp).expect("valid C1 code point");
+            let input = format!("a{c}b");
+            let escaped = escape_field(&input);
+            assert_eq!(
+                escaped.as_ref(),
+                format!("a\\x{cp:02x}b"),
+                "C1 control U+{cp:04X} must be escaped"
+            );
+        }
+        // CSI (U+009B) and OSC (U+009D) named explicitly, per the ruling.
+        assert_eq!(escape_field("\u{009b}").as_ref(), "\\x9b", "CSI (U+009B) is escaped");
+        assert_eq!(escape_field("\u{009d}").as_ref(), "\\x9d", "OSC (U+009D) is escaped");
+        // Ordinary non-ASCII (outside C0/C1/DEL/line-separators) stays
+        // byte-identical.
+        assert_eq!(
+            escape_field("caf\u{00e9}").as_ref(),
+            "caf\u{00e9}",
+            "ordinary non-ASCII stays byte-identical"
+        );
+    }
+
     #[test]
     fn escape_for_audit_is_a_byte_identical_no_op_with_no_control_bytes() {
         // ADR-0100 ruling 9 (2026-09-24, ruling 6, guest-error-text residual):
@@ -6820,9 +6851,11 @@ mod tests {
     /// unescaped, which a Unicode-aware line-oriented reader treats as a
     /// line terminator (the same forging class C0's `\n` exists to close).
     /// The orchestrator's ruling (m-6) is explicit: C0, DEL AND C1 must all
-    /// be escaped by this function specifically (its sibling `escape_field`
-    /// keeps its own, narrower ASCII-only definition -- n-5, routed
-    /// separately, not fixed in this round).
+    /// be escaped by this function specifically. (Round 1's comment here
+    /// said `escape_field` kept its own narrower ASCII-only definition,
+    /// "routed separately, not fixed in this round" -- Round 2's nit closes
+    /// that gap too; see `escape_field_escapes_the_full_c1_range_matching_
+    /// escape_for_audit` below.)
     #[test]
     fn escape_for_audit_escapes_a_c1_control_not_just_c0_and_del() {
         let input = "a\u{0085}b caf\u{00e9}\u{007f}c";

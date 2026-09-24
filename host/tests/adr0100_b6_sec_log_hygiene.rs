@@ -1568,12 +1568,48 @@ fn escapes(text: &str, value: &str) -> bool {
 /// block, so this correctly excludes it while every real site's own `let`
 /// (always in the same block, at most a few comment lines above its call)
 /// is still found before any such boundary.
-fn escaping_let_in_same_scope(prelude: &str, value: &str) -> bool {
+/// review-B6-c7b-sec.md Round 2, R2-m1: a plain "some escaping `let` for
+/// `value` exists somewhere in the nearest scope" check (round 1's
+/// `escaping_let_in_same_scope`, since removed) never checks that the CALL
+/// actually interpolates THAT let's own binding. A call can still be fed
+/// the raw, un-escaped value while an
+/// unrelated (or even shadowed-away) escaping `let` for the same source
+/// value sits above it (the reviewer's MUT-J: the escaping `let` for
+/// `object_path_esc` stays, but the call is fed raw `d.object_path`
+/// instead). This returns the escaping `let`'s LHS binding name (e.g.
+/// `"object_path_esc"`, or `"name"` for a shadowing rebind) so the caller
+/// can additionally require that name appear in the call text itself.
+fn escaping_let_binding_in_same_scope(prelude: &str, value: &str) -> Option<String> {
     prelude
         .lines()
         .rev()
         .take_while(|l| l.trim() != "}")
-        .any(|l| l.contains("let ") && escapes(l, value))
+        .find(|l| l.contains("let ") && escapes(l, value))
+        .and_then(|l| {
+            let after_let = l.trim_start().strip_prefix("let ")?;
+            let name = after_let
+                .split(|c: char| c == '=' || c == ':' || c.is_whitespace())
+                .find(|s| !s.is_empty())?;
+            Some(name.to_string())
+        })
+}
+
+/// True iff `name` occurs in `text` as a whole identifier (not as a
+/// substring of a longer one) -- so a binding `object_path_esc` is never
+/// satisfied by a call that only mentions `object_path` (the shorter,
+/// UNESCAPED source value MUT-J feeds raw).
+fn contains_identifier(text: &str, name: &str) -> bool {
+    fn is_ident_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+    text.match_indices(name).any(|(i, _)| {
+        let before_ok = text[..i].chars().next_back().is_none_or(|c| !is_ident_char(c));
+        let after_ok = text[i + name.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c));
+        before_ok && after_ok
+    })
 }
 
 #[test]
@@ -1585,7 +1621,11 @@ fn sec_p1_undriven_sites_route_their_value_through_escape_field() {
             std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"));
         let (call, prelude) = call_and_prelude(&src, fragment);
         let in_call = escapes(&call, value);
-        let rebound = escaping_let_in_same_scope(&prelude, value);
+        // R2-m1: a rebound `let` only counts if the CALL itself interpolates
+        // that let's own escaped binding -- not merely if such a `let`
+        // exists somewhere in scope (see `escaping_let_binding_in_same_scope`).
+        let rebound = escaping_let_binding_in_same_scope(&prelude, value)
+            .is_some_and(|name| contains_identifier(&call, &name));
         if !(in_call || rebound) {
             missing.push(format!(
                 "{file}: {fragment:?} -- `{value}` is interpolated unescaped"
@@ -1738,18 +1778,35 @@ fn sec_p3_insecure_jwks_url_boot_error_never_carries_a_user_only_userinfo() {
     );
 }
 
-/// review-B6-c7b-sec.md m-2: `redact_url`'s `userinfo_prefix` requires a
-/// literal `"://"` before it will look for userinfo at all -- a
-/// SCHEME-LESS `RESTACT_OIDC_JWKS_URL` fails `jwks_url_is_secure` (not
-/// `https://`, not loopback `http://`) and reaches this same fatal line
-/// with its userinfo carried straight through, byte for byte.
+/// review-B6-c7b-sec.md m-2, RE-PINNED for Round 2's R2-B1 ruling (2026-09-24):
+/// the round-1 wording here claimed "(c) host and path stay", which is the
+/// OPPOSITE of the ruling -- a scheme-less URL has no real host at all
+/// (`url::Url` parses "c7ru:SENTINEL@…" as cannot-be-a-base, no host), so
+/// its lone `@` is unaccounted for and the whole thing must become the
+/// fixed placeholder, never any of the input (this is the pin the round-2
+/// review found had steered the round-1 implementer away from B-1(a)).
+/// A SCHEME-LESS `RESTACT_OIDC_JWKS_URL` fails `jwks_url_is_secure` (not
+/// `https://`, not loopback `http://`) and reaches this same fatal line.
 #[test]
 fn sec_m2_insecure_jwks_url_boot_error_never_carries_a_scheme_less_urls_userinfo() {
     let stderr = insecure_jwks_boot("c7ru:SENTINEL@jwks.c7s.example/keys/jwks", false);
     let line = assert_absent_with_presence(&stderr, "SENTINEL", INSECURE_JWKS_ERROR, false);
     assert!(
-        line.contains("jwks.c7s.example/keys/jwks"),
-        "(c) the line still names host and path: {line:?}"
+        line.contains("<unparseable url>"),
+        "an unparseable JWKS URL must print the fixed placeholder, never any of the input: {line:?}"
+    );
+}
+
+/// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the stderr error-line
+/// surface for a missing scheme colon (`url::Url::parse` fails outright --
+/// `RelativeUrlWithoutBase`).
+#[test]
+fn sec_r2b1_insecure_jwks_url_boot_error_returns_the_placeholder_for_a_missing_scheme_colon() {
+    let stderr = insecure_jwks_boot("https//u:SENTPW@host.example/jwks", false);
+    let line = assert_absent_with_presence(&stderr, "SENTPW", INSECURE_JWKS_ERROR, false);
+    assert!(
+        line.contains("<unparseable url>"),
+        "an unparseable JWKS URL must print the fixed placeholder, never any of the input: {line:?}"
     );
 }
 
@@ -2011,6 +2068,13 @@ fn sec_b1_oidc_banner_jwks_url_user_only_userinfo_never_reaches_stdout() {
 /// shortens `userinfo_prefix`'s authority slice before the closing `@`,
 /// so the whole userinfo -- including this special byte and everything
 /// before it -- is never recognized as userinfo at all and prints raw.
+/// Rewritten for Round 2's R2-B1 ruling (2026-09-24): the round-1 pin here
+/// asserted "(c) host and path stay" at this exact spot, which is the
+/// OPPOSITE of ruling B-1(a)'s fixed `<unparseable url>` text -- the review
+/// found this was the pin that steered the round-1 implementer into
+/// building a lenient hand-scan fallback instead. `url::Url::parse` rejects
+/// a raw, unencoded `#` inside the userinfo outright (`InvalidPort`, since
+/// the authority is cut at the byte before it).
 #[test]
 fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_hash_in_the_userinfo() {
     let stdout = oidc_boot_stdout(
@@ -2019,8 +2083,8 @@ fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_hash_in_the_userinfo() {
     );
     let line = assert_absent_with_presence(&stdout, "SENTINEL", OIDC_BANNER, false);
     assert!(
-        line.contains("jwks.c7s.example/keys/jwks"),
-        "(c) host and path stay: {line:?}"
+        line.contains("<unparseable url>"),
+        "an unparseable JWKS URL must print the fixed placeholder, never any of the input: {line:?}"
     );
 }
 
@@ -2030,7 +2094,40 @@ fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_question_mark_in_the_userinfo
         "https://issuer.c7s.example",
         "https://u:SENTINEL?PW@jwks.c7s.example/keys/jwks",
     );
-    assert_absent_with_presence(&stdout, "SENTINEL", OIDC_BANNER, false);
+    let line = assert_absent_with_presence(&stdout, "SENTINEL", OIDC_BANNER, false);
+    assert!(
+        line.contains("<unparseable url>"),
+        "an unparseable JWKS URL must print the fixed placeholder, never any of the input: {line:?}"
+    );
+}
+
+/// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the stdout banner
+/// surface for an unencoded slash inside the password (`InvalidPort`).
+#[test]
+fn sec_r2b1_oidc_banner_never_carries_an_unencoded_slash_in_the_password() {
+    let stdout = oidc_boot_stdout(
+        "https://issuer.c7s.example",
+        "https://u:SENT/PW@host.example/jwks",
+    );
+    let line = assert_absent_with_presence(&stdout, "SENT", OIDC_BANNER, false);
+    assert!(
+        line.contains("<unparseable url>"),
+        "an unparseable JWKS URL must print the fixed placeholder, never any of the input: {line:?}"
+    );
+}
+
+/// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the stdout banner
+/// surface for the ruling's own "@ unaccounted for" example -- a JWKS URL
+/// that parses fine (host "u") but never recognizes any userinfo, even
+/// though it carries a raw '@'.
+#[test]
+fn sec_r2b1_oidc_banner_returns_the_placeholder_when_the_at_sign_is_unaccounted_for() {
+    let stdout = oidc_boot_stdout("https://issuer.c7s.example", "https://u/SENTPW@host");
+    let line = assert_absent_with_presence(&stdout, "SENTPW", OIDC_BANNER, false);
+    assert!(
+        line.contains("<unparseable url>"),
+        "an unparseable JWKS URL must print the fixed placeholder, never any of the input: {line:?}"
+    );
 }
 
 #[test]
@@ -2118,6 +2215,40 @@ mod openbao {
         let (code, stderr, _) = boot_to_exit("http://SENTINELUSER@127.0.0.1:1", false);
         assert_eq!(code, Some(1), "stderr:\n{stderr}");
         assert_absent_with_presence(&stderr, "SENTINELUSER", CANNOT_OPEN, false);
+    }
+
+    /// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the secrets fatal
+    /// line -- NOT `CANNOT_OPEN` (that path never fires for these: `vault+
+    /// https`/`s3` are neither `file:` nor `http(s)://`, so `secrets.rs`'s
+    /// scheme dispatcher takes the `FatalUnknownScheme` arm first, which
+    /// already calls `redact_url` -- for a single slash after a non-special
+    /// scheme (`vault+https` is not a WHATWG special scheme, so this parses
+    /// with no host and an unaccounted-for '@').
+    const UNKNOWN_SCHEME_FATAL: &str = "fatal: RESTACT_SECRETS_URL='";
+
+    #[test]
+    fn sec_r2b1_unknown_scheme_fatal_returns_the_placeholder_for_a_single_slash_scheme() {
+        let (code, stderr, _) = boot_to_exit("vault+https:/c7ru:SENTPW@bao/x", false);
+        assert_eq!(code, Some(1), "stderr:\n{stderr}");
+        let line = assert_absent_with_presence(&stderr, "SENTPW", UNKNOWN_SCHEME_FATAL, false);
+        assert!(
+            line.contains("<unparseable url>"),
+            "an unparseable secrets URL must print the fixed placeholder, never any of the input: {line:?}"
+        );
+    }
+
+    /// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the secrets
+    /// unknown-scheme fatal for an unencoded slash inside an s3-scheme
+    /// password (`InvalidPort`).
+    #[test]
+    fn sec_r2b1_unknown_scheme_fatal_returns_the_placeholder_for_an_unencoded_slash_in_an_s3_password() {
+        let (code, stderr, _) = boot_to_exit("s3://c7ru:SENT/PW@bucket/key", false);
+        assert_eq!(code, Some(1), "stderr:\n{stderr}");
+        let line = assert_absent_with_presence(&stderr, "SENT", UNKNOWN_SCHEME_FATAL, false);
+        assert!(
+            line.contains("<unparseable url>"),
+            "an unparseable secrets URL must print the fixed placeholder, never any of the input: {line:?}"
+        );
     }
 
     /// `secrets.rs:534` via `map_ureq_err`'s Transport arm (a closed port):

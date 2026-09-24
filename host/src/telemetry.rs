@@ -1195,4 +1195,141 @@ mod tests {
         ));
         assert_eq!(redact_url_in(text, raw), text);
     }
+
+    // ── review-B6-c7b-sec.md Round 2, R2-B1 (2026-09-24): the lenient hand-
+    // scan fallback is DELETED. `redact_url`'s decision is EXACTLY: (1) no
+    // `@` in raw -> return raw unchanged; (2) parse fails, OR the parsed URL
+    // has empty username AND no password despite raw carrying an `@` (the
+    // `@` is unaccounted for) -> the fixed literal `<unparseable url>`,
+    // NEVER any of the input; (3) else splice the RAW string (preserving
+    // the operator's own spelling) and verify the splice by re-parsing it
+    // and comparing to the parsed URL with credentials cleared -- a mismatch
+    // also falls back to the placeholder. These are the cheap (`--lib`,
+    // no process) direct pins; `adr0100_b6_sec_log_hygiene.rs` pins the
+    // live surfaces (banner/error-line/secrets-fatal) for a subset of the
+    // same repros.
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_an_unencoded_slash_in_the_password() {
+        // `url::Url::parse` rejects this outright (InvalidPort: the
+        // authority is cut at the raw, unencoded `/`, leaving "u:SENT" as an
+        // invalid host:port).
+        assert_eq!(
+            redact_url("https://u:SENT/PW@host.example/jwks"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_missing_scheme_colon() {
+        // No "://" at all -> url::Url::parse fails (RelativeUrlWithoutBase).
+        assert_eq!(
+            redact_url("https//u:SENTPW@host.example/jwks"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_single_slash_after_the_scheme() {
+        // `vault+https` is not a WHATWG special scheme, so "vault+https:/…"
+        // parses as cannot-be-a-base with NO host -- the '@' inside it is
+        // never recognized as userinfo (unaccounted for).
+        assert_eq!(
+            redact_url("vault+https:/c7ru:SENTPW@bao/x"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_an_unencoded_slash_in_an_s3_password() {
+        assert_eq!(
+            redact_url("s3://c7ru:SENT/PW@bucket/key"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_when_the_at_sign_is_unaccounted_for() {
+        // The ruling's own example: "u" parses as the whole authority (host
+        // "u"), so username/password are both empty even though raw carries
+        // an '@' -- it landed in the path ("/SENTPW@host"), never userinfo.
+        assert_eq!(redact_url("https://u/SENTPW@host"), "<unparseable url>");
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_raw_hash_in_the_userinfo() {
+        // review-B6-c7b-sec.md m-2's original repro, re-pinned to the R2-B1
+        // ruling: an unencoded '#' inside the userinfo is InvalidPort, same
+        // family as the slash case above.
+        assert_eq!(
+            redact_url("https://u:SENTINEL#PW@jwks.c7s.example/keys/jwks"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_raw_question_mark_in_the_userinfo() {
+        assert_eq!(
+            redact_url("https://u:SENTINEL?PW@jwks.c7s.example/keys/jwks"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_for_a_scheme_less_url() {
+        // "c7ru:SENTINEL@…" has no "//" -> cannot-be-a-base, no host; the
+        // '@' is unaccounted for, same family as the vault+https case.
+        assert_eq!(
+            redact_url("c7ru:SENTINEL@jwks.c7s.example/keys/jwks"),
+            "<unparseable url>"
+        );
+    }
+
+    #[test]
+    fn redact_url_returns_the_placeholder_when_a_raw_backslash_would_mismatch_the_splice() {
+        // A backslash terminates the AUTHORITY for a special scheme
+        // (WHATWG) exactly like '/', but the ruling's own splice boundary
+        // ("through the last '@' before the first '/', '?', or '#'") is
+        // spelled only in terms of those three bytes. A raw scan that
+        // forgets the backslash would keep looking past it, misidentify
+        // "host\u:p@" as the userinfo span to cut, and silently rewrite the
+        // REAL host ("host") to the attacker-chosen one after the '@'
+        // ("evil.example") -- exactly the host-confusion the step-3
+        // re-parse-and-compare check exists to catch (the mismatch forces
+        // the placeholder instead of a wrong-but-plausible-looking URL).
+        let out = redact_url("https://host\\u:p@evil.example/x");
+        assert_eq!(out, "<unparseable url>");
+        assert!(
+            !out.contains("evil.example"),
+            "must never silently swap in the wrong host: {out:?}"
+        );
+    }
+
+    #[test]
+    fn redact_url_with_no_at_sign_is_byte_identical_uppercase_host_included() {
+        // No '@' at all -> step 1 returns raw UNCHANGED without ever calling
+        // url::Url::parse -- no lowercasing, no dot-segment resolution.
+        let url = "http://Host.Example:443/a/../keys";
+        assert!(matches!(redact_url(url), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(redact_url(url), url);
+    }
+
+    #[test]
+    fn redact_url_with_no_at_sign_is_byte_identical_trailing_dot_included() {
+        let url = "http://host.example./a";
+        assert!(matches!(redact_url(url), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(redact_url(url), url);
+    }
+
+    #[test]
+    fn redact_url_preserves_the_operators_own_spelling_case_and_path_bytes() {
+        // R2-n1: redact_url must NOT re-serialize through url::Url (which
+        // lowercases the host and resolves ".." segments) -- only the
+        // userinfo span is cut from the RAW string; the operator's own
+        // case and an unresolved ".." segment both survive byte for byte.
+        assert_eq!(
+            redact_url("https://u:p@Host.Example:8443/a/../keys"),
+            "https://Host.Example:8443/a/../keys"
+        );
+    }
 }
