@@ -2224,6 +2224,31 @@ fn sec_r2b1_oidc_banner_returns_the_placeholder_when_the_at_sign_is_unaccounted_
     );
 }
 
+/// F1 review m-2 (Minor): the banner's parse-failure redaction branch was
+/// reachable only through the JWKS URL argument -- no live pin fed an
+/// UNPARSEABLE ISSUER into `oidc_boot_stdout`, even though the banner
+/// (`lib.rs:1118`) redacts `cfg.issuer` through the exact same
+/// `redact_url` call as `cfg.jwks_url` (`lib.rs:1116-1121`), and
+/// `build_oidc_config` never validates or parses the issuer at all (it is
+/// an opaque string compared against the token's `iss` claim, so a
+/// syntactically-broken "URL" is a perfectly legal issuer value). Uses a
+/// VALID, ACCEPTED loopback JWKS URL so OIDC actually enables and the
+/// banner prints, with an issuer string that fails `url::Url::parse`
+/// (a raw, unencoded '#' inside userinfo) to drive the SAME
+/// `<unparseable url>` placeholder through the issuer field instead.
+#[test]
+fn sec_m2_oidc_banner_issuer_never_carries_a_raw_hash_in_the_userinfo() {
+    let stdout = oidc_boot_stdout(
+        "https://u:SENTINEL#PW@issuer.c7s.example",
+        "http://127.0.0.1:1/jwks",
+    );
+    let line = assert_absent_with_presence(&stdout, "SENTINEL", OIDC_BANNER, false);
+    assert!(
+        line.contains("<unparseable url>"),
+        "an unparseable issuer must print the fixed placeholder, never any of the input: {line:?}"
+    );
+}
+
 #[test]
 fn sec_b1_oidc_banner_without_userinfo_byte_identical() {
     let stdout = oidc_boot_stdout("https://issuer.c7s.example", "http://127.0.0.1:1/jwks");
