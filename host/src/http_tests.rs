@@ -9223,6 +9223,82 @@ fn oidc_jwks_url_scheme_gate() {
     assert!(!ok("http://[::1]@evil.com/jwks"));
 }
 
+/// F1 (ADR-0100 observability program): `jwks_url_is_secure` decides via a
+/// hand-written string scan, but the HTTP client that actually fetches the
+/// JWKS (ureq) parses the target URL with the `url` crate — the same parse
+/// the ruled Phase-B fix must use (`url::Url::parse(...).host()`). The two
+/// parsers disagree on "what is the host" whenever a URL carries an
+/// `@`-delimited authority-shaped tail AFTER something RFC 3986 / the WHATWG
+/// URL spec treats as ending the authority early: a `#` fragment, a `?`
+/// query, or a literal `\` (a path separator for a "special" scheme under
+/// the WHATWG URL spec, which `url`/ureq follow). The hand-scan only ever
+/// splits on `/`, so none of those three stop it from reading past them; its
+/// `rsplit('@').next()` then finds the SMUGGLED `127.0.0.1` placed after the
+/// delimiter, decides "loopback, secure" — while the real host ureq will
+/// dial, in the clear, is the attacker-controlled `evil.invalid`. A
+/// plaintext JWKS fetch is MITM-able: an on-path attacker substitutes
+/// signing keys and forges any token this host will then accept.
+///
+/// Confirmed against `url::Url::parse` directly (not asserted by this crate,
+/// since `url` is a real dependency and re-deriving its behavior here would
+/// just be a second hand-rolled parser): for each of the three URLs below,
+/// `.scheme()` is `"http"` and `.host()` is `Some(Domain("evil.invalid"))`
+/// (the backslash case's `.path()` is even `"/@127.0.0.1/jwks"` — the `\`
+/// became the authority/path boundary, exactly as WHATWG's "special scheme"
+/// backslash rule specifies).
+///
+/// RED: `jwks_url_is_secure` (the hand-scan) returns `true` (secure) for all
+/// three today; the ruled fix must return `false` for all three, matching
+/// what `url::Url::parse` says ureq will actually dial.
+#[test]
+fn oidc_jwks_url_scheme_gate_matches_the_url_crate_host() {
+    use crate::jwks_url_is_secure as ok;
+
+    // `#` opens a URL fragment (RFC 3986 §3.5); the fragment is never part of
+    // the authority and is never sent to the server at all.
+    assert!(
+        !ok("http://evil.invalid#@127.0.0.1/jwks"),
+        "fragment-smuggled '@127.0.0.1' must not launder a remote host \
+         (evil.invalid) as loopback-secure"
+    );
+    // `?` opens a URL query (RFC 3986 §3.4); same smuggle, via the query
+    // component instead of the fragment.
+    assert!(
+        !ok("http://evil.invalid?@127.0.0.1/jwks"),
+        "query-smuggled '@127.0.0.1' must not launder a remote host \
+         (evil.invalid) as loopback-secure"
+    );
+    // A literal `\` is a path separator for a special scheme under the
+    // WHATWG URL spec (which `url`/ureq follow) — it ends the authority at
+    // `evil.invalid`, turning everything after it into the path.
+    assert!(
+        !ok(r"http://evil.invalid\@127.0.0.1/jwks"),
+        "backslash-smuggled '@127.0.0.1' must not launder a remote host \
+         (evil.invalid) as loopback-secure"
+    );
+}
+
+/// F1: verdicts the ruled Phase-B fix (decide via `url::Url::parse(...)`,
+/// scheme `https` → secure; scheme `http` → secure only for
+/// `Domain("localhost")`, an `Ipv4` in 127.0.0.0/8, or `Ipv6` `::1`; a parse
+/// failure or any other scheme → not secure) must reproduce UNCHANGED from
+/// today's hand-scan — the exact "no differential" list named in the F1
+/// brief. These stay green across the Phase-B fix; only
+/// `oidc_jwks_url_scheme_gate_matches_the_url_crate_host` above is expected
+/// to flip.
+#[test]
+fn oidc_jwks_url_scheme_gate_no_change_cases() {
+    use crate::jwks_url_is_secure as ok;
+
+    assert!(ok("https://idp.example/jwks"));
+    assert!(ok("http://127.0.0.1:8080/jwks"));
+    assert!(ok("http://localhost/jwks"));
+    assert!(ok("http://[::1]/jwks"));
+    assert!(!ok("http://idp.example/jwks")); // remote plaintext → refused
+    assert!(!ok("ftp://idp.example/jwks")); // non-http(s) scheme → refused
+    assert!(!ok("not a url at all")); // unparseable → refused
+}
+
 // =========================================================================
 // OPTIONS on verbs + repo-doc fallback
 // =========================================================================
