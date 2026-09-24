@@ -613,6 +613,21 @@ pub(crate) enum ScopeRoot {
 /// literal segments (e.g. `apps/evil` against `ws/{ws}/connectors`) still
 /// produced a `Path`, silently treating the whole connector path as its own
 /// scope root.
+///
+/// Fix round 2 (S1, Chris-approved ADR-0104 clarifying sentence — see the
+/// scope-root definition above): fix round 1 still only checked literal
+/// segments up to and including the LAST placeholder, and only required
+/// `seg.len() > idx`, not `seg.len() > pat.len()`. Two holes that left open:
+/// a literal segment AFTER the last placeholder (e.g. the trailing
+/// `connectors` in `ws/{ws}/connectors`) was never checked at all, so
+/// `ws/a/pages/x` still derived a scope root; and a connector path of
+/// EXACTLY the pattern's own length (`ws/a/connectors`, matching every
+/// literal position) also derived one, even though it has no segment of its
+/// own beyond the pattern's literal terminus — it IS the container the
+/// pattern describes, not a connector living under it (contrast the D1
+/// worked example, `ws/a/connectors/nws`, one segment longer). Every
+/// non-placeholder segment of the FULL pattern must now match, and the
+/// connector path must be strictly longer than the whole pattern.
 pub(crate) fn derive_scope_root(prefix_pattern: &str, connector_path: &str) -> ScopeRoot {
     let pat: Vec<&str> = prefix_pattern
         .split('/')
@@ -625,10 +640,10 @@ pub(crate) fn derive_scope_root(prefix_pattern: &str, connector_path: &str) -> S
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    if seg.len() <= idx {
+    if seg.len() <= pat.len() {
         return ScopeRoot::NotUnderPrefix;
     }
-    for (p, s) in pat.iter().zip(seg.iter()).take(idx + 1) {
+    for (p, s) in pat.iter().zip(seg.iter()) {
         if !is_placeholder_seg(p) && p != s {
             return ScopeRoot::NotUnderPrefix;
         }
@@ -796,24 +811,49 @@ pub(crate) struct AdmissionRequest {
     pub(crate) target_path: String,
     pub(crate) body_present: bool,
     pub(crate) content_type: Option<String>,
-    /// Step 15: is this the FIRST admitted call of the tree through THIS
-    /// connector? (D5: only the first call of a tree claims/checks the floor;
-    /// later calls in the same tree proceed.)
-    pub(crate) is_first_call_in_tree: bool,
     /// Step 16: ADR-0094's remaining refusals (allowlist, blocked addresses,
     /// bounds, quota, in-flight, splice, send), pre-resolved by the caller —
     /// `None` when that surface already admitted the call.
     pub(crate) adr0094_refusal: Option<EgressError>,
 }
 
+/// An unforgeable proof that this connector's D5 admission floor has already
+/// been claimed by a genuinely ADMITTED call earlier in this tree. The
+/// private field means the only way to produce one is for [`check_admission`]
+/// to grant it — on the FINAL `Ok`, after every later step (16) has also
+/// passed — never a caller.
+///
+/// Fix round 2, B1 (BLOCKING): the deleted `is_first_call_in_tree: bool`
+/// field let a caller assert "not the tree's first call" independently of
+/// whether an EARLIER call in that tree ever actually succeeded. The
+/// reviewer's own two probes: (1) a tree refused as too-soon, retried with
+/// `is_first` reported `false` because it wasn't attempt #1, was wrongly
+/// ADMITTED inside the 600s floor; (2) after a step-16 rollback (the limiter
+/// itself reverted, so no floor was ever truly claimed), a caller who still
+/// marked its next attempt `is_first=false` let TWO trees land inside the
+/// floor with no claim ever held by either. Both trace to the same root
+/// cause: "first call" was a caller-supplied bool, not a fact this module
+/// tracked. Each tree now holds its own `&mut Option<FloorClaim>` across
+/// calls: the floor is checked only while it is `None`, and it is set only
+/// once, on the call that is genuinely admitted end-to-end — so a refused
+/// attempt (whether refused by the floor itself or by a later step) can
+/// never be mistaken for a claim, and a retry is floor-checked exactly like
+/// a first attempt, because as far as this module can tell, it is one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FloorClaim(());
+
 /// D3: the 16-step admission precedence predicate, pure. Returns the FIRST
 /// step's refusal in order — never a later one, even when several steps would
 /// independently refuse (the ordering itself is part of the spec: D3's own
 /// closing note — "steps 9 → 10–15 are ordered so that a principal who cannot
 /// read the connector learns nothing about its `verbAccess`").
+///
+/// `floor_claim` is the caller's own per-tree slot (`None` until this
+/// connector genuinely admits a call in this tree) — see [`FloorClaim`].
 pub(crate) fn check_admission(
     req: &AdmissionRequest,
     limiter: &mut LimiterState,
+    floor_claim: &mut Option<FloorClaim>,
     now_ms: u64,
 ) -> Result<(), EgressError> {
     // 1 (D7)
@@ -886,19 +926,21 @@ pub(crate) fn check_admission(
         ));
     }
     // 9 (D4 ¶2's dual `read` admission, PLUS ADR-0094's own D1/D3 connector-
-    // policy checks — "the connector's own-policy checks of ADR-0094 D1/D3,
-    // unchanged and still absent-indistinguishable"; fix round 1, B2, folds
-    // governedness into this SAME step, ahead of `verbAccess`, rather than
-    // leaking it out through step 16). Deliberately indistinguishable across
-    // "lacks read", "read only inherited", "connector absent" and
-    // "connector ungoverned".
+    // policy checks, folded into this SAME step, ahead of `verbAccess`,
+    // rather than leaking it out through step 16 — fix round 1, B2). Fix
+    // round 2 correction: this step is NOT fully indistinguishable, and the
+    // detail below must not leak the connector path either. "Lacks read",
+    // "read only inherited/defaulted" (rule `read-not-explicit`), and "no
+    // connector at this path" all share the SAME `egress-denied` code and a
+    // path-free detail — that trio is deliberately absent-indistinguishable.
+    // An UNGOVERNED connector is a DIFFERENT case: it refuses with the
+    // distinct `egress-connector-ungoverned` code (ADR-0094 D1 rule 1/3) —
+    // governedness was never meant to hide behind the read-admission signal,
+    // only the read-vs-absent distinction is.
     if !req.frame_admitted_by_connector_read {
         return Err(EgressError::new(
             egress::EGRESS_DENIED,
-            format!(
-                "no connector readable at {:?} for this principal",
-                req.calling_route
-            ),
+            "no connector readable at this route for this principal".to_string(),
         ));
     }
     if req.invoker_differs_from_frame && !req.invoker_admitted_by_connector_read {
@@ -980,17 +1022,24 @@ pub(crate) fn check_admission(
             ),
         ));
     }
-    // Fix round 1 (SHOULD, slot metering): snapshot the limiter before
-    // claiming the floor, so a LATER refusal (step 16) can roll the claim
-    // back — D5's floor is claimed by a call that is truly admitted; a call
-    // this function goes on to refuse never was, and a refused tree must not
-    // block the NEXT tree's otherwise-legitimate first call.
+    // Fix round 1 (SHOULD, slot metering) + fix round 2 (B1, BLOCKING):
+    // snapshot the limiter before tentatively claiming the floor, so a LATER
+    // refusal (step 16) can roll it back — D5's floor is claimed by a call
+    // that is truly admitted; a call this function goes on to refuse never
+    // was, and a refused tree must not block the NEXT tree's otherwise-
+    // legitimate first call. `is_first_call_in_tree` is derived from
+    // `floor_claim`, never from a caller-supplied bool (see [`FloorClaim`]):
+    // tentative here at step 15, committed only after step 16 also passes.
     let pre_admit = limiter.clone();
-    limiter.admit(req.is_first_call_in_tree, va.min_interval_seconds, now_ms)?;
+    let is_first_call_in_tree = floor_claim.is_none();
+    limiter.admit(is_first_call_in_tree, va.min_interval_seconds, now_ms)?;
     // 16: ADR-0094's remaining refusals, pre-resolved by the caller.
     if let Some(e) = &req.adr0094_refusal {
         *limiter = pre_admit;
         return Err(e.clone());
+    }
+    if floor_claim.is_none() {
+        *floor_claim = Some(FloorClaim(()));
     }
     Ok(())
 }
@@ -1021,6 +1070,12 @@ impl LimiterState {
     /// (and, on success, CLAIMED) only for the first call of a tree through
     /// this connector — `is_first_call_in_tree == false` always proceeds past
     /// the floor (D5: "later calls in the same tree proceed").
+    ///
+    /// This is a pure, low-level primitive: it trusts `is_first_call_in_tree`
+    /// at face value, by design — a caller who lies about it gets exactly
+    /// what it asked for. [`check_admission`]'s [`FloorClaim`] is what makes
+    /// the overall admission path safe against that (fix round 2, B1); this
+    /// method never re-derives the claim itself.
     pub(crate) fn admit(
         &mut self,
         is_first_call_in_tree: bool,
@@ -1037,10 +1092,19 @@ impl LimiterState {
             return Ok(());
         }
         if let Some(last) = self.last_admission_ms {
-            let elapsed_ms = now_ms.saturating_sub(last);
+            // Fix round 2 (nit): compute the ABSOLUTE target instant
+            // (`last + floor`) and subtract `now_ms` from THAT, rather than
+            // computing `elapsed = now_ms - last` (saturating at 0 on a
+            // rolled-back clock) and subtracting elapsed from the floor. The
+            // two are equal whenever `now_ms >= last`, but diverge exactly
+            // when the clock has rolled back before `last`: the old formula
+            // reported "wait `minIntervalSeconds`" — understating the true
+            // remaining wait, which is until the clock catches back up to
+            // `last` PLUS the floor, not just one floor's worth from now.
             let floor_ms = min_interval_seconds.saturating_mul(1000);
-            if elapsed_ms < floor_ms {
-                let wait = (floor_ms - elapsed_ms).div_ceil(1000).max(1);
+            let target_ms = last.saturating_add(floor_ms);
+            if now_ms < target_ms {
+                let wait = (target_ms - now_ms).div_ceil(1000).max(1);
                 return Err(too_soon(wait));
             }
         }
@@ -1289,7 +1353,15 @@ fn parse_http_date_seconds_since_epoch(s: &str) -> Option<i128> {
         "Dec" => 12,
         _ => return None,
     };
-    let year: i64 = parts.next()?.parse().ok()?;
+    // Fix round 2 (nit): the IMF-fixdate year is `4DIGIT` (RFC 9110), never
+    // signed — bare `.parse::<i64>()` accepts a leading `+` (e.g. `+2099`),
+    // same class of bug as the delta-seconds/`minIntervalSeconds`/
+    // `callsPerTree` cases fix round 1 already closed.
+    let year_str = parts.next()?;
+    if year_str.is_empty() || !year_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = year_str.parse().ok()?;
     let time = parts.next()?;
     if parts.next()? != "GMT" || parts.next().is_some() {
         return None;
@@ -1784,14 +1856,14 @@ mod tests {
             target_path: "/points".to_string(),
             body_present: false,
             content_type: None,
-            is_first_call_in_tree: true,
             adr0094_refusal: None,
         }
     }
 
     fn admits(req: &AdmissionRequest) -> Result<(), EgressError> {
         let mut limiter = LimiterState::new();
-        check_admission(req, &mut limiter, 1_000_000)
+        let mut floor_claim: Option<FloorClaim> = None;
+        check_admission(req, &mut limiter, &mut floor_claim, 1_000_000)
     }
 
     #[test]
@@ -1889,6 +1961,24 @@ mod tests {
     }
 
     #[test]
+    fn nit_step9_read_refusal_detail_does_not_name_the_connector_path() {
+        // Fix round 2 correction: round 1's state file claimed this was
+        // already fixed; it was not — the detail still interpolated
+        // `req.calling_route`. Pinning it now.
+        let req = AdmissionRequest {
+            frame_admitted_by_connector_read: false,
+            calling_route: "ws/a/feeds/nws:refresh".to_string(),
+            ..passing_admission()
+        };
+        let err = admits(&req).unwrap_err();
+        assert!(
+            !err.detail.contains("ws/a/feeds/nws:refresh"),
+            "step 9's read refusal must not leak the connector's own route: {}",
+            err.detail
+        );
+    }
+
+    #[test]
     fn row14a_real_caller_not_admitted_then_row14b_positive_control() {
         let req = AdmissionRequest {
             invoker_differs_from_frame: true,
@@ -1947,50 +2037,181 @@ mod tests {
     #[test]
     fn row17_and_row18_rate_limiting_through_check_admission() {
         let mut limiter = LimiterState::new();
-        let req = passing_admission();
-        // 17a: a second TREE inside `minIntervalSeconds` (600s) is refused,
-        // and the refusal is not metered (there is nothing more to assert
-        // about metering at this pure layer — U-3's job — beyond the code).
-        assert!(check_admission(&req, &mut limiter, 1_000_000).is_ok());
-        let req2 = AdmissionRequest {
-            is_first_call_in_tree: true,
-            ..passing_admission()
-        };
-        let err = check_admission(&req2, &mut limiter, 1_000_000 + 10_000).unwrap_err();
+        let mut claim1: Option<FloorClaim> = None;
+        // 17a: tree 1's first call claims the floor; the refusal is not
+        // metered (there is nothing more to assert about metering at this
+        // pure layer — U-3's job — beyond the code).
+        assert!(
+            check_admission(&passing_admission(), &mut limiter, &mut claim1, 1_000_000).is_ok()
+        );
+        assert!(claim1.is_some());
+
+        // A second, DIFFERENT tree's first call, inside `minIntervalSeconds`
+        // (600s), is refused — and its own claim stays `None` (never
+        // granted).
+        let mut claim2: Option<FloorClaim> = None;
+        let err = check_admission(
+            &passing_admission(),
+            &mut limiter,
+            &mut claim2,
+            1_000_000 + 10_000,
+        )
+        .unwrap_err();
         assert_eq!(err.code, OUTBOUND_TOO_SOON);
+        assert!(claim2.is_none());
 
-        // 17b: the SAME tree's later calls proceed (is_first_call_in_tree =
-        // false), even inside the floor.
-        let req3 = AdmissionRequest {
-            is_first_call_in_tree: false,
-            tree_attempt_count: 2,
-            ..passing_admission()
-        };
-        assert!(check_admission(&req3, &mut limiter, 1_000_000 + 10_000).is_ok());
+        // Fix round 2 (B1, the reviewer's own probe): RETRYING that same
+        // tree a moment later — still no claim held — is floor-checked
+        // AGAIN, never silently admitted just because it is not literally
+        // attempt #1. The old `is_first_call_in_tree: false` field would
+        // have admitted this. (`tree_attempt_count` stays `1` throughout —
+        // this test is exercising the floor/claim, not `callsPerTree`,
+        // which the baseline fixture caps at 3.)
+        let err = check_admission(
+            &passing_admission(),
+            &mut limiter,
+            &mut claim2,
+            1_000_000 + 10_000,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, OUTBOUND_TOO_SOON);
+        assert!(claim2.is_none());
 
-        // 17c: after the interval, a new tree is admitted (controllable
-        // clock).
-        let req4 = AdmissionRequest {
-            is_first_call_in_tree: true,
-            ..passing_admission()
-        };
-        assert!(check_admission(&req4, &mut limiter, 1_000_000 + 600_000).is_ok());
+        // Once real time has passed, tree 2's retry is genuinely admitted —
+        // and NOW commits its own claim.
+        assert!(check_admission(
+            &passing_admission(),
+            &mut limiter,
+            &mut claim2,
+            1_000_000 + 600_000
+        )
+        .is_ok());
+        assert!(claim2.is_some());
+
+        // 17b: THAT tree's later call proceeds — floor already genuinely
+        // claimed — even a moment later, still inside the floor.
+        assert!(check_admission(
+            &passing_admission(),
+            &mut limiter,
+            &mut claim2,
+            1_000_000 + 600_001
+        )
+        .is_ok());
     }
 
     #[test]
     fn row18_upstream_retry_after_blocks_until_it_elapses() {
         let mut limiter = LimiterState::new();
         limiter.record_retry_after_seconds(120, 1_000_000);
-        let req = AdmissionRequest {
-            is_first_call_in_tree: true,
-            ..passing_admission()
-        };
-        let err = check_admission(&req, &mut limiter, 1_000_000 + 60_000).unwrap_err();
+        let mut claim: Option<FloorClaim> = None;
+        let req = passing_admission();
+        let err = check_admission(&req, &mut limiter, &mut claim, 1_000_000 + 60_000).unwrap_err();
         assert_eq!(err.code, OUTBOUND_TOO_SOON);
         assert!(
-            check_admission(&req, &mut limiter, 1_000_000 + 121_000).is_ok(),
+            check_admission(&req, &mut limiter, &mut claim, 1_000_000 + 121_000).is_ok(),
             "should be admitted once the 120s block has elapsed"
         );
+    }
+
+    // -- B1 (BLOCKING): the reviewer's own two probes, as tests. -------------
+
+    #[test]
+    fn b1_reviewer_probe_retry_after_too_soon_is_floor_checked_again_not_skipped() {
+        // Probe 1: "a tree refused as too-soon retried with is_first=false
+        // was admitted inside the 600s floor."
+        let mut limiter = LimiterState::new();
+        let mut priming_claim: Option<FloorClaim> = None;
+        assert!(check_admission(&passing_admission(), &mut limiter, &mut priming_claim, 0).is_ok());
+
+        let mut claim: Option<FloorClaim> = None;
+        let first = passing_admission();
+        assert_eq!(
+            check_admission(&first, &mut limiter, &mut claim, 10_000)
+                .unwrap_err()
+                .code,
+            OUTBOUND_TOO_SOON
+        );
+        assert!(claim.is_none());
+
+        // The SAME tree "retries" a moment later, still inside the floor: it
+        // must be refused AGAIN — nothing a caller passes in (there is no
+        // bool to pass anymore) can mark it "not first" ahead of a real
+        // claim.
+        let retry = AdmissionRequest {
+            tree_attempt_count: 2,
+            ..passing_admission()
+        };
+        assert_eq!(
+            check_admission(&retry, &mut limiter, &mut claim, 20_000)
+                .unwrap_err()
+                .code,
+            OUTBOUND_TOO_SOON
+        );
+        assert!(claim.is_none());
+    }
+
+    #[test]
+    fn b1_reviewer_probe_step16_rollback_leaves_no_floor_claim_to_bypass_with() {
+        // Probe 2: "after the step-16 rollback, two trees landed inside the
+        // floor with no claim held."
+        let mut limiter = LimiterState::new();
+        let mut claim_a: Option<FloorClaim> = None;
+        let refused = AdmissionRequest {
+            adr0094_refusal: Some(EgressError::new("some-adr0094-code", "over quota")),
+            ..passing_admission()
+        };
+        assert!(check_admission(&refused, &mut limiter, &mut claim_a, 1_000_000).is_err());
+        assert!(
+            claim_a.is_none(),
+            "a step-16-refused call must never leave a floor claim behind"
+        );
+
+        // Tree A retries, this time genuinely admitted: THIS call claims the
+        // floor (the limiter was rolled back, so nothing blocks it yet).
+        let retry = passing_admission();
+        assert!(check_admission(&retry, &mut limiter, &mut claim_a, 1_000_000 + 1).is_ok());
+        assert!(claim_a.is_some());
+
+        // A second, genuinely DIFFERENT tree's first call, shortly after, is
+        // bound by that REAL claim and refused — not silently admitted
+        // because no claim was "on paper" for either tree at the outset.
+        let mut claim_b: Option<FloorClaim> = None;
+        let other_tree = passing_admission();
+        let err =
+            check_admission(&other_tree, &mut limiter, &mut claim_b, 1_000_000 + 2).unwrap_err();
+        assert_eq!(err.code, OUTBOUND_TOO_SOON);
+        assert!(claim_b.is_none());
+    }
+
+    #[test]
+    fn b1_floor_claim_is_immune_to_a_dishonest_is_first_that_would_fool_raw_admit() {
+        // Demonstrates WHY B1's fix lives in `check_admission`/`FloorClaim`,
+        // not in `LimiterState::admit` itself: `admit()` trusts its
+        // `is_first_call_in_tree` argument at face value, by design — a
+        // dishonest caller passing `false` right after a refused "first"
+        // attempt sails straight through the floor at that raw layer.
+        let mut raw = LimiterState::new();
+        assert!(raw.admit(true, 600, 0).is_ok());
+        assert!(raw.admit(true, 600, 1_000).is_err());
+        assert!(
+            raw.admit(false, 600, 1_001).is_ok(),
+            "a dishonest is_first=false bypasses the floor at the raw LimiterState layer"
+        );
+
+        // The SAME shape, driven through the real admission path: prime the
+        // limiter with an UNRELATED tree's genuine admission, then THIS
+        // tree's own first attempt is refused by the floor and stays
+        // unclaimed — a retry is floor-checked again, never bypassed, no
+        // matter how many times it's tried.
+        let mut limiter = LimiterState::new();
+        let mut priming: Option<FloorClaim> = None;
+        assert!(check_admission(&passing_admission(), &mut limiter, &mut priming, 0).is_ok());
+
+        let mut claim: Option<FloorClaim> = None;
+        assert!(check_admission(&passing_admission(), &mut limiter, &mut claim, 1_000).is_err());
+        assert!(claim.is_none());
+        assert!(check_admission(&passing_admission(), &mut limiter, &mut claim, 2_000).is_err());
+        assert!(claim.is_none());
     }
 
     // -- D5 limiter: hand cases + a small oracle model -----------------------
@@ -2421,6 +2642,27 @@ mod tests {
     }
 
     #[test]
+    fn n12_retry_after_day_0_is_not_a_date() {
+        // N12 (nit, mutation-runner survivor): a mutation widening the day
+        // range to `0..=31` survives without a case at the OTHER end from
+        // day 99.
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 00 Oct 2030 07:28:00 GMT", 0),
+            None
+        );
+    }
+
+    #[test]
+    fn should_retry_after_http_date_year_plus_sign_is_refused() {
+        // The IMF-fixdate year is `4DIGIT`, never signed — same class of bug
+        // as delta-seconds' `+5`.
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 21 Oct +2099 07:28:00 GMT", 0),
+            None
+        );
+    }
+
+    #[test]
     fn should_retry_after_record_uncapped_input_is_still_capped() {
         // M5: `record_retry_after_seconds` itself must cap, not just the
         // header-value PARSER above it.
@@ -2447,6 +2689,40 @@ mod tests {
         assert_eq!(
             derive_scope_root("ws/{ws}/connectors", "nws"),
             ScopeRoot::NotUnderPrefix
+        );
+    }
+
+    #[test]
+    fn s1_scope_root_checks_literal_segments_after_the_last_placeholder_too() {
+        // Fix round 2, S1 — the reviewer's three cases, against
+        // `ws/{ws}/connectors`:
+        // - `ws/a/pages/x`: the literal segment AFTER the placeholder
+        //   ("connectors") doesn't match "pages" — fix round 1 never
+        //   checked past the placeholder at all.
+        assert_eq!(
+            derive_scope_root("ws/{ws}/connectors", "ws/a/pages/x"),
+            ScopeRoot::NotUnderPrefix
+        );
+        // - `ws/a`: too few segments even to complete a literal check across
+        //   the WHOLE pattern (already refused before this fix too, but for
+        //   the wrong reason — `seg.len() <= idx`, not `<= pat.len()`).
+        assert_eq!(
+            derive_scope_root("ws/{ws}/connectors", "ws/a"),
+            ScopeRoot::NotUnderPrefix
+        );
+        // - `ws/a/connectors`: matches every literal position, but has NO
+        //   segment of its own beyond the pattern's own literal terminus —
+        //   it IS the container the pattern describes, not a connector
+        //   living under it.
+        assert_eq!(
+            derive_scope_root("ws/{ws}/connectors", "ws/a/connectors"),
+            ScopeRoot::NotUnderPrefix
+        );
+        // The legitimate match — one segment LONGER than the whole pattern,
+        // matching every literal position — still derives its scope root.
+        assert_eq!(
+            derive_scope_root("ws/{ws}/connectors", "ws/a/connectors/nws"),
+            ScopeRoot::Path("ws/a".to_string())
         );
     }
 
@@ -2487,6 +2763,15 @@ mod tests {
     }
 
     #[test]
+    fn n7_kind_other_than_llm_or_http_is_also_refused() {
+        // N7 (nit, mutation-runner survivor): a mutation that narrows the
+        // check to "refuse only kind == \"llm\"" (instead of "refuse
+        // anything that isn't absent or \"http\"") survives unless some
+        // OTHER non-http kind is pinned refused too.
+        assert_invalid(parse(&record(&[("kind", "database")])), "kind");
+    }
+
+    #[test]
     fn should_kind_http_with_verb_access_still_parses() {
         assert!(matches!(
             parse(&record(&[("kind", "http")])),
@@ -2515,6 +2800,19 @@ mod tests {
         assert_invalid(
             parse(&record_va(&[("minIntervalSeconds", r#""+10""#)])),
             "min-interval-seconds",
+        );
+    }
+
+    #[test]
+    fn n9_calls_per_tree_plus_sign_is_refused() {
+        // N9 (nit, mutation-runner survivor): `parse_strict_decimal_u32`
+        // (shared by `callsPerTree`) has its OWN pin, distinct from
+        // `minIntervalSeconds`'s `parse_strict_decimal_u64` one above — a
+        // mutation that drops just the u32 helper's digit check survives
+        // without this.
+        assert_invalid(
+            parse(&record_va(&[("callsPerTree", r#""+3""#)])),
+            "calls-per-tree",
         );
     }
 
@@ -2653,16 +2951,18 @@ mod tests {
     #[test]
     fn a_step16_refusal_does_not_block_the_next_trees_first_call() {
         let mut l = LimiterState::new();
+        let mut claim_a: Option<FloorClaim> = None;
         let refused = AdmissionRequest {
             adr0094_refusal: Some(EgressError::new("some-adr0094-code", "over quota")),
             ..passing_admission()
         };
-        assert!(check_admission(&refused, &mut l, 1_000_000).is_err());
+        assert!(check_admission(&refused, &mut l, &mut claim_a, 1_000_000).is_err());
         // The NEXT tree's first call, shortly after, must not be blocked by
         // the refused tree's tentative floor claim.
+        let mut claim_next: Option<FloorClaim> = None;
         let next = passing_admission();
         assert!(
-            check_admission(&next, &mut l, 1_000_000 + 1_000).is_ok(),
+            check_admission(&next, &mut l, &mut claim_next, 1_000_000 + 1_000).is_ok(),
             "a step-16-refused tree blocked the next tree's first call"
         );
     }
@@ -2671,12 +2971,37 @@ mod tests {
 
     #[test]
     fn nit_clock_rollback_reports_the_full_conservative_floor_wait() {
+        // Fix round 2 correction: the PREVIOUS version of this test pinned
+        // "wait 10s" — the floor's own duration, not the true conservative
+        // wait. A clock rolled back to 0 after a genuine admission at
+        // 3,600,000ms must report the wait until the clock catches back up
+        // to `last + floor` (3,610,000ms), i.e. 3610s — reporting only the
+        // floor (10s) would understate how long a caller actually needs to
+        // wait, since `now_ms` staying near 0 keeps failing the check every
+        // 10s for the next hour.
         let mut l = LimiterState::new();
         assert!(l.admit(true, 10, 3_600_000).is_ok());
         let e = l.admit(true, 10, 0).unwrap_err();
-        // A rolled-back clock must never produce a SHORTER wait than the
-        // full floor — `saturating_sub` floors elapsed time at zero rather
-        // than treating the rollback as forward elapsed time.
-        assert!(e.detail.contains("wait 10s"), "{}", e.detail);
+        assert!(e.detail.contains("wait 3610s"), "{}", e.detail);
+    }
+
+    #[test]
+    fn nit_floor_wait_rounds_up_to_the_next_whole_second() {
+        // N16: a mutation that changes the floor-wait's `div_ceil` to plain
+        // integer division survives unless a non-exact-multiple-of-1000
+        // remainder is pinned — 1500ms remaining must round UP to 2s, not
+        // down to 1s.
+        let mut l = LimiterState::new();
+        assert!(l.admit(true, 10, 0).is_ok());
+        let e = l.admit(true, 10, 8_500).unwrap_err();
+        assert!(e.detail.contains("wait 2s"), "{}", e.detail);
+    }
+
+    #[test]
+    fn nit_block_wait_rounds_up_to_the_next_whole_second() {
+        let mut l = LimiterState::new();
+        l.record_retry_after_seconds(2, 0);
+        let e = l.admit(true, 10, 500).unwrap_err();
+        assert!(e.detail.contains("wait 2s"), "{}", e.detail);
     }
 }

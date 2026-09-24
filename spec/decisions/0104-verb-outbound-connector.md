@@ -84,7 +84,9 @@ it, or removing a route from `verbs`, takes effect at the next call.
 root**: the object at the connector's path truncated after the last segment that matched a placeholder
 of `RESTACT_EGRESS_CONNECTOR_PREFIX` (for the pattern `ws/{ws}/connectors` and the connector
 `ws/a/connectors/nws`, the object `ws/a`). A pattern with no placeholder has no scope root, and the rule
-is vacuous. An absent scope root refuses. The refusal is `outbound-not-admitted`, rule `scope-owner`. A
+is vacuous. A connector whose own path does not literally match `RESTACT_EGRESS_CONNECTOR_PREFIX`'s
+non-placeholder segments at their positions has no scope root either, and refuses the same way. An
+absent scope root refuses. The refusal is `outbound-not-admitted`, rule `scope-owner`. A
 deployment that lets many principals write under one scope can therefore leave the choice of which
 connectors verbs may use to that scope's owner alone, with no new policy verb. The embedder surface of
 ADR-0094 is not affected.

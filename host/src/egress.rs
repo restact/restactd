@@ -2264,12 +2264,18 @@ pub(crate) fn connector_policy(
     Ok(rec)
 }
 
-/// D3 step 9 (ADR-0104's own numbering): "the connector's own-policy checks of
-/// ADR-0094 D1/D3, unchanged and still absent-indistinguishable" — governedness
-/// ([`connector_policy`]) AND the `read` use-grant being explicit, run
-/// together exactly as [`validate`] already runs them, because ADR-0104 U-1
-/// (`outbound.rs`) needs this SAME bundle at its own step 9, reusing it rather
-/// than re-deriving it (fix round 1, B2). `pub(crate)` for that reuse.
+/// D3 step 9 (ADR-0104's own numbering): the connector's own-policy checks of
+/// ADR-0094 D1/D3 — governedness ([`connector_policy`]) AND the `read`
+/// use-grant being explicit — run together exactly as [`validate`] already
+/// runs them, because ADR-0104 U-1 (`outbound.rs`) needs this SAME bundle at
+/// its own step 9, reusing it rather than re-deriving it (fix round 1, B2).
+/// `pub(crate)` for that reuse.
+///
+/// Fix round 2 correction: this bundle is NOT uniformly indistinguishable.
+/// An ungoverned connector refuses with the distinct `egress-connector-
+/// ungoverned` code; only "read only inherited/defaulted" (`read-not-
+/// explicit`, below) shares `egress-denied` with a plain lack-of-read —
+/// governedness was never meant to hide behind the read-admission signal.
 pub(crate) fn connector_own_policy_checks(
     raw_policy: Option<String>,
     connector: &str,
