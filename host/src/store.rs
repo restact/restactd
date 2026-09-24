@@ -2677,6 +2677,97 @@ mod tests {
         );
     }
 
+    // ---- F-2 (2026-09-24): `registrations.json` has the IDENTICAL bug -------
+    // ---- (state-F2.md's read-site map, line ~1371) — same two rules --------
+    //
+    // `registrations.json` is parsed by the exact same
+    // `serde_json::from_slice(&data).unwrap_or_default()` pattern one block
+    // below the deployments manifest in `FsStore::open`, and `put_registration`/
+    // `delete_registration` have the identical no-read-before-write gap. These
+    // four pins mirror the deployment pins above one-for-one.
+    const CORRUPT_REGS_SENTINEL: &str = "SENTINEL-FS-REGS-CORRUPT-9c2e";
+
+    fn corrupt_regs_bytes() -> Vec<u8> {
+        format!(
+            r#"[{{"id":"z","kind":"schedule","owner":"anonymous","target":"z:z","interval_seconds":"{CORRUPT_REGS_SENTINEL}","created_at_unix":0,"last_fired_unix":0}}]"#
+        )
+        .into_bytes()
+    }
+
+    /// RED (F-2): opening a store whose `registrations.json` exists but fails
+    /// to parse must error — today it succeeds with zero registrations.
+    #[test]
+    fn fsstore_open_errors_on_corrupt_present_registration_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            s.put_registration(&sample_registration("sch-1")).unwrap();
+        }
+        fs::write(dir.path().join("registrations.json"), corrupt_regs_bytes()).unwrap();
+        let reopened = FsStore::open(dir.path());
+        assert!(
+            reopened.is_err(),
+            "a corrupt-but-present registrations.json must fail to open, not silently load as \
+             empty (got Ok with {:?} registrations)",
+            reopened.map(|s| s.registrations().unwrap().len())
+        );
+    }
+
+    /// RED (F-2): once `open` reports the corruption, its error text must
+    /// never echo the manifest's own bytes.
+    #[test]
+    fn fsstore_open_corrupt_registration_manifest_error_never_echoes_stored_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        FsStore::open(dir.path()).unwrap();
+        fs::write(dir.path().join("registrations.json"), corrupt_regs_bytes()).unwrap();
+        let err = match FsStore::open(dir.path()) {
+            Err(e) => e,
+            Ok(_) => panic!(
+                "must error on a corrupt manifest (see \
+                 fsstore_open_errors_on_corrupt_present_registration_manifest)"
+            ),
+        };
+        let text = err.to_string();
+        assert!(
+            !text.contains(CORRUPT_REGS_SENTINEL),
+            "error text echoes the stored bytes verbatim: {text:?}"
+        );
+    }
+
+    /// RED (F-2): a LIVE store handle must refuse a `put_registration` once
+    /// the on-disk file is externally corrupted under it, rather than
+    /// blindly clobbering it.
+    #[test]
+    fn fsstore_put_registration_refuses_to_overwrite_externally_corrupted_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_registration(&sample_registration("sch-1")).unwrap();
+        let manifest_path = dir.path().join("registrations.json");
+        let corrupt = corrupt_regs_bytes();
+        fs::write(&manifest_path, &corrupt).unwrap();
+
+        let result = s.put_registration(&sample_registration("sch-2"));
+        assert!(
+            result.is_err(),
+            "put_registration must refuse to write once the on-disk manifest fails to parse, \
+             not silently overwrite it"
+        );
+        let after = fs::read(&manifest_path).unwrap();
+        assert_eq!(
+            after, corrupt,
+            "a refused write must leave the corrupted manifest byte-for-byte untouched"
+        );
+    }
+
+    /// GREEN no-change: a MISSING registrations file keeps meaning "no
+    /// registrations" — only a PRESENT-but-unparseable file becomes an error.
+    #[test]
+    fn fsstore_open_with_absent_registration_manifest_still_means_no_registrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        assert!(s.registrations().unwrap().is_empty());
+    }
+
     // ---- F-2 GREEN no-change: existing meanings must survive the fix -------
 
     /// GREEN no-change: a MISSING manifest (no file at all) keeps meaning "no
