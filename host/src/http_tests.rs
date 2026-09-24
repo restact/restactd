@@ -9340,6 +9340,40 @@ fn oidc_jwks_url_scheme_gate_trailing_dot_localhost_refused() {
     assert!(!ok("http://localhost./jwks"));
 }
 
+/// F1 review I-1 (Important): the refuse direction of the typed `Ipv4`/
+/// `Ipv6` arms was UNPINNED -- mutation M5 (replacing both match arms with
+/// `=> true`, accepting plaintext `http://` to ANY IP literal, e.g. a
+/// remote `http://203.0.113.9/jwks`) survived every OIDC/JWKS test in the
+/// suite. The old hand-scan's literal `matches!(host, "127.0.0.1" |
+/// "localhost" | "::1")` was immune to this class by construction (a typo'd
+/// `=> true` there would still only match the three literal strings); the
+/// new `is_loopback()` predicate is one edit away from a remote-plaintext
+/// accept, and nothing was RED for it. These pin the refusal explicitly.
+#[test]
+fn oidc_jwks_url_scheme_gate_remote_ip_literals_refused() {
+    use crate::jwks_url_is_secure as ok;
+
+    // A documentation/example-range IPv4 (RFC 5737) and an example IPv6
+    // (RFC 3849) -- neither is loopback, both must be refused.
+    assert!(!ok("http://192.0.2.1/jwks"));
+    assert!(!ok("http://[2001:db8::1]/jwks"));
+    // The IPv4 "any" address and its IPv6 equivalent -- not loopback either
+    // (a listener bound to `0.0.0.0` accepts connections from anywhere, it
+    // is not "this host only"), so `is_loopback()` is false for both and
+    // they are refused.
+    assert!(!ok("http://0.0.0.0/jwks"));
+    assert!(!ok("http://[::]/jwks"));
+    // An IPv4-mapped IPv6 literal for loopback. `url::Url::parse` yields
+    // `Host::Ipv6(::ffff:127.0.0.1)` (confirmed against the url crate
+    // directly), and `Ipv6Addr::is_loopback()` is `false` for this form --
+    // it only recognizes the unmapped `::1`. So this is REFUSED by the
+    // current code, even though ureq would in fact dial a loopback address
+    // for it (an over-strict refusal, safe direction, not a security hole:
+    // it costs a legitimate dev/test configuration a working shortcut, it
+    // never lets a remote host through).
+    assert!(!ok("http://[::ffff:127.0.0.1]/jwks"));
+}
+
 // =========================================================================
 // OPTIONS on verbs + repo-doc fallback
 // =========================================================================
