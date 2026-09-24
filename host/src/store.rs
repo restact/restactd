@@ -2521,6 +2521,173 @@ mod tests {
         assert_eq!(recs[0].produces.as_deref(), Some("text/html"));
     }
 
+    // ---- F-2 (2026-09-24): a corrupt FS deployment manifest must error, ----
+    // ---- never silently load as empty -------------------------------------
+    //
+    // `FsStore::open` (line ~1361) parses `deployments.json` with
+    // `serde_json::from_slice(&data).unwrap_or_default()` — a corrupt-but-
+    // PRESENT manifest is swallowed into an empty `HashMap`, unlike:
+    //   - the sibling `format.json` stamp two blocks above it in the SAME
+    //     function, which refuses to load on an unparseable stamp;
+    //   - `FsStore::get_attrs` (line ~1547), fixed under ADR-0100 ruling 9 to
+    //     turn a `Category::Data` parse failure into a position-only error
+    //     ("invalid stored-object record at line L column C") instead of
+    //     echoing the stored bytes;
+    //   - the PostgreSQL backend's `deployments()`/`deployment()`
+    //     (`pg/store.rs`'s `map_deployment_row_err`), which turns the same
+    //     condition into `io::Error::other("invalid deployments record
+    //     (schema mismatch)")` — no stored content, no position (`from_value`
+    //     has none) — which reaches HTTP as 500 `store-error` via
+    //     `DeployError::Io` (`management.rs`'s deploy/rollback handlers).
+    //
+    // A sentinel value is planted inside the corrupt JSON's `fuel` field
+    // (declared `u64`) so a type-mismatch error that echoes the offending
+    // scalar (serde's default `Display`, e.g. `invalid type: string
+    // "SENTINEL-…", expected u64`) is caught by these pins.
+    const CORRUPT_MANIFEST_SENTINEL: &str = "SENTINEL-FS-MANIFEST-CORRUPT-7f19";
+
+    fn corrupt_manifest_bytes() -> Vec<u8> {
+        format!(
+            r#"[{{"route":"z:z","kind":"action","sha256":"z","fuel":"{CORRUPT_MANIFEST_SENTINEL}","memory_bytes":1,"wall_clock_ms":1}}]"#
+        )
+        .into_bytes()
+    }
+
+    /// RED (F-2): opening a store whose `deployments.json` exists but fails to
+    /// parse must error — today it succeeds with zero deployments, which is
+    /// indistinguishable from "no deployments were ever made".
+    #[test]
+    fn fsstore_open_errors_on_corrupt_present_deployment_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            s.put_deployment(&rec("a:b", "h1")).unwrap();
+        }
+        fs::write(dir.path().join("deployments.json"), corrupt_manifest_bytes()).unwrap();
+        let reopened = FsStore::open(dir.path());
+        assert!(
+            reopened.is_err(),
+            "a corrupt-but-present deployments.json must fail to open, not silently load as \
+             empty (got Ok with {:?} deployments)",
+            reopened.map(|s| s.deployments().unwrap().len())
+        );
+    }
+
+    /// RED (F-2): once `open` reports the corruption, its error text must
+    /// never echo the manifest's own bytes (mirrors `get_attrs`'s and PG's
+    /// `map_deployment_row_err`'s position/kind-only substitution) — a
+    /// deployer's own route/policy/subject strings live in this file.
+    #[test]
+    fn fsstore_open_corrupt_manifest_error_never_echoes_stored_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        FsStore::open(dir.path()).unwrap();
+        fs::write(dir.path().join("deployments.json"), corrupt_manifest_bytes()).unwrap();
+        let err = match FsStore::open(dir.path()) {
+            Err(e) => e,
+            Ok(_) => panic!(
+                "must error on a corrupt manifest (see \
+                 fsstore_open_errors_on_corrupt_present_deployment_manifest)"
+            ),
+        };
+        let text = err.to_string();
+        assert!(
+            !text.contains(CORRUPT_MANIFEST_SENTINEL),
+            "error text echoes the stored bytes verbatim: {text:?}"
+        );
+    }
+
+    /// RED (F-2): the worst consequence — proved, not assumed. Today, a
+    /// corrupt-but-present manifest is read as empty at `open`, and the NEXT
+    /// deploy blindly serializes that (wrongly empty) in-memory map back over
+    /// the file, permanently destroying every pre-corruption deployment
+    /// record with no signal. Once fixed, `open` refuses to load at all, so
+    /// there is no live store to deploy against and the corrupt bytes are
+    /// left completely untouched for forensics/manual recovery.
+    #[test]
+    fn fsstore_corrupt_manifest_then_deploy_history_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            s.put_deployment(&rec("a:b", "h1")).unwrap();
+            s.put_deployment(&rec("c:d", "h2")).unwrap();
+        }
+        let manifest_path = dir.path().join("deployments.json");
+        let corrupt = corrupt_manifest_bytes();
+        fs::write(&manifest_path, &corrupt).unwrap();
+
+        match FsStore::open(dir.path()) {
+            Err(_) => {
+                // Fixed behavior: refusing to load must not touch the file.
+                let after = fs::read(&manifest_path).unwrap();
+                assert_eq!(
+                    after, corrupt,
+                    "a refused open must leave the corrupt manifest byte-for-byte untouched"
+                );
+            }
+            Ok(reopened) => {
+                // Precondition for the defect this test exists to prove.
+                assert_eq!(
+                    reopened.deployments().unwrap().len(),
+                    0,
+                    "defect precondition: a corrupt manifest silently loads as empty"
+                );
+                reopened.put_deployment(&rec("e:f", "h3")).unwrap();
+                let after = fs::read(&manifest_path).unwrap();
+                let routes: Vec<String> = serde_json::from_slice::<Vec<DeploymentRecord>>(&after)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.route)
+                    .collect();
+                panic!(
+                    "HISTORY LOSS CONFIRMED: after a silent-empty read + one deploy, \
+                     deployments.json now contains only {routes:?} — the pre-corruption \
+                     records 'a:b' and 'c:d' are permanently gone. FsStore::open must error on \
+                     a corrupt-but-present manifest instead of defaulting to empty (see \
+                     fsstore_open_errors_on_corrupt_present_deployment_manifest)."
+                );
+            }
+        }
+    }
+
+    /// RED (F-2): even short of a full re-`open`, a LIVE store handle must
+    /// never blindly clobber a manifest that was externally corrupted under
+    /// it (disk corruption, a manual edit, another process) — "no write path
+    /// may overwrite a manifest it failed to parse". Today `put_deployment`
+    /// never reads the file at all; it just serializes its in-memory map over
+    /// whatever is there, silently erasing the evidence of corruption.
+    #[test]
+    fn fsstore_put_deployment_refuses_to_overwrite_externally_corrupted_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_deployment(&rec("a:b", "h1")).unwrap();
+        let manifest_path = dir.path().join("deployments.json");
+        let corrupt = corrupt_manifest_bytes();
+        fs::write(&manifest_path, &corrupt).unwrap();
+
+        let result = s.put_deployment(&rec("c:d", "h2"));
+        assert!(
+            result.is_err(),
+            "put_deployment must refuse to write once the on-disk manifest fails to parse, not \
+             silently overwrite it"
+        );
+        let after = fs::read(&manifest_path).unwrap();
+        assert_eq!(
+            after, corrupt,
+            "a refused write must leave the corrupted manifest byte-for-byte untouched"
+        );
+    }
+
+    // ---- F-2 GREEN no-change: existing meanings must survive the fix -------
+
+    /// GREEN no-change: a MISSING manifest (no file at all) keeps meaning "no
+    /// deployments" — only a PRESENT-but-unparseable file becomes an error.
+    #[test]
+    fn fsstore_open_with_absent_manifest_still_means_no_deployments() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        assert!(s.deployments().unwrap().is_empty());
+    }
+
     // ---- ADR-0089: DeploymentRecord::apply_history --------------------------
 
     /// A fresh key (no prior record at this route): both timestamps are set to
