@@ -12,7 +12,7 @@ every variable, explains the security posture, and gives a production checklist.
 | `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. Set `0.0.0.0:8080` to expose beyond localhost — **only with auth enabled** (see [Security](#security)). |
 | `RESTACT_CORS_ALLOW_ORIGIN` | *(unset)* | Cross-origin access for browser clients ([ADR-0041](../spec/decisions/0041-cors-for-browser-clients.md)). **Absent/empty → CORS off** (same-origin only — the bundled site/playground call same-origin and need nothing). Set to an exact origin (e.g. `http://localhost:8090`, or a comma-separated list) or `*` to emit `Access-Control-*` headers + answer preflight `OPTIONS`, so a browser client on another origin can call the API. Allowed methods GET/POST/PUT/PATCH/DELETE/OPTIONS; request headers `authorization`/`content-type`/`idempotency-key`/`if-match`/`if-none-match`/`prefer`; exposes `etag`/`location`. **No credentials reflected** (bearer-token auth, not cookies) — so `*` is legal and CORS grants no new authority. |
 | `RESTACT_SITE_DIR` | `site` | Directory served as the static website + playground. |
-| `RESTACT_DATA_DIR` | *(unset)* | Enables the durable content-addressed `FsStore` at this path. **Absent → in-memory, ephemeral** (everything is lost on restart). |
+| `RESTACT_DATA_DIR` | *(unset)* | Enables the durable content-addressed `FsStore` at this path. **Absent → in-memory, ephemeral** (everything is lost on restart) — that path is unchanged. **Set, but `FsStore::open` fails for any reason** (an unwritable directory, or a corrupt `deployments.json`/`registrations.json`/`format.json`) **is a FATAL boot refusal** (ADR-0100 ruling F-2, 2026-09-24) — matching a bad `RESTACT_DATABASE_URL` below; it never silently (or loudly) falls back to an ephemeral store, which would lose every write at the next restart. |
 | `RESTACT_DATABASE_URL` | *(unset)* | Enables the optional **PostgreSQL active-active backend** ([ADR-0050](../spec/decisions/0050-postgres-active-active-backend.md)) — N stateless nodes behind a load balancer sharing one Postgres. Takes precedence over `RESTACT_DATA_DIR`. **Requires the `postgres` Cargo feature** (else a warning + fallback to the filesystem/in-memory store). A bad URL is fatal. See [Clustering](#clustering--horizontal-scaling-postgresql) for the full `RESTACT_PG_*` knobs. |
 | `RESTACT_OPENAPI_SPEC` | *(unset)* | Path to an operator-authored OpenAPI 3.1 **base document** ([ADR-0055](../spec/decisions/0055-operator-supplied-openapi-base.md)) that `GET /openapi.json` merges with the live generated parts on every request: `info."x-restact"` and each verb's `x-restact-verb` always stay live, a path/method the base already documents keeps the operator's own operation object (only its descriptor is refreshed), and everything else — notably the data plane, which the generator never documents on its own — passes through untouched. `.yaml`/`.yml` parses as YAML, anything else as JSON. **Absent → exactly today's fully-generated document.** A missing file or a syntax error is fatal at startup. See `openapi/examples/library.openapi.yaml` for a worked example. |
 
@@ -305,12 +305,14 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   now re-read and parse the on-disk manifest before writing and refuse — leaving the file
   byte-for-byte untouched — if it no longer parses, rather than blindly overwriting a manifest
   corrupted since `open` (external edit, disk corruption, a concurrent process); a missing file is
-  unchanged and still means "no records". At boot, `FsStore::open`'s error is handled by
-  `open_backends` exactly like any other unreadable/unwritable data dir (see the bind-mounted data
-  dir note below): a `warning:` line on stderr naming the failure, then a fallback to the
-  ephemeral in-memory store — a corrupt manifest is now LOUD (a warning plus a visibly-empty
-  store) instead of SILENT (an empty store with no signal at all), but it does not by itself halt
-  the process. A REFUSED MID-LIFE write (an already-running host, manifest corrupted under a live
+  unchanged and still means "no records". **At boot, `FsStore::open`'s error is now a FATAL boot
+  refusal** (same-day orchestrator ruling, folded into F-2): `open_backends` no longer falls back
+  to an ephemeral `MemStore` for ANY `RESTACT_DATA_DIR`-open failure (unwritable dir, corrupt
+  `format.json`, or a corrupt manifest) — a `fatal:` pair on stderr naming the path and the
+  failure, then `exit(1)`, matching the already-fatal bad-`RESTACT_DATABASE_URL` path; an operator
+  who configured a data dir asked for durability, and a silent/warning-only fallback would lose
+  every write at the next restart. An UNSET `RESTACT_DATA_DIR` is unchanged (ephemeral, no
+  warning). A REFUSED MID-LIFE write (an already-running host, manifest corrupted under a live
   store) surfaces differently: it reaches the deploy/rollback HTTP surface as the same 500
   `store-error` any other store fault gives (`DeployError::Io`), matching the PostgreSQL backend's
   own shape-mismatch handling above.
@@ -478,5 +480,6 @@ docker run -d -p 8080:8080 \
 ```
 
 > A **bind-mounted** data dir (`-v ./data:/data`) must be writable by the image's non-root user
-> (uid 10001), or the durable store silently falls back to in-memory. A **named volume**
-> (`-v restact-data:/data`, as above) inherits the right ownership automatically.
+> (uid 10001), or the container **refuses to boot** (ADR-0100 ruling F-2, 2026-09-24 — an
+> unwritable `RESTACT_DATA_DIR` is a fatal error, never a silent fallback to in-memory). A
+> **named volume** (`-v restact-data:/data`, as above) inherits the right ownership automatically.

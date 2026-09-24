@@ -231,7 +231,12 @@ struct Backends {
 /// backends over one `PgBackend` (requires the `postgres` feature, else a warning +
 /// fallback); else a data dir → durable filesystem; else in-memory (ephemeral); both
 /// with the single-node in-process backends. A bad DB URL is fatal — silently falling
-/// back to a per-node store would split a cluster's state.
+/// back to a per-node store would split a cluster's state. A data dir that fails to
+/// open (unwritable, or — ADR-0100 ruling F-2, 2026-09-24 — a corrupt manifest) is
+/// ALSO fatal, for the same reason: an operator who configured `RESTACT_DATA_DIR`
+/// asked for durability, and falling back to `MemStore` would silently lose every
+/// write at the next restart. An UNSET data dir keeps meaning ephemeral in-memory —
+/// that path is unchanged.
 fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     #[cfg(feature = "postgres")]
     if let Some(url) = pg_url {
@@ -281,11 +286,23 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
                 Arc::new(s)
             }
             Err(e) => {
-                tracing::warn!(
+                // ADR-0100 ruling F-2 (2026-09-24, orchestrator): an operator who set
+                // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
+                // falling back to an ephemeral MemStore would lose every write at
+                // the next restart, which is data loss disguised as a working
+                // server. FATAL for ANY FsStore::open failure (an unwritable dir, a
+                // corrupt format.json, or a corrupt deployments.json/
+                // registrations.json), matching the bad-RESTACT_DATABASE_URL
+                // precedent above and the lock-establishment fatal pair below.
+                tracing::error!(
                     target: telemetry::facade::TARGET_BOOT,
-                    "warning: cannot open RESTACT_DATA_DIR={dir}: {e}; using in-memory"
+                    "fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"
                 );
-                Arc::new(MemStore::new())
+                tracing::error!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions, or (for a corrupt manifest) restore it from a backup or move it aside to start with no deployments/registrations, then restart."
+                );
+                std::process::exit(1);
             }
         },
         None => {

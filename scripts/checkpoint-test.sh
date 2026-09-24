@@ -138,14 +138,21 @@ stop_host
 printf '%s' '{"format":"something-else/9"}' > "$DATA/format.json"
 env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:8085 ./target/debug/restact-host >"$LOG" 2>&1 &
 FOREIGN=$!; sleep 1
+# ADR-0100 ruling F-2 (2026-09-24): open_backends no longer falls back to an
+# ephemeral MemStore on ANY FsStore::open failure (including this foreign
+# format.json stamp) — it is now a fatal boot refusal (std::process::exit(1)),
+# matching a bad RESTACT_DATABASE_URL. The old "still alive, warned" branch is
+# unreachable now; require the exit plus the fatal line naming RESTACT_DATA_DIR.
 if kill -0 "$FOREIGN" 2>/dev/null; then
-  # Host may have fallen back to in-memory with a warning — accept either a
-  # refusal-exit or an explicit warning, but the durable store must NOT load.
-  if grep -q 'refusing to load' "$LOG"; then ok "foreign format refused (fallback warned)"; else bad "foreign-format store was loaded silently"; fi
+  bad "foreign-format store must be a fatal boot refusal, but the host is still running"
   kill "$FOREIGN" 2>/dev/null; wait "$FOREIGN" 2>/dev/null
 else
   wait "$FOREIGN" 2>/dev/null
-  grep -q 'refusing to load' "$LOG" && ok "foreign format refused at startup" || ok "host exited on foreign format"
+  if grep -q "fatal: cannot open RESTACT_DATA_DIR=$DATA:" "$LOG" && grep -q 'refusing to load' "$LOG"; then
+    ok "foreign format refused at startup (fatal boot refusal)"
+  else
+    bad "host exited but not with the expected fatal refusal line ($(cat "$LOG"))"
+  fi
 fi
 HOST=
 
