@@ -1155,7 +1155,7 @@ stored/deployment content verbatim.
   first pass left two driven sites on a targeted `.replace()` of one named value instead of the
   whole rendered error (`management.rs`'s auto-create-object warning, `wasm_exec.rs`'s bound
   object.set drop and atomic-commit-discard warnings at two sites) — a second caller-controlled
-  value elsewhen in the same error text passed through unescaped. Both now escape the whole `{e}`
+  value elsewhere in the same error text passed through unescaped. Both now escape the whole `{e}`
   via `escape_for_audit` before formatting it into the line, closing that gap; also fixed in the
   same round: `escape_for_audit`/`escape_field` now treat U+0085 (NEL), U+2028 (LINE SEPARATOR) and
   U+2029 (PARAGRAPH SEPARATOR) as forge vectors alongside the ASCII/C1 control ranges, since a
@@ -1168,23 +1168,45 @@ stored/deployment content verbatim.
   is never `{:?}`-dumped; only the key's kind is named. **Round-1 fix:** the first pass matched only
   a known-literal userinfo prefix, missing a `ureq`/`url::Url` percent-normalized re-serialization
   of the same userinfo, a raw (non-percent-encoded) `#`/`?` byte inside it, and a missing/typo'd URL
-  scheme. `redact_url` now parses with `url::Url` (added as a direct dependency, same locked
-  version already in the tree transitively) and clears username/password when parsing succeeds
-  with a host; `redact_url`/`redact_url_in` both fall back to a generic userinfo-shaped scrub,
-  never a known-prefix replace, when the input doesn't parse as a normal URL.
+  scheme. `redact_url` began parsing with `url::Url` (added as a direct dependency, same locked
+  version already in the tree transitively) and clearing username/password when parsing succeeds
+  with a host, but fell back to a lenient hand scan — which still echoed the input — for anything
+  `url::Url` rejected or found no host in. **Round-2 fix (2026-09-24, review-B6-c7b-sec.md R2-B1):**
+  the lenient fallback is deleted. `redact_url`'s decision is now exactly: (1) no `@` at all in the
+  raw value → unchanged, byte-identical (no re-serialization); (2) `url::Url::parse` fails, OR the
+  parsed URL has an empty username AND no password despite the raw value carrying an `@` (the `@`
+  is unaccounted for — e.g. `https://u/PW@host` parses fine with host `u`, but the whole userinfo
+  landed in the path) → the fixed literal `<unparseable url>`, **never any byte of the input**;
+  (3) otherwise splice the userinfo span out of the RAW string (keeping the operator's own
+  spelling — case, path bytes, unresolved `..` segments) and verify the splice by re-parsing it and
+  comparing to the originally parsed URL with credentials cleared, falling back to the placeholder
+  on a mismatch (guards against a raw byte, e.g. a backslash inside a special-scheme authority,
+  silently shifting where the real host is). `redact_url_in` (the sibling for text that EMBEDS a
+  URL, e.g. a `ureq` transport error) is unchanged by round 2 — it is, and always was, a purely
+  generic `://…@` scrub; it never parses with `url::Url` at all.
 - **F-2/m-1 (stored-content echo).** `FsStore::get_attrs`, `pg/store.rs`'s `get_attrs()`/`query()`/
-  `registrations()`, and the OpenBao metadata/timestamp response parse each mapped a `serde_json`
-  (or, for the timestamp, an RFC3339) parse/shape error through verbatim; a `Category::Data` error
-  Displays the offending scalar from the record itself. These do **not** collapse to one identical
-  message shape: `FsStore::get_attrs` and the OpenBao response-shape mismatch report a fixed
-  message that names the parse **position** (line/column), never the value — the same shape
-  `secrets.rs::read_map`'s `FileSecretsBackend` already used for a corrupt secrets file, generalized
-  here to the object store and to the OpenBao backend. `pg/store.rs`'s three call sites (now unified
-  behind one `map_deployment_row_err` mapper, added in the round-1 fix so `get_attrs`/`query`/
-  `registrations` can't drift from each other) report a **fixed, position-free** message instead —
-  `serde_json::from_value` parses an already-decoded `Value`, which carries no line/column to name.
-  `Category::Syntax`/`Category::Eof` are unaffected throughout and keep serde's own text, since
-  that text never quotes the input.
+  `registrations()`/`deployments()`/`deployment()`, and the OpenBao metadata/timestamp response
+  parse each mapped a `serde_json` (or, for the timestamp, an RFC3339) parse/shape error through
+  verbatim; a `Category::Data` error Displays the offending scalar from the record itself. These do
+  **not** collapse to one identical message shape: `FsStore::get_attrs` and the OpenBao
+  response-shape mismatch report a fixed message that names the parse **position** (line/column),
+  never the value — the same shape `secrets.rs::read_map`'s `FileSecretsBackend` already used for a
+  corrupt secrets file, generalized here to the object store and to the OpenBao backend; the OpenBao
+  *timestamp* error (as opposed to the response-shape one) names no position at all, only its own
+  fixed text ("not a valid RFC3339 UTC timestamp"). `pg/store.rs` has **five** `serde_json::from_value`
+  call sites, not a single unified mapper: `deployments()`/`deployment()` keep their own
+  `map_deployment_row_err`, whose fixed text names the record "deployments" (accurate for those two
+  — this is genuinely a deployments record). **Round-2 fix (review-B6-c7b-sec.md R2-m2):**
+  `get_attrs()`/`query()` (object attrs) and `registrations()` were also routed through
+  `map_deployment_row_err` in the round-1 fix, so a corrupt attrs or registration row was
+  misreported as "invalid deployments record" — a neutral sibling, `map_stored_row_err(e, kind)`,
+  now reports "invalid object record"/"invalid registration record" for those three sites instead;
+  `FsStore::get_attrs` keeps its own, unrelated position-only mapping (line/column) and was never
+  meant to share a mapper with the PostgreSQL store — round 1's "one shared mapper" wording covering
+  both stores was a documentation error, corrected here. Every PG mapper's message is
+  **fixed and position-free** — `serde_json::from_value` parses an already-decoded `Value`, which
+  carries no line/column to name. `Category::Syntax`/`Category::Eof` are unaffected throughout and
+  keep serde's own text, since that text never quotes the input.
 - **P-4 (OpenBao error bodies).** An OpenBao HTTP error response's body (JSON or plain text) is
   OpenBao/policy-engine-controlled content this host has no business echoing to an arbitrary
   invoker or to stderr; `map_ureq_err` now reports only the status code plus a short fixed class

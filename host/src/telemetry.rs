@@ -20,48 +20,86 @@ use tracing::field::{Field, Visit};
 pub(crate) mod facade;
 
 /// ADR-0100 ruling 9 (2026-09-24, security round, P-3/P-4/B-1, round-1 fix
-/// B-1(a)/m-2): the ONE place an operator-configured URL's userinfo is
-/// stripped before it can reach a log line, a boot banner, or an HTTP
-/// `detail`. `RESTACT_OIDC_JWKS_URL`, `RESTACT_OIDC_ISSUER` and
+/// B-1(a)/m-2, ROUND 2 R2-B1): the ONE place an operator-configured URL's
+/// userinfo is stripped before it can reach a log line, a boot banner, or an
+/// HTTP `detail`. `RESTACT_OIDC_JWKS_URL`, `RESTACT_OIDC_ISSUER` and
 /// `RESTACT_SECRETS_URL` may all carry `user[:password]@` (a bearer
 /// credential riding as HTTP Basic auth, or a bare token spelled as the
 /// username) -- every site that ever echoed one of these verbatim now routes
 /// through here.
 ///
-/// Parses with `url::Url` first (already in the dependency tree via `ureq`;
-/// pinned here at the SAME locked version, so this adds zero new crates) --
-/// the spec-correct path for a well-formed URL, including shapes a hand
-/// scanner gets wrong (IDNA, IPv6 literals, a password containing its own
-/// `@`). When that parse doesn't yield a real host (a missing/typo'd scheme,
-/// e.g. `c7ru:user@host/path` with no `//`) OR fails outright (a RAW,
-/// not-yet-percent-encoded `#`/`?` byte inside the userinfo itself, which
-/// `url::Url` reads as the start of the fragment/query and rejects as an
-/// invalid authority) -- review-B6-c7b-sec.md m-2's two gaps -- this falls
-/// back to a lenient hand scan that still finds and strips a `user[:pass]@`
-/// prefix by hand, tolerating those raw bytes (a raw config value is not a
-/// serialized URL, so `url::Url`'s percent-encoding rules don't apply to it).
-///
-/// The scheme, host, port, path, query and fragment are UNCHANGED; only the
-/// authority's `user[:password]@` prefix is removed. A URL with no userinfo
-/// returns `Cow::Borrowed` unchanged (never re-serialized through `url::Url`,
-/// which could otherwise change bytes `url::Url` treats as equivalent but
-/// are not identical), so every existing byte-identical presence control (a
-/// URL with no userinfo) holds without a special case.
+/// R2-B1's decision, and ONLY this decision (the round-1 lenient hand-scan
+/// fallback is DELETED -- it echoed the input, which is exactly the leak
+/// this function exists to close):
+/// 1. If `s` contains no `@` at all, return it UNCHANGED (`Cow::Borrowed`,
+///    byte identity -- no re-serialization, no lowercasing, no dot-segment
+///    resolution, even for a well-formed URL with no userinfo).
+/// 2. Else parse with `url::Url` (already in the dependency tree via
+///    `ureq`, at the SAME locked version, so this adds zero new crates).
+///    If the parse fails outright, OR the parsed URL has an EMPTY username
+///    AND no password (the `@` is unaccounted for -- e.g. `https://u/PW@host`
+///    parses fine with host "u", but the whole userinfo landed in the path),
+///    return the fixed literal `<unparseable url>`, NEVER any byte of `s`.
+/// 3. Else splice the RAW string: cut the userinfo span out of `s` itself
+///    (from just after `://` through the last `@` before the first `/`,
+///    `?` or `#` that follows the authority) -- this is what keeps the
+///    operator's own spelling (case, unresolved `..` segments) instead of
+///    re-serializing through `url::Url` (R2-n1). Re-parse the spliced
+///    result and check it equals the originally parsed URL with username
+///    and password cleared; a mismatch (e.g. a raw backslash inside a
+///    special-scheme authority silently shifting where the real host is)
+///    also falls back to the placeholder rather than risk printing a
+///    wrong-but-plausible-looking URL.
 pub(crate) fn redact_url(s: &str) -> std::borrow::Cow<'_, str> {
-    if let Ok(mut parsed) = url::Url::parse(s) {
-        if parsed.has_host() {
-            if parsed.username().is_empty() && parsed.password().is_none() {
-                return std::borrow::Cow::Borrowed(s);
-            }
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            return std::borrow::Cow::Owned(parsed.to_string());
-        }
+    const PLACEHOLDER: &str = "<unparseable url>";
+    if !s.contains('@') {
+        return std::borrow::Cow::Borrowed(s);
     }
-    match lenient_userinfo_prefix(s) {
-        "" => std::borrow::Cow::Borrowed(s),
-        prefix => std::borrow::Cow::Owned(s.replacen(prefix, "", 1)),
+    let Ok(mut parsed) = url::Url::parse(s) else {
+        return std::borrow::Cow::Owned(PLACEHOLDER.to_string());
+    };
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return std::borrow::Cow::Owned(PLACEHOLDER.to_string());
     }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    let cleared = parsed;
+    match splice_userinfo(s) {
+        Some(spliced) => match url::Url::parse(&spliced) {
+            Ok(reparsed) if reparsed == cleared => std::borrow::Cow::Owned(spliced),
+            _ => std::borrow::Cow::Owned(PLACEHOLDER.to_string()),
+        },
+        None => std::borrow::Cow::Owned(PLACEHOLDER.to_string()),
+    }
+}
+
+/// [`redact_url`] step 3's splice: cut `s`'s userinfo span out of the RAW
+/// string (preserving the operator's own spelling) rather than
+/// re-serializing through `url::Url`. The span runs from just after the
+/// first `://` through the LAST `@` found before the first `/`, `?` or `#`
+/// that follows the authority -- the same authority-terminator set
+/// `redact_url_in` uses, minus whitespace (a raw, operator-typed value has
+/// no percent-encoding to protect a space with, but this function is only
+/// ever reached once `url::Url` has already accepted `s`, so an unescaped
+/// space cannot appear inside its authority). Returns `None` when `s` has
+/// no `"://"` or the authority (as delimited above) carries no `@` --
+/// [`redact_url`] treats either as the placeholder case.
+fn splice_userinfo(s: &str) -> Option<String> {
+    let scheme_marker = s.find("://")?;
+    let authority_start = scheme_marker + 3;
+    if authority_start > s.len() {
+        return None;
+    }
+    let authority_end = s[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(s.len(), |i| authority_start + i);
+    let authority = &s[authority_start..authority_end];
+    let at = authority.rfind('@')?;
+    let cut_end = authority_start + at + 1;
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..authority_start]);
+    out.push_str(&s[cut_end..]);
+    Some(out)
 }
 
 /// The sibling of [`redact_url`] for text that EMBEDS a URL rather than
@@ -112,33 +150,6 @@ pub(crate) fn redact_url_in<'a>(text: &'a str, _raw_url: &str) -> std::borrow::C
     }
     result.push_str(&text[last..]);
     std::borrow::Cow::Owned(result)
-}
-
-/// [`redact_url`]'s fallback for a `url` that `url::Url` either rejects
-/// outright or parses with no real host (review-B6-c7b-sec.md m-2): the
-/// exact `user[:password]@` (or bare `user@`) substring `url` carries
-/// immediately after its `scheme://` (or, absent one, from the very start of
-/// `url`), INCLUDING the trailing `@` -- empty when there is none. Unlike
-/// [`redact_url_in`]'s scrub, this scan does NOT stop at a raw `?` or `#` --
-/// this branch exists precisely because such a byte inside a RAW,
-/// operator-typed userinfo is legal (unlike inside a serialized URL, where
-/// it would already be percent-encoded), so it must not be mistaken for the
-/// start of a query/fragment here. The LAST `@` before the next `/`,
-/// whitespace, or `url`'s end is the authority/userinfo boundary, so a
-/// password that itself contains `@` is still handled correctly.
-fn lenient_userinfo_prefix(url: &str) -> &str {
-    let authority_start = url.find("://").map_or(0, |i| i + 3);
-    if authority_start > url.len() {
-        return "";
-    }
-    let authority_end = url[authority_start..]
-        .find(|c: char| c == '/' || c.is_whitespace())
-        .map_or(url.len(), |i| authority_start + i);
-    let authority = &url[authority_start..authority_end];
-    match authority.rfind('@') {
-        Some(at) => &authority[..=at],
-        None => "",
-    }
 }
 
 use tracing::{Event, Subscriber};

@@ -260,23 +260,33 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   multi-tenant deployment.
 - **Log hygiene.** Every caller-, guest- and deployer-chosen value the host interpolates into a
   log line is escaped before it reaches stderr (`escape_field`/`escape_for_audit`, ADR-0100
-  ruling 9, round-1 security fix) — a route, object path, principal label, or a guest's own
-  thrown error text can never forge a second stderr line (both escapers cover ASCII
-  control/newline bytes, `escape_for_audit`'s C1-control range, and the Unicode
-  U+0085/U+2028/U+2029 line-break vector) or quote stored/secret content back out. When an
-  underlying error's rendered text embeds more than one caller-controlled value (for example a
-  governed-tree denial naming both the caller's path and an ancestor anchor), the whole rendered
-  error text is escaped as one unit rather than a single value picked out of it. Operator-configured
-  URLs (`RESTACT_OIDC_JWKS_URL`, `RESTACT_SECRETS_URL`) have any `user:password@`/`user@` userinfo
-  stripped before appearing in a boot line, an error, or an OpenBao backend's status message —
-  covering the userinfo's raw spelling, a percent-normalized re-serialization of it, a raw
-  (non-percent-encoded) `#`/`?` byte inside it, and a missing/typo'd URL scheme; a JWK's own key
-  material is never logged, named only by kind (`oct`/`OKP`/unrecognized). A corrupted on-disk
-  object, a filesystem-stored deployment record, or an OpenBao response-body shape mismatch is
-  reported by position (line/column), never by quoting the record's own content back to whoever
-  triggered the read — except a PostgreSQL-backed deployment/registration/attrs row's shape
-  mismatch, which collapses to one fixed, position-free message (`serde_json::from_value` parses
-  an already-decoded value, which carries no line/column to report).
+  ruling 9, round-1 and round-2 security fixes) — a route, object path, principal label, or a
+  guest's own thrown error text can never forge a second stderr line (both escapers cover ASCII
+  control/newline bytes, the full C1-control range (U+0080-U+009F, `escape_for_audit` and, since
+  round 2, `escape_field` too), and the Unicode U+0085/U+2028/U+2029 line-break vector) or quote
+  stored/secret content back out. When an underlying error's rendered text embeds more than one
+  caller-controlled value (for example a governed-tree denial naming both the caller's path and
+  an ancestor anchor), the whole rendered error text is escaped as one unit rather than a single
+  value picked out of it. Operator-configured URLs (`RESTACT_OIDC_JWKS_URL`, `RESTACT_SECRETS_URL`)
+  have any `user:password@`/`user@` userinfo stripped before appearing in a boot line, an error, or
+  an OpenBao backend's status message. `redact_url` (round 2, `telemetry.rs`) is a fixed 3-step
+  decision: a value with no `@` at all prints unchanged; otherwise, once `url::Url` either fails
+  to parse it or parses it with no real userinfo despite the `@` (a missing/typo'd scheme, a raw
+  `#`/`?`/`/` byte inside the userinfo, or any other shape where the `@` is unaccounted for), the
+  WHOLE value is replaced with the fixed literal `<unparseable url>` — never any byte of the
+  operator's input; otherwise only the userinfo span is cut from the operator's own spelling
+  (case, path bytes, and any unresolved `..` segment all survive unchanged — the result is never
+  re-serialized through `url::Url`). A JWK's own key material is never logged, named only by kind
+  (`oct`/`OKP`/unrecognized). A corrupted on-disk object is reported by position (line/column),
+  never by quoting the record's own content back to whoever triggered the read. A PostgreSQL-backed
+  deployment/registration/attrs row's shape mismatch collapses to one fixed, position-free message
+  naming that row's own kind — "invalid deployments/object/registration record (schema mismatch)"
+  (`serde_json::from_value` parses an already-decoded value, which carries no line/column to
+  report) — and an OpenBao response-body shape mismatch is likewise position-free, naming only the
+  mismatch kind, never a line/column. **Pre-existing, not changed by this fix:** a corrupt
+  filesystem-stored deployment manifest is not reported by position at all — `FsStore` reads it
+  with `serde_json::from_slice(&data).unwrap_or_default()`, so a corrupt manifest is silently read
+  as zero deployments, with no error surfaced anywhere.
 
 > ⚠️ **Object data plane.** The data plane is **first-writer-owns**: the first writer of an object
 > owns it (`$owner`) and only the owner may write its *undeclared* properties (ADR-0023). But under

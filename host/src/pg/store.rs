@@ -244,11 +244,12 @@ impl Store for PgStore {
                 // B-3 (review-B6-c7b-sec.md, orchestrator ruling 9,
                 // 2026-09-24): a stored object's attrs are CALLER-chosen
                 // content; a `Category::Data` shape mismatch must not echo
-                // it. Routed through the same fixed, position-free mapper
-                // `deployments()`/`deployment()` already use (n-4: it names
-                // no line/column, unlike the JWKS/OpenBao position-only
-                // siblings).
-                Some(v) => serde_json::from_value(v).map_err(map_deployment_row_err),
+                // it. ROUND 2 R2-m2: routed through `map_stored_row_err`
+                // (kind "object"), never `map_deployment_row_err` -- an
+                // attrs row is not a deployments record, so it must not
+                // say so (n-4: it still names no line/column, unlike the
+                // JWKS/OpenBao position-only siblings).
+                Some(v) => serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "object")),
                 None => Ok(BTreeMap::new()),
             }
         })
@@ -418,9 +419,11 @@ impl Store for PgStore {
                     // B-3 (review-B6-c7b-sec.md, orchestrator ruling 9,
                     // 2026-09-24): an arbitrary object's attrs page --
                     // CALLER-chosen content, same mapper as `get_attrs`.
+                    // ROUND 2 R2-m2: `map_stored_row_err` (kind "object"),
+                    // never `map_deployment_row_err`.
                     serde_json::from_value(v)
                         .map(|attrs| QueryRow { path, attrs })
-                        .map_err(map_deployment_row_err)
+                        .map_err(|e| map_stored_row_err(e, "object"))
                 })
                 .collect::<io::Result<_>>()?;
             Ok(page_from_sorted(rows, &q))
@@ -472,10 +475,12 @@ impl Store for PgStore {
             for (v, last_fired) in rows {
                 // B-3/m-5 (review-B6-c7b-sec.md, orchestrator ruling 9,
                 // 2026-09-24): a registration record holds REGISTRANT-chosen
-                // `target`/`owner`/input; same fixed, position-free mapper
-                // as the deployments reader (n-4: names no line/column).
+                // `target`/`owner`/input. ROUND 2 R2-m2: `map_stored_row_err`
+                // (kind "registration"), never `map_deployment_row_err` --
+                // a registration row is not a deployments record (n-4:
+                // still names no line/column).
                 let mut rec: RegistrationRecord =
-                    serde_json::from_value(v).map_err(map_deployment_row_err)?;
+                    serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "registration"))?;
                 rec.last_fired_unix = last_fired as u64;
                 out.push(rec);
             }
@@ -764,7 +769,7 @@ mod tests {
                 .map(|(fn_idx, _)| {
                     let after = &production[fn_idx + "    fn ".len()..];
                     after
-                        .split(|c: char| c == '(' || c == '<')
+                        .split(['(', '<'])
                         .next()
                         .unwrap_or("")
                         .trim()

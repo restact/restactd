@@ -1628,15 +1628,20 @@ fn push_hex_escape(out: &mut String, c: char) {
 /// function escapes every ASCII control byte (0x00-0x1F, 0x7F) —
 /// INCLUDING TAB, unlike `escape_for_audit` — plus the space (0x20) and the
 /// backslash (0x5C, so a value can never forge a literal `\xNN` escape
-/// sequence of its own), U+0085 NEL, and U+2028/U+2029 (review-B6-c7b-sec.md
-/// n-5 item 2, orchestrator addendum 2026-09-24: each is a line break to a
-/// Unicode-aware line-oriented reader, not just a byte-oriented one) —
-/// ordinary multibyte UTF-8 (e.g. an accented letter) still passes through
-/// unchanged. Iterates `chars()`, not bytes, so it survives non-ASCII input
-/// intact (the same char-based approach `escape_for_audit` also uses since
-/// its own m-6 fix). The result: a value that used this escaper contains no
-/// space, tab, backslash, control byte, or Unicode line-break character, so
-/// it is exactly ONE token, and a parser may split a line on single ASCII
+/// sequence of its own), the FULL C1 range (U+0080-U+009F, matching
+/// `escape_for_audit` — review-B6-c7b-sec.md Round 2 nit, 2026-09-24: CSI
+/// (U+009B) and OSC (U+009D) are live terminal-control-injection vectors
+/// on a terminal, not merely line-forgery on a line-oriented reader, so
+/// the whole range is covered, not only U+0085 NEL), and U+2028/U+2029
+/// (review-B6-c7b-sec.md n-5 item 2, orchestrator addendum 2026-09-24: each
+/// is a line break to a Unicode-aware line-oriented reader, not just a
+/// byte-oriented one) — ordinary multibyte UTF-8 outside those ranges
+/// (e.g. an accented letter) still passes through unchanged. Iterates
+/// `chars()`, not bytes, so it survives non-ASCII input intact (the same
+/// char-based approach `escape_for_audit` also uses since its own m-6
+/// fix). The result: a value that used this escaper contains no space,
+/// tab, backslash, control byte, or Unicode line-break character, so it
+/// is exactly ONE token, and a parser may split a line on single ASCII
 /// spaces and read each field at its FIRST occurrence — true now, not
 /// merely "unsplittable" (ADR-0100 D10's superseded wording).
 ///
@@ -1652,7 +1657,7 @@ pub(crate) fn escape_field(s: &str) -> std::borrow::Cow<'_, str> {
         (c.is_ascii() && {
             let b = c as u8;
             b.is_ascii_control() || b == b' ' || b == b'\\'
-        }) || c == '\u{85}'
+        }) || ('\u{80}'..='\u{9f}').contains(&c)
             || c == LINE_SEPARATOR
             || c == PARAGRAPH_SEPARATOR
     }
