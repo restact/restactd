@@ -646,6 +646,18 @@ pub(crate) enum ScopeRoot {
 ///   ruled the approved sentence governs a no-placeholder pattern too: a
 ///   non-matching connector refuses (`NotUnderPrefix`); only a MATCHING one
 ///   stays `Vacuous`.
+///
+/// Fix round 4 (N-6): `derive_scope_root("", connector_path)` and
+/// `derive_scope_root("/", connector_path)` both return `Vacuous` for EVERY
+/// `connector_path` — an empty or `/`-only pattern has no placeholder AND no
+/// non-placeholder segment to mismatch, so `literal_match` is vacuously
+/// true. This function does not, and should not, refuse an empty
+/// `prefix_pattern` itself — that is `RESTACT_EGRESS_CONNECTOR_PREFIX`'s own
+/// boot-time validation to do (`egress.rs`'s startup config check already
+/// refuses both empty and bare-`/` prefixes, so this is unreachable today).
+/// **U-3 MUST**: pass the boot-validated `RESTACT_EGRESS_CONNECTOR_PREFIX`
+/// pattern here — never a `""` (or unvalidated) default, which would make
+/// every connector's scope root vacuously admitted.
 pub(crate) fn derive_scope_root(prefix_pattern: &str, connector_path: &str) -> ScopeRoot {
     if !egress::valid_object_path(connector_path) {
         return ScopeRoot::NotUnderPrefix;
@@ -871,30 +883,43 @@ pub(crate) struct AdmissionRequest {
 /// is floor-checked exactly like a first attempt, because as far as this
 /// module can tell, it is one.
 ///
-/// Fix round 3 (S-A): what this actually enforces, precisely — no more, no
-/// less. `check_admission` is the only function IN THIS FILE that
-/// constructs one, on the final `Ok`; every other function in this module
-/// only reads `floor_claim`'s `Option`, never constructs a `FloorClaim`
-/// itself. It carries no `Clone`/`PartialEq`/`Eq` (fix round 3: the reviewer
-/// cloned one claim into a second tree's slot and reused a saved one across
-/// trees — both produced a wrongly-admitted call; neither is possible
-/// without a working `.clone()`/`==`, so removing them removes both). It
-/// stores the connector's own path, so a claim genuinely won for one
-/// connector is never mistaken for one held against a different connector
-/// (see the cross-connector match below) — this is a SEPARATE, independent
-/// backstop to step 7's "only one connector per tree" check, for a caller
-/// whose own step-7 bookkeeping is itself wrong. It does **not** prevent
-/// something being constructed as `FloorClaim(some_string)` by other code
-/// inside this same source file (Rust's module privacy, not a stronger
-/// guarantee) — the actual backstop against a bad U-3 caller is that
-/// `check_admission` is the only real caller, and `LimiterState::admit` is
-/// private to this module, so nothing outside `outbound.rs` can drive either
-/// half of the floor directly.
+/// Fix round 3 (S-A) + fix round 4 correction (S-A′): what this actually
+/// enforces, precisely — no more, no less. `check_admission` is the only
+/// function IN THIS FILE that constructs one, on the final `Ok`; every other
+/// function in this module only reads `floor_claim`'s `Option`, never
+/// constructs a `FloorClaim` itself. It stores the connector's own path, so
+/// a claim genuinely won for one connector is never mistaken for one held
+/// against a DIFFERENT connector (see the connector match below) — an
+/// independent backstop to step 7's "only one connector per tree" check, for
+/// a caller whose own step-7 bookkeeping is itself wrong.
+///
+/// It carries no `Clone`/`PartialEq`/`Eq` — this closes exactly one hole:
+/// DUPLICATING a claim, so it exists in two slots at once (the original
+/// reviewer probe: cloning tree A's claim into tree C's slot admitted tree
+/// C). **Fix round 4 correction: it does NOT, by itself, prevent reusing the
+/// SAME slot across two different (logical) trees on the SAME connector, nor
+/// moving a claim with `Option::take()` into a fresh slot with no clone at
+/// all** — the reviewer's round-4 probes did both and admitted the second
+/// tree inside the 600s floor either way; binding the claim to the connector
+/// does not help here, because it IS the same connector. Rust's type system
+/// has no notion of "this call belongs to tree X" to check against — from
+/// this module's point of view, whoever holds the `&mut Option<FloorClaim>`
+/// reference for a given `check_admission` call simply IS that call's tree.
+/// The ONLY defense against slot reuse across trees is the U-3 MUST below;
+/// there is no code-level enforcement of it, and none is possible from
+/// inside this module. It also does **not** prevent something being
+/// constructed as `FloorClaim(some_string)` by other code inside this same
+/// source file (Rust's module privacy, not a stronger guarantee) — the
+/// actual backstop against a bad U-3 caller driving the limiter directly is
+/// that `check_admission` is the only real caller, and `LimiterState::admit`
+/// is private to this module.
 ///
 /// **U-3 MUST**: the `Option<FloorClaim>` slot's lifetime is exactly one
 /// tree's — never persisted across trees (e.g. never kept inside
-/// `LimiterState` or anywhere per-connector), and never reused by cloning or
-/// copying a saved value into a later tree's slot.
+/// `LimiterState` or anywhere per-connector), and never reused for a
+/// different tree by cloning, copying, or moving (`.take()`) a saved value
+/// into a later tree's slot. This is the ONLY defense S-A has; nothing in
+/// this module can detect a violation of it.
 #[derive(Debug)]
 pub(crate) struct FloorClaim(String);
 
@@ -912,6 +937,35 @@ pub(crate) fn check_admission(
     floor_claim: &mut Option<FloorClaim>,
     now_ms: u64,
 ) -> Result<(), EgressError> {
+    // Fix round 4 (N-2): `req.connector` is not one of D3's numbered steps —
+    // it is the identity `FloorClaim` binds to (S-A) and, per the U-3 MUST
+    // below, must be the SAME canonical string used for the store read and
+    // the limiter key. A "confidently wrong" string here (an interior `..`,
+    // an empty string, a stray `/`) was previously trusted as a claim
+    // identity with no check at all. Refused fail-closed, before anything
+    // else, reusing ADR-0094's own `valid_object_path` rather than
+    // re-deriving it. This round does NOT restructure the scope-root
+    // derivation to run inside `check_admission` — `req.connector` and
+    // `req.scope_root` stay two separately-supplied facts.
+    //
+    // U-3 MUST: `req.connector` is the ONE canonical `valid_object_path`
+    // string used for (a) the store read that resolves the connector
+    // record, (b) this `FloorClaim` binding, and (c) the `derive_scope_root`
+    // call that produces `req.scope_root` — and each connector has its OWN
+    // `LimiterState`, keyed by that same canonical string. A caller that
+    // reads the connector under one spelling (e.g. with a trailing slash)
+    // but keys its limiter map under a different spelling of the same
+    // object reintroduces exactly the near-miss/case-fold hazard `FloorClaim`
+    // binding (S-A, N-1) closes only for an EXACT match.
+    if !egress::valid_object_path(&req.connector) {
+        return Err(EgressError::new(
+            egress::EGRESS_CONNECTOR_INVALID,
+            format!(
+                "{:?} is not a well-formed connector object path",
+                req.connector
+            ),
+        ));
+    }
     // 1 (D7)
     if req.in_isolation_worker {
         return Err(EgressError::new(
@@ -985,18 +1039,23 @@ pub(crate) fn check_admission(
     // policy checks, folded into this SAME step, ahead of `verbAccess`,
     // rather than leaking it out through step 16 — fix round 1, B2).
     //
-    // Fix round 3 correction (N-b): the round-2 comment here overclaimed.
-    // Only the two READ-ADMISSION checks immediately below (`frame_admitted_
-    // by_connector_read`, `invoker_admitted_by_connector_read`) are the
-    // existence oracle — a principal who lacks read must learn nothing, so
-    // BOTH their details stay generic and path-free, indistinguishable from
-    // "no connector at this path at all". `connector_own_policy`'s checks
-    // are reached only AFTER those read checks already passed, so by
-    // construction the caller has ALREADY proven it can read this connector
-    // — its detail (`egress.rs`'s `connector_own_policy_checks`, rule
-    // `read-not-explicit`) DOES name the connector path, and that is not an
-    // oracle leak, because nothing new is disclosed to a principal who
-    // couldn't otherwise have learned the connector exists. The DISTINCT
+    // Fix round 3 correction (N-b) + fix round 4 correction (N-4): the frame
+    // principal's OWN read check, immediately below
+    // (`frame_admitted_by_connector_read`), is the existence oracle — a
+    // principal who lacks read must learn nothing, so its detail stays
+    // generic and path-free, indistinguishable from "no connector at this
+    // path at all". The INVOKER'S check (`invoker_admitted_by_connector_
+    // read`, right after) is intentionally DIFFERENT from that, not a
+    // second copy of it: ADR-0104 D4 itself names this case `rule
+    // real-caller` ("both must be admitted (`egress-denied`, rule
+    // `real-caller`...)"), so the detail below saying so is the spec's own
+    // required tag, not a leak — and it discloses nothing new anyway, since
+    // reaching this check already means the FRAME passed the read check
+    // above (the frame already knows the connector exists and is readable).
+    // `connector_own_policy`'s checks are reached only AFTER both read
+    // checks pass, for the same reason: its detail (`egress.rs`'s
+    // `connector_own_policy_checks`, rule `read-not-explicit`) DOES name the
+    // connector path, and that is not an oracle leak either. The DISTINCT
     // error code between an ungoverned connector (`egress-connector-
     // ungoverned`) and a plain read failure (`egress-denied`) is a separate,
     // narrower fact fix round 2 already established and is unaffected by
@@ -1970,6 +2029,26 @@ mod tests {
     }
 
     #[test]
+    fn n_2_check_admission_refuses_a_malformed_req_connector() {
+        // N-2: `check_admission` never validated `req.connector` itself —
+        // `""` and an interior `..` were both admitted as a claim identity,
+        // "confidently wrong" strings a `FloorClaim`/limiter binding would
+        // then trust. Fail-closed, before anything else.
+        for bad in ["", "ws/a/connectors/../../b/x"] {
+            let req = AdmissionRequest {
+                connector: bad.to_string(),
+                ..passing_admission()
+            };
+            let err = admits(&req).unwrap_err();
+            assert_eq!(
+                err.code,
+                egress::EGRESS_CONNECTOR_INVALID,
+                "malformed req.connector {bad:?} should be refused fail-closed, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn row6_verb_access_off() {
         let req = AdmissionRequest {
             verb_access: VerbAccessOutcome::Absent,
@@ -2355,6 +2434,68 @@ mod tests {
         // this is the independent backstop for when it fails.
         let r = check_admission(&req_c2, &mut c2, &mut x_claim, 1_000);
         assert_eq!(r.unwrap_err().code, OUTBOUND_TOO_SOON);
+    }
+
+    #[test]
+    fn n_1_floor_claim_binding_is_exact_not_a_prefix_match() {
+        // N-1 — the reviewer's two starts-with near-misses (98/98 survived
+        // without this): a claim genuinely won for one connector must be
+        // ignored for a DIFFERENT connector that merely shares a PREFIX with
+        // it, in either direction (`nws2` extends `nws`'s bytes; `nws/x` is a
+        // deeper path under `nws`).
+        for other in ["ws/a/connectors/nws2", "ws/a/connectors/nws/x"] {
+            let mut c1 = LimiterState::new();
+            let mut c2 = LimiterState::new();
+            let req1 = AdmissionRequest {
+                connector: "ws/a/connectors/nws".to_string(),
+                ..passing_admission()
+            };
+            let req2 = AdmissionRequest {
+                connector: other.to_string(),
+                ..passing_admission()
+            };
+            // An unrelated tree genuinely claims c2's floor at t=0.
+            let mut other_claim: Option<FloorClaim> = None;
+            assert!(check_admission(&req2, &mut c2, &mut other_claim, 0).is_ok());
+            // Tree X claims c1 (the "nws" connector) at t=0.
+            let mut x_claim: Option<FloorClaim> = None;
+            assert!(check_admission(&req1, &mut c1, &mut x_claim, 0).is_ok());
+            // Tree X's claim, bound to "nws", must be ignored for `other` — a
+            // starts-with comparison (either direction) would wrongly treat
+            // them as the same connector.
+            let r = check_admission(&req2, &mut c2, &mut x_claim, 1_000);
+            assert_eq!(
+                r.unwrap_err().code,
+                OUTBOUND_TOO_SOON,
+                "near-miss {other:?} was wrongly admitted by \"ws/a/connectors/nws\"'s claim"
+            );
+        }
+    }
+
+    #[test]
+    fn n_1_floor_claim_binding_is_case_sensitive() {
+        // N-1 — the reviewer's case-folded near-miss: `nws` and `NWS` are
+        // different connectors.
+        let mut c1 = LimiterState::new();
+        let mut c2 = LimiterState::new();
+        let req_lower = AdmissionRequest {
+            connector: "ws/a/connectors/nws".to_string(),
+            ..passing_admission()
+        };
+        let req_upper = AdmissionRequest {
+            connector: "ws/a/connectors/NWS".to_string(),
+            ..passing_admission()
+        };
+        let mut other_claim: Option<FloorClaim> = None;
+        assert!(check_admission(&req_upper, &mut c2, &mut other_claim, 0).is_ok());
+        let mut x_claim: Option<FloorClaim> = None;
+        assert!(check_admission(&req_lower, &mut c1, &mut x_claim, 0).is_ok());
+        let r = check_admission(&req_upper, &mut c2, &mut x_claim, 1_000);
+        assert_eq!(
+            r.unwrap_err().code,
+            OUTBOUND_TOO_SOON,
+            "a case-folded comparison wrongly bound \"NWS\" to \"nws\"'s claim"
+        );
     }
 
     // -- D5 limiter: hand cases + a small oracle model -----------------------
@@ -2828,6 +2969,53 @@ mod tests {
         assert_eq!(
             parse_retry_after_seconds("Wed, 21 Oct 2099 -0:+0:+0 GMT", 0),
             None
+        );
+    }
+
+    #[test]
+    fn n_3_http_date_hour_alone_is_refused_when_signed_or_short() {
+        // N-3 (nit, mutation-runner survivor): the combined test above signs
+        // all three time fields at once — reverting any ONE field alone to
+        // a bare `.parse()` survived, 98/98. Each field now gets its own
+        // pin, with minute/second held valid two-digit so only the target
+        // field's defect can be exercised.
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 21 Oct 2099 +7:28:00 GMT", 0),
+            None,
+            "a signed hour must be refused"
+        );
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 21 Oct 2099 7:28:00 GMT", 0),
+            None,
+            "a one-digit hour must be refused"
+        );
+    }
+
+    #[test]
+    fn n_3_http_date_minute_alone_is_refused_when_signed_or_short() {
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 21 Oct 2099 07:+8:00 GMT", 0),
+            None,
+            "a signed minute must be refused"
+        );
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 21 Oct 2099 07:8:00 GMT", 0),
+            None,
+            "a one-digit minute must be refused"
+        );
+    }
+
+    #[test]
+    fn n_3_http_date_second_alone_is_refused_when_signed_or_short() {
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 21 Oct 2099 07:28:+0 GMT", 0),
+            None,
+            "a signed second must be refused"
+        );
+        assert_eq!(
+            parse_retry_after_seconds("Wed, 21 Oct 2099 07:28:0 GMT", 0),
+            None,
+            "a one-digit second must be refused"
         );
     }
 
