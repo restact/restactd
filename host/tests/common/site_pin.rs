@@ -511,7 +511,7 @@ fn locate_and_extract(
 /// why: a message-literal fragment that also appears, unrelated, inside the
 /// file's own test module must not make [`locate_and_extract`]'s
 /// occurs-exactly-once check ambiguous for a production-only site.
-fn strip_test_module(source: &str) -> String {
+pub fn strip_test_module(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let lines: Vec<&str> = source.lines().collect();
     let mut in_test_mod = false;
