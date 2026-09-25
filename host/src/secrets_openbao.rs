@@ -1064,13 +1064,20 @@ mod tests {
 
     #[test]
     fn openbao_put_refuses_a_non_200_status() {
-        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", VALID_METADATA_BODY)]);
+        // The POST gets the bad status (302); the SUBSEQUENT meta() read-back
+        // gets a normal 200 with a valid body. This isolates put()'s OWN
+        // status check on the POST response: a stub that answered 302 to
+        // BOTH requests would still make this test pass even with put()'s
+        // own check deleted, because meta()'s independent check would happen
+        // to catch the second (redirected) request instead -- a mutation
+        // attack on put()'s check alone must not survive that gap.
+        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", ""), ("HTTP/1.1 200 OK", VALID_METADATA_BODY)]);
         let backend = open_test_backend(&base);
         let result = backend.put("k", b"v");
         assert!(
             result.is_err(),
-            "a 302 on the write, even with a metadata-shaped body, must be refused, never \
-             silently accepted as success: {result:?}"
+            "a 302 on the write itself, even though a later read-back would succeed, must be \
+             refused, never silently accepted as success: {result:?}"
         );
     }
 
