@@ -986,6 +986,152 @@ mod tests {
         );
     }
 
+    // --- F1 round 4 (R3-I1): the same status-allowlist discipline applies to
+    // EVERY call, not just resolve() --------------------------------------
+    //
+    // The review's executed probe (against a 302 stub answering every call)
+    // found `delete=Ok(()) ping=Ok(()) meta=Ok(Some(1)) put=Ok(1)` -- only
+    // resolve() checked status. That means `delete` can report a purge that
+    // never happened, and `ping` can pass the boot check against a
+    // redirecting URL without ever validating the token. The fix: resolve,
+    // meta and ping accept 200 only; delete and put accept 200 OR 204 (a
+    // blanket `!= 200` would break OpenBao's legitimate 204). A response
+    // outside that allowlist is refused as `io::Error`, same as resolve's
+    // existing behavior; the pre-existing 404 handling (resolve -> `Ok(None)`,
+    // meta -> `Ok(None)`, delete -> `Ok(())`) is untouched.
+
+    /// A loopback stub that answers each accepted connection with the next
+    /// `(status_line, body)` pair in `responses`, in order, forever repeating
+    /// the LAST one once the list is exhausted (covers `put()`'s two
+    /// sequential requests -- the POST, then `meta()`'s own GET read-back --
+    /// with a single stub server). No `Location` header is sent: `.redirects(0)`
+    /// on the agent means it is never consulted, so its absence changes
+    /// nothing about what is under test here (status-code handling, not
+    /// redirect-following, which round 3 already covers).
+    fn start_sequenced_stub(responses: Vec<(&'static str, &'static str)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        thread::spawn(move || {
+            let mut i = 0usize;
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let (status_line, body) = responses[i.min(responses.len() - 1)];
+                i += 1;
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A metadata body shaped well enough for `meta()`'s parser to succeed --
+    /// used to prove a 3xx (or any refused status) is accepted ONLY because
+    /// nothing checks the status, never because the body was unparsable.
+    const VALID_METADATA_BODY: &str =
+        r#"{"data":{"current_version":1,"versions":{"1":{"created_time":"2024-01-01T00:00:00Z"}}}}"#;
+
+    fn open_test_backend(base: &str) -> OpenBaoSecretsBackend {
+        // `open()` reads the token file's contents synchronously before
+        // returning, so `dir` can be (and is) dropped at the end of this
+        // function -- the returned backend never touches the file again.
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = write_test_token(dir.path(), "s.test-token\n");
+        OpenBaoSecretsBackend::open(&format!("{base}/secret"), &token_path).unwrap()
+    }
+
+    #[test]
+    fn openbao_put_refuses_a_non_200_status() {
+        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", VALID_METADATA_BODY)]);
+        let backend = open_test_backend(&base);
+        let result = backend.put("k", b"v");
+        assert!(
+            result.is_err(),
+            "a 302 on the write, even with a metadata-shaped body, must be refused, never \
+             silently accepted as success: {result:?}"
+        );
+    }
+
+    #[test]
+    fn openbao_meta_refuses_a_non_200_status() {
+        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", VALID_METADATA_BODY)]);
+        let backend = open_test_backend(&base);
+        let result = backend.meta("k");
+        assert!(
+            result.is_err(),
+            "a 302 on the metadata read, even with a well-formed body, must be refused, never \
+             silently accepted as success: {result:?}"
+        );
+    }
+
+    #[test]
+    fn openbao_delete_refuses_a_non_200_status() {
+        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", "")]);
+        let backend = open_test_backend(&base);
+        let result = backend.delete("k");
+        assert!(
+            result.is_err(),
+            "a 302 on delete must be refused as an error, never reported as a purge that never \
+             happened: {result:?}"
+        );
+    }
+
+    #[test]
+    fn openbao_delete_refuses_a_redirect_with_an_empty_body() {
+        // The review's named concrete case: an ordinary proxy http->https 301
+        // or 308 with NO body at all -- delete() ignores the response body
+        // entirely today, so this is the shape that must be caught by the
+        // status check alone.
+        for status_line in ["HTTP/1.1 301 Moved Permanently", "HTTP/1.1 308 Permanent Redirect"] {
+            let base = start_sequenced_stub(vec![(status_line, "")]);
+            let backend = open_test_backend(&base);
+            let result = backend.delete("k");
+            assert!(
+                result.is_err(),
+                "delete must refuse {status_line} with an empty body, never report a purge \
+                 that never happened: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn openbao_ping_refuses_a_non_200_status() {
+        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", "")]);
+        let backend = open_test_backend(&base);
+        let result = backend.ping();
+        assert!(
+            result.is_err(),
+            "ping must refuse a 302, never pass the boot check against a redirecting URL \
+             without validating the token: {result:?}"
+        );
+    }
+
+    #[test]
+    fn openbao_delete_accepts_a_204() {
+        let base = start_sequenced_stub(vec![("HTTP/1.1 204 No Content", "")]);
+        let backend = open_test_backend(&base);
+        assert!(backend.delete("k").is_ok(), "a 204 on delete is OpenBao's normal success shape");
+    }
+
+    #[test]
+    fn openbao_put_accepts_a_204() {
+        // put() issues two requests in sequence: the POST (204, no body --
+        // OpenBao's normal write-success shape), then meta()'s own GET
+        // read-back (200, with a real metadata body) to build the returned
+        // `SecretMeta`.
+        let base = start_sequenced_stub(vec![
+            ("HTTP/1.1 204 No Content", ""),
+            ("HTTP/1.1 200 OK", VALID_METADATA_BODY),
+        ]);
+        let backend = open_test_backend(&base);
+        assert!(backend.put("k", b"v").is_ok(), "a 204 on put's write is OpenBao's normal success shape");
+    }
+
     // --- opt-in: the real proof against a live OpenBao (docker-compose.openbao.yml) --
     //
     // Never wired into CI (ADR-0087 D2: "No CI dependency on OpenBao — the compose
