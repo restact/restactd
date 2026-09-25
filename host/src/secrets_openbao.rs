@@ -61,7 +61,20 @@ impl OpenBaoSecretsBackend {
         // Timeouts mirror `oidc.rs`'s `HttpJwksProvider` (the only other blocking
         // `ureq` client in this host): tight enough that a hung backend can't
         // occupy a blocking-pool thread indefinitely.
+        //
+        // F1 round 3 item 1: never follow a redirect. Every request here
+        // carries `X-Vault-Token` (a CUSTOM header, so ureq 2's redirect
+        // logic never strips it -- only `content-length`/`cookie`/
+        // `authorization` ever are, `ureq-2.12.1/src/unit.rs:216-224`), so a
+        // followed redirect would resend the real backend token to whatever
+        // `Location` says, including a host never named in
+        // `RESTACT_SECRETS_URL`. A fixed, operator-configured OpenBao
+        // address has no legitimate need to redirect; a 3xx now surfaces as
+        // a secrets-backend error (fail-closed; see the explicit status
+        // check in `resolve()`), never a silently-followed second hop that
+        // leaks the token.
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(3))
             .timeout_read(Duration::from_secs(8))
             .timeout_write(Duration::from_secs(3))
