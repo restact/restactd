@@ -866,9 +866,11 @@ mod tests {
     // perfectly-shaped KV response -- so a client that (wrongly) followed
     // the redirect would succeed silently instead of raising anything.
 
-    fn start_redirect_leak_pair() -> (String, Arc<Mutex<(bool, Option<String>)>>) {
-        // ("was the second listener ever contacted", "the X-Vault-Token it saw, if any").
-        let second_state: Arc<Mutex<(bool, Option<String>)>> = Arc::new(Mutex::new((false, None)));
+    /// ("was the second listener ever contacted", "the X-Vault-Token it saw, if any").
+    type SecondListenerState = Arc<Mutex<(bool, Option<String>)>>;
+
+    fn start_redirect_leak_pair() -> (String, SecondListenerState) {
+        let second_state: SecondListenerState = Arc::new(Mutex::new((false, None)));
 
         let second = TcpListener::bind("127.0.0.1:0").expect("bind second listener");
         let second_addr = second.local_addr().expect("addr");
