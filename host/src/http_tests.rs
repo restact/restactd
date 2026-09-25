@@ -9357,10 +9357,20 @@ fn oidc_jwks_url_scheme_gate_remote_ip_literals_refused() {
     // (RFC 3849) -- neither is loopback, both must be refused.
     assert!(!ok("http://192.0.2.1/jwks"));
     assert!(!ok("http://[2001:db8::1]/jwks"));
-    // The IPv4 "any" address and its IPv6 equivalent -- not loopback either
-    // (a listener bound to `0.0.0.0` accepts connections from anywhere, it
-    // is not "this host only"), so `is_loopback()` is false for both and
-    // they are refused.
+    // The IPv4 "any" address and its IPv6 equivalent. `Ipv4Addr::is_loopback`/
+    // `Ipv6Addr::is_loopback` are defined purely by address-range membership
+    // (127.0.0.0/8, ::1) and do not special-case the unspecified address, so
+    // both are refused by the current code -- REGARDLESS of the (nuanced,
+    // platform-dependent) DIALING behavior: on this repo's Linux CI/dev
+    // hosts, `connect()`ing to `0.0.0.0`/`[::]` is kernel-treated as
+    // connecting to loopback (verified empirically: a socket bound to
+    // `127.0.0.1`/`::1` DOES accept a connection dialed to `0.0.0.0`/`::`),
+    // so this refusal is over-strict in the same safe direction as the
+    // `::ffff:127.0.0.1` case below, not a case where dialing genuinely
+    // reaches "anywhere". (The now-superseded wording here previously
+    // described BINDING semantics -- "a listener bound to 0.0.0.0 accepts
+    // connections from anywhere" -- which is true of a SERVER socket but
+    // irrelevant to what a CLIENT actually dials.)
     assert!(!ok("http://0.0.0.0/jwks"));
     assert!(!ok("http://[::]/jwks"));
     // An IPv4-mapped IPv6 literal for loopback. `url::Url::parse` yields
