@@ -69,10 +69,12 @@ impl OpenBaoSecretsBackend {
         // followed redirect would resend the real backend token to whatever
         // `Location` says, including a host never named in
         // `RESTACT_SECRETS_URL`. A fixed, operator-configured OpenBao
-        // address has no legitimate need to redirect; a 3xx now surfaces as
-        // a secrets-backend error (fail-closed; see the explicit status
-        // check in `resolve()`), never a silently-followed second hop that
-        // leaks the token.
+        // address has no legitimate need to redirect; every call below
+        // (put, meta, resolve, delete, ping) refuses a status outside its
+        // own allowlist via `require_status` (F1 round 4, R3-I1) —
+        // fail-closed, never a silently-followed second hop that leaks the
+        // token, and never a redirect response merely accepted because
+        // nothing checked its status.
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_connect(Duration::from_secs(3))
@@ -105,6 +107,29 @@ impl OpenBaoSecretsBackend {
     }
 }
 
+/// F1 round 4 (R3-I1): the one status-allowlist helper every call below
+/// applies. With `.redirects(0)` on the agent (round 3), ureq 2 returns a 3xx
+/// as `Ok`, not `Err` — only status >= 400 is ever an `Err` from ureq's own
+/// logic. Without this EXPLICIT check, a redirect response whose body merely
+/// happens to parse (or a delete/put's response body, which is never even
+/// read) would be silently accepted as success. `allowed` differs per call —
+/// `resolve`/`meta`/`ping` take 200 only; `delete`/`put` take 200 OR 204,
+/// OpenBao's normal write/purge-success shape, so a blanket `!= 200` would
+/// wrongly refuse a legitimate 204. Never echoes the response body, the
+/// token, or the URL's userinfo — only the numeric status and the allowlist.
+fn require_status(resp: &ureq::Response, allowed: &[u16], action: &str) -> io::Result<()> {
+    if allowed.contains(&resp.status()) {
+        return Ok(());
+    }
+    let wanted = allowed.iter().map(u16::to_string).collect::<Vec<_>>().join(" or ");
+    Err(io::Error::other(format!(
+        "openbao: unexpected status {} {action} (expected {wanted}; redirects are not \
+         followed, so a status outside that set means the configured RESTACT_SECRETS_URL is \
+         not the final address)",
+        resp.status()
+    )))
+}
+
 impl SecretsBackend for OpenBaoSecretsBackend {
     fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
         let mut value_b64 = Zeroizing::new(base64_encode(value));
@@ -121,7 +146,8 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             .send_bytes(&body_json)
             .map_err(|e| map_ureq_err(e, &self.base_url));
         body_json.zeroize();
-        result?;
+        let resp = result?;
+        require_status(&resp, &[200, 204], "writing a secret")?;
         // The write response echoes only {"data":{"version":N,...}} — re-read the
         // authoritative metadata (birth + rotation timestamps, current version)
         // rather than trust two independently-shaped success bodies to agree.
@@ -144,6 +170,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             Err(ureq::Error::Status(404, _)) => return Ok(None),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
+        require_status(&resp, &[200], "reading a secret's metadata")?;
         let body = Self::read_body(resp)?;
         let parsed: KvMetadataResponse = serde_json::from_str(&body).map_err(map_openbao_parse_err)?;
         let data = parsed.data;
@@ -178,16 +205,17 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         // every version, matching R5's "purge" semantics. Idempotent: OpenBao
         // itself returns success deleting an absent key, and a 404 is treated
         // the same way here defensively (a crashed half-delete completes on retry).
-        match self
+        let resp = match self
             .agent
             .delete(&self.metadata_url(key))
             .set("X-Vault-Token", self.token.as_str())
             .call()
         {
-            Ok(_) => Ok(()),
-            Err(ureq::Error::Status(404, _)) => Ok(()),
-            Err(e) => Err(map_ureq_err(e, &self.base_url)),
-        }
+            Ok(r) => r,
+            Err(ureq::Error::Status(404, _)) => return Ok(()),
+            Err(e) => return Err(map_ureq_err(e, &self.base_url)),
+        };
+        require_status(&resp, &[200, 204], "deleting a secret")
     }
 
     fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
@@ -201,19 +229,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             Err(ureq::Error::Status(404, _)) => return Ok(None),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
-        // F1 round 3 (R2-m1): with `.redirects(0)` on the agent, ureq
-        // returns a 3xx as `Ok`, not `Err` -- only status >= 400 is ever an
-        // `Err`. Without this explicit check a 3xx whose body happens to
-        // parse as a valid KV response would be silently accepted as a
-        // found secret.
-        if resp.status() != 200 {
-            return Err(io::Error::other(format!(
-                "openbao: unexpected status {} reading a secret (expected 200; redirects are \
-                 not followed, so a 3xx here means the configured RESTACT_SECRETS_URL is not \
-                 the final address)",
-                resp.status()
-            )));
-        }
+        require_status(&resp, &[200], "reading a secret")?;
         let body = Self::read_body(resp)?;
         let parsed: KvDataReadResponse = serde_json::from_str(&body).map_err(map_openbao_parse_err)?;
         // `data.data` is JSON `null` for a soft-deleted version; this adapter never
@@ -246,12 +262,13 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         // so `ping()` validates network reachability + token validity without
         // assuming anything about how narrowly the token's policy is scoped to
         // the configured mount.
-        self.agent
+        let resp = self
+            .agent
             .get(&format!("{}/v1/auth/token/lookup-self", self.base_url))
             .set("X-Vault-Token", self.token.as_str())
             .call()
             .map_err(|e| map_ureq_err(e, &self.base_url))?;
-        Ok(())
+        require_status(&resp, &[200], "the boot ping")
     }
 
     fn label(&self) -> &'static str {
