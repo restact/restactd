@@ -175,7 +175,15 @@ impl HttpJwksProvider {
         // blocking-pool thread (the refetch throttle already caps it to one fetch
         // per MIN_REFETCH_SECS). `.timeout` is an overall deadline so a slow-drip
         // response can't evade the per-op read/write timeouts.
+        //
+        // F1 item 6: never follow a redirect. `jwks_url_is_secure` (`lib.rs`)
+        // validates only the CONFIGURED url — the first hop — so a followed
+        // redirect would fetch keys from a target that check never saw. The
+        // JWKS URL is operator-configured and has no legitimate need to
+        // redirect; a 3xx now surfaces as a fetch/parse error (fail-closed),
+        // never a silently-followed second hop.
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(3))
             .timeout_read(Duration::from_secs(5))
             .timeout_write(Duration::from_secs(3))
