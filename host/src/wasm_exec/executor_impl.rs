@@ -128,7 +128,7 @@ impl Executor for WasmtimeExecutor {
             deployed_by,
         )
     }
-    fn remove(&self, route: &str) -> bool {
+    fn remove(&self, route: &str) -> Option<std::result::Result<(), DeployError>> {
         WasmtimeExecutor::remove(self, route)
     }
     fn reload_route(&self, route: &str) {

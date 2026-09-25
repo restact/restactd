@@ -635,7 +635,7 @@ impl Executor for ProcessExecutor {
             deployed_by,
         )
     }
-    fn remove(&self, route: &str) -> bool {
+    fn remove(&self, route: &str) -> Option<Result<(), DeployError>> {
         self.inner.remove(route)
     }
     fn reload_route(&self, route: &str) {
@@ -1135,9 +1135,9 @@ mod tests {
             Err(DeployError::UnsupportedLanguage(_))
         ));
 
-        // remove returns true once, then false.
-        assert!(pe.remove("pe:op"));
-        assert!(!pe.remove("pe:op"));
+        // remove succeeds once, then reports not-found (I-1: Option<Result<...>>).
+        assert!(matches!(pe.remove("pe:op"), Some(Ok(()))));
+        assert!(pe.remove("pe:op").is_none());
     }
 
     /// Locate the standalone `restact-host` binary to act as the worker,

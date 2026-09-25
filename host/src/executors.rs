@@ -185,8 +185,10 @@ pub trait Executor: Send + Sync {
         deployed_by: Option<String>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
-    /// Remove a verb. Returns true if it existed.
-    fn remove(&self, route: &str) -> bool;
+    /// Remove a verb. `None` if it didn't exist; `Some(Err(_))` if the
+    /// durable store refused the write (I-1, review-F2.md) — same house
+    /// shape as `set_policy`/`set_properties`/`rollback` above.
+    fn remove(&self, route: &str) -> Option<Result<(), DeployError>>;
 
     /// Reload ONE route's in-memory registry entry from the durable store, for
     /// cross-node control-plane sync (ADR-0050): re-index it if a deployment record

@@ -392,6 +392,21 @@ impl Registry {
         names
     }
 
+    /// Read-only existence check with the EXACT SAME filter [`Self::remove_exact`]
+    /// applies (uploaded entry only, no ancestor walk, no native default) — used
+    /// to decide whether a durable-store write is even attempted BEFORE any
+    /// registry mutation (I-1, review-F2.md: the store write must happen first,
+    /// so the "does this exist" question has to be answerable without removing
+    /// it). A route with only a native default (no uploaded verb) reports
+    /// `false` here, matching `remove_exact`'s own no-op outcome for that case —
+    /// using the ancestor-walking [`Self::resolve`]/[`Self::resolve_exact`]
+    /// instead would wrongly report `true` for a native-default-only route.
+    pub fn exists_exact_uploaded(&self, object_path: &str, verb: &str) -> bool {
+        let path = parse_pattern(object_path);
+        let r = self.inner.read_safe();
+        r.iter().any(|e| e.verb == verb && e.path == path && !e.is_native)
+    }
+
     /// Remove the EXACT `(object-path, verb)` definition (no ancestor walk).
     /// Returns true if an entry was removed. The object-path is matched
     /// literally (a concrete path becomes a literal pattern). Removes only the

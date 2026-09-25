@@ -232,7 +232,7 @@ struct Backends {
 /// fallback); else a data dir → durable filesystem; else in-memory (ephemeral); both
 /// with the single-node in-process backends. A bad DB URL is fatal — silently falling
 /// back to a per-node store would split a cluster's state. A data dir that fails to
-/// open (unwritable, or — ADR-0100 ruling F-2, 2026-09-24 — a corrupt manifest) is
+/// open (unwritable, or — ADR-0100's F-2 amendment, 2026-09-24 — a corrupt manifest) is
 /// ALSO fatal, for the same reason: an operator who configured `RESTACT_DATA_DIR`
 /// asked for durability, and falling back to `MemStore` would silently lose every
 /// write at the next restart. An UNSET data dir keeps meaning ephemeral in-memory —
@@ -286,7 +286,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
                 Arc::new(s)
             }
             Err(e) => {
-                // ADR-0100 ruling F-2 (2026-09-24, orchestrator): an operator who set
+                // ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
                 // RESTACT_DATA_DIR asked for durability -- silently (or loudly)
                 // falling back to an ephemeral MemStore would lose every write at
                 // the next restart, which is data loss disguised as a working
@@ -300,7 +300,7 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
                 );
                 tracing::error!(
                     target: telemetry::facade::TARGET_BOOT,
-                    "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions, or (for a corrupt manifest) restore it from a backup or move it aside to start with no deployments/registrations, then restart."
+                    "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions -- a corrupt manifest's own remediation is in the line above -- then restart."
                 );
                 std::process::exit(1);
             }

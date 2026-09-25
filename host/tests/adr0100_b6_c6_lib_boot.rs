@@ -41,9 +41,15 @@
 //! subscriber is installed even earlier), this pin file's structural test
 //! needs a matching edit in the SAME change as that ruling.
 //!
-//! ## Verdict table -- every other site (16 sites; the P line, `:917`,
-//! stays `eprintln!` by design and is not itself converted or pinned here
-//! beyond the structural allowlist)
+//! ## Verdict table -- every other site (17 sites, matching `SITE_TABLE`'s
+//! own length below -- corrected from a stale "16 sites" here, M-4 nit,
+//! review-F2.md: the ADR-0100 F-2 amendment (2026-09-24) split the original
+//! single `warning: cannot open RESTACT_DATA_DIR=...` conversion site into a
+//! fatal PAIR, adding one `tracing::` call site -- see
+//! `b6c6_every_site_has_pinned_level_target_and_args`'s own assertion
+//! message for the arithmetic; the P line, `:917`, stays `eprintln!` by
+//! design and is not itself converted or pinned here beyond the structural
+//! allowlist)
 //!
 //! Level rulings applied: a `fatal:`-prefixed line that `exit`s is ERROR; an
 //! `error:`-prefixed line that reports a failed operation (even one that
@@ -64,7 +70,7 @@
 //! |---|---|---|---|
 //! | `lib.rs:257` `"fatal: cannot connect to RESTACT_DATABASE_URL: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `sqlx`'s own connection-error Display (host/library text -- no caller/guest bytes ever reach `open_backends`, which runs only from `serve` (post-init, parent-only: `run_worker` returns before `serve` is ever called, `lib.rs:923-925`)). `#[cfg(feature = "postgres")]`-gated in production, but the site_pin structural check is TEXTUAL (reads the file as text, feature-flag-independent), so it is pinned unconditionally; the PROCESS-LEVEL byte pin below is feature-gated (`#[cfg(feature = "postgres")]`) since the branch is only compiled with that feature. |
 //! | `lib.rs:264` `"warning: RESTACT_DATABASE_URL is set but this binary was built without the \`postgres\` feature; falling back to the filesystem/in-memory store"` | WARN | `TARGET_BOOT` | Degraded (falls back), not a failure; no interpolation at all -- fully static host text. `#[cfg(not(feature = "postgres"))]`-gated; this is the branch a DEFAULT (no `--features postgres`) build actually compiles, so the process-level byte pin below drives THIS site when the postgres feature is absent. |
-//! | `lib.rs:281-286` (SUPERSEDED by ADR-0100 ruling F-2, 2026-09-24) `"fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"` + a static second line | ERROR (was WARN) | `TARGET_BOOT` | No longer a degraded fallback -- `fatal:` + `exit(1)`, the SAME shape as the lock-establishment fatal pair below: an operator who set `RESTACT_DATA_DIR` asked for durability, so `FsStore::open` failing for ANY reason (unwritable dir, corrupt `format.json`, corrupt `deployments.json`/`registrations.json`) now refuses to boot rather than silently/loudly falling back to an ephemeral `MemStore`. `{dir}` is the OPERATOR's own `RESTACT_DATA_DIR` env value, `{e}` is `FsStore::open`'s own `io::Result` error (host/library text -- for a corrupt manifest, position-only per ADR-0100 ruling F-2's `read_manifest_or_refuse`, never the record's own content). Pin brief item 2's named "RESTACT_DATA_DIR unwritable dir" process-level byte pin, now `b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero`; the corrupt-manifest case adds `b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_overwrite`. |
+//! | `lib.rs:281-286` (SUPERSEDED by ADR-0100's F-2 amendment, 2026-09-24) `"fatal: cannot open RESTACT_DATA_DIR={dir}: {e}"` + a static second line | ERROR (was WARN) | `TARGET_BOOT` | No longer a degraded fallback -- `fatal:` + `exit(1)`, the SAME shape as the lock-establishment fatal pair below: an operator who set `RESTACT_DATA_DIR` asked for durability, so `FsStore::open` failing for ANY reason (unwritable dir, corrupt `format.json`, corrupt `deployments.json`/`registrations.json`) now refuses to boot rather than silently/loudly falling back to an ephemeral `MemStore`. `{dir}` is the OPERATOR's own `RESTACT_DATA_DIR` env value, `{e}` is `FsStore::open`'s own `io::Result` error (host/library text -- for a corrupt manifest, position-only per ADR-0100's F-2 amendment's `read_manifest_or_refuse`, never the record's own content). Pin brief item 2's named "RESTACT_DATA_DIR unwritable dir" process-level byte pin, now `b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero`; the corrupt-manifest case adds `b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_overwrite`. |
 //! | `lib.rs:333-336` `"coordinator: cross-process advisory locks at {dir}/locks (process isolation over a filesystem store; ADR-0072)"` | INFO | `TARGET_BOOT` | Reports a SUCCESSFUL outcome (locks established) -- "everything else" (rule 2); `{dir}` is the operator's `RESTACT_DATA_DIR`. **Worker-reachable**: `select_fs_coordinator` (which this line lives inside) is called from BOTH `open_backends` (parent, `serve`, post-init) AND `build_worker_executor` (`lib.rs:2105`, called from `run_worker` -- the `RESTACT_WORKER` re-exec path, ALSO post-init since `run()` calls `telemetry::init` before branching to `run_worker` at `:923-924`). Since the writer is `.with_writer(std::io::stderr)` (unconditionally, matching every other converted site in this tree), this is NOT a worker-stdout violation -- but per pin brief item 7 ("no new pin is needed UNLESS a site is reachable from `run_worker`" -- this one is), a new pin IS added: `b6c6_coordinator_locks_worker_reachable_never_leaks_to_parent_stdout` below drives an actual worker spawn and asserts the parent's own stdout stays clean. |
 //! | `lib.rs:340` `"fatal: cannot establish cross-process object-write locks: {e}"` | ERROR | `TARGET_BOOT` | `fatal:` + `exit(1)`; `{e}` is `FileLockCoordinator::open`'s own `io::Error`, host/library text. Same worker-reachability note as `:333` (same enclosing function). **Fix round 1 (B-2, review-B6-c6.md): this branch IS cheaply drivable and now IS driven live** -- no concurrent holder or permissions trick is needed; a plain regular FILE (not a directory) already sitting at the `locks` subdirectory's own path makes `fs::create_dir_all` fail with `File exists`, which `b6c6_lock_establishment_fatal_pair_byte_pinned_and_exits_nonzero` below drives via `RESTACT_ISOLATION=process` alone. |
 //! | `lib.rs:341-349` (the long `RESTACT_ISOLATION=process ...` explanation, a SECOND `eprintln!` call immediately after `:340`) | ERROR | `TARGET_BOOT` | Same call site/failure as `:340` (the "fatal line, then refuse" precedent `review-B6-c34.md`'s m-1 names for `secrets.rs`) but a DISTINCT `eprintln!` call -> a DISTINCT `tracing::error!` event (rule 1 is per-literal, and c34's own `management.rs`/`:663`-style precedent never merges two separate `eprintln!` calls into one event). No interpolation; fully static host text (mentions `$policy`/`RESTACT_ISOLATION` by name, never a caller/guest value). |
@@ -446,7 +452,7 @@ fn mask_os_error_code(s: &str) -> String {
 // filter-pair tests (Pin 3 below).
 // ═════════════════════════════════════════════════════════════════════════
 
-/// ADR-0100 ruling F-2 (2026-09-24, orchestrator): an operator who set
+/// ADR-0100's F-2 amendment (2026-09-24, orchestrator): an operator who set
 /// `RESTACT_DATA_DIR` asked for durability -- a silent (or warning-only)
 /// fallback to an ephemeral `MemStore` loses every write at the next
 /// restart, which is data loss disguised as a working server. `FsStore::open`
@@ -468,8 +474,8 @@ fn data_dir_open_fatal_second_line() -> &'static str {
     "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral \
      in-memory store would silently lose every write at the next restart. Refusing to \
      start rather than run without the durability that was configured; fix the \
-     directory's permissions, or (for a corrupt manifest) restore it from a backup or \
-     move it aside to start with no deployments/registrations, then restart."
+     directory's permissions -- a corrupt manifest's own remediation is in the line \
+     above -- then restart."
 }
 
 /// Pin brief item 2, site 1 (SUPERSEDED, F-2): "an unwritable
@@ -522,7 +528,7 @@ fn b6c6_data_dir_unwritable_fatal_byte_pinned_os_error_masked_exits_nonzero() {
     );
 }
 
-/// Ruling F-2, case 1: a PRESENT-but-corrupt `deployments.json` is also a
+/// The F-2 amendment, case 1: a PRESENT-but-corrupt `deployments.json` is also a
 /// fatal boot refusal. The line names the manifest's own path and the
 /// serde error's category/line/column (never the stored bytes -- a
 /// deployer's own route/policy/subject strings live in this file), and the
@@ -570,7 +576,121 @@ fn b6c6_data_dir_corrupt_deployments_manifest_fatal_exits_nonzero_no_echo_no_ove
     );
 }
 
-/// Ruling F-2, case 3 (no-change guard): an UNSET `RESTACT_DATA_DIR` keeps
+/// M-3 (review-F2.md): the corrupt-deployments-manifest fatal pair's JSON
+/// twin, mirroring `b6c6_json_format_lock_establishment_fatal_pair_are_
+/// error_events_on_restact_boot`'s own shape immediately above the lock
+/// pair's plaintext pin -- the first line's `{e}` is dynamic (carries this
+/// test's own tempdir path), so it is matched by PREFIX against the parsed
+/// JSON `message` field rather than `assert_json_line`'s exact-equality
+/// helper; the second (fully static) line uses that helper directly.
+#[test]
+fn b6c6_json_format_data_dir_corrupt_deployments_manifest_fatal_is_an_error_event_on_restact_boot(
+) {
+    let data = tempfile::tempdir().expect("tempdir");
+    let manifest_path = data.path().join("deployments.json");
+    std::fs::write(&manifest_path, b"not json at all").expect("seed a corrupt deployments.json");
+    let data_dir = data.path().display().to_string();
+
+    let (code, stderr) = run_to_exit(
+        &[("RESTACT_DATA_DIR", data_dir.as_str()), ("RESTACT_LOG_FORMAT", "json")],
+        Duration::from_secs(15),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+
+    let expected_prefix = format!("fatal: cannot open RESTACT_DATA_DIR={data_dir}: ");
+    let first = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| {
+            v.get("message").and_then(|m| m.as_str()).is_some_and(|m| m.starts_with(&expected_prefix))
+        })
+        .unwrap_or_else(|| {
+            panic!("no JSON line's message started with {expected_prefix:?}; full stderr:\n{stderr}")
+        });
+    assert_eq!(first["target"], "restact.boot", "wrong target for the data-dir-open line: {first}");
+    assert_eq!(first["level"], "ERROR", "wrong level for the data-dir-open line: {first}");
+    assert_json_line(&stderr, data_dir_open_fatal_second_line(), "restact.boot", "ERROR");
+}
+
+/// M-3 (review-F2.md): `registrations.json` has the identical bug/fix as
+/// `deployments.json` (same whole-file-manifest shape, `store.rs`'s
+/// `read_manifest_or_refuse`), but no boot-level pin existed for it before
+/// this fix -- only the deployments-manifest case above did. Mirrors it
+/// one-for-one, seeding `registrations.json` instead.
+#[test]
+fn b6c6_data_dir_corrupt_registrations_manifest_fatal_exits_nonzero_no_echo_no_overwrite() {
+    const SENTINEL: &str = "SENTINEL-BOOT-FATAL-CORRUPT-REGS-7f13";
+    let data = tempfile::tempdir().expect("tempdir");
+    let regs_path = data.path().join("registrations.json");
+    let corrupt = format!(
+        r#"[{{"id":"z","kind":"schedule","owner":"anonymous","target":"z:z","interval_seconds":"{SENTINEL}","created_at_unix":0,"last_fired_unix":0}}]"#
+    )
+    .into_bytes();
+    std::fs::write(&regs_path, &corrupt).expect("seed a corrupt registrations.json");
+    let data_dir = data.path().display().to_string();
+
+    let (code, stderr) =
+        run_to_exit(&[("RESTACT_DATA_DIR", data_dir.as_str())], Duration::from_secs(15));
+
+    assert_eq!(
+        code,
+        Some(1),
+        "a corrupt-but-present registrations.json must be a fatal boot refusal; stderr:\n{stderr}"
+    );
+    let regs_path_str = regs_path.display().to_string();
+    let expected_prefix = format!("fatal: cannot open RESTACT_DATA_DIR={data_dir}: ");
+    let line = stderr.lines().find(|l| l.starts_with(&expected_prefix)).unwrap_or_else(|| {
+        panic!("expected a line starting with {expected_prefix:?}; full stderr:\n{stderr}")
+    });
+    assert!(
+        line.contains(&regs_path_str) && line.contains("is corrupt (") && line.contains(
+            "error at line"
+        ) && line.contains("column"),
+        "the fatal line must name the manifest's path, the serde error's category, and its \
+         line/column; got: {line:?}"
+    );
+    assert!(
+        !stderr.contains(SENTINEL),
+        "the fatal line must never echo the manifest's own stored bytes; full stderr:\n{stderr}"
+    );
+    let after = std::fs::read(&regs_path).expect("read manifest after refused boot");
+    assert_eq!(
+        after, corrupt,
+        "a refused boot must leave the corrupt manifest byte-for-byte untouched"
+    );
+}
+
+/// M-3 (review-F2.md): a corrupt (unparseable) `format.json` is ALSO an
+/// `FsStore::open` failure (`store.rs::open`'s stamp-parse branch) and so
+/// hits the SAME fatal wrapper as a corrupt manifest -- no separate boot pin
+/// existed for it before this fix, only the unit-level
+/// `fsstore_refuses_foreign_format`-style store.rs coverage.
+#[test]
+fn b6c6_data_dir_corrupt_format_json_fatal_exits_nonzero() {
+    let data = tempfile::tempdir().expect("tempdir");
+    std::fs::write(data.path().join("format.json"), b"not json at all")
+        .expect("seed an unparseable format.json");
+    let data_dir = data.path().display().to_string();
+
+    let (code, stderr) =
+        run_to_exit(&[("RESTACT_DATA_DIR", data_dir.as_str())], Duration::from_secs(15));
+
+    assert_eq!(
+        code,
+        Some(1),
+        "an unparseable format.json must be a fatal boot refusal; stderr:\n{stderr}"
+    );
+    let expected_prefix = format!("fatal: cannot open RESTACT_DATA_DIR={data_dir}: ");
+    let line = stderr.lines().find(|l| l.starts_with(&expected_prefix)).unwrap_or_else(|| {
+        panic!("expected a line starting with {expected_prefix:?}; full stderr:\n{stderr}")
+    });
+    assert!(
+        line.contains("unparseable format.json"),
+        "the fatal line must name the format.json parse failure; got: {line:?}"
+    );
+}
+
+/// The F-2 amendment, case 3 (no-change guard): an UNSET `RESTACT_DATA_DIR` keeps
 /// its existing meaning -- boot succeeds, in-memory, no fatal refusal. This
 /// is the one case this ruling does NOT touch (`open_backends`'s `None`
 /// branch is untouched by the fix).
@@ -1473,7 +1593,7 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
-        fragment: "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions, or (for a corrupt manifest) restore it from a backup or move it aside to start with no deployments/registrations, then restart.",
+        fragment: "       RESTACT_DATA_DIR asks for a durable store; falling back to an ephemeral in-memory store would silently lose every write at the next restart. Refusing to start rather than run without the durability that was configured; fix the directory's permissions -- a corrupt manifest's own remediation is in the line above -- then restart.",
         level: "error",
         target: "TARGET_BOOT",
         args: "",
@@ -1582,7 +1702,7 @@ fn b6c6_every_site_has_pinned_level_target_and_args() {
         17,
         "the pin file's own header table names 16 converted sites for cluster 6 (19 raw \
          `eprintln!` occurrences minus the P allowlist line minus the two pre-init-reachable \
-         register_route findings), PLUS ONE (17): ADR-0100 ruling F-2 (2026-09-24) split the \
+         register_route findings), PLUS ONE (17): ADR-0100's F-2 amendment (2026-09-24) split the \
          single `warning: cannot open RESTACT_DATA_DIR=...` line into a fatal PAIR (mirroring \
          the lock-establishment fatal pair already in this table), adding one new `tracing::` \
          call site"

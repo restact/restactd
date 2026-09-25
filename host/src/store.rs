@@ -1307,7 +1307,7 @@ fn read_object_index(path: &Path) -> BTreeSet<String> {
 
 /// Parse a whole-file JSON manifest (`deployments.json`/`registrations.json`),
 /// refusing rather than silently substituting an empty list when the file is
-/// PRESENT but fails to parse (ADR-0100 ruling F-2, 2026-09-24). A MISSING
+/// PRESENT but fails to parse (ADR-0100's F-2 amendment, 2026-09-24). A MISSING
 /// file still means "no records" — unchanged — only a present-but-corrupt one
 /// is an error. Shared by `FsStore::open` (the initial load) and the
 /// read-before-write tripwire in `put_deployment`/`delete_deployment`/
@@ -1353,6 +1353,25 @@ impl FsStore {
         let state_dir = root.join("state");
         let manifest_path = root.join("deployments.json");
         let objects_path = root.join("objects.json");
+        let regs_path = root.join("registrations.json");
+        // M-2 (review-F2.md): validate BOTH manifests BEFORE any side effect —
+        // a refused corrupt manifest must never leave `blobs/`, `state/` or a
+        // freshly-written `format.json` behind first. The refusal's own
+        // remediation text ("restore <kind> from a backup, or move the file
+        // aside to start with no <kind>") is written for an operator looking
+        // at the dir exactly as `FsStore::open` first found it — creating
+        // those side effects before the refusal would falsify that premise. A
+        // missing manifest file is unchanged by this move: still "no records".
+        let manifest: HashMap<String, DeploymentRecord> =
+            read_manifest_or_refuse::<DeploymentRecord>(&manifest_path, "deployments")?
+                .into_iter()
+                .map(|r| (r.route.clone(), r))
+                .collect();
+        let regs: HashMap<String, RegistrationRecord> =
+            read_manifest_or_refuse::<RegistrationRecord>(&regs_path, "registrations")?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&state_dir)?;
         // Self-identifying store (ADR-0048): a `format.json` stamp names the
@@ -1397,20 +1416,6 @@ impl FsStore {
                     .as_bytes(),
             )?;
         }
-        // F-2 (2026-09-24): a present-but-unparseable manifest is refused, not
-        // silently loaded as empty — see `read_manifest_or_refuse`'s doc comment.
-        // A missing file is unchanged: still "no records".
-        let manifest: HashMap<String, DeploymentRecord> =
-            read_manifest_or_refuse::<DeploymentRecord>(&manifest_path, "deployments")?
-                .into_iter()
-                .map(|r| (r.route.clone(), r))
-                .collect();
-        let regs_path = root.join("registrations.json");
-        let regs: HashMap<String, RegistrationRecord> =
-            read_manifest_or_refuse::<RegistrationRecord>(&regs_path, "registrations")?
-                .into_iter()
-                .map(|r| (r.id.clone(), r))
-                .collect();
         let objects = read_object_index(&objects_path);
         Ok(Self {
             blobs_dir,
@@ -2629,6 +2634,45 @@ mod tests {
         );
     }
 
+    /// M-2 (review-F2.md): a refused `open` must never change the data dir
+    /// first. `open` used to `create_dir_all(blobs/)`/`create_dir_all(state/)`
+    /// and write a fresh `format.json` BEFORE validating the manifests — live
+    /// on a stampless dir holding only a corrupt `deployments.json`, that
+    /// meant the refusal's own remediation text ("restore deployments from a
+    /// backup, or move the file aside to start with no deployments") no
+    /// longer described the dir it was refusing to open. This pin starts
+    /// with a dir holding ONLY a corrupt `deployments.json` (no `format.json`,
+    /// no `blobs/`, no `state/` — the exact stampless shape the review
+    /// observed) and asserts the listing is byte-for-byte the same after the
+    /// refusal.
+    #[test]
+    fn fsstore_open_refused_by_a_corrupt_manifest_leaves_the_dir_listing_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("deployments.json"), corrupt_manifest_bytes()).unwrap();
+        let before: std::collections::BTreeSet<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            before,
+            std::collections::BTreeSet::from(["deployments.json".to_string()]),
+            "sanity: the dir must start with ONLY the corrupt manifest"
+        );
+
+        assert!(FsStore::open(dir.path()).is_err());
+
+        let after: std::collections::BTreeSet<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            after, before,
+            "a refused open() must never create blobs/, state/ or format.json first — the dir \
+             must look exactly as it did before the refused open, matching the refusal's own \
+             remediation text"
+        );
+    }
+
     /// RED (F-2): once `open` reports the corruption, its error text must
     /// never echo the manifest's own bytes (mirrors `get_attrs`'s and PG's
     /// `map_deployment_row_err`'s position/kind-only substitution) — a
@@ -2733,7 +2777,7 @@ mod tests {
         );
     }
 
-    /// Ruling F-2 #2 names BOTH `put_deployment` and `delete_deployment` for the
+    /// The F-2 amendment (#2) names BOTH `put_deployment` and `delete_deployment` for the
     /// read-before-write tripwire — this is `delete_deployment`'s half, mirroring
     /// the `put_deployment` pin above (no separate pin existed before this fix).
     #[test]
@@ -2756,6 +2800,99 @@ mod tests {
         assert_eq!(
             after, corrupt,
             "a refused delete-write must leave the corrupted manifest byte-for-byte untouched"
+        );
+    }
+
+    /// I-2 (review-F2.md): the on-disk byte-unchanged pins above don't prove
+    /// the in-memory CACHE stayed untouched too — `deployments()` reads
+    /// `self.manifest` (the cache), never the disk file, so a refusal that
+    /// mutated `map` before the tripwire check would still show `after ==
+    /// corrupt` on disk while silently drifting the live cache from what a
+    /// concurrent reader (or the registry that resolves verbs from it) sees.
+    /// This pin — moving the tripwire's placement relative to `map.insert` —
+    /// is exactly what the reviewer's mutation targets (see the sibling
+    /// `#[test]` below this one, run manually against a reverted ordering to
+    /// confirm it goes RED where the byte-unchanged pins above stay green).
+    #[test]
+    fn fsstore_put_deployment_refused_write_leaves_the_in_memory_cache_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_deployment(&rec("a:b", "h1")).unwrap();
+        let manifest_path = dir.path().join("deployments.json");
+        let corrupt = corrupt_manifest_bytes();
+        fs::write(&manifest_path, &corrupt).unwrap();
+
+        assert!(s.put_deployment(&rec("c:d", "h2")).is_err());
+        let cached: Vec<String> = s.deployments().unwrap().into_iter().map(|r| r.route).collect();
+        assert_eq!(
+            cached,
+            vec!["a:b".to_string()],
+            "a refused put_deployment must never insert into the in-memory cache — \
+             deployments() must keep showing exactly the pre-attempt content, not 'c:d' too"
+        );
+    }
+
+    /// I-2's `delete_deployment` half: mirrors the pin above.
+    #[test]
+    fn fsstore_delete_deployment_refused_write_leaves_the_in_memory_cache_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_deployment(&rec("a:b", "h1")).unwrap();
+        s.put_deployment(&rec("c:d", "h2")).unwrap();
+        let manifest_path = dir.path().join("deployments.json");
+        let corrupt = corrupt_manifest_bytes();
+        fs::write(&manifest_path, &corrupt).unwrap();
+
+        assert!(s.delete_deployment("a:b").is_err());
+        let mut cached: Vec<String> =
+            s.deployments().unwrap().into_iter().map(|r| r.route).collect();
+        cached.sort();
+        assert_eq!(
+            cached,
+            vec!["a:b".to_string(), "c:d".to_string()],
+            "a refused delete_deployment must never remove from the in-memory cache — \
+             deployments() must keep showing 'a:b' still present, exactly the pre-attempt content"
+        );
+    }
+
+    /// I-2's `registrations.json` half — mirrors the two pins above.
+    #[test]
+    fn fsstore_put_registration_refused_write_leaves_the_in_memory_cache_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_registration(&sample_registration("sub-1")).unwrap();
+        let regs_path = dir.path().join("registrations.json");
+        let corrupt = corrupt_regs_bytes();
+        fs::write(&regs_path, &corrupt).unwrap();
+
+        assert!(s.put_registration(&sample_registration("sub-2")).is_err());
+        let cached: Vec<String> = s.registrations().unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(
+            cached,
+            vec!["sub-1".to_string()],
+            "a refused put_registration must never insert into the in-memory cache"
+        );
+    }
+
+    /// I-2's `delete_registration` half.
+    #[test]
+    fn fsstore_delete_registration_refused_write_leaves_the_in_memory_cache_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = FsStore::open(dir.path()).unwrap();
+        s.put_registration(&sample_registration("sub-1")).unwrap();
+        s.put_registration(&sample_registration("sub-2")).unwrap();
+        let regs_path = dir.path().join("registrations.json");
+        let corrupt = corrupt_regs_bytes();
+        fs::write(&regs_path, &corrupt).unwrap();
+
+        assert!(s.delete_registration("sub-1").is_err());
+        let mut cached: Vec<String> =
+            s.registrations().unwrap().into_iter().map(|r| r.id).collect();
+        cached.sort();
+        assert_eq!(
+            cached,
+            vec!["sub-1".to_string(), "sub-2".to_string()],
+            "a refused delete_registration must never remove from the in-memory cache"
         );
     }
 
@@ -2841,7 +2978,7 @@ mod tests {
         );
     }
 
-    /// `delete_registration`'s half of the same tripwire (ruling F-2 #3: the
+    /// `delete_registration`'s half of the same tripwire (the F-2 amendment (#3): the
     /// identical two rules as deployments, including the delete path).
     #[test]
     fn fsstore_delete_registration_refuses_to_overwrite_externally_corrupted_manifest() {

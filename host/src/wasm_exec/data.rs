@@ -442,10 +442,34 @@ impl WasmtimeExecutor {
                 }
                 // Authorized: a verb bound to a concrete object has that object AS its
                 // definition path, so the only shared-state key to prune is `@shared/<object>`.
+                // I-1 (review-F2.md): the store write happens FIRST and its error
+                // propagates (500 `store-error`, matching the deploy-management
+                // plane's own `DeployError::Io` handling) — the registry entry
+                // and the peer notify are only touched after the store accepts,
+                // same ordering `wasm_exec/manage.rs::remove` now uses, and for
+                // the same reason: a refused delete must never desync the
+                // in-memory cache from disk.
                 for route in &routes {
                     let (op, v) = split_route(route);
-                    if self.ctx.registry.remove_exact(op, v) {
-                        let _ = self.ctx.store.delete_deployment(route);
+                    if self.ctx.registry.exists_exact_uploaded(op, v) {
+                        self.ctx.store.delete_deployment(route).map_err(|e| {
+                            // `route` is the DEPLOYER's own chosen route (not
+                            // guest-code output), same category as this file's
+                            // sibling `query_objects_capped` `store_error`
+                            // diagnostic just below — `{route:?}` (Debug)
+                            // quotes/escapes it the same way `{prefix:?}` does
+                            // there.
+                            tracing::error!(
+                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                                "object-delete cascade: store refused to remove verb {route:?}: {e}"
+                            );
+                            InvokeError::Refused {
+                                code: "store-error".into(),
+                                detail: "the durable store refused the write (see server log)"
+                                    .into(),
+                            }
+                        })?;
+                        self.ctx.registry.remove_exact(op, v);
                         // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
                         self.ctx.coordinator.notify_registry_change(route);
                     }
@@ -2996,7 +3020,7 @@ mod tests {
         );
 
         // A removes it; B still resolves the stale entry until it reloads.
-        assert!(node_a.remove("widgets/{id}:poke"));
+        assert!(matches!(node_a.remove("widgets/{id}:poke"), Some(Ok(()))));
         assert!(node_b.resolve_kind("widgets/7:poke").is_some(), "B still stale before reload");
         node_b.reload_route("widgets/{id}:poke");
         assert!(
