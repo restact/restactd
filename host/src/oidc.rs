@@ -180,8 +180,9 @@ impl HttpJwksProvider {
         // validates only the CONFIGURED url — the first hop — so a followed
         // redirect would fetch keys from a target that check never saw. The
         // JWKS URL is operator-configured and has no legitimate need to
-        // redirect; a 3xx now surfaces as a fetch/parse error (fail-closed),
-        // never a silently-followed second hop.
+        // redirect; a 3xx is refused outright by the explicit status check
+        // in `fetch()` below (fail-closed), never silently followed or
+        // accidentally accepted as success.
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_connect(Duration::from_secs(3))
@@ -212,6 +213,17 @@ impl HttpJwksProvider {
                 crate::telemetry::redact_url_in(&format!("fetch: {e}"), &self.url).into_owned(),
             )
         })?;
+        // R2-m1: with `.redirects(0)` above, ureq returns a 3xx as `Ok`, not
+        // `Err` -- only status >= 400 is ever an `Err`. Without this
+        // explicit check a 3xx whose body happens to parse as a valid (even
+        // empty) key set would be silently accepted as success.
+        if resp.status() != 200 {
+            return Err(JwksError(format!(
+                "fetch: unexpected status {} (expected 200; redirects are not followed, so a \
+                 3xx here means the configured RESTACT_OIDC_JWKS_URL is not the final address)",
+                resp.status()
+            )));
+        }
         let mut body = String::new();
         resp.into_reader()
             .take(MAX_JWKS_BYTES)

@@ -201,6 +201,19 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             Err(ureq::Error::Status(404, _)) => return Ok(None),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
+        // F1 round 3 (R2-m1): with `.redirects(0)` on the agent, ureq
+        // returns a 3xx as `Ok`, not `Err` -- only status >= 400 is ever an
+        // `Err`. Without this explicit check a 3xx whose body happens to
+        // parse as a valid KV response would be silently accepted as a
+        // found secret.
+        if resp.status() != 200 {
+            return Err(io::Error::other(format!(
+                "openbao: unexpected status {} reading a secret (expected 200; redirects are \
+                 not followed, so a 3xx here means the configured RESTACT_SECRETS_URL is not \
+                 the final address)",
+                resp.status()
+            )));
+        }
         let body = Self::read_body(resp)?;
         let parsed: KvDataReadResponse = serde_json::from_str(&body).map_err(map_openbao_parse_err)?;
         // `data.data` is JSON `null` for a soft-deleted version; this adapter never
