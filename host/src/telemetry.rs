@@ -505,11 +505,16 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
             .as_ref()
             .and_then(otlp::Exporting::tracer)
             .map(otlp::trace_layer);
+        // ADR-0100 ruling 9 (C.7b): the hand-written log appender, gated by
+        // the SAME `export_filter()` D6 gives the trace layer above (applied
+        // inside `otlp::log_layer` itself, alongside D6's guest exclusion).
+        let log_layer = exporting.as_ref().and_then(otlp::Exporting::logger).map(otlp::log_layer);
         let dispatch = tracing::Dispatch::new(
             tracing_subscriber::registry()
                 .with(filter)
                 .with(layer)
-                .with(trace_layer),
+                .with(trace_layer)
+                .with(log_layer),
         );
         if let Err(e) = tracing::dispatcher::set_global_default(dispatch.clone()) {
             if let Some(exporting) = exporting {
@@ -521,6 +526,15 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
         Ok(Installed { otlp: exporting })
     }
 }
+
+/// The module path of every span the facade (`telemetry::facade`) mints —
+/// none of its `info_span!` invocations overrides `target:`, so each one's
+/// target is simply the module path of its call site, evaluated HERE, in the
+/// PARENT module (`restact_host::telemetry`). Hoisted out of
+/// [`export_filter`] (ADR-0100 ruling 9, C.7b) so the log appender
+/// (`otlp::log_layer`, below) can identify a facade-minted span by the SAME
+/// constant, never a second `concat!` spelling.
+const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
 
 /// ADR-0100 D4 — the EXPORT-time target allowlist (ADR-0100 D4
 /// ruling): admits ONLY this crate's own instrumentation, rejecting every
@@ -553,7 +567,6 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
 /// a non-test build WITHOUT `otel`, which has no caller.
 #[cfg_attr(not(any(test, feature = "otel")), allow(dead_code))]
 pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
-    const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
     tracing_subscriber::filter::FilterFn::new(|meta: &tracing::Metadata<'_>| {
         let target = meta.target();
         // D6: the reserved guest-log target is
@@ -582,23 +595,35 @@ pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
 /// and the bounded shutdown. Compiled only under the `otel` feature, and
 /// inline in THIS file on purpose: `telemetry.rs` is the one module that
 /// may name an OpenTelemetry crate or spell an `OTEL_` variable (D1; T6ii
-/// and `adr0100_c7a_d1_confinement.rs` pin both). There is NO log provider
-/// here — the log signal is C.7b.
+/// and `adr0100_c7a_d1_confinement.rs` pin both). ADR-0100 C.7b (ruling 9)
+/// adds the log signal HERE too: a hand-written appender layer
+/// (`log_layer`/`LogAppenderLayer`, below) — never
+/// `opentelemetry-appender-tracing`, which D1's 2026-09-24 amendment
+/// declines because its bridge copies every event field and the message body
+/// verbatim, and the SDK's own `SdkLogRecord` offers no removal.
 #[cfg(feature = "otel")]
 mod otlp {
     use std::sync::{mpsc, OnceLock};
     use std::time::{Duration, Instant};
 
+    use opentelemetry::logs::{
+        LogRecord as _, Logger as _, LoggerProvider as _, Severity as LogSeverity,
+    };
     use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
+    use opentelemetry::Key;
     use opentelemetry_otlp::{Protocol, WithExportConfig as _};
+    use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
     use opentelemetry_sdk::metrics::SdkMeterProvider;
     use opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
-    use tracing::Subscriber;
+    use tracing::field::{Field, Visit};
+    use tracing::{Level, Subscriber};
     use tracing_subscriber::filter::FilterExt as _;
+    use tracing_subscriber::layer::Context as LayerContext;
     use tracing_subscriber::registry::LookupSpan;
     use tracing_subscriber::Layer;
 
-    use super::{export_filter, redact_url, TelemetryConfig, TelemetryError};
+    use super::facade;
+    use super::{export_filter, redact_url, TelemetryConfig, TelemetryError, FACADE_TARGET};
 
     /// ADR-0100 ruling 7: the exporter's own request timeout, set
     /// programmatically so no `OTEL_EXPORTER_OTLP_TIMEOUT` read decides it.
@@ -697,6 +722,7 @@ mod otlp {
     pub(super) struct Exporting {
         tracer_provider: Option<SdkTracerProvider>,
         meter_provider: Option<SdkMeterProvider>,
+        log_provider: Option<SdkLoggerProvider>,
         boot_line: String,
     }
 
@@ -763,9 +789,30 @@ mod otlp {
                         .map_err(|_| TelemetryError::Exporter { signal: "metrics", var })?;
                     let provider = SdkMeterProvider::builder()
                         .with_periodic_exporter(exporter)
-                        .with_resource(resource)
+                        .with_resource(resource.clone())
                         .build();
                     opentelemetry::global::set_meter_provider(provider.clone());
+                    Some(provider)
+                }
+                None => None,
+            };
+            // ADR-0100 ruling 9 (C.7b): the log signal — a batch processor
+            // over the hand-written appender's own records (never
+            // `opentelemetry-appender-tracing`), with the SAME 2 s bounded
+            // shutdown as the other two signals (ruling 7).
+            let log_provider = match signal_endpoint(LOGS_ENDPOINT, "/v1/logs") {
+                Some((endpoint, var)) => {
+                    let exporter = opentelemetry_otlp::LogExporter::builder()
+                        .with_http()
+                        .with_protocol(Protocol::HttpJson)
+                        .with_endpoint(endpoint)
+                        .with_timeout(EXPORT_TIMEOUT)
+                        .build()
+                        .map_err(|_| TelemetryError::Exporter { signal: "logs", var })?;
+                    let provider = SdkLoggerProvider::builder()
+                        .with_batch_exporter(exporter)
+                        .with_resource(resource)
+                        .build();
                     Some(provider)
                 }
                 None => None,
@@ -778,8 +825,12 @@ mod otlp {
             if meter_provider.is_some() {
                 signals.push("metrics");
             }
+            if log_provider.is_some() {
+                signals.push("logs");
+            }
             let signals = if signals.is_empty() {
-                // Only a logs endpoint is set, and C.7a has no log provider.
+                // Refused: D2 only reaches `build` when at least one endpoint
+                // was admitted, so this arm is unreachable in practice.
                 "none".to_string()
             } else {
                 signals.join(",")
@@ -796,6 +847,7 @@ mod otlp {
             Ok(Self {
                 tracer_provider,
                 meter_provider,
+                log_provider,
                 boot_line,
             })
         }
@@ -804,6 +856,14 @@ mod otlp {
             self.tracer_provider
                 .as_ref()
                 .map(|p| p.tracer("restact-host"))
+        }
+
+        /// ADR-0100 ruling 9 (C.7b): the `SdkLogger` [`log_layer`] emits
+        /// through — one per process, mirroring [`Self::tracer`]'s pattern.
+        pub(super) fn logger(&self) -> Option<SdkLogger> {
+            self.log_provider
+                .as_ref()
+                .map(|p| p.logger("restact-host"))
         }
 
         pub(super) fn boot_line(&self) -> &str {
@@ -839,6 +899,19 @@ mod otlp {
                 let tx = tx.clone();
                 if std::thread::Builder::new()
                     .name("otel-meter-shutdown".into())
+                    .spawn(move || {
+                        let _ = p.shutdown_with_timeout(SHUTDOWN_BOUND);
+                        let _ = tx.send(());
+                    })
+                    .is_ok()
+                {
+                    pending += 1;
+                }
+            }
+            if let Some(p) = self.log_provider {
+                let tx = tx.clone();
+                if std::thread::Builder::new()
+                    .name("otel-log-shutdown".into())
                     .spawn(move || {
                         let _ = p.shutdown_with_timeout(SHUTDOWN_BOUND);
                         let _ = tx.send(());
@@ -886,6 +959,285 @@ mod otlp {
             Ok(false) => "failed(error)",
             Err(_) => "failed(timeout)",
         }
+    }
+
+    /// ADR-0100 ruling 9 (C.7b), §6-3/§6-6/D6 amendment — the log appender's
+    /// facade-owned span extension. Carries `http.route`/`restact.verb.route`/
+    /// `enduser.id` up to wherever a log event needs them, WITHOUT the
+    /// appender ever reading a span's own `tracing` FIELDS directly — only
+    /// this extension, and only this layer's own `on_new_span`/`on_record`
+    /// hooks ever write to it, on the three facade spans named below. A
+    /// non-facade span (even one that happens to declare a field literally
+    /// named `"http.route"`) never gets one of these inserted, so its fields
+    /// can never leak onto a log record — proven by
+    /// `adr0100_c7b_inproc_appender.rs`'s non-facade-span pins.
+    #[derive(Clone, Debug, Default)]
+    struct RouteSubjectExt {
+        http_route: Option<String>,
+        verb_route: Option<String>,
+        enduser_id: Option<String>,
+    }
+
+    /// Extracts ONE named field's rendered text and ignores every other
+    /// field — the log appender never reads an arbitrary field (§6-3): the
+    /// only fields it EVER inspects are the three facade span fields, one at
+    /// a time, by exact name, via this visitor. A `%value`/`?value`-wrapped
+    /// field (span creation's `{ FIELD } = %x` shape) is recorded via
+    /// `record_debug`, whose `Debug` impl forwards to the wrapped value's own
+    /// `Display` (the SAME forwarding [`FieldVisitor`]'s doc comment
+    /// documents for the event `message` field); a plain `span.record(KEY,
+    /// &str)` call is recorded via `record_str`. Both are handled so either
+    /// recording shape is captured identically.
+    struct NamedFieldVisitor<'a> {
+        name: &'a str,
+        value: Option<String>,
+    }
+
+    impl<'a> NamedFieldVisitor<'a> {
+        fn new(name: &'a str) -> Self {
+            Self { name, value: None }
+        }
+    }
+
+    impl Visit for NamedFieldVisitor<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == self.name {
+                self.value = Some(format!("{value:?}"));
+            }
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == self.name {
+                self.value = Some(value.to_string());
+            }
+        }
+    }
+
+    /// The nearest ancestor of `span` (self included) named `http.server` or
+    /// `restact.mcp.call_tool` — the two request-root span shapes the access
+    /// log's `enduser.id` must survive onto once its own `restact.auth` span
+    /// has closed (§6-6: "the extension must carry it onto the request span
+    /// when auth records it").
+    fn find_request_root<'a, S>(
+        span: &tracing_subscriber::registry::SpanRef<'a, S>,
+    ) -> Option<tracing_subscriber::registry::SpanRef<'a, S>>
+    where
+        S: for<'lt> LookupSpan<'lt>,
+    {
+        span.scope().find(|s| {
+            let meta = s.metadata();
+            meta.target() == FACADE_TARGET
+                && (meta.name() == facade::SPAN_HTTP_SERVER || meta.name() == facade::SPAN_MCP_CALL_TOOL)
+        })
+    }
+
+    /// `tracing::Level` → OTel `Severity`, the base value of each range
+    /// (TRACE=1, DEBUG=5, INFO=9, WARN=13, ERROR=17) — the same mapping
+    /// `opentelemetry-appender-tracing`'s own `severity_of_level` uses.
+    fn severity_of_level(level: &Level) -> LogSeverity {
+        match *level {
+            Level::TRACE => LogSeverity::Trace,
+            Level::DEBUG => LogSeverity::Debug,
+            Level::INFO => LogSeverity::Info,
+            Level::WARN => LogSeverity::Warn,
+            Level::ERROR => LogSeverity::Error,
+        }
+    }
+
+    /// ADR-0100 ruling 9 (C.7b), P-2 option A — the hand-written OTLP log
+    /// appender (D1 deviation: see this module's own header comment). Every
+    /// EVENT this layer sees (after the SAME `export_filter()` D6 gives the
+    /// trace layer, applied by [`log_layer`] below) becomes exactly one log
+    /// record: severity, target (`set_target`, which the SDK's OTLP
+    /// transform uses to group records by `scopeLogs[].scope.name` —
+    /// `adr0100_c7b_p2_exfiltration.rs`'s stub reads it that way), and the
+    /// trace/span context of `opentelemetry::Context::current()` (populated
+    /// by the trace layer's own `on_enter`/`on_exit`, including across the
+    /// B.5 `spawn_blocking` carry — `SdkLogger::emit` fills it in
+    /// automatically from the ambient context when the record doesn't
+    /// already carry one, so this layer never has to read a span id itself).
+    ///
+    /// **The body** (§3 of the D6 amendment) is set if and only if the
+    /// event's target is an EXACT entry of `facade::EXPORT_BODY_TARGETS` —
+    /// default-deny, `==` only, never `starts_with`.
+    ///
+    /// **The attributes** (§6-3/§6-6) are NEVER the event's own fields.  The
+    /// only three keys this layer ever writes are `http.route`,
+    /// `restact.verb.route` and `enduser.id`, each copied from the nearest
+    /// ancestor span's [`RouteSubjectExt`] — never read from a span's own
+    /// `tracing` fields directly.
+    ///
+    /// The SAME `export_filter()` also governs whether THIS layer's own
+    /// `on_new_span`/`on_record` hooks fire for a given span (D6's guest
+    /// exclusion applies identically, though no guest span exists), so a
+    /// facade span (whose target is always [`super::FACADE_TARGET`]) is
+    /// always visible to them.
+    struct LogAppenderLayer {
+        logger: SdkLogger,
+    }
+
+    impl<S> Layer<S> for LogAppenderLayer
+    where
+        S: Subscriber + for<'lt> LookupSpan<'lt>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            ctx: LayerContext<'_, S>,
+        ) {
+            // `restact.verb.route` is set ONLY at `invoke_span` creation
+            // (never re-recorded afterward), so it is captured here, from
+            // the span's OWN creation attributes, and stored on ITS OWN
+            // extension — no cross-span propagation needed. Gated on BOTH
+            // the target (facade-minted spans only — never a non-facade span
+            // that happens to share a name) and the name, matching
+            // `record_auth_success`'s own debug-assertion posture.
+            if attrs.metadata().target() != FACADE_TARGET || attrs.metadata().name() != facade::SPAN_INVOKE {
+                return;
+            }
+            let mut v = NamedFieldVisitor::new(facade::VERB_ROUTE);
+            attrs.record(&mut v);
+            let Some(value) = v.value else { return };
+            let Some(span) = ctx.span(id) else { return };
+            let mut ext = span.extensions_mut();
+            if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
+                rs.verb_route = Some(value);
+            } else {
+                ext.insert(RouteSubjectExt {
+                    verb_route: Some(value),
+                    ..Default::default()
+                });
+            }
+        }
+
+        fn on_record(
+            &self,
+            id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            ctx: LayerContext<'_, S>,
+        ) {
+            let Some(span) = ctx.span(id) else { return };
+            // Facade-minted spans only (see `on_new_span`'s matching gate) —
+            // a non-facade span sharing one of these NAMES (impossible today,
+            // since the name literals only exist inside `facade.rs`, but
+            // checked anyway as defence in depth) is never treated as a
+            // source of `http.route`/`enduser.id`.
+            if span.metadata().target() != FACADE_TARGET {
+                return;
+            }
+            let name = span.metadata().name();
+
+            // `http.route` is recorded directly onto the `http.server` span
+            // itself (`facade::record_http_route`) — no propagation needed.
+            if name == facade::SPAN_HTTP_SERVER {
+                let mut v = NamedFieldVisitor::new(facade::HTTP_ROUTE);
+                values.record(&mut v);
+                if let Some(value) = v.value {
+                    let mut ext = span.extensions_mut();
+                    if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
+                        rs.http_route = Some(value);
+                    } else {
+                        ext.insert(RouteSubjectExt {
+                            http_route: Some(value),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+
+            // `enduser.id` is recorded on `restact.auth` (a child that
+            // closes before the access-log event fires), on `http.server`
+            // directly (the static/custom-route case, no dedicated auth
+            // span), or on `restact.mcp.call_tool` — in every case, carried
+            // onto the nearest request-root ancestor (self included) so it
+            // outlives the span that first recorded it (§6-6).
+            if name == facade::SPAN_AUTH
+                || name == facade::SPAN_HTTP_SERVER
+                || name == facade::SPAN_MCP_CALL_TOOL
+            {
+                let mut v = NamedFieldVisitor::new(facade::ENDUSER_ID);
+                values.record(&mut v);
+                if let Some(value) = v.value {
+                    if let Some(root) = find_request_root(&span) {
+                        let mut ext = root.extensions_mut();
+                        if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
+                            rs.enduser_id = Some(value);
+                        } else {
+                            ext.insert(RouteSubjectExt {
+                                enduser_id: Some(value),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, ctx: LayerContext<'_, S>) {
+            let meta = event.metadata();
+            let mut record = self.logger.create_log_record();
+            record.set_target(meta.target());
+            record.set_severity_number(severity_of_level(meta.level()));
+            record.set_severity_text(meta.level().as_str());
+
+            // §3: the body, if and only if the target is an EXACT entry of
+            // the allowlist — never `starts_with`.
+            if facade::EXPORT_BODY_TARGETS.contains(&meta.target()) {
+                let mut visitor = super::FieldVisitor::default();
+                event.record(&mut visitor);
+                if !visitor.message.is_empty() {
+                    record.set_body(visitor.message.into());
+                }
+            }
+
+            // §6-3/§6-6: the three route/subject keys, from the nearest
+            // ancestor's facade-owned extension only — never an event field.
+            if let Some(scope) = ctx.event_scope(event) {
+                let mut http_route = None;
+                let mut verb_route = None;
+                let mut enduser_id = None;
+                for sp in scope {
+                    let ext = sp.extensions();
+                    if let Some(rs) = ext.get::<RouteSubjectExt>() {
+                        if http_route.is_none() {
+                            http_route = rs.http_route.clone();
+                        }
+                        if verb_route.is_none() {
+                            verb_route = rs.verb_route.clone();
+                        }
+                        if enduser_id.is_none() {
+                            enduser_id = rs.enduser_id.clone();
+                        }
+                    }
+                    if http_route.is_some() && verb_route.is_some() && enduser_id.is_some() {
+                        break;
+                    }
+                }
+                if let Some(v) = http_route {
+                    record.add_attribute(Key::from_static_str(facade::HTTP_ROUTE), v);
+                }
+                if let Some(v) = verb_route {
+                    record.add_attribute(Key::from_static_str(facade::VERB_ROUTE), v);
+                }
+                if let Some(v) = enduser_id {
+                    record.add_attribute(Key::from_static_str(facade::ENDUSER_ID), v);
+                }
+            }
+
+            self.logger.emit(record);
+        }
+    }
+
+    /// Builds the log appender layer, with D6's SAME `export_filter()`
+    /// applied per-layer (the guest exclusion and the restact-only
+    /// allowlist) — the mechanism [`super::export_filter`]'s own doc comment
+    /// describes, reused rather than a second allowlist invented here.
+    pub(super) fn log_layer<S>(logger: SdkLogger) -> impl Layer<S>
+    where
+        S: Subscriber + for<'lt> LookupSpan<'lt>,
+    {
+        LogAppenderLayer { logger }.with_filter(export_filter())
     }
 }
 

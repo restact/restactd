@@ -60,7 +60,7 @@ fn c7a_i1_exporting_host_prints_exactly_the_otlp_boot_line_once() {
     let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url())]);
     let lines = boot_lines(&host);
     let want = format!(
-        "telemetry: otlp {} traces,metrics sampler=1.0 enduser=raw export=ok",
+        "telemetry: otlp {} traces,metrics,logs sampler=1.0 enduser=raw export=ok",
         stub.base_url()
     );
     assert_eq!(
@@ -82,7 +82,7 @@ fn c7a_i1_boot_line_endpoint_goes_through_redact_url() {
     let lines = boot_lines(&host);
     assert_eq!(
         lines,
-        vec!["telemetry: otlp <unparseable url> traces,metrics sampler=1.0 enduser=raw export=ok"
+        vec!["telemetry: otlp <unparseable url> traces,metrics,logs sampler=1.0 enduser=raw export=ok"
             .to_string()],
         "I-1: the boot line prints the endpoint only via redact_url; stderr:\n{}",
         host.stderr_text()

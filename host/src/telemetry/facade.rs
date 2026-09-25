@@ -28,18 +28,26 @@ use crate::wasm_exec::InvokeError;
 // ── semconv attribute keys (D4's allowlist table, first row) ──────────────
 
 const HTTP_REQUEST_METHOD: &str = "http.request.method";
-const HTTP_ROUTE: &str = "http.route";
+/// Widened to `pub(crate)` (ADR-0100 ruling 9, C.7b): the ONLY non-`otlp`
+/// consumer is `telemetry.rs`'s hand-written log appender, which reads this
+/// SAME constant — never a second `"http.route"` literal — to find the
+/// field name on the `http.server` span whose value it copies onto a log
+/// record's attribute (D6 amendment §6-6).
+pub(crate) const HTTP_ROUTE: &str = "http.route";
 const HTTP_RESPONSE_STATUS_CODE: &str = "http.response.status_code";
 const URL_SCHEME: &str = "url.scheme";
 const SERVER_ADDRESS: &str = "server.address";
-const ENDUSER_ID: &str = "enduser.id";
+/// Widened to `pub(crate)` for the same reason as [`HTTP_ROUTE`] above — the
+/// log appender's ONLY spelling of the `enduser.id` field name.
+pub(crate) const ENDUSER_ID: &str = "enduser.id";
 
 // ── restact.* attribute keys ───────────────────────────────────────────────
 
 const AUTH_MECHANISM: &str = "restact.auth.mechanism";
 const AUTH_OUTCOME: &str = "restact.auth.outcome";
 const CALLER_KIND: &str = "restact.caller.kind";
-const VERB_ROUTE: &str = "restact.verb.route";
+/// Widened to `pub(crate)` for the same reason as [`HTTP_ROUTE`] above.
+pub(crate) const VERB_ROUTE: &str = "restact.verb.route";
 const VERB_KIND: &str = "restact.verb.kind";
 const VERB_TIER: &str = "restact.verb.tier";
 const INVOKE_DEPTH: &str = "restact.invoke.depth";
@@ -61,9 +69,22 @@ pub(crate) const UNVALIDATED_CONNECTOR: &str = "__unvalidated__";
 
 // ── span names ──────────────────────────────────────────────────────────
 
-const SPAN_HTTP_SERVER: &str = "http.server";
-const SPAN_AUTH: &str = "restact.auth";
-const SPAN_INVOKE: &str = "restact.invoke";
+/// Widened to `pub(crate)` (ADR-0100 ruling 9, C.7b): the log appender
+/// identifies the request-root span it may write `http.route`/`enduser.id`
+/// onto by comparing a span's NAME against this constant — never a second
+/// `"http.server"` literal.
+pub(crate) const SPAN_HTTP_SERVER: &str = "http.server";
+/// Widened to `pub(crate)` for the same reason as [`SPAN_HTTP_SERVER`]
+/// above — the log appender's ONLY spelling of the `restact.auth` span name,
+/// used to find where `enduser.id` is first recorded (the span closes
+/// before the access-log event fires, so its value must be carried onto an
+/// ancestor that outlives it).
+pub(crate) const SPAN_AUTH: &str = "restact.auth";
+/// Widened to `pub(crate)` for the same reason as [`SPAN_HTTP_SERVER`]
+/// above — the log appender's ONLY spelling of the `restact.invoke` span
+/// name, used to capture `restact.verb.route` at span CREATION (the field is
+/// never re-recorded afterward).
+pub(crate) const SPAN_INVOKE: &str = "restact.invoke";
 const SPAN_WORKER: &str = "restact.worker";
 const SPAN_EGRESS_CALL: &str = "restact.egress.call";
 const SPAN_POLICY: &str = "restact.policy";
@@ -74,7 +95,10 @@ const SPAN_VERB_ROLLBACK: &str = "restact.verb.rollback";
 const SPAN_OBJECT_DELETE: &str = "restact.object.delete";
 const SPAN_SCHEDULE_FIRE: &str = "restact.schedule.fire";
 const SPAN_SUBSCRIPTION_DELIVER: &str = "restact.subscription.deliver";
-const SPAN_MCP_CALL_TOOL: &str = "restact.mcp.call_tool";
+/// Widened to `pub(crate)` for the same reason as [`SPAN_HTTP_SERVER`]
+/// above — the MCP transport's request-root span, the third place
+/// `enduser.id` may need to land (alongside `SPAN_HTTP_SERVER`).
+pub(crate) const SPAN_MCP_CALL_TOOL: &str = "restact.mcp.call_tool";
 
 // ── enduser.id / restact.caller.kind (D4's one function per plane) ───────
 
@@ -818,6 +842,12 @@ pub(crate) const TARGET_ACCESS: &str = "restact.access";
 /// `lib.rs`'s SSE-subscribe event target (D4: "SSE subscriptions get an
 /// event … never a long-lived span" — a bare, static message, never the
 /// concrete topic).
+///
+/// **body exported: path-free** (ADR-0100 ruling 9, 2026-09-24 amendment;
+/// re-audited 2026-09-25 at 3b78013): ONE production site,
+/// `host/src/lib.rs:2843`, `tracing::debug!(target: TARGET_SSE, "sse
+/// subscribe")` — a compile-time string literal, no interpolation, DEBUG
+/// level. Listed in [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_SSE: &str = "restact.sse";
 /// `process_exec.rs`'s worker-plumbing diagnostics (e.g. a stdin-write
 /// EPIPE after a successful spawn) — a `tracing` event target rather than a
@@ -1014,6 +1044,13 @@ pub(crate) const TARGET_BOOT: &str = "restact.boot";
 /// ADR-0100 B.6 cluster 6: `lib.rs`'s process-lifecycle notices — today,
 /// only the shutdown-signal-received drain notice (`shutdown_signal`).
 /// Fully static text; never guest- or caller-authored.
+///
+/// **body exported: path-free** (ADR-0100 ruling 9, 2026-09-24 amendment;
+/// re-audited 2026-09-25 at 3b78013): ONE production site,
+/// `host/src/lib.rs:2164-2167`, `tracing::info!(target: TARGET_LIFECYCLE,
+/// "shutdown signal received; draining in-flight requests")` — a
+/// compile-time string literal, no interpolation, INFO level. Listed in
+/// [`EXPORT_BODY_TARGETS`] below.
 pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// ADR-0100 B.6 cluster 6: `lib.rs`'s per-request auth diagnostic — today,
 /// only the OIDC-token-rejection warning (`auth: OIDC rejected token:
@@ -1154,6 +1191,22 @@ pub(crate) const LOG_PG_IDEMPOTENCY: &str = "restact.pg.idempotency";
 #[cfg(feature = "postgres")]
 pub(crate) const LOG_PG_QUOTA: &str = "restact.pg.quota";
 pub(crate) const LOG_QUERY: &str = "restact.query";
+
+/// ADR-0100 ruling 9 (2026-09-24, P-2 option A, the D6 amendment): the ONLY
+/// targets whose OTLP log record carries a body. Default-deny — no prefix
+/// matching, no wildcard, no environment variable and no `RESTACT_LOG`
+/// directive can add a target or turn a body on; the log appender
+/// (`telemetry.rs`'s `otlp::log_layer`) checks membership with `==`, never
+/// `starts_with`. Every entry is a bare `TARGET_*` const naming a listed
+/// target's doc comment "body exported: path-free" plus its audited site
+/// count — `host/tests/adr0100_c7b_body_allowlist_structure.rs` pins both:
+/// the declared-const shape (pin 5) and, per listed target, that its
+/// production emit sites still match the audited inventory (pin 4) — a new
+/// site, an edited message, or a second spelling turns that pin RED until
+/// the row is re-audited and updated. Listing a further target here is
+/// therefore a reviewed change to both files, never just this one.
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+pub(crate) const EXPORT_BODY_TARGETS: &[&str] = &[TARGET_SSE, TARGET_LIFECYCLE];
 
 #[cfg(test)]
 mod tests {
