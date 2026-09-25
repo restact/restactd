@@ -409,12 +409,12 @@ async fn create_registration(
         last_fired_unix: now_unix(),
     };
     if let Err(e) = state.regs.store.put_registration(&rec) {
-        return problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            format!("persist failed: {e}"),
-            noun,
-        );
+        // R3-I1 (review-F2.md round 3): route through the same generic-body
+        // treatment `management.rs`'s deploy paths got (M-1) — the raw store
+        // error can carry an absolute data-dir path and an operator
+        // remediation ("restore … from a backup"), neither of which belongs
+        // in a caller-facing response body.
+        return crate::management::store_error_problem("persist a schedule/subscription", &e.to_string(), noun);
     }
     state
         .regs
@@ -517,10 +517,11 @@ async fn registration_item(
         Method::GET => axum::Json(record_json(&rec)).into_response(),
         Method::DELETE => {
             if let Err(e) = state.regs.store.delete_registration(&rec.id) {
-                return problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    format!("persist failed: {e}"),
+                // R3-I1 (review-F2.md round 3): same generic-body treatment as
+                // the create path above.
+                return crate::management::store_error_problem(
+                    "remove a schedule/subscription",
+                    &e.to_string(),
                     noun,
                 );
             }
@@ -818,4 +819,141 @@ pub(crate) fn spawn_subscription_loop(state: Arc<AppState>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod r3_i1_tests {
+    use super::*;
+    use crate::http_tests::{mk_state, with_regs};
+    use crate::wasm_exec::WasmtimeExecutor;
+    use std::fs;
+
+    /// R3-I1 (review-F2.md round 3): a refused schedule/subscription
+    /// persist must NOT leak the raw store error (an absolute data-dir path
+    /// plus "restore … from a backup") into the HTTP response body — that
+    /// text is written for an operator reading a log, not a caller reading a
+    /// response. Routes both `create_registration` and `registration_item`'s
+    /// DELETE arm through `management::store_error_problem`, the same
+    /// generic-body-plus-server-log treatment M-1 gave the deploy paths.
+    fn tiny_component() -> Vec<u8> {
+        wat::parse_str("(component)").expect("empty component is valid WAT")
+    }
+
+    fn opts() -> crate::wasm_exec::DeployOptions {
+        crate::wasm_exec::DeployOptions {
+            kind: VerbKind::Action,
+            limits: crate::wasm_exec::Limits::default(),
+            allowed_calls: std::collections::HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            policy: crate::policy::Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: false,
+            produces: None,
+            description: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            deployed_by: None,
+        }
+    }
+
+    /// Build a state whose `regs.store` is a REAL `FsStore` (so
+    /// `registrations.json` can be externally corrupted), with a deployed
+    /// anonymous-executable action target already registered as one live
+    /// schedule.
+    async fn state_with_one_schedule() -> (Arc<AppState>, std::path::PathBuf, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn Store> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+        let exec = WasmtimeExecutor::new(Arc::clone(&store)).expect("executor");
+        exec.deploy("thing:poke", &tiny_component(), opts()).expect("deploy target");
+        let regs_store: Arc<dyn Store> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("open regs FsStore"));
+        let regs = Arc::new(RegState::new(regs_store, true, 1, 32, 32, 1000));
+        let state = with_regs(mk_state(Arc::new(exec), None, Default::default()), regs);
+
+        let (s, b) = call_create_schedule(&state, br#"{"target":"thing:poke","intervalSeconds":60}"#).await;
+        assert_eq!(s, StatusCode::CREATED, "sanity: schedule create must succeed pre-corruption: {b}");
+        let manifest_path = dir.path().join("registrations.json");
+        (state, manifest_path, dir)
+    }
+
+    async fn call_create_schedule(state: &Arc<AppState>, body: &'static [u8]) -> (StatusCode, String) {
+        let resp = create_schedule(
+            State(Arc::clone(state)),
+            HeaderMap::new(),
+            axum::body::Bytes::from_static(body),
+        )
+        .await;
+        response_parts(resp).await
+    }
+
+    async fn call_delete_schedule(state: &Arc<AppState>, id: &str) -> (StatusCode, String) {
+        let resp = schedule_item(
+            Method::DELETE,
+            State(Arc::clone(state)),
+            Path(id.to_string()),
+            HeaderMap::new(),
+        )
+        .await;
+        response_parts(resp).await
+    }
+
+    async fn response_parts(resp: Response) -> (StatusCode, String) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("collect body");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn refused_schedule_create_gives_a_generic_store_error_body() {
+        let (state, manifest_path, _dir) = state_with_one_schedule().await;
+        fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
+
+        let (status, body) = call_create_schedule(&state, br#"{"target":"thing:poke","intervalSeconds":60}"#).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body.contains("\"store-error\""), "expected restact_code=store-error, got: {body}");
+        assert!(
+            !body.to_lowercase().contains(&manifest_path.to_string_lossy().to_lowercase()),
+            "the data-dir path must never reach the response body: {body}"
+        );
+        assert!(
+            !body.to_lowercase().contains("restore"),
+            "the operator remediation text must never reach the response body: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_schedule_delete_gives_a_generic_store_error_body() {
+        let (state, manifest_path, _dir) = state_with_one_schedule().await;
+        let id = state
+            .regs
+            .live
+            .read_safe()
+            .keys()
+            .next()
+            .cloned()
+            .expect("the sanity schedule from state_with_one_schedule");
+        fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
+
+        let (status, body) = call_delete_schedule(&state, &id).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body.contains("\"store-error\""), "expected restact_code=store-error, got: {body}");
+        assert!(
+            !body.to_lowercase().contains(&manifest_path.to_string_lossy().to_lowercase()),
+            "the data-dir path must never reach the response body: {body}"
+        );
+        assert!(
+            !body.to_lowercase().contains("restore"),
+            "the operator remediation text must never reach the response body: {body}"
+        );
+        // The refused delete must never desync the in-memory cache either.
+        assert!(
+            state.regs.live.read_safe().contains_key(&id),
+            "a refused delete must leave the live registry entry in place"
+        );
+    }
 }

@@ -1269,7 +1269,7 @@ fn property_op_inner(
 /// verb", …) for that log line only — the caller-facing body is the SAME
 /// fixed string on every call site, so no context text can leak into it by
 /// accident.
-fn store_error_problem(context: &str, detail: &str, route: &str) -> Response {
+pub(crate) fn store_error_problem(context: &str, detail: &str, route: &str) -> Response {
     let route_esc = crate::egress::escape_field(route);
     let detail_esc = crate::egress::escape_for_audit(detail);
     tracing::error!(
