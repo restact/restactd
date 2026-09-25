@@ -824,6 +824,103 @@ mod tests {
         crate::secrets::conformance::run(&backend);
     }
 
+    // --- F1 round 3 item 1: the OpenBao read must not follow a redirect -------
+    //
+    // `X-Vault-Token` (:106/:171/:184/:225) is a CUSTOM header, so ureq 2's
+    // redirect logic never strips it (only `content-length`/`cookie`/
+    // `authorization` are ever stripped on a followed redirect,
+    // `ureq-2.12.1/src/unit.rs:216-224`) -- a followed redirect resends the
+    // real backend token to whatever `Location` says, including a
+    // completely different host. Two independent loopback listeners prove
+    // this: the FIRST (the configured `RESTACT_SECRETS_URL`) answers a read
+    // with a 302 to the SECOND (a different port -- an unvalidated
+    // redirect target that was never named in config). The second listener
+    // records whether it was EVER contacted, and what (if any)
+    // `X-Vault-Token` it saw, and would otherwise serve up a
+    // perfectly-shaped KV response -- so a client that (wrongly) followed
+    // the redirect would succeed silently instead of raising anything.
+
+    fn start_redirect_leak_pair() -> (String, Arc<Mutex<(bool, Option<String>)>>) {
+        // ("was the second listener ever contacted", "the X-Vault-Token it saw, if any").
+        let second_state: Arc<Mutex<(bool, Option<String>)>> = Arc::new(Mutex::new((false, None)));
+
+        let second = TcpListener::bind("127.0.0.1:0").expect("bind second listener");
+        let second_addr = second.local_addr().expect("addr");
+        {
+            let state = second_state.clone();
+            thread::spawn(move || {
+                if let Ok((mut stream, _)) = second.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let token = req.lines().find_map(|l| {
+                        l.split_once(':').and_then(|(k, v)| {
+                            k.trim().eq_ignore_ascii_case("x-vault-token").then(|| v.trim().to_string())
+                        })
+                    });
+                    *state.lock().unwrap() = (true, token);
+                    // A perfectly valid KV read response -- if a client
+                    // followed the redirect here, it would succeed silently.
+                    let body = r#"{"data":{"data":{"value_b64":"bGVhaw=="},"metadata":{}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+        }
+
+        let first = TcpListener::bind("127.0.0.1:0").expect("bind first listener");
+        let first_addr = first.local_addr().expect("addr");
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = first.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let location = format!("http://{second_addr}/v1/secret/data/leak");
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        (format!("http://{first_addr}"), second_state)
+    }
+
+    fn write_test_token(dir: &std::path::Path, contents: &str) -> String {
+        let path = dir.join("token");
+        std::fs::write(&path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn openbao_resolve_does_not_follow_a_redirect() {
+        let (base, second_state) = start_redirect_leak_pair();
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = write_test_token(dir.path(), "s.REDIRECT-LEAK-SENTINEL\n");
+        let backend = OpenBaoSecretsBackend::open(&format!("{base}/secret"), &token_path).unwrap();
+        let result = backend.resolve("leak");
+        assert!(
+            result.is_err(),
+            "a redirected OpenBao read must fail closed, not silently follow to an unvalidated \
+             second host: {result:?}"
+        );
+        let (hit, token_seen) = second_state.lock().unwrap().clone();
+        assert!(!hit, "the redirect target must NEVER be requested");
+        assert!(
+            token_seen.is_none(),
+            "the redirect target must never see X-Vault-Token, even if somehow contacted: \
+             {token_seen:?}"
+        );
+    }
+
     // --- opt-in: the real proof against a live OpenBao (docker-compose.openbao.yml) --
     //
     // Never wired into CI (ADR-0087 D2: "No CI dependency on OpenBao — the compose
