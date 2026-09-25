@@ -941,20 +941,37 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     // same `run` via its own `main`). A failure is boot-fatal, matching the
     // `secrets.rs` precedent below: print `fatal:` and refuse to start
     // rather than run un-instrumented and un-warned.
-    if let Err(e) = crate::telemetry::init(crate::telemetry::TelemetryConfig::from_env()) {
-        eprintln!("fatal: telemetry initialization failed: {e}");
-        std::process::exit(1);
-    }
+    //
+    // The returned guard is HELD across both branches below (ADR-0100 C.7a):
+    // when this call built the OTLP providers, dropping the guard flushes and
+    // shuts them down, bounded at 2 s. It must drop on a plain thread AFTER
+    // `rt.block_on(serve(..))` returns — never inside it (plan F6: a shutdown
+    // on a tokio thread can deadlock) — and after `run_worker` returns too, so
+    // a worker that ever built an exporter (D2 forbids it) would flush it and
+    // be caught by D2's worker pin instead of hiding the export.
+    let telemetry_guard =
+        match crate::telemetry::init(crate::telemetry::TelemetryConfig::from_env()) {
+            Ok(guard) => guard,
+            Err(e) => {
+                eprintln!("fatal: telemetry initialization failed: {e}");
+                std::process::exit(1);
+            }
+        };
     // Worker mode (ADR-0019): a `RESTACT_WORKER` child runs a single invocation in
     // isolation and exits, writing only its response to stdout. Fully synchronous (no
     // reactor); it registers the builder's native verbs into its own executor.
     if std::env::var("RESTACT_WORKER").is_ok() {
-        return run_worker(&builder);
+        let result = run_worker(&builder);
+        drop(telemetry_guard);
+        return result;
     }
     // A multi-thread Tokio runtime (matching the former `#[tokio::main]` default), then
     // the async server body.
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(serve(builder))
+    let result = rt.block_on(serve(builder));
+    // F6: `block_on` has returned — this is the main thread, outside the runtime.
+    drop(telemetry_guard);
+    result
 }
 
 /// The async HTTP-server body: open backends, register extensions, bootstrap, build
