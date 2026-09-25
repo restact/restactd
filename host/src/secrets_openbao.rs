@@ -124,8 +124,8 @@ fn require_status(resp: &ureq::Response, allowed: &[u16], action: &str) -> io::R
     let wanted = allowed.iter().map(u16::to_string).collect::<Vec<_>>().join(" or ");
     Err(io::Error::other(format!(
         "openbao: unexpected status {} {action} (expected {wanted}; redirects are not \
-         followed, so a status outside that set means the configured RESTACT_SECRETS_URL is \
-         not the final address)",
+         followed, so a 3xx here means the configured RESTACT_SECRETS_URL is not the final \
+         address)",
         resp.status()
     )))
 }
