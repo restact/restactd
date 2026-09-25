@@ -35,19 +35,26 @@
 //!   in-flight requests")` — a compile-time literal, no interpolation.
 //!   (The plan's `lib.rs:2779`/`:2100` were at 6b1c3316.)
 //!
-//! - **Pin 5 hardening (review C.7b m-3).** Every `&str` const in
-//!   `facade.rs`, under ANY name, must be a plain string literal — never
-//!   `concat!`, `const_format`, or an alias of another const. Closes the gap
-//!   where a computed alias's declaration line contains neither a `TARGET_*`
-//!   identifier nor the target's literal text, so pin 4's identifier/literal
-//!   text scan cannot see it.
+//! - **Pin 5 hardening (review C.7b m-3, widened by Round 2 R2-2).** Every
+//!   `const`/`static` item in `facade.rs`, of type `&str` or `&'static str`,
+//!   at ANY visibility, under ANY name, must be a plain, escape-free string
+//!   literal — never `concat!`, `const_format`, an alias of another const,
+//!   or a literal containing a `\` escape. This is a **source-text
+//!   tripwire on facade.rs, not a proof** — the runtime guarantee that only
+//!   an exact `EXPORT_BODY_TARGETS` entry carries a body is pin 1
+//!   (`adr0100_c7b_inproc_appender.rs`'s near-miss-target behavioural
+//!   check). **Named residual, not caught here (D.11):** a `concat!` (or
+//!   other macro) value declared OUTSIDE `facade.rs`, or written INLINE in
+//!   a `target:` argument rather than through any named const — this test
+//!   reads only `facade.rs`'s own `const`/`static` declarations.
 //!
 //! RED before C.7b: `EXPORT_BODY_TARGETS` does not exist.
 //!
 //! Mutations this file must catch: an emit site with `{path}` added on
 //! `restact.sse` → pin 4; a string-literal entry, or a target listed without
-//! an inventory row → pin 5 / pin 4; a `concat!`-built alias const → the pin
-//! 5 hardening test.
+//! an inventory row → pin 5 / pin 4; a `concat!`-built alias const (`const`
+//! or `static`, any visibility, `&str` or `&'static str`), or a literal
+//! containing a `\` escape → the pin 5 hardening test.
 //!
 //! Run: `cargo test -p restact-host --features otel --test
 //! adr0100_c7b_body_allowlist_structure`. Textual, but gated on `otel` like
@@ -258,41 +265,79 @@ fn c7b_pin5_export_body_targets_are_declared_target_consts() {
     assert!(failures.is_empty(), "pin 5 failures (entries {entries:?}):\n{}", failures.join("\n"));
 }
 
-/// Pin 5 hardening (review C.7b m-3): every `&str` const declared in
-/// `facade.rs`, whatever its name, is a PLAIN string literal — never
-/// `concat!`, `const_format`, another const's name, or any other
-/// expression. Pins 4/5 above match TEXT (the bare identifier `TARGET_*`,
-/// or a quoted literal `"restact.…"`), so a computed alias declared under
-/// ANY other name — e.g. `const SNEAKY: &str = concat!("restact", ".",
-/// "sse");` — carries neither substring and would otherwise slip a
-/// path-bearing message onto a listed target's body completely unseen by
-/// either pin (attack E4 in the review, executed and restored).
+/// Strip a leading Rust visibility modifier — `pub`, `pub(crate)`,
+/// `pub(super)`, `pub(self)`, `pub(in a::b)` — whatever it is, so the pin-5
+/// hardening scan below isn't limited to the two spellings this file
+/// happens to use today.
+fn strip_visibility(line: &str) -> &str {
+    if let Some(rest) = line.strip_prefix("pub(") {
+        if let Some(close) = rest.find(')') {
+            return rest[close + 1..].trim_start();
+        }
+        return line;
+    }
+    line.strip_prefix("pub ").map_or(line, str::trim_start)
+}
+
+/// Pin 5 hardening (review C.7b m-3, widened by R2-2): every `const` OR
+/// `static` item declared in `facade.rs` with type `&str` or `&'static
+/// str`, at ANY visibility, is a PLAIN string literal with no `\` escape —
+/// never `concat!`, `const_format`, another const's name, or any other
+/// expression, and never an escape sequence that can spell a different
+/// byte string than its quoted text shows (`"restact.s\x73e"` reads as
+/// `restact.sse` at compile time but not to a text scanner). Pins 4/5 above
+/// match TEXT (the bare identifier `TARGET_*`, or a quoted literal
+/// `"restact.…"`), so any of these RHS shapes could slip a path-bearing
+/// message onto a listed target's body while evading both pins' text scan.
+///
+/// **What this catches (review C.7b Round 2, R2-2 attacks REV_B–REV_E):** a
+/// non-literal `&str`/`&'static str` RHS (`concat!`, another const's name,
+/// any other expression) under `const` OR `static`, at ANY visibility
+/// (`pub`, `pub(crate)`, `pub(super)`, unmarked private, …); and a literal
+/// RHS containing a `\` escape.
+///
+/// **What this does NOT catch, by design — stated residual for D.11 (R2-2,
+/// attack REV_G):** a `concat!`/macro-built value used OUTSIDE
+/// `facade.rs` (e.g. a stray `const` in `lib.rs`), or one written INLINE in
+/// a `target:` argument (`tracing::info!(target: concat!("restact.",
+/// "lifecycle"), …)`) rather than through a named const at all — this test
+/// reads only `facade.rs`'s own `const`/`static` declarations, never every
+/// `target:` expression under `host/src`. Both need deliberate evasion
+/// inside reviewed host code; no request input reaches either.
 #[test]
 fn c7b_pin5_every_facade_str_const_is_a_plain_literal() {
     let facade = strip_comments(&facade_text());
     let mut failures = Vec::new();
     for raw_line in facade.lines() {
-        let line = raw_line.trim_start();
-        let after_vis =
-            line.strip_prefix("pub(crate) ").or_else(|| line.strip_prefix("pub ")).unwrap_or(line);
-        let Some(rest) = after_vis.strip_prefix("const ") else { continue };
+        let line = strip_visibility(raw_line.trim_start());
+        let (kw, rest) = if let Some(r) = line.strip_prefix("const ") {
+            ("const", r)
+        } else if let Some(r) = line.strip_prefix("static ") {
+            ("static", r)
+        } else {
+            continue;
+        };
         let Some(colon) = rest.find(':') else { continue };
         let name = rest[..colon].trim();
         let after_colon = &rest[colon + 1..];
         let Some(eq) = after_colon.find('=') else { continue };
         let ty = after_colon[..eq].trim();
-        if ty != "&str" {
+        if ty != "&str" && ty != "&'static str" {
             continue;
         }
         let rhs = after_colon[eq + 1..].trim();
-        let is_plain_literal = rhs.starts_with('"')
-            && rhs.ends_with("\";")
-            && !rhs[1..rhs.len() - 2].contains('"');
+        let literal_body = if rhs.starts_with('"') && rhs.ends_with("\";") {
+            Some(&rhs[1..rhs.len() - 2])
+        } else {
+            None
+        };
+        let is_plain_literal = literal_body.is_some_and(|b| !b.contains('"') && !b.contains('\\'));
         if !is_plain_literal {
             failures.push(format!(
-                "facade.rs `const {name}: &str = {rhs}` is not a plain string literal — a \
-                 `concat!`/macro/const-alias RHS could compute a value equal to a listed \
-                 EXPORT_BODY_TARGETS entry while evading pins 4/5's text-based scan"
+                "facade.rs `{kw} {name}: {ty} = {rhs}` is not a plain, escape-free string literal \
+                 — a `concat!`/macro/const-alias RHS, or one containing a `\\` escape, could compute \
+                 a value equal to (or different from) a listed EXPORT_BODY_TARGETS entry while \
+                 evading pins 4/5's text-based scan"
             ));
         }
     }

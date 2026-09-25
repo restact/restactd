@@ -241,22 +241,29 @@ instruments today, so this exclusion has nothing to apply to there).
 **`RESTACT_LOG` also gates export**, spans and logs alike, but it is not an on/off switch for the
 whole signal: its filter applies to the whole subscriber, so only the spans and log events it
 admits are exported at all — the default admits the host's own spans and log targets at `info` and
-above. Narrowing it, e.g. `RESTACT_LOG=warn`, does NOT stop export: it still exports every WARN and
-ERROR record on an admitted target (the `restact.access` line itself is always INFO, so it stops
-exporting under `warn`, but a WARN/ERROR event that fires mid-request on some OTHER admitted target
-— after a successful authentication attached `enduser.id` to that request's root span — still
-carries `http.route`/`restact.verb.route`/`enduser.id` on export, `enduser.id` **raw** since
-`enduser=raw` is the default); it just drops every INFO-and-below span and log record on the way.
-Only `RESTACT_LOG=off` (or any directive that disables every admitted target) exports nothing at
-all, while the boot line still reads `telemetry: otlp …`. No
+above, which includes the INFO request spans (`http.server`, `restact.auth`, `restact.invoke`) that
+supply a log record's trace/span ids and its `http.route`/`restact.verb.route`/`enduser.id`
+attributes (read from the active span context, never from the event itself). **At the default
+filter**, a WARN/ERROR record firing mid-request carries all of that (`enduser.id` **raw**, since
+`enduser=raw` is the default). **Under a filter above `info`**, e.g. `RESTACT_LOG=warn`, those INFO
+request spans are never created at all — no spans export, full stop — so a WARN/ERROR record on some
+other admitted target still exports, but with no trace id, no span id, and none of the three
+attributes: there is nothing left to read them from. (The `restact.access` line itself is always
+INFO, so it stops exporting under `warn` regardless of this effect.) Only `RESTACT_LOG=off` (or any
+directive that disables every admitted target) exports nothing at all, while the boot line still
+reads `telemetry: otlp …`. No
 sampler drops anything the filter admits: `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` are
 **not** honoured in this phase. The `metrics` signal is wired up but exports nothing yet (the host
 defines no metric instruments in this phase). Transport is **plaintext** `http/json` (no TLS stack
 is compiled in), so point it at a collector on your own network, never across the internet; the
 standard proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) **are** honoured on
 the export connection. Each export request times out after 10 s; the log signal's own batch queue
-(size, delay and per-batch export timeout) follows the OTel SDK's standard `OTEL_BLRP_*`
-environment variables, bounded at 2048 queued records by default, same as any other OTel SDK. On
+follows the OTel SDK's standard `OTEL_BLRP_*` environment variables for its **queue size**
+(`OTEL_BLRP_MAX_QUEUE_SIZE`, 2048 by default), **schedule delay**
+(`OTEL_BLRP_SCHEDULE_DELAY`) and **max batch size** (`OTEL_BLRP_MAX_EXPORT_BATCH_SIZE`) —
+**not** `OTEL_BLRP_EXPORT_TIMEOUT`: this SDK's thread-based `BatchLogProcessor` parses that
+variable into its config but never applies it to the blocking export call, which has no
+timeout of its own beyond the 10 s exporter request timeout above. On
 shutdown the host flushes pending spans, metrics and log records — each on its own plain,
 host-spawned thread (never a tokio worker) — and waits at most 2 s total for the collector, so a
 hung collector cannot hold the exit. Isolation-worker children never export.
