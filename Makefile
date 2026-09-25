@@ -108,7 +108,8 @@ test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runne
 	cargo test -p restact-host --features otel
 
 .PHONY: ci-otel
-ci-otel: clippy-otel test-otel ## The `otel` legs (CI's `otel` job) locally
+ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, RESTACT_REQUIRE_JS=1, umask 022
+	umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
 
 .PHONY: openapi-validate
 openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install pyyaml jsonschema)

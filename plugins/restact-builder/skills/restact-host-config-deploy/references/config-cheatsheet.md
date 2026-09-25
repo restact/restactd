@@ -85,12 +85,12 @@ Off unless the binary is built with `--features otel` AND an endpoint is set; no
 
 | Var | Default | Notes |
 |---|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (off) | Base URL of an `http/json` collector; the host appends `/v1/traces` / `/v1/metrics` as a path segment (base path and trailing `/` kept). |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset (off) | Base URL of an `http/json` collector; the host appends `/v1/traces` / `/v1/metrics` as a path segment (base path kept, trailing `/` trimmed). |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `…_METRICS_ENDPOINT` | unset | Per-signal URL, used verbatim. `…_LOGS_ENDPOINT` counts as configured but no log signal is exported yet. |
 | `OTEL_SDK_DISABLED` | unset | `true` → no exporter, whatever else is set. |
 | `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` | SDK defaults | The exported resource. |
 
-Boot refusals (exporter would be built): any `OTEL_EXPORTER_OTLP_*HEADERS` set, or userinfo in an endpoint URL → `fatal:` naming the variable (never its value), exit ≠ 0 — backend credentials belong on the collector. `OTEL_TRACES_SAMPLER` is ignored (every trace recorded). Plaintext only (no TLS compiled): in-network collector only. 10 s export timeout; shutdown flush bounded at 2 s. Only the host's own spans leave the process — no span events, no log lines, no third-party spans; workers never export. Boot line: `telemetry: otlp <endpoint> traces,metrics sampler=1.0 enduser=raw export=ok|failed(…)` (`export=ok` = the boot flush returned no error; not a reachability proof).
+Boot refusals (exporter would be built): any `OTEL_EXPORTER_OTLP_*HEADERS` set, or userinfo, a query string or a fragment in any endpoint URL → `fatal:` naming the variable (never its value), exit ≠ 0 — backend credentials belong on the collector. `RESTACT_LOG` also gates export — only spans its filter admits are exported, so `RESTACT_LOG=warn` exports none. `OTEL_TRACES_SAMPLER` is ignored. `metrics` exports nothing yet (no instruments). Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export connection. Plaintext only (no TLS compiled): in-network collector only. 10 s export timeout; shutdown flush bounded at 2 s. Only the host's own spans leave the process — no span events, no log lines, no third-party spans; workers never export. Boot line: `telemetry: otlp <endpoint> traces,metrics sampler=1.0 enduser=raw export=ok|failed(…)` (`export=` is always `ok` in this phase — the boot flush has nothing queued, so it proves nothing about reachability).
 
 ## Admin
 
