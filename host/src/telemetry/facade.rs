@@ -95,10 +95,7 @@ const SPAN_VERB_ROLLBACK: &str = "restact.verb.rollback";
 const SPAN_OBJECT_DELETE: &str = "restact.object.delete";
 const SPAN_SCHEDULE_FIRE: &str = "restact.schedule.fire";
 const SPAN_SUBSCRIPTION_DELIVER: &str = "restact.subscription.deliver";
-/// Widened to `pub(crate)` for the same reason as [`SPAN_HTTP_SERVER`]
-/// above — the MCP transport's request-root span, the third place
-/// `enduser.id` may need to land (alongside `SPAN_HTTP_SERVER`).
-pub(crate) const SPAN_MCP_CALL_TOOL: &str = "restact.mcp.call_tool";
+const SPAN_MCP_CALL_TOOL: &str = "restact.mcp.call_tool";
 
 // ── enduser.id / restact.caller.kind (D4's one function per plane) ───────
 
@@ -1205,6 +1202,15 @@ pub(crate) const LOG_QUERY: &str = "restact.query";
 /// site, an edited message, or a second spelling turns that pin RED until
 /// the row is re-audited and updated. Listing a further target here is
 /// therefore a reviewed change to both files, never just this one.
+///
+/// **Scope (review C.7b m-4): the allowlist is process-wide, but the pin
+/// audits only `host/src`.** `telemetry.rs`'s appender matches
+/// `meta.target()` regardless of which crate the event came from — an
+/// EMBEDDER (e.g. tabularasa's own `src/`) that emits `target:
+/// "restact.lifecycle"` (or `"restact.sse"`) with a path-bearing message
+/// gets that message exported as a body, and no test in THIS repo can see
+/// it. An embedder that reuses either literal target string is responsible
+/// for its own re-audit against the path-free criterion above.
 #[cfg_attr(not(feature = "otel"), allow(dead_code))]
 pub(crate) const EXPORT_BODY_TARGETS: &[&str] = &[TARGET_SSE, TARGET_LIFECYCLE];
 

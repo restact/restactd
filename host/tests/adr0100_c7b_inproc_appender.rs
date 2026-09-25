@@ -30,13 +30,17 @@
 //!   `restact.verb.route` FIELDS on a non-facade ancestor span (one with a
 //!   `restact.` target, one without) are never copied onto a record — those
 //!   keys come only from the facade-owned span extension (§6-6).
+//! - **m-1 (review C.7b):** every exported record's OWN `timeUnixNano` is
+//!   non-zero and falls inside the wall-clock window bracketing the emitting
+//!   call — never left at the SDK's own `0` default.
 //!
 //! RED before C.7b: there is no log provider, so no record is exported and
 //! every presence half fails.
 //!
 //! Mutations this file must catch: `starts_with` matching → pin 5; body set
 //! unconditionally → the non-allowlisted "no body" checks; every event field
-//! copied → M-10 / §6-3; `export_filter()` removed from the appender → D6.
+//! copied → M-10 / §6-3; `export_filter()` removed from the appender → D6;
+//! `set_timestamp` removed from `on_event` → m-1.
 //!
 //! Run: `cargo test -p restact-host --features otel --test adr0100_c7b_inproc_appender`.
 #![cfg(feature = "otel")]
@@ -45,7 +49,7 @@
 #[path = "support/otlp_stub.rs"]
 mod otlp_stub;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use otlp_stub::{log_records, needle_hits, severity_for, LogRec, OtlpStub};
 use restact_host::telemetry::{self, LogFormat, TelemetryConfig, DEFAULT_LOG_FILTER};
@@ -185,7 +189,12 @@ fn c7b_inproc_appender_rules() {
     })
     .expect("telemetry::init with the stub endpoint");
 
+    // Review C.7b m-1: bracket every event's own `timeUnixNano` (never the
+    // SDK-filled `observedTimeUnixNano`, a separate field) between these two
+    // wall-clock reads, taken immediately around the emitting call.
+    let before_ns = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos() as u64;
     emit_everything();
+    let after_ns = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos() as u64;
     // The bounded shutdown flush (ruling 7: 2 s) exports every pending batch.
     drop(guard);
 
@@ -230,6 +239,20 @@ fn c7b_inproc_appender_rules() {
             }
         }
         other => failures.push(format!("M-10: expected exactly one `restact.c7b.err` record, got {}", other.len())),
+    }
+
+    // m-1: every exported record carries its OWN event timestamp (never 0),
+    // bracketed by the wall-clock reads taken around `emit_everything()`.
+    for r in &recs {
+        let ts = r.time_unix_nano();
+        if ts == 0 {
+            failures.push(format!("m-1: {:?} record's timeUnixNano is 0 (never set)", r.scope));
+        } else if !(before_ns..=after_ns).contains(&ts) {
+            failures.push(format!(
+                "m-1: {:?} record's timeUnixNano {ts} is outside the emit window [{before_ns}, {after_ns}]",
+                r.scope
+            ));
+        }
     }
 
     // §6-3 on the allowlist: body = message, nothing else.

@@ -975,6 +975,15 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(serve(builder));
     // Outside the runtime by choice, not necessity (see the guard comment above).
+    // Known cosmetic residual (review C.7b m-5, non-blocking, same shape as the
+    // pre-existing one for spans): a `spawn_blocking` invocation still running
+    // past this point can still emit a `tracing` event after the guard's drop
+    // has flushed and shut the log/trace providers down; the OTel SDK then
+    // prints its own "Logs/Spans are being emitted even after Shutdown…" WARN
+    // straight to stderr (its own diagnostic channel, not this crate's
+    // subscriber). No record is corrupted and nothing is exported twice —
+    // fixing the ordering would need `rt` itself dropped (or joined) before
+    // the guard, which is a bigger restructuring than this review round.
     drop(telemetry_guard);
     result
 }

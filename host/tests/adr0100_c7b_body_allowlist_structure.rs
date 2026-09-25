@@ -35,11 +35,19 @@
 //!   in-flight requests")` — a compile-time literal, no interpolation.
 //!   (The plan's `lib.rs:2779`/`:2100` were at 6b1c3316.)
 //!
+//! - **Pin 5 hardening (review C.7b m-3).** Every `&str` const in
+//!   `facade.rs`, under ANY name, must be a plain string literal — never
+//!   `concat!`, `const_format`, or an alias of another const. Closes the gap
+//!   where a computed alias's declaration line contains neither a `TARGET_*`
+//!   identifier nor the target's literal text, so pin 4's identifier/literal
+//!   text scan cannot see it.
+//!
 //! RED before C.7b: `EXPORT_BODY_TARGETS` does not exist.
 //!
 //! Mutations this file must catch: an emit site with `{path}` added on
 //! `restact.sse` → pin 4; a string-literal entry, or a target listed without
-//! an inventory row → pin 5 / pin 4.
+//! an inventory row → pin 5 / pin 4; a `concat!`-built alias const → the pin
+//! 5 hardening test.
 //!
 //! Run: `cargo test -p restact-host --features otel --test
 //! adr0100_c7b_body_allowlist_structure`. Textual, but gated on `otel` like
@@ -248,6 +256,47 @@ fn c7b_pin5_export_body_targets_are_declared_target_consts() {
         }
     }
     assert!(failures.is_empty(), "pin 5 failures (entries {entries:?}):\n{}", failures.join("\n"));
+}
+
+/// Pin 5 hardening (review C.7b m-3): every `&str` const declared in
+/// `facade.rs`, whatever its name, is a PLAIN string literal — never
+/// `concat!`, `const_format`, another const's name, or any other
+/// expression. Pins 4/5 above match TEXT (the bare identifier `TARGET_*`,
+/// or a quoted literal `"restact.…"`), so a computed alias declared under
+/// ANY other name — e.g. `const SNEAKY: &str = concat!("restact", ".",
+/// "sse");` — carries neither substring and would otherwise slip a
+/// path-bearing message onto a listed target's body completely unseen by
+/// either pin (attack E4 in the review, executed and restored).
+#[test]
+fn c7b_pin5_every_facade_str_const_is_a_plain_literal() {
+    let facade = strip_comments(&facade_text());
+    let mut failures = Vec::new();
+    for raw_line in facade.lines() {
+        let line = raw_line.trim_start();
+        let after_vis =
+            line.strip_prefix("pub(crate) ").or_else(|| line.strip_prefix("pub ")).unwrap_or(line);
+        let Some(rest) = after_vis.strip_prefix("const ") else { continue };
+        let Some(colon) = rest.find(':') else { continue };
+        let name = rest[..colon].trim();
+        let after_colon = &rest[colon + 1..];
+        let Some(eq) = after_colon.find('=') else { continue };
+        let ty = after_colon[..eq].trim();
+        if ty != "&str" {
+            continue;
+        }
+        let rhs = after_colon[eq + 1..].trim();
+        let is_plain_literal = rhs.starts_with('"')
+            && rhs.ends_with("\";")
+            && !rhs[1..rhs.len() - 2].contains('"');
+        if !is_plain_literal {
+            failures.push(format!(
+                "facade.rs `const {name}: &str = {rhs}` is not a plain string literal — a \
+                 `concat!`/macro/const-alias RHS could compute a value equal to a listed \
+                 EXPORT_BODY_TARGETS entry while evading pins 4/5's text-based scan"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "pin 5 hardening failures:\n{}", failures.join("\n"));
 }
 
 /// Pin 4: the listed set equals the inventory, and each listed target's

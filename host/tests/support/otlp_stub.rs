@@ -352,6 +352,17 @@ impl LogRec {
         self.rec.get("severityNumber").and_then(serde_json::Value::as_i64).unwrap_or(0)
     }
 
+    /// `timeUnixNano`, parsed as `u64` (`0` when absent or unparsable — OTLP
+    /// JSON encodes this `fixed64` field as a decimal STRING, never a JSON
+    /// number, hence the `as_str` parse rather than `as_u64`).
+    pub fn time_unix_nano(&self) -> u64 {
+        self.rec
+            .get("timeUnixNano")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
     /// `traceId`, lowercase hex ("" when absent).
     pub fn trace_id(&self) -> String {
         self.rec

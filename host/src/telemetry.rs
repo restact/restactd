@@ -302,11 +302,11 @@ impl TelemetryConfig {
     }
 }
 
-/// Returned by [`init`]. Owns the OTLP trace and meter providers when (and
-/// only when) the call that returned it built them — the FIRST successful
-/// call in a process with an exporter admitted by D2; every other guard
-/// (an idempotent second call, a worker, a build without the `otel`
-/// feature, no endpoint) owns nothing and its `Drop` is a no-op.
+/// Returned by [`init`]. Owns the OTLP trace, meter and (since C.7b) logger
+/// providers when (and only when) the call that returned it built them — the
+/// FIRST successful call in a process with an exporter admitted by D2; every
+/// other guard (an idempotent second call, a worker, a build without the
+/// `otel` feature, no endpoint) owns nothing and its `Drop` is a no-op.
 ///
 /// **Hold it until the process is done serving** — dropping it ends export.
 /// Dropping it flushes and shuts the providers down, capped at 2 s
@@ -829,8 +829,13 @@ mod otlp {
                 signals.push("logs");
             }
             let signals = if signals.is_empty() {
-                // Refused: D2 only reaches `build` when at least one endpoint
-                // was admitted, so this arm is unreachable in practice.
+                // D2 only reaches `build` when `config.endpoint.is_some()`,
+                // but `signal_endpoint` (below) resolves each signal from
+                // the OTEL_EXPORTER_OTLP_* environment ONLY, never from
+                // `config.endpoint` itself — so this arm IS reachable: a
+                // caller of the public `TelemetryConfig { endpoint: Some(..),
+                // .. }` constructor (bypassing `from_env`) with no matching
+                // env var set admits an exporter build that then builds none.
                 "none".to_string()
             } else {
                 signals.join(",")
@@ -870,9 +875,10 @@ mod otlp {
             &self.boot_line
         }
 
-        /// Flush and shut both providers down CONCURRENTLY, each on its own
+        /// Flush and shut every configured provider down CONCURRENTLY (trace,
+        /// meter and, since C.7b, logger — up to three), each on its own
         /// plain thread (never a tokio thread — plan F6), and return once
-        /// both finish or [`SHUTDOWN_BOUND`] expires, whichever is first. A
+        /// they all finish or [`SHUTDOWN_BOUND`] expires, whichever is first. A
         /// hung collector therefore costs at most the bound: the SDK's own
         /// meter shutdown ignores its timeout argument, and an export in
         /// flight holds its 10 s request timeout, so the bound is enforced
@@ -1013,22 +1019,25 @@ mod otlp {
         }
     }
 
-    /// The nearest ancestor of `span` (self included) named `http.server` or
-    /// `restact.mcp.call_tool` — the two request-root span shapes the access
-    /// log's `enduser.id` must survive onto once its own `restact.auth` span
-    /// has closed (§6-6: "the extension must carry it onto the request span
-    /// when auth records it").
+    /// The nearest ancestor of `span` (self included) named `http.server` —
+    /// the request-root span shape the access log's `enduser.id` must
+    /// survive onto once its own `restact.auth` span has closed (§6-6: "the
+    /// extension must carry it onto the request span when auth records
+    /// it"). `restact.auth` is minted only on the `/v1/{*path}` dispatch
+    /// path and by `upload_module`, both of which nest under `http.server` —
+    /// review C.7b m-2: this no longer also matches
+    /// `restact.mcp.call_tool`, because `restact.auth` is never minted
+    /// under it (MCP authenticates directly on the call-tool span itself),
+    /// so that branch never matched anything; see the `on_record` comment
+    /// below for the full scope note (carried to C.8).
     fn find_request_root<'a, S>(
         span: &tracing_subscriber::registry::SpanRef<'a, S>,
     ) -> Option<tracing_subscriber::registry::SpanRef<'a, S>>
     where
         S: for<'lt> LookupSpan<'lt>,
     {
-        span.scope().find(|s| {
-            let meta = s.metadata();
-            meta.target() == FACADE_TARGET
-                && (meta.name() == facade::SPAN_HTTP_SERVER || meta.name() == facade::SPAN_MCP_CALL_TOOL)
-        })
+        span.scope()
+            .find(|s| s.metadata().target() == FACADE_TARGET && s.metadata().name() == facade::SPAN_HTTP_SERVER)
     }
 
     /// `tracing::Level` → OTel `Severity`, the base value of each range
@@ -1147,15 +1156,29 @@ mod otlp {
             }
 
             // `enduser.id` is recorded on `restact.auth` (a child that
-            // closes before the access-log event fires), on `http.server`
-            // directly (the static/custom-route case, no dedicated auth
-            // span), or on `restact.mcp.call_tool` — in every case, carried
-            // onto the nearest request-root ancestor (self included) so it
-            // outlives the span that first recorded it (§6-6).
-            if name == facade::SPAN_AUTH
-                || name == facade::SPAN_HTTP_SERVER
-                || name == facade::SPAN_MCP_CALL_TOOL
-            {
+            // closes before the access-log event fires), carried onto the
+            // nearest request-root ancestor (self included) so it outlives
+            // the span that first recorded it (§6-6).
+            //
+            // Review C.7b m-2 (2026-09-25): this used to also match
+            // `SPAN_HTTP_SERVER` and `SPAN_MCP_CALL_TOOL`, for
+            // `record_auth_success`'s other two "current span" shapes — the
+            // router-wide ambient `http.server` case (a static/custom route
+            // with no dedicated `restact.auth` span) and the MCP transport
+            // (which authenticates directly on `restact.mcp.call_tool`,
+            // again with no dedicated `restact.auth` span). Both arms were
+            // DEAD: neither `http_server_span` nor `mcp_call_tool_span`
+            // (facade.rs) declares an `ENDUSER_ID` field, so
+            // `record_auth_success`'s `span.record(ENDUSER_ID, ..)` on
+            // either is a documented no-op (facade.rs's own comment on that
+            // function), and this hook's `NamedFieldVisitor` never saw a
+            // value from them. Removed rather than fixed here: an MCP tool
+            // call or a static/custom route's access-log records carry no
+            // `enduser.id` in this change. C.8, which owns those
+            // authenticate call sites, carries the fix (declare the field
+            // on those spans, or hoist auth through a dedicated
+            // `restact.auth` span the way `upload_module` already was).
+            if name == facade::SPAN_AUTH {
                 let mut v = NamedFieldVisitor::new(facade::ENDUSER_ID);
                 values.record(&mut v);
                 if let Some(value) = v.value {
@@ -1178,6 +1201,12 @@ mod otlp {
             let meta = event.metadata();
             let mut record = self.logger.create_log_record();
             record.set_target(meta.target());
+            // Review C.7b m-1: the event's own timestamp, not just the SDK's
+            // separate `observedTimeUnixNano` (which `emit()` fills in on
+            // its own) — the two differ only by however long this hook and
+            // the batch queue take, but a backend ordering by
+            // `timeUnixNano` must see a real value, never `0`.
+            record.set_timestamp(std::time::SystemTime::now());
             record.set_severity_number(severity_of_level(meta.level()));
             record.set_severity_text(meta.level().as_str());
 
