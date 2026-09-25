@@ -717,6 +717,22 @@ mod otlp {
         rest[..end].contains('@')
     }
 
+    /// ADR-0100 D5 (C.9): the ONE meter-provider builder — the host's
+    /// exporting provider (`Exporting::build`) and the in-memory
+    /// [`super::metrics_probe`] must both start from it, so a pin driven
+    /// through the probe exercises the view set the host really uses
+    /// (`adr0100_c9_view.rs` pins that `SdkMeterProvider::builder()` is
+    /// spelled exactly once in this file).
+    ///
+    /// **C.9 RED STUB (test-engineer).** This returns the SDK's bare builder:
+    /// no view. The implementer adds the D5 view here — an explicit allowed
+    /// attribute-key list plus `cardinality_limit(500)` (ruling 7) on exactly
+    /// `restact.invoke.duration`, `restact.invoke.fuel` and
+    /// `restact.verb.lifecycle` — and routes `Exporting::build` through it.
+    pub(super) fn meter_provider_builder() -> opentelemetry_sdk::metrics::MeterProviderBuilder {
+        SdkMeterProvider::builder()
+    }
+
     /// The providers this process exports through, plus the boot line.
     #[derive(Debug)]
     pub(super) struct Exporting {
@@ -1267,6 +1283,158 @@ mod otlp {
         S: Subscriber + for<'lt> LookupSpan<'lt>,
     {
         LogAppenderLayer { logger }.with_filter(export_filter())
+    }
+}
+
+/// ADR-0100 D5 (C.9): an in-memory metrics reader over the PRODUCTION
+/// meter-provider builder (`otlp::meter_provider_builder`, the view set the
+/// host itself exports through). Test support only — it lives here, not in
+/// `tests/`, because this is the one module that may name an OpenTelemetry
+/// crate (D1). It never touches the global provider and nothing in the host
+/// constructs it.
+///
+/// A pin mints an instrument by NAME through [`MetricsProbe::record`] — views
+/// match by instrument name, so this is exactly what a view sees from a
+/// facade-minted instrument of the same name and kind — and reads back every
+/// exported data point's attribute set through [`MetricsProbe::collect`].
+#[cfg(feature = "otel")]
+#[doc(hidden)]
+pub mod metrics_probe {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry::KeyValue;
+    use opentelemetry_sdk::error::OTelSdkResult;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+    use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+    use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
+
+    /// The instrument kinds the D5 viewed instruments use.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Kind {
+        /// `restact.invoke.duration` (seconds).
+        F64Histogram,
+        /// `restact.invoke.fuel`.
+        U64Histogram,
+        /// `restact.verb.lifecycle`.
+        U64Counter,
+    }
+
+    /// One exported data point: its instrument and its attribute set
+    /// (values rendered as strings; the overflow point's `true` is `"true"`).
+    #[derive(Clone, Debug)]
+    pub struct Point {
+        pub instrument: String,
+        pub attrs: BTreeMap<String, String>,
+    }
+
+    /// The latest cumulative export, flattened.
+    #[derive(Clone, Debug, Default)]
+    struct Sink(Arc<Mutex<Vec<Point>>>);
+
+    fn flatten(metrics: &ResourceMetrics) -> Vec<Point> {
+        fn attrs<'a>(it: impl Iterator<Item = &'a KeyValue>) -> BTreeMap<String, String> {
+            it.map(|kv| (kv.key.as_str().to_string(), kv.value.as_str().into_owned()))
+                .collect()
+        }
+        fn points<T>(name: &str, data: &MetricData<T>, out: &mut Vec<Point>) {
+            let mut push = |a: BTreeMap<String, String>| {
+                out.push(Point { instrument: name.to_string(), attrs: a });
+            };
+            match data {
+                MetricData::Histogram(h) => h.data_points().for_each(|p| push(attrs(p.attributes()))),
+                MetricData::Sum(s) => s.data_points().for_each(|p| push(attrs(p.attributes()))),
+                MetricData::Gauge(g) => g.data_points().for_each(|p| push(attrs(p.attributes()))),
+                MetricData::ExponentialHistogram(h) => {
+                    h.data_points().for_each(|p| push(attrs(p.attributes())));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for scope in metrics.scope_metrics() {
+            for m in scope.metrics() {
+                match m.data() {
+                    AggregatedMetrics::F64(d) => points(m.name(), d, &mut out),
+                    AggregatedMetrics::U64(d) => points(m.name(), d, &mut out),
+                    AggregatedMetrics::I64(d) => points(m.name(), d, &mut out),
+                }
+            }
+        }
+        out
+    }
+
+    impl PushMetricExporter for Sink {
+        async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+            let flat = flatten(metrics);
+            *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = flat;
+            Ok(())
+        }
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+        fn temporality(&self) -> Temporality {
+            Temporality::Cumulative
+        }
+    }
+
+    /// An in-memory meter provider built from the production builder.
+    #[derive(Debug)]
+    pub struct MetricsProbe {
+        provider: SdkMeterProvider,
+        sink: Sink,
+    }
+
+    impl Default for MetricsProbe {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl MetricsProbe {
+        pub fn new() -> Self {
+            let sink = Sink::default();
+            // A reader that exports only when `collect` flushes it.
+            let reader = PeriodicReader::builder(sink.clone())
+                .with_interval(Duration::from_secs(3600))
+                .build();
+            let provider = super::otlp::meter_provider_builder().with_reader(reader).build();
+            Self { provider, sink }
+        }
+
+        /// Record one measurement (value 1) per attribute set on the
+        /// instrument named `instrument`, of kind `kind`.
+        pub fn record(&self, instrument: &str, kind: Kind, attr_sets: &[Vec<(String, String)>]) {
+            let meter = self.provider.meter("c9-probe");
+            let kvs = |a: &Vec<(String, String)>| -> Vec<KeyValue> {
+                a.iter().map(|(k, v)| KeyValue::new(k.clone(), v.clone())).collect()
+            };
+            let name = instrument.to_string();
+            match kind {
+                Kind::F64Histogram => {
+                    let h = meter.f64_histogram(name).build();
+                    attr_sets.iter().for_each(|a| h.record(1.0, &kvs(a)));
+                }
+                Kind::U64Histogram => {
+                    let h = meter.u64_histogram(name).build();
+                    attr_sets.iter().for_each(|a| h.record(1, &kvs(a)));
+                }
+                Kind::U64Counter => {
+                    let c = meter.u64_counter(name).build();
+                    attr_sets.iter().for_each(|a| c.add(1, &kvs(a)));
+                }
+            }
+        }
+
+        /// Flush and return every data point of the (cumulative) export.
+        pub fn collect(&self) -> Vec<Point> {
+            let _ = self.provider.force_flush();
+            self.sink.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        }
     }
 }
 
