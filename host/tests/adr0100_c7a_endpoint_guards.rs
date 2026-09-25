@@ -32,7 +32,7 @@ mod otlp_stub;
 use std::time::Duration;
 
 use c7a_host::{fatal_lines, spawn_expect_exit, HostProc};
-use otlp_stub::{has_span_named, spans, OtlpStub};
+use otlp_stub::{has_span_named, log_records, spans, OtlpStub};
 
 /// See `adr0100_c7a_d2_gating.rs`: four default batch-schedule periods.
 const EXPORT_WAIT: Duration = Duration::from_secs(20);
@@ -54,14 +54,47 @@ fn span_paths(stub: &OtlpStub) -> Vec<String> {
         .collect()
 }
 
-/// No request may ever target the log signal in C.7a — there is no log
-/// provider until C.7b.
+/// A PER-SIGNAL traces endpoint (`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` alone,
+/// no generic and no `…_LOGS_ENDPOINT`) does not imply a logs export: F4
+/// resolves each signal's endpoint independently, so naming only the traces
+/// signal configures no log exporter at all (C.7b). A GENERIC endpoint is a
+/// different case — see `c7a_pin2_generic_endpoint_appends_v1_traces` below,
+/// which asserts the opposite for that config.
 fn assert_no_log_signal(stub: &OtlpStub) {
     let reqs = stub.requests();
     assert!(
         !reqs.iter().any(|r| r.path.ends_with("/v1/logs")),
-        "C.7a has no log provider (the log signal is C.7b); nothing may POST to /v1/logs. Saw:\n{}",
+        "a per-signal OTEL_EXPORTER_OTLP_TRACES_ENDPOINT must not configure a log exporter; \
+         nothing may POST to /v1/logs. Saw:\n{}",
         stub.summary()
+    );
+}
+
+/// A GENERIC endpoint (F4) drives every signal the host enables, which now
+/// includes logs (C.7b) — symmetric with the `/v1/traces` assertion above.
+///
+/// Review C.7b m-6: asserts on a `restact.access` record this test's OWN
+/// traffic causes, never on an incidental boot-time WARN (the two
+/// `restact.boot` bootstrap-failure lines that fire in this harness because
+/// the child's cwd doesn't resolve the demo/Python-runtime example paths —
+/// unrelated to this pin and liable to disappear in a harness that sets
+/// `RESTACT_DEMO_WASM`/`RESTACT_PY_RUNNER_WASM`). The caller must start the
+/// host with `RESTACT_ACCESS_LOG=1` so `drive_traffic`'s GET produces one.
+fn assert_generic_endpoint_also_exports_logs(stub: &OtlpStub) {
+    let got = stub.wait_for(EXPORT_WAIT, |r| log_records(r).iter().any(|l| l.scope == "restact.access"));
+    assert!(
+        got,
+        "pin 2 (F4): a generic OTEL_EXPORTER_OTLP_ENDPOINT must also export a restact.access log \
+         record (C.7b), caused by this test's own traffic, within {EXPORT_WAIT:?}; saw:\n{}",
+        stub.summary()
+    );
+    let recs = log_records(&stub.requests());
+    let access: Vec<_> = recs.iter().filter(|r| r.scope == "restact.access").collect();
+    assert!(
+        access.iter().all(|r| r.path == "/v1/logs"),
+        "pin 2 (F4): a generic OTEL_EXPORTER_OTLP_ENDPOINT must export restact.access log records \
+         to exactly /v1/logs; record paths were {:?}",
+        access.iter().map(|r| r.path.clone()).collect::<Vec<_>>()
     );
 }
 
@@ -71,7 +104,10 @@ fn assert_no_log_signal(stub: &OtlpStub) {
 #[test]
 fn c7a_pin2_generic_endpoint_appends_v1_traces() {
     let stub = OtlpStub::start();
-    let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url())]);
+    let host = HostProc::start(&[
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
+        ("RESTACT_ACCESS_LOG", "1"),
+    ]);
     host.drive_traffic("pin2a");
     assert!(
         wait_for_trace_export(&stub),
@@ -86,7 +122,7 @@ fn c7a_pin2_generic_endpoint_appends_v1_traces() {
          span-carrying request paths were {paths:?}",
         stub.base_url()
     );
-    assert_no_log_signal(&stub);
+    assert_generic_endpoint_also_exports_logs(&stub);
 }
 
 /// A base URL with a trailing slash, and one with a base path: the signal

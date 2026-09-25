@@ -975,6 +975,21 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(serve(builder));
     // Outside the runtime by choice, not necessity (see the guard comment above).
+    // Known cosmetic residual (review C.7b m-5/R2-4, non-blocking, same shape as
+    // the pre-existing one for spans): a `spawn_blocking` invocation still running
+    // past this point can still emit a `tracing` event after the guard's drop has
+    // flushed and shut the log/trace providers down; the SDK then emits its own
+    // "Logs/Spans are being emitted even after Shutdown…" WARN via its
+    // `otel_warn!` internal-diagnostics macro, which (the `internal-logs` Cargo
+    // feature is on) is a plain `tracing::warn!` on the SDK's own crate-named
+    // target — it goes through THIS crate's own fmt layer on stderr, same as any
+    // other event, and `RESTACT_LOG` can filter it like any other SDK-targeted
+    // event; `export_filter` keeps it out of export regardless (ADR-0100 D1's
+    // confinement pin is why this comment names neither the target string nor the
+    // SDK crate itself — see `telemetry.rs` for both). No record is corrupted and
+    // nothing is exported twice — fixing the ordering would need `rt` itself
+    // dropped (or joined) before the guard, which is a bigger restructuring than
+    // this review round.
     drop(telemetry_guard);
     result
 }

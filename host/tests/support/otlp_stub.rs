@@ -309,3 +309,156 @@ pub fn trace_id(span: &serde_json::Value) -> String {
 pub fn has_span_named(reqs: &[Recorded], name: &str) -> bool {
     spans(reqs).iter().any(|s| span_name(s) == name)
 }
+
+// ── OTLP/JSON log readers (ADR-0100 C.7b) ────────────────────────────────
+
+/// One exported log record, with the instrumentation-scope name it was
+/// grouped under. The SDK's OTLP transform (`opentelemetry-proto` 0.33,
+/// `transform/logs.rs`) groups records by `SdkLogRecord::target()` into a
+/// scope NAMED after the target, so on the wire an event's `tracing` target
+/// is `scopeLogs[].scope.name` — the only place a record can carry it
+/// without an attribute key (and attribute keys are pinned to the three
+/// D6-amendment keys).
+#[derive(Clone, Debug)]
+pub struct LogRec {
+    /// Request path the record arrived on (`/v1/logs` under F4).
+    pub path: String,
+    /// `scopeLogs[].scope.name` — the event's target.
+    pub scope: String,
+    /// The raw `logRecords[]` element.
+    pub rec: serde_json::Value,
+}
+
+impl LogRec {
+    /// `body.stringValue`, `None` when the record carries no body at all
+    /// (absent, `null`, or an empty `AnyValue`). A body of any OTHER
+    /// `AnyValue` kind is returned as its JSON text so a pin never mistakes
+    /// it for "no body".
+    pub fn body(&self) -> Option<String> {
+        let b = self.rec.get("body")?;
+        if b.is_null() {
+            return None;
+        }
+        if let Some(s) = b.get("stringValue").and_then(|v| v.as_str()) {
+            return Some(s.to_string());
+        }
+        match b.as_object() {
+            Some(o) if o.is_empty() => None,
+            _ => Some(b.to_string()),
+        }
+    }
+
+    pub fn severity_number(&self) -> i64 {
+        self.rec.get("severityNumber").and_then(serde_json::Value::as_i64).unwrap_or(0)
+    }
+
+    /// `timeUnixNano`, parsed as `u64` (`0` when absent or unparsable — OTLP
+    /// JSON encodes this `fixed64` field as a decimal STRING, never a JSON
+    /// number, hence the `as_str` parse rather than `as_u64`).
+    pub fn time_unix_nano(&self) -> u64 {
+        self.rec
+            .get("timeUnixNano")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// `traceId`, lowercase hex ("" when absent).
+    pub fn trace_id(&self) -> String {
+        self.rec
+            .get("traceId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    }
+
+    /// Every attribute key, in order.
+    pub fn attr_keys(&self) -> Vec<String> {
+        attr_keys(&self.rec)
+    }
+
+    /// The string value of attribute `key`, if present.
+    pub fn attr_str(&self, key: &str) -> Option<String> {
+        self.rec
+            .get("attributes")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .find(|a| a.get("key").and_then(|k| k.as_str()) == Some(key))
+            .and_then(|a| a.get("value"))
+            .and_then(|v| v.get("stringValue"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    }
+}
+
+/// Every log record in every `/v1/logs`-shaped body the stub holds
+/// (`resourceLogs[].scopeLogs[].logRecords[]`), regardless of request path.
+pub fn log_records(reqs: &[Recorded]) -> Vec<LogRec> {
+    let mut out = Vec::new();
+    for r in reqs {
+        let Some(j) = &r.json else { continue };
+        for rl in j.get("resourceLogs").and_then(|v| v.as_array()).into_iter().flatten() {
+            for sl in rl.get("scopeLogs").and_then(|v| v.as_array()).into_iter().flatten() {
+                let scope = sl
+                    .get("scope")
+                    .and_then(|s| s.get("name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                for rec in sl.get("logRecords").and_then(|v| v.as_array()).into_iter().flatten() {
+                    out.push(LogRec { path: r.path.clone(), scope: scope.clone(), rec: rec.clone() });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// OTLP `SeverityNumber` for a `tracing` level name (the spec's base value
+/// of each range: TRACE=1, DEBUG=5, INFO=9, WARN=13, ERROR=17).
+pub fn severity_for(level: &str) -> i64 {
+    match level.to_ascii_uppercase().as_str() {
+        "TRACE" => 1,
+        "DEBUG" => 5,
+        "INFO" => 9,
+        "WARN" => 13,
+        "ERROR" => 17,
+        other => panic!("severity_for: unknown level {other:?}"),
+    }
+}
+
+/// Every searchable form of `needle`: plain, percent-encoded (lower and
+/// upper hex), standard and URL-safe base64 (padded and not), and the
+/// 12-char prefix — the C.7a pin 6 set, shared here for the C.7b pins.
+pub fn needle_forms(needle: &str) -> Vec<String> {
+    use base64::Engine as _;
+    let pct: String = needle.bytes().map(|b| format!("%{b:02x}")).collect();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(needle);
+    let b64u = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(needle);
+    vec![
+        needle.to_string(),
+        pct.clone(),
+        pct.to_ascii_uppercase(),
+        b64.clone(),
+        b64.trim_end_matches('=').to_string(),
+        b64u,
+        needle.chars().take(12).collect(),
+    ]
+}
+
+/// One failure line per (request, form) where any form of `needle` occurs
+/// in the RAW body of any request the stub received — every signal, body
+/// and attributes alike, since the raw bytes are searched.
+pub fn needle_hits(reqs: &[Recorded], needle: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in reqs {
+        let body = String::from_utf8_lossy(&r.body);
+        for form in needle_forms(needle) {
+            if body.contains(&form) {
+                out.push(format!("{} {}: {needle:?} reached the exporter as {form:?}", r.method, r.path));
+            }
+        }
+    }
+    out
+}

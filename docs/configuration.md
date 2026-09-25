@@ -197,8 +197,8 @@ exports, and says so on its boot line (`telemetry: off (otel feature not compile
 
 | Variable | Default | Effect |
 |---|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | *(unset — export off)* | Base URL of an OTLP collector speaking `http/json`. The host appends the signal path itself, as a path segment: `http://collector:4318` exports traces to `http://collector:4318/v1/traces` and metrics to `…/v1/metrics`; a trailing `/` is trimmed first (no `//v1/traces`) and a base path is kept (`http://collector:4318/base` → `…/base/v1/traces`). |
-| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | *(unset)* | A per-signal endpoint, used **verbatim** — no path is appended. Wins over the base URL for that signal. `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` counts as "an endpoint is configured", but no log signal is exported yet. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | *(unset — export off)* | Base URL of an OTLP collector speaking `http/json`. The host appends the signal path itself, as a path segment, to EVERY signal it enables: `http://collector:4318` exports traces to `http://collector:4318/v1/traces`, metrics to `…/v1/metrics`, and logs to `…/v1/logs`; a trailing `/` is trimmed first (no `//v1/traces`) and a base path is kept (`http://collector:4318/base` → `…/base/v1/traces`). |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` / `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | *(unset)* | A per-signal endpoint, used **verbatim** — no path is appended. Wins over the base URL for that signal; `…_LOGS_ENDPOINT` configures the log signal (below), same as the other two. |
 | `OTEL_SDK_DISABLED` | *(unset)* | `true` builds no exporter, whatever else is set. |
 | `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` | *(SDK defaults)* | The exported resource. |
 
@@ -213,23 +213,66 @@ exporter would be built (an endpoint set, `OTEL_SDK_DISABLED` not `true`):
   (`http://user:password@…`), or a query string or fragment (`?…` / `#…`). An endpoint is a plain
   URL; no credential may ride anywhere in it.
 
-What leaves the process: the host's own request/invoke/store/policy spans only — never a
-third-party crate's span, never a log line, and never an event recorded inside a span (so an
-`access …` line's concrete path is not exported). **`RESTACT_LOG` also gates export:** its filter
-applies to the whole subscriber, so only spans it admits are exported — the default admits the
-host's spans, but `RESTACT_LOG=warn` (or `error`, or `off`) exports **no spans at all**, while the
-boot line still reads `telemetry: otlp …`. No sampler drops anything the filter admits:
-`OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` are **not** honoured in this phase. The
-`metrics` signal is wired up but exports nothing yet (the host defines no metric instruments in
-this phase). Transport is **plaintext** `http/json` (no TLS stack is compiled in), so point it at
-a collector on your own network, never across the internet; the standard proxy variables
-(`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) **are** honoured on the export connection.
-Each export request times out after 10 s. On shutdown the host flushes pending spans and waits at
-most 2 s for the collector, so a hung collector cannot hold the exit. Isolation-worker children
-never export.
+What leaves the process: the host's own request/invoke/store/policy spans, plus its own log
+records, exported through a hand-written appender (never `opentelemetry-appender-tracing`, whose
+bridge would copy every event field and the message body verbatim with no removal knob). Never a
+third-party crate's span or log line either way.
 
-The server prints one boot line, e.g.
-`telemetry: otlp http://otel-collector:4318 traces,metrics sampler=1.0 enduser=raw export=ok`.
+**The log signal never copies event fields.** A log record's target becomes its OTLP scope name
+(`SdkLogRecord::set_target`); the record carries the level, target, its own timestamp, and the
+trace/span ids of the enclosing span, plus up to three raw attributes — `http.route`,
+`restact.verb.route`, `enduser.id` — read from the nearest ancestor span (never from the event's
+own fields, so an `error`-typed field, a `%e`/`?e` display, or any other field on the event itself
+never reaches the export). `enduser.id` in particular is recorded on the short-lived `restact.auth`
+span minted by the `/v1/{*path}` dispatch path and by `upload_module`, and carried forward to the
+request span it closes under, precisely so it still reaches the access-log event that fires after
+`restact.auth` has already closed; an embedder's custom/native route that authenticates with no
+dedicated `restact.auth` span (or an MCP tool call, which authenticates directly on its own
+transport span) carries no `enduser.id` today. **Exported log records carry no message text**, with
+one narrow, audited exception: a short allowlist of targets (currently `restact.sse` and
+`restact.lifecycle`) whose messages are known to contain no request-supplied path or caller-chosen
+text — only those carry a body, equal to the message. The full message always stays on stderr; run
+with `RESTACT_LOG_FORMAT=json` to join the two by `trace_id`. A reserved guest-facing namespace —
+exactly `restact.guest` itself, and any target starting `restact.guest.` or `restact.guest_` (so,
+for example, `restact.guestbook` would NOT be excluded) — is excluded from export unconditionally,
+on both the trace and the log layer, never exported regardless of `RESTACT_LOG` (metrics have no
+instruments today, so this exclusion has nothing to apply to there).
+
+**`RESTACT_LOG` also gates export**, spans and logs alike, but it is not an on/off switch for the
+whole signal: its filter applies to the whole subscriber, so only the spans and log events it
+admits are exported at all — the default admits the host's own spans and log targets at `info` and
+above, which includes the INFO request spans (`http.server`, `restact.auth`, `restact.invoke`) that
+supply a log record's trace/span ids and its `http.route`/`restact.verb.route`/`enduser.id`
+attributes (read from the active span context, never from the event itself). **At the default
+filter**, a WARN/ERROR record firing mid-request carries all of that (`enduser.id` **raw**, since
+`enduser=raw` is the default). **Under a filter above `info`**, e.g. `RESTACT_LOG=warn`, those INFO
+request spans are never created at all — no spans export, full stop — so a WARN/ERROR record on some
+other admitted target still exports, but with no trace id, no span id, and none of the three
+attributes: there is nothing left to read them from. (The `restact.access` line itself is always
+INFO, so it stops exporting under `warn` regardless of this effect.) Only `RESTACT_LOG=off` (or any
+directive that disables every admitted target) exports nothing at all, while the boot line still
+reads `telemetry: otlp …`. No
+sampler drops anything the filter admits: `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` are
+**not** honoured in this phase. The `metrics` signal is wired up but exports nothing yet (the host
+defines no metric instruments in this phase). Transport is **plaintext** `http/json` (no TLS stack
+is compiled in), so point it at a collector on your own network, never across the internet; the
+standard proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) **are** honoured on
+the export connection. Each export request times out after 10 s; the log signal's own batch queue
+follows the OTel SDK's standard `OTEL_BLRP_*` environment variables for its **queue size**
+(`OTEL_BLRP_MAX_QUEUE_SIZE`, 2048 by default), **schedule delay**
+(`OTEL_BLRP_SCHEDULE_DELAY`) and **max batch size** (`OTEL_BLRP_MAX_EXPORT_BATCH_SIZE`) —
+**not** `OTEL_BLRP_EXPORT_TIMEOUT`: this SDK's thread-based `BatchLogProcessor` parses that
+variable into its config but never applies it to the blocking export call, which has no
+timeout of its own beyond the 10 s exporter request timeout above. On
+shutdown the host flushes pending spans, metrics and log records — each on its own plain,
+host-spawned thread (never a tokio worker) — and waits at most 2 s total for the collector, so a
+hung collector cannot hold the exit. Isolation-worker children never export.
+
+The server prints one boot line naming every signal that actually exports, e.g.
+`telemetry: otlp http://otel-collector:4318 traces,metrics,logs sampler=1.0 enduser=raw export=ok`
+for a base-URL endpoint (which drives every signal it enables at once), or, with only
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` set, `telemetry: otlp http://collector:4318 logs …` — a
+logs-only host never prints `none`.
 In this phase `export=` is **always `ok`**: the boot-time flush runs before anything has been
 queued, so it sends nothing and says nothing about whether the collector is reachable
 (`export=failed(…)` is reserved for a real reachability check, not yet implemented). The host
