@@ -144,6 +144,19 @@ jobs:
       # would otherwise surface it as a test failure).
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
+      # examples/demo (the Rust example verb `bootstrap_demo` deploys) was
+      # missing from build-examples.sh's own loop despite that script's header
+      # comment already claiming to serve `bootstrap_demo` -- so it was never
+      # built in ANY CI job. adr0100_b6_sec_log_hygiene.rs's hook tests spawn
+      # a host that bootstraps the demo example on boot; without the wasm
+      # present, `HostProc::start` never reports healthy and 24 of its tests
+      # time out (observed locally). Reusing build-examples.sh (now fixed to
+      # include demo) rather than a one-off `cargo component build` step here,
+      # since it is a pure build script with no dev-only side effects. This
+      # also builds the other Rust example verbs, none of which are built by
+      # any other CI job today -- a related, wider gap left unaddressed here.
+      - name: Build example verbs (for demo bootstrap) — required
+        run: bash scripts/build-examples.sh
       # ADR-0095 part 4 (T24b.73, fix round 1/I-8): the js-runner llm.complete
       # conformance tests (host/src/http_tests.rs, host/src/process_exec.rs)
       # skip silently everywhere the js-runner artifact is not built — which,
@@ -179,10 +192,26 @@ jobs:
       # test --workspace` runs before any runner build, so 14 of
       # final_sites's 32 tests (the rule-8 sentinel twins, both worker pins)
       # and secrets_bootstrap's JS-path tests silently SKIP there.
-      # `--test-threads=4`: each test spawns its own host on its own
-      # ephemeral port.
+      # `adr0100_b6_sec_log_hygiene` was in the same boat (its
+      # `sec_p1_hook_not_fired_*` tests gate on `js_runner()`/
+      # `require_js_runner!` and never ran under RESTACT_REQUIRE_JS=1 in any
+      # hosted job, which is how its `eval_script:1:30` expectation drifted
+      # from the built runner's real `1:31` unnoticed). A sweep of every
+      # other `adr0100_*` file for the same `require_js_runner!`/
+      # `js_runner_path` gate found six more never wired into any job the
+      # same way: `adr0100_b6_c1_registrations_events`,
+      # `adr0100_b6_c2_store_pg` (runs without the `postgres` feature; the
+      # feature-gated backend has its own separate hosted job),
+      # `adr0100_b6_c5_wasm_guest`, `adr0100_b6_c6_lib_boot`,
+      # `adr0100_b6_c34_mgmt_invoke_egress_llm` and
+      # `adr0100_span_stderr_unchanged`, plus `adr0100_telemetry_boot`. All
+      # seven pass locally under RESTACT_REQUIRE_JS=1 (umask 022), so all are
+      # wired in here. `adr0100_b6_c7b_print_allowlist` and
+      # `adr0100_logbridge_credential_leak` carry no such gate and are
+      # unaffected. `--test-threads=4`: each test spawns its own host on its
+      # own ephemeral port.
       - name: ADR-0100 B.6 cluster 7b close-out (JS, process-level stderr) — required
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0100_b6_c7b_final_sites --test adr0100_b6_c7a_secrets_bootstrap -- --test-threads=4
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0100_b6_c7b_final_sites --test adr0100_b6_c7a_secrets_bootstrap --test adr0100_b6_sec_log_hygiene --test adr0100_b6_c1_registrations_events --test adr0100_b6_c2_store_pg --test adr0100_b6_c5_wasm_guest --test adr0100_b6_c6_lib_boot --test adr0100_b6_c34_mgmt_invoke_egress_llm --test adr0100_span_stderr_unchanged --test adr0100_telemetry_boot -- --test-threads=4
       # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
       # monty git dep), so a broken pin fails here with a clear message.
       - name: Build Python runner (TCB) — required
