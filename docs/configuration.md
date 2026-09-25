@@ -316,16 +316,21 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   store) surfaces differently: it reaches the deploy/rollback HTTP surface as the same 500
   `store-error` any other store fault gives (`DeployError::Io`), matching the PostgreSQL backend's
   own shape-mismatch handling above.
-- **OpenBao settings — redirects are not followed, and a non-200 is always refused.** `RESTACT_SECRETS_URL`
-  (feature `openbao`, ADR-0087) **must be the final address** — every request the adapter makes (put,
-  meta, resolve, delete, ping) carries the real backend token in the `X-Vault-Token` header, which ureq
-  never strips on a followed redirect (unlike `Authorization`), so a followed redirect would resend the
-  real token to a host never named in config. A `3xx` response is refused outright as a secrets-backend
-  error, never silently followed or accepted as success — the same posture, and the same reason, as
-  `RESTACT_OIDC_JWKS_URL` above. **Note (report only, not enforced today):** unlike the JWKS URL, there is
-  no loopback/secure gate on `RESTACT_SECRETS_URL`'s scheme — a plaintext `http://` to a **non-loopback**
-  OpenBao host is accepted, sending the real vault token in cleartext over the network on every call; this
-  is tracked as its own follow-up, not fixed here.
+- **OpenBao settings — redirects are not followed, and every call refuses an unexpected status.**
+  `RESTACT_SECRETS_URL` (feature `openbao`, ADR-0087) **must be the final address** — every request the
+  adapter makes (put, meta, resolve, delete, ping) carries the real backend token in the `X-Vault-Token`
+  header, which ureq never strips on a followed redirect (unlike `Authorization`), so a followed redirect
+  would resend the real token to a host never named in config. Each call refuses any status outside its
+  own allowlist as a secrets-backend error, never silently accepted as success: `resolve`, `meta` and
+  `ping` accept **200 only**; `delete` and `put` accept **200 or 204** (OpenBao's normal write/purge-success
+  shape — a blanket "refuse anything but 200" would wrongly reject a legitimate 204). The pre-existing 404
+  handling is unchanged (`resolve`/`meta` treat a 404 as "not found"; `delete` treats one as already-purged).
+  This is the same posture, and the same reason, as `RESTACT_OIDC_JWKS_URL` above. **Note (report only, not
+  enforced today):** unlike the JWKS URL, there is no loopback/secure gate on `RESTACT_SECRETS_URL`'s
+  scheme — a plaintext `http://` to a **non-loopback** OpenBao host is accepted, sending the real vault
+  token in cleartext over the network on every call. Not fixed here: refusing it outright would break a
+  legitimate in-cluster `http://` OpenBao deployment (no TLS termination inside the cluster network), so
+  this needs an operator-facing ruling, not a silent host-side refusal — tracked as its own follow-up.
 
 > ⚠️ **Object data plane.** The data plane is **first-writer-owns**: the first writer of an object
 > owns it (`$owner`) and only the owner may write its *undeclared* properties (ADR-0023). But under
