@@ -61,7 +61,22 @@ impl OpenBaoSecretsBackend {
         // Timeouts mirror `oidc.rs`'s `HttpJwksProvider` (the only other blocking
         // `ureq` client in this host): tight enough that a hung backend can't
         // occupy a blocking-pool thread indefinitely.
+        //
+        // F1 round 3 item 1: never follow a redirect. Every request here
+        // carries `X-Vault-Token` (a CUSTOM header, so ureq 2's redirect
+        // logic never strips it -- only `content-length`/`cookie`/
+        // `authorization` ever are, `ureq-2.12.1/src/unit.rs:216-224`), so a
+        // followed redirect would resend the real backend token to whatever
+        // `Location` says, including a host never named in
+        // `RESTACT_SECRETS_URL`. A fixed, operator-configured OpenBao
+        // address has no legitimate need to redirect; every call below
+        // (put, meta, resolve, delete, ping) refuses a status outside its
+        // own allowlist via `require_status` (F1 round 4, R3-I1) —
+        // fail-closed, never a silently-followed second hop that leaks the
+        // token, and never a redirect response merely accepted because
+        // nothing checked its status.
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(3))
             .timeout_read(Duration::from_secs(8))
             .timeout_write(Duration::from_secs(3))
@@ -92,6 +107,29 @@ impl OpenBaoSecretsBackend {
     }
 }
 
+/// F1 round 4 (R3-I1): the one status-allowlist helper every call below
+/// applies. With `.redirects(0)` on the agent (round 3), ureq 2 returns a 3xx
+/// as `Ok`, not `Err` — only status >= 400 is ever an `Err` from ureq's own
+/// logic. Without this EXPLICIT check, a redirect response whose body merely
+/// happens to parse (or a delete/put's response body, which is never even
+/// read) would be silently accepted as success. `allowed` differs per call —
+/// `resolve`/`meta`/`ping` take 200 only; `delete`/`put` take 200 OR 204,
+/// OpenBao's normal write/purge-success shape, so a blanket `!= 200` would
+/// wrongly refuse a legitimate 204. Never echoes the response body, the
+/// token, or the URL's userinfo — only the numeric status and the allowlist.
+fn require_status(resp: &ureq::Response, allowed: &[u16], action: &str) -> io::Result<()> {
+    if allowed.contains(&resp.status()) {
+        return Ok(());
+    }
+    let wanted = allowed.iter().map(u16::to_string).collect::<Vec<_>>().join(" or ");
+    Err(io::Error::other(format!(
+        "openbao: unexpected status {} {action} (expected {wanted}; redirects are not \
+         followed, so a 3xx here means the configured RESTACT_SECRETS_URL is not the final \
+         address)",
+        resp.status()
+    )))
+}
+
 impl SecretsBackend for OpenBaoSecretsBackend {
     fn put(&self, key: &str, value: &[u8]) -> io::Result<SecretMeta> {
         let mut value_b64 = Zeroizing::new(base64_encode(value));
@@ -108,7 +146,8 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             .send_bytes(&body_json)
             .map_err(|e| map_ureq_err(e, &self.base_url));
         body_json.zeroize();
-        result?;
+        let resp = result?;
+        require_status(&resp, &[200, 204], "writing a secret")?;
         // The write response echoes only {"data":{"version":N,...}} — re-read the
         // authoritative metadata (birth + rotation timestamps, current version)
         // rather than trust two independently-shaped success bodies to agree.
@@ -131,6 +170,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             Err(ureq::Error::Status(404, _)) => return Ok(None),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
+        require_status(&resp, &[200], "reading a secret's metadata")?;
         let body = Self::read_body(resp)?;
         let parsed: KvMetadataResponse = serde_json::from_str(&body).map_err(map_openbao_parse_err)?;
         let data = parsed.data;
@@ -165,16 +205,17 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         // every version, matching R5's "purge" semantics. Idempotent: OpenBao
         // itself returns success deleting an absent key, and a 404 is treated
         // the same way here defensively (a crashed half-delete completes on retry).
-        match self
+        let resp = match self
             .agent
             .delete(&self.metadata_url(key))
             .set("X-Vault-Token", self.token.as_str())
             .call()
         {
-            Ok(_) => Ok(()),
-            Err(ureq::Error::Status(404, _)) => Ok(()),
-            Err(e) => Err(map_ureq_err(e, &self.base_url)),
-        }
+            Ok(r) => r,
+            Err(ureq::Error::Status(404, _)) => return Ok(()),
+            Err(e) => return Err(map_ureq_err(e, &self.base_url)),
+        };
+        require_status(&resp, &[200, 204], "deleting a secret")
     }
 
     fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
@@ -188,6 +229,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
             Err(ureq::Error::Status(404, _)) => return Ok(None),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
+        require_status(&resp, &[200], "reading a secret")?;
         let body = Self::read_body(resp)?;
         let parsed: KvDataReadResponse = serde_json::from_str(&body).map_err(map_openbao_parse_err)?;
         // `data.data` is JSON `null` for a soft-deleted version; this adapter never
@@ -220,12 +262,13 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         // so `ping()` validates network reachability + token validity without
         // assuming anything about how narrowly the token's policy is scoped to
         // the configured mount.
-        self.agent
+        let resp = self
+            .agent
             .get(&format!("{}/v1/auth/token/lookup-self", self.base_url))
             .set("X-Vault-Token", self.token.as_str())
             .call()
             .map_err(|e| map_ureq_err(e, &self.base_url))?;
-        Ok(())
+        require_status(&resp, &[200], "the boot ping")
     }
 
     fn label(&self) -> &'static str {
@@ -822,6 +865,293 @@ mod tests {
     fn openbao_conformance_suite_against_the_mock_server() {
         let backend = mock_backend();
         crate::secrets::conformance::run(&backend);
+    }
+
+    // --- F1 round 3 item 1: the OpenBao read must not follow a redirect -------
+    //
+    // `X-Vault-Token` (:106/:171/:184/:225) is a CUSTOM header, so ureq 2's
+    // redirect logic never strips it (only `content-length`/`cookie`/
+    // `authorization` are ever stripped on a followed redirect,
+    // `ureq-2.12.1/src/unit.rs:216-224`) -- a followed redirect resends the
+    // real backend token to whatever `Location` says, including a
+    // completely different host. Two independent loopback listeners prove
+    // this: the FIRST (the configured `RESTACT_SECRETS_URL`) answers a read
+    // with a 302 to the SECOND (a different port -- an unvalidated
+    // redirect target that was never named in config). The second listener
+    // records whether it was EVER contacted, and what (if any)
+    // `X-Vault-Token` it saw, and would otherwise serve up a
+    // perfectly-shaped KV response -- so a client that (wrongly) followed
+    // the redirect would succeed silently instead of raising anything.
+
+    /// ("was the second listener ever contacted", "the X-Vault-Token it saw, if any").
+    type SecondListenerState = Arc<Mutex<(bool, Option<String>)>>;
+
+    fn start_redirect_leak_pair() -> (String, SecondListenerState) {
+        let second_state: SecondListenerState = Arc::new(Mutex::new((false, None)));
+
+        let second = TcpListener::bind("127.0.0.1:0").expect("bind second listener");
+        let second_addr = second.local_addr().expect("addr");
+        {
+            let state = second_state.clone();
+            thread::spawn(move || {
+                if let Ok((mut stream, _)) = second.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let token = req.lines().find_map(|l| {
+                        l.split_once(':').and_then(|(k, v)| {
+                            k.trim().eq_ignore_ascii_case("x-vault-token").then(|| v.trim().to_string())
+                        })
+                    });
+                    *state.lock().unwrap() = (true, token);
+                    // A perfectly valid KV read response -- if a client
+                    // followed the redirect here, it would succeed silently.
+                    let body = r#"{"data":{"data":{"value_b64":"bGVhaw=="},"metadata":{}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+        }
+
+        let first = TcpListener::bind("127.0.0.1:0").expect("bind first listener");
+        let first_addr = first.local_addr().expect("addr");
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = first.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let location = format!("http://{second_addr}/v1/secret/data/leak");
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        (format!("http://{first_addr}"), second_state)
+    }
+
+    fn write_test_token(dir: &std::path::Path, contents: &str) -> String {
+        let path = dir.join("token");
+        std::fs::write(&path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        path.to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn openbao_resolve_does_not_follow_a_redirect() {
+        let (base, second_state) = start_redirect_leak_pair();
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = write_test_token(dir.path(), "s.REDIRECT-LEAK-SENTINEL\n");
+        let backend = OpenBaoSecretsBackend::open(&format!("{base}/secret"), &token_path).unwrap();
+        let result = backend.resolve("leak");
+        assert!(
+            result.is_err(),
+            "a redirected OpenBao read must fail closed, not silently follow to an unvalidated \
+             second host: {result:?}"
+        );
+        let (hit, token_seen) = second_state.lock().unwrap().clone();
+        assert!(!hit, "the redirect target must NEVER be requested");
+        assert!(
+            token_seen.is_none(),
+            "the redirect target must never see X-Vault-Token, even if somehow contacted: \
+             {token_seen:?}"
+        );
+    }
+
+    // --- F1 round 3 item 2 (R2-m1): a non-200 status must never be accepted ---
+    //
+    // With `.redirects(0)` in place, ureq 2 returns a 3xx as `Ok`, not `Err`
+    // (only status >= 400 is ever an `Err`) -- so without an EXPLICIT status
+    // check, a read that gets a 302 back (even with no actual redirect
+    // followed) with a body shaped like a real KV response would be
+    // silently accepted as a found secret.
+
+    #[test]
+    fn openbao_resolve_refuses_a_non_200_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"data":{"data":{"value_b64":"bGVhaw=="},"metadata":{}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = write_test_token(dir.path(), "s.test-token\n");
+        let backend =
+            OpenBaoSecretsBackend::open(&format!("http://{addr}/secret"), &token_path).unwrap();
+        let result = backend.resolve("leak");
+        assert!(
+            result.is_err(),
+            "a non-200 status (here 302, with a body shaped like a valid KV read) must be \
+             refused, never silently accepted as a found secret: {result:?}"
+        );
+    }
+
+    // --- F1 round 4 (R3-I1): the same status-allowlist discipline applies to
+    // EVERY call, not just resolve() --------------------------------------
+    //
+    // The review's executed probe (against a 302 stub answering every call)
+    // found `delete=Ok(()) ping=Ok(()) meta=Ok(Some(1)) put=Ok(1)` -- only
+    // resolve() checked status. That means `delete` can report a purge that
+    // never happened, and `ping` can pass the boot check against a
+    // redirecting URL without ever validating the token. The fix: resolve,
+    // meta and ping accept 200 only; delete and put accept 200 OR 204 (a
+    // blanket `!= 200` would break OpenBao's legitimate 204). A response
+    // outside that allowlist is refused as `io::Error`, same as resolve's
+    // existing behavior; the pre-existing 404 handling (resolve -> `Ok(None)`,
+    // meta -> `Ok(None)`, delete -> `Ok(())`) is untouched.
+
+    /// A loopback stub that answers each accepted connection with the next
+    /// `(status_line, body)` pair in `responses`, in order, forever repeating
+    /// the LAST one once the list is exhausted (covers `put()`'s two
+    /// sequential requests -- the POST, then `meta()`'s own GET read-back --
+    /// with a single stub server). No `Location` header is sent: `.redirects(0)`
+    /// on the agent means it is never consulted, so its absence changes
+    /// nothing about what is under test here (status-code handling, not
+    /// redirect-following, which round 3 already covers).
+    fn start_sequenced_stub(responses: Vec<(&'static str, &'static str)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        thread::spawn(move || {
+            for (i, stream) in listener.incoming().flatten().enumerate() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let (status_line, body) = responses[i.min(responses.len() - 1)];
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A metadata body shaped well enough for `meta()`'s parser to succeed --
+    /// used to prove a 3xx (or any refused status) is accepted ONLY because
+    /// nothing checks the status, never because the body was unparsable.
+    const VALID_METADATA_BODY: &str =
+        r#"{"data":{"current_version":1,"versions":{"1":{"created_time":"2024-01-01T00:00:00Z"}}}}"#;
+
+    fn open_test_backend(base: &str) -> OpenBaoSecretsBackend {
+        // `open()` reads the token file's contents synchronously before
+        // returning, so `dir` can be (and is) dropped at the end of this
+        // function -- the returned backend never touches the file again.
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = write_test_token(dir.path(), "s.test-token\n");
+        OpenBaoSecretsBackend::open(&format!("{base}/secret"), &token_path).unwrap()
+    }
+
+    #[test]
+    fn openbao_put_refuses_a_non_200_status() {
+        // The POST gets the bad status (302); the SUBSEQUENT meta() read-back
+        // gets a normal 200 with a valid body. This isolates put()'s OWN
+        // status check on the POST response: a stub that answered 302 to
+        // BOTH requests would still make this test pass even with put()'s
+        // own check deleted, because meta()'s independent check would happen
+        // to catch the second (redirected) request instead -- a mutation
+        // attack on put()'s check alone must not survive that gap.
+        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", ""), ("HTTP/1.1 200 OK", VALID_METADATA_BODY)]);
+        let backend = open_test_backend(&base);
+        let result = backend.put("k", b"v");
+        assert!(
+            result.is_err(),
+            "a 302 on the write itself, even though a later read-back would succeed, must be \
+             refused, never silently accepted as success: {result:?}"
+        );
+    }
+
+    #[test]
+    fn openbao_meta_refuses_a_non_200_status() {
+        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", VALID_METADATA_BODY)]);
+        let backend = open_test_backend(&base);
+        let result = backend.meta("k");
+        assert!(
+            result.is_err(),
+            "a 302 on the metadata read, even with a well-formed body, must be refused, never \
+             silently accepted as success: {result:?}"
+        );
+    }
+
+    #[test]
+    fn openbao_delete_refuses_a_non_200_status() {
+        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", "")]);
+        let backend = open_test_backend(&base);
+        let result = backend.delete("k");
+        assert!(
+            result.is_err(),
+            "a 302 on delete must be refused as an error, never reported as a purge that never \
+             happened: {result:?}"
+        );
+    }
+
+    #[test]
+    fn openbao_delete_refuses_a_redirect_with_an_empty_body() {
+        // The review's named concrete case: an ordinary proxy http->https 301
+        // or 308 with NO body at all -- delete() ignores the response body
+        // entirely today, so this is the shape that must be caught by the
+        // status check alone.
+        for status_line in ["HTTP/1.1 301 Moved Permanently", "HTTP/1.1 308 Permanent Redirect"] {
+            let base = start_sequenced_stub(vec![(status_line, "")]);
+            let backend = open_test_backend(&base);
+            let result = backend.delete("k");
+            assert!(
+                result.is_err(),
+                "delete must refuse {status_line} with an empty body, never report a purge \
+                 that never happened: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn openbao_ping_refuses_a_non_200_status() {
+        let base = start_sequenced_stub(vec![("HTTP/1.1 302 Found", "")]);
+        let backend = open_test_backend(&base);
+        let result = backend.ping();
+        assert!(
+            result.is_err(),
+            "ping must refuse a 302, never pass the boot check against a redirecting URL \
+             without validating the token: {result:?}"
+        );
+    }
+
+    #[test]
+    fn openbao_delete_accepts_a_204() {
+        let base = start_sequenced_stub(vec![("HTTP/1.1 204 No Content", "")]);
+        let backend = open_test_backend(&base);
+        assert!(backend.delete("k").is_ok(), "a 204 on delete is OpenBao's normal success shape");
+    }
+
+    #[test]
+    fn openbao_put_accepts_a_204() {
+        // put() issues two requests in sequence: the POST (204, no body --
+        // OpenBao's normal write-success shape), then meta()'s own GET
+        // read-back (200, with a real metadata body) to build the returned
+        // `SecretMeta`.
+        let base = start_sequenced_stub(vec![
+            ("HTTP/1.1 204 No Content", ""),
+            ("HTTP/1.1 200 OK", VALID_METADATA_BODY),
+        ]);
+        let backend = open_test_backend(&base);
+        assert!(backend.put("k", b"v").is_ok(), "a 204 on put's write is OpenBao's normal success shape");
     }
 
     // --- opt-in: the real proof against a live OpenBao (docker-compose.openbao.yml) --

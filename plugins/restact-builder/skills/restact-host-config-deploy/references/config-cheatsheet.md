@@ -22,7 +22,7 @@ same set.
 | `RESTACT_JWT_SECRET` | *(unset)* | Enable HS256 bearer auth. **Absent → anonymous-only (open).** |
 | `RESTACT_TRUSTED_IDENTITY_HEADER` | *(unset)* | Enable trusted forwarded-identity (no signature). Header → `Principal.subject`. **Only safe when restact is reachable solely via a proxy that sets it and strips client copies.** |
 | `RESTACT_TRUSTED_ROLES_HEADER` / `_SCOPES_HEADER` / `_GROUPS_HEADER` | *(unset)* | Optional: forwarded roles / scopes / groups. |
-| `RESTACT_OIDC_ISSUER` / `_JWKS_URL` / `_AUDIENCE` | *(unset)* | Enable OIDC/JWKS RS256/ES256 verification — **all three required together**. JWKS must be HTTPS; audience mandatory; alg pinned from the JWK; iss/aud/exp/nbf/iat fail-closed. Falls through to HS256 on failure. |
+| `RESTACT_OIDC_ISSUER` / `_JWKS_URL` / `_AUDIENCE` | *(unset)* | Enable OIDC/JWKS RS256/ES256 verification — **all three required together**. JWKS must be HTTPS (plaintext `http://` only to loopback) and must be the **final address** — redirects are never followed and any non-200 fails closed; audience mandatory; alg pinned from the JWK; iss/aud/exp/nbf/iat fail-closed. Falls through to HS256 on failure. |
 | `RESTACT_OIDC_JWT_HEADER` | `Authorization` | Header carrying the JWT (`Bearer ` stripped). |
 | `RESTACT_OIDC_SUBJECT_CLAIM` | `sub` | Claim → `Principal.subject`. |
 | `RESTACT_OIDC_JWKS_TTL_SECS` | `3600` | JWKS cache TTL. Keep below the issuer's key-rotation cadence. |

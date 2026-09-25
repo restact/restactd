@@ -72,7 +72,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_TRUSTED_SCOPES_HEADER` | *(unset)* | Optional. Header with whitespace-separated scopes → `Principal.scopes`. |
 | `RESTACT_TRUSTED_GROUPS_HEADER` | *(unset)* | Optional. Header with comma/whitespace-separated groups → `Principal.groups` (for the `group:` policy matcher; ADR-0032). |
 | `RESTACT_OIDC_ISSUER` | *(unset)* | Expected `iss` claim. One of the three vars that **enable OIDC/JWKS verification** (ADR-0026, Phase 2); all three are required together or OIDC stays off (a partial config is refused). |
-| `RESTACT_OIDC_JWKS_URL` | *(unset)* | URL of the issuer's JWKS (signing keys). **Must be `https://`** (a remote plaintext URL is refused — the JWKS is the crypto trust root and a plaintext fetch is MITM-able; only `http://localhost`/`127.0.0.1`/`[::1]` is allowed, for dev/test). Fetched size-capped, cached (TTL + throttled refetch on unknown `kid`), **fail-closed** on fetch failure. |
+| `RESTACT_OIDC_JWKS_URL` | *(unset)* | URL of the issuer's JWKS (signing keys). **Must be `https://`** (a remote plaintext URL is refused — the JWKS is the crypto trust root and a plaintext fetch is MITM-able; `http://` is allowed only to any **loopback** host — `localhost`, any `127.0.0.0/8` address, or `::1` — as parsed by the fetcher's own URL parser, for dev/test; a URL that fails to parse at all is refused). **Redirects are not followed** — the JWKS URL must be the final URL. Fetched size-capped, cached (TTL + throttled refetch on unknown `kid`), **fail-closed** on fetch failure. |
 | `RESTACT_OIDC_AUDIENCE` | *(unset)* | Expected `aud` claim. **Audience validation is mandatory** — there is no way to disable it. |
 | `RESTACT_OIDC_JWT_HEADER` | `Authorization` | Optional. Request header carrying the token (a leading `Bearer ` is stripped). Custom headers (e.g. a proxy-forwarded `X-Id-Token`) carry the raw JWT. |
 | `RESTACT_OIDC_SUBJECT_CLAIM` | `sub` | Optional. Claim mapped to `Principal.subject`. |
@@ -316,6 +316,21 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   store) surfaces differently: it reaches the deploy/rollback HTTP surface as the same 500
   `store-error` any other store fault gives (`DeployError::Io`), matching the PostgreSQL backend's
   own shape-mismatch handling above.
+- **OpenBao settings — redirects are not followed, and every call refuses an unexpected status.**
+  `RESTACT_SECRETS_URL` (feature `openbao`, ADR-0087) **must be the final address** — every request the
+  adapter makes (put, meta, resolve, delete, ping) carries the real backend token in the `X-Vault-Token`
+  header, which ureq never strips on a followed redirect (unlike `Authorization`), so a followed redirect
+  would resend the real token to a host never named in config. Each call refuses any status outside its
+  own allowlist as a secrets-backend error, never silently accepted as success: `resolve`, `meta` and
+  `ping` accept **200 only**; `delete` and `put` accept **200 or 204** (OpenBao's normal write/purge-success
+  shape — a blanket "refuse anything but 200" would wrongly reject a legitimate 204). The pre-existing 404
+  handling is unchanged (`resolve`/`meta` treat a 404 as "not found"; `delete` treats one as already-purged).
+  This is the same posture, and the same reason, as `RESTACT_OIDC_JWKS_URL` above. **Note (report only, not
+  enforced today):** unlike the JWKS URL, there is no loopback/secure gate on `RESTACT_SECRETS_URL`'s
+  scheme — a plaintext `http://` to a **non-loopback** OpenBao host is accepted, sending the real vault
+  token in cleartext over the network on every call. Not fixed here: refusing it outright would break a
+  legitimate in-cluster `http://` OpenBao deployment (no TLS termination inside the cluster network), so
+  this needs an operator-facing ruling, not a silent host-side refusal — tracked as its own follow-up.
 
 > ⚠️ **Object data plane.** The data plane is **first-writer-owns**: the first writer of an object
 > owns it (`$owner`) and only the owner may write its *undeclared* properties (ADR-0023). But under

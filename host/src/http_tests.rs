@@ -9223,6 +9223,188 @@ fn oidc_jwks_url_scheme_gate() {
     assert!(!ok("http://[::1]@evil.com/jwks"));
 }
 
+/// F1 (ADR-0100 observability program): `jwks_url_is_secure` decides via a
+/// hand-written string scan, but the HTTP client that actually fetches the
+/// JWKS (ureq) parses the target URL with the `url` crate — the same parse
+/// the ruled Phase-B fix must use (`url::Url::parse(...).host()`). The two
+/// parsers disagree on "what is the host" whenever a URL carries an
+/// `@`-delimited authority-shaped tail AFTER something RFC 3986 / the WHATWG
+/// URL spec treats as ending the authority early: a `#` fragment, a `?`
+/// query, or a literal `\` (a path separator for a "special" scheme under
+/// the WHATWG URL spec, which `url`/ureq follow). The hand-scan only ever
+/// splits on `/`, so none of those three stop it from reading past them; its
+/// `rsplit('@').next()` then finds the SMUGGLED `127.0.0.1` placed after the
+/// delimiter, decides "loopback, secure" — while the real host ureq will
+/// dial, in the clear, is the attacker-controlled `evil.invalid`. A
+/// plaintext JWKS fetch is MITM-able: an on-path attacker substitutes
+/// signing keys and forges any token this host will then accept.
+///
+/// Confirmed against `url::Url::parse` directly (not asserted by this crate,
+/// since `url` is a real dependency and re-deriving its behavior here would
+/// just be a second hand-rolled parser): for each of the three URLs below,
+/// `.scheme()` is `"http"` and `.host()` is `Some(Domain("evil.invalid"))`
+/// (the backslash case's `.path()` is even `"/@127.0.0.1/jwks"` — the `\`
+/// became the authority/path boundary, exactly as WHATWG's "special scheme"
+/// backslash rule specifies).
+///
+/// RED: `jwks_url_is_secure` (the hand-scan) returns `true` (secure) for all
+/// three today; the ruled fix must return `false` for all three, matching
+/// what `url::Url::parse` says ureq will actually dial.
+#[test]
+fn oidc_jwks_url_scheme_gate_matches_the_url_crate_host() {
+    use crate::jwks_url_is_secure as ok;
+
+    // `#` opens a URL fragment (RFC 3986 §3.5); the fragment is never part of
+    // the authority and is never sent to the server at all.
+    assert!(
+        !ok("http://evil.invalid#@127.0.0.1/jwks"),
+        "fragment-smuggled '@127.0.0.1' must not launder a remote host \
+         (evil.invalid) as loopback-secure"
+    );
+    // `?` opens a URL query (RFC 3986 §3.4); same smuggle, via the query
+    // component instead of the fragment.
+    assert!(
+        !ok("http://evil.invalid?@127.0.0.1/jwks"),
+        "query-smuggled '@127.0.0.1' must not launder a remote host \
+         (evil.invalid) as loopback-secure"
+    );
+    // A literal `\` is a path separator for a special scheme under the
+    // WHATWG URL spec (which `url`/ureq follow) — it ends the authority at
+    // `evil.invalid`, turning everything after it into the path.
+    assert!(
+        !ok(r"http://evil.invalid\@127.0.0.1/jwks"),
+        "backslash-smuggled '@127.0.0.1' must not launder a remote host \
+         (evil.invalid) as loopback-secure"
+    );
+}
+
+/// F1: verdicts the ruled Phase-B fix (decide via `url::Url::parse(...)`,
+/// scheme `https` → secure; scheme `http` → secure only for
+/// `Domain("localhost")`, an `Ipv4` in 127.0.0.0/8, or `Ipv6` `::1`; a parse
+/// failure or any other scheme → not secure) must reproduce UNCHANGED from
+/// today's hand-scan — the exact "no differential" list named in the F1
+/// brief. These stay green across the Phase-B fix; only
+/// `oidc_jwks_url_scheme_gate_matches_the_url_crate_host` above is expected
+/// to flip.
+#[test]
+fn oidc_jwks_url_scheme_gate_no_change_cases() {
+    use crate::jwks_url_is_secure as ok;
+
+    assert!(ok("https://idp.example/jwks"));
+    assert!(ok("http://127.0.0.1:8080/jwks"));
+    assert!(ok("http://localhost/jwks"));
+    assert!(ok("http://[::1]/jwks"));
+    assert!(!ok("http://idp.example/jwks")); // remote plaintext → refused
+    assert!(!ok("ftp://idp.example/jwks")); // non-http(s) scheme → refused
+    assert!(!ok("not a url at all")); // unparseable → refused
+}
+
+/// F1: verdicts that FLIP from the old hand-scan (refused) to the ruled
+/// `url::Url::parse`-based fix (accepted). The `url` crate normalizes each of
+/// these alternate loopback encodings to a genuine loopback `Ipv4`/`Ipv6`
+/// host — confirmed directly against `url::Url::parse` in a scratch binary —
+/// so the fetcher (ureq, via the same `url` crate) really does dial loopback
+/// for all three. This is an intentional, safe widening (refuse → accept is
+/// the safe direction; a MITM needs the accept → refuse direction, which does
+/// not happen here), not a regression: none of these could ever resolve to a
+/// remote host.
+#[test]
+fn oidc_jwks_url_scheme_gate_safe_widening_flips() {
+    use crate::jwks_url_is_secure as ok;
+
+    // Hex-octet-dotted IPv4 (`0x7f` = 127, shorthand `.1` = `.0.0.1`): url
+    // normalizes to `Ipv4(127.0.0.1)`. Old hand-scan: false (not a literal
+    // "127.0.0.1"/"localhost"/"::1" string) → refused. New: true.
+    assert!(ok("http://0x7f.1/jwks"));
+    // Shorthand dotted-quad IPv4 (`127.1` = `127.0.0.1`): url normalizes to
+    // `Ipv4(127.0.0.1)`. Old: false → refused. New: true.
+    assert!(ok("http://127.1/jwks"));
+    // Full (unabbreviated) IPv6 loopback: url normalizes to `Ipv6(::1)`. Old:
+    // false (hand-scan only matched the literal string "::1") → refused.
+    // New: true.
+    assert!(ok("http://[0:0:0:0:0:0:0:1]/jwks"));
+}
+
+/// F1: a trailing-dot FQDN (`localhost.`) is a DIFFERENT domain string from
+/// `localhost` under `url::Url::parse` (`Domain("localhost.")`, not
+/// `Domain("localhost")`) — so the ruled fix's literal-string comparison
+/// refuses it, same verdict as the old hand-scan (which also never matched
+/// "localhost." against its "localhost" literal). Not a flip: many resolvers
+/// treat a trailing dot as an alias for the same name, but this decision is
+/// made from the parsed host string alone, never DNS, so no inference is
+/// drawn from that alias — fail-closed on the literal mismatch.
+#[test]
+fn oidc_jwks_url_scheme_gate_trailing_dot_localhost_refused() {
+    use crate::jwks_url_is_secure as ok;
+
+    assert!(!ok("http://localhost./jwks"));
+}
+
+/// F1 review I-1 (Important): the refuse direction of the typed `Ipv4`/
+/// `Ipv6` arms was UNPINNED -- mutation M5 (replacing both match arms with
+/// `=> true`, accepting plaintext `http://` to ANY IP literal, e.g. a
+/// remote `http://203.0.113.9/jwks`) survived every OIDC/JWKS test in the
+/// suite. The old hand-scan's literal `matches!(host, "127.0.0.1" |
+/// "localhost" | "::1")` was immune to this class by construction (a typo'd
+/// `=> true` there would still only match the three literal strings); the
+/// new `is_loopback()` predicate is one edit away from a remote-plaintext
+/// accept, and nothing was RED for it. These pin the refusal explicitly.
+#[test]
+fn oidc_jwks_url_scheme_gate_remote_ip_literals_refused() {
+    use crate::jwks_url_is_secure as ok;
+
+    // A documentation/example-range IPv4 (RFC 5737) and an example IPv6
+    // (RFC 3849) -- neither is loopback, both must be refused.
+    assert!(!ok("http://192.0.2.1/jwks"));
+    assert!(!ok("http://[2001:db8::1]/jwks"));
+    // The IPv4 "any" address and its IPv6 equivalent. `Ipv4Addr::is_loopback`/
+    // `Ipv6Addr::is_loopback` are defined purely by address-range membership
+    // (127.0.0.0/8, ::1) and do not special-case the unspecified address, so
+    // both are refused by the current code -- REGARDLESS of the (nuanced,
+    // platform-dependent) DIALING behavior: on this repo's Linux CI/dev
+    // hosts, `connect()`ing to `0.0.0.0`/`[::]` is kernel-treated as
+    // connecting to loopback (verified empirically: a socket bound to
+    // `127.0.0.1`/`::1` DOES accept a connection dialed to `0.0.0.0`/`::`),
+    // so this refusal is over-strict in the same safe direction as the
+    // `::ffff:127.0.0.1` case below, not a case where dialing genuinely
+    // reaches "anywhere". (The now-superseded wording here previously
+    // described BINDING semantics -- "a listener bound to 0.0.0.0 accepts
+    // connections from anywhere" -- which is true of a SERVER socket but
+    // irrelevant to what a CLIENT actually dials.)
+    assert!(!ok("http://0.0.0.0/jwks"));
+    assert!(!ok("http://[::]/jwks"));
+    // An IPv4-mapped IPv6 literal for loopback. `url::Url::parse` yields
+    // `Host::Ipv6(::ffff:127.0.0.1)` (confirmed against the url crate
+    // directly), and `Ipv6Addr::is_loopback()` is `false` for this form --
+    // it only recognizes the unmapped `::1`. So this is REFUSED by the
+    // current code, even though ureq would in fact dial a loopback address
+    // for it (an over-strict refusal, safe direction, not a security hole:
+    // it costs a legitimate dev/test configuration a working shortcut, it
+    // never lets a remote host through).
+    assert!(!ok("http://[::ffff:127.0.0.1]/jwks"));
+}
+
+/// F1 review m-1 (Minor): the accept->refuse flip (an `https://`-prefixed
+/// URL that fails `url::Url::parse` outright, e.g. a raw unencoded `#`/`?`/
+/// `/` inside userinfo) was previously pinned ONLY by three slow
+/// integration tests in adr0100_b6_sec_log_hygiene.rs (each waits on a real
+/// subprocess boot, ~10s apiece). These fast `--lib` pins cover the same
+/// class directly against `jwks_url_is_secure`, so the flip is caught in
+/// milliseconds, not tens of seconds.
+#[test]
+fn oidc_jwks_url_scheme_gate_unparseable_https_refused() {
+    use crate::jwks_url_is_secure as ok;
+
+    // A raw `#` inside what would be the password -- `url::Url::parse`
+    // rejects this outright (the authority is cut at the byte before it,
+    // leaving an invalid, host-less remainder).
+    assert!(!ok("https://u:p#w@idp.example/jwks"));
+    // An out-of-range port fails to parse as a URL at all.
+    assert!(!ok("https://idp.example:99999/jwks"));
+    // No host at all.
+    assert!(!ok("https://"));
+}
+
 // =========================================================================
 // OPTIONS on verbs + repo-doc fallback
 // =========================================================================

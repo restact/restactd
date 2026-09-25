@@ -175,7 +175,16 @@ impl HttpJwksProvider {
         // blocking-pool thread (the refetch throttle already caps it to one fetch
         // per MIN_REFETCH_SECS). `.timeout` is an overall deadline so a slow-drip
         // response can't evade the per-op read/write timeouts.
+        //
+        // F1 item 6: never follow a redirect. `jwks_url_is_secure` (`lib.rs`)
+        // validates only the CONFIGURED url — the first hop — so a followed
+        // redirect would fetch keys from a target that check never saw. The
+        // JWKS URL is operator-configured and has no legitimate need to
+        // redirect; a 3xx is refused outright by the explicit status check
+        // in `fetch()` below (fail-closed), never silently followed or
+        // accidentally accepted as success.
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(3))
             .timeout_read(Duration::from_secs(5))
             .timeout_write(Duration::from_secs(3))
@@ -204,6 +213,17 @@ impl HttpJwksProvider {
                 crate::telemetry::redact_url_in(&format!("fetch: {e}"), &self.url).into_owned(),
             )
         })?;
+        // R2-m1: with `.redirects(0)` above, ureq returns a 3xx as `Ok`, not
+        // `Err` -- only status >= 400 is ever an `Err`. Without this
+        // explicit check a 3xx whose body happens to parse as a valid (even
+        // empty) key set would be silently accepted as success.
+        if resp.status() != 200 {
+            return Err(JwksError(format!(
+                "fetch: unexpected status {} (expected 200; redirects are not followed, so a \
+                 3xx here means the configured RESTACT_OIDC_JWKS_URL is not the final address)",
+                resp.status()
+            )));
+        }
         let mut body = String::new();
         resp.into_reader()
             .take(MAX_JWKS_BYTES)
@@ -845,6 +865,152 @@ mod tests {
         let p = HttpJwksProvider::new("https://issuer.test/jwks".into(), DEFAULT_JWKS_TTL_SECS);
         let res = p.jwk_for_kid_with("test-rsa-1", 1_000, || Err(JwksError("boom".into())));
         assert!(matches!(res, Err(JwksError(_))));
+    }
+
+    // ---- F1 item 6: the JWKS fetch must not follow redirects ----------------
+    //
+    // `jwks_url_is_secure` (`lib.rs`) only ever validates the CONFIGURED URL —
+    // the first hop. If the HTTP client itself followed redirects, a
+    // secure-looking `https://` (or loopback `http://`) JWKS URL could 302 to
+    // an attacker-controlled, unvalidated target and the secure-URL check
+    // would never see it. This stub proves the fetch does NOT follow a 302:
+    // it serves `/jwks` with a redirect to `/jwks-redirected`, and the LATTER
+    // path serves a perfectly valid JWKS body -- so a client that (wrongly)
+    // followed the redirect would succeed and this test would go undetected
+    // as a false green. `redirect_target_hit` records whether that second
+    // path was ever actually requested.
+
+    /// A tiny loopback HTTP stub, modeled on `http_tests.rs`'s `LlmStub`
+    /// (duplicated, not shared -- sibling private test modules, no common
+    /// exposed seam). Serves `/jwks` with a 302 to `/jwks-redirected`, and
+    /// `/jwks-redirected` with 200 + a valid JWKS body.
+    struct RedirectStub {
+        addr: std::net::SocketAddr,
+        redirect_target_hit: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl RedirectStub {
+        fn start() -> Self {
+            use std::io::Write;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("addr");
+            let redirect_target_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (hit_w, stop_w) = (redirect_target_hit.clone(), stop.clone());
+            let handle = std::thread::spawn(move || loop {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_w.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("");
+                if path.starts_with("/jwks-redirected") {
+                    hit_w.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let body = TEST_JWKS;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /jwks-redirected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes());
+                }
+                let _ = sock.flush();
+            });
+            Self {
+                addr,
+                redirect_target_hit,
+                handle: Some(handle),
+                stop,
+            }
+        }
+        fn jwks_url(&self) -> String {
+            format!("http://{}/jwks", self.addr)
+        }
+        fn redirect_target_was_requested(&self) -> bool {
+            self.redirect_target_hit
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl Drop for RedirectStub {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Unblock the accept loop's final blocking `accept()`.
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn http_provider_fetch_does_not_follow_a_redirect() {
+        let stub = RedirectStub::start();
+        let p = HttpJwksProvider::new(stub.jwks_url(), DEFAULT_JWKS_TTL_SECS);
+        let result = p.fetch();
+        assert!(
+            result.is_err(),
+            "a JWKS fetch that gets redirected must fail closed, not silently follow to an \
+             unvalidated second URL: {result:?}"
+        );
+        assert!(
+            !stub.redirect_target_was_requested(),
+            "the redirect target must NEVER be requested -- jwks_url_is_secure only validated \
+             the configured URL, so following a redirect would fetch keys from a URL that was \
+             never checked"
+        );
+    }
+
+    // --- F1 round 3 item 2 (R2-m1): a non-200 status must never be accepted ---
+    //
+    // With `.redirects(0)` in place, ureq 2 returns a 3xx as `Ok`, not `Err`
+    // (only status >= 400 is ever an `Err`) -- so without an EXPLICIT status
+    // check, a JWKS endpoint that answers 302 with a body shaped like a
+    // real (even empty) key set would be silently accepted as the real
+    // key set.
+
+    #[test]
+    fn http_provider_fetch_refuses_a_non_200_status() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                // A minimal but perfectly VALID (if empty) JWKS body.
+                let body = r#"{"keys":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let p = HttpJwksProvider::new(format!("http://{addr}/jwks"), DEFAULT_JWKS_TTL_SECS);
+        let result = p.fetch();
+        assert!(
+            result.is_err(),
+            "a non-200 status (here 302, even with a body that parses as a valid, if empty, key \
+             set) must be refused, never silently accepted as success: {result:?}"
+        );
     }
 
     #[test]

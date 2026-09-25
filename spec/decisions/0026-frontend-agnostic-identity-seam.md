@@ -111,7 +111,7 @@ advertised in the discovery document / `service.features`, and there is no confo
 
   Known tradeoffs + follow-ups (from the Phase 2 multi-agent review):
   - **JWKS URL must be HTTPS.** A remote plaintext `RESTACT_OIDC_JWKS_URL` is refused at startup
-    (`jwks_url_is_secure` in `main.rs`); only loopback `http://` is allowed (the test harness). The
+    (`jwks_url_is_secure` in `lib.rs`); only loopback `http://` is allowed (the test harness). The
     JWKS is the trust root — a plaintext fetch is MITM-able into a full auth bypass. Likewise an
     invalid `RESTACT_OIDC_JWT_HEADER` is refused (would silently never match → OIDC inert).
   - **Key-rotation window.** The unknown-`kid` refetch is throttled (≥60s between fetches) to bound a
