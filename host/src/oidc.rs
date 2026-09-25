@@ -965,6 +965,42 @@ mod tests {
         );
     }
 
+    // --- F1 round 3 item 2 (R2-m1): a non-200 status must never be accepted ---
+    //
+    // With `.redirects(0)` in place, ureq 2 returns a 3xx as `Ok`, not `Err`
+    // (only status >= 400 is ever an `Err`) -- so without an EXPLICIT status
+    // check, a JWKS endpoint that answers 302 with a body shaped like a
+    // real (even empty) key set would be silently accepted as the real
+    // key set.
+
+    #[test]
+    fn http_provider_fetch_refuses_a_non_200_status() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                // A minimal but perfectly VALID (if empty) JWKS body.
+                let body = r#"{"keys":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let p = HttpJwksProvider::new(format!("http://{addr}/jwks"), DEFAULT_JWKS_TTL_SECS);
+        let result = p.fetch();
+        assert!(
+            result.is_err(),
+            "a non-200 status (here 302, even with a body that parses as a valid, if empty, key \
+             set) must be refused, never silently accepted as success: {result:?}"
+        );
+    }
+
     #[test]
     fn verify_maps_jwks_failure_to_oidc_jwks_error() {
         // End-to-end: a provider that fails to supply keys → verify() returns
