@@ -8,6 +8,39 @@
 //! variable is removed from the baseline `Command` so the shell never leaks
 //! one into a pin). Shared through `#[path]` instead of copied, because five
 //! files use it.
+//!
+//! `free_port()` binds `:0`, reads the port back, and DROPS the listener —
+//! it can only ever be a reservation, not a hold, because the port is handed
+//! to a *child process* (`RESTACT_BIND`), not reused in this process. That
+//! open TOCTOU gap between the drop and the child's own bind is real: it
+//! reproduced live (2026-09-25) when `c7a_pin3_...`'s `OtlpStub::start()`
+//! (a live `bind(":0")` with no such gap) landed on the exact port
+//! `c7a_pin2_...`'s `HostProc::start` had just reserved and not yet bound —
+//! and the stub, which answers `200 {}` to ANY path including `/healthz`,
+//! made `HostProc::start_in`'s old bare `.is_ok()` health check accept the
+//! WRONG process as healthy, so pin 2's own PUT/GET traffic silently landed
+//! on pin 3's stub instead of its own host. Two independent guards close it,
+//! both below and both test-only (no `host/src/` change): (1) a health
+//! response is accepted only when its body is the exact `/healthz` sentinel
+//! `"ok\n"` (`site::healthz`'s literal return) — a stub or any other
+//! process can 200 on this path, but cannot forge that exact body, and if
+//! something else IS answering it, our own bind necessarily lost the race
+//! (only one process can hold a TCP listen socket on a given port), so our
+//! child is already dead or dying; (2) on the child's own exit, whether
+//! detected via `try_wait` or an unmatched health body, `looks_like_stolen_port`
+//! recognizes the OS's own `Address already in use` text and RETRIES with a
+//! freshly reserved port (bounded by `BIND_RACE_RETRIES` and the existing
+//! overall deadline) instead of panicking the test on a race that was never
+//! the behavior under test. Approach (a) from the C.7a brief — have the host
+//! itself report the real bound port and skip `free_port()` altogether — was
+//! ruled out: `lib.rs`'s only boot line (`println!("REST/ACT host (spike) on
+//! http://{addr}")`, pinned verbatim by `adr0100_c7a_boot_line_and_query.rs`
+//! and the print-allowlist pin) prints the CONFIGURED `RESTACT_BIND` string,
+//! not `listener.local_addr()`, goes to stdout (which this harness discards,
+//! `Stdio::null()`), and carries no `restact.lifecycle` (or any other
+//! tracing) event with the resolved socket address either — reporting the
+//! real port would need a `host/src/` change, which this test-only harness
+//! fix does not make.
 #![allow(dead_code)]
 
 use std::io::Read;
@@ -20,6 +53,23 @@ use std::time::{Duration, Instant};
 pub fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
     l.local_addr().expect("local_addr").port()
+}
+
+/// How many times `start_in`/`spawn_expect_exit` will re-reserve a port and
+/// retry after losing a `free_port()` bind race, before giving up and
+/// failing the test for real. Generous because a real race resolves in one
+/// retry; bounded so a GENUINE refusal-to-boot or health failure still fails
+/// promptly rather than spinning.
+const BIND_RACE_RETRIES: u32 = 20;
+
+/// Does this stderr capture read like OUR OWN bind lost a port race, rather
+/// than the behavior under test? The OS's own `io::Error` text for
+/// `EADDRINUSE` (Linux: "Address already in use (os error 98)") is stable
+/// and specific enough that no legitimate C.7a fatal-boot-refusal message
+/// (named variables, redacted URLs — see `adr0100_c7a_boot_line_and_query.rs`
+/// / `adr0100_c7a_endpoint_guards.rs`) could ever contain it.
+fn looks_like_stolen_port(stderr: &str) -> bool {
+    stderr.contains("Address already in use")
 }
 
 /// Every OTEL_* spelling the SDK or this host reads, plus the stage-B
@@ -107,31 +157,60 @@ impl HostProc {
     }
 
     /// Start the host on an EXISTING data dir (the caller owns it).
+    ///
+    /// Loops, bounded by `BIND_RACE_RETRIES` and by an overall 45s deadline
+    /// shared across every attempt: each attempt reserves a fresh port via
+    /// `free_port()`, spawns the host on it, and waits for `/healthz` to
+    /// answer with the REAL sentinel body — see this file's header comment
+    /// for why a bare 2xx is not enough (the OTLP stub answers 200 on any
+    /// path) and why an unmatched body or the child's own exit is treated as
+    /// "we lost the port race", not a test failure.
     pub fn start_in(data: &std::path::Path, extra_env: &[(&str, &str)]) -> Self {
-        let port = free_port();
-        let mut cmd = base_command(data, port);
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        let mut child = cmd.spawn().expect("spawn restact-host");
-        let (log, reader) = capture(&mut child);
-        let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
-        loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
-                break;
+        for attempt in 1..=BIND_RACE_RETRIES {
+            let port = free_port();
+            let mut cmd = base_command(data, port);
+            for (k, v) in extra_env {
+                cmd.env(k, v);
             }
-            if let Ok(Some(st)) = child.try_wait() {
-                let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host exited ({st}) before becoming healthy; stderr:\n{so_far}");
+            let mut child = cmd.spawn().expect("spawn restact-host");
+            let (log, reader) = capture(&mut child);
+            let base = format!("http://127.0.0.1:{port}");
+            let mut stolen = false;
+            loop {
+                if let Ok(resp) = ureq::get(&format!("{base}/healthz")).call() {
+                    if resp.into_string().ok().as_deref() == Some("ok\n") {
+                        break;
+                    }
+                    // Something else is answering `/healthz` on the port we
+                    // just reserved: our own bind necessarily lost that race
+                    // (only one process can hold a TCP listen socket on a
+                    // given port), so our child is dead or about to be.
+                    stolen = true;
+                    break;
+                }
+                if let Ok(Some(st)) = child.try_wait() {
+                    let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
+                    if attempt < BIND_RACE_RETRIES && looks_like_stolen_port(&so_far) {
+                        stolen = true;
+                        break;
+                    }
+                    panic!("restact-host exited ({st}) before becoming healthy; stderr:\n{so_far}");
+                }
+                if Instant::now() > deadline {
+                    let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
+                    panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            if Instant::now() > deadline {
-                let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+            if !stolen {
+                return Self { child, base, log, reader: Some(reader), data: None };
             }
-            std::thread::sleep(Duration::from_millis(50));
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
         }
-        Self { child, base, log, reader: Some(reader), data: None }
+        panic!("restact-host lost {BIND_RACE_RETRIES} consecutive port-bind races; giving up");
     }
 
     pub fn stderr_text(&self) -> String {
@@ -228,30 +307,42 @@ impl Drop for HostProc {
 /// the listener opens). Returns `(stderr, Some(status))` on exit within
 /// `timeout`, or `(stderr, None)` when the host was still running — then it
 /// is killed, so a RED run reports "it booted" instead of hanging.
+///
+/// Also bounded-retried on the SAME `free_port()` race `start_in` guards
+/// against: an exit whose stderr `looks_like_stolen_port` is our own bind
+/// losing a port race, not the boot-refusal under test, so it is retried on
+/// a freshly reserved port rather than handed to the caller as a (wrong)
+/// result.
 pub fn spawn_expect_exit(extra_env: &[(&str, &str)], timeout: Duration) -> (String, Option<ExitStatus>) {
-    let data = tempfile::tempdir().expect("tempdir");
-    let port = free_port();
-    let mut cmd = base_command(data.path(), port);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
+    for attempt in 1..=BIND_RACE_RETRIES {
+        let data = tempfile::tempdir().expect("tempdir");
+        let port = free_port();
+        let mut cmd = base_command(data.path(), port);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn restact-host");
+        let (log, reader) = capture(&mut child);
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(st) = child.try_wait().expect("try_wait") {
+                break Some(st);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = reader.join();
+        let text = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
+        if attempt < BIND_RACE_RETRIES && status.is_some() && looks_like_stolen_port(&text) {
+            continue;
+        }
+        return (text, status);
     }
-    let mut child = cmd.spawn().expect("spawn restact-host");
-    let (log, reader) = capture(&mut child);
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(st) = child.try_wait().expect("try_wait") {
-            break Some(st);
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let _ = reader.join();
-    let text = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-    (text, status)
+    unreachable!("the loop above always returns on or before its last iteration");
 }
 
 pub fn js_runner_path() -> Option<PathBuf> {

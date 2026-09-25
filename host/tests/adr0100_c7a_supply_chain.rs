@@ -13,8 +13,11 @@
 //! needs the advisory DB over the network — it is a `make deny` line
 //! (`cargo deny --all-features check`).
 //!
-//! What it asserts, over `cargo tree -e normal` (dev-dependencies excluded,
-//! so the sdk `testing` dev-dep is invisible, as it should be):
+//! What it asserts, over `cargo tree -e normal` (dev-dependencies excluded —
+//! this crate no longer carries an `opentelemetry_sdk` `testing` dev-dep at
+//! all, an unused leftover removed 2026-09-25 in the same review that added
+//! this pin's neighbors; `-e normal` stays as the hygiene guard against one
+//! reappearing unnoticed):
 //! 1. the default tree has NO `opentelemetry*` / `tracing-opentelemetry`;
 //! 2. the `--features otel` tree has the feature's crates (the positive
 //!    control — else 3–4 would pass on a tree the feature never reached);
