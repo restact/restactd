@@ -94,6 +94,22 @@ coverage-functional: ## FUNCTIONAL (black-box) line coverage — instruments the
 clippy: ## Clippy across the workspace (warnings are errors) — the enforced style gate
 	cargo clippy --workspace --all-targets -- -D warnings
 
+# ADR-0100 C.7a: the `otel` feature (OTLP export) has its own lint + test
+# surface — the default `clippy`/`test` above never compile it. `test-otel`'s
+# process-level pins spawn the host against an in-repo stub collector and
+# deploy JS verbs, so it wants the JS runner (`make build-js-runner`) and
+# RESTACT_REQUIRE_JS=1 to make a missing runner a failure, not a skip.
+.PHONY: clippy-otel
+clippy-otel: ## Clippy on the host with the ADR-0100 `otel` feature on (warnings are errors)
+	cargo clippy -p restact-host --features otel --all-targets -- -D warnings
+
+.PHONY: test-otel
+test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runner first; set RESTACT_REQUIRE_JS=1)
+	cargo test -p restact-host --features otel
+
+.PHONY: ci-otel
+ci-otel: clippy-otel test-otel ## The `otel` legs (CI's `otel` job) locally
+
 .PHONY: openapi-validate
 openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install pyyaml jsonschema)
 	python3 openapi/scripts/validate.py
@@ -123,7 +139,7 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 	./scripts/check-bindings.sh
 
 .PHONY: ci
-ci: clippy test test-runners openapi-validate js-test check-sdk-wit check-bindings deny plugins-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally
+ci: clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny plugins-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
