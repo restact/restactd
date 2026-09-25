@@ -1,0 +1,292 @@
+//! ADR-0100 C.7a pins 2, 3 and 4 — the endpoint the host exports to, and
+//! the two boot refusals that guard it. Process-level: the real binary
+//! against the in-repo stub receiver.
+//!
+//! - Pin 2 (plan F4): a programmatic endpoint is used verbatim by the SDK,
+//!   so the host itself appends the signal path to the GENERIC variable
+//!   (`OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/traces`) and uses a PER-SIGNAL
+//!   variable verbatim (`…_TRACES_ENDPOINT=…/custom` → `/custom`).
+//! - Pin 3 (plan F3, orchestrator ruling §6-2): otlp 0.33's `build_client`
+//!   ALWAYS merges `OTEL_EXPORTER_OTLP_{,TRACES_,METRICS_,LOGS_}HEADERS` from
+//!   the environment, so "never read by this host" can only be made true by
+//!   refusing to boot: any of the four set AND an exporter would be built →
+//!   exit ≠ 0, a `fatal:` line NAMING the variable, never its value, and no
+//!   request reaches the stub. When no exporter would be built (no endpoint,
+//!   or `OTEL_SDK_DISABLED=true`) the host boots.
+//! - Pin 4: an endpoint carrying userinfo is refused the same way; the
+//!   credential never reaches stderr.
+//!
+//! RED before C.7a: pin 2 sees no request at all; pins 3/4's refusals don't
+//! exist (the host boots, and is killed after the wait), and their positive
+//! controls see no export.
+//!
+//! Mutation this file must catch: delete the headers check → pin 3 RED.
+#![cfg(feature = "otel")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "support/c7a_host.rs"]
+mod c7a_host;
+#[path = "support/otlp_stub.rs"]
+mod otlp_stub;
+
+use std::time::Duration;
+
+use c7a_host::{fatal_lines, spawn_expect_exit, HostProc};
+use otlp_stub::{has_span_named, spans, OtlpStub};
+
+/// See `adr0100_c7a_d2_gating.rs`: four default batch-schedule periods.
+const EXPORT_WAIT: Duration = Duration::from_secs(20);
+
+/// A boot refusal runs before the listener opens; 15 s is the sibling
+/// suite's bound for the same class of check (`spawn_expect_fast_exit`).
+const REFUSAL_WAIT: Duration = Duration::from_secs(15);
+
+fn wait_for_trace_export(stub: &OtlpStub) -> bool {
+    stub.wait_for(EXPORT_WAIT, |r| has_span_named(r, "http.server"))
+}
+
+/// Every request path the stub saw that carried spans.
+fn span_paths(stub: &OtlpStub) -> Vec<String> {
+    stub.requests()
+        .into_iter()
+        .filter(|r| !spans(std::slice::from_ref(r)).is_empty())
+        .map(|r| r.path)
+        .collect()
+}
+
+/// No request may ever target the log signal in C.7a — there is no log
+/// provider until C.7b.
+fn assert_no_log_signal(stub: &OtlpStub) {
+    let reqs = stub.requests();
+    assert!(
+        !reqs.iter().any(|r| r.path.ends_with("/v1/logs")),
+        "C.7a has no log provider (the log signal is C.7b); nothing may POST to /v1/logs. Saw:\n{}",
+        stub.summary()
+    );
+}
+
+// ── Pin 2 (F4) ───────────────────────────────────────────────────────────
+
+/// The generic endpoint is a BASE URL: the host appends `/v1/traces`.
+#[test]
+fn c7a_pin2_generic_endpoint_appends_v1_traces() {
+    let stub = OtlpStub::start();
+    let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url())]);
+    host.drive_traffic("pin2a");
+    assert!(
+        wait_for_trace_export(&stub),
+        "pin 2: expected spans exported to the stub within {EXPORT_WAIT:?}; saw:\n{}\nstderr:\n{}",
+        stub.summary(),
+        host.stderr_text()
+    );
+    let paths = span_paths(&stub);
+    assert!(
+        paths.iter().all(|p| p == "/v1/traces"),
+        "pin 2 (F4): OTEL_EXPORTER_OTLP_ENDPOINT={} must export spans to exactly /v1/traces; \
+         span-carrying request paths were {paths:?}",
+        stub.base_url()
+    );
+    assert_no_log_signal(&stub);
+}
+
+/// A base URL with a trailing slash, and one with a base path: the signal
+/// path is appended as a path SEGMENT (OTLP exporter spec), never producing
+/// `//v1/traces` and never dropping the base path.
+#[test]
+fn c7a_pin2_generic_endpoint_with_trailing_slash_or_base_path() {
+    for (suffix, want) in [("/", "/v1/traces"), ("/c7abase", "/c7abase/v1/traces")] {
+        let stub = OtlpStub::start();
+        let ep = format!("{}{suffix}", stub.base_url());
+        let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &ep)]);
+        host.drive_traffic("pin2b");
+        assert!(
+            wait_for_trace_export(&stub),
+            "pin 2: OTEL_EXPORTER_OTLP_ENDPOINT={ep} — expected spans at the stub within \
+             {EXPORT_WAIT:?}; saw:\n{}\nstderr:\n{}",
+            stub.summary(),
+            host.stderr_text()
+        );
+        let paths = span_paths(&stub);
+        assert!(
+            paths.iter().all(|p| p == want),
+            "pin 2 (F4): OTEL_EXPORTER_OTLP_ENDPOINT={ep} must export spans to exactly {want}; \
+             got {paths:?}"
+        );
+    }
+}
+
+/// A per-signal endpoint is used VERBATIM — no `/v1/traces` appended.
+#[test]
+fn c7a_pin2_per_signal_traces_endpoint_is_verbatim() {
+    let stub = OtlpStub::start();
+    let ep = format!("{}/custom", stub.base_url());
+    let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", &ep)]);
+    host.drive_traffic("pin2c");
+    assert!(
+        wait_for_trace_export(&stub),
+        "pin 2: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT={ep} — expected spans at the stub within \
+         {EXPORT_WAIT:?}; saw:\n{}\nstderr:\n{}",
+        stub.summary(),
+        host.stderr_text()
+    );
+    let paths = span_paths(&stub);
+    assert!(
+        paths.iter().all(|p| p == "/custom"),
+        "pin 2 (F4): a per-signal traces endpoint is used verbatim — spans must go to exactly \
+         /custom; got {paths:?}"
+    );
+    assert_no_log_signal(&stub);
+}
+
+// ── Pin 3 (F3, §6-2) ─────────────────────────────────────────────────────
+
+const HEADER_VARS: [&str; 4] = [
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+    "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+];
+
+/// Each `*_HEADERS` variable, set together with an endpoint, refuses the
+/// boot: exit ≠ 0, a `fatal:` line naming THAT variable, the header value's
+/// sentinel absent from all of stderr, and nothing at the stub.
+#[test]
+fn c7a_pin3_headers_with_endpoint_refuse_boot_naming_the_variable() {
+    let mut failures = Vec::new();
+    for (i, var) in HEADER_VARS.iter().enumerate() {
+        let stub = OtlpStub::start();
+        let sentinel = format!("C7AHDRSENTINEL{i}q");
+        let value = format!("x-c7a-auth={sentinel}");
+        let (stderr, status) = spawn_expect_exit(
+            &[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()), (var, &value)],
+            REFUSAL_WAIT,
+        );
+        let Some(status) = status else {
+            failures.push(format!(
+                "{var}: the host BOOTED (still running after {REFUSAL_WAIT:?}) with {var} and an \
+                 endpoint set — ruling §6-2 requires a boot refusal. stderr:\n{stderr}"
+            ));
+            continue;
+        };
+        if status.success() {
+            failures.push(format!("{var}: exited 0; a refusal must exit non-zero. stderr:\n{stderr}"));
+        }
+        let fatals = fatal_lines(&stderr);
+        if !fatals.iter().any(|l| l.contains(var)) {
+            failures.push(format!(
+                "{var}: no `fatal:` line names {var}; fatal lines were {fatals:?}"
+            ));
+        }
+        if stderr.contains(&sentinel) || stderr.contains("x-c7a-auth") {
+            failures.push(format!(
+                "{var}: the header VALUE reached stderr (the fatal line names the variable, \
+                 never its value). stderr:\n{stderr}"
+            ));
+        }
+        if stub.connection_count() != 0 {
+            failures.push(format!("{var}: the stub was contacted:\n{}", stub.summary()));
+        }
+    }
+    assert!(failures.is_empty(), "pin 3 failures:\n{}", failures.join("\n---\n"));
+}
+
+/// Controls for pin 3: headers set but NO exporter would be built (no
+/// endpoint; or an endpoint with `OTEL_SDK_DISABLED=true`) → the host boots,
+/// and the value never reaches stderr. Plus the positive: the same endpoint
+/// WITHOUT headers boots and exports — so the refusal above is caused by the
+/// headers variable, not by the endpoint.
+#[test]
+fn c7a_pin3_controls_headers_without_exporter_boot_and_endpoint_alone_exports() {
+    for var in HEADER_VARS {
+        let value = "x-c7a-auth=C7AHDRCONTROLq";
+        {
+            let host = HostProc::start(&[(var, value)]);
+            let stderr = host.stderr_text();
+            assert!(
+                !stderr.contains("C7AHDRCONTROLq"),
+                "control: {var} with no endpoint boots and never echoes the value; stderr:\n{stderr}"
+            );
+        }
+        {
+            let host = HostProc::start(&[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9"),
+                ("OTEL_SDK_DISABLED", "true"),
+                (var, value),
+            ]);
+            let stderr = host.stderr_text();
+            assert!(
+                !stderr.contains("C7AHDRCONTROLq"),
+                "control: {var} + endpoint + OTEL_SDK_DISABLED=true builds no exporter, so it \
+                 boots; stderr:\n{stderr}"
+            );
+        }
+    }
+    let stub = OtlpStub::start();
+    let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url())]);
+    host.drive_traffic("pin3ctl");
+    assert!(
+        wait_for_trace_export(&stub),
+        "pin 3 positive control: the same endpoint with NO headers variable must boot and export \
+         within {EXPORT_WAIT:?}; saw:\n{}\nstderr:\n{}",
+        stub.summary(),
+        host.stderr_text()
+    );
+}
+
+// ── Pin 4 (userinfo) ─────────────────────────────────────────────────────
+
+/// An endpoint with userinfo — `user:password@`, or a bare token as the
+/// username — is refused on the generic AND the per-signal variable; no
+/// userinfo byte reaches stderr; nothing reaches the stub.
+#[test]
+fn c7a_pin4_endpoint_userinfo_is_refused_without_echo() {
+    let mut failures = Vec::new();
+    let cases = [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "c7auser:C7APWSENTINELq@", ["c7auser", "C7APWSENTINELq"]),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "C7ATOKSENTINELq@", ["C7ATOKSENTINELq", "C7ATOKSENTINELq"]),
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "c7auser:C7APWSENTINELq@", ["c7auser", "C7APWSENTINELq"]),
+    ];
+    for (var, userinfo, secrets) in cases {
+        let stub = OtlpStub::start();
+        let ep = format!("http://{userinfo}127.0.0.1:{}", stub.port());
+        let (stderr, status) = spawn_expect_exit(&[(var, &ep)], REFUSAL_WAIT);
+        let Some(status) = status else {
+            failures.push(format!(
+                "{var}={userinfo}…: the host BOOTED with a userinfo-carrying endpoint; it must \
+                 refuse. stderr:\n{stderr}"
+            ));
+            continue;
+        };
+        if status.success() {
+            failures.push(format!("{var}: exited 0; a refusal must exit non-zero"));
+        }
+        let fatals = fatal_lines(&stderr);
+        if !fatals.iter().any(|l| l.contains(var)) {
+            failures.push(format!("{var}: no `fatal:` line names {var}; fatal lines were {fatals:?}"));
+        }
+        for s in secrets {
+            if stderr.contains(s) {
+                failures.push(format!("{var}: userinfo `{s}` reached stderr:\n{stderr}"));
+            }
+        }
+        if stub.connection_count() != 0 {
+            failures.push(format!("{var}: the stub was contacted:\n{}", stub.summary()));
+        }
+    }
+    assert!(failures.is_empty(), "pin 4 failures:\n{}", failures.join("\n---\n"));
+}
+
+/// Control for pin 4: the SAME endpoint without userinfo boots and exports.
+#[test]
+fn c7a_pin4_control_same_endpoint_without_userinfo_exports() {
+    let stub = OtlpStub::start();
+    let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url())]);
+    host.drive_traffic("pin4ctl");
+    assert!(
+        wait_for_trace_export(&stub),
+        "pin 4 control: the endpoint without userinfo must boot and export within \
+         {EXPORT_WAIT:?}; saw:\n{}\nstderr:\n{}",
+        stub.summary(),
+        host.stderr_text()
+    );
+}

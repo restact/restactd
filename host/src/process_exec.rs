@@ -1212,6 +1212,14 @@ mod tests {
         if cfg!(feature = "openbao") {
             features.push("openbao");
         }
+        // ADR-0100 C.7a: without this, a `cargo test --features otel` run
+        // rebuilds `target/debug/restact-host` WITHOUT the feature here, and
+        // every later `adr0100_c7a_*` integration binary (which spawns
+        // `CARGO_BIN_EXE_restact-host`) runs against a non-otel host and
+        // fails for the wrong reason.
+        if cfg!(feature = "otel") {
+            features.push("otel");
+        }
         let mut cmd = std::process::Command::new(env!("CARGO"));
         cmd.args(["build", "--bin", "restact-host"]);
         if !features.is_empty() {

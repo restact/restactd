@@ -1,0 +1,311 @@
+//! ADR-0100 C.7a — the in-repo stub OTLP `http/json` receiver.
+//!
+//! D2's residual and D12's test list both say the export path is exercised
+//! against an in-repo stub, never a real backend, so upstream CI never opens a
+//! socket to a collector. This is that stub: a plain `std::net` HTTP/1.1
+//! server bound to `127.0.0.1:0` (an ephemeral port, so parallel tests never
+//! collide), one thread per connection, keep-alive aware (the SDK's `reqwest`
+//! client reuses connections), recording every request's method, path,
+//! headers and body. A body that parses as JSON is kept parsed too, because
+//! D12 pins the codec to `http/json` so the pins can read it.
+//!
+//! Two modes:
+//! - [`OtlpStub::start`] answers every request `200 {}` (a valid, empty
+//!   `Export*ServiceResponse`).
+//! - [`OtlpStub::start_hanging`] records each request and then NEVER
+//!   answers, holding the connection open — a hung collector, for pin 7's
+//!   bounded-flush check.
+//!
+//! Included from each `adr0100_c7a_*.rs` file via
+//! `#[path = "support/otlp_stub.rs"] mod otlp_stub;` (a file under
+//! `tests/support/` is not compiled as its own test binary). Every file uses
+//! a different subset of this API, hence the module-level `dead_code` allow.
+#![allow(dead_code)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// One request the stub received.
+#[derive(Clone, Debug)]
+pub struct Recorded {
+    pub method: String,
+    pub path: String,
+    /// Header names lowercased, values verbatim.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// `Some` when the body parsed as JSON.
+    pub json: Option<serde_json::Value>,
+}
+
+impl Recorded {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let name = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Answer,
+    Hang,
+}
+
+pub struct OtlpStub {
+    port: u16,
+    records: Arc<Mutex<Vec<Recorded>>>,
+    connections: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl OtlpStub {
+    /// A stub that answers every request `200 {}`.
+    pub fn start() -> Self {
+        Self::start_mode(Mode::Answer)
+    }
+
+    /// A stub that records each request and never answers it.
+    pub fn start_hanging() -> Self {
+        Self::start_mode(Mode::Hang)
+    }
+
+    /// Bind a SPECIFIC address (best effort) — used only by D2 (i), which
+    /// listens on the SDK's own default endpoint (`localhost:4318`) to catch
+    /// an exporter built with no endpoint configured. `None` when the port is
+    /// taken.
+    pub fn try_start_on(addr: &str) -> Option<Self> {
+        let listener = TcpListener::bind(addr).ok()?;
+        Some(Self::from_listener(listener, Mode::Answer))
+    }
+
+    fn start_mode(mode: Mode) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub OTLP receiver on :0");
+        Self::from_listener(listener, mode)
+    }
+
+    fn from_listener(listener: TcpListener, mode: Mode) -> Self {
+        let port = listener.local_addr().expect("stub local_addr").port();
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (r2, c2, s2) = (records.clone(), connections.clone(), stop.clone());
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if s2.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = conn else { continue };
+                c2.fetch_add(1, Ordering::SeqCst);
+                let (r3, s3) = (r2.clone(), s2.clone());
+                std::thread::spawn(move || serve_connection(stream, &r3, &s3, mode));
+            }
+        });
+        Self { port, records, connections, stop }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// `http://127.0.0.1:<port>` — a base URL, no path.
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn requests(&self) -> Vec<Recorded> {
+        self.records.lock().expect("stub records mutex").clone()
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.records.lock().expect("stub records mutex").len()
+    }
+
+    /// TCP connections accepted — counts a client that connected but never
+    /// completed a request, which `request_count` would miss.
+    pub fn connection_count(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    /// Poll (every 50 ms, bounded) until `pred` holds over the requests so
+    /// far. Returns whether it held before `timeout`.
+    pub fn wait_for(&self, timeout: Duration, pred: impl Fn(&[Recorded]) -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if pred(&self.requests()) {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A one-line-per-request summary for failure messages (never a body).
+    pub fn summary(&self) -> String {
+        let reqs = self.requests();
+        if reqs.is_empty() {
+            return format!(
+                "<no requests; {} connection(s) accepted>",
+                self.connection_count()
+            );
+        }
+        reqs.iter()
+            .map(|r| format!("{} {} ({} body bytes)", r.method, r.path, r.body.len()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+impl Drop for OtlpStub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Unblock the accept loop.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+    }
+}
+
+fn serve_connection(stream: TcpStream, records: &Mutex<Vec<Recorded>>, stop: &AtomicBool, mode: Mode) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let Ok(write_half) = stream.try_clone() else { return };
+    let mut writer = write_half;
+    let mut reader = BufReader::new(stream);
+    loop {
+        let Some(rec) = read_request(&mut reader) else { return };
+        records.lock().expect("stub records mutex").push(rec);
+        match mode {
+            Mode::Answer => {
+                let body = b"{}";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                if writer.write_all(head.as_bytes()).is_err() || writer.write_all(body).is_err() {
+                    return;
+                }
+                let _ = writer.flush();
+            }
+            Mode::Hang => {
+                // Hold the connection open, never answering, until the stub is
+                // dropped (bounded so a leaked thread cannot outlive the run).
+                let deadline = Instant::now() + Duration::from_secs(120);
+                while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Recorded> {
+    let mut line = String::new();
+    if reader.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = line.trim_end().splitn(3, ' ');
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut headers = Vec::new();
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).ok()? == 0 {
+            return None;
+        }
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    let find = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+    let body = if find("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        read_chunked(reader)?
+    } else {
+        let len: usize = find("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).ok()?;
+        body
+    };
+    let json = serde_json::from_slice(&body).ok();
+    Some(Recorded { method, path, headers, body, json })
+}
+
+fn read_chunked(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        reader.read_line(&mut size_line).ok()?;
+        let size = usize::from_str_radix(size_line.trim().split(';').next()?.trim(), 16).ok()?;
+        if size == 0 {
+            // Trailers (if any) end with an empty line.
+            loop {
+                let mut t = String::new();
+                reader.read_line(&mut t).ok()?;
+                if t.trim_end().is_empty() {
+                    break;
+                }
+            }
+            return Some(body);
+        }
+        let mut chunk = vec![0u8; size];
+        reader.read_exact(&mut chunk).ok()?;
+        body.extend_from_slice(&chunk);
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).ok()?;
+    }
+}
+
+// ── OTLP/JSON readers ────────────────────────────────────────────────────
+
+/// Every span in every `/v1/traces`-shaped body the stub holds
+/// (`resourceSpans[].scopeSpans[].spans[]`), regardless of request path —
+/// pin 2 checks the path separately.
+pub fn spans(reqs: &[Recorded]) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for r in reqs {
+        let Some(j) = &r.json else { continue };
+        for rs in j.get("resourceSpans").and_then(|v| v.as_array()).into_iter().flatten() {
+            for ss in rs.get("scopeSpans").and_then(|v| v.as_array()).into_iter().flatten() {
+                for sp in ss.get("spans").and_then(|v| v.as_array()).into_iter().flatten() {
+                    out.push(sp.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn span_name(span: &serde_json::Value) -> &str {
+    span.get("name").and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// The span's attribute keys (`attributes[].key`).
+pub fn attr_keys(span: &serde_json::Value) -> Vec<String> {
+    span.get("attributes")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.get("key").and_then(|k| k.as_str()).map(str::to_string))
+        .collect()
+}
+
+/// `traceId` as lowercase hex (OTLP/JSON encodes trace and span ids as hex
+/// strings, not base64 — the OTLP spec's JSON-mapping exception).
+pub fn trace_id(span: &serde_json::Value) -> String {
+    span.get("traceId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+pub fn has_span_named(reqs: &[Recorded], name: &str) -> bool {
+    spans(reqs).iter().any(|s| span_name(s) == name)
+}
