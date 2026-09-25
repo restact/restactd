@@ -1029,13 +1029,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("addr");
         thread::spawn(move || {
-            let mut i = 0usize;
-            for stream in listener.incoming().flatten() {
+            for (i, stream) in listener.incoming().flatten().enumerate() {
                 let mut stream = stream;
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
                 let (status_line, body) = responses[i.min(responses.len() - 1)];
-                i += 1;
                 let resp = format!(
                     "{status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
