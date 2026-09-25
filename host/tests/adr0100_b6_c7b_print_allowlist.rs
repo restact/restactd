@@ -96,9 +96,10 @@
 //! - `lib.rs` `register_route`'s two `"restact: register_route ignored — …"`
 //!   warnings -- cluster-6 rule-P sites: `HostBuilder::register_route` runs on
 //!   the embedder's builder chain, BEFORE `run()` calls `telemetry::init`.
-//! - `telemetry.rs` `init`'s `eprintln!("{}", boot_line(&config))` -- ADR-0100
-//!   D3's one unconditional `telemetry:` boot line, printed raw by design so
-//!   `RESTACT_LOG`/`RESTACT_LOG_FORMAT` never hide or wrap it.
+//! - `telemetry.rs` `init`'s `eprintln!("{line}")` -- ADR-0100 D3's one
+//!   unconditional `telemetry:` boot line (an `off (…)` cell, or with `otel`
+//!   the `otlp …` exporter cell — one site either way; C.7a), printed raw by
+//!   design so `RESTACT_LOG`/`RESTACT_LOG_FORMAT` never hide or wrap it.
 //! - `telemetry.rs` `.with_writer(std::io::stderr)` -- the subscriber's own
 //!   output sink (every converted event reaches stderr through this one
 //!   handle; rule 6 requires it to be stderr and never stdout).
@@ -149,7 +150,7 @@ const STDERR_ALLOWLIST: &[Entry] = &[
     ),
     (
         "src/telemetry.rs",
-        r#"eprintln!("{}", boot_line(&config))"#,
+        r#"eprintln!("{line}")"#,
         "ADR-0100 D3: the one unconditional `telemetry:` boot line, raw by design (never RESTACT_LOG-filtered or JSON-wrapped)",
     ),
     (

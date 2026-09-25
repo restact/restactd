@@ -941,20 +941,42 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     // same `run` via its own `main`). A failure is boot-fatal, matching the
     // `secrets.rs` precedent below: print `fatal:` and refuse to start
     // rather than run un-instrumented and un-warned.
-    if let Err(e) = crate::telemetry::init(crate::telemetry::TelemetryConfig::from_env()) {
-        eprintln!("fatal: telemetry initialization failed: {e}");
-        std::process::exit(1);
-    }
+    //
+    // The returned guard is HELD across both branches below (ADR-0100 C.7a):
+    // when this call built the OTLP providers, dropping the guard flushes and
+    // shuts them down, capped at 2 s. It is dropped after
+    // `rt.block_on(serve(..))` returns, but that placement is belt and braces,
+    // not load-bearing: export runs on the SDK's own threads (no tokio feature
+    // of the otlp/sdk crates is compiled in) and the shutdown itself runs on
+    // its own threads behind a 2 s `recv_timeout`, so dropping it inside
+    // `block_on` would be equivalent (plan F6's deadlock is unreachable by
+    // construction). What IS load-bearing is dropping it after `run_worker`
+    // returns: a worker that ever built an exporter (D2 forbids it) then
+    // flushes it and is caught by D2's worker pin instead of hiding the
+    // export.
+    let telemetry_guard =
+        match crate::telemetry::init(crate::telemetry::TelemetryConfig::from_env()) {
+            Ok(guard) => guard,
+            Err(e) => {
+                eprintln!("fatal: telemetry initialization failed: {e}");
+                std::process::exit(1);
+            }
+        };
     // Worker mode (ADR-0019): a `RESTACT_WORKER` child runs a single invocation in
     // isolation and exits, writing only its response to stdout. Fully synchronous (no
     // reactor); it registers the builder's native verbs into its own executor.
     if std::env::var("RESTACT_WORKER").is_ok() {
-        return run_worker(&builder);
+        let result = run_worker(&builder);
+        drop(telemetry_guard);
+        return result;
     }
     // A multi-thread Tokio runtime (matching the former `#[tokio::main]` default), then
     // the async server body.
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(serve(builder))
+    let result = rt.block_on(serve(builder));
+    // Outside the runtime by choice, not necessity (see the guard comment above).
+    drop(telemetry_guard);
+    result
 }
 
 /// The async HTTP-server body: open backends, register extensions, bootstrap, build

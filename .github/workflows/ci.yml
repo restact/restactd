@@ -452,6 +452,35 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
         run: bash scripts/postgres-test.sh
 
+  otel:
+    name: otel feature — clippy + tests (ADR-0100 C.7a)
+    # The `otel` feature (OTLP export) is off by default, so neither lint-test's
+    # workspace clippy nor its `cargo test --workspace` compiles it. Its pins are
+    # process-level: they spawn the host against an in-repo stub OTLP receiver
+    # bound on :0 (never a real collector — CI opens no socket to one, ADR-0100
+    # D2 residual) and deploy JS verbs, so the JS runner is built first and
+    # RESTACT_REQUIRE_JS=1 turns a missing runner into a failure, not a skip.
+    runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: clippy (--features otel, warnings are errors)
+        run: cargo clippy -p restact-host --features otel --all-targets -- -D warnings
+      - name: Install cargo-component
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-component
+      - name: Build JS runner (TCB) — required
+        run: bash scripts/build-js-runner.sh
+      - name: host tests (--features otel, JS required)
+        # umask 022 for the same reason as lint-test's unit tests (the runner
+        # image's ambient umask is 002; secrets.rs refuses a 0775 tempdir).
+        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+
   supply-chain:
     name: cargo-deny (advisories / licenses / bans)
     runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)

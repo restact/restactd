@@ -421,6 +421,10 @@ fn adr0100_t1b_sdk_disabled_boot_line_with_and_without_endpoint() {
 /// on a build with no `otel` feature compiled selects the NEW stage-B cell
 /// `telemetry: off (otel feature not compiled)` — the ruling this brief adds
 /// to D3's grammar in the same change.
+// ADR-0100 C.7a: this cell exists only on a build WITHOUT the `otel`
+// feature; an `otel` build with an endpoint builds the exporter instead
+// (the `adr0100_c7a_*` pins cover that side).
+#[cfg(not(feature = "otel"))]
 #[test]
 fn adr0100_t1c_endpoint_set_selects_otel_feature_not_compiled_cell() {
     let host = HostProc::start(None, &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")]);
@@ -445,6 +449,10 @@ fn adr0100_t1c_endpoint_set_selects_otel_feature_not_compiled_cell() {
 /// T1(d) — RED today: a PER-SIGNAL endpoint spelling alone (no base
 /// `OTEL_EXPORTER_OTLP_ENDPOINT`) counts as "an endpoint is set", landing on
 /// the same cell as T1c.
+// ADR-0100 C.7a: this cell exists only on a build WITHOUT the `otel`
+// feature; an `otel` build with an endpoint builds the exporter instead
+// (the `adr0100_c7a_*` pins cover that side).
+#[cfg(not(feature = "otel"))]
 #[test]
 fn adr0100_t1d_per_signal_traces_endpoint_alone_counts_as_an_endpoint() {
     let host =

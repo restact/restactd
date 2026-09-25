@@ -37,6 +37,18 @@ postgres = ["dep:sqlx"]
 # (`host/src/secrets.rs`) rather than silently falling back to storing values in
 # the object store.
 openbao = []
+# ADR-0100 stage C (C.7a): the OTLP exporter. Off by default (`default = []`
+# above is preserved), so a plain build compiles NO OpenTelemetry crate
+# (`host/tests/adr0100_c7a_supply_chain.rs` pins that, and pins that this
+# feature adds no C TLS stack, no rustls and no `tracing-log`). Every crate it
+# enables is optional below; `host/src/telemetry.rs` is the only module that
+# may name them (D1).
+otel = [
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:tracing-opentelemetry",
+]
 
 [dependencies]
 # HTTP surface.
@@ -106,6 +118,27 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
     "smallvec",
     "std",
 ] }
+
+# ADR-0100 stage C (C.7a), all OPTIONAL under the `otel` feature. The
+# `opentelemetry-otlp` line is D12's, exactly: `http-json` (the canonical,
+# greppable codec the stub receiver reads), `reqwest-blocking-client` (without
+# it a `default-features = false` build fails at boot with "no HTTP client is
+# configured"; it runs on an SDK-owned std::thread, no tokio), `logs` (the
+# C.7b signal) and `internal-logs` (export failures surface as `tracing`
+# events rather than failing silently). NO TLS feature: phase 1 is plaintext to
+# an in-network collector (D12 "Mechanism — TLS"). `tracing-opentelemetry`
+# carries `default-features = false` because its default set includes
+# `tracing-log`, which would restore the log-bridge precondition the
+# 2026-09-22 D1 amendment removed (plan F2).
+opentelemetry = { version = "0.33", optional = true }
+opentelemetry_sdk = { version = "0.33", optional = true }
+opentelemetry-otlp = { version = "0.33", optional = true, default-features = false, features = [
+    "http-json",
+    "reqwest-blocking-client",
+    "logs",
+    "internal-logs",
+] }
+tracing-opentelemetry = { version = "0.34", optional = true, default-features = false }
 
 # WebAssembly execution + capability-scoped host + resource limits.
 wasmtime = "48"
