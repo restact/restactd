@@ -2171,7 +2171,7 @@ fn sec_b1_oidc_banner_jwks_url_user_only_userinfo_never_reaches_stdout() {
 /// (`insecure_jwks_boot`/`INSECURE_JWKS_ERROR`) already covered by
 /// `sec_m2_insecure_jwks_url_boot_error_never_carries_a_scheme_less_urls_userinfo`.
 #[test]
-fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_hash_in_the_userinfo() {
+fn sec_m2_insecure_jwks_url_boot_error_never_carries_a_raw_hash_in_the_userinfo() {
     let stderr = insecure_jwks_boot("https://u:SENTINEL#PW@jwks.c7s.example/keys/jwks", false);
     let line = assert_absent_with_presence(&stderr, "SENTINEL", INSECURE_JWKS_ERROR, false);
     assert!(
@@ -2185,7 +2185,7 @@ fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_hash_in_the_userinfo() {
 /// refuses it at boot (never reaching the success banner) instead of the
 /// old hand-scan's blind `https://`-prefix accept.
 #[test]
-fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_question_mark_in_the_userinfo() {
+fn sec_m2_insecure_jwks_url_boot_error_never_carries_a_raw_question_mark_in_the_userinfo() {
     let stderr = insecure_jwks_boot("https://u:SENTINEL?PW@jwks.c7s.example/keys/jwks", false);
     let line = assert_absent_with_presence(&stderr, "SENTINEL", INSECURE_JWKS_ERROR, false);
     assert!(
@@ -2194,14 +2194,15 @@ fn sec_m2_oidc_banner_jwks_url_never_carries_a_raw_question_mark_in_the_userinfo
     );
 }
 
-/// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the stdout banner
-/// surface for an unencoded slash inside the password (`InvalidPort`).
-/// RE-TARGETED for F1, same mechanism as the two tests above: this URL
-/// also fails `url::Url::parse` outright, so `jwks_url_is_secure` now
-/// refuses it at boot rather than accepting it on the old hand-scan's
-/// blind `https://`-prefix match.
+/// review-B6-c7b-sec.md Round 2, R2-B1: originally live proof at the stdout
+/// banner surface for an unencoded slash inside the password
+/// (`InvalidPort`). RE-TARGETED for F1, same mechanism as the two tests
+/// above: this URL also fails `url::Url::parse` outright, so
+/// `jwks_url_is_secure` now refuses it at BOOT (the success banner is never
+/// printed) rather than accepting it on the old hand-scan's blind
+/// `https://`-prefix match.
 #[test]
-fn sec_r2b1_oidc_banner_never_carries_an_unencoded_slash_in_the_password() {
+fn sec_r2b1_insecure_jwks_url_boot_error_never_carries_an_unencoded_slash_in_the_password() {
     let stderr = insecure_jwks_boot("https://u:SENT/PW@host.example/jwks", false);
     let line = assert_absent_with_presence(&stderr, "SENT", INSECURE_JWKS_ERROR, false);
     assert!(

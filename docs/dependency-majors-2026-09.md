@@ -103,6 +103,13 @@ errors if asked to" both expressible and the default. `middleware()` additionall
 a clean insertion point for audit logging, and `BodyBuilder` lets the OIDC unit tests construct
 response bodies without standing up a fixture server. Gated on the ureq hold above.
 
+**At this bump, re-derive `jwks_url_is_secure` (`host/src/lib.rs`).** Its premise is ureq-2-specific:
+ureq 2 always parses the target with the `url` crate and dials `url::Url::host()`; ureq 3 makes `url`
+optional and dials `http::Uri`'s host instead (`ureq-3.4.2/src/unversioned/transport/connect.rs:92`)
+— a different parser, with its own authority-splitting rules this function does not consult. Do not
+assume the two agree; re-run the same differential check (F1, `review-F1.md`) against whatever
+`http::Uri` accepts before trusting the function unchanged.
+
 **O4 — `ureq` 3: per-request `TlsConfig`.** Per-call trust anchors, e.g. pinning an internal IdP's CA
 without changing the process-wide root store. Not expressible in ureq 2's feature-flag model.
 
