@@ -719,12 +719,9 @@ async fn upload_module_inner(
             format!("module imports forbidden interface '{bad}'"),
             &p.verb,
         ),
-        Err(GateOrDeploy::Deploy(DeployError::Io(e))) => problem(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store-error",
-            format!("could not persist module: {e}"),
-            &p.verb,
-        ),
+        Err(GateOrDeploy::Deploy(DeployError::Io(e))) => {
+            store_error_problem("persist the module", &e, &p.verb)
+        }
         Err(GateOrDeploy::Deploy(DeployError::Conflict(m))) => {
             problem(StatusCode::CONFLICT, "conflict", m, &p.verb)
         }
@@ -1007,12 +1004,9 @@ fn property_op_inner(
                     format!("module imports forbidden interface '{b}'"),
                     route,
                 ),
-                Some(Err(DeployError::Io(e))) => problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store-error",
-                    format!("could not persist module: {e}"),
-                    route,
-                ),
+                Some(Err(DeployError::Io(e))) => {
+                    store_error_problem("persist the module", &e, route)
+                }
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)
                 }
@@ -1055,10 +1049,10 @@ fn property_op_inner(
             if let Some(r) = deny(&policy, policy::Action::Manage, principal, route) {
                 return r;
             }
-            if state.exec.remove(route) {
-                empty_response(StatusCode::NO_CONTENT)
-            } else {
-                problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route)
+            match state.exec.remove(route) {
+                Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
+                Some(Err(e)) => store_error_problem("remove the verb", &e.to_string(), route),
+                None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
         ("policy", &Method::GET) => {
@@ -1082,12 +1076,7 @@ fn property_op_inner(
             };
             match state.exec.set_policy(route, np, deployed_by.clone()) {
                 Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
-                Some(Err(e)) => problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store-error",
-                    format!("could not update policy: {e}"),
-                    route,
-                ),
+                Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -1129,12 +1118,7 @@ fn property_op_inner(
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)
                 }
-                Some(Err(e)) => problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store-error",
-                    format!("could not update properties: {e}"),
-                    route,
-                ),
+                Some(Err(e)) => store_error_problem("update the properties", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -1218,12 +1202,7 @@ fn property_op_inner(
                     format!("module imports forbidden interface '{b}'"),
                     route,
                 ),
-                Some(Err(DeployError::Io(e))) => problem(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store-error",
-                    format!("could not roll back: {e}"),
-                    route,
-                ),
+                Some(Err(DeployError::Io(e))) => store_error_problem("roll back", &e, route),
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)
                 }
@@ -1270,6 +1249,39 @@ fn property_op_inner(
             &read_verb,
         ),
     }
+}
+
+/// M-1 (review-F2.md): every `DeployError::Io` (a durable-store write
+/// refusal) becomes an HTTP 500 `store-error`, but the network body must
+/// never repeat the refusal's own text — `read_manifest_or_refuse`'s message
+/// (`store.rs`) can carry an absolute data-dir path and an operator
+/// remediation ("restore … from a backup"), both written for the operator
+/// reading a log, not a caller reading a response body; and "refusing to
+/// load" is also the wrong verb for a write. The full detail still reaches
+/// the operator, as one `tracing::error!` line on `TARGET_MGMT` (this
+/// module's own diagnostic target, not `TARGET_STORE` — `route` is the
+/// DEPLOYER's own chosen route, the same "caller-chosen, not guest-authored
+/// output" text `TARGET_MGMT`'s doc comment already carries elsewhere in this
+/// file, rule 8), and the body stays generic, write-worded, and path-free.
+/// `route`/`detail` are escaped the same way that sibling site is (raw
+/// control bytes, ADR-0100 ruling 9's F-1 class) before they reach the log
+/// line. `context` is a short verb phrase ("update the policy", "remove the
+/// verb", …) for that log line only — the caller-facing body is the SAME
+/// fixed string on every call site, so no context text can leak into it by
+/// accident.
+pub(crate) fn store_error_problem(context: &str, detail: &str, route: &str) -> Response {
+    let route_esc = crate::egress::escape_field(route);
+    let detail_esc = crate::egress::escape_for_audit(detail);
+    tracing::error!(
+        target: crate::telemetry::facade::TARGET_MGMT,
+        "the durable store refused to {context} for '{route_esc}': {detail_esc}"
+    );
+    problem(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "store-error",
+        "the durable store refused the write (see server log)".into(),
+        route,
+    )
 }
 
 /// Policy gate: None to proceed, or a ready 401/403 response.
@@ -1515,4 +1527,107 @@ fn history_entry_json(e: &store::DeploymentHistoryEntry) -> serde_json::Value {
         v["codeDeployedAtUnix"] = serde_json::Value::Number(t.into());
     }
     v
+}
+
+#[cfg(test)]
+mod store_error_tests {
+    use super::*;
+    use crate::http_tests::mk_state;
+    use crate::telemetry::test_capture::CaptureLayer;
+    use crate::wasm_exec::WasmtimeExecutor;
+    use axum::http::HeaderMap;
+    use std::fs;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    fn tiny_component() -> Vec<u8> {
+        wat::parse_str("(component)").expect("empty component is valid WAT")
+    }
+
+    fn deploy_opts() -> crate::wasm_exec::DeployOptions {
+        crate::wasm_exec::DeployOptions {
+            kind: crate::wasm_exec::VerbKind::Action,
+            limits: crate::wasm_exec::Limits::default(),
+            allowed_calls: std::collections::HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: false,
+            produces: None,
+            description: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            deployed_by: None,
+        }
+    }
+
+    /// M-1 (review-F2.md), both halves in one test: (a) the HTTP body a
+    /// refused `DELETE :verb/code` returns is generic, write-worded, and
+    /// path-free (no absolute data-dir path, no "restore … from a backup"
+    /// remediation text — the review's own executed-body example showed both
+    /// leaking verbatim); (b) the FULL detail (path, serde error category,
+    /// line/column) still reaches the operator, as one `tracing::error!`
+    /// event on `TARGET_MGMT`/ERROR — so fixing (a) doesn't just delete the
+    /// operator's only signal.
+    #[tokio::test]
+    async fn refused_undeploy_gives_a_generic_body_and_logs_the_full_detail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn crate::store::Store> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.deploy("thing:poke", &tiny_component(), deploy_opts()).expect("deploy");
+        let state =
+            mk_state(Arc::new(exec) as Arc<dyn crate::executors::Executor>, None, Default::default());
+
+        let manifest_path = dir.path().join("deployments.json");
+        fs::write(&manifest_path, "not json at all").expect("corrupt the manifest");
+
+        let layer = CaptureLayer::new();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+
+        let resp = property_op(
+            &state,
+            "thing:poke",
+            "code",
+            &Method::DELETE,
+            &Principal::anonymous(),
+            &HeaderMap::new(),
+            Bytes::new(),
+        );
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let detail = json["detail"].as_str().unwrap_or_default();
+        assert_eq!(
+            detail, "the durable store refused the write (see server log)",
+            "the HTTP body must be the fixed generic message, never the tripwire's own text"
+        );
+        assert!(
+            !detail.contains(&dir.path().display().to_string()),
+            "the HTTP body must never contain the absolute data-dir path"
+        );
+        assert!(
+            !detail.to_lowercase().contains("backup"),
+            "the HTTP body must never contain the operator remediation text"
+        );
+        assert_eq!(json["restact_code"].as_str(), Some("store-error"));
+
+        let events = layer.events();
+        let logged = events
+            .iter()
+            .find(|e| e.target == "restact.mgmt" && e.level == "ERROR")
+            .unwrap_or_else(|| panic!("no restact.mgmt ERROR event captured: {events:?}"));
+        let msg = logged.fields.get("message").cloned().unwrap_or_default();
+        assert!(
+            msg.contains(&dir.path().display().to_string()),
+            "the operator-facing log line must still name the data-dir path: {msg}"
+        );
+        assert!(
+            msg.to_lowercase().contains("backup"),
+            "the operator-facing log line must still carry the remediation text: {msg}"
+        );
+        assert!(msg.contains("thing:poke"), "the log line must name the route: {msg}");
+    }
 }

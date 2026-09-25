@@ -35,8 +35,9 @@ docker run -d -p 8080:8080 \
 ### The volume-ownership gotcha
 
 > A **bind-mounted** data dir (`-v ./data:/data`) must be writable by the image's non-root user
-> (**uid 10001**), or the durable store **silently falls back to in-memory** (you lose persistence
-> without an error). A **named volume** (`-v restact-data:/data`, as above) inherits the right
+> (**uid 10001**), or the container **refuses to boot** (a `fatal:` line naming `RESTACT_DATA_DIR`,
+> then exit — ADR-0100's F-2 amendment, 2026-09-24; it no longer silently falls back to in-memory). A
+> **named volume** (`-v restact-data:/data`, as above) inherits the right
 > ownership automatically — prefer it.
 
 ## PostgreSQL active-active

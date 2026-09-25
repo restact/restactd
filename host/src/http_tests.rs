@@ -190,6 +190,23 @@ pub(crate) fn with_egress(
     Arc::new(st)
 }
 
+/// The same state with a custom registrations backend, swapped in for
+/// `mk_state`'s default in-memory `RegState` — schedule/subscription
+/// persistence-refusal pins (R3-I1, review-F2.md round 3) need a REAL
+/// `FsStore` under `regs.store` so `registrations.json` can be externally
+/// corrupted. Call BEFORE any router/request holds a second `Arc` reference
+/// — the `with_secrets`/`with_egress` idiom above. `pub(crate)` so
+/// `registrations`'s own unit tests can use it (mirrors `mk_state`'s own
+/// visibility rationale).
+pub(crate) fn with_regs(
+    state: Arc<AppState>,
+    regs: Arc<crate::registrations::RegState>,
+) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.regs = regs;
+    Arc::new(st)
+}
+
 /// A fresh ephemeral state with mediated egress configured on BOTH halves a
 /// real caller can observe: the `AppState`-level `egress` field (discovery's
 /// `mediated-egress`/`llm-connector` tokens, `RouteContext::mediated_call`)

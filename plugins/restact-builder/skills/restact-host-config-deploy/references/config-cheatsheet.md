@@ -9,7 +9,7 @@ same set.
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. `0.0.0.0:8080` to expose — **only with auth on**. |
-| `RESTACT_DATA_DIR` | *(unset)* | Durable content-addressed FsStore at this path. Absent → in-memory, ephemeral (lost on restart). |
+| `RESTACT_DATA_DIR` | *(unset)* | Durable content-addressed FsStore at this path. Absent → in-memory, ephemeral (lost on restart). Set but unopenable/corrupt (unwritable dir, or a corrupt manifest) → **fatal boot refusal, exit 1** — never a silent fallback. |
 | `RESTACT_DATABASE_URL` | *(unset)* | PostgreSQL active-active backend. Precedence over `RESTACT_DATA_DIR`. Needs `--features postgres` (else warns + falls back). Bad URL is fatal. |
 | `RESTACT_OPENAPI_SPEC` | *(unset)* | Path to an operator-authored OpenAPI 3.1 base document (ADR-0055) that `GET /openapi.json` merges with the live generated parts — `x-restact` + each verb's descriptor always stay live, the base is the only source of data-plane documentation. `.yaml`/`.yml` parses as YAML, else JSON. Bad file is fatal. |
 | `RESTACT_SITE_DIR` | `site` | Static site + playground directory. |

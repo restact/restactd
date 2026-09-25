@@ -442,10 +442,34 @@ impl WasmtimeExecutor {
                 }
                 // Authorized: a verb bound to a concrete object has that object AS its
                 // definition path, so the only shared-state key to prune is `@shared/<object>`.
+                // I-1 (review-F2.md): the store write happens FIRST and its error
+                // propagates (500 `store-error`, matching the deploy-management
+                // plane's own `DeployError::Io` handling) — the registry entry
+                // and the peer notify are only touched after the store accepts,
+                // same ordering `wasm_exec/manage.rs::remove` now uses, and for
+                // the same reason: a refused delete must never desync the
+                // in-memory cache from disk.
                 for route in &routes {
                     let (op, v) = split_route(route);
-                    if self.ctx.registry.remove_exact(op, v) {
-                        let _ = self.ctx.store.delete_deployment(route);
+                    if self.ctx.registry.exists_exact_uploaded(op, v) {
+                        self.ctx.store.delete_deployment(route).map_err(|e| {
+                            // `route` is the DEPLOYER's own chosen route (not
+                            // guest-code output), same category as this file's
+                            // sibling `query_objects_capped` `store_error`
+                            // diagnostic just below — `{route:?}` (Debug)
+                            // quotes/escapes it the same way `{prefix:?}` does
+                            // there.
+                            tracing::error!(
+                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                                "object-delete cascade: store refused to remove verb {route:?}: {e}"
+                            );
+                            InvokeError::Refused {
+                                code: "store-error".into(),
+                                detail: "the durable store refused the write (see server log)"
+                                    .into(),
+                            }
+                        })?;
+                        self.ctx.registry.remove_exact(op, v);
                         // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
                         self.ctx.coordinator.notify_registry_change(route);
                     }
@@ -2996,7 +3020,7 @@ mod tests {
         );
 
         // A removes it; B still resolves the stale entry until it reloads.
-        assert!(node_a.remove("widgets/{id}:poke"));
+        assert!(matches!(node_a.remove("widgets/{id}:poke"), Some(Ok(()))));
         assert!(node_b.resolve_kind("widgets/7:poke").is_some(), "B still stale before reload");
         node_b.reload_route("widgets/{id}:poke");
         assert!(
@@ -4914,5 +4938,104 @@ mod tests {
             "every restact.policy span on a SUCCESSFUL delete must be an allow decision; \
              got {policies:?}"
         );
+    }
+
+    // ---- R2-I1 (review-F2.md round 2): the object-delete cascade's store-first
+    // ordering, unpinned in fix round 3 (a whole-block revert to
+    // registry-first-then-`let _ =` left 1068/1068 passing). Mirrors
+    // `wasm_exec::manage::remove_tests`'s pin exactly, one level up: a coupled
+    // (cascade=true) object delete whose store write is refused must (a) return
+    // `Err(InvokeError::Refused{code:"store-error",..})`, (b) leave the bound verb
+    // still served, and (c) leave the manifest byte-unchanged — the cascade's
+    // `store.delete_deployment` call must run BEFORE `registry.remove_exact`.
+
+    /// A minimal, importless wasm COMPONENT built from WAT at test time — same
+    /// technique as `wasm_exec::manage::remove_tests::tiny_component`, avoiding
+    /// the unbuilt `demo.wasm` fixture this cluster's other cascade tests need.
+    fn r2i1_tiny_component() -> Vec<u8> {
+        wat::parse_str("(component)").expect("empty component is valid WAT")
+    }
+
+    fn r2i1_opts() -> crate::wasm_exec::DeployOptions {
+        crate::wasm_exec::DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            // Owned by "thing-owner" (not "anonymous") so the cascade's own
+            // fail-closed pre-check (`dv.policy.allows(Action::Write, principal)`)
+            // admits the SAME principal that owns and deletes the object below —
+            // a real end-to-end coupled-mode delete, not just the store-first
+            // ordering in isolation.
+            policy: Policy::default_for("thing-owner"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: false,
+            produces: None,
+            description: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            deployed_by: None,
+        }
+    }
+
+    fn thing_owner() -> Principal {
+        Principal {
+            subject: Some("thing-owner".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn object_delete_cascade_refused_by_a_corrupt_manifest_errors_and_leaves_the_verb_served_and_the_file_untouched(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VerbStore> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        // A verb bound exactly to "thing" (coupled/auto-create shape), owned by
+        // the same principal that will own and delete the object.
+        exec.deploy("thing:poke", &r2i1_tiny_component(), r2i1_opts())
+            .expect("deploy the bound verb");
+        // Auto-create's own object materialization step, done directly here (this
+        // level bypasses the HTTP object-binding gate, same as
+        // `manage::remove_tests`): a first PUT by thing_owner auto-assigns
+        // `$owner` to her (no `$owner` supplied — an explicit one on a CREATE
+        // is treated as a transfer attempt and refused, owner-only), so the
+        // delete-gate and the cascade's write-authority check both admit her.
+        let mut attrs = BTreeMap::new();
+        attrs.insert("body".to_string(), "hi".to_string());
+        exec.object_put("thing", &thing_owner(), attrs, None)
+            .expect("materialize the auto-created object");
+        assert!(
+            exec.resolve_kind("thing:poke").is_some(),
+            "sanity: the bound verb is served pre-refusal"
+        );
+
+        let manifest_path = dir.path().join("deployments.json");
+        let before = std::fs::read(&manifest_path).expect("read manifest before corruption");
+        std::fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
+
+        let result = exec.object_delete("thing", &thing_owner(), true, None);
+        match &result {
+            Err(InvokeError::Refused { code, .. }) => {
+                assert_eq!(code, "store-error", "wrong refusal code: {result:?}");
+            }
+            other => panic!(
+                "a refused cascade delete must return Err(InvokeError::Refused{{code:\"store-error\",..}}), got {other:?}"
+            ),
+        }
+        assert!(
+            exec.resolve_kind("thing:poke").is_some(),
+            "the bound verb must still be served after a refused cascade delete — the registry \
+             entry must survive a store refusal, never desync from disk"
+        );
+        let after = std::fs::read(&manifest_path).expect("read manifest after refused cascade delete");
+        assert_eq!(
+            after, b"not json at all",
+            "a refused cascade delete must never touch the (corrupted) manifest file"
+        );
+        assert_ne!(before, after);
     }
 }

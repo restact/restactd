@@ -197,7 +197,14 @@ fn restact_status(code: &str) -> StatusCode {
         // bound.
         "budget-exhausted" => StatusCode::TOO_MANY_REQUESTS,           // 429
         // A broken runner/frame is a host fault, not a client error (ADR-0024).
-        "script-runtime" | "script-frame" | "trap" => StatusCode::INTERNAL_SERVER_ERROR, // 500
+        // `store-error` (I-1, review-F2.md): a durable-store write refusal —
+        // the same code/status the deploy-management plane's own
+        // `DeployError::Io` handling uses (`management.rs`'s
+        // `store_error_problem`), reached here via `InvokeError::Refused` on
+        // the object-data plane's cascade delete (`wasm_exec/data.rs`).
+        "script-runtime" | "script-frame" | "trap" | "store-error" => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } // 500
         _ => StatusCode::UNPROCESSABLE_ENTITY,                         // 400/422 invalid-input (incl. script-error)
     }
 }

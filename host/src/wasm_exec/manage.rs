@@ -316,17 +316,27 @@ impl WasmtimeExecutor {
         }
     }
 
-    /// Remove a verb (its `code` property → the verb on that object). Returns
-    /// true if it existed.
-    pub fn remove(&self, route: &str) -> bool {
+    /// Remove a verb (its `code` property → the verb on that object).
+    /// `None` if it didn't exist; `Some(Ok(()))` on success; `Some(Err(_))` if
+    /// the durable store refused the write (I-1, review-F2.md) — the same
+    /// `Option<Result<(), DeployError>>` house shape `set_policy`/
+    /// `set_properties`/`rollback` already use. The store write happens
+    /// FIRST and its error propagates; the registry entry (and the peer
+    /// notify) is only touched after the store accepts, so a refused delete
+    /// never desyncs the in-memory cache from disk — the verb stays served,
+    /// exactly as it was before the refused call.
+    pub fn remove(&self, route: &str) -> Option<Result<(), DeployError>> {
         let (op, v) = split_route(route);
-        let removed = self.ctx.registry.remove_exact(op, v);
-        if removed {
-            let _ = self.store.delete_deployment(route);
-            // Tell peer nodes to drop this route too (ADR-0050); no-op single-node.
-            self.ctx.coordinator.notify_registry_change(route);
+        if !self.ctx.registry.exists_exact_uploaded(op, v) {
+            return None;
         }
-        removed
+        if let Err(e) = self.store.delete_deployment(route) {
+            return Some(Err(DeployError::Io(e.to_string())));
+        }
+        self.ctx.registry.remove_exact(op, v);
+        // Tell peer nodes to drop this route too (ADR-0050); no-op single-node.
+        self.ctx.coordinator.notify_registry_change(route);
+        Some(Ok(()))
     }
 
     /// Read a verb's declared data properties (the `props` property).
@@ -454,5 +464,105 @@ impl WasmtimeExecutor {
     #[cfg(test)]
     pub(crate) fn egress_usage_for_test(&self, principal: &str) -> (u64, u64, u64) {
         self.ctx.quotas.egress_usage(principal)
+    }
+}
+
+#[cfg(test)]
+mod remove_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::fs;
+
+    /// A minimal, importless wasm COMPONENT built from WAT at test time (the
+    /// same technique `deploy.rs::component_importing`/
+    /// `store.rs::fsstore_checkpoint_copies_durable_state`'s sibling tests
+    /// use) — valid enough to deploy, needs no build step, and avoids the
+    /// unbuilt `demo.wasm`/`word_count.wasm` fixtures entirely.
+    fn tiny_component() -> Vec<u8> {
+        wat::parse_str("(component)").expect("empty component is valid WAT")
+    }
+
+    fn opts() -> DeployOptions {
+        DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: false,
+            produces: None,
+            description: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            deployed_by: None,
+        }
+    }
+
+    /// I-1 (review-F2.md): a refused `remove()` must (a) return an error
+    /// rather than the old bare `false`/`true`, (b) leave the verb still
+    /// served (the registry entry survives — a caller's next invocation of
+    /// the route still resolves), and (c) leave `deployments.json`
+    /// byte-for-byte unchanged on disk — the store write happens FIRST, so
+    /// the registry is never touched when it refuses.
+    #[test]
+    fn remove_refused_by_a_corrupt_manifest_errors_and_leaves_the_verb_served_and_the_file_untouched(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VerbStore> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.deploy("thing:poke", &tiny_component(), opts()).expect("deploy");
+        assert!(exec.resolve_kind("thing:poke").is_some(), "sanity: verb is served pre-refusal");
+
+        let manifest_path = dir.path().join("deployments.json");
+        let before = fs::read(&manifest_path).expect("read manifest before corruption");
+        // Externally corrupt the manifest under the live store handle — the
+        // same technique `store.rs`'s `corrupt_manifest_bytes`-based pins use.
+        fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
+
+        let result = exec.remove("thing:poke");
+        assert!(
+            matches!(result, Some(Err(DeployError::Io(_)))),
+            "a refused remove() must return Some(Err(DeployError::Io(_))), got {result:?}"
+        );
+        assert!(
+            exec.resolve_kind("thing:poke").is_some(),
+            "the verb must still be served after a refused remove() — the registry entry must \
+             survive a store refusal, never desync from disk"
+        );
+        let after = fs::read(&manifest_path).expect("read manifest after refused remove");
+        assert_eq!(
+            after,
+            b"not json at all",
+            "a refused remove() must never touch the (corrupted) manifest file"
+        );
+        // Not the corruption bytes captured for its own sake — just documents
+        // that `before` (the pre-corruption, valid manifest) is distinct from
+        // what's on disk now, so the byte-unchanged assertion above is
+        // actually exercising the corrupted state, not a no-op comparison.
+        assert_ne!(before, after);
+    }
+
+    /// I-1's sibling: removing a route that was never deployed reports
+    /// not-found (`None`), same as before this fix — no store write is even
+    /// attempted (the existence check runs first), so this must succeed even
+    /// against a corrupt manifest.
+    #[test]
+    fn remove_of_an_undeployed_route_is_none_even_against_a_corrupt_manifest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VerbStore> =
+            Arc::new(crate::store::FsStore::open(dir.path()).expect("open FsStore"));
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let manifest_path = dir.path().join("deployments.json");
+        fs::write(&manifest_path, b"not json at all").expect("corrupt the manifest");
+
+        assert!(
+            exec.remove("nope:nope").is_none(),
+            "removing a never-deployed route must report not-found without ever touching the \
+             (already corrupt) store"
+        );
     }
 }

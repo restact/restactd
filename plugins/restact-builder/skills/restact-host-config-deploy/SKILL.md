@@ -72,7 +72,8 @@ RESTACT_JWT_SECRET="$SECRET" RESTACT_ISOLATION=process \
 
 Full table with defaults + effects in `references/config-cheatsheet.md`. The essentials:
 
-- **Storage:** `RESTACT_DATA_DIR` (durable FsStore; absent → in-memory, lost on restart) ·
+- **Storage:** `RESTACT_DATA_DIR` (durable FsStore; absent → in-memory, lost on restart; set but
+  unopenable/corrupt → fatal boot refusal, exit 1) ·
   `RESTACT_DATABASE_URL` (PostgreSQL, takes precedence, needs `--features postgres`).
 - **Auth (ordered chain):** trusted header → OIDC/JWKS → HS256 (`RESTACT_JWT_SECRET`) → anonymous.
 - **Isolation:** `RESTACT_ISOLATION=process` (per-request worker; needs a durable backend).
