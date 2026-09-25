@@ -1,9 +1,10 @@
-//! ADR-0100 — the `tracing` foundation. Stage B (this increment, B.4) is
-//! **OTel-free**: it installs the process's one `tracing` subscriber (an
-//! `EnvFilter` plus a hand-written stderr layer) and prints the one boot
-//! line, but builds no exporter under any input — there is nothing to
-//! build yet. Stage C adds the `otel` Cargo feature and the exporter body
-//! behind the presence check this stage already establishes (D2/D9).
+//! ADR-0100 — the `tracing` foundation and the OTLP exporter. It installs
+//! the process's one `tracing` subscriber (an `EnvFilter` plus a
+//! hand-written stderr layer) and prints the one boot line. On a build with
+//! the `otel` Cargo feature (stage C, C.7a) it also builds the OTLP trace
+//! and meter providers and the trace layer — only when D2's presence check
+//! admits an exporter (an endpoint set, not `OTEL_SDK_DISABLED`, not a
+//! `RESTACT_WORKER` child); a build without `otel` never exports.
 //!
 //! This is, and will remain, **the ONE module that ever knows OpenTelemetry
 //! exists** (D1). No other file in this crate may spell an `OTEL_`-prefixed
@@ -169,9 +170,10 @@ pub enum LogFormat {
     /// even inside an entered span carrying its own fields (D3, RA6).
     Text,
     /// `RESTACT_LOG_FORMAT=json`: one JSON object per line carrying `ts`,
-    /// `level`, `target`, `trace_id`, `span_id` (empty strings in stage B —
-    /// there is no OTel context to carry them) and the event's own fields,
-    /// `message` included.
+    /// `level`, `target`, `trace_id`, `span_id` (`trace_id` is the current
+    /// span's exported OTel trace id on an exporting `otel` host, else
+    /// empty; `span_id` is the current `tracing` span's id, else empty) and
+    /// the event's own fields, `message` included.
     Json,
 }
 
@@ -194,8 +196,9 @@ pub struct TelemetryConfig {
     pub format: LogFormat,
     /// Set when `OTEL_EXPORTER_OTLP_ENDPOINT` OR any per-signal
     /// `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT` is a non-empty
-    /// value. Stage B never builds an exporter regardless (D2) — this is
-    /// only the boot line's "an endpoint is configured" cell selector.
+    /// value. With the `otel` feature it is one of D2's three admission
+    /// conditions; without it, only the boot line's "an endpoint is
+    /// configured" cell selector.
     pub endpoint: Option<String>,
     /// `OTEL_SDK_DISABLED=true` — wins over `endpoint` unconditionally (D2).
     pub sdk_disabled: bool,
@@ -305,17 +308,22 @@ impl TelemetryConfig {
 /// (an idempotent second call, a worker, a build without the `otel`
 /// feature, no endpoint) owns nothing and its `Drop` is a no-op.
 ///
-/// **Hold it until the process is done serving.** Dropping it flushes and
-/// shuts the providers down, bounded at 2 s (ADR-0100 ruling 7), on
-/// dedicated threads — never on a tokio thread, where a shutdown can
-/// deadlock (D1, plan F6). [`crate::run`] holds its own guard across both
-/// the server branch (dropped after `rt.block_on(serve(..))` returns) and
-/// the `RESTACT_WORKER` branch (dropped after the worker returns, so a
-/// worker that ever built an exporter would flush it — which is what lets
-/// D2's worker pin catch a regression). An embedder that calls [`init`]
-/// before [`crate::run`] owns the providing guard itself and must keep it
-/// alive past `run` returning.
+/// **Hold it until the process is done serving** — dropping it ends export.
+/// Dropping it flushes and shuts the providers down, capped at 2 s
+/// (ADR-0100 ruling 7). WHERE it is dropped is not load-bearing: the
+/// shutdown runs on its own plain threads and the dropping thread only
+/// waits on a 2 s `recv_timeout`, and every export already runs on the
+/// SDK's own threads (no tokio feature of the otlp/sdk crates is compiled
+/// in), so nothing it does needs the host's runtime — dropping it inside
+/// `rt.block_on(..)` would be equivalent (plan F6's deadlock is unreachable
+/// by construction; review-C7a §1). [`crate::run`] drops its guard after
+/// `block_on` returns anyway, and after `run_worker` returns on the worker
+/// branch — so a worker that ever built an exporter would flush it, which
+/// is what lets D2's worker pin catch a regression. An embedder that calls
+/// [`init`] before [`crate::run`] owns the providing guard itself and must
+/// keep it alive past `run` returning.
 #[derive(Debug)]
+#[must_use = "dropping the TelemetryGuard shuts OTLP export down; hold it until the process is done"]
 pub struct TelemetryGuard {
     // Read only by `Drop`'s `otel` branch; a build without `otel` carries an
     // empty `Installed` and never reads it.
@@ -369,6 +377,9 @@ pub enum TelemetryError {
     /// ADR-0100 C.7a: an endpoint variable carries URL userinfo
     /// (`user[:password]@`). Carries the variable's NAME — never its value.
     EndpointUserinfo(&'static str),
+    /// ADR-0100 C.7a (review M-2): an endpoint variable carries a query
+    /// string or fragment. Carries the variable's NAME — never its value.
+    EndpointQuery(&'static str),
     /// ADR-0100 C.7a: the OTLP exporter for `signal` could not be built from
     /// the endpoint in `var`. The SDK's own error text is deliberately NOT
     /// carried: it quotes the endpoint value back.
@@ -395,6 +406,11 @@ impl std::fmt::Display for TelemetryError {
                 f,
                 "{var} carries URL userinfo (user[:password]@); credentials never ride in the \
                  OTLP endpoint — put them on the collector"
+            ),
+            TelemetryError::EndpointQuery(var) => write!(
+                f,
+                "{var} carries a query string or fragment (`?`/`#`); an OTLP endpoint is a plain \
+                 URL — credentials belong on the collector"
             ),
             TelemetryError::Exporter { signal, var } => write!(
                 f,
@@ -529,17 +545,12 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
 /// host run with `RESTACT_LOG=debug` would have hung it straight off stage
 /// C's future exporter. This filter closes that gap at the SOURCE (the
 /// target, not the level) rather than relying on an operator never raising
-/// `RESTACT_LOG`. Stage C's OTel layer will wrap this SAME filter
-/// (`.with_filter(export_filter())`) instead of inventing its own allowlist;
-/// today it is exercised only by `spans_tests.rs`'s `install_capture()`,
-/// which is why a third-party target unexpectedly showing up in a captured
-/// test would mean this allowlist — not a test assertion — is stale.
-/// `#[cfg_attr(not(test), allow(dead_code))]` (narrowed from a blanket
-/// `#[allow(dead_code)]`): not dead scaffolding
-/// to trim — a non-test build has no caller yet because stage C's exporter
-/// layer (the production wiring this doc comment describes) doesn't exist
-/// until stage C; the same reasoning as `lib.rs`'s `mod spans_tests` allow,
-/// immediately below this fn's only current caller.
+/// `RESTACT_LOG`. The `otel` trace layer (`otlp::trace_layer`) wraps this
+/// SAME filter rather than inventing its own allowlist, and
+/// `spans_tests.rs`'s `install_capture()` exercises it in tests, so a
+/// third-party target showing up in a captured test means this allowlist —
+/// not a test assertion — is stale. The `allow(dead_code)` applies only to
+/// a non-test build WITHOUT `otel`, which has no caller.
 #[cfg_attr(not(any(test, feature = "otel")), allow(dead_code))]
 pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
     const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
@@ -702,8 +713,18 @@ mod otlp {
                 }
             }
             for var in [ENDPOINT, TRACES_ENDPOINT, METRICS_ENDPOINT, LOGS_ENDPOINT] {
-                if super::env_nonempty(var).is_some_and(|v| has_userinfo(&v)) {
+                let Some(v) = super::env_nonempty(var) else {
+                    continue;
+                };
+                if has_userinfo(&v) {
                     return Err(TelemetryError::EndpointUserinfo(var));
+                }
+                // C.7a review M-2 (orchestrator ruling): a query string or
+                // fragment can carry a token too, `redact_url` would not strip
+                // it, and F4's path append would land after it — refused
+                // like userinfo, naming the variable only.
+                if v.contains(['?', '#']) {
+                    return Err(TelemetryError::EndpointQuery(var));
                 }
             }
 
@@ -727,7 +748,6 @@ mod otlp {
                         .with_sampler(Sampler::AlwaysOn)
                         .with_resource(resource.clone())
                         .build();
-                    opentelemetry::global::set_tracer_provider(provider.clone());
                     Some(provider)
                 }
                 None => None,
@@ -840,12 +860,13 @@ mod otlp {
     }
 
     /// D3's `export=` term: a bounded, non-fatal `force_flush` right after
-    /// the providers are built. Honest limit: at boot the span queue is
-    /// normally EMPTY, and the batch processor exports nothing for an empty
-    /// queue — so `export=ok` means "the flush returned no error within the
-    /// bound", not "the collector was reached". A reachability probe (D3's
-    /// test (iv)) is later work. `<class>` is a closed enum, never an error
-    /// string: `timeout` or `error`.
+    /// the providers are built. Honest limit: it runs BEFORE the trace layer
+    /// is installed, so the span queue is ALWAYS empty and the batch
+    /// processor exports nothing — in C.7a `export=` is therefore always
+    /// `ok` and says nothing about whether the collector is reachable;
+    /// `failed(…)` is effectively unreachable until a real reachability
+    /// probe (D3's test (iv), C.10). `<class>` is a closed enum, never an
+    /// error string: `timeout` or `error`.
     fn boot_flush(provider: Option<&SdkTracerProvider>) -> &'static str {
         let Some(p) = provider.cloned() else {
             return "ok";

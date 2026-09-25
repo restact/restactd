@@ -1,6 +1,7 @@
 //! ADR-0100 C.7a pin 7 — shutdown: a real `TelemetryGuard` flushes and
-//! shuts the providers down AFTER `rt.block_on(serve(..))` returns (plan F6:
-//! a shutdown on a tokio thread can deadlock), bounded at 2 s (ruling 7).
+//! shuts the providers down on SIGTERM, bounded at 2 s (ruling 7). (`run()`
+//! drops it after `rt.block_on(serve(..))` returns; that placement is not
+//! load-bearing — see "What this file guards" below.)
 //!
 //! Two process-level tests, each driven by a real `kill -TERM <pid>`:
 //! - (a) a live collector: spans ended just before SIGTERM, still sitting in
@@ -25,8 +26,13 @@
 //! RED before C.7a: no exporter exists, so (a) never sees a span and (b)'s
 //! control never sees a request.
 //!
-//! Mutation this file must catch: shut down inside `block_on` → RED (a
-//! deadlock or an unbounded wait shows as an exit past the bound / never).
+//! What this file guards is the 2 s CAP, not the shutdown's placement. The
+//! mutation "shut down inside `block_on`" SURVIVED (C.7a implementer run and
+//! review-C7a §1) and is an EQUIVALENT mutant: export runs on the SDK's own
+//! threads (no tokio feature of the otlp/sdk crates is compiled in) and the
+//! shutdown is thread-isolated behind a 2 s `recv_timeout`, so running it
+//! inside `block_on` behaves identically. A shutdown that waited out the
+//! exporter's 10 s timeout, or never returned, is what reddens (b).
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

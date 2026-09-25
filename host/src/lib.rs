@@ -944,11 +944,16 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     //
     // The returned guard is HELD across both branches below (ADR-0100 C.7a):
     // when this call built the OTLP providers, dropping the guard flushes and
-    // shuts them down, bounded at 2 s. It must drop on a plain thread AFTER
-    // `rt.block_on(serve(..))` returns — never inside it (plan F6: a shutdown
-    // on a tokio thread can deadlock) — and after `run_worker` returns too, so
-    // a worker that ever built an exporter (D2 forbids it) would flush it and
-    // be caught by D2's worker pin instead of hiding the export.
+    // shuts them down, capped at 2 s. It is dropped after
+    // `rt.block_on(serve(..))` returns, but that placement is belt and braces,
+    // not load-bearing: export runs on the SDK's own threads (no tokio feature
+    // of the otlp/sdk crates is compiled in) and the shutdown itself runs on
+    // its own threads behind a 2 s `recv_timeout`, so dropping it inside
+    // `block_on` would be equivalent (plan F6's deadlock is unreachable by
+    // construction). What IS load-bearing is dropping it after `run_worker`
+    // returns: a worker that ever built an exporter (D2 forbids it) then
+    // flushes it and is caught by D2's worker pin instead of hiding the
+    // export.
     let telemetry_guard =
         match crate::telemetry::init(crate::telemetry::TelemetryConfig::from_env()) {
             Ok(guard) => guard,
@@ -969,7 +974,7 @@ pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
     // the async server body.
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(serve(builder));
-    // F6: `block_on` has returned — this is the main thread, outside the runtime.
+    // Outside the runtime by choice, not necessity (see the guard comment above).
     drop(telemetry_guard);
     result
 }

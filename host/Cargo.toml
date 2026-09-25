@@ -264,8 +264,3 @@ rcgen = { version = "0.14.7", default-features = false, features = ["pem", "ring
 # The TLS listener that fixture serves from: the SAME rustls major already in
 # the tree (ureq's), so the test origin and the host speak one implementation.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-# ADR-0100 stage C (C.7a): the SDK's in-memory exporters (plan F5), for the
-# in-crate unit tests the implementer adds behind `#[cfg(feature = "otel")]`.
-# A dev-dependency only: `cargo tree -e normal` (what the supply-chain pin
-# reads) never sees it, and no production build links it.
-opentelemetry_sdk = { version = "0.33", features = ["testing"] }
