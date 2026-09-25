@@ -1216,6 +1216,20 @@ stored/deployment content verbatim.
   **fixed and position-free** — `serde_json::from_value` parses an already-decoded `Value`, which
   carries no line/column to name. `Category::Syntax`/`Category::Eof` are unaffected throughout and
   keep serde's own text, since that text never quotes the input.
+- **F-2 amendment (2026-09-24, review-F2.md M-4).** Code and docs landed the same day as F-2/m-1
+  above cited "ADR-0100 ruling F-2" for a DIFFERENT change this ADR never actually recorded: an
+  orchestrator ruling (not F-2/m-1's stored-content-echo fix) that a present-but-unparseable
+  `deployments.json`/`registrations.json`/`format.json` under `RESTACT_DATA_DIR` is refused rather
+  than silently treated as empty (`store.rs`'s `read_manifest_or_refuse`, shared by `FsStore::open`
+  and the read-before-write tripwire in `put_deployment`/`delete_deployment`/`put_registration`/
+  `delete_registration`), and that `FsStore::open` failing for ANY reason (unwritable dir, corrupt
+  `format.json`, or either corrupt manifest) is a FATAL boot refusal — `RESTACT_DATA_DIR` asks for
+  durability, so a silent (or warned) fallback to an ephemeral `MemStore` would lose every write at
+  the next restart. This amendment gives that ruling the citable anchor **"F-2 amendment"** it was
+  missing; every in-tree comment/doc that said "ADR-0100 ruling F-2" for this change means THIS
+  bullet, never F-2/m-1's unrelated stored-content-echo ruling above. Depth: `host/src/lib.rs`'s
+  `open_backends` (the fatal pair), `host/src/store.rs`'s `read_manifest_or_refuse` and its four
+  call sites, `host/tests/adr0100_b6_c6_lib_boot.rs`'s `b6c6_data_dir_*` pins.
 - **P-4 (OpenBao error bodies).** An OpenBao HTTP error response's body (JSON or plain text) is
   OpenBao/policy-engine-controlled content this host has no business echoing to an arbitrary
   invoker or to stderr; `map_ureq_err` now reports only the status code plus a short fixed class

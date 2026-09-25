@@ -138,7 +138,7 @@ stop_host
 printf '%s' '{"format":"something-else/9"}' > "$DATA/format.json"
 env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:8085 ./target/debug/restact-host >"$LOG" 2>&1 &
 FOREIGN=$!; sleep 1
-# ADR-0100 ruling F-2 (2026-09-24): open_backends no longer falls back to an
+# ADR-0100's F-2 amendment (2026-09-24): open_backends no longer falls back to an
 # ephemeral MemStore on ANY FsStore::open failure (including this foreign
 # format.json stamp) — it is now a fatal boot refusal (std::process::exit(1)),
 # matching a bad RESTACT_DATABASE_URL. The old "still alive, warned" branch is
