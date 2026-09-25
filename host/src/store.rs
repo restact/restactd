@@ -1354,26 +1354,6 @@ impl FsStore {
         let manifest_path = root.join("deployments.json");
         let objects_path = root.join("objects.json");
         let regs_path = root.join("registrations.json");
-        // M-2 (review-F2.md): validate BOTH manifests BEFORE any side effect —
-        // a refused corrupt manifest must never leave `blobs/`, `state/` or a
-        // freshly-written `format.json` behind first. The refusal's own
-        // remediation text ("restore <kind> from a backup, or move the file
-        // aside to start with no <kind>") is written for an operator looking
-        // at the dir exactly as `FsStore::open` first found it — creating
-        // those side effects before the refusal would falsify that premise. A
-        // missing manifest file is unchanged by this move: still "no records".
-        let manifest: HashMap<String, DeploymentRecord> =
-            read_manifest_or_refuse::<DeploymentRecord>(&manifest_path, "deployments")?
-                .into_iter()
-                .map(|r| (r.route.clone(), r))
-                .collect();
-        let regs: HashMap<String, RegistrationRecord> =
-            read_manifest_or_refuse::<RegistrationRecord>(&regs_path, "registrations")?
-                .into_iter()
-                .map(|r| (r.id.clone(), r))
-                .collect();
-        fs::create_dir_all(&blobs_dir)?;
-        fs::create_dir_all(&state_dir)?;
         // Self-identifying store (ADR-0048): a `format.json` stamp names the
         // layout this root holds, so a future host (or a different system) can
         // tell what it is looking at instead of guessing — the LambdaMOO
@@ -1381,6 +1361,19 @@ impl FsStore {
         // refused outright (fail-closed); a missing stamp on a root that already
         // holds data is ADOPTED (refusing would brick every pre-stamp
         // deployment) and stamped going forward.
+        //
+        // R2-M2 (review-F2.md round 2): when a stamp is ALREADY present, this
+        // half of the check is read-only (parse + compare, no write), so it
+        // runs FIRST — before the two manifest tripwires below. Run after
+        // them, a foreign-format root with a coincidentally-unparseable
+        // manifest would surface the manifest refusal's remediation ("restore
+        // deployments from a backup, or move the file aside") for a directory
+        // that was never restact's to begin with; ADR-0048's own text ("this
+        // host reads restact-fsstore/1") is the one an operator actually
+        // needs there. Adopting a MISSING stamp IS a write, so that half stays
+        // below, alongside the other post-tripwire side effects (`create_dir_all`
+        // and the stamp write itself) — this half alone must never run before
+        // the manifests are known-good.
         const STORE_FORMAT: &str = "restact-fsstore/1";
         let stamp = root.join("format.json");
         if stamp.is_file() {
@@ -1401,7 +1394,28 @@ impl FsStore {
                     ),
                 ));
             }
-        } else {
+        }
+        // M-2 (review-F2.md): validate BOTH manifests BEFORE any side effect —
+        // a refused corrupt manifest must never leave `blobs/`, `state/` or a
+        // freshly-written `format.json` behind first. The refusal's own
+        // remediation text ("restore <kind> from a backup, or move the file
+        // aside to start with no <kind>") is written for an operator looking
+        // at the dir exactly as `FsStore::open` first found it — creating
+        // those side effects before the refusal would falsify that premise. A
+        // missing manifest file is unchanged by this move: still "no records".
+        let manifest: HashMap<String, DeploymentRecord> =
+            read_manifest_or_refuse::<DeploymentRecord>(&manifest_path, "deployments")?
+                .into_iter()
+                .map(|r| (r.route.clone(), r))
+                .collect();
+        let regs: HashMap<String, RegistrationRecord> =
+            read_manifest_or_refuse::<RegistrationRecord>(&regs_path, "registrations")?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
+        fs::create_dir_all(&blobs_dir)?;
+        fs::create_dir_all(&state_dir)?;
+        if !stamp.is_file() {
             if manifest_path.is_file() || objects_path.is_file() {
                 tracing::info!(
                     target: crate::telemetry::facade::TARGET_STORE,
@@ -3601,6 +3615,45 @@ mod tests {
         // An unparseable stamp is equally foreign (fail-closed).
         fs::write(dir.path().join("format.json"), "not json").unwrap();
         assert!(FsStore::open(dir.path()).is_err());
+    }
+
+    /// R2-M2 (review-F2.md round 2): the read-only foreign-format check must run
+    /// BEFORE the manifest tripwires, so a dir that carries BOTH a foreign
+    /// `format.json` AND a corrupt `deployments.json` gets ADR-0048's own
+    /// refusal and wording ("declares format … this host reads
+    /// restact-fsstore/1") — not the manifest tripwire's, whose remediation
+    /// ("restore deployments from a backup, or move the file aside") makes no
+    /// sense for a store this host never owned. Side-effect-free either way:
+    /// the dir listing must be unchanged (M-2's own guarantee still holds).
+    #[test]
+    fn fsstore_open_a_foreign_stamp_plus_a_corrupt_manifest_gives_the_foreign_format_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("format.json"), r#"{"format":"someone-else/3"}"#).unwrap();
+        fs::write(dir.path().join("deployments.json"), corrupt_manifest_bytes()).unwrap();
+        let before: std::collections::BTreeSet<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+
+        let err = match FsStore::open(dir.path()) {
+            Err(e) => e,
+            Ok(_) => panic!("must refuse a foreign-format root even with a corrupt manifest"),
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("declares format") && msg.contains("restact-fsstore/1"),
+            "expected ADR-0048's foreign-format wording, got: {msg}"
+        );
+        assert!(
+            !msg.contains("deployments manifest") && !msg.contains("restore deployments"),
+            "the manifest tripwire's own remediation must not leak through for a foreign store: {msg}"
+        );
+
+        let after: std::collections::BTreeSet<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(after, before, "a refused open() must stay side-effect free either way");
     }
 
     #[test]

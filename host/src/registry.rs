@@ -920,4 +920,39 @@ mod tests {
         // feed/9: no concrete upload → the native pattern default beats the root upload.
         assert!(r.resolve("feed/9", "list").unwrap().native.is_some());
     }
+
+    // ---- R2-M1 (review-F2.md round 2): `exists_exact_uploaded`'s `!e.is_native`
+    // filter is a hand-kept copy of `remove_exact`'s own filter (F2's
+    // `wasm_exec/manage.rs::remove` and `wasm_exec/data.rs`'s cascade both call
+    // it as the pre-check before a store-first delete). If the two filters ever
+    // diverge, a native-only route would report "exists" here while
+    // `remove_exact` finds nothing to remove — a false 204/success. This pins
+    // the filter directly, independent of any store-first ordering.
+
+    #[test]
+    fn exists_exact_uploaded_is_false_for_a_native_only_route_even_though_resolve_finds_one() {
+        let r = Registry::new();
+        r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
+        // `resolve`-style lookups do see the native default...
+        assert!(r.resolve("feed/{id}", "list").is_some());
+        // ...but `exists_exact_uploaded` must say "nothing to remove": no uploaded
+        // entry exists at this exact (path, verb), only a native one.
+        assert!(
+            !r.exists_exact_uploaded("feed/{id}", "list"),
+            "a native-only route must never report an uploaded verb as present"
+        );
+        // Confirms the two filters agree: `remove_exact` also finds nothing here.
+        assert!(!r.remove_exact("feed/{id}", "list"));
+    }
+
+    #[test]
+    fn exists_exact_uploaded_is_true_once_an_upload_shadows_the_native_default() {
+        let r = Registry::new();
+        r.insert("feed/{id}", "list", dv_native(VerbKind::Function));
+        r.insert("feed/{id}", "list", dv(VerbKind::Action));
+        assert!(
+            r.exists_exact_uploaded("feed/{id}", "list"),
+            "an uploaded verb shadowing a native default must be reported as present"
+        );
+    }
 }
