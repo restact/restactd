@@ -1138,7 +1138,7 @@ fn sec_p1_hook_not_fired_route_is_one_escaped_record() {
     assert_one_escaped_record(
         &stderr,
         &format!(
-            "[hook {FORGED_PATH_ESC}:onCreate] not fired: script-error: Error: hookboom\\x0a    at invoke (eval_script:1:30)\\x0a"
+            "[hook {FORGED_PATH_ESC}:onCreate] not fired: script-error: Error: hookboom\\x0a    at invoke (eval_script:1:31)\\x0a"
         ),
         true,
     );
@@ -1155,7 +1155,7 @@ fn sec_p1_hook_not_fired_ordinary_route_single_escaped_record() {
     let host = HostProc::start(&[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("things/{id}:onCreate", THROWING_HOOK), 201);
     assert_eq!(host.put_json("things/plain", r#"{"a":"b"}"#, None), 204);
-    let expected = "[hook things/plain:onCreate] not fired: script-error: Error: hookboom\\x0a    at invoke (eval_script:1:30)\\x0a";
+    let expected = "[hook things/plain:onCreate] not fired: script-error: Error: hookboom\\x0a    at invoke (eval_script:1:31)\\x0a";
     let stderr = host.stderr_when(|s| has_line(s, expected));
     assert!(
         has_line(&stderr, expected),
