@@ -72,7 +72,6 @@ These rules apply to every node type; per-node entries reference them rather tha
   names under the node-position rule, and never skipped (the `menu`-inside-`menu` disposition,
   generalized). The rule is carried in each row's prose; a pre-existing row's Type column is
   unchanged by it (additive-only), and every other `node`[] field admits every registered node.
-
   **Since v0.19, two single-node slots** — `gridColumn.sortToggle` and `dataGrid.addRow` — admit
   exactly `action`. A value that is not an object whose `type` is exactly `"action"` is
   **ignored**: the slot's affordance is absent, as for any malformed optional field
@@ -180,7 +179,6 @@ These rules apply to every node type; per-node entries reference them rather tha
   successful facet commit surfaces **no** `ok` notification — commits are frequent (every blur)
   and the clearing of the pending affordance is the success signal; the `err` half applies
   unchanged, and servers SHOULD supply problem-detail text that clients SHOULD display.
-
   **The two single-node action slots deviate the same way (Since v0.19):** a successful invocation
   through `gridColumn.sortToggle` or `dataGrid.addRow` surfaces **no** `ok` notification — the
   re-rendered grid is the success signal — and the `err` half applies unchanged.
@@ -1458,8 +1456,8 @@ its rows or cards — rather than being content of it, and the embedded verb can
 it cannot tell that it is being embedded. The exception names these four slots and nothing else;
 an `action` anywhere else on the surface renders unchanged. (`add` in the list above already
 reached `boardColumn.add`; this sentence settles that it applies although that field's entries
-are `action` nodes.) `readonly` is **presentational
-only and never an authorization control**: the server's policy governs every write regardless
+are `action` nodes.) `readonly` is **presentational only and never an authorization control**:
+the server's policy governs every write regardless
 (advisory-validation rule) — an embed with full chrome shown to a reader who lacks write rights is
 exactly as safe as one with `readonly`, which merely stops showing affordances a dashboard does
 not want. The orthogonal cell — title kept, facets dropped — is not expressible in this version.
