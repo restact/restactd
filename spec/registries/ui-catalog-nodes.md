@@ -27,8 +27,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0091](../decisions/0091-ui-catalog-v014-sandbox-iframe.md),
 [ADR-0097](../decisions/0097-ui-catalog-v015-semantic-tone.md),
 [ADR-0098](../decisions/0098-ui-catalog-v016-slot-fixes.md),
-[ADR-0101](../decisions/0101-ui-catalog-v017-new-surfaces.md), and
-[ADR-0103](../decisions/0103-ui-catalog-v018-text-markdown.md).
+[ADR-0101](../decisions/0101-ui-catalog-v017-new-surfaces.md),
+[ADR-0103](../decisions/0103-ui-catalog-v018-text-markdown.md), and
+[ADR-0105](../decisions/0105-ui-catalog-v019-collection-controls.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -71,6 +72,12 @@ These rules apply to every node type; per-node entries reference them rather tha
   names under the node-position rule, and never skipped (the `menu`-inside-`menu` disposition,
   generalized). The rule is carried in each row's prose; a pre-existing row's Type column is
   unchanged by it (additive-only), and every other `node`[] field admits every registered node.
+
+  **Since v0.19, two single-node slots** — `gridColumn.sortToggle` and `dataGrid.addRow` — admit
+  exactly `action`. A value that is not an object whose `type` is exactly `"action"` is
+  **ignored**: the slot's affordance is absent, as for any malformed optional field
+  (malformed-input rule), because a slot has no position of its own in which a placeholder could
+  stand. It is never re-interpreted as the node it names.
 - **Identity rule (Since v0.11).** Any node MAY carry an optional `id`: a **string** chosen by
   the emitting verb, opaque to the client. It is a *rendering-stability key*: a client MAY use
   it solely to decide whether a node in one document is "the same" node as one in a
@@ -173,6 +180,10 @@ These rules apply to every node type; per-node entries reference them rather tha
   successful facet commit surfaces **no** `ok` notification — commits are frequent (every blur)
   and the clearing of the pending affordance is the success signal; the `err` half applies
   unchanged, and servers SHOULD supply problem-detail text that clients SHOULD display.
+
+  **The two single-node action slots deviate the same way (Since v0.19):** a successful invocation
+  through `gridColumn.sortToggle` or `dataGrid.addRow` surfaces **no** `ok` notification — the
+  re-rendered grid is the success signal — and the `err` half applies unchanged.
 
 The document root MUST be a `page` ([`../presentation-verbs.md`](../presentation-verbs.md) §4).
 
@@ -757,8 +768,9 @@ Client-side navigation to another view route.
 | `label` | string | yes | Rendered as the link's text. A label that is missing (nullish), non-string, or empty after stringification is malformed input: the control renders inert (malformed-input rule). The client MUST NOT substitute the route text for a missing label. |
 | `edit` | edit facet | no | Per the **`edit` facet contract**; a component carrier has no canonical display string, so an `edit` whose `value` is absent is **ignored** (see "Component carriers" in the facet contracts). |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**. |
+| `current` | boolean | no (default `false`) | Since v0.19. Marks this link as leading to the view the reader is on — the current tab of a view switcher, the current entry of a navigation group. Consumed iff the value is exactly `true`; any other value, including a truthy non-boolean, is not current. When consumed, the client renders its own current treatment and exposes the state to assistive technology (for example as `aria-current`). **Presentational only:** the route, its validation, and activation are unchanged — a current link stays a link — and it is never an authorization or security signal. Currentness is the verb's statement: a client MUST NOT infer it from `label` or by comparing `view` with its own location, and renders every `link` that carries it as marked (the registry sets no cap and does not rank them). The field travels with the `link` node wherever it appears. A pre-v0.19 client ignores it (unknown-field rule) and renders the link unmarked. |
 
-Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30). Status: provisional.
+Since: v0 (`edit`, `move`, `remove`: v0.8 amendment, 2026-07-30; `current`: v0.19). Status: provisional.
 
 ### `action`
 
@@ -790,7 +802,8 @@ prescribes appearance.
 Both fields are minted on `action` only. A `form`'s submit is the surface's principal control by
 construction and needs no marker; a `link` navigates rather than commits, so a danger treatment on
 one would name no destructive act. The fields travel with the `action` node wherever it appears —
-a `card.actions` entry, a `toolbar` item, a `menu` entry — because those carriers add no behavior
+a `card.actions` entry, a `toolbar` item, a `menu` entry, the `gridColumn.sortToggle` and
+`dataGrid.addRow` slots (Since v0.19) — because those carriers add no behavior
 of their own and every entry keeps its own contract; a client renders the treatment in whatever
 form its compact or disclosed context allows.
 
@@ -1122,9 +1135,12 @@ Since: v0.4 (`style`: v0.16). Status: provisional.
 An editable, column-typed data grid (a spreadsheet-shaped surface — distinct from `table`, which
 stays a read-only, client-sorted display of scalar `rows`). `columns` defines column order and
 per-column presentation; `rows[].cells` are **positional against `columns`**. Cell and column
-editing ride the shared `edit` facet contract (v0.5 kinds included); sorting, filtering, hiding,
-and view management need **no fields here** — they are ordinary `action`/`form`/`link` nodes the
-verb emits elsewhere in the page, writing server-held view config.
+editing ride the shared `edit` facet contract (v0.5 kinds included); filtering, hiding, and view
+management need **no fields here** — they are ordinary `action`/`form`/`link` nodes the verb
+emits elsewhere in the page, writing server-held view config. Sorting and adding a row may be
+emitted elsewhere too, and since v0.19 each also has one optional slot on the grid that places an
+ordinary verb-authored `action` where a reader looks for it — `gridColumn.sortToggle` and
+`addRow` (see **Collection controls** below).
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
@@ -1132,11 +1148,51 @@ verb emits elsewhere in the page, writing server-held view config.
 | `rows` | `gridRow`[] | no | The data rows, in order; each entry per the **`gridRow` shape** below; non-array → no rows (malformed-input rule). |
 | `addColumn` | compose facet | no | Per the **`compose` facet contract** carried under this field name (Since v0.5): a trailing "+" header affordance offering `addColumn.types[]`; selecting an entry commits **`{type}` only** to `addColumn.verb` (`after` is never sent — columns append at the tail). Missing/invalid → no add-column affordance. |
 | `pager` | `pager` (embedded) | no | Since v0.8. The grid's windowed-emission affordance group, per the **`pager` shape** and the **Windowed emission** contract below. Absent or non-object → ignored; the node renders exactly as today — a full, unwindowed grid (malformed-input rule). |
+| `addRow` | `action` | no | Since v0.19. The grid's add-row control: one `action` node, per the **`action`** entry, rendered as a trailing row (see **Collection controls** below). A value that is not an object whose `type` is exactly `"action"` is **ignored**, and so is an `action` its own contract renders inert (a route failing the route rule, a missing or empty `label`): no trailing row renders (typed-entry rule, single-node slots). |
 
 **Positional cells (normative).** `rows[i].cells[j]` is the cell for `columns[j]`. A row with
 **fewer** cells than columns pads its tail with empty, read-only cells; a row with **extra** cells
 (more than `columns.length`) drops the surplus. A cell's presentation is driven by its **column's**
 `type`, not by anything on the cell.
+
+**Collection controls (Since v0.19, normative).** `gridColumn.sortToggle` and `addRow` each hold
+one ordinary `action` node that the verb authors, and each keeps the whole **`action`** contract
+— the route rule before any handler is wired, `input` as the payload, the two-step `confirm`,
+synchronous disabling while the invocation is in flight, re-rendering the current view on
+success, and re-enabling with an `err` notification on failure — except that a successful
+invocation surfaces **no** `ok` notification (notification rule). The slots add placement, never
+behavior: the client MUST NOT derive a request from `sort`, `menu`, `columns`, `rows`, or
+anything else in the document, and on activation MUST NOT do anything beyond invoking the
+carried `action`.
+
+- **`sortToggle`.** The column's header label becomes the control, and it MUST be activatable by
+  keyboard as well as by pointer. Its visible text stays `gridColumn.label`, which also stays its
+  accessible name, so every cell's column header still reads as the column; the carried
+  `action`'s `label` SHOULD be exposed to assistive technology as the control's description, and
+  serves as its accessible name when the column's label renders empty. `sort` goes on presenting
+  the column's current state, visually and to assistive technology. The sort cycle belongs to the
+  verb: each document carries the step that follows the state it displays, and the re-render after
+  success delivers the next one. The client MUST NOT reorder rows, compute a next step, or present
+  a state the document did not deliver. When the column also consumes `edit` (the header rename),
+  the client MUST present the two as **distinct affordances**: no single activation both invokes
+  `sortToggle` and opens the rename editor, and each stays reachable without the other; how the
+  rename affordance is reached is non-normative. `menu` is unaffected.
+- **`addRow`.** The client renders the control as a trailing row after the last delivered row —
+  the only body row when `rows` is empty or absent — spanning the grid's columns, and places it
+  after that row in focus order as well as visually, so keyboard traversal reaches it directly
+  after the last cell. The control creates nothing itself: on activation the client MUST NOT
+  insert, synthesize, or optimistically render a row; a new row appears only in the re-rendered
+  document, wherever the server placed it.
+- Both slots render as though absent on a read-only nested surface (see `viewEmbed`, **Read-only
+  embeds**). Neither is an authorization control: the server's policy governs every invocation
+  (advisory-validation rule).
+
+*Authoring guidance (non-normative).* A cycle of unsorted → ascending → descending → unsorted,
+with each `action`'s `label` naming the step it performs ("Sort ascending", "Sort descending",
+"Clear sort"), matches what readers expect from spreadsheet and table products. Where view
+config is shared, one activation rewrites it for every reader. On a windowed grid, an author
+either omits `addRow` from windows other than the last or accepts that the new row can land
+outside the displayed window; post-success navigation is app-level and non-normative.
 
 **`gridColumn` shape** — one column's order-and-presentation descriptor:
 
@@ -1144,8 +1200,9 @@ verb emits elsewhere in the page, writing server-held view config.
 |---|---|---|---|
 | `label` | string | yes | The header text, as text; nullish → empty text (malformed-input rule). |
 | `type` | `"text"` \| `"number"` \| `"select"` \| `"date"` \| `"checkbox"` \| `"url"` \| `"relation"` \| `"rollup"` \| `"multiselect"` | no (default `text`) | A **presentation hint** for the column's cells (alignment, chip, checkbox glyph, url handling per the external-link rule), **never a validation contract** — validation is the server's (advisory-validation rule). Strict whitelist (`relation`/`rollup` added Since v0.7; `multiselect` Since v0.17): any other value → `text`; the raw value MUST never reach a class name or attribute (text rule). `number` right-aligns; `date` renders `YYYY-MM-DD` verbatim; `checkbox` renders a checkbox (interactive iff a cell's `edit` with `kind:"check"` is consumed, else a static glyph); `select` renders each cell value as a chip token; `url` renders per the external-link rule (external anchor iff the value passes the external-href gate, else inert text); `relation` (Since v0.7) renders each cell's `value` — the verb-emitted display string — as text, with editing via the `relation` edit kind fed by the column's `choices`; `rollup` (Since v0.7) is a display hint only — right-aligned, read-only posture (rollup cells carry no `edit` facet by construction); `multiselect` (Since v0.17) renders each cell's `value` — the **JSON-encoded tag array itself**, not a display string — as **one chip per entry, in array order**: the client parses it with its JSON parser (never evaluated); when the result is an array, each string entry becomes a chip whose text is the entry, as text (text rule), with the chip treatment the client gives a `select` cell's value, and a non-string entry is dropped individually (display is lossless: no deduplication, no joining — a joined string would mis-split a tag containing the separator); when the value does not parse, or parses to a non-array, it renders verbatim as text (the plain-text fallback). Editing is via the `multiselect` edit kind, whose candidates are the cell facet's own `edit.options`. |
-| `sort` | `"asc"` \| `"desc"` | no | A pure **display indicator** of the active view's sort on this column; absent → unsorted. Strict whitelist; any other value → treated as absent; the raw value MUST never reach a class name or attribute (text rule). It is **not** a control — the client MUST NOT sort on it; sorting is driven by `menu` `action` nodes that write view config server-side (unlike `table.sortable`'s client-side sort). |
-| `edit` | edit facet | no | Per the **`edit` facet contract** — the header-**rename** affordance; `kind` is expected to be `"line"`. `value` defaults to `label`. |
+| `sort` | `"asc"` \| `"desc"` | no | A pure **display indicator** of the active view's sort on this column; absent → unsorted. Strict whitelist; any other value → treated as absent; the raw value MUST never reach a class name or attribute (text rule). It is **not** a control — the client MUST NOT sort on it, and MUST NOT derive a request from it; sorting is driven by `action` nodes the verb emits — `sortToggle` (Since v0.19) or `menu` entries — that write view config server-side (unlike `table.sortable`'s client-side sort). |
+| `sortToggle` | `action` | no | Since v0.19. The column's sort control: one `action` node, per the **`action`** entry, whose invocation moves the view's sort one step (see **Collection controls** above). A value that is not an object whose `type` is exactly `"action"` is **ignored**, and so is an `action` its own contract renders inert (a route failing the route rule, a missing or empty `label`): the header then renders exactly as it would without the field (typed-entry rule, single-node slots). |
+| `edit` | edit facet | no | Per the **`edit` facet contract** — the header-**rename** affordance; `kind` is expected to be `"line"`. `value` defaults to `label`. When `sortToggle` is also consumed, the rename and the sort control are distinct affordances (**Collection controls** above). |
 | `menu` | node[] | no | Per-column controls (sort ↑/↓, hide, change-type, delete-column), rendered behind a per-column disclosure affordance; entries are expected to be `action` nodes and each is validated independently (an invalid route renders that entry inert, never failing the column). Since v0.16 the disposition of a non-`action` entry is stated: it renders as the inert unknown-type placeholder in its position (typed-entry rule — the prose resolves the v0.5 "degrades under the route/node-position/unknown-type rules" sentence; the Type column is unchanged); non-array → no menu (malformed-input rule). |
 | `choices` | `relationChoice`[] | no | Since v0.7. Consumed **only** when `type` is `"relation"`: the relation editor's candidate list, threaded by the client into this column's cells' `relation` edit controls — emitted **once per column, never per cell** (the payload rule this field exists for); each entry per the **`relationChoice` shape** below, entries failing that shape dropped individually; non-array → no candidates (the picker renders empty; chips still render and remove). Present on a non-`relation` column → present-but-unconsumed, ignored (the standing rule, the `edit.options` posture). |
 
@@ -1216,9 +1273,16 @@ renders a `multiselect` column as `text` (the `type` whitelist fallback) — eac
 JSON-encoded array as text — with its cells read-only (unknown edit `kind` ⇒ facet ignored): the
 same valve.
 
+A pre-v0.19 client ignores `gridColumn.sortToggle` and `addRow` (unknown-field rule): its headers
+stay labels and its grid has no trailing add-row control, so on it sorting and adding a row are
+reachable only through nodes the author emits elsewhere — `menu` sort entries, an add-row
+`action` in the page — which a v0.19 client renders as well. The registering consumer ships
+client and server in lockstep and emits each control once.
+
 Since: v0.5 (`gridColumn.choices`, the `relationChoice` shape, and the `relation`/`rollup`
 column types: v0.7; `pager`, the `pager`/`pagerNav` shapes, and the Windowed emission contract:
-v0.8; `gridColumn.menu`'s typed-entry sentence: v0.16; the `multiselect` column type: v0.17). Status: provisional.
+v0.8; `gridColumn.menu`'s typed-entry sentence: v0.16; the `multiselect` column type: v0.17;
+`gridColumn.sortToggle`, `addRow`, and the Collection controls paragraph: v0.19). Status: provisional.
 
 ### `pageTree`
 
@@ -1385,8 +1449,16 @@ would with the facet absent. A consuming client **MUST NOT wire any facet commit
 surface**, and the suppression **MUST NOT cross the surface boundary**: the embedding surface and
 every other surface render their facets as always, and the flag dies where `none`'s does.
 Invoking nodes (`action`, `form`, `upload`) and navigation (`link`, `externalLink`, `pageTree`'s
-navigation) are **content, not chrome**, and render unchanged — an author who wants them out of an
-embed omits them from the view; `sandboxIframe` renders unchanged. `readonly` is **presentational
+navigation) are **content, not chrome**, and render unchanged — an author who wants them out of
+an embed omits them from the view; `sandboxIframe` renders unchanged. **The one exception is the
+collection controls (Since v0.19):** `gridColumn.sortToggle`, `gridColumn.menu`,
+`dataGrid.addRow`, and `boardColumn.add` render as though absent on that nested surface. Their
+`action` entries reshape or grow the collection the embed displays — its sort, its columns,
+its rows or cards — rather than being content of it, and the embedded verb cannot omit them because
+it cannot tell that it is being embedded. The exception names these four slots and nothing else;
+an `action` anywhere else on the surface renders unchanged. (`add` in the list above already
+reached `boardColumn.add`; this sentence settles that it applies although that field's entries
+are `action` nodes.) `readonly` is **presentational
 only and never an authorization control**: the server's policy governs every write regardless
 (advisory-validation rule) — an embed with full chrome shown to a reader who lacks write rights is
 exactly as safe as one with `readonly`, which merely stops showing affordances a dashboard does
@@ -1402,8 +1474,12 @@ One cost is not cosmetic: an author who upgrades an existing `chrome: "none"` em
 ignores the unrecognized value — an author targeting mixed-version clients keeps `none`, because
 `readonly` is not a superset there.
 
+The v0.19 collection-control exception is a client obligation only: a v0.16–v0.18 client that
+renders `gridColumn.menu` (and, on its reading of the facet list, `boardColumn.add`) on a
+read-only surface stays a conforming client of its own version, and nothing on the wire differs.
+
 Since: v0.7 (`move`, `remove`: v0.7 amendment, 2026-07-24; `chrome`: v0.10 amendment,
-2026-08-04; `chrome: "readonly"`: v0.16). Status: provisional.
+2026-08-04; `chrome: "readonly"`: v0.16; the read-only collection-control exception: v0.19). Status: provisional.
 
 ### `toolbar`
 
