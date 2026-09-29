@@ -5,8 +5,11 @@
 #              shared JS & Python runner components (cargo-component).
 #   runtime  — debian:bookworm-slim: same glibc as the builder, non-root, with
 #              the repo layout reproduced under /app so the host's relative
-#              default paths (RESTACT_*_WASM, site/, docs/) and the same-origin
-#              repo_doc routes resolve.
+#              default paths (RESTACT_*_WASM, site/, docs/) resolve, and the
+#              built-in static site + same-origin repo_doc routes resolve when
+#              an operator opts in with `-e RESTACT_BUILTIN_SITE=1` (ADR-0106
+#              — the image does NOT set this itself; off is the binary's own
+#              default).
 #
 # The two language tiers are optional (ADR-0024 JS / ADR-0025 Python). They are
 # ON by default; `--build-arg WITH_JS=false` / `--build-arg WITH_PY=false`
@@ -125,8 +128,11 @@ COPY --from=builder /restact-host        /usr/local/bin/restact-host
 # RESTACT_*_WASM paths resolve with cwd=/app.
 COPY --from=builder /out/examples        /app/examples
 
-# Static site + the read-only repo docs the host serves same-origin (repo_doc
-# SAFE list: spec, openapi, examples, conformance, wit, docs).
+# The built-in static site + the read-only repo docs it serves same-origin
+# (repo_doc SAFE list: spec, openapi, examples, conformance, wit, docs) — both
+# OFF by default (ADR-0106); an operator turns them on with
+# `-e RESTACT_BUILTIN_SITE=1`. Copied unconditionally: site/examples also
+# feeds the example-verb bootstrap in EVERY mode.
 COPY --from=builder /src/site            /app/site
 COPY --from=builder /src/docs            /app/docs
 COPY --from=builder /src/spec            /app/spec
@@ -157,5 +163,6 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
 
-# cwd stays /app (WORKDIR) so relative default paths + repo_doc resolve.
+# cwd stays /app (WORKDIR) so relative default paths resolve, and repo_doc
+# resolves when RESTACT_BUILTIN_SITE=1 is set (ADR-0106).
 ENTRYPOINT ["restact-host"]
