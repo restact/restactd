@@ -630,6 +630,20 @@ pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> {
     init_with(&INIT_CLAIMED, config, install_subscriber)
 }
 
+/// ADR-0100 C.8 (D7/D9, ruling §6-7): the graft-aware W3C `traceparent` an
+/// embedder may put on its OWN trusted hop (D.11) — in a server, the current
+/// request's context AFTER the R2 graft decision (the inbound trace id for an
+/// adopted parent, else the local one); in a `RESTACT_WORKER` child, the
+/// strictly-parsed `TRACEPARENT` it inherited. `None` when there is no
+/// context.
+///
+/// **C.8 phase-1 COMPILE-ONLY STUB (test-engineer, RED pins):** returns `None`
+/// unconditionally so `host/tests/adr0100_c8_outbound_traceparent.rs`
+/// compiles and fails on BEHAVIOUR. The C.8 implementer replaces this body.
+pub fn outbound_traceparent() -> Option<String> {
+    None
+}
+
 /// The real subscriber install: `EnvFilter` parse, then the stderr layer,
 /// then `try_init()`. Split out of [`init`] so [`init_with`]'s claim-ordering
 /// and race-serialization logic can be unit-tested against a fake `install`

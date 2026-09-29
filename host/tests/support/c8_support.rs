@@ -1,0 +1,430 @@
+//! ADR-0100 C.8 — helpers every `adr0100_c8_*.rs` pin shares, on top of the
+//! C.7a harness (`c7a_host.rs`: the real `restact-host` child, accepted only
+//! once its OWN stdout prints the post-bind line) and the in-repo OTLP
+//! `http/json` stub (`otlp_stub.rs`).
+//!
+//! What lives here:
+//! - HS256 bearer minting (a copy of `host/src/auth.rs`'s test `mint` —
+//!   `tests/*.rs` is a separate crate, the same reason
+//!   `adr0100_logbridge_credential_leak.rs` copies it);
+//! - W3C `traceparent` fixtures: every id is chosen per test so a pin can
+//!   find "its" spans by trace id without relying on export order;
+//! - a raw request helper that returns status, EVERY response header and the
+//!   body (pin 5 searches all three for echoed ids);
+//! - OTLP/JSON span readers the C.7a stub does not have (parent, links,
+//!   flags, string/int attributes, start/end times);
+//! - `collect`: SIGTERM the host (whose `TelemetryGuard` drop flushes all
+//!   three providers, bounded at 2 s — C.7a pin 7), wait for the exit, and
+//!   return everything the stub holds. Every pin reads the stub only after
+//!   this, so an absence assertion is never racing a batch schedule.
+#![allow(dead_code)]
+
+use std::time::Duration;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+
+use super::c7a_host::HostProc;
+use super::otlp_stub::{span_name, spans, trace_id, OtlpStub, Recorded};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// The HS256 secret every C.8 host is started with (`RESTACT_JWT_SECRET`).
+pub const JWT_SECRET: &str = "c8-traceparent-pins-jwt-secret-do-not-reuse";
+/// The subject every valid bearer carries — raw on `enduser.id` (ruling 3).
+pub const SUBJECT: &str = "c8-alice";
+
+/// OTLP `SpanFlags`: bit 8 says whether bit 9 is meaningful, bit 9 says the
+/// PARENT (for a span) or the linked context (for a link) is remote
+/// (`opentelemetry-proto` 0.33 `transform/trace.rs::build_span_flags`).
+pub const FLAG_HAS_IS_REMOTE: u64 = 0x100;
+pub const FLAG_IS_REMOTE: u64 = 0x200;
+
+pub const EXPORT_WAIT: Duration = Duration::from_secs(20);
+
+// ── bearer tokens ────────────────────────────────────────────────────────
+
+fn b64(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn mint_with(secret: &[u8], sub: &str) -> String {
+    let h = b64(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let p = b64(format!(r#"{{"sub":"{sub}","exp":9999999999}}"#).as_bytes());
+    let mut mac = HmacSha256::new_from_slice(secret).expect("hmac key");
+    mac.update(format!("{h}.{p}").as_bytes());
+    let sig = b64(&mac.finalize().into_bytes());
+    format!("{h}.{p}.{sig}")
+}
+
+/// A bearer the host verifies (`JWT_SECRET`), for `SUBJECT`.
+pub fn bearer() -> String {
+    mint_with(JWT_SECRET.as_bytes(), SUBJECT)
+}
+
+/// A well-formed HS256 JWT signed with the WRONG secret: the host's
+/// `authenticate_request` returns an ERROR for it (never a principal).
+pub fn forged_bearer() -> String {
+    mint_with(b"not-the-host-secret-c8", SUBJECT)
+}
+
+/// The host env every C.8 pin starts from: the stub endpoint plus the HS256
+/// secret (so a bearer resolves to a non-anonymous principal, and an anonymous
+/// caller stays anonymous).
+pub fn base_env(stub: &OtlpStub) -> Vec<(String, String)> {
+    vec![
+        ("OTEL_EXPORTER_OTLP_ENDPOINT".to_string(), stub.base_url()),
+        ("RESTACT_JWT_SECRET".to_string(), JWT_SECRET.to_string()),
+    ]
+}
+
+/// Serializes host BOOTS inside one test binary. A host with the js-runner
+/// configured compiles `js_runner.wasm` at boot (no module cache), measured
+/// at ~23 s alone on a debug build at load 31; three of them compiling at
+/// once blew `c7a_host`'s shared 45 s health deadline. Only the boot is
+/// serialized — the tests' traffic still runs in parallel.
+static BOOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn start_host(env: &[(String, String)]) -> HostProc {
+    let refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let _boot = BOOT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    HostProc::start(&refs)
+}
+
+/// [`start_host`] plus the js-runner (`RESTACT_JS_RUNNER_WASM`), or `None`
+/// when the artifact is missing and `RESTACT_REQUIRE_JS` is not set (a hard
+/// failure when it is — `c7a_host::require_js_runner`).
+pub fn start_js_host(mut env: Vec<(String, String)>) -> Option<HostProc> {
+    let runner = super::c7a_host::require_js_runner()?;
+    env.push(("RESTACT_JS_RUNNER_WASM".to_string(), runner.to_string_lossy().into_owned()));
+    Some(start_host(&env))
+}
+
+// ── traceparent fixtures ─────────────────────────────────────────────────
+
+/// One inbound W3C context. `trace`/`span` are lowercase hex; `header()` is
+/// the `traceparent` value (`00-<trace>-<span>-01`, sampled).
+#[derive(Clone, Debug)]
+pub struct Tp {
+    pub trace: String,
+    pub span: String,
+}
+
+impl Tp {
+    /// A context unique to `(pin, n)`. The trace id's LOW 64 bits are `1`,
+    /// so `opentelemetry_sdk` 0.33's `TraceIdRatioBased` (which samples iff
+    /// `low64 >> 1 < ratio * 2^63`, `trace/sampler.rs:259`) would ALWAYS
+    /// sample it at any ratio > 0 — the "naive ratio sampler" pin 1 must
+    /// never let near a remote id.
+    pub fn new(pin: u16, n: u32) -> Self {
+        let hi: u64 = 0xc8c8_0000_0000_0000 | (u64::from(pin) << 32) | u64::from(n);
+        Self {
+            trace: format!("{hi:016x}{:016x}", 1u64),
+            span: format!("{:016x}", 0x5a5a_0000_0000_0000u64 | (u64::from(pin) << 32) | u64::from(n)),
+        }
+    }
+
+    pub fn header(&self) -> String {
+        format!("00-{}-{}-01", self.trace, self.span)
+    }
+}
+
+// ── raw HTTP with response headers ───────────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct Resp {
+    pub status: u16,
+    /// Every response header, name lowercased, value verbatim.
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl Resp {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let n = name.to_ascii_lowercase();
+        self.headers.iter().find(|(k, _)| *k == n).map(|(_, v)| v.as_str())
+    }
+
+    /// The whole response as one searchable text: every header line and the
+    /// body.
+    pub fn text(&self) -> String {
+        let mut s = String::new();
+        for (k, v) in &self.headers {
+            s.push_str(k);
+            s.push_str(": ");
+            s.push_str(v);
+            s.push('\n');
+        }
+        s.push('\n');
+        s.push_str(&self.body);
+        s
+    }
+}
+
+fn into_resp(r: Result<ureq::Response, ureq::Error>) -> Resp {
+    let resp = match r {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(_, resp)) => resp,
+        Err(e) => panic!("request failed to even get a status: {e}"),
+    };
+    let status = resp.status();
+    let headers = resp
+        .headers_names()
+        .into_iter()
+        .flat_map(|n| {
+            let vals: Vec<String> = resp.all(&n).into_iter().map(str::to_string).collect();
+            vals.into_iter().map(move |v| (n.to_ascii_lowercase(), v))
+        })
+        .collect();
+    let body = resp.into_string().unwrap_or_default();
+    Resp { status, headers, body }
+}
+
+/// Send `method url` with `headers` (and `body` when `Some`), returning the
+/// full response whatever its status.
+pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>) -> Resp {
+    let mut req = ureq::request(method, url);
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    into_resp(match body {
+        Some(b) => req.send_string(b),
+        None => req.call(),
+    })
+}
+
+/// `Authorization: Bearer <tok>` + `traceparent` header pairs, as owned
+/// strings the caller borrows from.
+pub fn hdrs(bearer: Option<&str>, tp: Option<&Tp>) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    if let Some(b) = bearer {
+        v.push(("Authorization".to_string(), format!("Bearer {b}")));
+    }
+    if let Some(t) = tp {
+        v.push(("traceparent".to_string(), t.header()));
+    }
+    v
+}
+
+pub fn as_refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
+    v.iter().map(|(k, val)| (k.as_str(), val.as_str())).collect()
+}
+
+/// Deploy a JS verb as `bearer` (a non-anonymous caller is required on an
+/// auth-configured host). Returns the status.
+pub fn deploy_js(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -> u16 {
+    let req = ureq::post(&format!("{base}/v1/modules"))
+        .set("Authorization", &format!("Bearer {bearer}"))
+        .set("Content-Type", "text/javascript")
+        .query("verb", route)
+        .query("kind", kind)
+        .query("lang", "text/javascript");
+    let r = into_resp(req.send_string(src));
+    assert!(
+        (200..300).contains(&r.status),
+        "harness: deploying {route} ({kind}) must succeed; got {} {}",
+        r.status,
+        r.body
+    );
+    r.status
+}
+
+// ── OTLP/JSON span readers ───────────────────────────────────────────────
+
+fn hex_field(span: &serde_json::Value, key: &str) -> String {
+    let s = span.get(key).and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+    if s.chars().all(|c| c == '0') {
+        String::new()
+    } else {
+        s
+    }
+}
+
+pub fn span_id(span: &serde_json::Value) -> String {
+    hex_field(span, "spanId")
+}
+
+/// `parentSpanId`, `""` when absent or all zeros (a root).
+pub fn parent_span_id(span: &serde_json::Value) -> String {
+    hex_field(span, "parentSpanId")
+}
+
+/// OTLP JSON encodes `fixed32` `flags` as a number.
+pub fn flags(v: &serde_json::Value) -> u64 {
+    v.get("flags")
+        .and_then(|f| f.as_u64().or_else(|| f.as_str().and_then(|s| s.parse().ok())))
+        .unwrap_or(0)
+}
+
+/// OTLP JSON encodes `fixed64` times as decimal strings.
+fn nanos(span: &serde_json::Value, key: &str) -> u64 {
+    span.get(key)
+        .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_u64()))
+        .unwrap_or(0)
+}
+
+pub fn start_ns(span: &serde_json::Value) -> u64 {
+    nanos(span, "startTimeUnixNano")
+}
+
+pub fn end_ns(span: &serde_json::Value) -> u64 {
+    nanos(span, "endTimeUnixNano")
+}
+
+fn attr_value<'a>(span: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    span.get("attributes")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .find(|a| a.get("key").and_then(|k| k.as_str()) == Some(key))
+        .and_then(|a| a.get("value"))
+}
+
+pub fn attr_str(span: &serde_json::Value, key: &str) -> Option<String> {
+    attr_value(span, key)
+        .and_then(|v| v.get("stringValue"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// `intValue` is an int64, which OTLP JSON encodes as a decimal STRING.
+/// An integer-valued attribute, whichever OTLP encoding carries it: today
+/// the host records `http.response.status_code` through `tracing`'s Display
+/// path, so it is exported as a `stringValue` ("202"), not an `intValue`.
+/// The pins read the number, not the encoding.
+pub fn attr_int(span: &serde_json::Value, key: &str) -> Option<i64> {
+    let a = attr_value(span, key)?;
+    let v = a.get("intValue").or_else(|| a.get("stringValue"))?;
+    v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+}
+
+/// One exported link: `(traceId, spanId, flags)`, ids lowercase hex.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub trace: String,
+    pub span: String,
+    pub flags: u64,
+}
+
+pub fn links(span: &serde_json::Value) -> Vec<Link> {
+    span.get("links")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .map(|l| Link {
+            trace: hex_field(l, "traceId"),
+            span: hex_field(l, "spanId"),
+            flags: flags(l),
+        })
+        .collect()
+}
+
+/// Every exported span in trace `tid`.
+pub fn spans_in(reqs: &[Recorded], tid: &str) -> Vec<serde_json::Value> {
+    spans(reqs).into_iter().filter(|s| trace_id(s) == tid).collect()
+}
+
+/// Every exported span carrying a link into trace `tid`.
+pub fn spans_linking_to(reqs: &[Recorded], tid: &str) -> Vec<serde_json::Value> {
+    spans(reqs)
+        .into_iter()
+        .filter(|s| links(s).iter().any(|l| l.trace == tid))
+        .collect()
+}
+
+pub fn named<'a>(all: &'a [serde_json::Value], name: &str) -> Vec<&'a serde_json::Value> {
+    all.iter().filter(|s| span_name(s) == name).collect()
+}
+
+/// The `traceId` of every exported log record whose scope (= the event's
+/// `tracing` target, C.7b) is `scope`.
+pub fn log_trace_ids(reqs: &[Recorded], scope: &str) -> Vec<String> {
+    super::otlp_stub::log_records(reqs)
+        .into_iter()
+        .filter(|r| r.scope == scope)
+        .map(|r| r.trace_id())
+        .collect()
+}
+
+/// A compact one-line-per-span dump for failure messages: name, trace,
+/// span, parent, flags, parent_source, links.
+pub fn dump(all: &[serde_json::Value]) -> String {
+    if all.is_empty() {
+        return "<no spans>".to_string();
+    }
+    all.iter()
+        .map(|s| {
+            format!(
+                "{} status={:?} trace={} span={} parent={:?} flags={:#x} parent_source={:?} links={:?}",
+                span_name(s),
+                attr_value(s, "http.response.status_code"),
+                trace_id(s),
+                span_id(s),
+                parent_span_id(s),
+                flags(s),
+                attr_str(s, "restact.trace.parent_source"),
+                links(s).iter().map(|l| format!("{}/{}", l.trace, l.span)).collect::<Vec<_>>()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Is `tid` a real (32-hex, non-zero) trace id?
+pub fn is_trace_id(tid: &str) -> bool {
+    tid.len() == 32 && tid.chars().all(|c| c.is_ascii_hexdigit()) && tid.chars().any(|c| c != '0')
+}
+
+/// SIGTERM the host, wait (bounded) for it to exit — its `TelemetryGuard`
+/// drop flushes traces, metrics and logs within ruling 7's 2 s bound — then
+/// return every request the stub received. Every pin reads the stub through
+/// this, AFTER the host is gone, so no absence assertion races a batch
+/// schedule and no presence assertion depends on one.
+pub fn collect(stub: &OtlpStub, host: &mut HostProc) -> Vec<Recorded> {
+    host.sigterm();
+    let exited = host.wait_exit(Duration::from_secs(30));
+    assert!(
+        exited.is_some(),
+        "harness: the host did not exit within 30 s of SIGTERM; stderr:\n{}",
+        host.stderr_text()
+    );
+    // Let the stub's per-connection threads record the final export bodies.
+    std::thread::sleep(Duration::from_millis(500));
+    stub.requests()
+}
+
+/// The JSON stderr lines of `stderr` (non-JSON lines skipped).
+pub fn json_lines(stderr: &str) -> Vec<serde_json::Value> {
+    stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(serde_json::Value::is_object)
+        .collect()
+}
+
+pub fn jstr<'a>(line: &'a serde_json::Value, key: &str) -> &'a str {
+    line.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// Every 32-hex run in `text` (a crude id scanner for the correlation line).
+pub fn hex32_runs(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_hexdigit() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            if i - start == 32 {
+                out.push(text[start..i].to_ascii_lowercase());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}

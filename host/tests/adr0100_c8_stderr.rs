@@ -1,0 +1,180 @@
+//! ADR-0100 C.8 pin 11 — stderr JSON `trace_id` against the R2 graft, as
+//! the orchestrator ruled on the C.8a spike (progress.md, 2026-09-24 18:10):
+//!
+//! 1. stderr lines written BEFORE the auth decision keep the LOCAL trace id
+//!    (they are on the wire already and cannot be rewritten);
+//! 2. lines written AFTER it carry the GRAFTED id — the id the request's
+//!    spans are exported under (the formatter consults the graft state);
+//! 3. ONE correlation event at graft time names both ids (local → remote),
+//!    so an operator can join the two halves.
+//!
+//! Observable used: `RESTACT_LOG_FORMAT=json` + `RESTACT_ACCESS_LOG=1`. The
+//! access line is written at response time (after the decision). The
+//! correlation event's exact target/message/field names are NOT ruled, so
+//! the pin finds it structurally: a JSON line, written for this request,
+//! whose raw text carries the inbound trace id AND a different valid 32-hex
+//! id (the local one).
+//!
+//! Honest limit, half (1): no production event fires inside `http.server`
+//! before the auth decision on today's request paths (re-derived at
+//! `3c4185c` — the only pre-decision `tracing` event on the auth path,
+//! `lib.rs`'s "auth: OIDC rejected token" warn, belongs to a REJECTED
+//! request that is never grafted). Half (1) is therefore pinned as an
+//! ORDERING invariant — no line after the correlation event carries the
+//! local id, and any line that does carry it precedes that event — which is
+//! non-vacuous in its "after" direction today and becomes load-bearing in
+//! its "before" direction the moment a pre-decision event exists.
+//!
+//! Negative control in the same test: an ANONYMOUS request with an inbound
+//! `traceparent` (a link, nothing grafted) emits NO correlation event, and
+//! its access line carries its own local exported id, never the inbound one.
+//!
+//! RED before C.8: the bearer request is not grafted, so its access line
+//! carries the local id and no correlation event exists.
+#![cfg(feature = "otel")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "support/c7a_host.rs"]
+mod c7a_host;
+#[path = "support/c8_support.rs"]
+mod c8_support;
+#[path = "support/otlp_stub.rs"]
+mod otlp_stub;
+
+use c8_support::{
+    base_env, bearer, collect, hex32_runs, is_trace_id, jstr, json_lines, send, spans_linking_to,
+    start_host, Tp,
+};
+use otlp_stub::{span_name, spans, trace_id, OtlpStub};
+
+fn is_access_for(line: &serde_json::Value, frag: &str) -> bool {
+    jstr(line, "target") == "restact.access" && jstr(line, "message").contains(frag)
+}
+
+#[test]
+fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event() {
+    let stub = OtlpStub::start();
+    let mut env = base_env(&stub);
+    env.push(("RESTACT_LOG_FORMAT".into(), "json".into()));
+    env.push(("RESTACT_ACCESS_LOG".into(), "1".into()));
+    let mut host = start_host(&env);
+    let tok = bearer();
+    let grafted = Tp::new(11, 1);
+    let anon = Tp::new(11, 2);
+
+    let mark_g = host.stderr_text().len();
+    let r = send(
+        "PUT",
+        &format!("{}/v1/c8pineleven/g", host.base),
+        &[
+            ("Authorization", &format!("Bearer {tok}")),
+            ("traceparent", &grafted.header()),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"k":"v"}"#),
+    );
+    assert!((200..300).contains(&r.status), "bearer PUT: {} {}", r.status, r.body);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mark_a = host.stderr_text().len();
+    let r = send(
+        "GET",
+        &format!("{}/v1/c8pineleven/g", host.base),
+        &[("traceparent", &anon.header())],
+        None,
+    );
+    assert_eq!(r.status, 200, "anonymous GET: {}", r.body);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let stderr = host.stderr_text();
+    let reqs = collect(&stub, &mut host);
+
+    let g_lines = json_lines(&stderr[mark_g..mark_a]);
+    let a_lines = json_lines(&stderr[mark_a..]);
+    let mut failures = Vec::new();
+
+    // ── (2) post-decision: the access line carries the grafted id, and that
+    //    is the id the request's root is exported under.
+    let Some(g_access_idx) = g_lines.iter().position(|l| is_access_for(l, "c8pineleven/g")) else {
+        panic!("harness: the bearer PUT's JSON access line is missing; stderr window:\n{}", &stderr[mark_g..mark_a]);
+    };
+    let g_tid = jstr(&g_lines[g_access_idx], "trace_id").to_string();
+    if g_tid != grafted.trace {
+        failures.push(format!(
+            "(2) the bearer PUT's access line (written after the auth decision) must carry the \
+             GRAFTED trace id {}; got {g_tid:?}",
+            grafted.trace
+        ));
+    }
+    if !spans(&reqs).iter().any(|s| span_name(s) == "http.server" && trace_id(s) == grafted.trace) {
+        failures.push(format!(
+            "(2) the access line's trace id must be the EXPORTED id: no `http.server` was exported \
+             under {}",
+            grafted.trace
+        ));
+    }
+
+    // ── (3) exactly one correlation line naming inbound + one local id.
+    let corr: Vec<(usize, String)> = g_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let raw = l.to_string();
+            let ids = hex32_runs(&raw);
+            if !ids.contains(&grafted.trace) {
+                return None;
+            }
+            let local = ids.into_iter().find(|t| *t != grafted.trace && is_trace_id(t))?;
+            Some((i, local))
+        })
+        .collect();
+    if corr.len() == 1 {
+        let (ci, local) = &corr[0];
+        // ── (1) ordering: no line AFTER the correlation event carries the
+        //    local id; any that does carry it precedes the event.
+        for (i, l) in g_lines.iter().enumerate() {
+            if jstr(l, "trace_id") == local && i > *ci {
+                failures.push(format!(
+                    "(1) a line written after the graft still carries the LOCAL id {local}: {l}"
+                ));
+            }
+        }
+        if *ci > g_access_idx {
+            failures.push("(3) the correlation event must be written at graft time, before the access line".into());
+        }
+    } else {
+        failures.push(format!(
+            "(3) the grafted request must emit exactly ONE correlation line naming the inbound id {} \
+             and its local id; found {}:\n{}",
+            grafted.trace,
+            corr.len(),
+            g_lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+        ));
+    }
+
+    // ── negative control: the anonymous request is linked, not grafted.
+    let a_corr = a_lines.iter().filter(|l| l.to_string().contains(&anon.trace)).count();
+    if a_corr != 0 {
+        failures.push(format!(
+            "(control) an anonymous request (link only) must emit no line naming the inbound id \
+             {}; found {a_corr}",
+            anon.trace
+        ));
+    }
+    match a_lines.iter().find(|l| is_access_for(l, "c8pineleven/g")) {
+        None => failures.push("(control) harness: the anonymous GET's access line is missing".into()),
+        Some(l) => {
+            let tid = jstr(l, "trace_id");
+            let linked_root = spans_linking_to(&reqs, &anon.trace)
+                .into_iter()
+                .find(|s| span_name(s) == "http.server")
+                .map(|s| trace_id(&s));
+            if tid == anon.trace || linked_root.as_deref() != Some(tid) {
+                failures.push(format!(
+                    "(control) the anonymous GET's access line must carry its own LOCAL exported id \
+                     (the root that links to {}); line trace_id={tid:?}, linked root={linked_root:?}",
+                    anon.trace
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "pin 11 failures:\n{}", failures.join("\n"));
+}
