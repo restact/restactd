@@ -81,6 +81,12 @@ fn contains(hay: &str, needle: &str) -> Result<(), String> {
         Err(format!("expected to contain '{needle}', got '{}'", truncate(hay)))
     }
 }
+/// The OpenAPI `paths` key the host emits for a discovery verb route.
+// TDD stub: real body lands in the next commit.
+fn openapi_path_key(_route: &str) -> String {
+    unimplemented!()
+}
+
 fn truncate(s: &str) -> String {
     if s.len() > 160 {
         // MIN-13: back off to the nearest char boundary ≤ 160 so slicing a multi-byte
@@ -1226,7 +1232,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         if let Some(verbs) = dv["verbs"].as_array() {
             for entry in verbs {
                 if let Some(route) = entry["route"].as_str() {
-                    let key = format!("/v1/{route}");
+                    let key = openapi_path_key(route);
                     if !paths.contains_key(&key) {
                         return Err(format!("verb route {key} missing from openapi paths"));
                     }
@@ -1654,5 +1660,51 @@ fn report_and_exit(records: &[Record]) {
     println!("\n{pass} passed, {fail} failed, {warn} warned, {skip} skipped");
     if fail > 0 {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::openapi_path_key;
+
+    #[test]
+    fn single_wildcard_unchanged() {
+        assert_eq!(openapi_path_key("docs/{id}:read"), "/v1/docs/{id}:read");
+    }
+
+    #[test]
+    fn two_wildcards_second_becomes_id2() {
+        assert_eq!(openapi_path_key("a/{id}/b/{id}:probe"), "/v1/a/{id}/b/{id2}:probe");
+    }
+
+    #[test]
+    fn three_wildcards_number_sequentially() {
+        assert_eq!(openapi_path_key("a/{id}/b/{id}/c/{id}:v"), "/v1/a/{id}/b/{id2}/c/{id3}:v");
+    }
+
+    #[test]
+    fn no_wildcards_unchanged() {
+        assert_eq!(openapi_path_key("docs:list"), "/v1/docs:list");
+        assert_eq!(openapi_path_key("docs"), "/v1/docs");
+    }
+
+    #[test]
+    fn literal_id2_segment_is_not_a_wildcard() {
+        // A literal segment spelled `id2` (or `{id2}`) is left alone and does
+        // not consume a wildcard number.
+        assert_eq!(openapi_path_key("id2/{id}/id2/{id}:v"), "/v1/id2/{id}/id2/{id2}:v");
+        assert_eq!(openapi_path_key("a/{id2}/{id}:v"), "/v1/a/{id2}/{id}:v");
+    }
+
+    #[test]
+    fn genuinely_missing_route_still_fails_lookup() {
+        let mut paths = serde_json::Map::new();
+        paths.insert("/v1/a/{id}/b/{id2}:probe".into(), serde_json::json!({}));
+        assert!(paths.contains_key(&openapi_path_key("a/{id}/b/{id}:probe")));
+        // Not the disambiguated key, and not a different route: absent.
+        assert!(!paths.contains_key(&openapi_path_key("a/{id}/b/{id}:other")));
+        assert!(!paths.contains_key(&openapi_path_key("a/{id}/c/{id}:probe")));
+        // The old literal key must not be what we look up for a multi-wildcard route.
+        assert_ne!(openapi_path_key("a/{id}/b/{id}:probe"), "/v1/a/{id}/b/{id}:probe");
     }
 }
