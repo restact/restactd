@@ -231,3 +231,25 @@ protocol-invisible.
    `register_native_verb` **and** `register_route`, and process-isolation parity (the worker re-runs
    the builder). Still open: the identity-adapter hook; extracting the example engine to its own crate.
 3. **Provider registration** (ADR-0051) + the request-context capability.
+
+## Amendment (2026-09-28) — a third `HostBuilder` method, and the default router shrinks
+
+[ADR-0106](0106-builtin-site-off-by-default.md) adds a third registration method,
+`HostBuilder::with_builtin_site()` — additive, like `register_native_verb`/`register_route`, and
+still chainable/idempotent — that opts a host into the reference host's own demo static site
+(the former Phase-6 block) and its `repo_doc` in-repo-docs fallback. It amends this ADR in three
+ways:
+
+- **The Phase-2 hook list gains a method.** §"The embedding API" and its `HostBuilder` snippet
+  should be read as three methods, not two, wherever this ADR shows the builder's surface.
+- **The default builder's router no longer includes the Phase-6 site.** Every embedder's `/`, the
+  9 other site pages, `/uses/{name}`, the 3 assets and the 6 example sources are free custom-route
+  territory by default — a plain `HostBuilder::new()` mounts none of them, so `register_route("GET",
+  "/", …)` no longer collides at build time as this ADR's own "additive only" framing once implied
+  it would.
+- **`configure_host()` gains a second stock-only variable** beside `RESTACT_DEMO_NATIVE`:
+  `RESTACT_BUILTIN_SITE`, read the same way (only in `configure_host()`, never in `run()`/`serve()`),
+  so an embedding binary is unaffected by it.
+
+No other decision here changes: native verbs, `NativeCtx`, `register_route`'s shape and its
+`(path, method)` collision panic, and process-isolation determinism are all as this ADR describes.

@@ -1,7 +1,7 @@
 # ADR-0106 — The built-in static site is off by default: `HostBuilder::with_builtin_site()` and `RESTACT_BUILTIN_SITE` turn it on
 
-- Status: proposed (direction approved by the consumer's owner 2026-09-28; stays proposed until the
-  implementation PR)
+- Status: Accepted (2026-09-28) — implemented in the same-dated PR: `HostBuilder::with_builtin_site()`,
+  `RESTACT_BUILTIN_SITE`, `build_router_with`'s D7 split, and the migration list's opt-in/doc sites
 - Date: 2026-09-28
 
 ## Context
