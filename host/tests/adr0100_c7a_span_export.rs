@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use c7a_host::HostProc;
-use otlp_stub::{attr_keys, has_span_named, span_name, spans, trace_id, OtlpStub};
+use otlp_stub::{attr_keys, has_span_named, log_records, span_name, spans, trace_id, OtlpStub};
 
 /// See `adr0100_c7a_d2_gating.rs`: four default batch-schedule periods.
 const EXPORT_WAIT: Duration = Duration::from_secs(20);
@@ -111,21 +111,47 @@ const F2_FORBIDDEN_KEYS: &[&str] = &[
 #[test]
 fn c7a_pin5_env_sampler_is_honoured_always_off_records_nothing_always_on_does() {
     let off_stub = OtlpStub::start();
-    let off_host = HostProc::start(&[
+    let mut off_host = HostProc::start(&[
         ("OTEL_EXPORTER_OTLP_ENDPOINT", &off_stub.base_url()),
         ("OTEL_TRACES_SAMPLER", "always_off"),
         ("OTEL_TRACES_SAMPLER_ARG", "0"),
+        ("RESTACT_ACCESS_LOG", "1"),
     ]);
     off_host.drive_traffic("pin5off");
-    // A bounded NEGATIVE wait: give a wrongly-exporting host every chance to
-    // show up, then assert it did not.
-    let false_positive = off_stub.wait_for(std::time::Duration::from_secs(3), |r| has_span_named(r, "http.server"));
+    // Fix round 1 (B2, review-C8.md): a bounded wait races the batch
+    // processor's own default 5 s schedule delay (`c7a_host.rs` scrubs
+    // `OTEL_BSP_SCHEDULE_DELAY`, so it stays at that default) — a 3 s window
+    // proved nothing, because the first export simply hadn't ticked yet
+    // either way. SIGTERM the host instead, the same bounded-shutdown flush
+    // every other pin in this suite relies on (`c8_support::collect`), so
+    // the assertion below is a real "off", not a race against an unflushed
+    // batch.
+    off_host.sigterm();
+    let exited = off_host.wait_exit(Duration::from_secs(30));
     assert!(
-        !false_positive,
-        "pin 5 (ADR-0100 C.8 ruling 1): OTEL_TRACES_SAMPLER=always_off must record NOTHING; stub \
-         saw:\n{}\nstderr:\n{}",
+        exited.is_some(),
+        "harness: the always_off host did not exit within 30 s of SIGTERM; stderr:\n{}",
+        off_host.stderr_text()
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let off_reqs = off_stub.requests();
+    assert!(
+        !has_span_named(&off_reqs, "http.server"),
+        "pin 5 (ADR-0100 C.8 ruling 1): OTEL_TRACES_SAMPLER=always_off must record NOTHING, even after a \
+         flush; stub saw:\n{}\nstderr:\n{}",
         off_stub.summary(),
         off_host.stderr_text()
+    );
+    // Same-host presence control (B2): something DID flush and reach the
+    // stub after SIGTERM, so the absence above is a real "off" and not a
+    // dead stub or a harness no-op that could never have caught a
+    // wrongly-exporting host either.
+    assert!(
+        log_records(&off_reqs).iter().any(|r| r.scope == "restact.access"),
+        "harness: the always_off host's own access-log record never reached the stub after a flush; \
+         the negative above would be vacuous (it could never distinguish a correct host from a dead \
+         stub). stub saw:\n{}",
+        off_stub.summary()
     );
 
     let on_stub = OtlpStub::start();

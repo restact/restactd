@@ -1571,6 +1571,24 @@ pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// above) — `TARGET_INVOKE`/the `restact.invoke` span already share a name
 /// the same way (review B6-c34.md n-2).
 pub(crate) const TARGET_AUTH: &str = "restact.auth";
+/// ADR-0100 C.8's R2 graft decision (`otlp::graft::decide`) — the
+/// pre-decision event and the correlation event it pairs with both fire on
+/// this target, DECLARED here rather than left at the module's default
+/// (`restact_host::telemetry::otlp::graft`) so pin 11's stderr fixture can
+/// pin an exact value instead of a module path that would move if the code
+/// were ever reorganized, and so a line on an OpenTelemetry-crate-family target
+/// (that crate's own diagnostics, e.g. its lazy first-instrument creation
+/// notice) can never be mistaken for one of these two events (fix round 1,
+/// review-C8.md B1). Both consts are `otel`-only: the R2 graft mechanism
+/// they name compiles only under that feature (`telemetry.rs`'s
+/// `mod otlp::graft`), so a default build never references them.
+#[cfg(feature = "otel")]
+pub(crate) const TARGET_GRAFT: &str = "restact.graft";
+/// The pre-decision event's fixed `message` (pin 11's ordering half,
+/// ADR-0100 C.8 ruling 5) — emitted before the graft table is ever touched,
+/// so a line carrying it always shows the LOCAL trace id.
+#[cfg(feature = "otel")]
+pub(crate) const MSG_PRE_GRAFT_DECISION: &str = "pre-graft-decision";
 /// ADR-0100 B.6 cluster 7a: `secrets.rs`'s secrets-backend boot interlocks —
 /// the FILE-backend open/boot-check fatal refusals, the partial-config and
 /// unrecognized-scheme fatal refusals, and (feature `openbao`) the

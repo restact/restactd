@@ -531,8 +531,13 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
 /// test: the async CONTINUATION's spans (`restact.invoke`, and whatever it
 /// parents) roll up to their OWN dedicated root — never the kickoff's
 /// `http.server` span, and never a poll's root.
+// Fix round 1 (review-C8.md check-list 4): renamed from
+// `async_operation_continuation_stays_in_the_kickoff_requests_trace` — that
+// name said the OPPOSITE of what this test (and the ruled C.8 design) now
+// asserts: the continuation gets its OWN new root and never rolls up to the
+// kickoff's trace.
 #[tokio::test]
-async fn async_operation_continuation_stays_in_the_kickoff_requests_trace() {
+async fn async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace() {
     require_js_runner!();
     let st = js_state();
     deploy_js(&st, "verb=spans:asynccarry&kind=action", "function invoke(i){ return i; }").await;

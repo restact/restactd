@@ -135,13 +135,50 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
         if ci > g_access_idx {
             failures.push("(3) the correlation event must be written at graft time, before the access line".into());
         }
-        let pre: Vec<&serde_json::Value> =
-            g_lines[..ci].iter().filter(|l| locals.iter().any(|t| t == jstr(l, "trace_id"))).collect();
+        // Fix round 1 (B1, review-C8.md): a candidate pre-decision line must
+        // be THE production event, not merely any line whose `trace_id`
+        // happens to coincide with a local id — an `opentelemetry_sdk`
+        // internal diagnostic (e.g. its lazy first-instrument-creation
+        // notice) also carries a `trace_id` field and satisfied the OLD,
+        // looser filter below by pure ordering/id coincidence. It counts
+        // only if ALL hold: target/message equal the production event's
+        // declared constants (`restact.graft` / `pre-graft-decision`,
+        // `telemetry/facade.rs`'s `TARGET_GRAFT`/`MSG_PRE_GRAFT_DECISION`);
+        // its OWN `fields.local_trace_id` equals its own top-level
+        // `trace_id`; that same value equals the correlation event's own
+        // `fields.local_trace_id`; and it carries no `fields.remote_trace_id`
+        // (a post-decision line never has this shape). Any `opentelemetry`-
+        // family target never counts, checked explicitly even though the
+        // exact-target check above already excludes it.
+        let corr_local_field = g_lines[ci]
+            .get("fields")
+            .and_then(|f| f.get("local_trace_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let is_pre_decision_event = |l: &serde_json::Value| -> bool {
+            let target = jstr(l, "target");
+            if target.starts_with("opentelemetry") {
+                return false;
+            }
+            if target != "restact.graft" || jstr(l, "message") != "pre-graft-decision" {
+                return false;
+            }
+            let Some(fields) = l.get("fields") else { return false };
+            if fields.get("remote_trace_id").is_some() {
+                return false;
+            }
+            let Some(field_local) = fields.get("local_trace_id").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            field_local == jstr(l, "trace_id") && field_local == corr_local_field
+        };
+        let pre: Vec<&serde_json::Value> = g_lines[..ci].iter().filter(|l| is_pre_decision_event(l)).collect();
         if pre.is_empty() {
             failures.push(format!(
-                "(1) a line written BEFORE the auth decision (before the correlation event) must carry the \
-                 LOCAL trace id as its trace_id VALUE, and that id must be the one the correlation event \
-                 names (candidates {locals:?}); lines before the event:\n{}",
+                "(1) a line written BEFORE the auth decision (before the correlation event) must be THE \
+                 pre-decision event (target=\"restact.graft\", message=\"pre-graft-decision\"), whose OWN \
+                 fields.local_trace_id equals its own trace_id and the correlation event's fields.local_trace_id \
+                 ({corr_local_field:?}), and carries no fields.remote_trace_id; lines before the event:\n{}",
                 g_lines[..ci].iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
             ));
         }

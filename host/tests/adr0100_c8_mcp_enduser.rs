@@ -174,11 +174,14 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
 ///
 /// Today the span half already holds (the custom route authenticates under a
 /// `restact.auth` span, `authenticate_in_span`) — this is a regression guard
-/// for C.8's rework of that call site. The log half is vacuous today: a custom
-/// route emits no exported log record (no access line; its egress audit is a
-/// `restact.guest.*` target, which export never admits) — recorded, not
-/// required, because the ruling did not require a custom-route record to
-/// exist.
+/// for C.8's rework of that call site.
+///
+/// Fix round 1 (S2, review-C8.md): this test used to also loop over
+/// `log_records` for each webfinger trace and check their `enduser.id` — a
+/// custom route emits NO exported log record (no access line; its egress
+/// audit is a `restact.guest.*` target, which export never admits), so that
+/// loop's body could never run and the check was dead assertion code.
+/// Dropped, sanctioned; the span half above is the only live check.
 #[test]
 fn c8_custom_route_authenticated_request_exports_enduser_id() {
     let stub = OtlpStub::start();
@@ -227,17 +230,6 @@ fn c8_custom_route_authenticated_request_exports_enduser_id() {
         let ids = enduser_in(t);
         if ids.iter().any(|v| v != SUBJECT) {
             failures.push(format!("a webfinger trace carries an enduser.id other than {SUBJECT:?}: {ids:?}"));
-        }
-        let recs: Vec<_> = log_records(&reqs).into_iter().filter(|r| r.trace_id() == *t).collect();
-        let authed = !ids.is_empty();
-        for rec in &recs {
-            let v = rec.attr_str("enduser.id");
-            if authed && v.as_deref() != Some(SUBJECT) {
-                failures.push(format!("a log record ({}) of the authenticated custom-route request lacks enduser.id={SUBJECT:?}", rec.scope));
-            }
-            if !authed && v.is_some() {
-                failures.push(format!("a log record ({}) of an unauthenticated custom-route request carries enduser.id {v:?}", rec.scope));
-            }
         }
     }
     assert!(failures.is_empty(), "custom-route enduser.id failures:\n{}", failures.join("\n"));

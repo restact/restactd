@@ -994,8 +994,10 @@ mod otlp {
         };
         use opentelemetry_sdk::Resource;
 
+        use tracing_subscriber::registry::{LookupSpan, Registry};
+
         use super::super::facade;
-        use super::{InboundTraceparent, TelemetryError};
+        use super::{InboundTraceparent, RouteSubjectExt, TelemetryError};
 
         /// C.8a's proposed per-root cap (spans + logs together): comfortably
         /// under a normal request's span count, well under the bounds pin's
@@ -1077,8 +1079,21 @@ mod otlp {
             tombstone: Mutex<(HashMap<TraceId, TraceId>, VecDeque<TraceId>)>,
             /// Spans that ended carrying a link into a trace that was
             /// STILL pending at that moment — released (and re-driven
-            /// through `on_span_end`) once that trace's root resolves.
-            link_waiters: Mutex<HashMap<TraceId, Vec<SpanData>>>,
+            /// through `on_span_end`) once that trace's root resolves, or
+            /// evicted by the SAME age rule as a pending root (ruling 5c)
+            /// if its target kickoff never finalizes — the `Instant` is
+            /// each entry's OWN first-park time, never refreshed by a later
+            /// arrival, so a waiter cannot out-live `ROOT_MAX_AGE` merely
+            /// because siblings keep parking behind it.
+            link_waiters: Mutex<HashMap<TraceId, (Instant, Vec<SpanData>)>>,
+            /// Spans flushed off an AGED-OUT root (ruling 5b) or an
+            /// evicted [`Self::link_waiters`] entry (ruling 5c) — there is
+            /// no synchronous return path from the background sweep thread
+            /// back to the real exporter, so these wait here for the NEXT
+            /// real [`GraftProcessor`] call (`on_end`/`force_flush`/
+            /// `shutdown_with_timeout`, all of which drain this queue
+            /// first) to actually forward them.
+            aged_span_flush: Mutex<Vec<SpanData>>,
             global_items: AtomicUsize,
             roots: AtomicUsize,
             /// R2's required drop/overflow counter (ruling 4) — no metric
@@ -1110,6 +1125,7 @@ mod otlp {
                     shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
                     tombstone: Mutex::new((HashMap::new(), VecDeque::new())),
                     link_waiters: Mutex::new(HashMap::new()),
+                    aged_span_flush: Mutex::new(Vec::new()),
                     global_items: AtomicUsize::new(0),
                     roots: AtomicUsize::new(0),
                     drops: AtomicU64::new(0),
@@ -1159,6 +1175,15 @@ mod otlp {
                 self.global_items.load(Ordering::Relaxed)
             }
 
+            /// Drains every span the age sweep (ruling 5b) or a
+            /// [`Self::link_waiters`] eviction (ruling 5c) has queued since
+            /// the last drain — the ONLY way those spans ever reach the
+            /// real exporter, since the background sweep thread holds no
+            /// processor handle of its own.
+            fn drain_aged_span_flush(&self) -> Vec<SpanData> {
+                std::mem::take(&mut *self.aged_span_flush.lock().unwrap_or_else(Self::poisoned))
+            }
+
             /// `on_start` of a candidate root: tracked only under the
             /// concurrent-root budget (ruling 4) — beyond it a root is
             /// simply never registered, and every later call for its trace
@@ -1196,22 +1221,30 @@ mod otlp {
             /// already overflowed (ruling 4's fallback applies to a
             /// decision made AFTER the overflow too, not only one made
             /// before it).
-            fn decide(&self, id: TraceId, decision: Decision) {
+            /// Returns the decision actually RECORDED (which may be a
+            /// downgrade of `decision`, per the overflow fallback above),
+            /// or `None` when `id` is not a tracked root at all — untracked
+            /// because it was never started (the concurrent-root budget was
+            /// full), or because it already ended. The caller (ruling 7,
+            /// fix round 1) uses this to tell an actual graft from one that
+            /// never happened, so the correlation line never claims
+            /// "adopted" for a decision that silently went nowhere.
+            fn decide(&self, id: TraceId, decision: Decision) -> Option<Decision> {
                 let mut shard = self.shard_for(id).lock().unwrap_or_else(Self::poisoned);
-                if let Some(root) = shard.pending.get_mut(&id) {
-                    if matches!(root.decision, Decision::Unknown) {
-                        root.decision = if root.overflowed {
-                            match decision {
-                                Decision::Remote { trace_id, span_id, flags } => {
-                                    Decision::Link { trace_id, span_id, flags }
-                                }
-                                other => other,
+                let root = shard.pending.get_mut(&id)?;
+                if matches!(root.decision, Decision::Unknown) {
+                    root.decision = if root.overflowed {
+                        match decision {
+                            Decision::Remote { trace_id, span_id, flags } => {
+                                Decision::Link { trace_id, span_id, flags }
                             }
-                        } else {
-                            decision
-                        };
-                    }
+                            other => other,
+                        }
+                    } else {
+                        decision
+                    };
                 }
+                Some(root.decision)
             }
 
             fn tombstone_lookup(&self, id: TraceId) -> Option<TraceId> {
@@ -1270,7 +1303,7 @@ mod otlp {
             fn on_span_end(&self, mut sd: SpanData) -> Vec<SpanData> {
                 if let Some(target) = self.rewrite_or_find_park_target(&mut sd) {
                     let mut w = self.link_waiters.lock().unwrap_or_else(Self::poisoned);
-                    w.entry(target).or_default().push(sd);
+                    w.entry(target).or_insert_with(|| (Instant::now(), Vec::new())).1.push(sd);
                     return Vec::new();
                 }
                 let tid = sd.span_context.trace_id();
@@ -1287,7 +1320,10 @@ mod otlp {
                     };
                     drop(shard);
                     self.roots.fetch_sub(1, Ordering::Relaxed);
-                    self.global_items.fetch_sub(root.buffered_spans.len(), Ordering::Relaxed);
+                    self.global_items.fetch_sub(
+                        root.buffered_spans.len() + root.buffered_logs.len(),
+                        Ordering::Relaxed,
+                    );
                     return self.finalize_root(tid, root, sd);
                 }
                 let Some(root) = shard.pending.get_mut(&tid) else {
@@ -1369,7 +1405,7 @@ mod otlp {
                     let mut w = self.link_waiters.lock().unwrap_or_else(Self::poisoned);
                     w.remove(&tid)
                 };
-                if let Some(waiters) = waiters {
+                if let Some((_, waiters)) = waiters {
                     for parked in waiters {
                         out.extend(self.on_span_end(parked));
                     }
@@ -1382,8 +1418,15 @@ mod otlp {
             /// buffering the way the span side's `WRITES=400` pin does, so
             /// this stays the simpler of the two: once a decision is known
             /// a record is rewritten-or-passed-through immediately, never
-            /// held). Returns `true` when the caller should forward `data`
-            /// itself right now.
+            /// held). Ruling 5a (fix round 1, review-C8.md): a buffered LOG
+            /// record counts against the SAME per-root/global item budgets
+            /// a buffered SPAN does (the ADR's "256 spans+logs"), degrading
+            /// to an unmodified flush plus a link fallback exactly like the
+            /// span side's overflow — and, once a root has overflowed
+            /// (from EITHER side), a log record for it is never buffered
+            /// again, matching [`Self::on_span_end`]'s own
+            /// `if root.overflowed` short-circuit. Returns `true` when the
+            /// caller should forward `data` itself right now.
             fn on_log_emit(&self, data: &mut SdkLogRecord, scope: &InstrumentationScope) -> bool {
                 let Some(tc) = data.trace_context().cloned() else {
                     return true;
@@ -1397,6 +1440,9 @@ mod otlp {
                 let Some(root) = g.pending.get_mut(&tc.trace_id) else {
                     return true;
                 };
+                if root.overflowed {
+                    return true;
+                }
                 match root.decision {
                     Decision::Remote { trace_id, .. } => {
                         drop(g);
@@ -1406,6 +1452,33 @@ mod otlp {
                     Decision::Local | Decision::Link { .. } => true,
                     Decision::Unknown => {
                         root.buffered_logs.push((data.clone(), scope.clone()));
+                        let total_here = root.buffered_spans.len() + root.buffered_logs.len();
+                        let global_now = self.global_items.fetch_add(1, Ordering::Relaxed) + 1;
+                        if total_here <= self.max_items_per_root && global_now <= self.global_item_budget {
+                            return false;
+                        }
+                        root.overflowed = true;
+                        if let Decision::Remote { trace_id, span_id, flags } = root.decision {
+                            root.decision = Decision::Link { trace_id, span_id, flags };
+                        }
+                        let flushed_spans = std::mem::take(&mut root.buffered_spans);
+                        let flushed_logs = std::mem::take(&mut root.buffered_logs);
+                        drop(g);
+                        self.global_items.fetch_sub(
+                            flushed_spans.len() + flushed_logs.len(),
+                            Ordering::Relaxed,
+                        );
+                        self.drops.fetch_add(1, Ordering::Relaxed);
+                        if !flushed_spans.is_empty() {
+                            let mut q = self.aged_span_flush.lock().unwrap_or_else(Self::poisoned);
+                            q.extend(flushed_spans);
+                        }
+                        for (rec, sc) in flushed_logs {
+                            self.emit_via_sink(rec, sc);
+                        }
+                        // `data` itself was already flushed above (it is the
+                        // last entry of `flushed_logs`) — the caller must
+                        // not forward it a second time.
                         false
                     }
                 }
@@ -1430,31 +1503,81 @@ mod otlp {
                 self.tombstone_lookup(local).unwrap_or(local)
             }
 
-            /// Evict roots older than `max_age` whose `http.server` span
-            /// never ended (a long-lived SSE stream is the live case) —
-            /// their buffered spans are dropped (never exported; the root
-            /// itself never reached `on_end` to decide anything for them
-            /// either) and counted, so memory never grows without bound.
+            /// Ruling 5b (fix round 1, review-C8.md 2(c)): a root older
+            /// than `max_age` whose `http.server` span never ended (a slow
+            /// upload with no body timeout is the realistic case — the
+            /// ADR's own "long-lived SSE stream" example is wrong, D4 gives
+            /// an SSE request no long-lived span) is treated exactly like
+            /// an OVERFLOWED root, never dropped outright: its buffer is
+            /// flushed UNMODIFIED (queued for [`Self::drain_aged_span_flush`]
+            /// on the span side, sent immediately on the log side) and a
+            /// desired `Remote` grant is downgraded to a `Link` fallback —
+            /// but the shard entry ITSELF is kept, because the root's own
+            /// span has not ended yet; when it finally does, `on_span_end`
+            /// must still find this (now-overflowed) entry so
+            /// `finalize_root` can stamp the link fallback onto the root
+            /// itself, rather than exporting it with no parent, no link and
+            /// no `parent_source` at all. [`Self::link_waiters`] entries
+            /// whose kickoff never finalizes are evicted by the SAME age
+            /// rule (ruling 5c) and their parked spans join the same flush
+            /// queue, never silently dropped. Returns the number of
+            /// pending-root buffers flushed this pass (link-waiter
+            /// evictions are counted separately, via [`Self::drop_count`]).
             fn sweep_aged(&self, max_age: Duration) -> usize {
-                let mut evicted = 0usize;
+                let mut flushed_roots = 0usize;
                 for shard_mutex in &self.shards {
-                    let mut shard = shard_mutex.lock().unwrap_or_else(Self::poisoned);
-                    let stale: Vec<TraceId> = shard
-                        .pending
-                        .iter()
-                        .filter(|(_, r)| r.started_at.elapsed() > max_age)
-                        .map(|(k, _)| *k)
-                        .collect();
-                    for tid in stale {
-                        if let Some(root) = shard.pending.remove(&tid) {
-                            self.roots.fetch_sub(1, Ordering::Relaxed);
-                            self.global_items.fetch_sub(root.buffered_spans.len(), Ordering::Relaxed);
+                    let mut spans_to_flush: Vec<SpanData> = Vec::new();
+                    let mut logs_to_flush: Vec<(SdkLogRecord, InstrumentationScope)> = Vec::new();
+                    {
+                        let mut shard = shard_mutex.lock().unwrap_or_else(Self::poisoned);
+                        for root in shard.pending.values_mut() {
+                            if root.overflowed || root.started_at.elapsed() <= max_age {
+                                continue;
+                            }
+                            root.overflowed = true;
+                            if let Decision::Remote { trace_id, span_id, flags } = root.decision {
+                                root.decision = Decision::Link { trace_id, span_id, flags };
+                            }
+                            let rs = std::mem::take(&mut root.buffered_spans);
+                            let rl = std::mem::take(&mut root.buffered_logs);
+                            self.global_items.fetch_sub(rs.len() + rl.len(), Ordering::Relaxed);
+                            spans_to_flush.extend(rs);
+                            logs_to_flush.extend(rl);
                             self.drops.fetch_add(1, Ordering::Relaxed);
-                            evicted += 1;
+                            flushed_roots += 1;
                         }
                     }
+                    if !spans_to_flush.is_empty() {
+                        let mut q = self.aged_span_flush.lock().unwrap_or_else(Self::poisoned);
+                        q.extend(spans_to_flush);
+                    }
+                    for (rec, scope) in logs_to_flush {
+                        self.emit_via_sink(rec, scope);
+                    }
                 }
-                evicted
+                // Ruling 5c: a link_waiters entry whose target kickoff never
+                // finalizes is evicted by this SAME age rule — its parked
+                // spans are flushed unmodified too, never lost.
+                let stale_waiters: Vec<TraceId> = {
+                    let w = self.link_waiters.lock().unwrap_or_else(Self::poisoned);
+                    w.iter().filter(|(_, (started, _))| started.elapsed() > max_age).map(|(k, _)| *k).collect()
+                };
+                if !stale_waiters.is_empty() {
+                    let mut w = self.link_waiters.lock().unwrap_or_else(Self::poisoned);
+                    let mut parked_to_flush: Vec<SpanData> = Vec::new();
+                    for tid in stale_waiters {
+                        if let Some((_, parked)) = w.remove(&tid) {
+                            self.drops.fetch_add(1, Ordering::Relaxed);
+                            parked_to_flush.extend(parked);
+                        }
+                    }
+                    drop(w);
+                    if !parked_to_flush.is_empty() {
+                        let mut q = self.aged_span_flush.lock().unwrap_or_else(Self::poisoned);
+                        q.extend(parked_to_flush);
+                    }
+                }
+                flushed_roots
             }
         }
 
@@ -1554,21 +1677,126 @@ mod otlp {
                 assert_eq!(t.pending_root_count(), 2);
             }
 
-            /// An age-sweep evicts a root whose span never ends (a
-            /// long-lived stream is the live case), so its buffer cannot
-            /// hold memory forever.
+            /// Ruling 5b (fix round 1, review-C8.md 2(c)): an age-sweep
+            /// FLUSHES a root's buffer whose `http.server` span never ends
+            /// in time (a slow upload with no body timeout is the
+            /// realistic case) — unmodified, never dropped — and downgrades
+            /// a desired `Remote` grant to a `Link` fallback, exactly like
+            /// the per-root/global overflow path. The shard slot is kept
+            /// (not freed): the root's own span has not ended, so there is
+            /// no root `SpanData` yet to stamp the link fallback onto; that
+            /// happens later, normally, when the root finally DOES end and
+            /// `finalize_root` finds this (now-overflowed) entry still
+            /// present. Superseded the old (pre-fix-round) assertion that
+            /// the slot was FREED and the buffer silently dropped — that
+            /// shape is exactly the "no parent, no link, no parent_source"
+            /// defect the review found.
             #[test]
-            fn age_sweep_evicts_a_root_that_never_ends() {
+            fn age_sweep_flushes_a_root_that_never_ends_and_marks_it_overflowed() {
                 let t = test_table_with_limits(1_000, 1_000, 100, 100);
                 let root = tid(1);
                 assert!(t.start_root(root));
+                t.decide(root, Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED });
                 t.on_span_end(fake_span(root, sid(1), sid(0)));
                 assert_eq!(t.pending_root_count(), 1);
                 std::thread::sleep(Duration::from_millis(5));
-                let evicted = t.sweep_aged(Duration::from_millis(1));
-                assert_eq!(evicted, 1);
-                assert_eq!(t.pending_root_count(), 0, "an aged-out root must free its slot");
-                assert!(t.drop_count() >= 1, "an age-sweep eviction must be counted too");
+                let flushed_roots = t.sweep_aged(Duration::from_millis(1));
+                assert_eq!(flushed_roots, 1);
+                assert_eq!(t.pending_root_count(), 1, "an aged-out root keeps its slot until it actually ends");
+                assert!(t.drop_count() >= 1, "an age-sweep flush must be counted too");
+                let drained = t.drain_aged_span_flush();
+                assert_eq!(drained.len(), 1, "the buffered child span must be FLUSHED, not dropped");
+                assert_eq!(
+                    drained[0].span_context.trace_id(),
+                    root,
+                    "flushed UNMODIFIED — still under the LOCAL trace id, never rewritten"
+                );
+                // The root itself finally ends, very late: it must still
+                // get the link fallback, never nothing.
+                let out = t.on_span_end(fake_root(root, sid(999)));
+                assert!(
+                    out.iter().any(|s| !s.links.links.is_empty()),
+                    "the aged-out root's eventual end must still carry the link fallback, not export with \
+                     no parent, no link and no parent_source at all"
+                );
+                assert_eq!(t.pending_root_count(), 0, "the root is freed once it actually ends");
+            }
+
+            /// Ruling 5c: a [`link_waiters`] entry — a span parked because
+            /// its link target trace was still pending — is evicted by the
+            /// SAME age rule when that target never finalizes, and its
+            /// parked span is flushed (never silently lost) exactly like an
+            /// aged-out root's buffer.
+            #[test]
+            fn link_waiters_entry_is_evicted_by_the_same_age_rule_when_its_kickoff_never_finalizes() {
+                let t = test_table_with_limits(1_000, 1_000, 100, 100);
+                let kickoff = tid(1);
+                assert!(t.start_root(kickoff));
+                let continuation_root = tid(2);
+                let mut parked = fake_root(continuation_root, sid(1));
+                parked.links.links.push(Link::new(
+                    SpanContext::new(kickoff, sid(2), TraceFlags::SAMPLED, false, TraceState::default()),
+                    Vec::new(),
+                    0,
+                ));
+                let out = t.on_span_end(parked);
+                assert!(out.is_empty(), "a span linking to a STILL-PENDING trace must be parked, not forwarded");
+                std::thread::sleep(Duration::from_millis(5));
+                t.sweep_aged(Duration::from_millis(1));
+                let drained = t.drain_aged_span_flush();
+                assert!(
+                    drained.iter().any(|s| s.span_context.trace_id() == continuation_root),
+                    "a link_waiters entry whose kickoff never finalizes must be evicted (flushed, not lost) \
+                     by the same age rule; drained: {:?}",
+                    drained.iter().map(|s| s.span_context.trace_id()).collect::<Vec<_>>()
+                );
+            }
+
+            /// Ruling 5a: a buffered LOG record counts against the SAME
+            /// per-root/global item budgets a buffered SPAN does (the
+            /// ADR's "256 spans+logs") — overflowing via logs alone
+            /// degrades to an unmodified flush plus a link fallback, and is
+            /// counted, exactly like the span side.
+            #[test]
+            fn buffered_logs_count_against_the_per_root_budget_and_overflow_the_same_way() {
+                use opentelemetry::logs::{Logger as _, LoggerProvider as _};
+                use opentelemetry_sdk::logs::SdkLoggerProvider;
+
+                let provider = SdkLoggerProvider::builder().build();
+                let logger = provider.logger("test");
+                let scope = InstrumentationScope::builder("test").build();
+                let t = test_table_with_limits(4, 1_000, 100, 100);
+                let root = tid(1);
+                assert!(t.start_root(root));
+                // The log side only ever buffers while the decision is
+                // still `Unknown` (unchanged, pre-existing design) — so a
+                // PURE log overflow happens with no decision made yet.
+                let mut forwarded = 0usize;
+                for _ in 0..6 {
+                    let mut rec = logger.create_log_record();
+                    rec.set_trace_context(root, sid(1), Some(TraceFlags::SAMPLED));
+                    if t.on_log_emit(&mut rec, &scope) {
+                        forwarded += 1;
+                    }
+                }
+                assert_eq!(t.drop_count(), 1, "exactly one overflow must be counted");
+                assert_eq!(
+                    forwarded, 1,
+                    "the first 5 records are buffered-then-flushed-via-sink (never returned to the caller); \
+                     only the 6th, arriving AFTER `overflowed` was set, is forwarded directly"
+                );
+                // A decision made AFTER a log-only overflow must still be
+                // downgraded to a Link fallback — the SAME pre-existing
+                // `GraftTable::decide` fallback a span-triggered overflow
+                // already relies on; this proves the log side's `overflowed`
+                // flag feeds that same mechanism.
+                t.decide(root, Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED });
+                let out = t.on_span_end(fake_root(root, sid(999)));
+                assert!(
+                    out.iter().any(|s| !s.links.links.is_empty()),
+                    "a log-triggered overflow must downgrade a LATER-decided Remote grant to a LINK \
+                     fallback too"
+                );
             }
 
             /// Sharding: many concurrently-pending roots, deliberately
@@ -1669,14 +1897,50 @@ mod otlp {
                 // only) BEFORE the table is touched, then the correlation
                 // event (both ids) right after — `resolved_display_trace_id`
                 // makes the first show the local id and the second (and
-                // everything after) show the grafted one.
-                tracing::debug!(local_trace_id = %local, "pre-graft-decision");
-                table().decide(local, Decision::Remote { trace_id: remote_trace, span_id: remote_span, flags });
-                tracing::debug!(
-                    local_trace_id = %local,
-                    remote_trace_id = %remote_trace,
-                    "trace {local} adopted as parent under inbound trace {remote_trace}"
-                );
+                // everything after) show the grafted one. Both fire on the
+                // DECLARED `facade::TARGET_GRAFT` (fix round 1, B1) — never
+                // the module's default target — so pin 11's stderr fixture
+                // can match the pre-decision line by target+message alone,
+                // never by an incidental id collision with another crate's
+                // own diagnostic (e.g. `opentelemetry_sdk`'s lazy
+                // first-instrument notice, which also happens to carry a
+                // `trace_id` field).
+                tracing::debug!(target: facade::TARGET_GRAFT, local_trace_id = %local, "{}", facade::MSG_PRE_GRAFT_DECISION);
+                let outcome =
+                    table().decide(local, Decision::Remote { trace_id: remote_trace, span_id: remote_span, flags });
+                // Ruling 7 (fix round 1): the correlation line tells the
+                // TRUTH about what actually happened, never assumes it —
+                // `Some(Remote)` is the only outcome that will actually
+                // export with this root as its parent; `Some(Link)` means
+                // an overflow already downgraded the grant before this
+                // decision even landed, and `None` means the root was never
+                // tracked at all (untracked — the concurrent-root budget
+                // was full — or, decisively, a sampler that never records
+                // this trace in the first place: with `always_off` or a
+                // ratio-excluded id, `start_root` is never called, so
+                // nothing is ever grafted no matter what this line said).
+                match outcome {
+                    Some(Decision::Remote { .. }) => tracing::debug!(
+                        target: facade::TARGET_GRAFT,
+                        local_trace_id = %local,
+                        remote_trace_id = %remote_trace,
+                        "trace {local} adopted as parent under inbound trace {remote_trace}"
+                    ),
+                    Some(Decision::Link { .. }) => tracing::debug!(
+                        target: facade::TARGET_GRAFT,
+                        local_trace_id = %local,
+                        remote_trace_id = %remote_trace,
+                        "trace {local} linked to (not adopted from) inbound trace {remote_trace}: \
+                         its root already overflowed the graft table's per-root/global budget"
+                    ),
+                    _ => tracing::debug!(
+                        target: facade::TARGET_GRAFT,
+                        local_trace_id = %local,
+                        remote_trace_id = %remote_trace,
+                        "trace {local} not grafted under inbound trace {remote_trace}: its root is not \
+                         tracked (never sampled/recorded, or the concurrent-root budget was full)"
+                    ),
+                }
             } else {
                 table().decide(local, Decision::Link { trace_id: remote_trace, span_id: remote_span, flags });
             }
@@ -1710,7 +1974,148 @@ mod otlp {
                 );
                 span.add_link(link_sc);
             }
+            // Fix round 1, item 6 (review-C8.md check-list 4a): the
+            // continuation is a NEW ROOT, never a child of the kickoff, so
+            // `LogAppenderLayer::on_event`'s ancestor walk
+            // (`ctx.event_scope`) finds no `http.server`/`restact.auth`
+            // above it and its log records lose `http.route`/`enduser.id`.
+            // Seed the new root's OWN `RouteSubjectExt` with whatever the
+            // SAME walk would have found starting from the kickoff, so a
+            // log record inside the continuation carries the identical
+            // route/subject a log record inside the kickoff itself would.
+            if let Some(ext) = current_route_subject_ext() {
+                set_route_subject_ext(&span, ext);
+            }
             span
+        }
+
+        /// Walks the CURRENT span's ancestor chain (self included, nearest
+        /// first) merging every [`RouteSubjectExt`] field found — the exact
+        /// same "nearest wins, stop once everything is filled" rule
+        /// `LogAppenderLayer::on_event`'s own walk uses — so this reads
+        /// precisely what an event fired directly under the current span
+        /// would see. `None` outside any span, or if the base
+        /// `tracing_subscriber::registry::Registry` subscriber (what
+        /// `telemetry::init` always builds on) cannot be reached through
+        /// the active dispatcher.
+        fn current_route_subject_ext() -> Option<RouteSubjectExt> {
+            let id = tracing::Span::current().id()?;
+            tracing::dispatcher::get_default(|dispatch| {
+                let registry = dispatch.downcast_ref::<Registry>()?;
+                let span = registry.span(&id)?;
+                let mut merged = RouteSubjectExt::default();
+                for s in span.scope() {
+                    let ext = s.extensions();
+                    if let Some(rs) = ext.get::<RouteSubjectExt>() {
+                        if merged.http_route.is_none() {
+                            merged.http_route = rs.http_route.clone();
+                        }
+                        if merged.verb_route.is_none() {
+                            merged.verb_route = rs.verb_route.clone();
+                        }
+                        if merged.enduser_id.is_none() {
+                            merged.enduser_id = rs.enduser_id.clone();
+                        }
+                    }
+                    if merged.http_route.is_some() && merged.verb_route.is_some() && merged.enduser_id.is_some() {
+                        break;
+                    }
+                }
+                Some(merged)
+            })
+        }
+
+        /// Writes `ext` onto `span`'s OWN extensions — used only to seed
+        /// the async continuation's new root (above) with the kickoff's
+        /// merged [`RouteSubjectExt`], since it is a new root with no
+        /// ancestors of its own for `on_event`'s walk to find anything on.
+        fn set_route_subject_ext(span: &tracing::Span, ext: RouteSubjectExt) {
+            let Some(id) = span.id() else { return };
+            let mut ext = Some(ext);
+            tracing::dispatcher::get_default(|dispatch| {
+                if let Some(registry) = dispatch.downcast_ref::<Registry>() {
+                    if let Some(span_ref) = registry.span(&id) {
+                        if let Some(ext) = ext.take() {
+                            span_ref.extensions_mut().insert(ext);
+                        }
+                    }
+                }
+            });
+        }
+
+        #[cfg(test)]
+        fn route_subject_ext_of(span: &tracing::Span) -> Option<RouteSubjectExt> {
+            let id = span.id()?;
+            tracing::dispatcher::get_default(|dispatch| {
+                let registry = dispatch.downcast_ref::<Registry>()?;
+                let span_ref = registry.span(&id)?;
+                let ext = span_ref.extensions();
+                ext.get::<RouteSubjectExt>().cloned()
+            })
+        }
+
+        /// Fix round 1, item 6: the async continuation's new root must
+        /// carry the kickoff's `RouteSubjectExt`, in process — a live-host
+        /// pin would depend on SOME log event happening to fire inside the
+        /// continuation's own execution (none does on the happy path today,
+        /// which is itself unrelated to this mechanism), where this test
+        /// drives the exact function the mechanism lives in directly.
+        #[cfg(test)]
+        mod route_subject_ext_tests {
+            use super::*;
+
+            #[test]
+            fn continuation_root_inherits_the_kickoffs_route_subject_ext() {
+                let registry = tracing_subscriber::registry();
+                tracing::subscriber::with_default(registry, || {
+                    let kickoff = tracing::info_span!("fake_kickoff");
+                    let _entered = kickoff.enter();
+                    set_route_subject_ext(
+                        &tracing::Span::current(),
+                        RouteSubjectExt {
+                            http_route: Some("/v1/{*path}".to_string()),
+                            verb_route: Some("c8pinten/a:spin".to_string()),
+                            enduser_id: Some("subject-x".to_string()),
+                        },
+                    );
+                    let cont = new_async_root_linked_to_kickoff();
+                    let got = route_subject_ext_of(&cont)
+                        .expect("the continuation's new root must carry a copied RouteSubjectExt");
+                    assert_eq!(got.http_route.as_deref(), Some("/v1/{*path}"));
+                    assert_eq!(got.verb_route.as_deref(), Some("c8pinten/a:spin"));
+                    assert_eq!(got.enduser_id.as_deref(), Some("subject-x"));
+                });
+            }
+
+            /// The merge walks ancestors nearest-first and never overwrites
+            /// a field already found — mirroring `on_event`'s own rule —
+            /// so a `verb_route` set on a CHILD of the kickoff (the shape
+            /// `on_new_span` actually uses: `restact.invoke`, a descendant
+            /// of `http.server`) is still found by the walk that seeds the
+            /// continuation.
+            #[test]
+            fn the_walk_reaches_a_field_set_on_an_ancestor_further_up() {
+                let registry = tracing_subscriber::registry();
+                tracing::subscriber::with_default(registry, || {
+                    let root = tracing::info_span!("fake_http_server");
+                    let _r = root.enter();
+                    set_route_subject_ext(
+                        &tracing::Span::current(),
+                        RouteSubjectExt { http_route: Some("/v1/{*path}".to_string()), ..Default::default() },
+                    );
+                    let child = tracing::info_span!("fake_invoke");
+                    let _c = child.enter();
+                    set_route_subject_ext(
+                        &tracing::Span::current(),
+                        RouteSubjectExt { verb_route: Some("c8pinten/a:spin".to_string()), ..Default::default() },
+                    );
+                    let cont = new_async_root_linked_to_kickoff();
+                    let got = route_subject_ext_of(&cont)
+                        .expect("the continuation's new root must carry a copied RouteSubjectExt");
+                    assert_eq!(got.http_route.as_deref(), Some("/v1/{*path}"));
+                    assert_eq!(got.verb_route.as_deref(), Some("c8pinten/a:spin"));
+                });
+            }
         }
 
         /// R2's local-link sampling boost (D8: "or sampled when a LOCAL
@@ -1767,27 +2172,76 @@ mod otlp {
         /// never reaches this at all). Returns the sampler AND the ratio
         /// the boot line prints (`f64` `Debug` form).
         pub(super) fn resolve_sampler() -> Result<(Sampler, f64), TelemetryError> {
-            let raw = std::env::var("OTEL_TRACES_SAMPLER").ok().filter(|v| !v.trim().is_empty());
-            match raw.as_deref().map(str::trim) {
+            resolve_sampler_from(
+                std::env::var("OTEL_TRACES_SAMPLER").ok().as_deref(),
+                std::env::var("OTEL_TRACES_SAMPLER_ARG").ok().as_deref(),
+            )
+        }
+
+        /// The pure decision core of [`resolve_sampler`] — split out (fix
+        /// round 1, S1) so the Round-2 unit gaps ruling 1 asked for
+        /// (traceidratio with the ARG unset; the ARG set with
+        /// always_on/always_off; an empty ARG) can be pinned directly,
+        /// without mutating process env (this crate's `--lib` tests share
+        /// one process and may run in parallel; an env-var test would race
+        /// every other one reading `OTEL_TRACES_SAMPLER*`).
+        fn resolve_sampler_from(sampler: Option<&str>, arg: Option<&str>) -> Result<(Sampler, f64), TelemetryError> {
+            let raw = sampler.filter(|v| !v.trim().is_empty());
+            match raw.map(str::trim) {
                 None => Ok((Sampler::TraceIdRatioBased(1.0), 1.0)),
                 Some("always_on") => Ok((Sampler::AlwaysOn, 1.0)),
                 Some("always_off") => Ok((Sampler::AlwaysOff, 0.0)),
                 Some("traceidratio") => {
-                    let ratio = parse_sampler_arg()?;
+                    let ratio = parse_sampler_arg_from(arg)?;
                     Ok((Sampler::TraceIdRatioBased(ratio), ratio))
                 }
                 Some(_) => Err(TelemetryError::Sampler),
             }
         }
 
-        fn parse_sampler_arg() -> Result<f64, TelemetryError> {
-            let raw = std::env::var("OTEL_TRACES_SAMPLER_ARG").ok().filter(|v| !v.trim().is_empty());
+        fn parse_sampler_arg_from(arg: Option<&str>) -> Result<f64, TelemetryError> {
+            let raw = arg.filter(|v| !v.trim().is_empty());
             let Some(raw) = raw else {
                 return Ok(1.0);
             };
             match raw.trim().parse::<f64>() {
                 Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => Ok(v),
                 _ => Err(TelemetryError::SamplerArg),
+            }
+        }
+
+        /// ADR-0100 C.8 ruling 1's last bullet, dropped in the original
+        /// round (S1, review-C8.md) — the behaviour was always correct
+        /// (confirmed live by the reviewer's own boot probes); only the
+        /// pins were missing.
+        #[cfg(test)]
+        mod sampler_unit_tests {
+            use super::*;
+
+            #[test]
+            fn traceidratio_with_arg_unset_defaults_to_1() {
+                assert_eq!(parse_sampler_arg_from(None).unwrap(), 1.0);
+                let (sampler, ratio) = resolve_sampler_from(Some("traceidratio"), None).unwrap();
+                assert_eq!(ratio, 1.0);
+                assert!(matches!(sampler, Sampler::TraceIdRatioBased(r) if r == 1.0));
+            }
+
+            #[test]
+            fn arg_is_ignored_for_always_on_and_always_off() {
+                let (sampler, ratio) = resolve_sampler_from(Some("always_on"), Some("not-a-number")).unwrap();
+                assert!(matches!(sampler, Sampler::AlwaysOn));
+                assert_eq!(ratio, 1.0);
+                let (sampler, ratio) = resolve_sampler_from(Some("always_off"), Some("2.5")).unwrap();
+                assert!(matches!(sampler, Sampler::AlwaysOff));
+                assert_eq!(ratio, 0.0);
+            }
+
+            #[test]
+            fn an_empty_arg_counts_as_unset() {
+                assert_eq!(parse_sampler_arg_from(Some("")).unwrap(), 1.0);
+                assert_eq!(parse_sampler_arg_from(Some("   ")).unwrap(), 1.0);
+                let (_, ratio) = resolve_sampler_from(Some("traceidratio"), Some("")).unwrap();
+                assert_eq!(ratio, 1.0);
             }
         }
 
@@ -1820,13 +2274,25 @@ mod otlp {
                 for out in table().on_span_end(sd) {
                     self.inner.on_end(out);
                 }
+                // Ruling 5b/5c: anything the background age sweep queued
+                // since the last call rides out on the NEXT real span end —
+                // this is the only path back to the real exporter it has.
+                for out in table().drain_aged_span_flush() {
+                    self.inner.on_end(out);
+                }
             }
 
             fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+                for out in table().drain_aged_span_flush() {
+                    self.inner.on_end(out);
+                }
                 self.inner.force_flush()
             }
 
             fn shutdown_with_timeout(&self, timeout: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+                for out in table().drain_aged_span_flush() {
+                    self.inner.on_end(out);
+                }
                 self.inner.shutdown_with_timeout(timeout)
             }
 
