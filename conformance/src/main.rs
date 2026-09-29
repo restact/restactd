@@ -87,13 +87,13 @@ fn contains(hay: &str, needle: &str) -> Result<(), String> {
 /// the 2nd, 3rd, ... `{id}` wildcard segment of a route's object path to
 /// `{id2}`, `{id3}`, ... (mirrors `host/src/openapi_doc.rs::disambiguate_path_params`;
 /// only segments that are exactly `{id}` are renamed, literals are untouched).
-/// The `:verb` suffix follows the object path and is not part of that rewrite.
-/// The spec mandates no key format, so this mirror lives in the suite only.
+/// The route splits into object path and verb name on its LAST `:` (mirrors
+/// `host/src/wasm_exec/types.rs::split_route`; no `:` means a verb on the empty
+/// object path), and the key is `/v1/<object path>:<verb>`, as `openapi_paths`
+/// builds it. The spec mandates no key format, so this mirror lives in the
+/// suite only.
 fn openapi_path_key(route: &str) -> String {
-    let (object_path, verb) = match route.find(':') {
-        Some(i) => route.split_at(i),
-        None => (route, ""),
-    };
+    let (object_path, verb) = route.rsplit_once(':').unwrap_or(("", route));
     let mut count = 0usize;
     let segs: Vec<String> = object_path
         .split('/')
@@ -106,7 +106,7 @@ fn openapi_path_key(route: &str) -> String {
             }
         })
         .collect();
-    format!("/v1/{}{verb}", segs.join("/"))
+    format!("/v1/{}:{verb}", segs.join("/"))
 }
 
 fn truncate(s: &str) -> String {
@@ -1707,7 +1707,8 @@ mod tests {
     #[test]
     fn no_wildcards_unchanged() {
         assert_eq!(openapi_path_key("docs:list"), "/v1/docs:list");
-        assert_eq!(openapi_path_key("docs"), "/v1/docs");
+        // No `:` at all: the whole string is the verb on the empty object path.
+        assert_eq!(openapi_path_key("docs"), "/v1/:docs");
     }
 
     #[test]
@@ -1716,6 +1717,17 @@ mod tests {
         // not consume a wildcard number.
         assert_eq!(openapi_path_key("id2/{id}/id2/{id}:v"), "/v1/id2/{id}/id2/{id2}:v");
         assert_eq!(openapi_path_key("a/{id2}/{id}:v"), "/v1/a/{id2}/{id}:v");
+    }
+
+    #[test]
+    fn splits_on_the_last_colon_like_the_host() {
+        // Mirrors `host/src/wasm_exec/types.rs::split_route` (`rsplit_once(':')`):
+        // a colon inside the object path belongs to the path, so its wildcards
+        // are still disambiguated; a route with no colon is a verb on the empty
+        // object path.
+        assert_eq!(openapi_path_key("a:b/{id}/c/{id}:v"), "/v1/a:b/{id}/c/{id2}:v");
+        assert_eq!(openapi_path_key(":bulkImport"), "/v1/:bulkImport");
+        assert_eq!(openapi_path_key("noColon"), "/v1/:noColon");
     }
 
     #[test]
