@@ -3,20 +3,17 @@
 //! actually chose off the post-bind boot line on stdout — never a port this
 //! harness guessed itself.
 //!
-//! `support/c7a_host.rs`'s `free_port()`/`start_in` pattern (bind `:0`,
+//! `support/c7a_host.rs`'s OLD `free_port()`/`start_in` pattern (bind `:0`,
 //! read the port back, drop the listener, then hand THAT port to the child
-//! as an explicit `RESTACT_BIND=127.0.0.1:{port}`) exists only because
+//! as an explicit `RESTACT_BIND=127.0.0.1:{port}`) existed only because
 //! nothing on the child's stdout/stderr carried the RESOLVED address for an
 //! as-yet-unchosen port BEFORE ADR-0100 hardening ruling B landed — see that
-//! file's header comment, "The ONLY thing that would need a host change...".
-//! This helper is the other side of that gap: it hands the child a literal
-//! `:0` and trusts the boot line to report the real bound port — FIXED as
-//! of ruling B (`lib.rs`'s `println!("REST/ACT host (spike) on
-//! http://{bound_addr}")` prints `listener.local_addr()`, the address the
-//! OS actually bound, not the configured string), which is what makes this
-//! helper's `:0` shape possible at all; `c7a_host.rs`'s own reserve-and-drop
-//! shape predates that fix and is intentionally left alone here (out of
-//! scope for this file's job).
+//! file's header comment. This helper is the other side of that gap: it
+//! hands the child a literal `:0` and trusts the boot line to report the
+//! real bound port — possible since ruling B (`lib.rs`'s
+//! `println!("REST/ACT host (spike) on http://{bound_addr}")` prints
+//! `listener.local_addr()`, the address the OS actually bound, not the
+//! configured string).
 //!
 //! I-4 migration status (hardening fix round 1, 2026-09-28) of the 10
 //! reserve-and-drop harnesses named in that review: migrated to
@@ -31,9 +28,20 @@
 //! is expected to exit before ever binding, so there is no line to read) —
 //! `adr0100_b6_c34_mgmt_invoke_egress_llm.rs`'s `run_to_exit`,
 //! `adr0100_b6_c6_lib_boot.rs`'s `run_to_exit`,
-//! `adr0100_telemetry_boot.rs`'s `spawn_expect_fast_exit`. Left on
-//! [`free_port`] and NOT migrated: `support/c7a_host.rs` (out of scope for
-//! this file's job, per the header above).
+//! `adr0100_telemetry_boot.rs`'s `spawn_expect_fast_exit`.
+//!
+//! F-PORT CLOSED (ADR-0100 C.10, 2026-09-29): `support/c7a_host.rs`'s
+//! `HostProc::start_in` and `spawn_expect_exit` — the last two
+//! reserve-and-drop callers — are migrated too, `start_in` via THIS file's
+//! [`wait_for_bound_port`] (nesting this module via `#[path = "bound_port.rs"]
+//! mod bound_port;`), `spawn_expect_exit` via a bare literal `:0` with no
+//! boot-line wait (it expects the child to exit before ever binding, the
+//! same shape as the "NO boot-line wait" group above). `free_port()` itself
+//! stays — every remaining caller uses it for a port that must be
+//! GUARANTEED closed (a misconfigured-endpoint target) or for a
+//! `RESTACT_WORKER` child's `RESTACT_BIND`, which a worker never binds —
+//! never to reserve a port for a process this harness itself binds and
+//! dials. No reserve-and-drop harness remains in this suite.
 #![allow(dead_code)]
 
 use std::io::Read;
