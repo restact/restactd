@@ -74,7 +74,7 @@ commands still work:
 
 ```sh
 cargo build -p restact-host                              # make build
-cargo run   -p restact-host                              # serves :8080 (site + API) — make run
+RESTACT_BUILTIN_SITE=1 cargo run -p restact-host          # serves :8080 (site + API) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 
 ./scripts/spike-smoke.sh        # ~290 black-box assertions; builds+starts its own host
@@ -165,6 +165,10 @@ re-opens whichever the parent uses, ADR-0050 Phase 8), `RESTACT_DEMO_WASM` (demo
 native verb `sys:objects` (ADR-0052), the custom route `GET /.well-known/demo-webfinger`
 (ADR-0052 Phase 2), and the custom route `POST /demo/egress` (ADR-0094) — the last performs a
 CREDENTIALED outbound call on the caller's own principal, not an inert read like the other two),
+`RESTACT_BUILTIN_SITE` (stock `restact-host` binary only, read in `configure_host()`; set `1`/`true`
+→ mount the built-in static site's 20 `GET` routes + the `repo_doc` working-directory-disclosure
+fallback, OFF by default — ADR-0106; an embedding binary uses
+`HostBuilder::with_builtin_site()` instead, and this variable has no effect on it),
 `RESTACT_JS_RUNNER_WASM` (default `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`;
 the shared QuickJS runner for the `text/javascript` tier — absent → no JS tier, ADR-0024),
 `RESTACT_JS_RUNNER_SHA` (optional sha256 pin for that runner — the untrusted-JS TCB; mismatch →
