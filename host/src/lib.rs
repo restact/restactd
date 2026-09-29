@@ -691,9 +691,11 @@ impl HostBuilder {
 }
 
 /// The stock host's extension set. By default it registers NOTHING (behavior is
-/// byte-identical to a host without ADR-0052). Setting `RESTACT_DEMO_NATIVE=1` adds
-/// THREE demo surfaces, none of which exist on a default host (I8, fix round 2 — this
-/// comment used to name only the first):
+/// byte-identical to a host without ADR-0052). Independently, setting
+/// `RESTACT_BUILTIN_SITE=1` mounts the built-in static site + the `repo_doc`
+/// in-repo-docs fallback (ADR-0106; off by default, see below). Setting
+/// `RESTACT_DEMO_NATIVE=1` adds THREE demo surfaces, none of which exist on a
+/// default host (I8, fix round 2 — this comment used to name only the first):
 /// - the native verb `sys:objects` — a function that lists the caller's readable
 ///   object paths via the native `query` capability (run-as-caller ACL) — so the
 ///   native-verb path can be exercised end-to-end (and under process isolation, since

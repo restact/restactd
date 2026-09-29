@@ -335,6 +335,11 @@ The threat model is **untrusted, possibly malicious uploads from day one**
 - **Sandbox.** WASI 0.2 components with no ambient authority; a verb reaches only what its WIT
   world imports. No `wasi:filesystem`, no `wasi:sockets`. Disallowed imports are rejected at
   upload (`403`).
+- **The built-in site is opt-in.** `RESTACT_BUILTIN_SITE` (unset by default, see above) also
+  gates the `repo_doc` fallback, which serves `spec/`, `docs/`, `openapi/`, `examples/`,
+  `conformance/` and `wit/` from the process's own working directory — a working-directory
+  disclosure surface that stays off unless the site is explicitly enabled
+  ([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)).
 - **Resource limits.** Epoch (wall-clock → `408`), fuel (CPU → `429`), memory (`507`) on every
   invocation, on both executor backends.
 - **Authorization.** HS256 bearer auth + the MOO `owner`/`public` policy, runs-as-caller — a verb

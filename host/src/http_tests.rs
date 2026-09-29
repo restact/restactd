@@ -5639,22 +5639,20 @@ async fn custom_routes_map_results_skip_bad_methods_and_catch_panics() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
-// ADR-0106 — "the built-in static site is off by default": RED tests
-// (test-engineer dispatch, pre-implementation; D1-D7 are unimplemented).
+// ADR-0106 — "the built-in static site is off by default": GREEN, pinning
+// the implemented D1-D7 behavior.
 //
 // `HostBuilder::with_builtin_site()`/`builtin_site()` and the internal
 // `build_router_with(state, custom_routes, builtin_site)` (lib.rs, next to
-// `build_router`) are COMPILE-ONLY STUBS added so these tests can run: the
-// field/method exist, but `build_router_with` unconditionally builds TODAY's
-// router (the site always mounted, ignoring the flag) — see its doc comment
-// in lib.rs. Consequently:
-//   - tests that assert the NEW site-off default fail now, at the
-//     assertion (never a compile error) — the right reason: the switch has
-//     no effect yet;
-//   - a test whose two arms (`false`/`true`) are already structurally
-//     identical today (there is exactly one router today) passes now — it
-//     pins an invariant (protocol parity, the shared 404 shape) that must
-//     stay true once the arms genuinely diverge, and is not itself a defect.
+// `build_router`) implement the switch: `build_router_with` mounts the site
+// only when `builtin_site` is `true` — see its doc comment in lib.rs.
+// Consequently:
+//   - tests that assert the site-off default pin that a fresh host mounts
+//     neither the site nor `repo_doc`;
+//   - a test whose two arms (`false`/`true`) are structurally identical
+//     (there is exactly one router shape for the case under test) pins an
+//     invariant (protocol parity, the shared 404 shape) that holds in both
+//     modes.
 // Each test below states which case it is.
 // ═════════════════════════════════════════════════════════════════════════
 
@@ -5771,8 +5769,7 @@ async fn adr0106_step0_todays_builtin_site_router_characterization_pin() {
 }
 
 /// Step 1 — a fresh `HostBuilder` defaults to the site OFF.
-/// RED: `build_router_with` is a stub that ignores the flag and still mounts
-/// today's site, so `GET /` currently returns 200, not 404.
+/// Pins that `GET /` 404s by default rather than serving the site.
 #[tokio::test]
 async fn adr0106_default_builder_has_no_site_get_slash_404s() {
     for builder in [crate::HostBuilder::new(), crate::HostBuilder::default()] {
@@ -5788,8 +5785,6 @@ async fn adr0106_default_builder_has_no_site_get_slash_404s() {
 
 /// Step 2 — every one of D3's 20 site paths 404s by default, with a paired
 /// control proving the table names real routes.
-/// RED: the default-mode loop currently gets 200 (asset content) instead of
-/// 404 for every path, because the stub still mounts the site.
 #[tokio::test]
 async fn adr0106_every_site_path_404s_by_default_site_on_answers_via_handler() {
     for path in ADR0106_SITE_PATHS {
@@ -5820,9 +5815,6 @@ async fn adr0106_every_site_path_404s_by_default_site_on_answers_via_handler() {
 /// (using real, already-checked-in `<dir>/README.md` files and a
 /// dynamically-read fingerprint, never a hardcoded body) proving the
 /// fixture CAN disclose.
-/// RED: the default-mode assertions currently see 200 with real content
-/// (the stub still mounts `repo_doc` unconditionally), where 404 is
-/// expected.
 #[tokio::test]
 async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
     adr0106_set_cwd_to_repo_root();
@@ -5868,10 +5860,9 @@ async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
 
 /// Step 4 (main arm) — `register_route("GET", "/")` on a default builder
 /// must build without panicking and serve the embedder's own body.
-/// RED: today's router already mounts `/` for the site, so building it
-/// panics with axum's own "Overlapping method route" — this test currently
-/// PANICS (an uncontrolled failure, not a graceful assertion mismatch), for
-/// the right reason: `/` is not free by default yet.
+/// `/` is free by default (the site is off), so an embedder's own `GET /`
+/// route builds cleanly instead of colliding with axum's own "Overlapping
+/// method route" panic.
 #[tokio::test]
 async fn adr0106_get_slash_is_free_by_default() {
     let mut builder = crate::HostBuilder::new().register_route(
@@ -5984,10 +5975,6 @@ async fn adr0106_protocol_routes_unchanged_between_modes() {
 /// 404 (no route matches at all, so there's no 405 to give — the site's
 /// GET-only `/` no longer exists). With an embedder's `GET /`, `POST /` is
 /// 405, like any other custom route.
-/// RED: `POST /` with no embedder currently gets 405 (the stub's `/` is
-/// still the site's GET-only route), not the expected 404 — fails at the
-/// first assertion, so the second half's panic-inducing registration is
-/// never reached.
 #[tokio::test]
 async fn adr0106_methods_post_slash_404_by_default_405_with_embedder() {
     let st = fresh_state();

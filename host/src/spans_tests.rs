@@ -352,13 +352,11 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
 // embedder route's `http.route`, parameterized/checked over BOTH the
 // site-off and site-on modes (D7: the fallback changes which closure
 // answers but stays outside the span layer either way, so the span shape
-// must be identical). Uses `crate::build_router_with`, the ADR-0106
-// compile-only stub (see its doc comment in lib.rs and the block comment
-// above `adr0106_send` in `http_tests.rs`): it ignores the `builtin_site`
-// flag and always builds today's router, so the embedder-route test below
-// currently PANICS (axum's "Overlapping method route" — `/` already exists
-// for the site) rather than recording `http.route="/"`. That panic is the
-// right reason: `/` is not free by default yet.
+// must be identical). Uses `crate::build_router_with` (lib.rs, next to
+// `build_router`; see its doc comment and the block comment above
+// `adr0106_send` in `http_tests.rs`): it mounts the site only when
+// `builtin_site` is `true`, so `/` is free by default and the
+// embedder-route test below builds cleanly and records `http.route="/"`.
 // ═════════════════════════════════════════════════════════════════════════
 
 fn router_with(state: &Arc<AppState>, builtin_site: bool) -> axum::Router {
@@ -372,9 +370,8 @@ async fn send_on(app: axum::Router, req: Request<Body>) -> (StatusCode, String) 
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
-/// Passes now in both arms (the unmatched-path shape already holds under
-/// the stub, since both `builtin_site` values currently build the identical
-/// router) — must stay true once the two modes genuinely diverge.
+/// Pins that the unmatched-path shape holds identically in both arms even
+/// though `builtin_site` genuinely changes what the router mounts.
 #[tokio::test]
 async fn adr0106_http_server_span_omits_http_route_on_unmatched_path_in_both_modes() {
     for builtin_site in [false, true] {
@@ -398,8 +395,9 @@ async fn adr0106_http_server_span_omits_http_route_on_unmatched_path_in_both_mod
     }
 }
 
-/// RED: building the router with an embedder `GET /` panics today (the
-/// site's own `/` collides) — see this section's header comment.
+/// `/` is free by default (the site is off), so building the router with
+/// an embedder `GET /` succeeds and records `http.route="/"` — see this
+/// section's header comment.
 #[tokio::test]
 async fn adr0106_embedder_get_slash_records_http_route() {
     let (layer, _guard) = install_capture();

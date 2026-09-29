@@ -31,7 +31,7 @@ The reference server has two planes — a **management plane** (deploy and confi
 ```
                        ┌─────────────────────────────────────────────┐
    HTTP request  ───▶  │  lib.rs   (axum: routing, dispatch, errors)  │
-                       │   • /healthz, in-repo docs, site (opt-in)    │
+                       │   • /healthz, site + in-repo docs (opt-in)   │
                        │   • /.well-known/restact  (discovery)        │
                        │   • /v1/modules           (upload/deploy)    │
                        │   • /v1/<obj>:<verb>      (invoke)           │

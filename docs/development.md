@@ -141,7 +141,7 @@ make docker-build                    # docker build -t ghcr.io/cognitivegears/re
 make docker-run                      # -p 8080:8080, persisting to the `restact-data` volume
 # raw equivalents:
 docker build -t restact:dev .
-docker run --rm -p 8080:8080 -v restact-data:/data restact:dev
+docker run --rm -p 8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 restact:dev
 curl localhost:8080/healthz          # -> ok
 ```
 

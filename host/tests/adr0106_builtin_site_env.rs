@@ -17,13 +17,13 @@
 //! loop here, matching `adr0100_logbridge_credential_leak.rs`'s own
 //! simpler local copy).
 //!
-//! **RED on current main.** `configure_host()` does not read
-//! `RESTACT_BUILTIN_SITE` at all yet (ADR-0106 D2 is unimplemented), and the
-//! site/`repo_doc` are mounted unconditionally (no `HostBuilder` switch
-//! governs them), so every case below that expects the site OFF —
-//! "unset", "=0", "=yes", "`RESTACT_SITE_DIR` alone" — currently observes
-//! the site's real 200 response where a 404 is expected. The "=1"/"=true"
-//! positive control already passes (the site is already on today).
+//! **GREEN, pinning D2's implementation.** `configure_host()` reads
+//! `RESTACT_BUILTIN_SITE` and passes the result to `HostBuilder`'s
+//! `builtin_site` switch, which governs whether the site/`repo_doc` are
+//! mounted, so every case below that expects the site OFF — "unset", "=0",
+//! "=yes", "`RESTACT_SITE_DIR` alone" — observes a 404. The "=1"/"=true"
+//! cases are the positive control (the site answers with its real 200
+//! response).
 //!
 //! Run with `cd host && umask 022 && cargo test --test adr0106_builtin_site_env`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
