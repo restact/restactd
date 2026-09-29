@@ -18,9 +18,15 @@
 //! today). Negative control: an ANONYMOUS MCP `tools/call`'s trace carries
 //! no `enduser.id` at all (D4: no id for a caller with no identity).
 //!
-//! Honest limit: no `restact.*` event fires inside an MCP tool call on
-//! today's paths (the facet emits no access line), so the log half is
-//! checked but may be vacuous; the span half is the RED half.
+//! Log half, non-vacuous (orchestrator ruling 5, 2026-09-28): at least one
+//! exported log record must exist in the authenticated MCP call's trace
+//! before its `enduser.id` is checked. None exists today (the facet emits no
+//! access line and no `restact.*` event fires inside a tool call), so this
+//! half REQUIRES C.8 to emit one; the host runs with `RESTACT_ACCESS_LOG=1`
+//! so an MCP access line satisfies it.
+//!
+//! Second test (ruling 6): an authenticated CUSTOM ROUTE request's records
+//! carry `enduser.id` — see `c8_custom_route_authenticated_request_exports_enduser_id`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -59,6 +65,7 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
     let stub = OtlpStub::start();
     let mut env = base_env(&stub);
     env.push(("RESTACT_MCP".into(), "1".into()));
+    env.push(("RESTACT_ACCESS_LOG".into(), "1".into()));
     let Some(mut host) = start_js_host(env) else { return };
     let tok = bearer();
     deploy_js(&host.base, &tok, "c8mcp/{id}:hello", "action", r#"function invoke(i){ return "hello " + i; }"#);
@@ -127,7 +134,15 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
                     dump(&all.iter().filter(|s| trace_id(s) == *a).cloned().collect::<Vec<_>>())
                 ));
             }
-            for rec in log_records(&reqs).iter().filter(|r| r.trace_id() == *a) {
+            let recs: Vec<_> = log_records(&reqs).into_iter().filter(|r| r.trace_id() == *a).collect();
+            if recs.is_empty() {
+                failures.push(
+                    "non-vacuity: the authenticated MCP call's trace must hold at least ONE exported log \
+                     record (ruling 5) before its enduser.id can be checked; it holds none"
+                        .into(),
+                );
+            }
+            for rec in &recs {
                 if rec.attr_str("enduser.id").as_deref() != Some(SUBJECT) {
                     failures.push(format!(
                         "an exported log record ({}) of the authenticated MCP call lacks \
@@ -148,4 +163,82 @@ fn c8_mcp_authenticated_tool_call_exports_enduser_id() {
         )),
     }
     assert!(failures.is_empty(), "MCP enduser.id failures:\n{}", failures.join("\n"));
+}
+
+/// Ruling 6: an authenticated CUSTOM ROUTE request (`GET
+/// /.well-known/demo-webfinger`, `RESTACT_DEMO_NATIVE=1`) exports
+/// `enduser.id` = the raw subject on its records: on at least one span of its
+/// trace, and on every exported log record of its trace. Negative controls on
+/// the same host: an anonymous and a forged-bearer (auth ERROR → anonymous,
+/// `lib.rs` `custom_route_handler`) request carry no `enduser.id` anywhere.
+///
+/// Today the span half already holds (the custom route authenticates under a
+/// `restact.auth` span, `authenticate_in_span`) — this is a regression guard
+/// for C.8's rework of that call site. The log half is vacuous today: a custom
+/// route emits no exported log record (no access line; its egress audit is a
+/// `restact.guest.*` target, which export never admits) — recorded, not
+/// required, because the ruling did not require a custom-route record to
+/// exist.
+#[test]
+fn c8_custom_route_authenticated_request_exports_enduser_id() {
+    let stub = OtlpStub::start();
+    let mut env = base_env(&stub);
+    env.push(("RESTACT_DEMO_NATIVE".into(), "1".into()));
+    env.push(("RESTACT_ACCESS_LOG".into(), "1".into()));
+    let mut host = c8_support::start_host(&env);
+    let tok = bearer();
+    let forged = c8_support::forged_bearer();
+    let wf = |who: &str, auth: Option<&str>| {
+        let url = format!("{}/.well-known/demo-webfinger?resource=acct:{who}", host.base);
+        let h = auth.map(|a| format!("Bearer {a}"));
+        let hs: Vec<(&str, &str)> = h.iter().map(|v| ("Authorization", v.as_str())).collect();
+        let r = send("GET", &url, &hs, None);
+        assert_eq!(r.status, 200, "harness: webfinger ({who}) must answer 200: {}", r.body);
+    };
+    wf("authed", Some(&tok));
+    wf("anon", None);
+    wf("forged", Some(&forged));
+    let reqs = collect(&stub, &mut host);
+
+    let all = spans(&reqs);
+    let wf_traces: Vec<String> = all
+        .iter()
+        .filter(|s| {
+            span_name(s) == "http.server"
+                && attr_str(s, "http.route").as_deref() == Some("/.well-known/demo-webfinger")
+        })
+        .map(trace_id)
+        .collect();
+    assert_eq!(wf_traces.len(), 3, "harness: three webfinger roots must be exported:\n{}", dump(&all));
+    let enduser_in = |tid: &str| -> Vec<String> {
+        all.iter().filter(|s| trace_id(s) == tid).filter_map(|s| attr_str(s, "enduser.id")).collect()
+    };
+    let mut failures = Vec::new();
+    let carrying: Vec<&String> = wf_traces.iter().filter(|t| !enduser_in(t).is_empty()).collect();
+    if carrying.len() != 1 {
+        failures.push(format!(
+            "exactly ONE of the three webfinger traces (the valid bearer's) must carry enduser.id — the \
+             anonymous and forged-bearer ones none; {} do:\n{}",
+            carrying.len(),
+            dump(&all.iter().filter(|s| wf_traces.contains(&trace_id(s))).cloned().collect::<Vec<_>>())
+        ));
+    }
+    for t in &wf_traces {
+        let ids = enduser_in(t);
+        if ids.iter().any(|v| v != SUBJECT) {
+            failures.push(format!("a webfinger trace carries an enduser.id other than {SUBJECT:?}: {ids:?}"));
+        }
+        let recs: Vec<_> = log_records(&reqs).into_iter().filter(|r| r.trace_id() == *t).collect();
+        let authed = !ids.is_empty();
+        for rec in &recs {
+            let v = rec.attr_str("enduser.id");
+            if authed && v.as_deref() != Some(SUBJECT) {
+                failures.push(format!("a log record ({}) of the authenticated custom-route request lacks enduser.id={SUBJECT:?}", rec.scope));
+            }
+            if !authed && v.is_some() {
+                failures.push(format!("a log record ({}) of an unauthenticated custom-route request carries enduser.id {v:?}", rec.scope));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "custom-route enduser.id failures:\n{}", failures.join("\n"));
 }

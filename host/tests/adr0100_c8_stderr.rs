@@ -15,15 +15,16 @@
 //! whose raw text carries the inbound trace id AND a different valid 32-hex
 //! id (the local one).
 //!
-//! Honest limit, half (1): no production event fires inside `http.server`
-//! before the auth decision on today's request paths (re-derived at
-//! `3c4185c` — the only pre-decision `tracing` event on the auth path,
-//! `lib.rs`'s "auth: OIDC rejected token" warn, belongs to a REJECTED
-//! request that is never grafted). Half (1) is therefore pinned as an
-//! ORDERING invariant — no line after the correlation event carries the
-//! local id, and any line that does carry it precedes that event — which is
-//! non-vacuous in its "after" direction today and becomes load-bearing in
-//! its "before" direction the moment a pre-decision event exists.
+//! Half (1), hardened (orchestrator ruling 5, 2026-09-28): ordering alone
+//! is not enough. The pin requires a line written BEFORE the correlation
+//! event (i.e. before the auth decision) whose `trace_id` VALUE is the local
+//! id, and requires that same local id to appear in the correlation event —
+//! so the operator's join key is proven on both sides. No production event
+//! fires inside `http.server` before the auth decision on an accepted
+//! request today (re-derived at `3c4185c`, and probed at `RESTACT_LOG=trace`:
+//! the access line is the request's only line), so this half REQUIRES C.8 to
+//! emit a pre-decision event; the pin runs at `RESTACT_LOG=debug`, so a
+//! debug-level event satisfies it.
 //!
 //! Negative control in the same test: an ANONYMOUS request with an inbound
 //! `traceparent` (a link, nothing grafted) emits NO correlation event, and
@@ -57,6 +58,7 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
     let mut env = base_env(&stub);
     env.push(("RESTACT_LOG_FORMAT".into(), "json".into()));
     env.push(("RESTACT_ACCESS_LOG".into(), "1".into()));
+    env.push(("RESTACT_LOG".into(), "debug".into()));
     let mut host = start_host(&env);
     let tok = bearer();
     let grafted = Tp::new(11, 1);
@@ -112,33 +114,46 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
         ));
     }
 
-    // ── (3) exactly one correlation line naming inbound + one local id.
-    let corr: Vec<(usize, String)> = g_lines
+    // ── (3) exactly one correlation line naming the inbound id and at
+    //    least one other (local) id; (1) a PRE-decision line carries that
+    //    local id's VALUE, and no post-decision line does.
+    let corr: Vec<(usize, Vec<String>)> = g_lines
         .iter()
         .enumerate()
         .filter_map(|(i, l)| {
-            let raw = l.to_string();
-            let ids = hex32_runs(&raw);
+            let ids = hex32_runs(&l.to_string());
             if !ids.contains(&grafted.trace) {
                 return None;
             }
-            let local = ids.into_iter().find(|t| *t != grafted.trace && is_trace_id(t))?;
-            Some((i, local))
+            let locals: Vec<String> = ids.into_iter().filter(|t| *t != grafted.trace && is_trace_id(t)).collect();
+            (!locals.is_empty()).then_some((i, locals))
         })
         .collect();
     if corr.len() == 1 {
-        let (ci, local) = &corr[0];
-        // ── (1) ordering: no line AFTER the correlation event carries the
-        //    local id; any that does carry it precedes the event.
-        for (i, l) in g_lines.iter().enumerate() {
-            if jstr(l, "trace_id") == local && i > *ci {
-                failures.push(format!(
-                    "(1) a line written after the graft still carries the LOCAL id {local}: {l}"
-                ));
+        let (ci, locals) = &corr[0];
+        let ci = *ci;
+        if ci > g_access_idx {
+            failures.push("(3) the correlation event must be written at graft time, before the access line".into());
+        }
+        let pre: Vec<&serde_json::Value> =
+            g_lines[..ci].iter().filter(|l| locals.iter().any(|t| t == jstr(l, "trace_id"))).collect();
+        if pre.is_empty() {
+            failures.push(format!(
+                "(1) a line written BEFORE the auth decision (before the correlation event) must carry the \
+                 LOCAL trace id as its trace_id VALUE, and that id must be the one the correlation event \
+                 names (candidates {locals:?}); lines before the event:\n{}",
+                g_lines[..ci].iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+            ));
+        }
+        for l in &g_lines[..ci] {
+            if jstr(l, "trace_id") == grafted.trace {
+                failures.push(format!("(1) a line written before the graft already carries the GRAFTED id: {l}"));
             }
         }
-        if *ci > g_access_idx {
-            failures.push("(3) the correlation event must be written at graft time, before the access line".into());
+        for l in &g_lines[ci + 1..] {
+            if locals.iter().any(|t| t == jstr(l, "trace_id")) {
+                failures.push(format!("(2) a line written after the graft still carries the LOCAL id: {l}"));
+            }
         }
     } else {
         failures.push(format!(
@@ -148,6 +163,11 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
             corr.len(),
             g_lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
         ));
+        failures.push(
+            "(1) with no correlation event there is no pre-decision line whose local trace_id the event \
+             names"
+                .into(),
+        );
     }
 
     // ── negative control: the anonymous request is linked, not grafted.

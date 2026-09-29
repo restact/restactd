@@ -428,3 +428,98 @@ pub fn hex32_runs(text: &str) -> Vec<String> {
     }
     out
 }
+
+// ── driving a RESTACT_WORKER child directly ──────────────────────────────
+
+/// Deploy `src` at `route` into the data dir `data` through a short-lived,
+/// no-endpoint, anonymous-open host (the C.7a D2 (iii) seeding pattern), then
+/// stop it so a directly-driven worker owns the dir alone. `None` = the
+/// js-runner is missing and `RESTACT_REQUIRE_JS` is unset (a skip).
+pub fn seed_js_verb(data: &std::path::Path, route: &str, kind: &str, src: &str) -> Option<()> {
+    let runner = super::c7a_host::require_js_runner()?;
+    let runner = runner.to_string_lossy().into_owned();
+    let mut seed = {
+        let _boot = BOOT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        HostProc::start_in(data, &[("RESTACT_JS_RUNNER_WASM", runner.as_str())])
+    };
+    let st = seed.deploy_js(route, kind, src);
+    assert!((200..300).contains(&st), "harness: seeding {route} answered {st}");
+    seed.sigterm();
+    assert!(seed.wait_exit(Duration::from_secs(20)).is_some(), "harness: the seed host must stop");
+    Some(())
+}
+
+/// One directly-driven worker run.
+pub struct WorkerRun {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl WorkerRun {
+    /// The worker's stdout parsed as its one `WireResponse`.
+    pub fn response(&self) -> Option<serde_json::Value> {
+        serde_json::from_str(self.stdout.trim()).ok()
+    }
+    pub fn ok(&self) -> bool {
+        self.response().and_then(|r| r.get("ok").and_then(serde_json::Value::as_bool)) == Some(true)
+    }
+}
+
+/// Run the REAL binary as a `RESTACT_WORKER=1` child over `data` — a real
+/// `WireRequest` for `root` with `input` on stdin, `extra_env` in its OWN
+/// environment (every OTEL_*/RESTACT_* knob `c7a_host::STRIPPED_ENV` lists is
+/// removed first, so the child sees only what the pin sets) — and wait for it
+/// (bounded, 120 s: it compiles the js-runner itself).
+pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str, input: &str) -> WorkerRun {
+    use std::io::Write as _;
+    let runner = super::c7a_host::require_js_runner().expect("run_worker needs the js-runner");
+    let mut cmd = super::c7a_host::base_command(data, super::c7a_host::free_port());
+    cmd.env_remove("TRACEPARENT")
+        .env("RESTACT_WORKER", "1")
+        .env("RESTACT_JS_RUNNER_WASM", &runner)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn restact-host as a worker");
+    let wire = serde_json::json!({
+        "root": root,
+        "input_b64": base64::engine::general_purpose::STANDARD.encode(input.as_bytes()),
+        "principal": null,
+        "required": null,
+    });
+    child
+        .stdin
+        .take()
+        .expect("worker stdin")
+        .write_all(wire.to_string().as_bytes())
+        .expect("write WireRequest");
+    // Drain both pipes on threads so a chatty child never blocks on a full pipe.
+    let mut out_pipe = child.stdout.take().expect("stdout");
+    let mut err_pipe = child.stderr.take().expect("stderr");
+    let out_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut out_pipe, &mut s);
+        s
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut err_pipe, &mut s);
+        s
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            break st;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            break child.wait().expect("wait after kill");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    WorkerRun { status, stdout: out_t.join().unwrap_or_default(), stderr: err_t.join().unwrap_or_default() }
+}
