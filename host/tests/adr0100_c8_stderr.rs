@@ -235,3 +235,61 @@ fn c8_pin11_stderr_trace_id_local_before_grafted_after_and_one_correlation_event
     }
     assert!(failures.is_empty(), "pin 11 failures:\n{}", failures.join("\n"));
 }
+
+/// Fix round 2 (ruling 1, review-C8-r2.md): every correlation-line text is
+/// pinned directly against the pure helper (`telemetry.rs`'s
+/// `correlation_text_tests`); this is the ONE live-process check that the
+/// "not grafted" wording actually reaches stderr for a real host — the exact
+/// case the round-2 review executed by hand and found correct
+/// (`OTEL_TRACES_SAMPLER=always_off`: the sampler never records this trace,
+/// so `start_root` is never called and the root stays untracked).
+#[test]
+fn c8_correlation_text_always_off_says_not_grafted() {
+    let stub = OtlpStub::start();
+    let mut env = base_env(&stub);
+    env.push(("OTEL_TRACES_SAMPLER".into(), "always_off".into()));
+    env.push(("RESTACT_LOG_FORMAT".into(), "json".into()));
+    env.push(("RESTACT_LOG".into(), "debug".into()));
+    let mut host = start_host(&env);
+    let tok = bearer();
+    let tp = Tp::new(12, 1);
+
+    let mark = host.stderr_text().len();
+    let r = send(
+        "PUT",
+        &format!("{}/v1/c8notgrafted/g", host.base),
+        &[
+            ("Authorization", &format!("Bearer {tok}")),
+            ("traceparent", &tp.header()),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"k":"v"}"#),
+    );
+    assert!((200..300).contains(&r.status), "bearer PUT: {} {}", r.status, r.body);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let stderr = host.stderr_text();
+    let lines = json_lines(&stderr[mark..]);
+
+    let corr = lines
+        .iter()
+        .find(|l| jstr(l, "target") == "restact.graft" && jstr(l, "message").contains(&tp.trace));
+    let Some(corr) = corr else {
+        panic!(
+            "no restact.graft line names the inbound trace {} under always_off; stderr window:\n{}",
+            tp.trace,
+            &stderr[mark..]
+        );
+    };
+    let msg = jstr(corr, "message");
+    assert!(
+        msg.contains("not grafted") && msg.contains("not tracked"),
+        "under always_off (never sampled/recorded, root never tracked) the correlation line must say \
+         \"not grafted\"/\"not tracked\" — never \"adopted\"/\"granted\" or \"linked\"; got {msg:?}"
+    );
+    assert!(
+        !msg.contains("adopted") && !msg.to_ascii_lowercase().contains("granted"),
+        "must never claim any adoption happened; got {msg:?}"
+    );
+
+    let _ = collect(&stub, &mut host);
+}

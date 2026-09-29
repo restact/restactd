@@ -41,8 +41,8 @@ mod c8_support;
 mod otlp_stub;
 
 use c8_support::{
-    attr_str, base_env, bearer, collect, deploy_js, dump, links, parent_span_id, send, spans_in,
-    spans_linking_to, start_js_host, Tp,
+    attr_str, base_env, bearer, collect, deploy_js_with_wall_ms, dump, links, parent_span_id, send,
+    spans_in, spans_linking_to, start_js_host, Tp,
 };
 use otlp_stub::{span_name, spans, trace_id, OtlpStub};
 
@@ -57,11 +57,22 @@ fn c8_r2_bounds_per_root_overflow_degrades_to_an_unmodified_local_flush_plus_lin
     let stub = OtlpStub::start();
     let Some(mut host) = start_js_host(base_env(&stub)) else { return };
     let tok = bearer();
-    deploy_js(
+    // Orchestrator ask (2026-09-29, hosted CI red on #157/bb31f21): an
+    // UNSPECIFIED `wall_ms` gets `Limits::default()`'s 2 s budget, which a
+    // 400-synchronous-write verb has no margin against under shared-box/CI
+    // load -- measured: even a PLAIN 400-write loop with NO tracing at all
+    // ranged 435 ms-2.3 s across 12 interleaved rounds on this contended box
+    // (`deploy_js_with_wall_ms`'s doc comment carries the numbers); the
+    // graft/otel path's OWN added cost was noise-dominated at that load,
+    // never the dominant driver. Fix: grant this verb the full 30 s ceiling
+    // explicitly (`DEFAULT_MAX_VERB_WALL_MS`) -- a harness headroom fix; the
+    // overflow assertion below is unchanged.
+    deploy_js_with_wall_ms(
         &host.base,
         &tok,
         "c8bounds/{id}:many",
         "action",
+        30_000,
         &format!(r#"function invoke(i){{ for (var n = 0; n < {WRITES}; n++) {{ obj.setAt("c8boundsobj/o" + n, "k", "v"); }} return "wrote"; }}"#),
     );
     let small = Tp::new(12, 1);

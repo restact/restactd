@@ -1059,21 +1059,25 @@ The board's 3–3 split still resolved for the parent reading (D8 above); only t
 - **`restact.trace.parent_source`** (`remote`/`local`) is stamped directly onto the exported root's
   attributes by the graft processor at that same moment — never through a `tracing` span field,
   since the deciding call sites do not hold a handle to the root span.
-- **Bounds (R2's required addition, the C.8a spike's verdict; logs joined the count and the age
-  sweep stopped dropping in fix round 1, review-C8.md rulings 5a/5b/5c).** A per-root item budget
-  (256, SPANS AND LOG RECORDS COUNTED TOGETHER — a buffered log was silently exempt from this count
-  until the fix round closed it), a global item budget across every pending root (65,536), a
-  concurrent-root budget (4,096, beyond which a new root is simply never tracked), and an age sweep
-  (300 s) for a root whose span never ends. (Corrected, fix round 1: the realistic case is a slow
-  upload with no body timeout, never a long-lived SSE stream — D4 gives an SSE request's
-  `http.server` no long-lived span at all; it ends when the handler returns the stream.)
-  Overflowing the per-root or global budget, from EITHER side, DEGRADES an attempted parent grant to
-  the link fallback, flushes the buffer unmodified, and counts — memory never grows without bound.
-  The age sweep degrades a root the SAME way rather than dropping it outright (fixed; it used to
-  drop the buffer and forget the decision, so a request that outlived the sweep exported with no
-  parent, no link and no `parent_source` at all): the shard slot itself is kept, because the root's
-  own span has not ended yet, so there is no root to stamp a link onto until it finally does — at
-  which point the kept (now-overflowed) entry lets that stamp still happen. A late span or log
+- **Bounds (R2's required addition, the C.8a spike's verdict; logs joined the GLOBAL and log-side
+  counts, and the age sweep stopped dropping, in fix round 1, review-C8.md rulings 5a/5b/5c; the
+  SPAN-side per-root check was still spans-only until fix round 2, review-C8-r2.md m2).** A per-root
+  item budget (256, SPANS AND LOG RECORDS COUNTED TOGETHER on both sides), a global item budget
+  across every pending root (65,536), a concurrent-root budget (4,096, beyond which a new root is
+  simply never tracked), and an age sweep (300 s) for a root whose span never ends. (Corrected, fix
+  round 1: the realistic case is a slow upload with no body timeout, never a long-lived SSE stream —
+  D4 gives an SSE request's `http.server` no long-lived span at all; it ends when the handler
+  returns the stream.) Overflowing the per-root or global budget, from EITHER side, DEGRADES an
+  attempted parent grant to the link fallback, flushes the buffer unmodified, and counts — memory
+  never grows without bound. The age sweep degrades a root the SAME way rather than dropping it
+  outright (fixed round 1; it used to drop the buffer and forget the decision, so a request that
+  outlived the sweep exported with no parent, no link and no `parent_source` at all): the shard
+  entry itself is kept, because the root's own span has not ended yet, so there is no root to stamp
+  a link onto until it finally does — at which point the kept (now-overflowed) entry lets that stamp
+  still happen — but (fix round 2, m2) its CONCURRENT-ROOT budget slot is freed immediately at the
+  sweep, not held until the span actually ends, so a root whose `http.server` never closes cannot
+  hold that slot forever (round 1 held it, which was itself named as the m5 defect: 4,096 such roots
+  turned adoption off host-wide until restart). A late span or log
   record whose OWN trace already ended (the async continuation's link, most often) is served by a
   bounded tombstone FIFO (4,096) mapping the local id to its resolved remote id, or parked until the
   target resolves if it is still open — and (fixed, ruling 5c) a parked entry whose target never
@@ -1110,12 +1114,18 @@ The board's 3–3 split still resolved for the parent reading (D8 above); only t
 - **Non-D8 sites** (management, sub-token minting, MCP, and any other authenticating call site
   outside the four named in D8) never call the graft decision at all — an inbound `traceparent`
   there is inert, exactly as if D8 had never shipped.
-- **The stderr correlation line states the TRUE outcome** (fix round 1, review-C8.md ruling 7),
-  not merely that a decision was attempted: it says "adopted" only when the grant actually applies;
-  under `always_off`, a ratio-excluded root, an untracked root (the concurrent-root budget was
-  full), or a per-root/global buffer overflow, it names the same two ids but says so accurately
-  (linked, or not grafted at all) instead.
-- **C.10 residuals named, not fixed, by this fix round** (review-C8.md, 2026-09-29): (i) `on_start`
+- **The stderr correlation line describes the AUTH-TIME DECISION, not the eventual export shape**
+  (fix round 1, review-C8.md ruling 7; reworded fix round 2, review-C8-r2.md ruling 1, since the
+  line fires when auth decides and a grant made there can still be downgraded LATER by the
+  request's own writes): a fresh grant reads "granted adoption … (export falls back to a link if
+  the per-root budget overflows)", never "adopted" — the export has not happened yet. Under
+  `always_off`, a ratio-excluded root, an untracked root (the concurrent-root budget was full), or a
+  root that had ALREADY overflowed — by item budget or by age — before this decision was even
+  reachable, the line names the same two ids and says so accurately (linked and WHICH of the two
+  reasons, or not grafted at all) instead. A pure `Option<Decision>`-to-text function
+  (`telemetry.rs`'s `correlation_text`) is the single source of every wording, pinned directly by
+  unit tests, plus one live-process pin for the `always_off` case.
+- **C.10 residuals named, not fixed, by fix round 1** (review-C8.md, 2026-09-29): (i) `on_start`
   deep-clones every span via `exported_data()` just to read its name; (ii) the tombstone map is
   guarded by ONE global mutex, not sharded like the pending-root table; (iii) the overflow/age-sweep
   drop counter is visible only to in-process unit tests — no exported metric carries it yet; (iv) a
@@ -1124,6 +1134,14 @@ The board's 3–3 split still resolved for the parent reading (D8 above); only t
   header at all, not only a grafted one; (v) nothing joins an async continuation's trace id to its
   kickoff's `202` on stderr — only the exported LINK does that join, and only for a backend that
   reads links.
+- **C.10 residuals ADDED by fix round 2** (review-C8-r2.md, 2026-09-29, m3/m4 — named, not fixed):
+  (vi) one drain (a root's finalize, or the age sweep) can push up to the global 65,536-item budget's
+  worth of spans into the batch span processor's own fixed 2,048-slot queue in one go, all on that
+  one request's thread, and the OTel SDK batch processor drops whatever does not fit — "flushed,
+  never dropped" (this file's own C.8/C.8a bounds description, above) holds only up to that
+  processor-side capacity, not beyond it; (vii) `GraftProcessor::on_end` now also locks the
+  `aged_span_flush` mutex on EVERY call to check for sweep-queued spans, even when that queue is
+  empty — an atomic non-empty fast path would avoid the lock in the common case.
 
 ### D9 — The worker boundary: the parent's span is the child's whole story (option C)
 

@@ -231,6 +231,33 @@ pub fn deploy_js(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -
     r.status
 }
 
+/// Like [`deploy_js`], but with an explicit `wall_ms` grant. An uploader who
+/// leaves `wall_ms` unset gets `Limits::default()`'s wall-clock budget
+/// (2,000 ms, `wasm_exec/types.rs`) — plenty for an ordinary verb, but a
+/// heavy synchronous-write loop (`adr0100_c8_bounds.rs`'s `WRITES=400`) has
+/// no margin left over shared-box/CI scheduling noise (measured: even a
+/// PLAIN 400-write loop with NO tracing at all ranged 435 ms – 2.3 s across
+/// 12 rounds on a contended box — orchestrator-requested timing
+/// decomposition, 2026-09-29). The ceiling stays `DEFAULT_MAX_VERB_WALL_MS`
+/// (30 s) regardless of what is requested here.
+pub fn deploy_js_with_wall_ms(base: &str, bearer: &str, route: &str, kind: &str, wall_ms: u64, src: &str) -> u16 {
+    let req = ureq::post(&format!("{base}/v1/modules"))
+        .set("Authorization", &format!("Bearer {bearer}"))
+        .set("Content-Type", "text/javascript")
+        .query("verb", route)
+        .query("kind", kind)
+        .query("lang", "text/javascript")
+        .query("wall_ms", &wall_ms.to_string());
+    let r = into_resp(req.send_string(src));
+    assert!(
+        (200..300).contains(&r.status),
+        "harness: deploying {route} ({kind}, wall_ms={wall_ms}) must succeed; got {} {}",
+        r.status,
+        r.body
+    );
+    r.status
+}
+
 // ── OTLP/JSON span readers ───────────────────────────────────────────────
 
 fn hex_field(span: &serde_json::Value, key: &str) -> String {

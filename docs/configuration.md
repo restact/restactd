@@ -283,11 +283,16 @@ the host's own generated id in every case — except that a span carrying a LOCA
 sampled link at creation is always sampled, which is what keeps a kickoff and its continuation
 captured together below ratio 1. A `RESTACT_WORKER` child's `TRACEPARENT` environment variable
 (D9) carries the same graft-aware id for stderr correlation only — the child builds no exporter and
-joins no trace regardless. A stderr correlation line ("trace *L* adopted as parent under inbound
-trace *T*") is written only when the adoption ACTUALLY applies — under `always_off`, for a
-ratio-excluded root, or once a root's item budget has been overflowed (below), the line names the
-same two ids but says so accurately (linked, or not grafted at all), never claims "adopted" for a
-decision that silently went nowhere.
+joins no trace regardless. A stderr correlation line fires at AUTH TIME, when the decision is made
+— never from inside the span's own `on_end` — so it describes the DECISION, never the eventual
+export shape: for a granted parent it reads "trace *L* granted adoption under inbound trace *T*"
+and names the later downgrade condition (a per-root/global buffer overflow, or the root aging out,
+falls the export back to a link), because a grant made here can still be downgraded afterwards by
+a write the request itself makes. Under `always_off`, a ratio-excluded root, an untracked root (the
+concurrent-root budget was full), or a root that had ALREADY overflowed (by item budget or by age)
+before this decision was even reachable, the line names the same two ids and says so accurately
+(linked and why, or not grafted at all) instead — it never claims an adoption that did not apply at
+decision time.
 
 **Graft-table memory is bounded** (R2's per-request buffer, C.8/C.8a). Per request-root
 (`http.server`), at most **256 buffered items — spans AND log records counted together** (the
@@ -300,9 +305,11 @@ concurrent-root figure means a new root is simply never tracked: its request beh
 did before C.8 (no graft, no link, no `parent_source`). A root whose `http.server` span has not
 ended within **300 s** (a slow upload with no body timeout is the realistic case — not a long-lived
 SSE stream, whose `http.server` ends when the handler returns the stream) is swept the same way:
-its buffer flushes unmodified and a desired grant downgrades to a link fallback, but the root's own
-slot is kept (not freed) until its span actually ends, so that end still gets the link fallback
-rather than exporting with no parent, no link and no `parent_source` at all. An async
+its buffer flushes unmodified and a desired grant downgrades to a link fallback; its shard entry is
+kept (not removed) so that when its span DOES eventually end, that end still gets the link fallback
+rather than exporting with no parent, no link and no `parent_source` at all — but its
+CONCURRENT-ROOT budget slot is freed immediately at the sweep, not held until the span actually
+ends, so a root whose `http.server` never closes cannot hold that slot forever. An async
 continuation's link-back to its kickoff is evicted by this same age rule if the kickoff itself
 never finalizes.
 

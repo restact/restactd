@@ -1042,6 +1042,18 @@ mod otlp {
             Remote { trace_id: TraceId, span_id: SpanId, flags: TraceFlags },
         }
 
+        /// Why a root stopped buffering before a decision resolved it — the
+        /// fix round 2 correlation line (ruling 1, review-C8-r2.md) needs to
+        /// say WHICH, since the two read very differently to an operator: a
+        /// `Budget` overflow means the request itself wrote a lot; `Aged`
+        /// means the root's own `http.server` simply hasn't ended in over
+        /// `ROOT_MAX_AGE`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum OverflowReason {
+            Budget,
+            Aged,
+        }
+
         struct PendingRoot {
             decision: Decision,
             /// Every non-root span of this trace that has already ended,
@@ -1052,10 +1064,13 @@ mod otlp {
             /// (C.8a Q3) — once a decision is known, a later record is
             /// rewritten-or-passed-through immediately, no buffering.
             buffered_logs: Vec<(SdkLogRecord, InstrumentationScope)>,
-            /// Set once this root's per-root/global budget has been
-            /// exhausted — every later span of this root passes straight
-            /// through unmodified (R2 never re-buffers after giving up).
-            overflowed: bool,
+            /// `Some` once this root's per-root/global budget has been
+            /// exhausted (or it aged out) — every later span of this root
+            /// passes straight through unmodified (R2 never re-buffers
+            /// after giving up). The reason is read back by `decide`'s
+            /// caller (fix round 2, ruling 1) to word the correlation line
+            /// accurately.
+            overflowed: Option<OverflowReason>,
             started_at: Instant,
         }
 
@@ -1202,7 +1217,7 @@ mod otlp {
                         decision: Decision::Unknown,
                         buffered_spans: Vec::new(),
                         buffered_logs: Vec::new(),
-                        overflowed: false,
+                        overflowed: None,
                         started_at: Instant::now(),
                     },
                 );
@@ -1222,18 +1237,21 @@ mod otlp {
             /// decision made AFTER the overflow too, not only one made
             /// before it).
             /// Returns the decision actually RECORDED (which may be a
-            /// downgrade of `decision`, per the overflow fallback above),
+            /// downgrade of `decision`, per the overflow fallback above)
+            /// plus WHY, when it was already overflowed before this call —
             /// or `None` when `id` is not a tracked root at all — untracked
             /// because it was never started (the concurrent-root budget was
             /// full), or because it already ended. The caller (ruling 7,
-            /// fix round 1) uses this to tell an actual graft from one that
-            /// never happened, so the correlation line never claims
-            /// "adopted" for a decision that silently went nowhere.
-            fn decide(&self, id: TraceId, decision: Decision) -> Option<Decision> {
+            /// fix round 1; reworded fix round 2 ruling 1) uses this to tell
+            /// an actual graft from one that never happened, and a
+            /// budget-downgrade from an age-downgrade, so the correlation
+            /// line never claims more than what actually happened.
+            fn decide(&self, id: TraceId, decision: Decision) -> Option<(Decision, Option<OverflowReason>)> {
                 let mut shard = self.shard_for(id).lock().unwrap_or_else(Self::poisoned);
                 let root = shard.pending.get_mut(&id)?;
+                let reason = root.overflowed;
                 if matches!(root.decision, Decision::Unknown) {
-                    root.decision = if root.overflowed {
+                    root.decision = if reason.is_some() {
                         match decision {
                             Decision::Remote { trace_id, span_id, flags } => {
                                 Decision::Link { trace_id, span_id, flags }
@@ -1244,7 +1262,7 @@ mod otlp {
                         decision
                     };
                 }
-                Some(root.decision)
+                Some((root.decision, reason))
             }
 
             fn tombstone_lookup(&self, id: TraceId) -> Option<TraceId> {
@@ -1319,7 +1337,18 @@ mod otlp {
                         return vec![sd];
                     };
                     drop(shard);
-                    self.roots.fetch_sub(1, Ordering::Relaxed);
+                    // Fix round 2 (m5, review-C8-r2.md): an AGED-out root
+                    // already had its concurrent-root slot freed by
+                    // `sweep_aged` at age-out time — freeing it again here
+                    // would double-decrement `self.roots` (eventually
+                    // underflowing it and wedging `start_root`'s gate shut
+                    // for every future request). Any other ending (still
+                    // `Unknown`, or a `Budget` overflow, which never touches
+                    // `self.roots` early) frees it exactly once, here, as
+                    // before.
+                    if root.overflowed != Some(OverflowReason::Aged) {
+                        self.roots.fetch_sub(1, Ordering::Relaxed);
+                    }
                     self.global_items.fetch_sub(
                         root.buffered_spans.len() + root.buffered_logs.len(),
                         Ordering::Relaxed,
@@ -1329,14 +1358,21 @@ mod otlp {
                 let Some(root) = shard.pending.get_mut(&tid) else {
                     return vec![sd];
                 };
-                if root.overflowed {
+                if root.overflowed.is_some() {
                     return vec![sd];
                 }
                 root.buffered_spans.push(sd);
-                let buffered_here = root.buffered_spans.len();
+                // Fix round 2 (m2, review-C8-r2.md): the per-root check
+                // counts spans AND logs together against the SAME
+                // `max_items_per_root` budget (the ADR's "256 spans+logs"),
+                // matching the log side's own `total_here` below — before
+                // this fix a root could hold up to `max_items_per_root`
+                // spans PLUS `max_items_per_root` logs (511 items at the
+                // production limit) before overflowing.
+                let buffered_here = root.buffered_spans.len() + root.buffered_logs.len();
                 let global_now = self.global_items.fetch_add(1, Ordering::Relaxed) + 1;
                 if buffered_here > self.max_items_per_root || global_now > self.global_item_budget {
-                    root.overflowed = true;
+                    root.overflowed = Some(OverflowReason::Budget);
                     if let Decision::Remote { trace_id, span_id, flags } = root.decision {
                         root.decision = Decision::Link { trace_id, span_id, flags };
                     }
@@ -1440,7 +1476,7 @@ mod otlp {
                 let Some(root) = g.pending.get_mut(&tc.trace_id) else {
                     return true;
                 };
-                if root.overflowed {
+                if root.overflowed.is_some() {
                     return true;
                 }
                 match root.decision {
@@ -1457,7 +1493,7 @@ mod otlp {
                         if total_here <= self.max_items_per_root && global_now <= self.global_item_budget {
                             return false;
                         }
-                        root.overflowed = true;
+                        root.overflowed = Some(OverflowReason::Budget);
                         if let Decision::Remote { trace_id, span_id, flags } = root.decision {
                             root.decision = Decision::Link { trace_id, span_id, flags };
                         }
@@ -1503,26 +1539,34 @@ mod otlp {
                 self.tombstone_lookup(local).unwrap_or(local)
             }
 
-            /// Ruling 5b (fix round 1, review-C8.md 2(c)): a root older
-            /// than `max_age` whose `http.server` span never ended (a slow
-            /// upload with no body timeout is the realistic case — the
-            /// ADR's own "long-lived SSE stream" example is wrong, D4 gives
-            /// an SSE request no long-lived span) is treated exactly like
-            /// an OVERFLOWED root, never dropped outright: its buffer is
-            /// flushed UNMODIFIED (queued for [`Self::drain_aged_span_flush`]
-            /// on the span side, sent immediately on the log side) and a
-            /// desired `Remote` grant is downgraded to a `Link` fallback —
-            /// but the shard entry ITSELF is kept, because the root's own
-            /// span has not ended yet; when it finally does, `on_span_end`
-            /// must still find this (now-overflowed) entry so
-            /// `finalize_root` can stamp the link fallback onto the root
-            /// itself, rather than exporting it with no parent, no link and
-            /// no `parent_source` at all. [`Self::link_waiters`] entries
-            /// whose kickoff never finalizes are evicted by the SAME age
-            /// rule (ruling 5c) and their parked spans join the same flush
-            /// queue, never silently dropped. Returns the number of
-            /// pending-root buffers flushed this pass (link-waiter
-            /// evictions are counted separately, via [`Self::drop_count`]).
+            /// Ruling 5b (fix round 1, review-C8.md 2(c)), amended by fix
+            /// round 2 (m5, review-C8-r2.md): a root older than `max_age`
+            /// whose `http.server` span never ended (a slow upload with no
+            /// body timeout is the realistic case — the ADR's own
+            /// "long-lived SSE stream" example is wrong, D4 gives an SSE
+            /// request no long-lived span) is treated like an OVERFLOWED
+            /// root, never dropped outright: its buffer is flushed
+            /// UNMODIFIED (queued for [`Self::drain_aged_span_flush`] on the
+            /// span side, sent immediately on the log side) and a desired
+            /// `Remote` grant is downgraded to a `Link` fallback. The shard
+            /// entry ITSELF is kept — the root's own span has not ended yet,
+            /// and when it finally does, `on_span_end` still finds this
+            /// (now-overflowed) entry so `finalize_root` can stamp the link
+            /// fallback onto the root itself, rather than exporting it with
+            /// no parent, no link and no `parent_source` at all — but its
+            /// [`Self::roots`] CONCURRENT-ROOT budget slot is freed right
+            /// here, immediately, acting as a tombstone so a request whose
+            /// root never closes cannot hold that slot forever (review
+            /// finding m5: "4,096 such roots turn adoption off until the
+            /// host restarts"); `on_span_end`'s eventual (possibly much
+            /// later) real removal of this entry checks the SAME
+            /// `OverflowReason::Aged` marker and skips freeing the slot a
+            /// second time. [`Self::link_waiters`] entries whose kickoff
+            /// never finalizes are evicted by the SAME age rule (ruling 5c)
+            /// and their parked spans join the same flush queue, never
+            /// silently dropped. Returns the number of pending-root buffers
+            /// flushed this pass (link-waiter evictions are counted
+            /// separately, via [`Self::drop_count`]).
             fn sweep_aged(&self, max_age: Duration) -> usize {
                 let mut flushed_roots = 0usize;
                 for shard_mutex in &self.shards {
@@ -1531,10 +1575,15 @@ mod otlp {
                     {
                         let mut shard = shard_mutex.lock().unwrap_or_else(Self::poisoned);
                         for root in shard.pending.values_mut() {
-                            if root.overflowed || root.started_at.elapsed() <= max_age {
+                            if root.overflowed.is_some() || root.started_at.elapsed() <= max_age {
                                 continue;
                             }
-                            root.overflowed = true;
+                            root.overflowed = Some(OverflowReason::Aged);
+                            // m5: free the concurrent-root slot NOW — this
+                            // root is not removed from `shard.pending` (its
+                            // own span hasn't ended), so this is the only
+                            // place that ever will until it does.
+                            self.roots.fetch_sub(1, Ordering::Relaxed);
                             if let Decision::Remote { trace_id, span_id, flags } = root.decision {
                                 root.decision = Decision::Link { trace_id, span_id, flags };
                             }
@@ -1665,6 +1714,48 @@ mod otlp {
                 assert!(t.drop_count() >= 1, "a global-budget overflow must be counted");
             }
 
+            /// Fix round 2 (m2, review-C8-r2.md): the per-root check counts
+            /// SPANS and LOGS together against the SAME budget (the ADR's
+            /// "256 spans+logs") — before this fix the SPAN side compared
+            /// only `buffered_spans.len()`, so a root could hold up to
+            /// `max_items_per_root` spans PLUS `max_items_per_root` logs
+            /// (511 items at the production limit) before overflowing. Logs
+            /// are buffered FIRST here specifically because the log side's
+            /// own check already counted both together before this fix — a
+            /// test that buffers spans first and logs second would pass
+            /// even with the span-side bug present, since the log side's
+            /// pre-existing combined check would catch the overflow anyway.
+            #[test]
+            fn per_root_budget_counts_spans_and_logs_together() {
+                use opentelemetry::logs::{Logger as _, LoggerProvider as _};
+                use opentelemetry_sdk::logs::SdkLoggerProvider;
+
+                let provider = SdkLoggerProvider::builder().build();
+                let logger = provider.logger("test");
+                let scope = InstrumentationScope::builder("test").build();
+                let t = test_table_with_limits(256, 10_000, 100, 100);
+                let root = tid(1);
+                assert!(t.start_root(root));
+                for i in 0..200u64 {
+                    let mut rec = logger.create_log_record();
+                    rec.set_trace_context(root, sid(i + 1), Some(TraceFlags::SAMPLED));
+                    let forwarded = t.on_log_emit(&mut rec, &scope);
+                    assert!(!forwarded, "harness: the decision is still Unknown, so every log must buffer");
+                }
+                assert_eq!(t.drop_count(), 0, "harness: 200 logs alone must not overflow a 256-item root");
+                // 60 more SPANS: 200 + 60 = 260, past the 256-item budget —
+                // but a SPANS-ONLY count (the m2 bug) sees only 60 <= 256
+                // and misses it entirely.
+                for i in 0..60u64 {
+                    t.on_span_end(fake_span(root, sid(300 + i), sid(0)));
+                }
+                assert!(
+                    t.drop_count() >= 1,
+                    "m2: 200 buffered logs plus 60 more spans (260 total, past the 256-item budget) must \
+                     overflow when spans and logs are counted TOGETHER — a spans-only count would miss this"
+                );
+            }
+
             /// The concurrent-root budget: beyond it, a new root is simply
             /// never tracked — its trace behaves exactly as it did before
             /// C.8 (no graft, no link, no `parent_source`).
@@ -1677,20 +1768,24 @@ mod otlp {
                 assert_eq!(t.pending_root_count(), 2);
             }
 
-            /// Ruling 5b (fix round 1, review-C8.md 2(c)): an age-sweep
-            /// FLUSHES a root's buffer whose `http.server` span never ends
-            /// in time (a slow upload with no body timeout is the
-            /// realistic case) — unmodified, never dropped — and downgrades
-            /// a desired `Remote` grant to a `Link` fallback, exactly like
-            /// the per-root/global overflow path. The shard slot is kept
-            /// (not freed): the root's own span has not ended, so there is
-            /// no root `SpanData` yet to stamp the link fallback onto; that
-            /// happens later, normally, when the root finally DOES end and
-            /// `finalize_root` finds this (now-overflowed) entry still
-            /// present. Superseded the old (pre-fix-round) assertion that
-            /// the slot was FREED and the buffer silently dropped — that
-            /// shape is exactly the "no parent, no link, no parent_source"
-            /// defect the review found.
+            /// Ruling 5b (fix round 1, review-C8.md 2(c)), amended by fix
+            /// round 2 (m5, review-C8-r2.md): an age-sweep FLUSHES a root's
+            /// buffer whose `http.server` span never ends in time (a slow
+            /// upload with no body timeout is the realistic case) —
+            /// unmodified, never dropped — and downgrades a desired `Remote`
+            /// grant to a `Link` fallback, exactly like the per-root/global
+            /// overflow path. The shard entry itself is kept (the root's own
+            /// span has not ended, so there is no root `SpanData` yet to
+            /// stamp the link fallback onto — that happens later, normally,
+            /// when the root finally DOES end and `finalize_root` finds this
+            /// (now-overflowed) entry still present), but its CONCURRENT-ROOT
+            /// budget slot is freed immediately, not held until the root
+            /// actually ends — a root whose `http.server` never closes must
+            /// not hold that slot forever (review finding m5: "4,096 such
+            /// roots turn adoption off until the host restarts"). Superseded
+            /// round 1's assertion that the slot stayed held until the root
+            /// actually ended — that shape is exactly the m5 defect the
+            /// round-2 review found.
             #[test]
             fn age_sweep_flushes_a_root_that_never_ends_and_marks_it_overflowed() {
                 let t = test_table_with_limits(1_000, 1_000, 100, 100);
@@ -1702,7 +1797,12 @@ mod otlp {
                 std::thread::sleep(Duration::from_millis(5));
                 let flushed_roots = t.sweep_aged(Duration::from_millis(1));
                 assert_eq!(flushed_roots, 1);
-                assert_eq!(t.pending_root_count(), 1, "an aged-out root keeps its slot until it actually ends");
+                assert_eq!(
+                    t.pending_root_count(),
+                    0,
+                    "m5: an aged-out root must free its concurrent-root slot immediately, not hold it until \
+                     it actually ends"
+                );
                 assert!(t.drop_count() >= 1, "an age-sweep flush must be counted too");
                 let drained = t.drain_aged_span_flush();
                 assert_eq!(drained.len(), 1, "the buffered child span must be FLUSHED, not dropped");
@@ -1712,14 +1812,43 @@ mod otlp {
                     "flushed UNMODIFIED — still under the LOCAL trace id, never rewritten"
                 );
                 // The root itself finally ends, very late: it must still
-                // get the link fallback, never nothing.
+                // get the link fallback, never nothing, and must NOT
+                // double-free the slot it already gave up above.
                 let out = t.on_span_end(fake_root(root, sid(999)));
                 assert!(
                     out.iter().any(|s| !s.links.links.is_empty()),
                     "the aged-out root's eventual end must still carry the link fallback, not export with \
                      no parent, no link and no parent_source at all"
                 );
-                assert_eq!(t.pending_root_count(), 0, "the root is freed once it actually ends");
+                assert_eq!(
+                    t.pending_root_count(),
+                    0,
+                    "the slot was already freed at age-out; the root's eventual real end must not \
+                     decrement it a second time"
+                );
+            }
+
+            /// m5's whole point: freeing the slot at age-out (not at the
+            /// root's eventual real end, which may never come) lets a NEW
+            /// root actually start once the concurrent-root budget would
+            /// otherwise be full.
+            #[test]
+            fn age_sweep_freeing_the_slot_lets_a_new_root_start() {
+                let t = test_table_with_limits(1_000, 1_000, 1, 100);
+                let stuck = tid(1);
+                assert!(t.start_root(stuck), "the only slot must be free at the start");
+                let fresh = tid(2);
+                assert!(
+                    !t.start_root(fresh),
+                    "harness: with max_roots=1 a second root must be refused while the first is still live"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+                t.sweep_aged(Duration::from_millis(1));
+                assert!(
+                    t.start_root(fresh),
+                    "m5: once the stuck root ages out its slot must be free for a NEW root to take"
+                );
+                assert_eq!(t.pending_root_count(), 1);
             }
 
             /// Ruling 5c: a [`link_waiters`] entry — a span parked because
@@ -1784,6 +1913,15 @@ mod otlp {
                     forwarded, 1,
                     "the first 5 records are buffered-then-flushed-via-sink (never returned to the caller); \
                      only the 6th, arriving AFTER `overflowed` was set, is forwarded directly"
+                );
+                // m6 (review-C8-r2.md): the global budget counter must
+                // return to its starting value — every buffered-then-flushed
+                // record was counted going in and must be uncounted coming
+                // out, or a log-only overflow would leak budget forever.
+                assert_eq!(
+                    t.global_item_count(),
+                    0,
+                    "the global item counter must return to 0 once the overflowed root's buffer is flushed"
                 );
                 // A decision made AFTER a log-only overflow must still be
                 // downgraded to a Link fallback — the SAME pre-existing
@@ -1878,6 +2016,129 @@ mod otlp {
             SpanId::from_hex(hex).unwrap_or(SpanId::INVALID)
         }
 
+        /// Fix round 2 (ruling 1, review-C8-r2.md B1): the correlation
+        /// line's exact text, as a PURE function of `decide`'s outcome —
+        /// pinned directly by the unit tests below, independent of the
+        /// tracing/log-format plumbing. It describes the AUTH-TIME
+        /// decision, never the eventual export shape: `outcome` is the
+        /// `Decision` [`GraftTable::decide`] actually recorded (`None` when
+        /// the root was never tracked at all, live or in a unit test);
+        /// `reason` is `Some` only when that decision is a `Link`
+        /// DOWNGRADED from an attempted `Remote` grant because the root had
+        /// already overflowed before this decision landed — `Budget` for a
+        /// per-root/global item crossing, `Aged` for a root that outlived
+        /// `ROOT_MAX_AGE` with no end yet — and is always `None` for an
+        /// anonymous caller's own (never-downgraded) `Link` or a fresh
+        /// `Remote` grant. A grant that only APPEARS to succeed here can
+        /// still be downgraded LATER, after this line is written, by a
+        /// post-decision overflow in `on_span_end`/`on_log_emit` — this
+        /// function never claims otherwise.
+        fn correlation_text(local: TraceId, remote: TraceId, outcome: Option<Decision>, reason: Option<OverflowReason>) -> String {
+            match outcome {
+                Some(Decision::Remote { .. }) => format!(
+                    "trace {local} granted adoption under inbound trace {remote} (export falls back to a \
+                     link if the per-root budget overflows)"
+                ),
+                Some(Decision::Link { .. }) if reason == Some(OverflowReason::Aged) => format!(
+                    "trace {local} linked to (not adopted from) inbound trace {remote}: its root aged out \
+                     (over {}s with no end) before this decision could take effect",
+                    ROOT_MAX_AGE.as_secs()
+                ),
+                Some(Decision::Link { .. }) => format!(
+                    "trace {local} linked to (not adopted from) inbound trace {remote}: its root already \
+                     overflowed the graft table's per-root/global budget"
+                ),
+                _ => format!(
+                    "trace {local} not grafted under inbound trace {remote}: its root is not tracked \
+                     (never sampled/recorded, or the concurrent-root budget was full)"
+                ),
+            }
+        }
+
+        /// Fix round 2 (ruling 1, review-C8-r2.md): every correlation-line
+        /// text, pinned by driving the PURE `correlation_text` function
+        /// directly — no host process, no tracing subscriber, no timing.
+        #[cfg(test)]
+        mod correlation_text_tests {
+            use super::*;
+
+            fn tid(n: u128) -> TraceId {
+                TraceId::from_bytes((n + 1).to_be_bytes())
+            }
+
+            fn sid(n: u64) -> SpanId {
+                SpanId::from_bytes((n + 1).to_be_bytes())
+            }
+
+            const L: u128 = 1;
+            const R: u128 = 2;
+
+            #[test]
+            fn remote_says_granted_adoption_never_adopted() {
+                let msg = correlation_text(
+                    tid(L),
+                    tid(R),
+                    Some(Decision::Remote { trace_id: tid(R), span_id: sid(1), flags: TraceFlags::SAMPLED }),
+                    None,
+                );
+                assert!(
+                    msg.contains("granted adoption"),
+                    "a fresh Remote grant must say adoption was GRANTED (the auth-time decision), not that \
+                     it already exported that way; got {msg:?}"
+                );
+                assert!(!msg.contains("adopted"), "must never claim the export already happened; got {msg:?}");
+                assert!(
+                    msg.contains("falls back to a link") && msg.contains("overflows"),
+                    "must name the later downgrade condition; got {msg:?}"
+                );
+            }
+
+            #[test]
+            fn link_with_no_reason_or_budget_reason_blames_the_budget() {
+                for reason in [None, Some(OverflowReason::Budget)] {
+                    let msg = correlation_text(
+                        tid(L),
+                        tid(R),
+                        Some(Decision::Link { trace_id: tid(R), span_id: sid(1), flags: TraceFlags::SAMPLED }),
+                        reason,
+                    );
+                    assert!(
+                        msg.contains("not adopted") && msg.contains("per-root/global budget"),
+                        "reason={reason:?}: must blame the budget, not age; got {msg:?}"
+                    );
+                    assert!(!msg.contains("aged out"), "reason={reason:?}: must not blame age; got {msg:?}");
+                }
+            }
+
+            #[test]
+            fn link_with_aged_reason_blames_age_not_budget() {
+                let msg = correlation_text(
+                    tid(L),
+                    tid(R),
+                    Some(Decision::Link { trace_id: tid(R), span_id: sid(1), flags: TraceFlags::SAMPLED }),
+                    Some(OverflowReason::Aged),
+                );
+                assert!(
+                    msg.contains("not adopted") && msg.contains("aged out"),
+                    "an age-out downgrade must blame AGE; got {msg:?}"
+                );
+                assert!(
+                    msg.contains(&ROOT_MAX_AGE.as_secs().to_string()),
+                    "must name the actual age bound, not a hand-typed number; got {msg:?}"
+                );
+                assert!(!msg.contains("budget"), "must not also blame the budget; got {msg:?}");
+            }
+
+            #[test]
+            fn untracked_says_not_grafted() {
+                let msg = correlation_text(tid(L), tid(R), None, None);
+                assert!(
+                    msg.contains("not grafted") && msg.contains("not tracked"),
+                    "an untracked root (never started, or already ended) must say so; got {msg:?}"
+                );
+            }
+        }
+
         /// D8's per-site call (ruling 3): `authenticated` decides parent
         /// (non-anonymous) vs. link (anonymous) — `tp` was already
         /// strictly parsed by [`super::super::parse_traceparent`], so
@@ -1908,39 +2169,23 @@ mod otlp {
                 tracing::debug!(target: facade::TARGET_GRAFT, local_trace_id = %local, "{}", facade::MSG_PRE_GRAFT_DECISION);
                 let outcome =
                     table().decide(local, Decision::Remote { trace_id: remote_trace, span_id: remote_span, flags });
-                // Ruling 7 (fix round 1): the correlation line tells the
-                // TRUTH about what actually happened, never assumes it —
-                // `Some(Remote)` is the only outcome that will actually
-                // export with this root as its parent; `Some(Link)` means
-                // an overflow already downgraded the grant before this
-                // decision even landed, and `None` means the root was never
-                // tracked at all (untracked — the concurrent-root budget
-                // was full — or, decisively, a sampler that never records
-                // this trace in the first place: with `always_off` or a
-                // ratio-excluded id, `start_root` is never called, so
-                // nothing is ever grafted no matter what this line said).
-                match outcome {
-                    Some(Decision::Remote { .. }) => tracing::debug!(
-                        target: facade::TARGET_GRAFT,
-                        local_trace_id = %local,
-                        remote_trace_id = %remote_trace,
-                        "trace {local} adopted as parent under inbound trace {remote_trace}"
-                    ),
-                    Some(Decision::Link { .. }) => tracing::debug!(
-                        target: facade::TARGET_GRAFT,
-                        local_trace_id = %local,
-                        remote_trace_id = %remote_trace,
-                        "trace {local} linked to (not adopted from) inbound trace {remote_trace}: \
-                         its root already overflowed the graft table's per-root/global budget"
-                    ),
-                    _ => tracing::debug!(
-                        target: facade::TARGET_GRAFT,
-                        local_trace_id = %local,
-                        remote_trace_id = %remote_trace,
-                        "trace {local} not grafted under inbound trace {remote_trace}: its root is not \
-                         tracked (never sampled/recorded, or the concurrent-root budget was full)"
-                    ),
-                }
+                // Ruling 7 (fix round 1), reworded ruling 1 (fix round 2):
+                // the correlation line describes the AUTH-TIME decision,
+                // truthfully, never the eventual export shape —
+                // `correlation_text` is the single pinned source of its
+                // wording; see its own doc comment for what each outcome
+                // means.
+                let (decision, reason) = match outcome {
+                    Some((d, r)) => (Some(d), r),
+                    None => (None, None),
+                };
+                tracing::debug!(
+                    target: facade::TARGET_GRAFT,
+                    local_trace_id = %local,
+                    remote_trace_id = %remote_trace,
+                    "{}",
+                    correlation_text(local, remote_trace, decision, reason)
+                );
             } else {
                 table().decide(local, Decision::Link { trace_id: remote_trace, span_id: remote_span, flags });
             }
@@ -2029,6 +2274,13 @@ mod otlp {
         /// the async continuation's new root (above) with the kickoff's
         /// merged [`RouteSubjectExt`], since it is a new root with no
         /// ancestors of its own for `on_event`'s walk to find anything on.
+        /// Fix round 2 (m1, review-C8-r2.md): `ExtensionsMut::insert` PANICS
+        /// if the type is already present (tracing-subscriber 0.3.23,
+        /// `extensions.rs:84-87`) — safe today because this is only ever
+        /// called once, immediately after the continuation span is minted,
+        /// but replace-or-merge like the other four `extensions_mut` call
+        /// sites in this file so a second call is a harmless overwrite, not
+        /// a panic.
         fn set_route_subject_ext(span: &tracing::Span, ext: RouteSubjectExt) {
             let Some(id) = span.id() else { return };
             let mut ext = Some(ext);
@@ -2036,7 +2288,12 @@ mod otlp {
                 if let Some(registry) = dispatch.downcast_ref::<Registry>() {
                     if let Some(span_ref) = registry.span(&id) {
                         if let Some(ext) = ext.take() {
-                            span_ref.extensions_mut().insert(ext);
+                            let mut extensions = span_ref.extensions_mut();
+                            if let Some(existing) = extensions.get_mut::<RouteSubjectExt>() {
+                                *existing = ext;
+                            } else {
+                                extensions.insert(ext);
+                            }
                         }
                     }
                 }
@@ -2114,6 +2371,33 @@ mod otlp {
                         .expect("the continuation's new root must carry a copied RouteSubjectExt");
                     assert_eq!(got.http_route.as_deref(), Some("/v1/{*path}"));
                     assert_eq!(got.verb_route.as_deref(), Some("c8pinten/a:spin"));
+                });
+            }
+
+            /// Fix round 2 (m1, review-C8-r2.md): calling
+            /// `set_route_subject_ext` twice on the SAME span must not
+            /// panic (the raw `ExtensionsMut::insert` it used to call does,
+            /// once the type is already present) — the second call replaces
+            /// the first's value entirely.
+            #[test]
+            fn setting_it_twice_on_the_same_span_replaces_rather_than_panics() {
+                let registry = tracing_subscriber::registry();
+                tracing::subscriber::with_default(registry, || {
+                    let span = tracing::info_span!("fake_span");
+                    set_route_subject_ext(
+                        &span,
+                        RouteSubjectExt { http_route: Some("/v1/first".to_string()), ..Default::default() },
+                    );
+                    set_route_subject_ext(
+                        &span,
+                        RouteSubjectExt { http_route: Some("/v1/second".to_string()), ..Default::default() },
+                    );
+                    let got = route_subject_ext_of(&span).expect("the second call must still leave a value");
+                    assert_eq!(
+                        got.http_route.as_deref(),
+                        Some("/v1/second"),
+                        "the second call must replace the first's value, not panic or be ignored"
+                    );
                 });
             }
         }
