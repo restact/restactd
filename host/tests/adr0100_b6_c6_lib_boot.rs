@@ -174,7 +174,6 @@
 mod site_pin;
 
 use std::io::Read;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -185,10 +184,9 @@ use std::time::{Duration, Instant};
 // `adr0100_guestlog_accesslog.rs`).
 use base64::Engine as _;
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
-    l.local_addr().expect("local_addr").port()
-}
+#[path = "support/bound_port.rs"]
+mod bound_port;
+use bound_port::free_port;
 
 /// Every ADR-0100 knob this file exercises, explicitly unset on the
 /// baseline `Command` so one test's env never leaks into another's

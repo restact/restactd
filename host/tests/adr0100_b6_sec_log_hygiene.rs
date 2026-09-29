@@ -141,10 +141,9 @@ use std::time::{Duration, Instant};
 /// condition that never holds turns the pin RED after this, never hangs it.
 const WAIT: Duration = Duration::from_secs(30);
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
-    l.local_addr().expect("local_addr").port()
-}
+#[path = "support/bound_port.rs"]
+mod bound_port;
+use bound_port::free_port;
 
 fn strip_env(cmd: &mut Command) {
     for k in [

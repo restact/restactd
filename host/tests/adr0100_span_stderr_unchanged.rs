@@ -25,7 +25,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Read;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -70,10 +69,9 @@ macro_rules! require_js_runner {
     };
 }
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
-    l.local_addr().expect("local_addr").port()
-}
+#[path = "support/bound_port.rs"]
+mod bound_port;
+use bound_port::free_port;
 
 fn strip_telemetry_env(cmd: &mut Command) {
     cmd.env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")

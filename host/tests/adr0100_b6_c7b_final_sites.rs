@@ -189,7 +189,6 @@
 mod site_pin;
 
 use std::io::Read;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -199,10 +198,9 @@ use std::time::{Duration, Instant};
 // Harness
 // ═════════════════════════════════════════════════════════════════════════
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
-    l.local_addr().expect("local_addr").port()
-}
+#[path = "support/bound_port.rs"]
+mod bound_port;
+use bound_port::free_port;
 
 /// Every knob this file (or an inherited shell) could set, explicitly unset
 /// so one test's env never leaks into another's expectations.
