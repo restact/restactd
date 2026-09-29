@@ -252,9 +252,38 @@ other admitted target still exports, but with no trace id, no span id, and none 
 attributes: there is nothing left to read them from. (The `restact.access` line itself is always
 INFO, so it stops exporting under `warn` regardless of this effect.) Only `RESTACT_LOG=off` (or any
 directive that disables every admitted target) exports nothing at all, while the boot line still
-reads `telemetry: otlp …`. No
-sampler drops anything the filter admits: `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` are
-**not** honoured in this phase.
+reads `telemetry: otlp …`.
+
+**The sampling decision is always LOCAL** ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md)
+D8, C.8). `OTEL_TRACES_SAMPLER` accepts exactly `always_on`, `always_off`, `traceidratio`, or unset
+(equivalent to `always_on`, ratio 1.0) — any other value (`parentbased_*`, `jaeger_remote`, `xray`,
+or an unrecognized string) is a `fatal:` boot refusal naming the variable, but **only when an
+exporter would be built**; with no endpoint, `OTEL_SDK_DISABLED=true`, or inside a
+`RESTACT_WORKER` child, a bad value is never refused (the same shape as the headers refusal
+above). `OTEL_TRACES_SAMPLER_ARG` (used only by `traceidratio`) must parse as a finite number in
+`[0, 1]`, or unset (default `1.0`) — anything else (out of range, `NaN`/`inf`, or unparseable) is a
+`fatal:` boot refusal naming that variable, under the same exporting-only condition. The ratio is
+never applied to an INBOUND trace id, by construction — an unauthenticated caller therefore holds
+no amplification primitive over a host running at a low ratio.
+
+**An inbound `traceparent` is adopted, never echoed** (D7/D8). At the four deciding
+`authenticate_request` call sites (the custom-route adapter, `GET /v1`, the data plane, and the
+verb/management arm — never management's own routes, sub-token minting, MCP, or any other
+authenticating call site, which ignore inbound context entirely): a **non-anonymous** principal's
+`traceparent` is adopted as the exported root's PARENT — the whole request's trace exports under
+the inbound trace id, and `restact.trace.parent_source=remote` is recorded on the root. Every other
+case (anonymous, an authentication error swallowed to anonymous, or an R2 per-root buffer overflow
+downgrading an attempted grant) is a LINK only — the root keeps its own local trace id, links to
+the inbound context, and `restact.trace.parent_source=local`. A malformed `traceparent` (wrong
+version, non-hex, wrong length, an all-zero id, or trailing data) is ignored entirely — neither a
+parent nor a link, never an error. `tracestate` and `baggage` are never read. A `202` kickoff's
+`http.server` ends at the response; its background continuation is a NEW trace that links
+(`follows_from`, never a parent) back to the kickoff. `OTEL_TRACES_SAMPLER_ARG`'s ratio applies to
+the host's own generated id in every case — except that a span carrying a LOCAL (not remote)
+sampled link at creation is always sampled, which is what keeps a kickoff and its continuation
+captured together below ratio 1. A `RESTACT_WORKER` child's `TRACEPARENT` environment variable
+(D9) carries the same graft-aware id for stderr correlation only — the child builds no exporter and
+joins no trace regardless.
 
 **The `metrics` signal now exports** ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md)
 D5), on the same `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`/base-URL wiring as the other two signals.
