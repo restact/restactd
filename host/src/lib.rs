@@ -596,11 +596,33 @@ struct RouteSpec {
 pub struct HostBuilder {
     native_verbs: Vec<(String, wasm_exec::NativeVerbSpec, wasm_exec::NativeHandler)>,
     routes: Vec<RouteSpec>,
+    // ADR-0106 D1: `#[derive(Default)]` gives `false` — no built-in site — which is
+    // the correct default under the ruling. TEST-ONLY STUB (test-engineer dispatch,
+    // pre-implementation): the field exists and is set by `with_builtin_site()` below
+    // so ADR-0106's tests compile, but nothing reads it yet — `serve()`/`build_router`
+    // do not branch on it. The implementer wires D7's `build_router_with` to honor it.
+    builtin_site: bool,
 }
 
 impl HostBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Mount the reference host's built-in static site AND its repo-doc fallback
+    /// (ADR-0106 D1). TEST-ONLY STUB: sets the field; `build_router_with` (below)
+    /// does not yet branch on it — see that function's doc comment.
+    pub fn with_builtin_site(mut self) -> Self {
+        self.builtin_site = true;
+        self
+    }
+
+    /// Read the switch — the accessor ADR-0106's `serve()` integration will use
+    /// (D7). TEST-ONLY STUB: exists so tests can assert the default builder's
+    /// state and pass it explicitly to `build_router_with`; `serve()` does not
+    /// call this yet.
+    pub(crate) fn builtin_site(&self) -> bool {
+        self.builtin_site
     }
 
     /// Register a native verb (ADR-0052) at `route`.
@@ -1509,6 +1531,29 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
             "",
         ),
     }
+}
+
+/// ADR-0106 D7's planned internal entry point — `build_router` becomes a thin
+/// wrapper over this once the site is made conditional. TEST-ONLY STUB
+/// (test-engineer dispatch, pre-implementation): added ONLY so ADR-0106's new
+/// router-level tests (`http_tests.rs`, next to `custom_routes_map_results_…`)
+/// can compile and run against a named entry point. It does **not** implement
+/// D1-D7: `builtin_site` is accepted and ignored, and the body unconditionally
+/// builds today's router (`build_router`'s own body, site always mounted) —
+/// so a test that asserts the NEW site-off default fails at the assertion,
+/// for the right reason (the switch has no effect yet), while a test whose
+/// two arms are already identical today (there is only one router today)
+/// passes now and pins an invariant that must stay true once the arms
+/// genuinely diverge. The implementer replaces this body with the real
+/// branch per D7 (move the site's ~85-line block into `site.rs`, merge it
+/// only when `builtin_site` is true, choose the fallback the same way) and
+/// deletes this comment.
+pub(crate) fn build_router_with(
+    state: Arc<AppState>,
+    custom_routes: Vec<RouteSpec>,
+    _builtin_site: bool,
+) -> axum::Router {
+    build_router(state, custom_routes)
 }
 
 fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Router {

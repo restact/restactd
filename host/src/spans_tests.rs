@@ -348,6 +348,89 @@ async fn http_server_span_omits_http_route_on_an_unmatched_path() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
+// ADR-0106 test plan step 7 — the unmatched-path span pin above, and an
+// embedder route's `http.route`, parameterized/checked over BOTH the
+// site-off and site-on modes (D7: the fallback changes which closure
+// answers but stays outside the span layer either way, so the span shape
+// must be identical). Uses `crate::build_router_with`, the ADR-0106
+// compile-only stub (see its doc comment in lib.rs and the block comment
+// above `adr0106_send` in `http_tests.rs`): it ignores the `builtin_site`
+// flag and always builds today's router, so the embedder-route test below
+// currently PANICS (axum's "Overlapping method route" — `/` already exists
+// for the site) rather than recording `http.route="/"`. That panic is the
+// right reason: `/` is not free by default yet.
+// ═════════════════════════════════════════════════════════════════════════
+
+fn router_with(state: &Arc<AppState>, builtin_site: bool) -> axum::Router {
+    crate::build_router_with(state.clone(), Vec::new(), builtin_site)
+}
+
+async fn send_on(app: axum::Router, req: Request<Body>) -> (StatusCode, String) {
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// Passes now in both arms (the unmatched-path shape already holds under
+/// the stub, since both `builtin_site` values currently build the identical
+/// router) — must stay true once the two modes genuinely diverge.
+#[tokio::test]
+async fn adr0106_http_server_span_omits_http_route_on_unmatched_path_in_both_modes() {
+    for builtin_site in [false, true] {
+        let (layer, _guard) = install_capture();
+        let st = js_state();
+        let req = Request::builder()
+            .method("GET")
+            .uri("/totally-bogus-unregistered-path-xyz")
+            .header("host", "example.test")
+            .body(Body::empty())
+            .unwrap();
+        let (s, _) = send_on(router_with(&st, builtin_site), req).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "builtin_site={builtin_site}");
+
+        let servers = layer.spans_named("http.server");
+        assert_eq!(servers.len(), 1, "builtin_site={builtin_site}; captured: {:?}", layer.spans());
+        assert!(
+            !servers[0].fields.contains_key("http.route"),
+            "builtin_site={builtin_site}: an unmatched route must record NO http.route field"
+        );
+    }
+}
+
+/// RED: building the router with an embedder `GET /` panics today (the
+/// site's own `/` collides) — see this section's header comment.
+#[tokio::test]
+async fn adr0106_embedder_get_slash_records_http_route() {
+    let (layer, _guard) = install_capture();
+    let st = js_state();
+    let mut builder = crate::HostBuilder::new().register_route(
+        "GET",
+        "/",
+        std::sync::Arc::new(|_rc: crate::RouteContext| Ok(crate::RouteResponse::json(b"{}".to_vec()))),
+    );
+    let on = builder.builtin_site();
+    let routes = builder.take_routes();
+    let app = crate::build_router_with(st.clone(), routes, on);
+    let req = Request::builder()
+        .method("GET")
+        .uri("/")
+        .header("host", "example.test")
+        .body(Body::empty())
+        .unwrap();
+    let (s, _) = send_on(app, req).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let servers = layer.spans_named("http.server");
+    assert_eq!(servers.len(), 1, "captured: {:?}", layer.spans());
+    assert_eq!(
+        servers[0].fields.get("http.route").map(String::as_str),
+        Some("/"),
+        "an embedder's GET / must record http.route=\"/\""
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
 // 1b. ADR-0100 D4 "one trace per inbound HTTP request":
 //     `http.server` is ROUTER-WIDE, not scoped to `/v1/{*path}` + the
 //     doc-site fallback only — `lib.rs`'s router applies
