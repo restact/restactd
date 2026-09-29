@@ -238,9 +238,11 @@ impl ProcessExecutor {
     ) {
         let span = crate::telemetry::facade::worker_span();
         let _entered = span.enter();
+        let metric_start = std::time::Instant::now();
         let (result, consumed, exit, wire_outcome) =
             self.run_in_worker_inner(route, required, principal, input);
         crate::telemetry::facade::record_worker_exit(&span, exit);
+        crate::telemetry::facade::record_worker_spawn_duration(exit, metric_start.elapsed().as_secs_f64());
         (result, consumed, wire_outcome)
     }
 
@@ -848,6 +850,14 @@ impl Executor for ProcessExecutor {
                 );
             }
         }
+        let metric_labels = info.as_ref().map(|i| {
+            (
+                i.route.clone(),
+                i.kind.as_str(),
+                crate::telemetry::facade::verb_tier(&i.source_media_type),
+                crate::telemetry::facade::caller_kind(principal),
+            )
+        });
         let span = info.as_ref().map(|i| {
             crate::telemetry::facade::invoke_span(
                 &i.route,
@@ -859,6 +869,7 @@ impl Executor for ProcessExecutor {
         });
         drop(_policy_entered);
         let _entered = span.as_ref().map(tracing::Span::enter);
+        let metric_start = std::time::Instant::now();
         // Quota stays parent-side: fail-closed before dispatch.
         if let Some(hit) = self.inner.quota_exceeded(&label) {
             let result = Err(InvokeError::Quota(hit));
@@ -866,6 +877,16 @@ impl Executor for ProcessExecutor {
                 crate::telemetry::facade::record_invoke_outcome(
                     span,
                     crate::telemetry::facade::invoke_outcome(&result),
+                );
+            }
+            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
+                crate::telemetry::facade::record_invoke_duration_metric(
+                    route,
+                    kind,
+                    tier,
+                    crate::telemetry::facade::invoke_outcome(&result),
+                    caller_kind,
+                    metric_start.elapsed().as_secs_f64(),
                 );
             }
             return result;
@@ -892,6 +913,17 @@ impl Executor for ProcessExecutor {
                 wire_outcome.unwrap_or_else(|| crate::telemetry::facade::invoke_outcome(&result));
             crate::telemetry::facade::record_invoke_outcome(span, outcome);
             crate::telemetry::facade::record_invoke_fuel(span, consumed_fuel);
+            if let Some((route, kind, tier, caller_kind)) = &metric_labels {
+                crate::telemetry::facade::record_invoke_duration_metric(
+                    route,
+                    kind,
+                    tier,
+                    outcome,
+                    caller_kind,
+                    metric_start.elapsed().as_secs_f64(),
+                );
+                crate::telemetry::facade::record_invoke_fuel_metric(route, kind, consumed_fuel);
+            }
         }
         result
     }

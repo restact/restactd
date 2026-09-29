@@ -67,6 +67,17 @@ const AGENT_TURN_ID: &str = "restact.agent.turn_id";
 /// supplied.
 pub(crate) const UNVALIDATED_CONNECTOR: &str = "__unvalidated__";
 
+/// ADR-0100 review B1: `restact.verb.lifecycle`'s `restact.verb.route` label
+/// is the registry's rendered PATTERN, resolved before this fixed sentinel's
+/// caller ever gets to choose otherwise. Recorded instead of the caller's raw
+/// text whenever nothing resolved BEFORE this metric point is recorded — an
+/// upload that never became a successful deploy (401/400/409/413/…, so there
+/// is no deployed pattern to report), or a property/rollback op whose route
+/// never resolved to a deployed verb (404). Mirrors [`UNVALIDATED_CONNECTOR`]:
+/// a fixed value, never derived from anything a caller supplied — in
+/// particular never the caller's concrete object path.
+pub(crate) const UNRESOLVED_ROUTE: &str = "__unresolved__";
+
 // ── span names ──────────────────────────────────────────────────────────
 
 /// Widened to `pub(crate)` (ADR-0100 ruling 9, C.7b): the log appender
@@ -734,8 +745,15 @@ pub(crate) fn policy_span() -> tracing::Span {
     )
 }
 
+/// ADR-0100 review B3: also counts `restact.policy.decisions` — folded in
+/// here (rather than left to each of the ~11 call sites) so every site that
+/// already calls this function, including the 7 data-plane sites in
+/// `wasm_exec/data.rs` that never called `record_policy_decision` directly,
+/// counts by construction. Every other call site's own explicit
+/// `record_policy_decision` call is now a duplicate and has been removed.
 pub(crate) fn record_policy_allow(span: &tracing::Span) {
     span.record(POLICY_DECISION, "allow");
+    record_policy_decision(true, None);
 }
 
 /// `restact.policy.reason` (D4): a closed enum — pattern
@@ -759,10 +777,12 @@ impl PolicyDenyReason {
 }
 
 /// `reason` is one of the three closed [`PolicyDenyReason`] values — never a
-/// caller-derived string.
+/// caller-derived string. Also counts `restact.policy.decisions` — see
+/// [`record_policy_allow`]'s doc comment (review B3).
 pub(crate) fn record_policy_deny(span: &tracing::Span, reason: PolicyDenyReason) {
     span.record(POLICY_DECISION, "deny");
     span.record(POLICY_REASON, reason.as_str());
+    record_policy_decision(false, Some(reason));
 }
 
 /// `restact.store.op` (D4): `restact.store.backend` (`fs`/`pg`),
@@ -815,6 +835,440 @@ pub(crate) fn subscription_deliver_span() -> tracing::Span {
 /// and result never recorded (D4's never-list: verb inputs/results).
 pub(crate) fn mcp_call_tool_span() -> tracing::Span {
     tracing::info_span!(SPAN_MCP_CALL_TOOL)
+}
+
+// ── D5 metrics (C.9): instrument NAMES + label-key names live HERE; MINTING
+// lives in `telemetry::metrics` (D1's single-accessor discipline, applied to
+// the metrics vocabulary the same way the span vocabulary above already
+// works). Every function below takes plain values (numbers, closed enums,
+// already-validated strings) and builds an attribute list from the consts
+// below — never a `restact.`-prefixed literal at a CALL site. Behind the
+// `otel` feature each named instrument is minted once (memoized, `OnceLock`-
+// guarded) through the process-global meter; without it every
+// `telemetry::metrics::*` function is a no-op, so nothing here branches on
+// the feature itself.
+
+// ── §6-5 label keys D4 did not yet spell (plan §6 item 5; the D4 table edit
+// landing in this same change admits each on the metric signal) ──────────
+const EVENTS_TOPIC_CLASS: &str = "restact.events.topic_class";
+const LIFECYCLE_OP: &str = "restact.verb.lifecycle.op";
+const LIFECYCLE_OUTCOME: &str = "restact.verb.lifecycle.outcome";
+const STORE_OUTCOME: &str = "restact.store.outcome";
+const SCHEDULE_OUTCOME: &str = "restact.schedule.outcome";
+const EGRESS_STATUS_CLASS: &str = "restact.egress.status_class";
+const EGRESS_DIRECTION: &str = "restact.egress.direction";
+const LLM_OUTCOME: &str = "restact.llm.outcome";
+const LLM_DIRECTION: &str = "restact.llm.direction";
+const GUEST_LOG_REASON: &str = "restact.guest.log.reason";
+
+// ── D5 instrument names ───────────────────────────────────────────────────
+pub(crate) const M_HTTP_DURATION: &str = "http.server.request.duration";
+pub(crate) const M_HTTP_ACTIVE: &str = "http.server.active_requests";
+pub(crate) const M_INVOKE_DURATION: &str = "restact.invoke.duration";
+pub(crate) const M_INVOKE_FUEL: &str = "restact.invoke.fuel";
+const M_INVOKE_INFLIGHT: &str = "restact.invoke.inflight";
+const M_WORKER_SPAWN_DURATION: &str = "restact.worker.spawn.duration";
+const M_STORE_OP_DURATION: &str = "restact.store.op.duration";
+const M_EVENTS_SUBSCRIBERS: &str = "restact.events.subscribers";
+const M_EVENTS_PUBLISHED: &str = "restact.events.published";
+const M_EVENTS_DROPPED: &str = "restact.events.dropped";
+const M_SCHEDULE_FIRED: &str = "restact.schedule.fired";
+pub(crate) const M_VERB_LIFECYCLE: &str = "restact.verb.lifecycle";
+const M_EGRESS_CALLS: &str = "restact.egress.calls";
+const M_EGRESS_DURATION: &str = "restact.egress.duration";
+const M_EGRESS_BYTES: &str = "restact.egress.bytes";
+const M_LLM_CALLS: &str = "restact.llm.calls";
+const M_LLM_TOKENS: &str = "restact.llm.tokens";
+const M_AUTH_DECISIONS: &str = "restact.auth.decisions";
+const M_POLICY_DECISIONS: &str = "restact.policy.decisions";
+const M_GUEST_LOG_DROPPED: &str = "restact.guest.log.dropped";
+
+/// ADR-0100 ruling 7: the route view's cardinality limit. Only referenced
+/// from `telemetry::meter_provider_builder`'s `with_view` closure (otel-only
+/// SDK types), so this stays behind the same feature as that closure — the
+/// in-memory probe pins that read it (`adr0100_c9_view.rs`) are themselves
+/// `#![cfg(feature = "otel")]`-gated.
+#[cfg(feature = "otel")]
+pub(crate) const VIEW_CARDINALITY_LIMIT: usize = 500;
+
+/// D5's per-row allowlist for the THREE instruments the route view names —
+/// `telemetry::otlp::meter_provider_builder`'s `with_view` closure calls this
+/// by instrument NAME (views match by name), so the allowed-key list a
+/// pin drives through the in-memory probe is the SAME list production
+/// traffic gets. `None` for every other instrument name (no view).
+#[cfg(feature = "otel")]
+pub(crate) fn view_allowed_keys(instrument_name: &str) -> Option<&'static [&'static str]> {
+    const INVOKE_DURATION_KEYS: &[&str] = &[VERB_ROUTE, VERB_KIND, VERB_TIER, INVOKE_OUTCOME, CALLER_KIND];
+    const INVOKE_FUEL_KEYS: &[&str] = &[VERB_ROUTE, VERB_KIND];
+    const LIFECYCLE_KEYS: &[&str] = &[LIFECYCLE_OP, LIFECYCLE_OUTCOME, CALLER_KIND, VERB_ROUTE];
+    match instrument_name {
+        M_INVOKE_DURATION => Some(INVOKE_DURATION_KEYS),
+        M_INVOKE_FUEL => Some(INVOKE_FUEL_KEYS),
+        M_VERB_LIFECYCLE => Some(LIFECYCLE_KEYS),
+        _ => None,
+    }
+}
+
+/// `http.request.method`/`http.response.status_code` onto semconv's closed
+/// sets (reusing [`http_method`]/[`url_scheme`] above); `http.route` present
+/// only when matched.
+fn status_class(status: u16) -> &'static str {
+    match status / 100 {
+        1 => "1xx",
+        2 => "2xx",
+        3 => "3xx",
+        4 => "4xx",
+        5 => "5xx",
+        _ => "other",
+    }
+}
+
+fn attrs(pairs: &[(&'static str, Option<String>)]) -> Vec<(&'static str, String)> {
+    pairs.iter().filter_map(|(k, v)| v.clone().map(|v| (*k, v))).collect()
+}
+
+/// `http.server.request.duration` (tower layer): recorded once per request,
+/// on the way out — `http.route` and `url.scheme` are ABSENT exactly when
+/// the span's own fields are (D4's own rule, reused here).
+pub(crate) fn record_http_duration(
+    method: &'static str,
+    route: Option<&str>,
+    status: u16,
+    scheme: Option<&'static str>,
+    elapsed_secs: f64,
+) {
+    let a = attrs(&[
+        (HTTP_REQUEST_METHOD, Some(method.to_string())),
+        (HTTP_ROUTE, route.map(str::to_string)),
+        (HTTP_RESPONSE_STATUS_CODE, Some(status.to_string())),
+        (URL_SCHEME, scheme.map(str::to_string)),
+    ]);
+    crate::telemetry::metrics::record_histogram(M_HTTP_DURATION, elapsed_secs, &a);
+}
+
+/// `http.server.active_requests`: `delta` is `+1` on entry, `-1` on exit.
+pub(crate) fn record_http_active(delta: i64, method: &'static str, scheme: Option<&'static str>) {
+    let a = attrs(&[(HTTP_REQUEST_METHOD, Some(method.to_string())), (URL_SCHEME, scheme.map(str::to_string))]);
+    crate::telemetry::metrics::add_updown(M_HTTP_ACTIVE, delta, &a);
+}
+
+/// `restact.invoke.duration` (D5's route view): recorded alongside every
+/// [`record_invoke_outcome`] call, at both the request-root and composed
+/// `Executor::invoke` seams.
+pub(crate) fn record_invoke_duration_metric(
+    route_pattern: &str,
+    kind: &'static str,
+    tier: &'static str,
+    outcome: InvokeOutcome,
+    caller_kind: &'static str,
+    elapsed_secs: f64,
+) {
+    let a = [
+        (VERB_ROUTE, route_pattern.to_string()),
+        (VERB_KIND, kind.to_string()),
+        (VERB_TIER, tier.to_string()),
+        (INVOKE_OUTCOME, outcome.as_str().to_string()),
+        (CALLER_KIND, caller_kind.to_string()),
+    ];
+    crate::telemetry::metrics::record_histogram(M_INVOKE_DURATION, elapsed_secs, &a);
+}
+
+/// `restact.invoke.fuel` (D5's route view): recorded only at the request
+/// root (fuel is tracked for the whole tree, not per composed step).
+pub(crate) fn record_invoke_fuel_metric(route_pattern: &str, kind: &'static str, fuel_consumed: u64) {
+    let a = [(VERB_ROUTE, route_pattern.to_string()), (VERB_KIND, kind.to_string())];
+    crate::telemetry::metrics::record_histogram(M_INVOKE_FUEL, fuel_consumed as f64, &a);
+}
+
+/// `restact.isolation` (D4: resource-only; §6-5 additionally admits it as a
+/// per-point LABEL on `restact.invoke.inflight` only). Set once at boot
+/// (`main`'s isolation-backend decision, `lib.rs`); read by
+/// [`record_invoke_inflight`] below. `OnceLock` rather than a plain global:
+/// tests that never call the setter get the documented default.
+static ISOLATION_POSTURE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+pub(crate) fn set_isolation_posture(posture: &'static str) {
+    let _ = ISOLATION_POSTURE.set(posture);
+}
+
+fn isolation_posture() -> &'static str {
+    ISOLATION_POSTURE.get().copied().unwrap_or("in-process")
+}
+
+/// `restact.invoke.inflight`: `delta` is `+1` on acquiring the blocking-pool
+/// permit, `-1` on release (`invoke.rs`'s `run_wasm_blocking`).
+pub(crate) fn record_invoke_inflight(delta: i64) {
+    let a = [(STORE_BACKEND_ISOLATION_KEY, isolation_posture().to_string())];
+    crate::telemetry::metrics::add_updown(M_INVOKE_INFLIGHT, delta, &a);
+}
+// `restact.isolation` reuses no existing const (it names a RESOURCE
+// attribute in D4, never before a per-point metric label) — named here,
+// next to its one call site.
+const STORE_BACKEND_ISOLATION_KEY: &str = "restact.isolation";
+
+/// `restact.worker.spawn.duration`: alongside every [`record_worker_exit`].
+pub(crate) fn record_worker_spawn_duration(exit: WorkerExit, elapsed_secs: f64) {
+    let a = [(WORKER_EXIT, exit.as_str().to_string())];
+    crate::telemetry::metrics::record_histogram(M_WORKER_SPAWN_DURATION, elapsed_secs, &a);
+}
+
+/// `restact.store.op.duration`: alongside `restact.store.op`'s span sites
+/// (the buffered `object.set`/`set-at` commits) — `outcome_ok` is the
+/// `Result` the same call site already has.
+pub(crate) fn record_store_op_duration(backend: &'static str, op: &'static str, outcome_ok: bool, elapsed_secs: f64) {
+    let a = [
+        (STORE_BACKEND, backend.to_string()),
+        (STORE_OP, op.to_string()),
+        (STORE_OUTCOME, if outcome_ok { "ok".to_string() } else { "error".to_string() }),
+    ];
+    crate::telemetry::metrics::record_histogram(M_STORE_OP_DURATION, elapsed_secs, &a);
+}
+
+/// `restact.events.topic_class` (§6-5): `object` for an ordinary object
+/// topic, `anchor` for a host anchor topic (`@host/…`,
+/// [`crate::wasm_exec::is_host_topic`]), `gap` for a subscriber's own
+/// broadcast-lag notice (never a real publish) — D5's three-value enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EventsTopicClass {
+    Object,
+    Anchor,
+    Gap,
+}
+
+impl EventsTopicClass {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            EventsTopicClass::Object => "object",
+            EventsTopicClass::Anchor => "anchor",
+            EventsTopicClass::Gap => "gap",
+        }
+    }
+}
+
+pub(crate) fn topic_class(topic: &str) -> EventsTopicClass {
+    if crate::wasm_exec::is_host_topic(topic) {
+        EventsTopicClass::Anchor
+    } else {
+        EventsTopicClass::Object
+    }
+}
+
+/// `restact.events.subscribers` (a gauge, D5: no label — a HOST-WIDE total,
+/// never per-topic): recorded from [`note_subscriber_connect`]'s running
+/// count, never sampled from whichever topic a publish happened to land on
+/// (review B4 — the prior mechanism recorded `fan_out`'s own topic's receiver
+/// count on every publish, which is last-write-wins across topics and never
+/// updated on subscribe/unsubscribe at all).
+fn record_events_subscribers(count: u64) {
+    crate::telemetry::metrics::record_gauge(M_EVENTS_SUBSCRIBERS, count, &[]);
+}
+
+/// ADR-0100 review B4: a host-wide running total of live SSE subscribers —
+/// across every topic, since D5's row carries no label. Kept current at
+/// every subscribe ([`note_subscriber_connect`]) and every unsubscribe
+/// ([`SubscriberGuard`]'s `Drop`), the latter firing for a graceful stream
+/// end AND a dropped/aborted client connection alike (an ordinary Rust
+/// `Drop`, not tied to any particular exit path).
+static EVENTS_SUBSCRIBER_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// A live SSE subscription's lifetime token. Hold the returned guard for as
+/// long as the subscription's stream is alive; dropping it (including an
+/// implicit drop when the stream itself is dropped/cancelled) decrements the
+/// count and re-records the gauge.
+pub(crate) struct SubscriberGuard(());
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        let n = EVENTS_SUBSCRIBER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1;
+        record_events_subscribers(n.max(0) as u64);
+    }
+}
+
+/// Call once a live SSE subscription is actually created (after its
+/// concurrency permit is acquired, alongside it) — never for a subscribe
+/// attempt that was refused before a stream existed.
+pub(crate) fn note_subscriber_connect() -> SubscriberGuard {
+    let n = EVENTS_SUBSCRIBER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    record_events_subscribers(n.max(0) as u64);
+    SubscriberGuard(())
+}
+
+pub(crate) fn record_events_published(class: EventsTopicClass) {
+    let a = [(EVENTS_TOPIC_CLASS, class.as_str().to_string())];
+    crate::telemetry::metrics::add_counter(M_EVENTS_PUBLISHED, 1, &a);
+}
+
+/// `restact.events.dropped`: `n` is the lag count a `BroadcastStreamRecvError::Lagged(n)`
+/// carries — always `topic_class=gap` (D5: the only source is a subscriber's
+/// own lag notice, never a real publish).
+pub(crate) fn record_events_dropped(n: u64) {
+    let a = [(EVENTS_TOPIC_CLASS, EventsTopicClass::Gap.as_str().to_string())];
+    crate::telemetry::metrics::add_counter(M_EVENTS_DROPPED, n, &a);
+}
+
+/// `restact.schedule.outcome` (§6-5): closed to what `registrations.rs`'s
+/// `fire` can actually classify a firing as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScheduleOutcome {
+    Ok,
+    VerbError,
+    TaskFailed,
+}
+
+impl ScheduleOutcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ScheduleOutcome::Ok => "ok",
+            ScheduleOutcome::VerbError => "verb-error",
+            ScheduleOutcome::TaskFailed => "task-failed",
+        }
+    }
+}
+
+pub(crate) fn record_schedule_fired(outcome: ScheduleOutcome) {
+    let a = [(SCHEDULE_OUTCOME, outcome.as_str().to_string())];
+    crate::telemetry::metrics::add_counter(M_SCHEDULE_FIRED, 1, &a);
+}
+
+/// `restact.verb.lifecycle.op` (§6-5): D5's closed set, MINUS `meta` (2026-09
+/// orchestrator ruling — `management.rs` has no mutating `meta` arm, GET
+/// only, so it can never fire).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifecycleOp {
+    Upload,
+    Code,
+    Policy,
+    Props,
+    Rollback,
+    Delete,
+}
+
+impl LifecycleOp {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            LifecycleOp::Upload => "upload",
+            LifecycleOp::Code => "code",
+            LifecycleOp::Policy => "policy",
+            LifecycleOp::Props => "props",
+            LifecycleOp::Rollback => "rollback",
+            LifecycleOp::Delete => "delete",
+        }
+    }
+}
+
+/// The (prop, method) pairs `management.rs`'s `property_op` mutates, mapped
+/// onto [`LifecycleOp`] — the SAME set `is_verb_mutation` there gates on,
+/// duplicated here (deliberately: this is a pure classification of two
+/// already-validated strings, not a new authority decision).
+pub(crate) fn property_lifecycle_op(prop: &str, method: &axum::http::Method) -> Option<LifecycleOp> {
+    use axum::http::Method;
+    match (prop, method) {
+        ("code", m) if *m == Method::PUT => Some(LifecycleOp::Code),
+        ("code", m) if *m == Method::DELETE => Some(LifecycleOp::Delete),
+        ("policy", m) if *m == Method::PUT => Some(LifecycleOp::Policy),
+        ("props", m) if *m == Method::PUT => Some(LifecycleOp::Props),
+        ("rollback", m) if *m == Method::POST => Some(LifecycleOp::Rollback),
+        _ => None,
+    }
+}
+
+/// `restact.verb.lifecycle` (D5's route view): `route_pattern` is either the
+/// registry's rendered PATTERN (never a concrete path) or the fixed
+/// [`UNRESOLVED_ROUTE`] sentinel when nothing resolved before this point was
+/// recorded (review B1) — never the caller's raw route text, which an
+/// unauthenticated caller can set to anything up to the URI cap.
+pub(crate) fn record_lifecycle(op: LifecycleOp, outcome_ok: bool, caller_kind: &'static str, route_pattern: &str) {
+    let a = [
+        (LIFECYCLE_OP, op.as_str().to_string()),
+        (LIFECYCLE_OUTCOME, if outcome_ok { "ok".to_string() } else { "error".to_string() }),
+        (CALLER_KIND, caller_kind.to_string()),
+        (VERB_ROUTE, route_pattern.to_string()),
+    ];
+    crate::telemetry::metrics::add_counter(M_VERB_LIFECYCLE, 1, &a);
+}
+
+/// `restact.egress.calls`/`.duration` (`restact.connector` REMOVED from
+/// both — 2026-09 orchestrator ruling: it is a caller-mintable object path,
+/// D4's never-list, never an operator-configured value). `status` is `None`
+/// for a refusal that never reached an upstream response.
+pub(crate) fn record_egress_call(outcome: EgressOutcome, status: Option<u16>, elapsed_secs: f64) {
+    let a = attrs(&[
+        (EGRESS_OUTCOME, Some(outcome.as_str().to_string())),
+        (EGRESS_STATUS_CLASS, status.map(status_class).map(str::to_string)),
+    ]);
+    crate::telemetry::metrics::add_counter(M_EGRESS_CALLS, 1, &a);
+    crate::telemetry::metrics::record_histogram(M_EGRESS_DURATION, elapsed_secs, &a);
+}
+
+/// `restact.egress.bytes` (`restact.connector` REMOVED — same ruling as
+/// [`record_egress_call`]): `direction` is `"in"` (received) or `"out"`
+/// (sent).
+pub(crate) fn record_egress_bytes(direction: &'static str, n: u64) {
+    if n == 0 {
+        return;
+    }
+    let a = [(EGRESS_DIRECTION, direction.to_string())];
+    crate::telemetry::metrics::add_counter(M_EGRESS_BYTES, n, &a);
+}
+
+/// `restact.llm.calls`/`.tokens` (`restact.connector` REMOVED, same ruling;
+/// `restact.llm.provider` OMITTED here — the ruling keeps it only as a
+/// closed, code-validated enum, and threading the validated
+/// `LlmConnectorRecord.provider` back out of `dispatch`'s many early-return
+/// arms is left for a follow-up; D5 does not require it on either row).
+/// `outcome` reuses [`EgressOutcome`] — `llm.rs`'s `LlmError` IS
+/// `EgressError` (`type LlmError = EgressError`), so [`egress_outcome`]'s
+/// classification already covers it.
+pub(crate) fn record_llm_call(outcome: EgressOutcome) {
+    let a = [(LLM_OUTCOME, outcome.as_str().to_string())];
+    crate::telemetry::metrics::add_counter(M_LLM_CALLS, 1, &a);
+}
+
+pub(crate) fn record_llm_tokens(outcome: EgressOutcome, direction: &'static str, n: u64) {
+    if n == 0 {
+        return;
+    }
+    let a = [(LLM_OUTCOME, outcome.as_str().to_string()), (LLM_DIRECTION, direction.to_string())];
+    crate::telemetry::metrics::add_counter(M_LLM_TOKENS, n, &a);
+}
+
+/// `restact.auth.decisions` (D4/D5 deviation: never an `anonymous`
+/// mechanism — a request with no credential increments nothing, so this is
+/// called ONLY when a credential was presented, successfully or not).
+pub(crate) fn record_auth_decision(mechanism: Option<&'static str>, outcome: &'static str) {
+    let a = attrs(&[(AUTH_MECHANISM, mechanism.map(str::to_string)), (AUTH_OUTCOME, Some(outcome.to_string()))]);
+    crate::telemetry::metrics::add_counter(M_AUTH_DECISIONS, 1, &a);
+}
+
+/// `restact.policy.decisions`: `reason` is `None` on `allow` (D4: "allow
+/// carries no reason"). ADR-0100 review B3: called ONLY from
+/// [`record_policy_allow`]/[`record_policy_deny`] now — every former direct
+/// call site (the root execute pre-check, the object-binding gate, the
+/// sub-token confinement gate) already calls one of those two, so folding
+/// the metric in there covers every `restact.policy` span site by
+/// construction, including the 7 data-plane sites in `wasm_exec/data.rs`
+/// that never had a direct call here at all. Kept as its own function
+/// (rather than inlined into both callers) so the counting logic has one
+/// body.
+fn record_policy_decision(decision_allow: bool, reason: Option<PolicyDenyReason>) {
+    let a = attrs(&[
+        (POLICY_DECISION, Some(if decision_allow { "allow".to_string() } else { "deny".to_string() })),
+        (POLICY_REASON, reason.map(PolicyDenyReason::as_str).map(str::to_string)),
+    ]);
+    crate::telemetry::metrics::add_counter(M_POLICY_DECISIONS, 1, &a);
+}
+
+/// `restact.guest.log.dropped`: `reason` is exactly `"rate"` or `"size"`
+/// (`guest_log.rs`'s own closed set) — the ONLY key, never a route (D5:
+/// "carries `reason` alone").
+pub(crate) fn record_guest_log_dropped(reason: &str, n: u64) {
+    let reason = match reason {
+        "rate" => "rate",
+        "size" => "size",
+        _ => return, // defensive: guest_log.rs never produces another value
+    };
+    let a = [(GUEST_LOG_REASON, reason.to_string())];
+    crate::telemetry::metrics::add_counter(M_GUEST_LOG_DROPPED, n, &a);
 }
 
 // ── pre-existing `restact.`-prefixed LOG-LINE prefixes ─────────────────────

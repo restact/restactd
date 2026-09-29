@@ -593,7 +593,22 @@ pub(crate) async fn subscription_item(
 /// policy re-check, quota DEBIT (inside `invoke`), and process isolation apply
 /// exactly as for an HTTP request. Errors are logged + swallowed (the hook
 /// precedent): a failing target never breaks the loops.
-async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
+///
+/// ADR-0100 review B5: returns its [`ScheduleOutcome`] rather than recording
+/// `restact.schedule.fired` itself — this function is shared by the
+/// schedule loop (`fire_due_schedules`) AND subscription delivery
+/// (`deliver_event`), and D5's row is schedule fires ONLY. The caller
+/// records: `fire_due_schedules` does, `deliver_event` discards it. `None`
+/// when the quota gate refused the call before any invocation was attempted
+/// — not itself a schedule/subscription OUTCOME (the target never ran), so
+/// no metric point at all, matching the pre-existing behavior of recording
+/// nothing on that early return.
+async fn fire(
+    state: &Arc<AppState>,
+    rec: &RegistrationRecord,
+    input: Vec<u8>,
+) -> Option<crate::telemetry::facade::ScheduleOutcome> {
+    use crate::telemetry::facade::ScheduleOutcome;
     let registrant = registrant_principal(&rec.owner);
     if state.exec.quota_exceeded(&rec.owner).is_some() {
         // ADR-0100 ruling 9 (2026-09-24, P-1): `rec.owner` is a registrant-
@@ -604,7 +619,7 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
             "[{} {}] not fired: registrant '{}' over quota",
             rec.kind, rec.id, crate::egress::escape_field(&rec.owner)
         );
-        return;
+        return None;
     }
     let exec = state.exec.clone();
     let route = rec.target.clone();
@@ -613,7 +628,7 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
     })
     .await;
     match res {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => Some(ScheduleOutcome::Ok),
         Ok(Err(e)) => {
             // ADR-0100 ruling 9 (2026-09-24, P-1 / ruling 6 guest-error-text
             // residual): `rec.target` is the registrant's own route, and a
@@ -628,12 +643,16 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
                 "[{} {} -> {}] firing failed: {e}",
                 rec.kind, rec.id, target
             );
+            Some(ScheduleOutcome::VerbError)
         }
-        Err(e) => tracing::error!(
-            target: crate::telemetry::facade::TARGET_REGISTRATIONS,
-            "[{} {}] firing task failed: {e}",
-            rec.kind, rec.id
-        ),
+        Err(e) => {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                "[{} {}] firing task failed: {e}",
+                rec.kind, rec.id
+            );
+            Some(ScheduleOutcome::TaskFailed)
+        }
     }
 }
 
@@ -686,9 +705,16 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
                 {
                     use tracing::Instrument as _;
                     let span = crate::telemetry::facade::schedule_fire_span();
-                    fire(state, &rec, payload.to_string().into_bytes())
+                    // ADR-0100 review B5: `restact.schedule.fired` counts
+                    // schedule fires ONLY — recorded here, at the schedule
+                    // caller, never inside the shared `fire()` (which
+                    // `deliver_event` below also calls).
+                    if let Some(outcome) = fire(state, &rec, payload.to_string().into_bytes())
                         .instrument(span)
-                        .await;
+                        .await
+                    {
+                        crate::telemetry::facade::record_schedule_fired(outcome);
+                    }
                 }
                 fired += 1;
             }
@@ -774,7 +800,11 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
         {
             use tracing::Instrument as _;
             let span = crate::telemetry::facade::subscription_deliver_span();
-            fire(state, &rec, payload.to_string().into_bytes())
+            // ADR-0100 review B5: a subscription delivery must never count
+            // as a schedule fire — `fire()`'s outcome is deliberately
+            // discarded here (see the schedule loop's own call site, which
+            // records it).
+            let _outcome = fire(state, &rec, payload.to_string().into_bytes())
                 .instrument(span)
                 .await;
         }

@@ -254,8 +254,31 @@ INFO, so it stops exporting under `warn` regardless of this effect.) Only `RESTA
 directive that disables every admitted target) exports nothing at all, while the boot line still
 reads `telemetry: otlp …`. No
 sampler drops anything the filter admits: `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG` are
-**not** honoured in this phase. The `metrics` signal is wired up but exports nothing yet (the host
-defines no metric instruments in this phase). Transport is **plaintext** `http/json` (no TLS stack
+**not** honoured in this phase.
+
+**The `metrics` signal now exports** ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md)
+D5), on the same `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`/base-URL wiring as the other two signals.
+The instruments: two semconv HTTP-layer ones (`http.server.request.duration`,
+`http.server.active_requests`); the invoke path (`restact.invoke.duration`, `restact.invoke.fuel`,
+`restact.invoke.inflight`); process-isolation spawn (`restact.worker.spawn.duration`); the store
+(`restact.store.op.duration`); events (`restact.events.subscribers`, `.published`, `.dropped`);
+schedules (`restact.schedule.fired`, counting a schedule **tick** only — never a subscription
+delivery); verb lifecycle (`restact.verb.lifecycle`); egress and LLM calls
+(`restact.egress.calls`/`.duration`/`.bytes`, `restact.llm.calls`/`.tokens` — never a connector id
+or a model name, both unbounded caller-chosen values); auth (`restact.auth.decisions`, never
+counting an anonymous request); policy (`restact.policy.decisions`, counted once at every
+authorizing decision, data-plane included); and the guest-log limiter
+(`restact.guest.log.dropped`, reason only, never a route). Three instruments — the two invoke ones
+plus `restact.verb.lifecycle` — carry a verb route label bounded by an explicit
+**cardinality limit of 500 attribute *sets*** (not 500 routes: a set is the route combined with
+every other label on that instrument, so a legitimate host can fold well under 500 distinct routes
+in ordinary traffic). Past the limit the SDK folds every further set into one synthetic point
+carrying `otel.metric.overflow=true` and no route — permanent until restart, which is why the
+**access log** (below) stays the record of last resort once that happens. No metric anywhere
+carries `enduser.id` or a concrete object path. One residual, not yet closed: `restact.llm.calls`/
+`.tokens` omit a `provider` label — the validated connector kind is not yet threaded from
+`dispatch` to the metering call site, so today those two instruments carry only `outcome`/
+`direction`. Transport is **plaintext** `http/json` (no TLS stack
 is compiled in), so point it at a collector on your own network, never across the internet; the
 standard proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) **are** honoured on
 the export connection. Each export request times out after 10 s; the log signal's own batch queue

@@ -287,6 +287,15 @@ impl EventBus {
             }
             let _ = t.tx.send(ev.clone());
         });
+        // ADR-0100 D5, §6-5: one point per publish, classified object vs.
+        // anchor (`@host/...`) topic. The subscriber GAUGE is NOT sampled
+        // here (review B4): recording this topic's own receiver count on
+        // every publish is last-write-wins across topics and never reflects
+        // subscribe/unsubscribe on a topic that stays quiet. The gauge is
+        // instead kept current at subscribe/unsubscribe time —
+        // `telemetry::facade::note_subscriber_connect`/`SubscriberGuard`,
+        // called from `lib.rs`'s `sse_subscribe`.
+        crate::telemetry::facade::record_events_published(crate::telemetry::facade::topic_class(&ev.topic));
         // Global tap (ADR-0045): the subscription-delivery loop sees every publish; a
         // lagging/absent receiver is fine (send just returns Err).
         let _ = self.tap.send(ev.clone());

@@ -32,6 +32,19 @@ pub(crate) fn random_op_suffix() -> String {
 /// concurrent wasm execution independently of the HTTP request, so a burst of slow
 /// invocations cannot pin the blocking pool. Waiters queue on the semaphore in the
 /// async context (no blocking thread consumed while waiting).
+/// `restact.invoke.inflight` (D5, §6-5): wraps the owned permit so the gauge
+/// decrements on EVERY exit path — normal return, or a panic unwinding
+/// through the blocking closure — never only the happy path.
+struct InflightPermit(Option<tokio::sync::OwnedSemaphorePermit>);
+
+impl Drop for InflightPermit {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            crate::telemetry::facade::record_invoke_inflight(-1);
+        }
+    }
+}
+
 pub(crate) async fn run_wasm_blocking<F, R>(
     limiter: &Arc<tokio::sync::Semaphore>,
     f: F,
@@ -42,6 +55,10 @@ where
 {
     // `acquire_owned` only errors if the semaphore is closed, which we never do.
     let permit = limiter.clone().acquire_owned().await.ok();
+    if permit.is_some() {
+        crate::telemetry::facade::record_invoke_inflight(1);
+    }
+    let permit = InflightPermit(permit);
     // ADR-0100 D4 "the one non-obvious wiring step": `spawn_blocking` does
     // NOT propagate the current `tracing` span implicitly across the thread
     // hop. Two things must cross, not one: the SPAN (so a new span/event

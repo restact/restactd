@@ -1151,6 +1151,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
             "isolation: per-request worker process (ADR-0019){}",
             if pg_active { ", postgresql-backed (ADR-0050)" } else { "" }
         );
+        telemetry::facade::set_isolation_posture("process");
         Arc::new(process_exec::ProcessExecutor::new(wexec, data_dir.clone())?)
     } else {
         if isolate {
@@ -1159,6 +1160,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
                 "warning: RESTACT_ISOLATION=process needs RESTACT_DATA_DIR or RESTACT_DATABASE_URL; using in-process"
             );
         }
+        telemetry::facade::set_isolation_posture("in-process");
         Arc::new(wexec)
     };
 
@@ -1733,13 +1735,34 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
 /// resolved (absent on an unmatched/fallback path — the `MatchedPath` docs'
 /// own "Accessing `MatchedPath` via extensions" pattern, read BEFORE
 /// `next.run` consumes the request). Status is recorded on the way out.
+/// Bounds `http.request.method` to a fixed set for metric cardinality (D5) —
+/// an arbitrary custom method string is folded into `"_OTHER"`, mirroring
+/// the semconv guidance the span-side field already follows loosely.
+fn http_method_label(m: &Method) -> &'static str {
+    match *m {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::PATCH => "PATCH",
+        Method::HEAD => "HEAD",
+        Method::OPTIONS => "OPTIONS",
+        Method::CONNECT => "CONNECT",
+        Method::TRACE => "TRACE",
+        _ => "_OTHER",
+    }
+}
+
 async fn http_server_span_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     use tracing::Instrument as _;
+    let metric_start = std::time::Instant::now();
     let method = req.method().as_str().to_string();
+    let method_label = http_method_label(req.method());
     let scheme = req.uri().scheme_str().unwrap_or("http").to_string();
+    let scheme_label: &'static str = if scheme == "https" { "https" } else { "http" };
     // The raw `Host` header value is validated by
     // `telemetry::facade::server_address` (host[:port] grammar, ≤ 253 bytes)
     // BEFORE it ever reaches a span field — an unparsed/oversized/userinfo-
@@ -1763,13 +1786,66 @@ async fn http_server_span_middleware(
     if let Some(address) = &validated_address {
         telemetry::facade::record_server_address(&span, address);
     }
+    // ADR-0100 review B2: `active`'s `Drop` is the ONLY thing that must run on
+    // every exit path, including a client abort — when the peer disconnects
+    // while this future is still awaiting `next.run(req).await`, hyper drops
+    // the whole in-flight service future rather than letting it run to
+    // completion, so any code written to run "after the `.await`" (the
+    // pre-fix shape here) silently never executes. `active` is constructed
+    // INSIDE the instrumented async block (so it is dropped when THAT
+    // future is dropped, not merely when this outer fn returns) and released
+    // explicitly on the normal-completion path; the ruling is explicit that
+    // an aborted request records NO duration point (never a status-less one)
+    // — `active`'s `Drop` decrements the gauge and stops, nothing else.
     async move {
+        let mut active = HttpActiveGuard::new(method_label, Some(scheme_label));
         let resp = next.run(req).await;
-        telemetry::facade::record_http_status(&tracing::Span::current(), resp.status().as_u16());
+        let status = resp.status().as_u16();
+        telemetry::facade::record_http_status(&tracing::Span::current(), status);
+        active.release();
+        telemetry::facade::record_http_duration(
+            method_label,
+            matched_route.as_deref(),
+            status,
+            Some(scheme_label),
+            metric_start.elapsed().as_secs_f64(),
+        );
         resp
     }
     .instrument(span)
     .await
+}
+
+/// ADR-0100 review B2: `http.server.active_requests`'s `+1`/`-1` pairing,
+/// made abort-safe with a drop guard — `Self::new` records `+1`; `release`
+/// (the normal-completion path) records `-1` and marks itself done so `Drop`
+/// is a no-op; a `Drop` that runs WITHOUT a prior `release` (the future was
+/// cancelled mid-request) records the same `-1` and, deliberately, nothing
+/// else — no duration point for a request that never finished.
+struct HttpActiveGuard {
+    method: &'static str,
+    scheme: Option<&'static str>,
+    released: bool,
+}
+
+impl HttpActiveGuard {
+    fn new(method: &'static str, scheme: Option<&'static str>) -> Self {
+        telemetry::facade::record_http_active(1, method, scheme);
+        Self { method, scheme, released: false }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            telemetry::facade::record_http_active(-1, self.method, self.scheme);
+            self.released = true;
+        }
+    }
+}
+
+impl Drop for HttpActiveGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Build an axum [`MethodRouter`] that adapts a [`RouteHandler`] (ADR-0052 Phase 2): it
@@ -2369,10 +2445,22 @@ async fn authenticate_request(
                 .get(telemetry::facade::TURN_ID_HEADER)
                 .and_then(|v| v.to_str().ok());
             telemetry::facade::record_turn_id(&span, principal, raw);
+            // `restact.auth.decisions` (D5, §6-5): ONLY when a credential was
+            // actually presented — an anonymous request never increments
+            // this metric (the ruling: "there is no `anonymous` value").
+            if mechanism.is_some() {
+                telemetry::facade::record_auth_decision(*mechanism, "ok");
+            }
         }
         // A REJECTED authentication still gets
-        // `restact.auth.outcome=rejected` — no longer an empty span.
-        Err(_) => telemetry::facade::record_auth_rejected(&span),
+        // `restact.auth.outcome=rejected` — no longer an empty span. A
+        // rejection only ever happens when a credential WAS presented (a
+        // fully anonymous request always falls through to `Ok`), so this arm
+        // always counts — never gated on `mechanism`, which doesn't exist here.
+        Err(_) => {
+            telemetry::facade::record_auth_rejected(&span);
+            telemetry::facade::record_auth_decision(None, "rejected");
+        }
     }
     result.map(|(p, _)| p)
 }
@@ -2882,6 +2970,13 @@ fn sse_subscribe(
             )
         }
     };
+    // ADR-0100 review B4: `restact.events.subscribers` (D5: a host-wide
+    // total, no label) is kept current here, ONE increment per live
+    // subscription — never sampled from a topic's own receiver count at
+    // publish time (the prior mechanism). `subscriber_guard` is held for the
+    // stream's lifetime exactly like `permit` below and decrements on drop,
+    // covering a graceful stream end and a dropped/aborted connection alike.
+    let subscriber_guard = telemetry::facade::note_subscriber_connect();
     // M5: bound the stream's lifetime — `take_until` ends it after the max duration
     // (default 1 h) so a stream is never truly unbounded (it was also exempt from the
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
@@ -2894,6 +2989,7 @@ fn sse_subscribe(
         // `gap` signal (instead of silently dropping it) so the client knows it
         // missed events and can reconnect with `Last-Event-ID` to replay the ring.
         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+            telemetry::facade::record_events_dropped(n);
             Ok(axum::response::sse::Event::default()
                 .event("gap")
                 .data(n.to_string()))
@@ -2944,6 +3040,7 @@ fn sse_subscribe(
                             }
                         }
                         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
+                            telemetry::facade::record_events_dropped(n);
                             Some(Ok(axum::response::sse::Event::default()
                                 .event("gap")
                                 .data(n.to_string())))
@@ -2962,8 +3059,10 @@ fn sse_subscribe(
     );
     let stream = bounded.map(move |ev| {
         // Hold the subscription permit for the stream's lifetime; dropped with the
-        // stream, releasing the slot.
+        // stream, releasing the slot. Same for `subscriber_guard` (B4): dropped
+        // with the stream, decrementing `restact.events.subscribers`.
         let _keep = &permit;
+        let _keep2 = &subscriber_guard;
         ev
     });
     let mut resp = Sse::new(stream)

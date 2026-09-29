@@ -462,3 +462,142 @@ pub fn needle_hits(reqs: &[Recorded], needle: &str) -> Vec<String> {
     }
     out
 }
+
+// ── OTLP/JSON metric readers (ADR-0100 C.9) ──────────────────────────────
+
+/// One exported metric data point. OTLP/JSON: `resourceMetrics[].
+/// scopeMetrics[].metrics[]`, each metric carrying exactly one of
+/// `histogram` / `sum` / `gauge` / `exponentialHistogram`, whose
+/// `dataPoints[]` carry `attributes[]`.
+#[derive(Clone, Debug)]
+pub struct MetricPoint {
+    /// Request path the point arrived on (`/v1/metrics` under F4).
+    pub path: String,
+    /// Index of the stub request it came from (arrival order).
+    pub req_index: usize,
+    /// `metrics[].name`.
+    pub name: String,
+    /// `histogram`, `sum`, `gauge` or `exponentialHistogram`.
+    pub kind: String,
+    /// `sum.isMonotonic` (absent in JSON means `false`); `None` for a
+    /// non-sum.
+    pub monotonic: Option<bool>,
+    /// Attribute key → value rendered as a string (`stringValue`,
+    /// `boolValue`, `intValue`, `doubleValue`).
+    pub attrs: std::collections::BTreeMap<String, String>,
+    /// A sum/gauge point's value (`asInt` — a decimal STRING in OTLP/JSON —
+    /// or `asDouble`); a histogram point's `count`.
+    pub value: f64,
+}
+
+impl MetricPoint {
+    /// The D5 "type" this point's wire shape encodes: `histogram`,
+    /// `counter` (monotonic sum), `updown` (non-monotonic sum), `gauge`.
+    pub fn d5_type(&self) -> &'static str {
+        match (self.kind.as_str(), self.monotonic) {
+            ("histogram" | "exponentialHistogram", _) => "histogram",
+            ("sum", Some(true)) => "counter",
+            ("sum", _) => "updown",
+            ("gauge", _) => "gauge",
+            _ => "unknown",
+        }
+    }
+}
+
+fn any_value_string(v: &serde_json::Value) -> String {
+    for k in ["stringValue", "intValue", "doubleValue"] {
+        if let Some(x) = v.get(k) {
+            return x.as_str().map_or_else(|| x.to_string(), str::to_string);
+        }
+    }
+    if let Some(b) = v.get("boolValue").and_then(serde_json::Value::as_bool) {
+        return b.to_string();
+    }
+    v.to_string()
+}
+
+fn num(v: Option<&serde_json::Value>) -> f64 {
+    match v {
+        Some(serde_json::Value::String(s)) => s.parse().unwrap_or(0.0),
+        Some(x) => x.as_f64().unwrap_or(0.0),
+        None => 0.0,
+    }
+}
+
+/// Every metric data point in every `resourceMetrics`-shaped body the stub
+/// holds, in arrival order, regardless of request path.
+pub fn metric_points(reqs: &[Recorded]) -> Vec<MetricPoint> {
+    let mut out = Vec::new();
+    for (i, r) in reqs.iter().enumerate() {
+        let Some(j) = &r.json else { continue };
+        for rm in j.get("resourceMetrics").and_then(|v| v.as_array()).into_iter().flatten() {
+            for sm in rm.get("scopeMetrics").and_then(|v| v.as_array()).into_iter().flatten() {
+                for m in sm.get("metrics").and_then(|v| v.as_array()).into_iter().flatten() {
+                    let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    for kind in ["histogram", "sum", "gauge", "exponentialHistogram"] {
+                        let Some(body) = m.get(kind) else { continue };
+                        let monotonic = (kind == "sum")
+                            .then(|| body.get("isMonotonic").and_then(serde_json::Value::as_bool).unwrap_or(false));
+                        for dp in body.get("dataPoints").and_then(|v| v.as_array()).into_iter().flatten() {
+                            let attrs = dp
+                                .get("attributes")
+                                .and_then(|v| v.as_array())
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|a| {
+                                    let k = a.get("key")?.as_str()?.to_string();
+                                    Some((k, a.get("value").map(any_value_string).unwrap_or_default()))
+                                })
+                                .collect();
+                            let value = if kind == "histogram" || kind == "exponentialHistogram" {
+                                num(dp.get("count"))
+                            } else {
+                                num(dp.get("asInt").or_else(|| dp.get("asDouble")))
+                            };
+                            out.push(MetricPoint {
+                                path: r.path.clone(),
+                                req_index: i,
+                                name: name.clone(),
+                                kind: kind.to_string(),
+                                monotonic,
+                                attrs,
+                                value,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The points of each metric from the LAST request that carried it — under
+/// cumulative temporality (the OTLP exporter's default) that export is the
+/// metric's full state, and earlier exports are its prefixes.
+pub fn latest_metric_points(reqs: &[Recorded]) -> Vec<MetricPoint> {
+    let all = metric_points(reqs);
+    let mut last: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for p in &all {
+        let e = last.entry(p.name.clone()).or_insert(p.req_index);
+        *e = (*e).max(p.req_index);
+    }
+    all.into_iter().filter(|p| last.get(&p.name) == Some(&p.req_index)).collect()
+}
+
+/// Only the requests that arrived on `/v1/metrics`.
+pub fn metrics_requests(reqs: &[Recorded]) -> Vec<Recorded> {
+    reqs.iter().filter(|r| r.path == "/v1/metrics").cloned().collect()
+}
+
+/// A one-line-per-point rendering for failure messages.
+pub fn describe_points(points: &[MetricPoint]) -> String {
+    if points.is_empty() {
+        return "<no metric data points exported>".to_string();
+    }
+    points
+        .iter()
+        .map(|p| format!("{} [{}] value={} attrs={:?}", p.name, p.d5_type(), p.value, p.attrs))
+        .collect::<Vec<_>>()
+        .join("\n")
+}

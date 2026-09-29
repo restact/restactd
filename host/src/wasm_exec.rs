@@ -762,7 +762,15 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             // non-atomic-invocation default path).
             let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
             let _op_entered = op_span.enter();
-            if let Err(e) = ctx.store.put_attrs(key, &fresh) {
+            let op_start = std::time::Instant::now();
+            let put_result = ctx.store.put_attrs(key, &fresh);
+            crate::telemetry::facade::record_store_op_duration(
+                ctx.store.backend_tag(),
+                "put",
+                put_result.is_ok(),
+                op_start.elapsed().as_secs_f64(),
+            );
+            if let Err(e) = put_result {
                 // ADR-0100 ruling 9 (2026-09-24, P-1): see the reload arm above.
                 let key = crate::egress::escape_field(key);
                 tracing::warn!(
@@ -886,7 +894,15 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 // `invoke_span` exits).
                 let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
                 let _op_entered = op_span.enter();
-                if let Err(e) = ctx.store.put_attrs(&d.object_path, &fresh) {
+                let op_start = std::time::Instant::now();
+                let put_result = ctx.store.put_attrs(&d.object_path, &fresh);
+                crate::telemetry::facade::record_store_op_duration(
+                    ctx.store.backend_tag(),
+                    "put",
+                    put_result.is_ok(),
+                    op_start.elapsed().as_secs_f64(),
+                );
+                if let Err(e) = put_result {
                     // ADR-0100 ruling 9 (2026-09-24, P-1): `d.object_path`.
                     let object_path_esc = crate::egress::escape_field(&d.object_path);
                     tracing::warn!(
@@ -1104,13 +1120,23 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
         // (ADR-0046), distinct from `write_object_props_pre`'s single-object core
         // (the data plane and `object.set-at-if`'s CAS retry loop). A no-op when
         // nothing was staged (`batch` empty): no span for a commit with no writes.
+        let batch_start = std::time::Instant::now();
         let _op_span_entered = if !batch.is_empty() {
             let span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
             Some(span.entered())
         } else {
             None
         };
-        if let Err(e) = ctx.store.put_attrs_batch(&batch) {
+        let batch_result = ctx.store.put_attrs_batch(&batch);
+        if !batch.is_empty() {
+            crate::telemetry::facade::record_store_op_duration(
+                ctx.store.backend_tag(),
+                "put",
+                batch_result.is_ok(),
+                batch_start.elapsed().as_secs_f64(),
+            );
+        }
+        if let Err(e) = batch_result {
             // Propagate the failure so `committed` reflects REAL persistence: on PG the
             // batch is one transaction, so a failure rolled the whole set back and the
             // lifecycle hooks below must NOT fire for a write that isn't there.
@@ -1315,28 +1341,37 @@ impl HostState {
         // itself return `NotFound`.
         let (vobject_path, vverb) = split_route(&verb);
         let depth = self.call_stack.lock_safe().len() as u32;
-        let span = self
-            .ctx
-            .registry
-            .resolve_def_route(vobject_path, vverb)
-            .map(|(dv, _def_path, route)| {
-                crate::telemetry::facade::invoke_span(
-                    // The registry's OWN rendering (`e.verb`),
-                    // never a re-splice of the caller's `vverb` token.
-                    &route,
-                    dv.kind.as_str(),
-                    // The SAME field
-                    // `process_exec.rs`'s isolation path uses, not the sha256-presence
-                    // proxy — `upload_module` always defaults `source_media_type`, so
-                    // the two fields agreed by construction, but this reads the field
-                    // the tier is actually ABOUT, on both backends. The predicate
-                    // itself now lives in `verb_tier` (the facade), not here.
-                    crate::telemetry::facade::verb_tier(&dv.source_media_type),
-                    depth,
-                    crate::telemetry::facade::caller_kind(&self.principal),
-                )
-            });
+        let resolved = self.ctx.registry.resolve_def_route(vobject_path, vverb);
+        // `restact.invoke.duration`/`.fuel` (D5's route view) need the same
+        // labels the span above already resolves — captured here so they
+        // survive past the span's own borrow, for use after `invoke_core`.
+        let metric_labels = resolved.as_ref().map(|(dv, _def_path, route)| {
+            (
+                route.clone(),
+                dv.kind.as_str(),
+                crate::telemetry::facade::verb_tier(&dv.source_media_type),
+                crate::telemetry::facade::caller_kind(&self.principal),
+            )
+        });
+        let span = resolved.map(|(dv, _def_path, route)| {
+            crate::telemetry::facade::invoke_span(
+                // The registry's OWN rendering (`e.verb`),
+                // never a re-splice of the caller's `vverb` token.
+                &route,
+                dv.kind.as_str(),
+                // The SAME field
+                // `process_exec.rs`'s isolation path uses, not the sha256-presence
+                // proxy — `upload_module` always defaults `source_media_type`, so
+                // the two fields agreed by construction, but this reads the field
+                // the tier is actually ABOUT, on both backends. The predicate
+                // itself now lives in `verb_tier` (the facade), not here.
+                crate::telemetry::facade::verb_tier(&dv.source_media_type),
+                depth,
+                crate::telemetry::facade::caller_kind(&self.principal),
+            )
+        });
         let _entered = span.as_ref().map(tracing::Span::enter);
+        let metric_start = std::time::Instant::now();
 
         // Runs-as-caller: the composed verb is checked against the SAME caller,
         // and its authority is attenuated by THIS verb's effective set. The caller's
@@ -1355,10 +1390,18 @@ impl HostState {
                 kind: Some(self.kind),
             },
         );
+        let outcome = crate::telemetry::facade::invoke_outcome(&core_result);
         if let Some(span) = &span {
-            crate::telemetry::facade::record_invoke_outcome(
-                span,
-                crate::telemetry::facade::invoke_outcome(&core_result),
+            crate::telemetry::facade::record_invoke_outcome(span, outcome);
+        }
+        if let Some((route, kind, tier, caller_kind)) = &metric_labels {
+            crate::telemetry::facade::record_invoke_duration_metric(
+                route,
+                kind,
+                tier,
+                outcome,
+                caller_kind,
+                metric_start.elapsed().as_secs_f64(),
             );
         }
         match core_result {
@@ -2885,10 +2928,20 @@ impl WasmtimeExecutor {
             )
         };
         let _entered = span.enter();
+        let metric_start = std::time::Instant::now();
+        let verb_kind = dv.kind.as_str();
+        let verb_tier = crate::telemetry::facade::verb_tier(&dv.source_media_type);
+        let caller_kind = crate::telemetry::facade::caller_kind(principal);
         let record_outcome = |result: &std::result::Result<Vec<u8>, InvokeError>| {
-            crate::telemetry::facade::record_invoke_outcome(
-                &span,
-                crate::telemetry::facade::invoke_outcome(result),
+            let outcome = crate::telemetry::facade::invoke_outcome(result);
+            crate::telemetry::facade::record_invoke_outcome(&span, outcome);
+            crate::telemetry::facade::record_invoke_duration_metric(
+                &route_pattern,
+                verb_kind,
+                verb_tier,
+                outcome,
+                caller_kind,
+                metric_start.elapsed().as_secs_f64(),
             );
         };
         if let Some(req) = required {
@@ -2920,6 +2973,7 @@ impl WasmtimeExecutor {
         self.ctx.guest_log_limiter.flush_drops();
         record_outcome(&result);
         crate::telemetry::facade::record_invoke_fuel(&span, consumed);
+        crate::telemetry::facade::record_invoke_fuel_metric(&route_pattern, verb_kind, consumed);
         result
     }
 

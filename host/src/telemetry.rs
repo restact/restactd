@@ -20,6 +20,85 @@ use tracing::field::{Field, Visit};
 /// or semconv attribute key is minted. See `facade.rs`'s own header comment.
 pub(crate) mod facade;
 
+/// ADR-0100 D5 (C.9) — the metrics sink every call site records through.
+/// Facade-only NAMES (`facade`'s `M_*` consts and label-key consts), MINTING
+/// only here (D1's single-accessor discipline, extended from spans to
+/// metrics): every function below takes a plain `&'static str` name, a
+/// numeric value, and an already-built attribute list — never an
+/// OpenTelemetry type or a `restact.`-prefixed literal at the call site (the
+/// facade builds those and calls in here). Compiled unconditionally so a
+/// call site never needs its own `#[cfg(feature = "otel")]`; the `otel`
+/// build mints a real instrument (memoized behind a `OnceLock`-guarded
+/// registry, one registry per instrument KIND, keyed by name) through the
+/// process-global meter — `opentelemetry::global::meter` is a documented
+/// no-op when no provider was ever installed (D2's "no endpoint, no
+/// exporter" already covers that case, so this module never re-checks it);
+/// the non-`otel` build is a set of empty no-ops with the same signatures.
+pub(crate) mod metrics {
+    #[cfg(feature = "otel")]
+    pub(crate) use otel_impl::*;
+    #[cfg(not(feature = "otel"))]
+    pub(crate) use noop_impl::*;
+
+    #[cfg(feature = "otel")]
+    mod otel_impl {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, UpDownCounter};
+        use opentelemetry::KeyValue;
+
+        fn meter() -> &'static Meter {
+            static METER: OnceLock<Meter> = OnceLock::new();
+            METER.get_or_init(|| opentelemetry::global::meter("restact-host"))
+        }
+
+        fn poisoned<T>(e: std::sync::PoisonError<T>) -> T {
+            e.into_inner()
+        }
+
+        fn kvs(attrs: &[(&'static str, String)]) -> Vec<KeyValue> {
+            attrs.iter().map(|(k, v)| KeyValue::new(*k, v.clone())).collect()
+        }
+
+        pub(crate) fn add_counter(name: &'static str, value: u64, attrs: &[(&'static str, String)]) {
+            static REG: OnceLock<Mutex<HashMap<&'static str, Counter<u64>>>> = OnceLock::new();
+            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut reg = reg.lock().unwrap_or_else(poisoned);
+            reg.entry(name).or_insert_with(|| meter().u64_counter(name).build()).add(value, &kvs(attrs));
+        }
+
+        pub(crate) fn record_histogram(name: &'static str, value: f64, attrs: &[(&'static str, String)]) {
+            static REG: OnceLock<Mutex<HashMap<&'static str, Histogram<f64>>>> = OnceLock::new();
+            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut reg = reg.lock().unwrap_or_else(poisoned);
+            reg.entry(name).or_insert_with(|| meter().f64_histogram(name).build()).record(value, &kvs(attrs));
+        }
+
+        pub(crate) fn add_updown(name: &'static str, value: i64, attrs: &[(&'static str, String)]) {
+            static REG: OnceLock<Mutex<HashMap<&'static str, UpDownCounter<i64>>>> = OnceLock::new();
+            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut reg = reg.lock().unwrap_or_else(poisoned);
+            reg.entry(name).or_insert_with(|| meter().i64_up_down_counter(name).build()).add(value, &kvs(attrs));
+        }
+
+        pub(crate) fn record_gauge(name: &'static str, value: u64, attrs: &[(&'static str, String)]) {
+            static REG: OnceLock<Mutex<HashMap<&'static str, Gauge<u64>>>> = OnceLock::new();
+            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut reg = reg.lock().unwrap_or_else(poisoned);
+            reg.entry(name).or_insert_with(|| meter().u64_gauge(name).build()).record(value, &kvs(attrs));
+        }
+    }
+
+    #[cfg(not(feature = "otel"))]
+    mod noop_impl {
+        pub(crate) fn add_counter(_name: &'static str, _value: u64, _attrs: &[(&'static str, String)]) {}
+        pub(crate) fn record_histogram(_name: &'static str, _value: f64, _attrs: &[(&'static str, String)]) {}
+        pub(crate) fn add_updown(_name: &'static str, _value: i64, _attrs: &[(&'static str, String)]) {}
+        pub(crate) fn record_gauge(_name: &'static str, _value: u64, _attrs: &[(&'static str, String)]) {}
+    }
+}
+
 /// ADR-0100 ruling 9 (2026-09-24, security round, P-3/P-4/B-1, round-1 fix
 /// B-1(a)/m-2, ROUND 2 R2-B1): the ONE place an operator-configured URL's
 /// userinfo is stripped before it can reach a log line, a boot banner, or an
@@ -811,6 +890,35 @@ mod otlp {
         rest[..end].contains('@')
     }
 
+    /// ADR-0100 D5 (C.9): the ONE meter-provider builder — the host's
+    /// exporting provider (`Exporting::build`) and the in-memory
+    /// [`super::metrics_probe`] must both start from it, so a pin driven
+    /// through the probe exercises the view set the host really uses
+    /// (`adr0100_c9_view.rs` pins that `SdkMeterProvider::builder()` is
+    /// spelled exactly once in this file).
+    ///
+    /// D5 ruling 7: an explicit `attribute_keys` allowlist (RA8) plus
+    /// `cardinality_limit(500)`, on exactly the three named instruments and
+    /// no others — the list is enumerated here, in the record, because views
+    /// match by instrument name: an instrument added later with no view
+    /// silently degrades to the SDK's own default (2000), never to
+    /// unbounded, but not to this bound either. `facade::metrics` owns the
+    /// three name consts and each instrument's allowed-key list (D5's
+    /// per-row transcription), so this function names no `restact`-prefixed
+    /// literal itself.
+    pub(super) fn meter_provider_builder() -> opentelemetry_sdk::metrics::MeterProviderBuilder {
+        use opentelemetry_sdk::metrics::{Instrument, Stream};
+
+        SdkMeterProvider::builder().with_view(|i: &Instrument| {
+            let allowed = facade::view_allowed_keys(i.name())?;
+            Stream::builder()
+                .with_allowed_attribute_keys(allowed.iter().copied().map(opentelemetry::Key::from))
+                .with_cardinality_limit(facade::VIEW_CARDINALITY_LIMIT)
+                .build()
+                .ok()
+        })
+    }
+
     /// The providers this process exports through, plus the boot line.
     #[derive(Debug)]
     pub(super) struct Exporting {
@@ -881,7 +989,7 @@ mod otlp {
                         .with_timeout(EXPORT_TIMEOUT)
                         .build()
                         .map_err(|_| TelemetryError::Exporter { signal: "metrics", var })?;
-                    let provider = SdkMeterProvider::builder()
+                    let provider = meter_provider_builder()
                         .with_periodic_exporter(exporter)
                         .with_resource(resource.clone())
                         .build();
@@ -1361,6 +1469,158 @@ mod otlp {
         S: Subscriber + for<'lt> LookupSpan<'lt>,
     {
         LogAppenderLayer { logger }.with_filter(export_filter())
+    }
+}
+
+/// ADR-0100 D5 (C.9): an in-memory metrics reader over the PRODUCTION
+/// meter-provider builder (`otlp::meter_provider_builder`, the view set the
+/// host itself exports through). Test support only — it lives here, not in
+/// `tests/`, because this is the one module that may name an OpenTelemetry
+/// crate (D1). It never touches the global provider and nothing in the host
+/// constructs it.
+///
+/// A pin mints an instrument by NAME through [`MetricsProbe::record`] — views
+/// match by instrument name, so this is exactly what a view sees from a
+/// facade-minted instrument of the same name and kind — and reads back every
+/// exported data point's attribute set through [`MetricsProbe::collect`].
+#[cfg(feature = "otel")]
+#[doc(hidden)]
+pub mod metrics_probe {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry::KeyValue;
+    use opentelemetry_sdk::error::OTelSdkResult;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+    use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+    use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
+
+    /// The instrument kinds the D5 viewed instruments use.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Kind {
+        /// `restact.invoke.duration` (seconds).
+        F64Histogram,
+        /// `restact.invoke.fuel`.
+        U64Histogram,
+        /// `restact.verb.lifecycle`.
+        U64Counter,
+    }
+
+    /// One exported data point: its instrument and its attribute set
+    /// (values rendered as strings; the overflow point's `true` is `"true"`).
+    #[derive(Clone, Debug)]
+    pub struct Point {
+        pub instrument: String,
+        pub attrs: BTreeMap<String, String>,
+    }
+
+    /// The latest cumulative export, flattened.
+    #[derive(Clone, Debug, Default)]
+    struct Sink(Arc<Mutex<Vec<Point>>>);
+
+    fn flatten(metrics: &ResourceMetrics) -> Vec<Point> {
+        fn attrs<'a>(it: impl Iterator<Item = &'a KeyValue>) -> BTreeMap<String, String> {
+            it.map(|kv| (kv.key.as_str().to_string(), kv.value.as_str().into_owned()))
+                .collect()
+        }
+        fn points<T>(name: &str, data: &MetricData<T>, out: &mut Vec<Point>) {
+            let mut push = |a: BTreeMap<String, String>| {
+                out.push(Point { instrument: name.to_string(), attrs: a });
+            };
+            match data {
+                MetricData::Histogram(h) => h.data_points().for_each(|p| push(attrs(p.attributes()))),
+                MetricData::Sum(s) => s.data_points().for_each(|p| push(attrs(p.attributes()))),
+                MetricData::Gauge(g) => g.data_points().for_each(|p| push(attrs(p.attributes()))),
+                MetricData::ExponentialHistogram(h) => {
+                    h.data_points().for_each(|p| push(attrs(p.attributes())));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for scope in metrics.scope_metrics() {
+            for m in scope.metrics() {
+                match m.data() {
+                    AggregatedMetrics::F64(d) => points(m.name(), d, &mut out),
+                    AggregatedMetrics::U64(d) => points(m.name(), d, &mut out),
+                    AggregatedMetrics::I64(d) => points(m.name(), d, &mut out),
+                }
+            }
+        }
+        out
+    }
+
+    impl PushMetricExporter for Sink {
+        async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+            let flat = flatten(metrics);
+            *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = flat;
+            Ok(())
+        }
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+        fn temporality(&self) -> Temporality {
+            Temporality::Cumulative
+        }
+    }
+
+    /// An in-memory meter provider built from the production builder.
+    #[derive(Debug)]
+    pub struct MetricsProbe {
+        provider: SdkMeterProvider,
+        sink: Sink,
+    }
+
+    impl Default for MetricsProbe {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl MetricsProbe {
+        pub fn new() -> Self {
+            let sink = Sink::default();
+            // A reader that exports only when `collect` flushes it.
+            let reader = PeriodicReader::builder(sink.clone())
+                .with_interval(Duration::from_secs(3600))
+                .build();
+            let provider = super::otlp::meter_provider_builder().with_reader(reader).build();
+            Self { provider, sink }
+        }
+
+        /// Record one measurement (value 1) per attribute set on the
+        /// instrument named `instrument`, of kind `kind`.
+        pub fn record(&self, instrument: &str, kind: Kind, attr_sets: &[Vec<(String, String)>]) {
+            let meter = self.provider.meter("c9-probe");
+            let kvs = |a: &Vec<(String, String)>| -> Vec<KeyValue> {
+                a.iter().map(|(k, v)| KeyValue::new(k.clone(), v.clone())).collect()
+            };
+            let name = instrument.to_string();
+            match kind {
+                Kind::F64Histogram => {
+                    let h = meter.f64_histogram(name).build();
+                    attr_sets.iter().for_each(|a| h.record(1.0, &kvs(a)));
+                }
+                Kind::U64Histogram => {
+                    let h = meter.u64_histogram(name).build();
+                    attr_sets.iter().for_each(|a| h.record(1, &kvs(a)));
+                }
+                Kind::U64Counter => {
+                    let c = meter.u64_counter(name).build();
+                    attr_sets.iter().for_each(|a| c.add(1, &kvs(a)));
+                }
+            }
+        }
+
+        /// Flush and return every data point of the (cumulative) export.
+        pub fn collect(&self) -> Vec<Point> {
+            let _ = self.provider.force_flush();
+            self.sink.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        }
     }
 }
 

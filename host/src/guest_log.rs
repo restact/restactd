@@ -368,6 +368,10 @@ fn emit_marker(route: &str, count: u64, reason: &str) {
         "telemetry: guest log dropped route={} n={count} reason={reason} window={MARKER_WINDOW_SECS}s",
         crate::egress::escape_field(route),
     );
+    // `restact.guest.log.dropped` (D5, §6-5): `reason` only — no route, no
+    // identifier (D5's no-identifier rule; `crate::telemetry::facade`'s own
+    // `record_guest_log_dropped` folds anything outside {rate, size} away).
+    crate::telemetry::facade::record_guest_log_dropped(reason, count);
 }
 
 /// Parse a `RESTACT_GUEST_LOG_*` env var as a positive `u64`. `None` (unset)
