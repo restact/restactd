@@ -141,10 +141,9 @@ use std::time::{Duration, Instant};
 /// condition that never holds turns the pin RED after this, never hangs it.
 const WAIT: Duration = Duration::from_secs(30);
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
-    l.local_addr().expect("local_addr").port()
-}
+#[path = "support/bound_port.rs"]
+mod bound_port;
+use bound_port::free_port;
 
 fn strip_env(cmd: &mut Command) {
     for k in [
@@ -1773,7 +1772,21 @@ fn oidc_reject(jwks_url: &str, json: bool) -> String {
 /// `sentinel` is nowhere in `stderr` (text or JSON), while the line keyed
 /// by `prefix` IS there (the same-payload presence control).
 fn assert_absent_with_presence(stderr: &str, sentinel: &str, prefix: &str, json: bool) -> String {
-    let line = if json {
+    // ADR-0100 hardening fix round 1 (I-2, 2026-09-28, review-hardening.md):
+    // the LEAK check runs BEFORE the presence check now, not after. Every
+    // caller's `assert!`/`panic!` stops at the FIRST failure, so under the
+    // old ordering a compound break (the presence line missing AND a
+    // redaction dropped) always reported as a presence failure, masking
+    // whether the leak check would independently have caught the same
+    // break — several OpenBao pins that rely on this helper would show
+    // "RED on the presence control only" no matter how badly a redaction
+    // fix regressed. Checking the leak first means a genuine leak is what a
+    // mutation run reports, not an artifact of assertion order.
+    assert!(
+        !stderr.contains(sentinel),
+        "{sentinel:?} must never reach stderr; full stderr:\n{stderr}"
+    );
+    if json {
         json_message_starting(stderr, prefix)
             .unwrap_or_else(|| panic!("presence control: no JSON event's message starts {prefix:?}; full stderr:\n{stderr}"))["message"]
             .as_str()
@@ -1787,12 +1800,7 @@ fn assert_absent_with_presence(stderr: &str, sentinel: &str, prefix: &str, json:
                 panic!("presence control: no line starts {prefix:?}; full stderr:\n{stderr}")
             })
             .to_string()
-    };
-    assert!(
-        !stderr.contains(sentinel),
-        "{sentinel:?} must never reach stderr; full stderr:\n{stderr}"
-    );
-    line
+    }
 }
 
 // (a) the boot `error:` for an insecure JWKS URL (`lib.rs:2000`).
@@ -2304,21 +2312,35 @@ mod openbao {
         run_to_exit(&env)
     }
 
-    const CANNOT_OPEN: &str =
-        "fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL=";
     const BOOT_CHECK: &str = "fatal: RESTACT_SECRETS_URL OpenBao backend failed its boot check: ";
+    /// ADR-0100 hardening ruling A2 (2026-09-25,
+    /// `.superpowers/sdd/observability-2026-09/brief-hardening-impl.md`):
+    /// the fatal line userinfo now gets refused with, before
+    /// `parse_openbao_url`/any network call below can ever run.
+    const USERINFO_REFUSED: &str = "fatal: RESTACT_SECRETS_URL carries userinfo";
 
     /// `secrets.rs:526` -- the URL (no mount path, so `parse_openbao_url`
     /// refuses it and ITS error quotes the URL a second time).
+    ///
+    /// ADR-0100 hardening ruling A2 SUPERSEDES this test's original path:
+    /// userinfo now refuses at boot BEFORE `parse_openbao_url` is ever
+    /// called (so the missing-mount-path error this test originally
+    /// targeted can no longer fire for a userinfo-carrying URL at all). The
+    /// original intent -- a userinfo password never reaches stderr -- is
+    /// preserved via the stronger, earlier guarantee: the fatal message is
+    /// entirely generic and never touches the configured URL's text.
     #[test]
     fn sec_p4_cannot_open_fatal_never_carries_the_userinfo_password() {
         let (code, stderr, _) = boot_to_exit("http://c7suser:SENTINELPW@127.0.0.1:1", false);
         assert_eq!(code, Some(1), "stderr:\n{stderr}");
-        let line = assert_absent_with_presence(&stderr, "SENTINELPW", CANNOT_OPEN, false);
-        assert!(line.contains("127.0.0.1:1"), "(c) the host stays: {line:?}");
+        let line = assert_absent_with_presence(&stderr, "SENTINELPW", USERINFO_REFUSED, false);
+        assert!(
+            line.contains("RESTACT_SECRETS_URL"),
+            "the fatal line names the variable: {line:?}"
+        );
         assert!(
             !line.contains("c7suser"),
-            "the whole userinfo is stripped: {line:?}"
+            "the whole userinfo is stripped (never even echoed): {line:?}"
         );
     }
 
@@ -2326,15 +2348,16 @@ mod openbao {
     fn sec_p4_json_format_cannot_open_fatal_never_carries_the_userinfo_password() {
         let (code, stderr, _) = boot_to_exit("http://c7suser:SENTINELPW@127.0.0.1:1", true);
         assert_eq!(code, Some(1), "stderr:\n{stderr}");
-        assert_absent_with_presence(&stderr, "SENTINELPW", CANNOT_OPEN, true);
+        assert_absent_with_presence(&stderr, "SENTINELPW", USERINFO_REFUSED, true);
     }
 
-    /// Narrower-fix variant: user-only userinfo.
+    /// Narrower-fix variant: user-only userinfo. Also superseded by A2 --
+    /// see the sibling test above for the full rationale.
     #[test]
     fn sec_p4_cannot_open_fatal_never_carries_a_user_only_userinfo() {
         let (code, stderr, _) = boot_to_exit("http://SENTINELUSER@127.0.0.1:1", false);
         assert_eq!(code, Some(1), "stderr:\n{stderr}");
-        assert_absent_with_presence(&stderr, "SENTINELUSER", CANNOT_OPEN, false);
+        assert_absent_with_presence(&stderr, "SENTINELUSER", USERINFO_REFUSED, false);
     }
 
     /// review-B6-c7b-sec.md Round 2, R2-B1: live proof at the secrets fatal
@@ -2373,6 +2396,12 @@ mod openbao {
 
     /// `secrets.rs:534` via `map_ureq_err`'s Transport arm (a closed port):
     /// ureq's transport error carries the request URL.
+    ///
+    /// ADR-0100 hardening ruling A2 SUPERSEDES this test's original path:
+    /// userinfo now refuses at boot before `OpenBaoSecretsBackend::open`
+    /// attempts any network call, so the ping-failure transport error this
+    /// test originally targeted can never fire for a userinfo-carrying URL.
+    /// The original intent is preserved via the earlier, stronger refusal.
     #[test]
     fn sec_p4_boot_check_transport_error_never_carries_the_userinfo_password() {
         let closed = free_port();
@@ -2381,10 +2410,10 @@ mod openbao {
             false,
         );
         assert_eq!(code, Some(1), "stderr:\n{stderr}");
-        let line = assert_absent_with_presence(&stderr, "SENTINELPW", BOOT_CHECK, false);
+        let line = assert_absent_with_presence(&stderr, "SENTINELPW", USERINFO_REFUSED, false);
         assert!(
             !line.contains("c7suser"),
-            "the whole userinfo is stripped: {line:?}"
+            "the whole userinfo is stripped (never even echoed): {line:?}"
         );
     }
 
@@ -2396,7 +2425,7 @@ mod openbao {
             true,
         );
         assert_eq!(code, Some(1), "stderr:\n{stderr}");
-        assert_absent_with_presence(&stderr, "SENTINELPW", BOOT_CHECK, true);
+        assert_absent_with_presence(&stderr, "SENTINELPW", USERINFO_REFUSED, true);
     }
 
     /// True iff `line` carries `code` as a whole number (not inside a longer
@@ -2475,50 +2504,56 @@ mod openbao {
     const BOOT_STDOUT: &str = "secrets: openbao backend at ";
 
     /// `secrets.rs:540` -- the STDOUT boot line on every successful boot.
+    ///
+    /// ADR-0100 hardening ruling A2 SUPERSEDES this test's original path:
+    /// userinfo now refuses at boot, so the host never reaches "up and
+    /// serving" for a userinfo-carrying URL -- there is no longer a
+    /// successful stdout boot line to assert about for this shape at all.
+    /// Reworked to `boot_to_exit` (not `boot_healthy`/`HostProc::start`,
+    /// which waits for a SUCCESSFUL boot and would run out its own deadline
+    /// against a URL that now always refuses): the presence control is A2's
+    /// fatal line on stderr, and stdout must carry no `secrets: openbao
+    /// backend at` line and no trace of the sentinel either. The stub stays
+    /// live and reachable throughout, proving the refusal is unconditional.
     #[test]
     fn sec_p4_stdout_boot_line_never_carries_the_userinfo_password() {
         let stub = healthy_then(404, "{}");
-        let (host, _t) = boot_healthy(&format!(
-            "http://c7suser:SENTINELPW@127.0.0.1:{}/secret",
-            stub.port
-        ));
-        let stdout = host.stdout_when(|s| s.contains(BOOT_STDOUT));
-        let line = stdout
-            .lines()
-            .find(|l| l.starts_with(BOOT_STDOUT))
-            .unwrap_or_else(|| {
-                panic!("presence control: no stdout line starts {BOOT_STDOUT:?}; stdout:\n{stdout}")
-            });
+        let (code, stderr, stdout) = boot_to_exit(
+            &format!("http://c7suser:SENTINELPW@127.0.0.1:{}/secret", stub.port),
+            false,
+        );
+        assert_eq!(code, Some(1), "stderr:\n{stderr}");
+        assert_absent_with_presence(&stderr, "SENTINELPW", USERINFO_REFUSED, false);
         assert!(
-            !stdout.contains("SENTINELPW"),
-            "the userinfo password must never reach stdout; stdout:\n{stdout}"
+            !stdout.contains(BOOT_STDOUT),
+            "boot must never reach the success banner for a userinfo-carrying URL; \
+             stdout:\n{stdout}"
         );
         assert!(
-            !line.contains("c7suser"),
-            "the whole userinfo is stripped: {line:?}"
-        );
-        assert!(
-            line.contains(&format!("127.0.0.1:{}/secret", stub.port)),
-            "(c) host and mount stay: {line:?}"
+            !stdout.contains("SENTINELPW") && !stdout.contains("c7suser"),
+            "the userinfo must never reach stdout either; stdout:\n{stdout}"
         );
     }
 
-    /// Narrower-fix variant on stdout: user-only userinfo.
+    /// Narrower-fix variant on stdout: user-only userinfo. Also superseded
+    /// by A2 -- see the sibling test above for the full rationale.
     #[test]
     fn sec_p4_stdout_boot_line_never_carries_a_user_only_userinfo() {
         let stub = healthy_then(404, "{}");
-        let (host, _t) = boot_healthy(&format!(
-            "http://SENTINELUSER@127.0.0.1:{}/secret",
-            stub.port
-        ));
-        let stdout = host.stdout_when(|s| s.contains(BOOT_STDOUT));
+        let (code, stderr, stdout) = boot_to_exit(
+            &format!("http://SENTINELUSER@127.0.0.1:{}/secret", stub.port),
+            false,
+        );
+        assert_eq!(code, Some(1), "stderr:\n{stderr}");
+        assert_absent_with_presence(&stderr, "SENTINELUSER", USERINFO_REFUSED, false);
         assert!(
-            stdout.lines().any(|l| l.starts_with(BOOT_STDOUT)),
-            "presence control; stdout:\n{stdout}"
+            !stdout.contains(BOOT_STDOUT),
+            "boot must never reach the success banner for a userinfo-carrying URL; \
+             stdout:\n{stdout}"
         );
         assert!(
             !stdout.contains("SENTINELUSER"),
-            "a user-only userinfo must never reach stdout; stdout:\n{stdout}"
+            "the userinfo must never reach stdout either; stdout:\n{stdout}"
         );
     }
 

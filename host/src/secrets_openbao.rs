@@ -293,7 +293,12 @@ fn parse_openbao_url(url: &str) -> io::Result<(String, String)> {
     // open" fatal line in `secrets.rs`, which quotes `e`'s `Display`). The
     // real `url` is left untouched for the actual scheme/host/mount split —
     // this is a logging fix, not a change to what gets parsed or connected.
-    let redacted = crate::telemetry::redact_url(url);
+    //
+    // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url` (not
+    // plain `redact_url`) so a query string riding along `url` (e.g. a
+    // mount-less `http://host:8200?tok=...`) never rides into one of this
+    // function's own error messages either.
+    let redacted = crate::telemetry::redact_secrets_url(url);
     let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
         ("https://", r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -364,6 +369,15 @@ fn read_token_file(path: &str) -> io::Result<Zeroizing<String>> {
 ///   given, verbatim -- `base_url` is `self.base_url`, so any userinfo it
 ///   carries is scrubbed the same way `redact_url_in` scrubs a JWKS fetch
 ///   error in `oidc.rs`.
+///
+/// ADR-0100 hardening fix round 1 (I-1 defence in depth, 2026-09-28,
+/// `.superpowers/sdd/observability-2026-09/review-hardening.md`):
+/// `redact_secrets_url_in`, not plain `redact_url_in`, so a query string or
+/// fragment riding along the dialed URL never reaches this line either --
+/// `redact_url_in` alone stops the userinfo but leaves the query/fragment
+/// untouched, and this is the ONE Transport-arm call site, reached from the
+/// boot-check fatal (`secrets.rs`) and an anonymous caller's runtime 503
+/// `detail` alike.
 fn map_ureq_err(e: ureq::Error, base_url: &str) -> io::Error {
     match e {
         ureq::Error::Status(code, _resp) => io::Error::other(format!(
@@ -372,7 +386,7 @@ fn map_ureq_err(e: ureq::Error, base_url: &str) -> io::Error {
         )),
         ureq::Error::Transport(t) => io::Error::other(format!(
             "openbao: {}",
-            crate::telemetry::redact_url_in(&t.to_string(), base_url)
+            crate::telemetry::redact_secrets_url_in(&t.to_string(), base_url)
         )),
     }
 }
@@ -495,6 +509,32 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    // --- ADR-0100 hardening fix round 1 (I-2, 2026-09-28): map_ureq_err's
+    // Transport arm, guarded DIRECTLY -- review-hardening.md's I-2 flagged
+    // this redaction as unguarded once I-1 makes it impossible to construct
+    // a live boot with a query/fragment/userinfo in RESTACT_SECRETS_URL at
+    // all (I-1 refuses it at the front door, before any network call). This
+    // exercises the real function against a real `ureq::Error::Transport`
+    // (a closed local port), bypassing that front door entirely, so the
+    // redaction itself stays guarded. -----------------------------------
+
+    #[test]
+    fn map_ureq_err_transport_arm_never_leaks_userinfo_query_or_fragment() {
+        let closed = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
+            l.local_addr().expect("local_addr").port()
+        };
+        let base_url = format!("http://u:SENTINELPW@127.0.0.1:{closed}");
+        let dial_url = format!("{base_url}/secret?tok=SENTINELQ#SENTINELF");
+        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(2)).build();
+        let err = agent.get(&dial_url).call().expect_err("a closed port must fail to connect");
+        let io_err = map_ureq_err(err, &base_url);
+        let msg = io_err.to_string();
+        assert!(!msg.contains("SENTINELPW"), "userinfo leaked: {msg:?}");
+        assert!(!msg.contains("SENTINELQ"), "query token leaked: {msg:?}");
+        assert!(!msg.contains("SENTINELF"), "fragment leaked: {msg:?}");
+    }
 
     // --- pure parsing: URL + RFC3339 -----------------------------------------
 
