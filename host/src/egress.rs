@@ -1352,6 +1352,24 @@ fn mediated_call_inner(
 /// Split out of [`mediated_call_inner`] so the whole refusal matrix is
 /// unit-testable against a synthesized principal; the `&Principal` here is
 /// crate-private and unreachable from any embedder (A1).
+/// `restact.egress.duration`'s elapsed seconds (D5, §6-5): reuses D6's own
+/// `wall_ms` metering rather than a second `Instant` — the network time this
+/// outcome already measured, for a refusal or the happy path alike.
+fn outcome_wall_secs(outcome: &Result<MediatedResponse, EgressError>) -> f64 {
+    let wall_ms = match outcome {
+        Ok(r) => r.metering.wall_ms,
+        Err(e) => e.metering.wall_ms,
+    };
+    wall_ms as f64 / 1000.0
+}
+
+/// `restact.egress.calls`' `http.response.status_code` (D5, §6-5): present
+/// only on the `Ok` path — a refusal decided before/instead of a response has
+/// none to report.
+fn outcome_status(outcome: &Result<MediatedResponse, EgressError>) -> Option<u16> {
+    outcome.as_ref().ok().map(|r| r.status)
+}
+
 fn dispatch(
     state: &AppState,
     cfg: &EgressConfig,
@@ -1381,9 +1399,12 @@ fn dispatch(
                 &span,
                 crate::telemetry::facade::UNVALIDATED_CONNECTOR,
             );
-            crate::telemetry::facade::record_egress_outcome(
-                &span,
-                crate::telemetry::facade::egress_outcome(&outcome),
+            let metric_outcome = crate::telemetry::facade::egress_outcome(&outcome);
+            crate::telemetry::facade::record_egress_outcome(&span, metric_outcome);
+            crate::telemetry::facade::record_egress_call(
+                metric_outcome,
+                outcome_status(&outcome),
+                outcome_wall_secs(&outcome),
             );
             return outcome;
         }
@@ -1406,9 +1427,12 @@ fn dispatch(
             &outcome,
         );
         meter(state, principal, &outcome);
-        crate::telemetry::facade::record_egress_outcome(
-            &span,
-            crate::telemetry::facade::egress_outcome(&outcome),
+        let metric_outcome = crate::telemetry::facade::egress_outcome(&outcome);
+        crate::telemetry::facade::record_egress_outcome(&span, metric_outcome);
+        crate::telemetry::facade::record_egress_call(
+            metric_outcome,
+            outcome_status(&outcome),
+            outcome_wall_secs(&outcome),
         );
         return outcome;
     }
@@ -1435,9 +1459,12 @@ fn dispatch(
                 &outcome,
             );
             meter(state, principal, &outcome);
-            crate::telemetry::facade::record_egress_outcome(
-                &span,
-                crate::telemetry::facade::egress_outcome(&outcome),
+            let metric_outcome = crate::telemetry::facade::egress_outcome(&outcome);
+            crate::telemetry::facade::record_egress_outcome(&span, metric_outcome);
+            crate::telemetry::facade::record_egress_call(
+                metric_outcome,
+                outcome_status(&outcome),
+                outcome_wall_secs(&outcome),
             );
             return outcome;
         }
@@ -1489,10 +1516,17 @@ fn dispatch(
         &outcome,
     );
     meter(state, principal, &outcome);
-    crate::telemetry::facade::record_egress_outcome(
-        &span,
-        crate::telemetry::facade::egress_outcome(&outcome),
+    let metric_outcome = crate::telemetry::facade::egress_outcome(&outcome);
+    crate::telemetry::facade::record_egress_outcome(&span, metric_outcome);
+    crate::telemetry::facade::record_egress_call(
+        metric_outcome,
+        outcome_status(&outcome),
+        outcome_wall_secs(&outcome),
     );
+    if let Ok(r) = &outcome {
+        crate::telemetry::facade::record_egress_bytes("out", r.metering.bytes_out);
+        crate::telemetry::facade::record_egress_bytes("in", r.metering.bytes_in);
+    }
     outcome
 }
 

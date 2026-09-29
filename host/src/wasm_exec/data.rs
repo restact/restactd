@@ -481,10 +481,19 @@ impl WasmtimeExecutor {
             let op_span =
                 crate::telemetry::facade::store_op_span(self.ctx.store.backend_tag(), "delete");
             let _op_entered = op_span.enter();
-            self.ctx
+            let op_start = std::time::Instant::now();
+            let result = self
+                .ctx
                 .store
                 .delete_attrs(object_path)
-                .map_err(|e| InvokeError::Trap(e.to_string()))
+                .map_err(|e| InvokeError::Trap(e.to_string()));
+            crate::telemetry::facade::record_store_op_duration(
+                self.ctx.store.backend_tag(),
+                "delete",
+                result.is_ok(),
+                op_start.elapsed().as_secs_f64(),
+            );
+            result
         })?;
         // The lock is released BEFORE firing the onDelete hook (a hook that writes via
         // `object.set` re-acquires the lock; a non-reentrant std mutex). Then
@@ -854,7 +863,15 @@ impl ExecCtx {
             let (rows, next) = {
                 let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "list");
                 let _entered = span.enter();
-                match self.store.query(&q) {
+                let op_start = std::time::Instant::now();
+                let query_result = self.store.query(&q);
+                crate::telemetry::facade::record_store_op_duration(
+                    self.store.backend_tag(),
+                    "list",
+                    query_result.is_ok(),
+                    op_start.elapsed().as_secs_f64(),
+                );
+                match query_result {
                     Ok(r) => r,
                     Err(e) => {
                         // A transient store error yields a short page (fail-closed), but is
@@ -1238,9 +1255,18 @@ impl ExecCtx {
             let op = if precondition.is_some() { "cas" } else { "put" };
             let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), op);
             let _entered = span.enter();
-            self.store
+            let op_start = std::time::Instant::now();
+            let result = self
+                .store
                 .put_attrs(object_path, &fresh)
-                .map_err(|e| InvokeError::Trap(e.to_string()))
+                .map_err(|e| InvokeError::Trap(e.to_string()));
+            crate::telemetry::facade::record_store_op_duration(
+                self.store.backend_tag(),
+                op,
+                result.is_ok(),
+                op_start.elapsed().as_secs_f64(),
+            );
+            result
         })?;
         // The lock is released (with_locks returned) BEFORE firing hooks: a hook may
         // write this same object via `object.set`/`set-at`, which re-acquires the
@@ -1424,7 +1450,15 @@ impl ExecCtx {
         let attrs = {
             let span = crate::telemetry::facade::store_op_span(self.store.backend_tag(), "get");
             let _entered = span.enter();
-            match self.store.get_attrs(path) {
+            let op_start = std::time::Instant::now();
+            let get_result = self.store.get_attrs(path);
+            crate::telemetry::facade::record_store_op_duration(
+                self.store.backend_tag(),
+                "get",
+                get_result.is_ok(),
+                op_start.elapsed().as_secs_f64(),
+            );
+            match get_result {
                 Ok(a) => a,
                 Err(_) => return ObjectRepr::Absent,
             }

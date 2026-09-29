@@ -243,6 +243,7 @@ pub(crate) fn complete(
         &outcome,
     );
     meter(ctx, principal, &outcome);
+    crate::telemetry::facade::record_llm_call(crate::telemetry::facade::egress_outcome(&outcome));
     let mut result =
         outcome.and_then(|resp| parse_anthropic_response(resp, requested_model.as_deref()));
     // ADR-0095 amendment §8 (T24b.72): reconcile the reservation `dispatch`
@@ -271,6 +272,18 @@ pub(crate) fn complete(
             plane.wall_budget,
             budget::system_now_ms(),
             plane.fold_after_ms,
+        );
+    }
+    if let Ok(resp) = &result {
+        crate::telemetry::facade::record_llm_tokens(
+            crate::telemetry::facade::EgressOutcome::Ok,
+            "in",
+            resp.usage.input_tokens,
+        );
+        crate::telemetry::facade::record_llm_tokens(
+            crate::telemetry::facade::EgressOutcome::Ok,
+            "out",
+            resp.usage.output_tokens,
         );
     }
     result

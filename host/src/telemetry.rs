@@ -20,6 +20,85 @@ use tracing::field::{Field, Visit};
 /// or semconv attribute key is minted. See `facade.rs`'s own header comment.
 pub(crate) mod facade;
 
+/// ADR-0100 D5 (C.9) — the metrics sink every call site records through.
+/// Facade-only NAMES (`facade`'s `M_*` consts and label-key consts), MINTING
+/// only here (D1's single-accessor discipline, extended from spans to
+/// metrics): every function below takes a plain `&'static str` name, a
+/// numeric value, and an already-built attribute list — never an
+/// OpenTelemetry type or a `restact.`-prefixed literal at the call site (the
+/// facade builds those and calls in here). Compiled unconditionally so a
+/// call site never needs its own `#[cfg(feature = "otel")]`; the `otel`
+/// build mints a real instrument (memoized behind a `OnceLock`-guarded
+/// registry, one registry per instrument KIND, keyed by name) through the
+/// process-global meter — `opentelemetry::global::meter` is a documented
+/// no-op when no provider was ever installed (D2's "no endpoint, no
+/// exporter" already covers that case, so this module never re-checks it);
+/// the non-`otel` build is a set of empty no-ops with the same signatures.
+pub(crate) mod metrics {
+    #[cfg(feature = "otel")]
+    pub(crate) use otel_impl::*;
+    #[cfg(not(feature = "otel"))]
+    pub(crate) use noop_impl::*;
+
+    #[cfg(feature = "otel")]
+    mod otel_impl {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, UpDownCounter};
+        use opentelemetry::KeyValue;
+
+        fn meter() -> &'static Meter {
+            static METER: OnceLock<Meter> = OnceLock::new();
+            METER.get_or_init(|| opentelemetry::global::meter("restact-host"))
+        }
+
+        fn poisoned<T>(e: std::sync::PoisonError<T>) -> T {
+            e.into_inner()
+        }
+
+        fn kvs(attrs: &[(&'static str, String)]) -> Vec<KeyValue> {
+            attrs.iter().map(|(k, v)| KeyValue::new(*k, v.clone())).collect()
+        }
+
+        pub(crate) fn add_counter(name: &'static str, value: u64, attrs: &[(&'static str, String)]) {
+            static REG: OnceLock<Mutex<HashMap<&'static str, Counter<u64>>>> = OnceLock::new();
+            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut reg = reg.lock().unwrap_or_else(poisoned);
+            reg.entry(name).or_insert_with(|| meter().u64_counter(name).build()).add(value, &kvs(attrs));
+        }
+
+        pub(crate) fn record_histogram(name: &'static str, value: f64, attrs: &[(&'static str, String)]) {
+            static REG: OnceLock<Mutex<HashMap<&'static str, Histogram<f64>>>> = OnceLock::new();
+            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut reg = reg.lock().unwrap_or_else(poisoned);
+            reg.entry(name).or_insert_with(|| meter().f64_histogram(name).build()).record(value, &kvs(attrs));
+        }
+
+        pub(crate) fn add_updown(name: &'static str, value: i64, attrs: &[(&'static str, String)]) {
+            static REG: OnceLock<Mutex<HashMap<&'static str, UpDownCounter<i64>>>> = OnceLock::new();
+            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut reg = reg.lock().unwrap_or_else(poisoned);
+            reg.entry(name).or_insert_with(|| meter().i64_up_down_counter(name).build()).add(value, &kvs(attrs));
+        }
+
+        pub(crate) fn record_gauge(name: &'static str, value: u64, attrs: &[(&'static str, String)]) {
+            static REG: OnceLock<Mutex<HashMap<&'static str, Gauge<u64>>>> = OnceLock::new();
+            let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut reg = reg.lock().unwrap_or_else(poisoned);
+            reg.entry(name).or_insert_with(|| meter().u64_gauge(name).build()).record(value, &kvs(attrs));
+        }
+    }
+
+    #[cfg(not(feature = "otel"))]
+    mod noop_impl {
+        pub(crate) fn add_counter(_name: &'static str, _value: u64, _attrs: &[(&'static str, String)]) {}
+        pub(crate) fn record_histogram(_name: &'static str, _value: f64, _attrs: &[(&'static str, String)]) {}
+        pub(crate) fn add_updown(_name: &'static str, _value: i64, _attrs: &[(&'static str, String)]) {}
+        pub(crate) fn record_gauge(_name: &'static str, _value: u64, _attrs: &[(&'static str, String)]) {}
+    }
+}
+
 /// ADR-0100 ruling 9 (2026-09-24, security round, P-3/P-4/B-1, round-1 fix
 /// B-1(a)/m-2, ROUND 2 R2-B1): the ONE place an operator-configured URL's
 /// userinfo is stripped before it can reach a log line, a boot banner, or an
@@ -724,13 +803,26 @@ mod otlp {
     /// (`adr0100_c9_view.rs` pins that `SdkMeterProvider::builder()` is
     /// spelled exactly once in this file).
     ///
-    /// **C.9 RED STUB (test-engineer).** This returns the SDK's bare builder:
-    /// no view. The implementer adds the D5 view here — an explicit allowed
-    /// attribute-key list plus `cardinality_limit(500)` (ruling 7) on exactly
-    /// `restact.invoke.duration`, `restact.invoke.fuel` and
-    /// `restact.verb.lifecycle` — and routes `Exporting::build` through it.
+    /// D5 ruling 7: an explicit `attribute_keys` allowlist (RA8) plus
+    /// `cardinality_limit(500)`, on exactly the three named instruments and
+    /// no others — the list is enumerated here, in the record, because views
+    /// match by instrument name: an instrument added later with no view
+    /// silently degrades to the SDK's own default (2000), never to
+    /// unbounded, but not to this bound either. `facade::metrics` owns the
+    /// three name consts and each instrument's allowed-key list (D5's
+    /// per-row transcription), so this function names no `restact`-prefixed
+    /// literal itself.
     pub(super) fn meter_provider_builder() -> opentelemetry_sdk::metrics::MeterProviderBuilder {
-        SdkMeterProvider::builder()
+        use opentelemetry_sdk::metrics::{Instrument, Stream};
+
+        SdkMeterProvider::builder().with_view(|i: &Instrument| {
+            let allowed = facade::view_allowed_keys(i.name())?;
+            Stream::builder()
+                .with_allowed_attribute_keys(allowed.iter().copied().map(opentelemetry::Key::from))
+                .with_cardinality_limit(facade::VIEW_CARDINALITY_LIMIT)
+                .build()
+                .ok()
+        })
     }
 
     /// The providers this process exports through, plus the boot line.
@@ -803,7 +895,7 @@ mod otlp {
                         .with_timeout(EXPORT_TIMEOUT)
                         .build()
                         .map_err(|_| TelemetryError::Exporter { signal: "metrics", var })?;
-                    let provider = SdkMeterProvider::builder()
+                    let provider = meter_provider_builder()
                         .with_periodic_exporter(exporter)
                         .with_resource(resource.clone())
                         .build();

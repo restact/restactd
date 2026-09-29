@@ -131,7 +131,14 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 # `tracing-log`, which would restore the log-bridge precondition the
 # 2026-09-22 D1 amendment removed (plan F2).
 opentelemetry = { version = "0.33", optional = true }
-opentelemetry_sdk = { version = "0.33", optional = true }
+# `spec_unstable_metrics_views` (ADR-0100 D5, C.9): gates the SDK's own
+# `Stream::with_allowed_attribute_keys` — D5's route-label view needs it. A
+# pure Cargo-feature flag on an already-optional crate: it adds no new crate
+# to the dependency tree (`adr0100_c7a_supply_chain.rs` pin 9 asserts on
+# crate NAMES, not on feature flags, and is unaffected).
+opentelemetry_sdk = { version = "0.33", optional = true, features = [
+    "spec_unstable_metrics_views",
+] }
 opentelemetry-otlp = { version = "0.33", optional = true, default-features = false, features = [
     "http-json",
     "reqwest-blocking-client",

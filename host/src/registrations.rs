@@ -613,8 +613,11 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
     })
     .await;
     match res {
-        Ok(Ok(_)) => {}
+        Ok(Ok(_)) => {
+            crate::telemetry::facade::record_schedule_fired(crate::telemetry::facade::ScheduleOutcome::Ok);
+        }
         Ok(Err(e)) => {
+            crate::telemetry::facade::record_schedule_fired(crate::telemetry::facade::ScheduleOutcome::VerbError);
             // ADR-0100 ruling 9 (2026-09-24, P-1 / ruling 6 guest-error-text
             // residual): `rec.target` is the registrant's own route, and a
             // failing invocation's `e` can itself carry a guest-thrown raw
@@ -629,11 +632,14 @@ async fn fire(state: &Arc<AppState>, rec: &RegistrationRecord, input: Vec<u8>) {
                 rec.kind, rec.id, target
             );
         }
-        Err(e) => tracing::error!(
-            target: crate::telemetry::facade::TARGET_REGISTRATIONS,
-            "[{} {}] firing task failed: {e}",
-            rec.kind, rec.id
-        ),
+        Err(e) => {
+            crate::telemetry::facade::record_schedule_fired(crate::telemetry::facade::ScheduleOutcome::TaskFailed);
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                "[{} {}] firing task failed: {e}",
+                rec.kind, rec.id
+            );
+        }
     }
 }
 

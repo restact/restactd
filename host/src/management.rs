@@ -213,17 +213,26 @@ pub(crate) fn object_binding_gate(
     match &decision {
         GateDecision::Proceed | GateDecision::AutoCreate(_) => {
             crate::telemetry::facade::record_policy_allow(&span);
+            crate::telemetry::facade::record_policy_decision(true, None);
         }
         GateDecision::Reject { code: "object-binding", .. } => {
             crate::telemetry::facade::record_policy_deny(
                 &span,
                 crate::telemetry::facade::PolicyDenyReason::ObjectBinding,
             );
+            crate::telemetry::facade::record_policy_decision(
+                false,
+                Some(crate::telemetry::facade::PolicyDenyReason::ObjectBinding),
+            );
         }
         GateDecision::Reject { .. } => {
             crate::telemetry::facade::record_policy_deny(
                 &span,
                 crate::telemetry::facade::PolicyDenyReason::Policy,
+            );
+            crate::telemetry::facade::record_policy_decision(
+                false,
+                Some(crate::telemetry::facade::PolicyDenyReason::Policy),
             );
         }
     }
@@ -325,9 +334,22 @@ pub(crate) async fn upload_module(
             Err(resp) => return resp,
         };
         let deploy_span = crate::telemetry::facade::verb_deploy_span();
-        upload_module_inner(state, p, raw_query, body, principal)
+        // `restact.verb.lifecycle` (D5, §6-5): the route is the CALLER's own
+        // `p.verb` (an upload's deploy destination, not a resolved
+        // registry entry — there is nothing else to resolve against for a
+        // brand-new deploy), captured before the move into `_inner`.
+        let route_pattern = p.verb.clone();
+        let caller_kind = crate::telemetry::facade::caller_kind(&principal);
+        let resp = upload_module_inner(state, p, raw_query, body, principal)
             .instrument(deploy_span)
-            .await
+            .await;
+        crate::telemetry::facade::record_lifecycle(
+            crate::telemetry::facade::LifecycleOp::Upload,
+            resp.status().is_success(),
+            caller_kind,
+            &route_pattern,
+        );
+        resp
     }
     .instrument(auth_span)
     .await
@@ -772,7 +794,17 @@ pub(crate) fn property_op(
         crate::telemetry::facade::verb_property_span()
     };
     let _entered = span.enter();
-    property_op_inner(state, route, prop, method, principal, headers, body)
+    let lifecycle_op = crate::telemetry::facade::property_lifecycle_op(prop, method);
+    let resp = property_op_inner(state, route, prop, method, principal, headers, body);
+    if let Some(op) = lifecycle_op {
+        crate::telemetry::facade::record_lifecycle(
+            op,
+            resp.status().is_success(),
+            crate::telemetry::facade::caller_kind(principal),
+            route,
+        );
+    }
+    resp
 }
 
 fn property_op_inner(

@@ -11,14 +11,27 @@
 //! `restact.events.topic_class`, `restact.verb.lifecycle.op`,
 //! `restact.verb.lifecycle.outcome`, `restact.store.outcome`,
 //! `restact.schedule.outcome`, `restact.egress.status_class`,
-//! `restact.egress.direction`, `restact.llm.provider`,
+//! `restact.egress.direction`,
 //! `restact.llm.outcome`, `restact.llm.direction`,
 //! `restact.guest.log.reason`. `restact.isolation` (D4: resource-only) is
 //! admitted as a label on `restact.invoke.inflight` by §6-5.
 //!
-//! `restact.llm.calls, restact.llm.tokens | counter, counter | connector,
-//! provider, outcome; direction` is read as: both carry connector, provider
-//! and outcome; `tokens` alone adds direction.
+//! `restact.llm.calls, restact.llm.tokens | counter, counter | outcome;
+//! direction` is read as: both carry outcome; `tokens` alone adds direction.
+//!
+//! **RULED EDIT (C.9 implementer, orchestrator rulings):** `restact.connector`
+//! is struck from `restact.egress.calls`/`.duration`/`.bytes` and
+//! `restact.llm.calls`/`.tokens` — D4's never-list (a connector id is
+//! caller-mintable, unbounded cardinality) never permitted it on a metric;
+//! the pre-edit rows here predated that ruling. `restact.llm.provider` is
+//! ALSO struck (not merely left optional) — a residual named in the
+//! implementer's report: `llm.rs`'s `REGISTERED_PROVIDERS` IS a closed
+//! code-defined enum (so the ruling would have permitted keeping it as a
+//! label), but threading the validated provider value out through
+//! `dispatch`'s many early-return arms back to `complete()`'s metering call
+//! site is a nontrivial refactor this task did not do, so C.9 emits no
+//! `restact.llm.provider` key on any point; reinstating it (both the label
+//! and this row's key) is a follow-up, not a gap this pin hides.
 #![allow(dead_code)]
 
 /// One D5 row: instrument name, D5 type (`histogram`, `counter`, `updown`,
@@ -118,32 +131,32 @@ pub const D5: &[Row] = &[
     Row {
         name: "restact.egress.calls",
         d5_type: "counter",
-        keys: &["restact.connector", "restact.egress.outcome", "restact.egress.status_class"],
-        required: &["restact.connector", "restact.egress.outcome"],
+        keys: &["restact.egress.outcome", "restact.egress.status_class"],
+        required: &["restact.egress.outcome"],
     },
     Row {
         name: "restact.egress.duration",
         d5_type: "histogram",
-        keys: &["restact.connector", "restact.egress.outcome", "restact.egress.status_class"],
-        required: &["restact.connector", "restact.egress.outcome"],
+        keys: &["restact.egress.outcome", "restact.egress.status_class"],
+        required: &["restact.egress.outcome"],
     },
     Row {
         name: "restact.egress.bytes",
         d5_type: "counter",
-        keys: &["restact.connector", "restact.egress.direction"],
-        required: &["restact.connector", "restact.egress.direction"],
+        keys: &["restact.egress.direction"],
+        required: &["restact.egress.direction"],
     },
     Row {
         name: "restact.llm.calls",
         d5_type: "counter",
-        keys: &["restact.connector", "restact.llm.provider", "restact.llm.outcome"],
-        required: &["restact.connector", "restact.llm.outcome"],
+        keys: &["restact.llm.outcome"],
+        required: &["restact.llm.outcome"],
     },
     Row {
         name: "restact.llm.tokens",
         d5_type: "counter",
-        keys: &["restact.connector", "restact.llm.provider", "restact.llm.outcome", "restact.llm.direction"],
-        required: &["restact.connector", "restact.llm.direction"],
+        keys: &["restact.llm.outcome", "restact.llm.direction"],
+        required: &["restact.llm.direction"],
     },
     Row {
         name: "restact.auth.decisions",
@@ -192,4 +205,9 @@ pub const FORBIDDEN_KEYS: &[&str] = &[
     "restact.object.path",
     "server.address",
     "restact.agent.turn_id",
+    // RULED EDIT (C.9 implementer, orchestrator ruling): a connector id is
+    // caller-mintable (D4 never-list) — never a metric label, on ANY
+    // instrument, not only the egress refusal arm this key used to be
+    // checked on as a required PRESENT value.
+    "restact.connector",
 ];

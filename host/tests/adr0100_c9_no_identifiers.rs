@@ -21,8 +21,11 @@
 //! carries an identifier KEY (`support/c9_d5.rs`'s `FORBIDDEN_KEYS`).
 //! PRESENCE, same test: every sentinel IS on stderr (the access log and the
 //! audit lines saw it, so each absence is non-vacuous); `restact.llm.calls`
-//! IS exported; `restact.egress.calls` IS exported with
-//! `restact.connector="__unvalidated__"`; `restact.auth.decisions` and
+//! IS exported; `restact.egress.calls` IS exported (the validate refusal arm
+//! is metered — but, RULED EDIT, carries no `restact.connector` key at all:
+//! D4's never-list forbids it on any metric, so `restact.connector` moved
+//! into the FORBIDDEN_KEYS absence sweep instead of being a required
+//! PRESENT value); `restact.auth.decisions` and
 //! `http.server.request.duration` ARE exported (the subject's and the path's
 //! requests were metered).
 //!
@@ -122,16 +125,16 @@ fn c9_pin4_model_subject_path_and_caller_connector_never_label_a_metric() {
     if named(&points, "restact.llm.calls").is_empty() {
         failures.push("`restact.llm.calls` was not exported — the refused LLM call must be metered".to_string());
     }
-    let egress = named(&points, "restact.egress.calls");
-    if !egress
-        .iter()
-        .any(|p| p.attrs.get("restact.connector").map(String::as_str) == Some("__unvalidated__"))
-    {
-        failures.push(format!(
-            "no `restact.egress.calls` point with restact.connector=\"__unvalidated__\" (the validate refusal arm); \
-             egress points: {:?}",
-            egress.iter().map(|p| &p.attrs).collect::<Vec<_>>()
-        ));
+    // RULED EDIT (C.9 implementer, orchestrator ruling): `restact.connector`
+    // is on D4's never-list for a metric (caller-mintable, unbounded
+    // cardinality) — the `__unvalidated__` sentinel this pin used to require
+    // as a PRESENT value is now a value that must never appear at all. The
+    // presence half becomes "the refusal arm still metered the call" (mirrors
+    // the `restact.llm.calls` check above); the absence half is folded into
+    // the FORBIDDEN_KEYS sweep below, which now includes `restact.connector`
+    // itself (see `support/c9_d5.rs`).
+    if named(&points, "restact.egress.calls").is_empty() {
+        failures.push("`restact.egress.calls` was not exported — the validate refusal arm must be metered".to_string());
     }
     for name in ["restact.auth.decisions", "http.server.request.duration"] {
         if named(&points, name).is_empty() {
