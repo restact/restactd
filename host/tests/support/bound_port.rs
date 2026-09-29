@@ -3,20 +3,17 @@
 //! actually chose off the post-bind boot line on stdout — never a port this
 //! harness guessed itself.
 //!
-//! `support/c7a_host.rs`'s `free_port()`/`start_in` pattern (bind `:0`,
+//! `support/c7a_host.rs`'s OLD `free_port()`/`start_in` pattern (bind `:0`,
 //! read the port back, drop the listener, then hand THAT port to the child
-//! as an explicit `RESTACT_BIND=127.0.0.1:{port}`) exists only because
+//! as an explicit `RESTACT_BIND=127.0.0.1:{port}`) existed only because
 //! nothing on the child's stdout/stderr carried the RESOLVED address for an
 //! as-yet-unchosen port BEFORE ADR-0100 hardening ruling B landed — see that
-//! file's header comment, "The ONLY thing that would need a host change...".
-//! This helper is the other side of that gap: it hands the child a literal
-//! `:0` and trusts the boot line to report the real bound port — FIXED as
-//! of ruling B (`lib.rs`'s `println!("REST/ACT host (spike) on
-//! http://{bound_addr}")` prints `listener.local_addr()`, the address the
-//! OS actually bound, not the configured string), which is what makes this
-//! helper's `:0` shape possible at all; `c7a_host.rs`'s own reserve-and-drop
-//! shape predates that fix and is intentionally left alone here (out of
-//! scope for this file's job).
+//! file's header comment. This helper is the other side of that gap: it
+//! hands the child a literal `:0` and trusts the boot line to report the
+//! real bound port — possible since ruling B (`lib.rs`'s
+//! `println!("REST/ACT host (spike) on http://{bound_addr}")` prints
+//! `listener.local_addr()`, the address the OS actually bound, not the
+//! configured string).
 //!
 //! I-4 migration status (hardening fix round 1, 2026-09-28) of the 10
 //! reserve-and-drop harnesses named in that review: migrated to
@@ -31,9 +28,43 @@
 //! is expected to exit before ever binding, so there is no line to read) —
 //! `adr0100_b6_c34_mgmt_invoke_egress_llm.rs`'s `run_to_exit`,
 //! `adr0100_b6_c6_lib_boot.rs`'s `run_to_exit`,
-//! `adr0100_telemetry_boot.rs`'s `spawn_expect_fast_exit`. Left on
-//! [`free_port`] and NOT migrated: `support/c7a_host.rs` (out of scope for
-//! this file's job, per the header above).
+//! `adr0100_telemetry_boot.rs`'s `spawn_expect_fast_exit`.
+//!
+//! F-PORT, 2026-09-29 (ADR-0100 C.10): `support/c7a_host.rs`'s
+//! `HostProc::start_in` and `spawn_expect_exit` — then the last two
+//! reserve-and-drop callers in that file — are migrated too, `start_in` via
+//! THIS file's [`wait_for_bound_port`] (nesting this module via
+//! `#[path = "bound_port.rs"] mod bound_port;`), `spawn_expect_exit` via a
+//! bare literal `:0` with no boot-line wait (it expects the child to exit
+//! before ever binding, the same shape as the "NO boot-line wait" group
+//! above).
+//!
+//! **Review round 1 correction (review-C10.md N-1, 2026-09-29): the C.10
+//! commit's own "no reserve-and-drop harness remains" claim was false.**
+//! Migrated in this round, the same way (`RESTACT_BIND=127.0.0.1:0` + THIS
+//! file's [`wait_for_bound_port`], nesting this module):
+//! `adr0100_b6_c7a_secrets_bootstrap.rs`'s `HostProc::start`,
+//! `adr0100_b6_sec_log_hygiene.rs`'s `HostProc::start_at`,
+//! `adr0100_logbridge_credential_leak.rs`'s `HostProc::start`. Left alone,
+//! each file's own pre-bind `run_to_exit` (the child is expected to exit
+//! before ever binding, so a reserved-then-dropped port is harmless — the
+//! same "NO boot-line wait" shape as the group above, at
+//! `adr0100_b6_c7a_secrets_bootstrap.rs:434` and
+//! `adr0100_b6_sec_log_hygiene.rs:428`).
+//!
+//! **One reserve-and-drop harness remains, out of this program's scope:**
+//! `adr0106_builtin_site_env.rs:52`'s `HostProc::start` still binds `:0`,
+//! reads the port back, drops the listener, then hands that number to the
+//! child — it belongs to ADR-0106 (the built-in site's test plan step 9),
+//! not ADR-0100, and this program leaves it for that program's own owner to
+//! migrate. `free_port()` itself stays — every remaining caller across this
+//! suite uses it for a port that must be GUARANTEED closed (a
+//! misconfigured-endpoint target) or for a `RESTACT_WORKER` child's
+//! `RESTACT_BIND`, which a worker never binds —
+//! never to reserve a port for a process this harness itself binds and
+//! dials. One reserve-and-drop harness remains in this suite — see the
+//! ADR-0106 note above; every ADR-0100 harness this file's own history can
+//! see is now migrated or was never in the reserve-and-drop shape.
 #![allow(dead_code)]
 
 use std::io::Read;

@@ -334,6 +334,11 @@ use tracing_subscriber::registry::LookupSpan;
 #[cfg(not(feature = "otel"))]
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
+// ADR-0100 C.10 (C10-dec-1): `Layer::with_filter` is what attaches the
+// stderr `EnvFilter` to the stderr layer ONLY (`install_subscriber`'s otel
+// branch), instead of the whole registry — see that function's own comment.
+#[cfg(feature = "otel")]
+use tracing_subscriber::Layer;
 
 /// Stderr output format (`RESTACT_LOG_FORMAT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -851,10 +856,26 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
         // the SAME `export_filter()` D6 gives the trace layer above (applied
         // inside `otlp::log_layer` itself, alongside D6's guest exclusion).
         let log_layer = exporting.as_ref().and_then(otlp::Exporting::logger).map(otlp::log_layer);
+        // ADR-0100 C.10 (C10-dec-1): `filter` (RESTACT_LOG) is attached to
+        // the STDERR layer ONLY, via `.with_filter()`, never as a bare
+        // `.with(filter)` on the whole registry. `tracing_subscriber`'s
+        // per-layer filtering combines callsite interest as the UNION of
+        // every layer's own filter — a bare EnvFilter layer instead acts as
+        // a GLOBAL gate whose decision the whole subscriber shares, which is
+        // exactly what R2-1 (C.7b review round 2) proved live: under
+        // `RESTACT_LOG=warn`, the INFO `http.server`/`restact.auth` request
+        // spans were never CREATED at all, so `trace_layer`'s own
+        // `export_filter()` (which would have admitted them by target) never
+        // got a chance to see them, and a WARN/ERROR log record on some
+        // other admitted target exported with no trace id, no span id and
+        // none of D4's span-context attributes — raising stderr verbosity
+        // must never narrow what leaves the box, and lowering it must never
+        // widen it either. With every layer per-layer-filtered, `trace_layer`
+        // and `log_layer` see spans/events on `export_filter()`'s OWN fixed
+        // INFO ceiling, wholly independent of whatever `RESTACT_LOG` says.
         let dispatch = tracing::Dispatch::new(
             tracing_subscriber::registry()
-                .with(filter)
-                .with(layer)
+                .with(layer.with_filter(filter))
                 .with(trace_layer)
                 .with(log_layer),
         );
@@ -896,7 +917,7 @@ const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
 /// (3.1.4, `service.rs:1535`)
 /// emits `tracing::debug!(%id, ?request, …)` on target `rmcp::service`,
 /// carrying a tool call's raw arguments — under the OLD `install_capture()`
-/// `LevelFilter::INFO` floor (reverted by this same change) that line would
+/// `LevelFilter::INFO` floor (reverted by an earlier change) that line would
 /// have been silently absent from every capture at the default level, but a
 /// host run with `RESTACT_LOG=debug` would have hung it straight off stage
 /// C's future exporter. This filter closes that gap at the SOURCE (the
@@ -907,6 +928,23 @@ const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
 /// third-party target showing up in a captured test means this allowlist —
 /// not a test assertion — is stale. The `allow(dead_code)` applies only to
 /// a non-test build WITHOUT `otel`, which has no caller.
+///
+/// **ADR-0100 C.10 (C10-dec-1): this TARGET allowlist is deliberately kept
+/// level-agnostic — the fixed `INFO` export ceiling is NOT folded in here.
+/// It is a bare `tracing_subscriber::filter::LevelFilter::INFO`, composed
+/// with THIS function via `.and(...)` as a SEPARATE combinator, only at the
+/// two export layer call sites (`otlp::trace_layer`/`otlp::log_layer`) —
+/// there is no separate named `export_level_ceiling` function; the ceiling
+/// is that inline `LevelFilter::INFO` at each call site.** Reusing this
+/// exact function is also what `spans_tests.rs`'s `install_capture()` does
+/// to exercise facade SHAPE (span tree, event fields) in-process, with no
+/// export layer and no `RESTACT_LOG` interaction at all — deliberately
+/// reusing a level floor here (as the `install_capture()` doc comment above
+/// already explains for its OWN historical `LevelFilter::INFO` reversion)
+/// would silently change what that harness can see, for a reason that has
+/// nothing to do with export. See `otlp::trace_layer`/`otlp::log_layer`'s
+/// own doc comments for the R2-1 mechanism this splits away from the target
+/// check.
 #[cfg_attr(not(any(test, feature = "otel")), allow(dead_code))]
 pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
     tracing_subscriber::filter::FilterFn::new(|meta: &tracing::Metadata<'_>| {
@@ -931,6 +969,34 @@ pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
         target == FACADE_TARGET || target.starts_with(facade::EXPORT_TARGET_PREFIX)
     })
 }
+
+// ADR-0100 C.10 (C10-dec-1) — the export layers' FIXED `INFO` level
+// ceiling, wholly independent of `RESTACT_LOG` in EITHER direction. R2-1
+// (C.7b review round 2) proved that a bare `RESTACT_LOG=warn` `EnvFilter`
+// layer, mixed into the same registry as the export layers' own per-layer
+// `Filtered` layers, acted as a GLOBAL gate on `tracing`'s callsite-interest
+// cache — it silently suppressed the INFO request spans `export_filter()`
+// would otherwise have admitted, so raising stderr verbosity narrowed
+// export too. `install_subscriber` now attaches `RESTACT_LOG` to the
+// stderr layer ONLY via `.with_filter()`, so every layer in the registry is
+// per-layer-filtered and callsite interest is the UNION of all of them —
+// this combinator is what then keeps export's OWN verbosity fixed, in
+// EITHER direction: a target `export_filter()` admits still exports at
+// `RESTACT_LOG=warn` (unaffected by stderr's own narrower filter), and a
+// DEBUG-level event on an admitted target still does NOT export at
+// `RESTACT_LOG=debug` (stderr shows it; export does not) — an operator
+// raising verbosity for their own terminal must never also widen what
+// leaves the box. A span is unaffected in practice: every facade span is
+// minted at `info_span!`, so this ceiling changes nothing for a span; it
+// matters only for a raw `restact.<area>` event, some of which (e.g.
+// `restact.sse`'s subscribe marker) are DEBUG in production. Applied ONLY
+// at the two export layer call sites (`trace_layer`/`log_layer`, below,
+// via [`tracing_subscriber::filter::LevelFilter::INFO`], which itself
+// implements [`tracing_subscriber::layer::Filter`]) — never folded into
+// `export_filter()` itself, which `install_capture()` (`spans_tests.rs`)
+// also uses for a purpose (facade shape) this level ceiling has nothing to
+// do with. (No standalone helper function: `LevelFilter::INFO` is a plain
+// value, not something that needs constructing per call site.)
 
 /// ADR-0100 stage C (C.7a): the OTLP exporter body — trace and meter
 /// providers, the trace layer, the boot refusals, the JSON `trace_id` source
@@ -2768,7 +2834,14 @@ mod otlp {
             .with_error_events_to_exceptions(false)
             .with_error_records_to_exceptions(false)
             .with_error_events_to_status(false)
-            .with_filter(export_filter().and(spans_only))
+            // ADR-0100 C.10 (C10-dec-1): the fixed INFO ceiling, wholly
+            // independent of `RESTACT_LOG` — see `export_filter`'s doc
+            // comment for why this is a SEPARATE combinator rather than a
+            // level check inside `export_filter` itself. A no-op today
+            // (every facade span is `info_span!`), kept for the same
+            // "fixed, not `RESTACT_LOG`-derived" verbosity ceiling D3(iv)/D4
+            // give the log layer below.
+            .with_filter(export_filter().and(spans_only).and(tracing_subscriber::filter::LevelFilter::INFO))
     }
 
     /// Plan F4: a programmatic endpoint is used verbatim by the SDK, so the
@@ -3070,11 +3143,14 @@ mod otlp {
     /// D3's `export=` term: a bounded, non-fatal `force_flush` right after
     /// the providers are built. Honest limit: it runs BEFORE the trace layer
     /// is installed, so the span queue is ALWAYS empty and the batch
-    /// processor exports nothing — in C.7a `export=` is therefore always
-    /// `ok` and says nothing about whether the collector is reachable;
-    /// `failed(…)` is effectively unreachable until a real reachability
-    /// probe (D3's test (iv), C.10). `<class>` is a closed enum, never an
-    /// error string: `timeout` or `error`.
+    /// processor exports nothing — `export=` is therefore always `ok` and
+    /// says nothing about whether the collector is reachable; `failed(…)`
+    /// is UNREACHABLE from this call site (M-1, ADR-0100 C.10, 2026-09-29):
+    /// D3(iv)'s misconfigured-endpoint control proved this live against a
+    /// closed port, and this ADR's C.10 ruling explicitly declined to add a
+    /// reachability probe to make `failed(…)` reachable here — see D3(iv)'s
+    /// own amendment for the operator-visible consequence. `<class>` is a
+    /// closed enum, never an error string: `timeout` or `error`.
     fn boot_flush(provider: Option<&SdkTracerProvider>) -> &'static str {
         let Some(p) = provider.cloned() else {
             return "ok";
@@ -3412,12 +3488,18 @@ mod otlp {
     /// Builds the log appender layer, with D6's SAME `export_filter()`
     /// applied per-layer (the guest exclusion and the restact-only
     /// allowlist) — the mechanism [`super::export_filter`]'s own doc comment
-    /// describes, reused rather than a second allowlist invented here.
+    /// describes, reused rather than a second allowlist invented here — PLUS
+    /// ADR-0100 C.10 (C10-dec-1)'s fixed INFO level ceiling, a SEPARATE
+    /// combinator (never folded into `export_filter()` itself, which
+    /// `spans_tests.rs`'s `install_capture()` also uses for an unrelated,
+    /// level-agnostic purpose): this is what keeps a DEBUG-level admitted
+    /// event (e.g. `restact.sse`'s subscribe marker) off the log signal even
+    /// under an explicit `RESTACT_LOG=debug`.
     pub(super) fn log_layer<S>(logger: SdkLogger) -> impl Layer<S>
     where
         S: Subscriber + for<'lt> LookupSpan<'lt>,
     {
-        LogAppenderLayer { logger }.with_filter(export_filter())
+        LogAppenderLayer { logger }.with_filter(export_filter().and(tracing_subscriber::filter::LevelFilter::INFO))
     }
 }
 

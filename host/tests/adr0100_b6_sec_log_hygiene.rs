@@ -143,7 +143,7 @@ const WAIT: Duration = Duration::from_secs(30);
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
-use bound_port::free_port;
+use bound_port::{free_port, wait_for_bound_port};
 
 fn strip_env(cmd: &mut Command) {
     for k in [
@@ -246,10 +246,16 @@ impl HostProc {
         h
     }
 
+    /// F-PORT (ADR-0100 C.10, review-C10.md N-1): hands the child a literal
+    /// `RESTACT_BIND=127.0.0.1:0` -- no port is reserved-and-dropped by this
+    /// harness -- and reads the REAL port the OS chose off the child's own
+    /// post-bind boot line (`bound_port::wait_for_bound_port`), the same
+    /// mechanism `support/c7a_host.rs::start_in` uses. `free_port()` itself
+    /// stays imported, for the deliberately-closed-port controls elsewhere
+    /// in this file.
     fn start_at(data_dir: &Path, extra_env: &[(&str, &str)]) -> Self {
-        let port = free_port();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-host"));
-        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -261,6 +267,7 @@ impl HostProc {
         let mut child = cmd.spawn().expect("spawn restact-host");
         let err = spawn_reader(child.stderr.take().expect("piped stderr"));
         let out = spawn_reader(child.stdout.take().expect("piped stdout"));
+        let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(45));
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {

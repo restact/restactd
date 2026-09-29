@@ -1,6 +1,6 @@
 # ADR-0100 — Observability for the reference host: `tracing` in, OTLP out (span tree, metrics budget, guest-log limiter, access-log scope)
 
-- Status: proposed
+- Status: accepted (2026-09-29, C.10 close-out — stages C.7a through C.10 all merged and gated)
 - Date: 2026-09-22
 - Feature token: **none, by design.** A discovery token advertises something a client can *use* —
   a route, a media type, a function, a field. This record adds none: no route (there is
@@ -223,12 +223,17 @@ binary at `src/main.rs:191,328,389`, with `run()` at `:393` — so a subscriber 
 initializes before its own boot path also initializes in the re-exec'd worker, whose entry is the
 same `main`.
 
-`init` builds a layered subscriber: (1) `EnvFilter` from `RESTACT_LOG`, default
+`init` builds a layered subscriber, every layer carrying its OWN `.with_filter(...)`, never a bare
+`.with(...)` mixed into the registry (a bare `Layer` acts as a GLOBAL gate on `tracing`'s
+callsite-interest cache, ahead of every per-layer filter — **amended 2026-09-29, C.10 (C10-dec-1)**,
+below): (1) the stderr layer of D3, filtered by an `EnvFilter` built from `RESTACT_LOG`, default
 `warn,restact_host=info,restact.=info` (D3's 2026-09-22 B.6 step 0 amendment — narrowed from a
 bare `info` the moment the subscriber existed made that bare default itself a byte-identity
-regression); (2) the
-stderr layer of D3; (3) when and only when D2 admits it, the OTLP trace layer, a metrics reader
-carrying D5's views, and a log appender carrying D6's hard-coded target filter. No `unwrap`/`expect`
+regression); (2) when and only when D2 admits it, the OTLP trace layer and a log appender carrying
+D6's hard-coded target filter, EACH additionally filtered by `export_filter()`'s crate-owned-target
+allowlist composed with a fixed `LevelFilter::INFO` ceiling — independent of `RESTACT_LOG` entirely
+(C10-dec-1); and a metrics reader carrying D5's views (metrics use the OTel API directly, outside
+`tracing`'s filter chain, and are unaffected by either filter). No `unwrap`/`expect`
 in `init`; a failure surfaces as a `fatal:` stderr line and a refused boot, matching the secrets
 backend precedent (`host/src/secrets.rs:439,443,451,459,472`). The `TelemetryGuard` flushes and
 shuts the providers down **off** the runtime's main task (a shutdown on the runtime thread can
@@ -288,6 +293,31 @@ opens a socket to a collector is a leg that can hang): the export path is exerci
 in-repo stub receiver, not a real backend, so "it exports correctly to product X" is never a claim
 this repo's CI makes.
 
+**Amendment (2026-09-25, C.7a review M-2/I-1) — two boot refusals, checked in this same presence
+check, before any exporter is built.** Each applies **only when an exporter would be built** (an
+endpoint set, `OTEL_SDK_DISABLED` not `true`, not a `RESTACT_WORKER` child) — never on a build that
+would export nothing anyway — and each exits non-zero with a `fatal:` line that names the variable
+and **never** its value:
+1. **The headers refusal.** `OTEL_EXPORTER_OTLP_HEADERS`, or any of its three per-signal spellings
+   (`…_TRACES_HEADERS`, `…_METRICS_HEADERS`, `…_LOGS_HEADERS`), is set. This host reads none of
+   them (stated in this ADR's own metadata above) precisely so a backend credential can never ride
+   on every export request — refusing to boot with one set, rather than silently ignoring it, is
+   what keeps "never reads it" from silently degrading into "never reads it, but boots anyway while
+   the operator believes it configured a credential".
+2. **The endpoint-shape refusal.** Any endpoint variable — the base URL or a per-signal one —
+   carries URL userinfo (`http://user:password@…`), or a query string or fragment (`?…`/`#…`). An
+   OTLP endpoint is a plain URL; a query string is exactly where an operator would be tempted to
+   put a token, and a fragment is client-side-only syntax that has no defined server meaning to
+   misplace one into either way. Without this refusal, a userinfo or query-string credential would
+   reach the boot line verbatim (redacted only for userinfo, by `redact_url`, D3) and the SDK's own
+   `internal-logs` network-error diagnostics.
+
+Both are pinned in `adr0100_c7a_endpoint_guards.rs` (the headers refusal at
+`c7a_pin3_headers_with_endpoint_refuse_boot_naming_the_variable`, :190; the userinfo refusal at
+`c7a_pin4_endpoint_userinfo_is_refused_without_echo`, :278) — `adr0100_c7a_boot_line_and_query.rs`
+holds only the query-string/fragment half of the endpoint-shape refusal — with a same-shaped
+control (the identical endpoint minus the offending part boots normally).
+
 ### D3 — Stderr stays byte-identical: a hand-written `FormatEvent`, an opt-in JSON format, one `telemetry:` boot line
 
 **Mechanism.** The default stderr layer is a **hand-written `FormatEvent`** that visits the
@@ -334,7 +364,7 @@ telemetry: off (no OTEL_EXPORTER_OTLP_ENDPOINT)
 telemetry: off (OTEL_SDK_DISABLED)
 telemetry: off (otel feature not compiled)
 telemetry: otlp http://otel-collector:4318 traces,metrics,logs sampler=1.0 enduser=raw export=ok
-telemetry: otlp http://otel-collector:4318 traces,metrics,logs sampler=1.0 enduser=raw export=failed(connect)
+telemetry: otlp http://otel-collector:4318 traces,metrics,logs sampler=1.0 enduser=raw export=failed(error)
 ```
 
 **Amendment (2026-09-22, B.4).** `telemetry: off (otel feature not compiled)` is a stage-B cell,
@@ -385,6 +415,40 @@ been byte-identical for this class too); either way, the default stderr is **not
 to pre-B.4 for third-party WARN/ERROR — only for INFO-and-below events from anything that is not
 this crate's own instrumentation.
 
+**Amendment (2026-09-29, C.10 — C10-dec-1): OTLP export is decoupled from `RESTACT_LOG`.**
+Before this amendment, `install_subscriber`'s otel branch added `RESTACT_LOG`'s `EnvFilter` as a
+BARE `.with(filter)` layer alongside the stderr layer, ahead of the trace and log export layers in
+the same `Registry` — a bare `Layer` mixed into an otherwise per-layer-filtered registry acts as a
+GLOBAL gate on `tracing`'s callsite-interest cache, not a filter scoped to the layer it was written
+next to. **R2-1** (the C.7b review round 2) proved this live: under `RESTACT_LOG=warn`, the INFO
+`http.server`/`restact.auth` request spans were never *created* at all, so the trace layer's own
+`export_filter()` never got a chance to admit them, and every allowlisted log record lost its trace
+id along with them. Raising or lowering stderr's own verbosity was silently changing what left the
+box — exactly the coupling this ADR's D2/D6 design never intended.
+
+**The fix.** `RESTACT_LOG`'s `EnvFilter` now filters the stderr layer ONLY, via
+`layer.with_filter(filter)` (`telemetry.rs:878`) — every layer in the registry is now
+per-layer-filtered, so callsite interest is the union of all filters, and no layer's admission
+depends on another layer's filter. In its place, the OTLP trace layer and the log appender layer
+each carry their OWN fixed ceiling, wholly independent of `RESTACT_LOG`: `export_filter()`'s
+crate-owned-target allowlist (D6) composed with a fixed `tracing_subscriber::filter::LevelFilter::INFO`,
+applied as a SEPARATE combinator at each export layer's own construction site
+(`trace_layer`, `telemetry.rs:2841`; `log_layer`, `telemetry.rs:3496`) — never folded into
+`export_filter()` itself, because `spans_tests.rs`'s `install_capture()` reuses `export_filter()`
+for level-agnostic facade-shape testing with no export layer at all.
+
+**The operator consequence.** `RESTACT_LOG=off` or `RESTACT_LOG=warn` no longer narrows what
+exports: a normal request still exports its full INFO span set and the allowlisted log records
+still carry trace ids, regardless of stderr's own verbosity. The converse also holds and is
+equally load-bearing: raising stderr verbosity (`RESTACT_LOG=debug` or `trace`) never widens
+export past the fixed INFO ceiling — a DEBUG-level event on a crate-owned target becomes visible on
+stderr but is never exported. One casualty of the fixed ceiling: `restact.sse`'s only event (the
+subscribe marker) is DEBUG-level (`lib.rs:2978`), so it is on the body allowlist but can never
+export at any `RESTACT_LOG` setting — it is a dead allowlist entry under this ceiling (see the
+residuals list and `docs/configuration.md`). Guest `host.log` targets stay excluded from export in
+both directions, unchanged from D6 (the D6 carry) — they were never admitted by `export_filter()`
+in the first place, so decoupling the ceiling from `RESTACT_LOG` does not touch them.
+
 **What a test pins.** (i) **Process-level** stderr snapshot tests for every pinned grammar, before
 and after conversion — a new harness, because the existing audit tests assert the formatter's
 *return value* and not stderr at all (`host/src/egress.rs:5710` asserts
@@ -392,8 +456,24 @@ and after conversion — a new harness, because the existing audit tests assert 
 for character, including "the worker prints no line"; (iii) `RESTACT_LOG_FORMAT=json` yields one
 parseable object per line carrying `trace_id` when a span is active; (iv) the misconfigured-endpoint
 control: endpoint at a closed port, host boots, `/healthz` (`host/src/site.rs:28`) and `/readyz`
-(`host/src/lib.rs:1379`) stay 200, no request exceeds its bound, the line says
-`export=failed(...)` — and breaking the flush check must redden that test.
+(`host/src/lib.rs:1379`) stay 200, no request exceeds its bound, and SIGTERM exits within the
+bounded shutdown flush (the C.7a 2s bound, plus slack) —
+**amended 2026-09-29 (ADR-0100 C.10, M-1):** the line does NOT say `export=failed(...)` for this
+control. The post-init `force_flush()` (this section's own mechanism paragraph) has nothing queued
+at boot — no span or log record has been created yet — so it returns trivially successful whatever
+the endpoint's reachability, and the boot line reads `export=ok` for a closed-port endpoint exactly
+as it does for a reachable one. `export=failed(...)` therefore never fires from the D3(iv) control
+as originally specified; it would require SOMETHING queued before the post-init flush runs, which
+phase 1's boot sequence never does. `adr0100_c10_misconfigured_endpoint.rs` pins the corrected
+liveness/health/bound clauses above, plus this `export=ok` fact, instead of a reachability probe
+this ADR's C.10 ruling declines to add. That test's own shutdown assertion is NOT the coverage for
+the shutdown bound: its endpoint is a closed port, and a closed port refuses the connection
+instantly (ECONNREFUSED), so nothing is ever queued for the bounded flush to wait on and shutdown
+finishes fast **regardless** of the bound's value — the control is inherently insensitive to it.
+The bound is pinned by `adr0100_c7a_shutdown.rs::c7a_pin7b_hung_collector_exit_is_bounded`, whose
+hung-collector endpoint (accepts a connection, never answers) is the shape that actually blocks on
+the bound; breaking the bound (removing/inflating `telemetry.rs`'s `SHUTDOWN_BOUND`) reddens
+`c7a_pin7b`, not `adr0100_c10_misconfigured_endpoint.rs` (verified live: state-C10.md §Mutations).
 
 **Residuals.** (a) The snapshot harness spawns a process, so it is slower and load-sensitive, and
 belongs in a serial lane. (b) **The default `RESTACT_LOG` (`warn,restact_host=info,restact.=info`,
@@ -900,6 +980,30 @@ printed at all — the same "silent to the operator" residual this ADR already a
 worker child (fix round 3, Minor B6: the prior wording here claimed the remainder is printed "at
 its next invocation, whenever that is", which is self-contradictory — if there is no further
 traffic ever, there is no next invocation to print it at).
+
+**Amendment (2026-09-24, C.7b ruling 9, P-2 option A) — the log signal: no field copying, a closed
+body allowlist.** D6 decided the guest log's own exclusion; this amendment is the log SIGNAL's
+general shape, for every host-owned target `export_filter()` admits. The appender is
+**hand-written** (`telemetry.rs`'s `LogAppenderLayer`), never `opentelemetry-appender-tracing` —
+that crate's bridge copies every event field and the message body verbatim, with no removal knob,
+which is incompatible with "telemetry is never the system of record" the moment an event carries a
+caller-chosen string. The appender instead: sets the OTLP scope name from the event's `target`
+(`SdkLogRecord::set_target`), records severity, timestamp and the trace/span ids of the enclosing
+span, and reads up to three raw attributes — `http.route`, `restact.verb.route`, `enduser.id` — from
+the nearest ancestor span, **never from the event's own fields**, so a field literally named `error`,
+a `%e`/`?e` Display, or any other event-carried field never reaches export. **The body is set if and
+only if the event's target is an EXACT entry of a closed allowlist, `facade::EXPORT_BODY_TARGETS`**
+(currently `restact.sse` and `restact.lifecycle` — targets audited to carry no request-supplied path
+or caller-chosen text) — default-deny, `==` only, never `starts_with`, so a target one character off
+the allowlisted spelling (or a sub-target of it) gets no body. Every other admitted record —
+including `restact.access`, `restact.telemetry`'s guest-log drop marker, and `restact.egress`/
+`restact.llm` audit lines — exports **bodiless**: presence, severity, target and span-context only,
+never the message text. `docs/configuration.md`'s `### Observability` section carries the current
+allowlist and the three-attribute list verbatim; this amendment is the ADR-level record of the
+mechanism as built. **`restact.sse` is on this body allowlist, but its events are DEBUG-level and
+are not exported under C10-dec-1's fixed `INFO` export ceiling** (below) — the allowlist entry is
+correct as written and is not itself in error, but under the current ceiling it never fires; see
+the C.10 residual entry below.
 
 ### D7 — Propagation crosses trusted hops only, carries `traceparent` only, and never leaves the perimeter
 
@@ -1479,8 +1583,10 @@ in builds which opted in. Recorded so it is not re-proposed without the reqwest-
 
 **What a test pins.** `--features otel` builds and exports to the stub receiver over `http/json`;
 the same build's dependency tree contains no `native-tls` and no `openssl-sys`; `cargo deny check`
-passes with and without the feature; a stub receiver at a closed port produces
-`export=failed(...)` on the boot line and no request-path stall (D3's control).
+passes with and without the feature; an endpoint at a closed port boots healthy, no request exceeds
+its bound, and SIGTERM exits within the bounded shutdown flush — **corrected 2026-09-29 (C.10,
+M-1):** the boot line still reads `export=ok` for a closed-port endpoint (see D3(iv)'s own amendment
+above for why), never `export=failed(...)`.
 
 **Residuals.** 0.x lockstep versioning across five OTel crates is the standing maintenance cost,
 contained but not removed by the one-module rule. And the exporter's dependency subtree is large
@@ -1531,6 +1637,73 @@ Collected from the decisions, in the order an operator meets them.
   residual b) — either because it lands below `info` (e.g. an explicit `RESTACT_LOG=info` narrows
   further to `RESTACT_LOG=debug`-only sites), or, since the B.6 step 0 default narrowing, because
   its target skips conversion rule 3 (`restact.<area>` / `restact_host::`-module-path).
+
+**C.10 close-out — every implementation residual from C.8/C.9 onward, consolidated in one list, each
+with its consequence stated:**
+
+- **C.8, the per-span deep clone (graft-at-export).** `GraftProcessor::on_start` calls
+  `span.exported_data()` — a full clone of the span's data — on **every** span start on an
+  exporting host, just to read its `name` and `parent_span_id` and decide whether it is a candidate
+  root (`telemetry.rs:2611-2617`); this is not scoped to buffered candidate roots or paid only while
+  a decision is pending — it runs on every single span, including ones that are never candidates
+  at all; consequence: one full-clone allocation-and-copy on every span start in the process, on
+  any host that exports.
+- **C.8, the global tombstone mutex.** The bounded FIFO mapping a late span/log record's local id to
+  its resolved remote id is one process-wide `Mutex`; consequence: every async-continuation link and
+  every graft resolution serializes through it, a single contention point under high concurrent
+  fan-out.
+- **C.8, the test-only drop counter.** The per-root/global/concurrent-root overflow counts are
+  incremented and readable only under `#[cfg(test)]`; consequence: an operator has no production
+  signal for how often grafting silently degrades to a link — only a test can see the rate.
+- **C.8, a request with no inbound `traceparent` still buffers for its whole life.** Every root, not
+  only ones carrying inbound context, sits in the graft buffer until it ends, because the decision of
+  whether it COULD have been a graft target is not known until then; consequence: the per-root/global
+  budgets (D8 amendment) are sized against every request, not only grafted ones.
+- **C.8, no stderr join between a `202` kickoff and its background continuation.** The correlation
+  line fires at auth time (D8 amendment) but nothing on stderr later ties the kickoff's own request
+  line to the continuation's; consequence: an operator reconstructing a kickoff's full story needs the
+  exported trace (the link), not stderr alone.
+- **C.8, a drain can exceed the SDK's own 2,048-slot batch queue.** A single request minting a large
+  worth of spans in one go can enqueue more than the batch processor's fixed capacity; consequence:
+  "flushed, never dropped" (the graft mechanism's own guarantee) holds only up to that processor-side
+  capacity, not beyond it — the SDK itself drops what does not fit.
+- **C.8, a second mutex lock on every `on_end`.** `GraftProcessor::on_end` locks the `aged_span_flush`
+  mutex on every span end to check for sweep-queued work, even when that queue is empty; consequence:
+  one avoidable lock/unlock pair on the common (non-sweep) path, in exchange for not missing a
+  sweep-queued flush.
+- **C.9, one `Mutex<HashMap>` per instrument KIND, process-wide.** `telemetry.rs:64-88` holds one
+  lock per instrument *kind* (e.g. one lock shared by every histogram in the host), taken across
+  every `.add`/`.record` call for that kind, not one lock per individual instrument; consequence:
+  every histogram in the process (and, separately, every counter) contends on the same lock, so
+  contention is per-*kind*, not per-instrument and not eliminated — three lock sites (one per kind
+  across the three views) instead of a lock-free counter.
+- **C.9, `otel`-off builds still pay the label `String` allocations.** The route/verb-kind label
+  computation that feeds the three instruments runs (and allocates) even when the `otel` feature is
+  compiled out and nothing consumes the result; consequence: a small, unconditional allocation cost on
+  every invocation on a non-`otel` build, traded for one code path instead of two.
+- **C.9, `provider` was OMITTED (not struck) from `restact.llm.calls`/`restact.llm.tokens`'s
+  labels** — `provider` is a closed code enum (`REGISTERED_PROVIDERS`, `llm.rs:152`) validated
+  before any record exists (`llm.rs:878`), so labeling by it is permitted, but threading the
+  validated value from `dispatch` to `complete()`'s metering call was not done this task (D5's own
+  row, above, states this correctly); consequence: a metrics consumer cannot break down
+  `restact.llm.calls`/`.tokens` by provider today, only by outcome/direction — `restact.invoke.*`
+  never had a provider label to begin with and is unaffected.
+- **Process isolation's worker-side metrics.** Under `RESTACT_ISOLATION=process` the child builds no
+  meter provider (D9, extended to metrics the same as traces): no `restact.invoke.duration`/`.fuel`
+  instrument records a per-invocation-in-a-worker sample from inside the child; consequence: the
+  parent's own record of the invocation (duration/outcome from `WireResponse`) is the only telemetry
+  for a worker-executed invocation — the same boundary D9 already states for traces, extended here
+  to say it applies to metrics too.
+- **C.10, `restact.sse` is a dead body-allowlist entry under the fixed `INFO` ceiling.** D3's body
+  allowlist (`EXPORT_BODY_TARGETS`) admits `restact.sse` and `restact.lifecycle` as targets whose
+  messages carry a body when exported, but `restact.sse`'s only event (the subscribe marker,
+  `lib.rs:2978`) is DEBUG-level, below C10-dec-1's fixed `INFO` export ceiling; consequence:
+  `restact.sse` can never actually export at any `RESTACT_LOG` setting — raising its own level was
+  deliberately declined (C10-dec-1 above: doing so would change default stderr output) rather than
+  fixed, so the allowlist entry is correct but presently inert.
+
+`restact.llm.provider` is filed as its own follow-up row in [`DEFERRED.md`](../../DEFERRED.md)'s new
+"Observability (ADR-0100)" section, not merely named here.
 
 ## Alternatives considered
 
@@ -1664,10 +1837,13 @@ worth landing even if every OpenTelemetry decision here is declined.
 
 ## Open questions for the upstream maintainer
 
-1. **The view's `cardinality_limit` number.** 500 is proposed and reasoned (D5), not measured. If
-   you would rather the view exist only as an `attribute_keys` allowlist at the SDK's 2000 default,
-   that is a one-line change — and it removes the "cheaper legibility attack" cost at the price of a
-   view that cannot be tested cheaply.
+1. ~~**The view's `cardinality_limit` number.**~~ **ANSWERED at C.9 (2026-09-28): kept at 500.** The
+   SDK `View` ships with `attribute_keys` **and** `cardinality_limit(500)` on exactly the three named
+   instruments (`restact.invoke.duration`, `restact.invoke.fuel`, `restact.verb.lifecycle`) and no
+   others — `meter_provider_builder()`, `host/src/telemetry.rs` — proved by attack in
+   `adr0100_c9_view.rs` (a `limit + 1`-values probe overflows at exactly the configured number,
+   never the SDK's own 2000 default). Left open only if a maintainer wants to trade the "cheaper
+   legibility attack" cost this buys back for a view that needs no cardinality-specific test.
 2. **One crypto provider for the workspace** (D12). Should `mcp/` and this channel converge on
    `rustls-no-provider` plus an explicit `CryptoProvider::install_default()` with ring, at the time
    TLS is enabled here? This ADR records the question rather than settling it, because the answer
@@ -1703,12 +1879,19 @@ A new section, placed after the existing table that ends with `RESTACT_ACCESS_LO
 > | `RESTACT_ACCESS_LOG` | *(off)* | Set `1`/`true` to log access to stderr (method, path, subject, status; never object values; [ADR-0028](../spec/decisions/0028-object-collection-listing.md)). **What it covers**, precisely: the object data plane (`GET`/`PUT`/`DELETE` and accessor dispatch), the `GET /v1` collection listing, SSE subscribe (logged with the synthetic method `GET-SSE`), registration create (`POST /v1/{noun}`) and delete, and the sub-token mint (logged at `/tokens/sub`, without the `/v1` prefix the other lines carry). `path` and `subject` are escaped — every ASCII control byte (tab included), the space, and the backslash become a `\xNN` escape — so one event is exactly one line and each field is exactly one token: a value contains none of those bytes, so a parser may split the line on single ASCII spaces and read each field at its first occurrence and get the right answer. `path` is the once-decoded matched route parameter and never the raw URI, which is why the line carries no query string. Verb invocations are **not** logged unless `RESTACT_ACCESS_LOG_INVOCATIONS` is also set ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md) D10). |
 > | `RESTACT_ACCESS_LOG_INVOCATIONS` | *(off)* | With `RESTACT_ACCESS_LOG` on, extends the same `access …` line to verb invocations (one line per invocation, same grammar, `path` including the `:verb` suffix). Inert unless `RESTACT_ACCESS_LOG` is set. This is the unsampled per-route record of last resort: metric route labels fold into an overflow series past their cardinality limit, and this line does not. |
 
-**Historical note (2026-09-22, B.6 step 0 fix round).** This appendix records the wording lifted
-into `docs/configuration.md` at ADR acceptance; `docs/configuration.md`'s own copy has since been
-corrected in place (D3's B.6 step 0 default-filter amendment above) and is authoritative for
-current wording — this appendix is the original proposal text, not a live mirror. The `RESTACT_LOG`
-row's `Default` cell below is updated to the CURRENT default only, so this ADR does not contradict
-itself a few hundred lines apart; its `Effect` prose is left as originally proposed.
+**Historical note (2026-09-22, B.6 step 0 fix round; extended 2026-09-29, C.10).** This appendix
+records the wording lifted into `docs/configuration.md` at ADR acceptance; `docs/configuration.md`'s
+own copy has since been corrected in place (D3's B.6 step 0 default-filter amendment above, and
+C10-dec-1's "`RESTACT_LOG` does NOT gate export" amendment) and is authoritative for current
+wording — this appendix is the original proposal text, not a live mirror. The `RESTACT_LOG` row's
+`Default` cell below is updated to the CURRENT default only, so this ADR does not contradict itself
+a few hundred lines apart; its `Effect` prose is left as originally proposed. **Two more corrections
+current wording carries that this appendix's proposal text does not:** (1) A.2's prose below still
+describes the pre-C.10 coupling (`RESTACT_LOG` narrowing export under `warn`) — read C10-dec-1
+(D3's amendment above) for the current, decoupled behaviour. (2) A.2's `export=failed(...)` sentence
+below is the ORIGINAL proposal's claim; D3(iv)'s own 2026-09-29 (M-1) amendment found it does not
+hold in practice — the boot line's post-init flush has nothing queued yet, so it reads `export=ok`
+even against an unreachable endpoint.
 
 **A.2 — the new section:**
 

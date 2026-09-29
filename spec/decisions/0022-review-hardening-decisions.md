@@ -114,3 +114,15 @@ CI/CD + security scanning (cargo-deny, cargo-fuzz, secret scanning), AOT `.cwasm
 structured logging/metrics + `/readyz`, containerization, the per-key-lock granularity
 (PERF-H2), and routing quota through a structural choke point (A-C1). Tracked in the
 review output (`.full-review/`) and `DEFERRED.md`.
+
+## Amendment (2026-09-22) — the structured-logging deferral is closed
+
+The "Still deferred" list above names *"structured logging/metrics + `/readyz`"*. `/readyz`
+shipped. Structured logging, metrics and traces are decided by
+[ADR-0100](0100-observability-tracing-otlp.md): `tracing` as the unconditional instrumentation
+API, OpenTelemetry export behind an `otel` Cargo feature that is off by default, and — in the same
+program and landing first — the two hardening items this review's successor found on the
+diagnostic channel itself: `host.log` escaping with the per-tenant limiter the WIT already
+promises, and the access log escaped before its scope is widened. Read that ADR's binding
+principle before treating any telemetry record as evidence: telemetry is never the system of
+record.
