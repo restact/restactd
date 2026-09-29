@@ -82,9 +82,31 @@ fn contains(hay: &str, needle: &str) -> Result<(), String> {
     }
 }
 /// The OpenAPI `paths` key the host emits for a discovery verb route.
-// TDD stub: real body lands in the next commit.
-fn openapi_path_key(_route: &str) -> String {
-    unimplemented!()
+///
+/// OpenAPI 3.1 forbids repeated template names in one path, so the host renames
+/// the 2nd, 3rd, ... `{id}` wildcard segment of a route's object path to
+/// `{id2}`, `{id3}`, ... (mirrors `host/src/openapi_doc.rs::disambiguate_path_params`;
+/// only segments that are exactly `{id}` are renamed, literals are untouched).
+/// The `:verb` suffix follows the object path and is not part of that rewrite.
+/// The spec mandates no key format, so this mirror lives in the suite only.
+fn openapi_path_key(route: &str) -> String {
+    let (object_path, verb) = match route.find(':') {
+        Some(i) => route.split_at(i),
+        None => (route, ""),
+    };
+    let mut count = 0usize;
+    let segs: Vec<String> = object_path
+        .split('/')
+        .map(|seg| {
+            if seg == "{id}" {
+                count += 1;
+                if count == 1 { "{id}".to_string() } else { format!("{{id{count}}}") }
+            } else {
+                seg.to_string()
+            }
+        })
+        .collect();
+    format!("/v1/{}{verb}", segs.join("/"))
 }
 
 fn truncate(s: &str) -> String {
