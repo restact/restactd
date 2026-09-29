@@ -129,6 +129,13 @@ Boot refusals (exporter would be built): any `OTEL_EXPORTER_OTLP_*HEADERS` set, 
 | `RESTACT_PG_PRUNE_INTERVAL_SECS` / `_RETENTION_SECS` | `300` / `3600` | Leader-elected prune cadence / settled-row age. |
 | `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Global most-recent-N event_log rows for SSE replay. |
 
+## Secrets (ADR-0087; OpenBao needs `--features openbao`)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RESTACT_SECRETS_URL` / `_MOUNT` | *(unset)* | Enable the secrets backend — **both required together**. `file:<path>` → file backend; `http(s)://<host>/<mount>` → OpenBao KV v2. Userinfo (`user:password@`) in the URL is **refused at boot** (`fatal:`, names the var, never the value) — the OpenBao credential is always `RESTACT_SECRETS_TOKEN_FILE`, never inline in the URL. Plaintext `http://` to a **non-loopback** OpenBao host boots with one `warning:` stderr line (scheme + host only, never a query/mount) rather than refusing — same loopback definition as the JWKS gate. |
+| `RESTACT_SECRETS_TOKEN_FILE` | *(unset)* | OpenBao auth token, read from this file (never inline env), same 0600-or-refuse posture as the secrets file. Required whenever `RESTACT_SECRETS_URL` selects OpenBao. |
+
 ## Production checklist
 
 - [ ] `RESTACT_JWT_SECRET` (or OIDC / trusted-header) set — auth on.

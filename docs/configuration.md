@@ -415,12 +415,19 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   `ping` accept **200 only**; `delete` and `put` accept **200 or 204** (OpenBao's normal write/purge-success
   shape — a blanket "refuse anything but 200" would wrongly reject a legitimate 204). The pre-existing 404
   handling is unchanged (`resolve`/`meta` treat a 404 as "not found"; `delete` treats one as already-purged).
-  This is the same posture, and the same reason, as `RESTACT_OIDC_JWKS_URL` above. **Note (report only, not
-  enforced today):** unlike the JWKS URL, there is no loopback/secure gate on `RESTACT_SECRETS_URL`'s
-  scheme — a plaintext `http://` to a **non-loopback** OpenBao host is accepted, sending the real vault
-  token in cleartext over the network on every call. Not fixed here: refusing it outright would break a
-  legitimate in-cluster `http://` OpenBao deployment (no TLS termination inside the cluster network), so
-  this needs an operator-facing ruling, not a silent host-side refusal — tracked as its own follow-up.
+  This is the same posture, and the same reason, as `RESTACT_OIDC_JWKS_URL` above. **Hardening
+  (ADR-0100 hardening ruling A1/A2, 2026-09-25):** unlike the JWKS URL's outright refusal,
+  `RESTACT_SECRETS_URL`'s loopback gate is a WARNING, not a refusal — a plaintext `http://` to a
+  **non-loopback** host boots with exactly one `warning:` stderr line naming
+  `RESTACT_SECRETS_URL`, the scheme and the parsed host (never a query string or the configured
+  mount/path), reusing the SAME `url::Url`-parsed loopback definition the JWKS gate uses. Boot
+  still proceeds: a legitimate in-cluster `http://` OpenBao deployment (no TLS termination inside
+  the cluster network) is a real, if discouraged, shape, so this is an operator-visible signal, not
+  a refusal. **Userinfo in `RESTACT_SECRETS_URL` (a `user:password@` authority) is REFUSED at
+  boot**, `fatal:`-named, before any parsing continues or a network call is attempted — there is no
+  legitimate use for it (the OpenBao credential is always `RESTACT_SECRETS_TOKEN_FILE`, never
+  inline in the URL), so unlike the plaintext-to-non-loopback case this has no operator-facing
+  trade-off to preserve.
 
 > ⚠️ **Object data plane.** The data plane is **first-writer-owns**: the first writer of an object
 > owns it (`$owner`) and only the owner may write its *undeclared* properties (ADR-0023). But under
