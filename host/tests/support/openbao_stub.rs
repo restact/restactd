@@ -3,8 +3,10 @@
 //! wire-level shape as `adr0100_b6_c7a_secrets_bootstrap.rs`'s own
 //! `OpenBaoStub` (duplicated rather than shared: separate test binaries
 //! can't share a non-`common`/`support` module, and this one additionally
-//! needs to bind `0.0.0.0` so a LAN-IP dial reaches it — that file's stub
-//! only ever needs `127.0.0.1`).
+//! needs to bind the box's own discovered LAN IP (`local_nonloopback_ipv4`,
+//! never the blanket `0.0.0.0` — hardening fix round 1, m-5, 2026-09-28)
+//! so a LAN-IP dial reaches it — that file's stub only ever needs
+//! `127.0.0.1`).
 #![allow(dead_code)]
 
 use std::io::{Read, Write};
@@ -20,9 +22,11 @@ pub struct OpenBaoStub {
 }
 
 impl OpenBaoStub {
-    /// Bind on `bind_addr` (e.g. `"127.0.0.1:0"` or `"0.0.0.0:0"` — the
-    /// latter so a dial to the box's own LAN IP also reaches this stub, for
-    /// the "plaintext to a non-loopback host" positive-warn pin) and answer
+    /// Bind on `bind_addr` (e.g. `"127.0.0.1:0"` or a discovered LAN IP
+    /// like `"192.168.1.5:0"` — the latter so a dial to the box's own LAN
+    /// IP also reaches this stub, for the "plaintext to a non-loopback
+    /// host" positive-warn pin, WITHOUT exposing this stub on every
+    /// interface via a blanket `0.0.0.0` bind) and answer
     /// every OpenBao KV v2 shape this suite's boot checks need: `200` to
     /// `/v1/auth/token/lookup-self` (the `ping()` call every boot makes),
     /// `200 {}` to anything else.

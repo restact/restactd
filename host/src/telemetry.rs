@@ -179,6 +179,74 @@ pub(crate) fn redact_url_in<'a>(text: &'a str, _raw_url: &str) -> std::borrow::C
     std::borrow::Cow::Owned(result)
 }
 
+/// Sibling of [`redact_url_in`] for OpenBao's Transport-error text
+/// (`secrets_openbao.rs`'s `map_ureq_err`) — ADR-0100 hardening fix round 1
+/// (I-1 defence in depth, 2026-09-28,
+/// `.superpowers/sdd/observability-2026-09/review-hardening.md`). Strips
+/// userinfo (via [`redact_url_in`]) AND truncates any embedded URL's query
+/// string or fragment, the same way [`redact_secrets_url`] extends
+/// [`redact_url`] for the OpenBao domain — a query can carry a bearer
+/// token, and `ureq`'s Transport-error `Display` reproduces the exact
+/// dialed URL verbatim, query included.
+///
+/// `RESTACT_SECRETS_URL` itself can no longer carry a query or fragment
+/// (`secrets.rs`'s `open_openbao_backend` refuses one at boot, I-1's
+/// mechanism), so this only ever fires on a `base_url` that predates that
+/// refusal or a future caller that doesn't route through it — kept as
+/// defence in depth, not the mechanism.
+///
+/// Unlike [`redact_url_in`], this always returns an owned `String`: the
+/// second pass rescans the ALREADY-stripped text (which may itself be a
+/// fresh allocation), so there is no lifetime `text` and the result could
+/// still borrow from — and `map_ureq_err`'s sole caller immediately
+/// `format!`s the result into an `io::Error` anyway, so zero-copy buys
+/// nothing here.
+///
+/// Its only non-test caller (`secrets_openbao.rs`'s `map_ureq_err` Transport
+/// arm) is itself `#[cfg(feature = "openbao")]`-gated, so a default-features
+/// build sees this as dead code from the plain (non-`cfg(test)`) lib target
+/// even though the unit tests just above exercise it directly — same
+/// `cfg_attr` shape as [`export_filter`]'s (hardening fix round 1, I-1).
+#[cfg_attr(not(any(test, feature = "openbao")), allow(dead_code))]
+pub(crate) fn redact_secrets_url_in(text: &str, raw_url: &str) -> String {
+    let stripped = redact_url_in(text, raw_url);
+    let s: &str = stripped.as_ref();
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < s.len() {
+        let Some(rel) = s[cursor..].find("://") else {
+            break;
+        };
+        let scheme_marker = cursor + rel;
+        let authority_start = scheme_marker + 3;
+        if authority_start > s.len() {
+            break;
+        }
+        // The embedded URL's "word" ends at the next whitespace (or the end
+        // of `text`) — `ureq`'s Transport `Display` embeds the dialed URL
+        // as one unbroken token inside a longer sentence, never followed by
+        // `/`, so unlike `redact_url_in`'s authority-only scan, this must
+        // also cover the path to find a query/fragment appended after it.
+        let word_end =
+            s[authority_start..].find(char::is_whitespace).map_or(s.len(), |i| authority_start + i);
+        if let Some(qi) = s[authority_start..word_end].find(['?', '#']) {
+            cuts.push((authority_start + qi, word_end));
+        }
+        cursor = if word_end > authority_start { word_end } else { authority_start + 1 };
+    }
+    if cuts.is_empty() {
+        return s.to_string();
+    }
+    let mut result = String::with_capacity(s.len());
+    let mut last = 0usize;
+    for (start, end) in cuts {
+        result.push_str(&s[last..start]);
+        last = end;
+    }
+    result.push_str(&s[last..]);
+    result
+}
+
 use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
@@ -1994,6 +2062,72 @@ mod tests {
             redact_url("https://u:p@ss@host.example/x"),
             "https://host.example/x"
         );
+    }
+
+    // ── ADR-0100 hardening fix round 1 (I-1/I-2, 2026-09-28): direct unit
+    // pins on redact_secrets_url / redact_secrets_url_in, the two functions
+    // review-hardening.md's I-2 flagged as guarded only through a process
+    // boot that I-1 now makes impossible to construct with a query or
+    // fragment in RESTACT_SECRETS_URL at all (it refuses at the front
+    // door). These test the pure functions directly, bypassing that
+    // refusal entirely, so the redaction itself stays guarded even though
+    // no live boot can any longer exercise it end to end. ────────────────
+
+    #[test]
+    fn redact_secrets_url_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            redact_secrets_url("http://u:SENTINELPW@host.example:8200/secret?tok=SENTINELQ#SENTINELF"),
+            "http://host.example:8200/secret"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_url_strips_a_query_with_no_userinfo() {
+        assert_eq!(
+            redact_secrets_url("http://127.0.0.1:8200/secret?tok=SENTINELQ"),
+            "http://127.0.0.1:8200/secret"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_url_strips_a_bare_fragment_with_no_userinfo() {
+        assert_eq!(
+            redact_secrets_url("http://127.0.0.1:8200/secret#SENTINELF"),
+            "http://127.0.0.1:8200/secret"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_url_is_a_no_op_with_neither_userinfo_nor_query_nor_fragment() {
+        let url = "http://127.0.0.1:8200/secret";
+        assert_eq!(redact_secrets_url(url), url);
+    }
+
+    #[test]
+    fn redact_secrets_url_in_strips_userinfo_query_and_fragment_from_embedded_text() {
+        let raw = "http://u:SENTINELPW@127.0.0.1:1/secret?tok=SENTINELQ#SENTINELF";
+        let text = format!("openbao: {raw}: Connection Failed");
+        let out = redact_secrets_url_in(&text, raw);
+        assert!(!out.contains("SENTINELPW"), "{out:?}");
+        assert!(!out.contains("SENTINELQ"), "{out:?}");
+        assert!(!out.contains("SENTINELF"), "{out:?}");
+        assert!(out.contains("127.0.0.1:1"), "the host:port must survive: {out:?}");
+    }
+
+    #[test]
+    fn redact_secrets_url_in_strips_a_query_with_no_userinfo_from_embedded_text() {
+        let raw = "http://127.0.0.1:1/secret?tok=SENTINELQ";
+        let text = format!("openbao: {raw}: Connection Failed");
+        let out = redact_secrets_url_in(&text, raw);
+        assert!(!out.contains("SENTINELQ"), "{out:?}");
+        assert!(out.contains("127.0.0.1:1"), "the host:port must survive: {out:?}");
+    }
+
+    #[test]
+    fn redact_secrets_url_in_is_a_no_op_with_no_userinfo_query_or_fragment() {
+        let raw = "http://127.0.0.1:1/secret";
+        let text = format!("openbao: {raw}: Connection Failed");
+        assert_eq!(redact_secrets_url_in(&text, raw), text);
     }
 
     #[test]

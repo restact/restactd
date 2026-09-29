@@ -1291,6 +1291,17 @@ fn b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_pas
         Duration::from_secs(30),
     );
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    // ADR-0100 hardening fix round 1 (I-2, 2026-09-28, review-hardening.md):
+    // the LEAK check runs BEFORE the presence check now, not after -- under
+    // a compound break (a missing presence line AND a regressed redaction),
+    // the OLD ordering always reported the presence failure first, masking
+    // whether this pin's leak assertion would independently have caught a
+    // real leak.
+    assert!(
+        !stderr.contains("SENTINEL"),
+        "the password stem must never reach stderr, raw or percent-normalized; full \
+         stderr:\n{stderr}"
+    );
     // Presence control: A2's userinfo refusal fires (naming the variable),
     // in place of the ping-failure line this test originally keyed on --
     // that line can never fire now, since userinfo refuses before any
@@ -1298,11 +1309,6 @@ fn b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_pas
     assert!(
         stderr.lines().any(|l| l.starts_with("fatal:") && l.contains("RESTACT_SECRETS_URL")),
         "presence control: no fatal: line names RESTACT_SECRETS_URL; full stderr:\n{stderr}"
-    );
-    assert!(
-        !stderr.contains("SENTINEL"),
-        "the password stem must never reach stderr, raw or percent-normalized; full \
-         stderr:\n{stderr}"
     );
 }
 
@@ -1459,17 +1465,23 @@ fn sec_b1_openbao_runtime_transport_error_never_leaks_a_percent_normalized_passw
     );
     stub.stop_and_join();
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    // ADR-0100 hardening fix round 1 (I-2, 2026-09-28, review-hardening.md):
+    // the LEAK check runs BEFORE the presence check now, not after -- under
+    // a compound break (a missing presence line AND a regressed redaction),
+    // the OLD ordering always reported the presence failure first, masking
+    // whether this pin's leak assertion would independently have caught a
+    // real leak.
+    assert!(
+        !stderr.contains("SENTINEL"),
+        "the password stem must never reach stderr, raw or percent-normalized; full \
+         stderr:\n{stderr}"
+    );
     // Presence control: A2's userinfo refusal fires (naming the variable),
     // even against a LIVE, reachable backend -- proving the refusal is
     // unconditional, never a network-reachability side effect.
     assert!(
         stderr.lines().any(|l| l.starts_with("fatal:") && l.contains("RESTACT_SECRETS_URL")),
         "presence control: no fatal: line names RESTACT_SECRETS_URL; full stderr:\n{stderr}"
-    );
-    assert!(
-        !stderr.contains("SENTINEL"),
-        "the password stem must never reach stderr, raw or percent-normalized; full \
-         stderr:\n{stderr}"
     );
 }
 

@@ -1471,11 +1471,19 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     // ADR-0100 hardening ruling B (2026-09-25): report the address the OS
     // ACTUALLY bound, via `listener.local_addr()`, never the configured
-    // `addr` string verbatim — for a fixed, nonzero port the two are the
-    // same text (byte-identical, pinned by
-    // `f_port_fixed_bind_boot_line_is_byte_identical_to_today`), but
-    // `RESTACT_BIND=<host>:0` asks the OS to choose a port, and printing the
-    // literal `:0` back is a port no caller can ever dial.
+    // `addr` string verbatim — for a fixed, nonzero port given as a
+    // canonical IP literal (e.g. `127.0.0.1:8080`, `[::1]:8080`) the two
+    // print byte-identically (pinned by
+    // `f_port_fixed_bind_boot_line_is_byte_identical_to_today`), but that
+    // holds ONLY for an IP literal (hardening fix round 1, m-3,
+    // 2026-09-28): `RESTACT_BIND=localhost:8080` still prints
+    // `http://[::1]:8080` (the OS resolves the hostname before this line
+    // ever sees it — this line prints what was BOUND, not what was
+    // configured), and `RESTACT_BIND=<host>:0` asks the OS to choose a
+    // port, so printing the literal `:0` back would be a port no caller
+    // could ever dial. Tabularasa is unaffected either way: it has no
+    // parser of this line (readiness uses `/healthz` and discovery) and
+    // every `RESTACT_BIND` it sets is an IP literal.
     let bound_addr = listener.local_addr()?;
     println!("REST/ACT host (spike) on http://{bound_addr}");
     axum::serve(listener, app)

@@ -200,7 +200,7 @@ use std::time::{Duration, Instant};
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
-use bound_port::free_port;
+use bound_port::wait_for_bound_port;
 
 /// Every knob this file (or an inherited shell) could set, explicitly unset
 /// so one test's env never leaks into another's expectations.
@@ -287,9 +287,8 @@ impl HostProc {
 
     /// Boot over a caller-owned data dir (restart and pre-seeded-store pins).
     fn start_at(data_dir: &Path, extra_env: &[(&str, &str)]) -> Self {
-        let port = free_port();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-host"));
-        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -301,6 +300,9 @@ impl HostProc {
         let mut child = cmd.spawn().expect("spawn restact-host");
         let err = spawn_reader(child.stderr.take().expect("piped stderr"));
         let out = spawn_reader(child.stdout.take().expect("piped stdout"));
+        // I-4: read the OS-chosen port off the boot line instead of
+        // reserve-and-dropping one before spawn.
+        let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(30));
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {

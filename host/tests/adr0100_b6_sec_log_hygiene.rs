@@ -1772,7 +1772,21 @@ fn oidc_reject(jwks_url: &str, json: bool) -> String {
 /// `sentinel` is nowhere in `stderr` (text or JSON), while the line keyed
 /// by `prefix` IS there (the same-payload presence control).
 fn assert_absent_with_presence(stderr: &str, sentinel: &str, prefix: &str, json: bool) -> String {
-    let line = if json {
+    // ADR-0100 hardening fix round 1 (I-2, 2026-09-28, review-hardening.md):
+    // the LEAK check runs BEFORE the presence check now, not after. Every
+    // caller's `assert!`/`panic!` stops at the FIRST failure, so under the
+    // old ordering a compound break (the presence line missing AND a
+    // redaction dropped) always reported as a presence failure, masking
+    // whether the leak check would independently have caught the same
+    // break — several OpenBao pins that rely on this helper would show
+    // "RED on the presence control only" no matter how badly a redaction
+    // fix regressed. Checking the leak first means a genuine leak is what a
+    // mutation run reports, not an artifact of assertion order.
+    assert!(
+        !stderr.contains(sentinel),
+        "{sentinel:?} must never reach stderr; full stderr:\n{stderr}"
+    );
+    if json {
         json_message_starting(stderr, prefix)
             .unwrap_or_else(|| panic!("presence control: no JSON event's message starts {prefix:?}; full stderr:\n{stderr}"))["message"]
             .as_str()
@@ -1786,12 +1800,7 @@ fn assert_absent_with_presence(stderr: &str, sentinel: &str, prefix: &str, json:
                 panic!("presence control: no line starts {prefix:?}; full stderr:\n{stderr}")
             })
             .to_string()
-    };
-    assert!(
-        !stderr.contains(sentinel),
-        "{sentinel:?} must never reach stderr; full stderr:\n{stderr}"
-    );
-    line
+    }
 }
 
 // (a) the boot `error:` for an insecure JWKS URL (`lib.rs:2000`).

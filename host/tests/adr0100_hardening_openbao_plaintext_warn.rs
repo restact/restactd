@@ -11,21 +11,22 @@
 //! `/`-splitting check for the JWKS rule before F1; this suite pins the
 //! identical shape here).
 //!
-//! Also pins a related, already-partially-fixed finding: `parse_openbao_url`
-//! (`secrets_openbao.rs`) and `open_openbao_backend` (`secrets.rs`) already
-//! route every error/fatal line through `redact_url` (ADR-0100 ruling 9,
-//! P-4, 2026-09-24) — which strips USERINFO only. None of those sites, nor
-//! the new warning line this file pins, may EVER echo a QUERY string or the
-//! configured mount path either. And: userinfo in `RESTACT_SECRETS_URL` is
-//! today ACCEPTED (folded into `base_url` and dialed on every request, per
-//! `parse_openbao_url`'s `format!("{scheme}{host}")` where `host` includes
-//! any `user:pass@`) — this file's `sec_url_userinfo_...` pin is the new
-//! ruling: userinfo must be REFUSED at boot, `fatal:`-named, never echoed.
+//! Also pins a related finding, since FIXED: `parse_openbao_url`
+//! (`secrets_openbao.rs`) and `open_openbao_backend` (`secrets.rs`) route
+//! every error/fatal line through `redact_secrets_url` (ADR-0100 hardening
+//! ruling A3, 2026-09-25), which strips userinfo AND (since hardening fix
+//! round 1's I-1, 2026-09-28) a query string or fragment — none of those
+//! sites, nor the warning line this file pins, ever echo either. Userinfo
+//! and a query/fragment in `RESTACT_SECRETS_URL` are both REFUSED at boot
+//! now (`fatal:`-named, never echoed) — A2 (userinfo) and I-1
+//! (query/fragment) — this file's `sec_url_userinfo_...`,
+//! `sec_url_query_token_...` and `sec_url_fragment_...` pins cover each.
 //!
-//! Two EXISTING tests in `adr0100_b6_c7a_secrets_bootstrap.rs` currently
-//! rely on a userinfo-carrying `RESTACT_SECRETS_URL` reaching a live boot
-//! (or a ping-failure fatal) — once userinfo is refused at boot, both need
-//! reworking by the implementer; see `state-hardening.md`.
+//! Two tests in `adr0100_b6_c7a_secrets_bootstrap.rs` originally relied on a
+//! userinfo-carrying `RESTACT_SECRETS_URL` reaching a live boot (or a
+//! ping-failure fatal) — reworked, once userinfo refused at boot, to assert
+//! the A2 refusal instead (see their own doc comments there for the
+//! supersession rationale).
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features openbao \
 //! --test adr0100_hardening_openbao_plaintext_warn`.
@@ -80,7 +81,10 @@ fn warning_lines(stderr: &str) -> Vec<&str> {
 #[test]
 fn sec_url_plaintext_http_to_lan_ip_warns_once_and_still_boots() {
     let ip = local_nonloopback_ipv4();
-    let stub = OpenBaoStub::start("0.0.0.0:0");
+    // hardening fix round 1 (m-5, 2026-09-28): bind the discovered LAN IP
+    // specifically, not every interface — `0.0.0.0` exposed this stub on
+    // every interface for the whole test when only `ip` is ever dialed.
+    let stub = OpenBaoStub::start(&format!("{ip}:0"));
     let port = stub.port;
     let (_dir, token_file) = make_token_file();
     let host = HostProc::start(&[
@@ -107,15 +111,25 @@ fn sec_url_plaintext_http_to_lan_ip_warns_once_and_still_boots() {
 /// `/`-splitting host check reads this as loopback (the literal text after
 /// the LAST `@` before the first `/`); the real RFC 3986 authority, and the
 /// address `ureq`/`url::Url` actually dial, is `evil.invalid` (everything
-/// from `#` on is a FRAGMENT, not part of the authority). The warning must
-/// fire — "because the real host is not loopback" (the brief's own words).
-/// `evil.invalid` is an RFC 2606 reserved, guaranteed-unresolvable TLD, so
-/// this never actually reaches a live boot — only presence-of-warning is
-/// asserted; the connect failure is a separate, uninteresting fatal.
+/// from `#` on is a FRAGMENT, not part of the authority).
+///
+/// ADR-0100 hardening fix round 1's I-1 ruling (2026-09-28,
+/// `.superpowers/sdd/observability-2026-09/review-hardening.md`) SUPERSEDES
+/// this test's original mechanism: a `#` anywhere in `RESTACT_SECRETS_URL`
+/// is now refused OUTRIGHT at boot (I-1), before A1's loopback check below
+/// this refusal in `open_openbao_backend` ever runs — so this shape no
+/// longer reaches "warns because the real host isn't loopback" at all; it
+/// refuses on I-1's own static fatal line instead. The original intent (a
+/// naive `/`-splitting host scan smuggling a loopback host past the check
+/// via a fragment) is now moot BY CONSTRUCTION: there is no longer a host
+/// check to smuggle past, because a fragment can no longer reach one.
+/// Renamed and reworked to assert the refusal; kept in this file (not
+/// deleted) because it is still the sharpest proof that I-1 fires before
+/// A1, not merely instead of it in this one case.
 #[test]
-fn sec_url_smuggled_fragment_authority_still_warns_because_the_real_host_is_not_loopback() {
+fn sec_url_smuggled_fragment_authority_is_refused_because_a_fragment_is_refused_outright() {
     let (_dir, token_file) = make_token_file();
-    let (stderr, _status) = spawn_expect_exit(
+    let (stderr, status) = spawn_expect_exit(
         &[
             ("RESTACT_SECRETS_URL", "http://evil.invalid#@127.0.0.1/secret"),
             ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
@@ -123,19 +137,98 @@ fn sec_url_smuggled_fragment_authority_still_warns_because_the_real_host_is_not_
         ],
         BOUNDED_WAIT,
     );
-    let warnings = warning_lines(&stderr);
-    assert_eq!(
-        warnings.len(),
-        1,
-        "the smuggled-fragment shape must warn exactly once (the REAL host, evil.invalid, is \
-         not loopback); stderr:\n{stderr}"
+    assert!(
+        status.is_some_and(|s| !s.success()),
+        "a fragment must refuse boot outright (I-1); stderr:\n{stderr}"
     );
     assert!(
-        warnings[0].contains("evil.invalid"),
-        "the warning must name the REAL parsed host (evil.invalid), not the smuggled \
-         127.0.0.1 text: {:?}",
-        warnings[0]
+        warning_lines(&stderr).is_empty(),
+        "I-1's refusal must fire before A1's loopback warning check ever runs; stderr:\n{stderr}"
     );
+    let fatals = fatal_lines(&stderr);
+    assert!(
+        fatals.iter().any(|l| l.contains("RESTACT_SECRETS_URL")
+            && l.contains("query string or fragment")),
+        "no fatal: line names the query/fragment refusal; fatal lines were {fatals:?}; full \
+         stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("evil.invalid"),
+        "the I-1 fatal line is static and must never echo the (real or smuggled) host: \
+         stderr:\n{stderr}"
+    );
+}
+
+/// The new I-1 ruling (2026-09-28, review-hardening.md): a query string in
+/// `RESTACT_SECRETS_URL` must be REFUSED at boot — proven against a LIVE,
+/// otherwise-working stub (the same proof style as
+/// `sec_url_userinfo_is_refused_at_boot_never_silently_accepted` above), so
+/// the refusal is unconditional, never a side effect of an unreachable
+/// backend.
+#[test]
+fn sec_url_query_token_is_refused_at_boot_never_silently_accepted() {
+    let stub = OpenBaoStub::start("127.0.0.1:0");
+    let port = stub.port;
+    let (_dir, token_file) = make_token_file();
+    let (stderr, status) = spawn_expect_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("http://127.0.0.1:{port}/secret?tok=QSENTINEL")),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+        ],
+        BOUNDED_WAIT,
+    );
+    let Some(status) = status else {
+        panic!(
+            "the host BOOTED with a query-carrying RESTACT_SECRETS_URL against a live, working \
+             backend; it must refuse instead. stderr:\n{stderr}"
+        );
+    };
+    assert!(!status.success(), "a query refusal must exit non-zero; stderr:\n{stderr}");
+    let fatals = fatal_lines(&stderr);
+    assert!(
+        fatals.iter().any(|l| l.contains("RESTACT_SECRETS_URL")),
+        "no fatal: line names RESTACT_SECRETS_URL; fatal lines were {fatals:?}; full stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("QSENTINEL"),
+        "the query token must never reach stderr, raw or encoded; full stderr:\n{stderr}"
+    );
+    stub.stop_and_join();
+}
+
+/// Sibling of the query pin above: a bare fragment (no `?` at all) must
+/// also refuse.
+#[test]
+fn sec_url_fragment_is_refused_at_boot_never_silently_accepted() {
+    let stub = OpenBaoStub::start("127.0.0.1:0");
+    let port = stub.port;
+    let (_dir, token_file) = make_token_file();
+    let (stderr, status) = spawn_expect_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("http://127.0.0.1:{port}/secret#QSENTINEL")),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+        ],
+        BOUNDED_WAIT,
+    );
+    let Some(status) = status else {
+        panic!(
+            "the host BOOTED with a fragment-carrying RESTACT_SECRETS_URL against a live, \
+             working backend; it must refuse instead. stderr:\n{stderr}"
+        );
+    };
+    assert!(!status.success(), "a fragment refusal must exit non-zero; stderr:\n{stderr}");
+    let fatals = fatal_lines(&stderr);
+    assert!(
+        fatals.iter().any(|l| l.contains("RESTACT_SECRETS_URL")),
+        "no fatal: line names RESTACT_SECRETS_URL; fatal lines were {fatals:?}; full stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("QSENTINEL"),
+        "the fragment must never reach stderr, raw or encoded; full stderr:\n{stderr}"
+    );
+    stub.stop_and_join();
 }
 
 /// Loopback (127.0.0.1) plaintext http is silent — no `warning:` line at
@@ -158,6 +251,14 @@ fn sec_url_plaintext_http_loopback_ipv4_is_silent() {
         warning_lines(&stderr).is_empty(),
         "a loopback http OpenBao URL must never warn; stderr:\n{stderr}"
     );
+    // Presence control (hardening fix round 1, m-6, 2026-09-28): prove the
+    // OpenBao path actually ran PAST A1's decision point (not merely that
+    // some unrelated early exit happened to leave no warning either).
+    assert!(
+        fatal_lines(&stderr).iter().any(|l| l.contains("OpenBao backend failed its boot check")),
+        "presence control: the boot never reached the OpenBao ping/A1 decision point at all; \
+         full stderr:\n{stderr}"
+    );
 }
 
 /// The literal domain `localhost` is silent, same as `jwks_url_is_secure`'s
@@ -178,6 +279,12 @@ fn sec_url_plaintext_http_localhost_literal_is_silent() {
         warning_lines(&stderr).is_empty(),
         "http://localhost must never warn; stderr:\n{stderr}"
     );
+    // Presence control (m-6): same rationale as the ipv4 sibling above.
+    assert!(
+        fatal_lines(&stderr).iter().any(|l| l.contains("OpenBao backend failed its boot check")),
+        "presence control: the boot never reached the OpenBao ping/A1 decision point at all; \
+         full stderr:\n{stderr}"
+    );
 }
 
 /// IPv6 loopback (`::1`) is silent too.
@@ -196,6 +303,12 @@ fn sec_url_plaintext_http_loopback_ipv6_is_silent() {
     assert!(
         warning_lines(&stderr).is_empty(),
         "http://[::1] must never warn; stderr:\n{stderr}"
+    );
+    // Presence control (m-6): same rationale as the ipv4 sibling above.
+    assert!(
+        fatal_lines(&stderr).iter().any(|l| l.contains("OpenBao backend failed its boot check")),
+        "presence control: the boot never reached the OpenBao ping/A1 decision point at all; \
+         full stderr:\n{stderr}"
     );
 }
 
@@ -218,37 +331,74 @@ fn sec_url_https_to_nonloopback_host_is_silent() {
         warning_lines(&stderr).is_empty(),
         "https:// must never warn, regardless of host; stderr:\n{stderr}"
     );
+    // Presence control (m-6): same rationale as the ipv4 sibling above.
+    assert!(
+        fatal_lines(&stderr).iter().any(|l| l.contains("OpenBao backend failed its boot check")),
+        "presence control: the boot never reached the OpenBao ping/A1 decision point at all; \
+         full stderr:\n{stderr}"
+    );
 }
 
-/// The related finding: the warning line itself must never carry a query
-/// string (a token) or the configured KV v2 mount path — only
-/// `RESTACT_SECRETS_URL`, the scheme, and the host.
+/// The related finding: no path touching `RESTACT_SECRETS_URL` may ever
+/// echo a query string (a token) or the configured KV v2 mount path.
+///
+/// ADR-0100 hardening fix round 1's I-1 ruling (2026-09-28,
+/// review-hardening.md) SUPERSEDES this test's original mechanism: a query
+/// string is now refused OUTRIGHT at boot (I-1), before A1's warning check
+/// ever runs — so a query-carrying URL can no longer reach a live boot AND
+/// a warning line in the same run at all; there is no longer a successful
+/// warning line to assert about for this shape. The original intent (no
+/// echo of the query token or mount path anywhere `RESTACT_SECRETS_URL`
+/// touches) is preserved via the stronger, earlier guarantee, proven here
+/// against a LIVE, otherwise-reachable stub (so the refusal is
+/// unconditional, not a side effect of an unreachable backend): I-1's own
+/// process-level pins, `sec_url_query_token_is_refused_at_boot_...` and
+/// `sec_url_fragment_is_refused_at_boot_...` above, plus the DIRECT unit
+/// pins on the redaction functions themselves (`redact_secrets_url`,
+/// `redact_secrets_url_in`, `map_ureq_err`'s Transport arm — I-2,
+/// `telemetry.rs`/`secrets_openbao.rs`'s own `mod tests`) guard the surfaces
+/// this test could no longer reach once a live query-carrying boot became
+/// impossible.
 #[test]
-fn sec_url_warning_line_never_leaks_the_query_token_or_mount_path() {
+fn sec_url_query_and_mount_never_leak_when_a_query_string_is_present() {
     let ip = local_nonloopback_ipv4();
-    let stub = OpenBaoStub::start("0.0.0.0:0");
+    // hardening fix round 1 (m-5, 2026-09-28): bind the discovered LAN IP
+    // specifically, not every interface.
+    let stub = OpenBaoStub::start(&format!("{ip}:0"));
     let port = stub.port;
     let (_dir, token_file) = make_token_file();
-    let host = HostProc::start(&[
-        (
-            "RESTACT_SECRETS_URL",
-            &format!("http://{ip}:{port}/OPENBAOMOUNTSENTINEL?tok=OPENBAOQSENTINEL"),
-        ),
-        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
-        ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
-    ]);
-    let stderr = host.stderr_text();
-    let warnings = warning_lines(&stderr);
-    assert_eq!(warnings.len(), 1, "expected exactly one warning; stderr:\n{stderr}");
-    assert!(
-        !warnings[0].contains("OPENBAOQSENTINEL"),
-        "the warning line must never echo the query string: {:?}",
-        warnings[0]
+    let (stderr, status) = spawn_expect_exit(
+        &[
+            (
+                "RESTACT_SECRETS_URL",
+                &format!("http://{ip}:{port}/OPENBAOMOUNTSENTINEL?tok=OPENBAOQSENTINEL"),
+            ),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+        ],
+        BOUNDED_WAIT,
     );
     assert!(
-        !warnings[0].contains("OPENBAOMOUNTSENTINEL"),
-        "the warning line must never echo the KV v2 mount path: {:?}",
-        warnings[0]
+        status.is_some_and(|s| !s.success()),
+        "a query string must refuse boot outright (I-1), even against a live, reachable \
+         backend; stderr:\n{stderr}"
+    );
+    assert!(
+        warning_lines(&stderr).is_empty(),
+        "I-1's refusal must fire before A1's warning check ever runs; stderr:\n{stderr}"
+    );
+    let fatals = fatal_lines(&stderr);
+    assert!(
+        fatals.iter().any(|l| l.contains("RESTACT_SECRETS_URL")),
+        "no fatal: line names RESTACT_SECRETS_URL; fatal lines were {fatals:?}; full stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("OPENBAOQSENTINEL"),
+        "the query string must never echo anywhere in stderr: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("OPENBAOMOUNTSENTINEL"),
+        "the KV v2 mount path must never echo anywhere in stderr: {stderr:?}"
     );
     stub.stop_and_join();
 }
