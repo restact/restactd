@@ -1255,6 +1255,26 @@ fn b6c7a_json_format_openbao_ping_unreachable_is_an_error_event_on_restact_secre
 // "SENTINEL" alone (never the full password): the percent-encoded spelling
 // changes only the special byte, never the leading ASCII letters, so the
 // stem is present under every encoding a fix could produce.
+//
+// ADR-0100 hardening ruling A2 (2026-09-25, `.superpowers/sdd/observability-
+// 2026-09/brief-hardening-impl.md`) SUPERSEDES this test's original
+// mechanism: userinfo in `RESTACT_SECRETS_URL` is now refused at BOOT,
+// before `parse_openbao_url` even returns a `base_url` and before any
+// network call, so a `user:password@` URL can never reach the ping-failure
+// path this test originally exercised (the fatal line asserted below,
+// `openbao_ping_failed_prefix()`, can no longer fire for a userinfo-carrying
+// URL at all -- boot refuses first). The original intent ("a password stem
+// never reaches stderr on a failing boot path") is PRESERVED, just via the
+// new, earlier refusal rather than a ping timeout: there is no other vehicle
+// left to carry a credential through THIS SPECIFIC code path once userinfo
+// cannot exist -- the real OpenBao credential lives only in
+// `RESTACT_SECRETS_TOKEN_FILE`, sent via an `X-Vault-Token` HEADER that
+// `ureq`'s Transport-error `Display` never reproduces (it only ever echoes
+// the DIALED URL), so there is no way to reconstruct a header-borne
+// credential leak here either. Reworked in place rather than deleted so the
+// percent-equals-sign-shaped payload (`SENTINEL=PW`) stays exercised against
+// the NEW refusal, not just the plain-username shape the sibling pin in
+// `adr0100_hardening_openbao_plaintext_warn.rs` already covers.
 // ═════════════════════════════════════════════════════════════════════════
 
 #[cfg(feature = "openbao")]
@@ -1271,11 +1291,13 @@ fn b6c7b_sec_openbao_boot_check_never_leaks_a_percent_normalized_equals_sign_pas
         Duration::from_secs(30),
     );
     assert_eq!(code, Some(1), "stderr:\n{stderr}");
-    // Presence control, same payload: the boot-check-failed line still fires.
+    // Presence control: A2's userinfo refusal fires (naming the variable),
+    // in place of the ping-failure line this test originally keyed on --
+    // that line can never fire now, since userinfo refuses before any
+    // network attempt.
     assert!(
-        stderr.lines().any(|l| l.starts_with(openbao_ping_failed_prefix())),
-        "presence control: no line starts {:?}; full stderr:\n{stderr}",
-        openbao_ping_failed_prefix()
+        stderr.lines().any(|l| l.starts_with("fatal:") && l.contains("RESTACT_SECRETS_URL")),
+        "presence control: no fatal: line names RESTACT_SECRETS_URL; full stderr:\n{stderr}"
     );
     assert!(
         !stderr.contains("SENTINEL"),
@@ -1399,11 +1421,26 @@ fn openbao_kv_respond(meta_body: Arc<Mutex<String>>) -> impl Fn(&str, &str) -> (
     }
 }
 
-/// B-1, the runtime shape: boot succeeds against a live stub (so the
-/// process is up and serving HTTP), the stub is then STOPPED, and an
-/// anonymous caller's PUT answers 503 via `map_ureq_err`'s Transport arm --
+/// B-1, ORIGINALLY the runtime shape: boot succeeded against a live stub (so
+/// the process was up and serving HTTP), the stub was then STOPPED, and an
+/// anonymous caller's PUT answered 503 via `map_ureq_err`'s Transport arm --
 /// `wasm_exec/data.rs`'s `"secrets backend unreachable for '{object_path}':
-/// {e}"` is what carries `e` into the HTTP `problem+json` `detail`.
+/// {e}"` is what carried `e` into the HTTP `problem+json` `detail`.
+///
+/// ADR-0100 hardening ruling A2 (2026-09-25, `.superpowers/sdd/observability-
+/// 2026-09/brief-hardening-impl.md`) SUPERSEDES this mechanism: userinfo in
+/// `RESTACT_SECRETS_URL` now refuses at BOOT, before
+/// `OpenBaoSecretsBackend::open` even returns a backend -- so the host never
+/// reaches "up and serving" for a userinfo-carrying URL, `stub.stop_and_join`
+/// never has a live boot to interrupt, and `map_ureq_err`'s Transport arm is
+/// never reached at all for this shape. The original intent ("a password
+/// carried by RESTACT_SECRETS_URL never leaks, including in its
+/// percent-normalized form") is PRESERVED via the earlier, stronger
+/// guarantee: it never leaks because it is never even accepted. Reworked to
+/// use `run_to_exit` (not `HostProc::start`, which waits for a SUCCESSFUL
+/// boot and would run out its 45s deadline against a URL that now always
+/// refuses) -- the stub stays live and reachable throughout, proving the
+/// refusal is unconditional, not a side effect of an unreachable backend.
 #[cfg(feature = "openbao")]
 #[test]
 fn sec_b1_openbao_runtime_transport_error_never_leaks_a_percent_normalized_password_in_the_503_detail(
@@ -1412,25 +1449,27 @@ fn sec_b1_openbao_runtime_transport_error_never_leaks_a_percent_normalized_passw
     let meta_body = Arc::new(Mutex::new(r#"{"data":{"current_version":"1","versions":{"1":{"created_time":"2020-01-01T00:00:00Z"}}}}"#.to_string()));
     let stub = OpenBaoStub::start(openbao_kv_respond(meta_body));
     let port = stub.port;
-    let host = HostProc::start(&[
-        ("RESTACT_SECRETS_URL", &format!("http://c7ru:SENTINEL=PW@127.0.0.1:{port}/secret")),
-        ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
-        ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
-    ]);
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_SECRETS_URL", &format!("http://c7ru:SENTINEL=PW@127.0.0.1:{port}/secret")),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
+            ("RESTACT_SECRETS_TOKEN_FILE", &token_file),
+        ],
+        Duration::from_secs(30),
+    );
     stub.stop_and_join();
-    let (status, body) = host.put_full("ws/w1/secrets/k1", r#"{"value":"x"}"#);
-    assert_eq!(status, 503, "expected the backend-unreachable 503; body:\n{body}");
-    // Presence control: the host-authored prefix (naming the object path,
-    // never a secret byte) is still there -- this proves the RIGHT
-    // mechanism fired, not some unrelated failure.
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    // Presence control: A2's userinfo refusal fires (naming the variable),
+    // even against a LIVE, reachable backend -- proving the refusal is
+    // unconditional, never a network-reachability side effect.
     assert!(
-        body.contains("secrets backend unreachable for 'ws/w1/secrets/k1'"),
-        "presence control missing; body:\n{body}"
+        stderr.lines().any(|l| l.starts_with("fatal:") && l.contains("RESTACT_SECRETS_URL")),
+        "presence control: no fatal: line names RESTACT_SECRETS_URL; full stderr:\n{stderr}"
     );
     assert!(
-        !body.contains("SENTINEL"),
-        "the password stem must never reach an anonymous caller's 503 detail, raw or \
-         percent-normalized; body:\n{body}"
+        !stderr.contains("SENTINEL"),
+        "the password stem must never reach stderr, raw or percent-normalized; full \
+         stderr:\n{stderr}"
     );
 }
 

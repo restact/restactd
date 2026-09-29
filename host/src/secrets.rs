@@ -495,7 +495,12 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
             // ADR-0100 ruling 9 (2026-09-24, P-4): defence in depth — an
             // operator-chosen `RESTACT_SECRETS_URL` can carry a userinfo even
             // on a scheme this host doesn't recognize.
-            let u = crate::telemetry::redact_url(&u);
+            //
+            // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url`
+            // (not plain `redact_url`) so a query string riding along an
+            // unrecognized-scheme URL (e.g. `ftp://host/secret?tok=...`)
+            // never reaches this fatal line either.
+            let u = crate::telemetry::redact_secrets_url(&u);
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_SECRETS,
                 "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)"
@@ -515,8 +520,46 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
 /// env-var-free beyond its explicit parameters) — an unset, unreadable, or
 /// looser-than-0600 token file is FATAL (D3's dedicated row), exactly like a
 /// bad/unreachable OpenBao endpoint.
+///
+/// ADR-0100 hardening rulings A1/A2 (2026-09-25), checked here BEFORE any
+/// parsing/network call `OpenBaoSecretsBackend::open` would otherwise attempt:
+/// - **A2, userinfo is refused.** A `user:password@` authority in
+///   `RESTACT_SECRETS_URL` is FATAL, naming the variable and never the value —
+///   the backend credential is the token FILE (`RESTACT_SECRETS_TOKEN_FILE`),
+///   never inline in the URL.
+/// - **A1, plaintext http to a non-loopback host WARNs but still boots.**
+///   OpenBao/Vault behind a private, unencrypted network segment is a real
+///   (if discouraged) deployment shape, so this is a `warning:`, not a
+///   refusal — unlike A2, which has no legitimate use. The loopback test
+///   reuses [`host_is_loopback`], the SAME `url::Url`-parsed definition
+///   [`jwks_url_is_secure`] uses, rather than a second hand-rolled scan (the
+///   `http://evil.invalid#@127.0.0.1/…` smuggled-fragment class that defeated
+///   a naive `/`-splitting check before the JWKS fix applies here too — a
+///   fragment ends the authority, so `url::Url` reads the REAL host,
+///   `evil.invalid`, not the smuggled loopback literal after `#@`).
+///   The warning names ONLY `RESTACT_SECRETS_URL`, the scheme and the parsed
+///   host — never a query string or the configured mount/path.
 #[cfg(feature = "openbao")]
 fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
+    if let Ok(parsed) = url::Url::parse(&url) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            tracing::error!(
+                target: crate::telemetry::facade::TARGET_SECRETS,
+                "fatal: RESTACT_SECRETS_URL carries userinfo (a user:password@ authority), which is refused — configure the OpenBao credential via RESTACT_SECRETS_TOKEN_FILE instead (ADR-0087 D3, ADR-0100 hardening ruling A2)"
+            );
+            std::process::exit(1);
+        }
+        if parsed.scheme() == "http" {
+            if let Some(host) = parsed.host() {
+                if !crate::host_is_loopback(&host) {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_SECRETS,
+                        "warning: RESTACT_SECRETS_URL uses plaintext http to a non-loopback host ({host}) — OpenBao traffic (tokens and secret values) crosses the network unencrypted; use https or restrict the endpoint to loopback (ADR-0100 hardening ruling A1)"
+                    );
+                }
+            }
+        }
+    }
     let token_file = env_opt("RESTACT_SECRETS_TOKEN_FILE").unwrap_or_else(|| {
         tracing::error!(
             target: crate::telemetry::facade::TARGET_SECRETS,
@@ -531,7 +574,14 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
                 // `user:password@` userinfo; `e` itself is `parse_openbao_url`'s
                 // own error (already redacted at its source) once that fix
                 // lands. Redact this line's own copy of `url` too.
-                let url = crate::telemetry::redact_url(&url);
+                //
+                // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url`
+                // so a query string never rides along either (userinfo itself
+                // can no longer reach this closure at all post-A2, but this
+                // line is defense in depth against ANY future caller of
+                // `open_openbao_backend` that doesn't route through the A2
+                // check above).
+                let url = crate::telemetry::redact_secrets_url(&url);
                 tracing::error!(
                     target: crate::telemetry::facade::TARGET_SECRETS,
                     "fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"
@@ -550,7 +600,10 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
     // redacted form so this boot banner's userinfo never reaches stdout, while
     // keeping the named-capture format string's literal source text (and this
     // site's `STDOUT_RESIDUAL_D3` allowlist fragment) unchanged.
-    let url = crate::telemetry::redact_url(&url);
+    //
+    // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url` so a
+    // query string never reaches this success banner either.
+    let url = crate::telemetry::redact_secrets_url(&url);
     println!("secrets: openbao backend at {url} (ADR-0087)");
     Some(Arc::new(backend))
 }

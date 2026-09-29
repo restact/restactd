@@ -74,6 +74,32 @@ pub(crate) fn redact_url(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// ADR-0100 hardening ruling A3 (2026-09-25): every diagnostic line built
+/// from a `RESTACT_SECRETS_URL` strips a query string or fragment in
+/// ADDITION to [`redact_url`]'s userinfo strip -- a query can carry a
+/// bearer token, and the OpenBao secrets surface (ADR-0087 D2/D3) has its
+/// own, stricter contract than [`redact_url`]'s general-purpose JWKS
+/// callers, whose pinned tests (`redact_url_strips_user_and_password` among
+/// them) deliberately keep a JWKS URL's query/fragment intact -- those are
+/// diagnostically useful there and are never an OpenBao concern. This is a
+/// SIBLING, not an edit to `redact_url` itself, precisely so that pin never
+/// moves.
+///
+/// A literal `?` or `#` can only begin a query or fragment once past a
+/// complete authority + path (RFC 3986 forbids either occurring unescaped
+/// inside an authority or a path segment), so truncating `redact_url`'s own
+/// (already userinfo-scrubbed) output at the first one found is exact, not
+/// a heuristic re-parse -- and the placeholder case (`redact_url` already
+/// refused to disambiguate the input) passes through unchanged, since it
+/// names nothing further to strip.
+pub(crate) fn redact_secrets_url(url: &str) -> String {
+    let redacted = redact_url(url);
+    match redacted.find(['?', '#']) {
+        Some(i) => redacted[..i].to_string(),
+        None => redacted.into_owned(),
+    }
+}
+
 /// [`redact_url`] step 3's splice: cut `s`'s userinfo span out of the RAW
 /// string (preserving the operator's own spelling) rather than
 /// re-serializing through `url::Url`. The span runs from just after the

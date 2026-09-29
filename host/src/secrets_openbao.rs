@@ -293,7 +293,12 @@ fn parse_openbao_url(url: &str) -> io::Result<(String, String)> {
     // open" fatal line in `secrets.rs`, which quotes `e`'s `Display`). The
     // real `url` is left untouched for the actual scheme/host/mount split —
     // this is a logging fix, not a change to what gets parsed or connected.
-    let redacted = crate::telemetry::redact_url(url);
+    //
+    // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url` (not
+    // plain `redact_url`) so a query string riding along `url` (e.g. a
+    // mount-less `http://host:8200?tok=...`) never rides into one of this
+    // function's own error messages either.
+    let redacted = crate::telemetry::redact_secrets_url(url);
     let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
         ("https://", r)
     } else if let Some(r) = url.strip_prefix("http://") {

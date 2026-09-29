@@ -2141,17 +2141,26 @@ fn jwks_url_is_secure(url: &str) -> bool {
     };
     match parsed.scheme() {
         "https" => true,
-        "http" => match parsed.host() {
-            // `url` already normalizes a domain host to lowercase ASCII, so a
-            // literal string comparison is case-insensitive by construction.
-            // A trailing-dot FQDN (`localhost.`) is a DIFFERENT domain string
-            // and is refused here, not inferred as an alias via DNS.
-            Some(url::Host::Domain(d)) => d == "localhost",
-            Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
-            Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
-            None => false,
-        },
+        "http" => parsed.host().is_some_and(|h| host_is_loopback(&h)),
         _ => false, // any other scheme (or none) → refused
+    }
+}
+
+/// The definition of "loopback" [`jwks_url_is_secure`] uses, factored out so
+/// the ADR-0100 hardening OpenBao plaintext-to-non-loopback WARN
+/// (`secrets.rs`'s `open_openbao_backend`, 2026-09-25 ruling A1) shares the
+/// SAME `url::Url`-parsed definition rather than a second hand-rolled scan —
+/// exactly the class of bug (a naive `/`-splitting check reading a smuggled
+/// `#@127.0.0.1` fragment as the host) `jwks_url_is_secure`'s own doc comment
+/// documents for the JWKS case. `url` already normalizes a domain host to
+/// lowercase ASCII, so the literal comparison below is case-insensitive by
+/// construction; a trailing-dot FQDN (`localhost.`) is a DIFFERENT domain
+/// string and is refused here, not inferred as an alias via DNS.
+pub(crate) fn host_is_loopback(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(d) => *d == "localhost",
+        url::Host::Ipv4(addr) => addr.is_loopback(),
+        url::Host::Ipv6(addr) => addr.is_loopback(),
     }
 }
 
