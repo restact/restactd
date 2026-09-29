@@ -239,20 +239,24 @@ for example, `restact.guestbook` would NOT be excluded) — is excluded from exp
 on both the trace and the log layer, never exported regardless of `RESTACT_LOG` (metrics have no
 instruments today, so this exclusion has nothing to apply to there).
 
-**`RESTACT_LOG` also gates export**, spans and logs alike, but it is not an on/off switch for the
-whole signal: its filter applies to the whole subscriber, so only the spans and log events it
-admits are exported at all — the default admits the host's own spans and log targets at `info` and
-above, which includes the INFO request spans (`http.server`, `restact.auth`, `restact.invoke`) that
-supply a log record's trace/span ids and its `http.route`/`restact.verb.route`/`enduser.id`
-attributes (read from the active span context, never from the event itself). **At the default
-filter**, a WARN/ERROR record firing mid-request carries all of that (`enduser.id` **raw**, since
-`enduser=raw` is the default). **Under a filter above `info`**, e.g. `RESTACT_LOG=warn`, those INFO
-request spans are never created at all — no spans export, full stop — so a WARN/ERROR record on some
-other admitted target still exports, but with no trace id, no span id, and none of the three
-attributes: there is nothing left to read them from. (The `restact.access` line itself is always
-INFO, so it stops exporting under `warn` regardless of this effect.) Only `RESTACT_LOG=off` (or any
-directive that disables every admitted target) exports nothing at all, while the boot line still
-reads `telemetry: otlp …`.
+**Amendment (2026-09-29, ADR-0100 C.10, C10-dec-1).** `RESTACT_LOG` does **NOT** gate export.
+Earlier text here (true at C.7b, 2026-09-24) said the export layers shared the stderr `EnvFilter`,
+so raising `RESTACT_LOG` above `info` (e.g. `RESTACT_LOG=warn`) silently narrowed export too — proven
+live (R2-1, C.7b review round 2): under `warn`, the INFO `http.server`/`restact.auth` request spans
+were never CREATED at all (a bare `EnvFilter` layer mixed into the same registry as the export
+layers' own per-layer filters acts as a GLOBAL gate on `tracing`'s callsite-interest cache, not a
+per-layer one), so a WARN/ERROR log record on some other admitted target still exported, but with no
+trace id, no span id, and none of the three span-context attributes. That coupling is now removed:
+`RESTACT_LOG` is attached to the stderr layer ONLY, and the OTel trace/log layers carry their OWN
+fixed filter — the same target allowlist as before, plus a **fixed `INFO` level ceiling**,
+independent of `RESTACT_LOG` in EITHER direction. Concretely: **under `RESTACT_LOG=warn`**, the INFO
+request spans still export, and an admitted log record still carries its trace/span ids and
+attributes exactly as at the default filter (`enduser.id` **raw**, since `enduser=raw` is the
+default) — raising stderr's own verbosity narrows stderr only, never export. **Under
+`RESTACT_LOG=debug`**, a DEBUG-level event on an admitted target (e.g. `restact.sse`'s subscribe
+marker) reaches stderr but still does NOT export — lowering stderr's own verbosity widens stderr
+only, never export. The only way to stop export of an admitted target is `OTEL_SDK_DISABLED=true`,
+`RESTACT_WORKER`, or removing the endpoint — never `RESTACT_LOG`.
 
 **The sampling decision is always LOCAL** ([ADR-0100](../spec/decisions/0100-observability-tracing-otlp.md)
 D8, C.8). `OTEL_TRACES_SAMPLER` accepts exactly `always_on`, `always_off`, `traceidratio`, or unset
