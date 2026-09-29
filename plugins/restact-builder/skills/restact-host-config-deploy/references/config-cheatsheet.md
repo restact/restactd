@@ -12,7 +12,8 @@ same set.
 | `RESTACT_DATA_DIR` | *(unset)* | Durable content-addressed FsStore at this path. Absent → in-memory, ephemeral (lost on restart). Set but unopenable/corrupt (unwritable dir, or a corrupt manifest) → **fatal boot refusal, exit 1** — never a silent fallback. |
 | `RESTACT_DATABASE_URL` | *(unset)* | PostgreSQL active-active backend. Precedence over `RESTACT_DATA_DIR`. Needs `--features postgres` (else warns + falls back). Bad URL is fatal. |
 | `RESTACT_OPENAPI_SPEC` | *(unset)* | Path to an operator-authored OpenAPI 3.1 base document (ADR-0055) that `GET /openapi.json` merges with the live generated parts — `x-restact` + each verb's descriptor always stay live, the base is the only source of data-plane documentation. `.yaml`/`.yml` parses as YAML, else JSON. Bad file is fatal. |
-| `RESTACT_SITE_DIR` | `site` | Static site + playground directory. |
+| `RESTACT_SITE_DIR` | `site` | Directory the static site + playground read from when on; the example-verb bootstrap also reads `RESTACT_SITE_DIR/examples` in every mode. |
+| `RESTACT_BUILTIN_SITE` | *(unset)* | Stock binary only. `1`/`true` → mount the built-in site + `repo_doc` in-repo-docs fallback (ADR-0106). **Off by default** (repo_doc is a working-directory disclosure). No effect on an embedding binary — use `HostBuilder::with_builtin_site()` there instead. |
 | `RESTACT_CORS_ALLOW_ORIGIN` | *(unset)* | Unset/empty → CORS off (same-origin). An exact origin / comma list / `*` → emit `Access-Control-*` + answer preflight. No credentials reflected (bearer auth, not cookies), so `*` is legal. |
 
 ## Authentication (ordered chain: trusted header → OIDC → HS256 → anonymous)
@@ -113,6 +114,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_DEMO_NATIVE` | off | `1` → register demo native verb `sys:objects` (exercise the native path). |
+| `RESTACT_BUILTIN_SITE` | off | `1`/`true` → mount the built-in static site + `repo_doc` fallback (ADR-0106; see Core/storage above). |
 | `RESTACT_DEMO_WASM` | *(unset)* | Path to a demo component bootstrapped at startup. |
 | `RESTACT_JS_RUNNER_WASM` | *(built path)* | QuickJS runner for `text/javascript`. Absent → JS tier off (its MIME → `415`). |
 | `RESTACT_PY_RUNNER_WASM` | *(built path)* | monty runner for `text/x-python`. Absent → Python tier off (`415`). |

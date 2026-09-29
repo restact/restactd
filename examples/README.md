@@ -28,7 +28,7 @@ bindings` does it without compiling.
   `object` capability ([ADR-0023](../spec/decisions/0023-object-data-capability.md)) and returns a
   styled HTML page (`produces=text/html`). The host's `bootstrap_docs` deploys it on `docs` and
   seeds `docs/*.md`, so the project's own documentation is rendered live by this verb (see
-  `/docs.html`). Built by `scripts/build-examples.sh`.
+  `/docs.html`, which needs `RESTACT_BUILTIN_SITE=1`). Built by `scripts/build-examples.sh`.
 
 ## Spike test verbs (security spine)
 

@@ -20,7 +20,7 @@ that implements them.
 | [`sdk/`](../sdk/) | **Guest SDK** | Guidance and (eventually) libraries for *writing* verbs. Rust is the reference path today. |
 | [`examples/`](../examples/) | **Sample verbs** | `word-count` (function), `summarize` (action + composition), and the spike test verbs that exercise the security spine. |
 | [`conformance/`](../conformance/) | **Conformance suite** | A black-box runner that drives *any* compliant server and is the executable definition of "compliant". |
-| [`site/`](../site/) | **Website + playground** | Static site and an interactive verb playground, served same-origin by the host. |
+| [`site/`](../site/) | **Website + playground** | Static site and an interactive verb playground, served same-origin by the host — opt-in (`RESTACT_BUILTIN_SITE=1`, ADR-0106; off by default). |
 | [`scripts/`](../scripts/) | **Dev/test scripts** | Bootstrap, builds, and the black-box test suites. See [Development](development.md). |
 
 ## The host (`host/src/`)
@@ -31,7 +31,7 @@ The reference server has two planes — a **management plane** (deploy and confi
 ```
                        ┌─────────────────────────────────────────────┐
    HTTP request  ───▶  │  lib.rs   (axum: routing, dispatch, errors)  │
-                       │   • /healthz, static site, in-repo docs      │
+                       │   • /healthz, site + in-repo docs (opt-in)   │
                        │   • /.well-known/restact  (discovery)        │
                        │   • /v1/modules           (upload/deploy)    │
                        │   • /v1/<obj>:<verb>      (invoke)           │

@@ -32,11 +32,13 @@ gotchas.
 
 ```sh
 cargo build -p restact-host
-cargo run   -p restact-host          # serves the site + API on http://127.0.0.1:8080
+cargo run   -p restact-host          # serves the API on http://127.0.0.1:8080
 ```
 
-> Shortcuts: `make build && make run` does the same, and `make docker-run` (after `make
-> docker-build`) runs it in a container with no local toolchain. See
+> Shortcuts: `make build && make run` builds and serves the API, and adds the built-in site
+> (`RESTACT_BUILTIN_SITE=1`, ADR-0106 — a bare `cargo run` above does not). `make docker-run`
+> (after `make docker-build`) runs it in a container, also with the site on, with no local
+> toolchain. See
 > [Development → Make targets](development.md#make-targets) and [→ Docker](development.md#docker).
 
 In another terminal, confirm it's up:

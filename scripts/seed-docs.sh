@@ -43,4 +43,4 @@ print(f"    seeded docs/{name}")
 PY
 done
 
-echo "==> done. Try: $B/v1/docs/architecture  and  $B/docs.html"
+echo "==> done. Try: $B/v1/docs/architecture  and  $B/docs.html (with RESTACT_BUILTIN_SITE=1)"

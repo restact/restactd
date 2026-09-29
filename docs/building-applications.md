@@ -75,17 +75,29 @@ fn main() -> anyhow::Result<()> {
 your `HostBuilder`, bootstraps, and serves. The stock binary is literally
 `fn main() { restact_host::run_default() }` — `run_default()` is `run(configure_host())` with the
 default extension set. **Your binary keeps every operational knob in [Configuration](configuration.md)**;
-embedding only *adds* native verbs and routes.
+embedding only *adds* native verbs and routes — and, opt-in, the reference host's own built-in
+static site (`HostBuilder::with_builtin_site()`, [ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)).
+A default `HostBuilder` never mounts it, so `GET /` and the other site paths are free for your own
+routes.
 
 ### `HostBuilder`
 
-A builder collected before serving. Two registration methods, both chainable:
+A builder collected before serving. Three chainable methods:
 
 ```rust
 HostBuilder::new()
     .register_native_verb(route, spec, handler)   // a host-implemented verb
     .register_route(method, path, handler)        // a custom non-/v1 HTTP route
+    .with_builtin_site()                          // opt in to the reference host's own site
 ```
+
+`with_builtin_site()` ([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)) mounts
+the reference host's demo static site (10 pages, `/uses/{name}`, 3 assets, 6 example sources) AND
+its `repo_doc` fallback, which serves six top-level directories of the process's **working
+directory** read-only — a disclosure surface, not something to turn on casually off-box. It's
+idempotent, takes no argument, and there's no disabling counterpart: **off is the default**, so a
+plain `HostBuilder::new()` never mounts it and `GET /`/`GET /index.html`/etc. are ordinary
+custom-route territory for your own `register_route` calls.
 
 `HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for **process
 isolation**: under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary, so it
@@ -179,8 +191,10 @@ control-plane methods (`reset`/`remove`/`set_policy`/…), so a custom route can
 construction. **Auth is the handler's concern**: federation routes verify their own HTTP signatures
 and choose the principal; a public WebFinger uses `Principal::anonymous`. [`RouteResponse`](../host/src/lib.rs)
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
-Custom routes are mounted only in the parent's router; a path that collides with a built-in route
-panics at startup (an operator error, surfaced loudly).
+Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
+built-in route panics at startup (an operator error, surfaced loudly). The 20 built-in site paths
+([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)) are free custom-route territory
+unless `with_builtin_site()` is on, in which case they collide like any other built-in.
 
 ## The enablers
 
