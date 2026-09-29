@@ -32,6 +32,7 @@ as closures so the error type is inferred from the `NativeHandler` alias.)
 HostBuilder::new() -> Self                        // Default; cheap to Clone (handlers are Arc)
   .register_native_verb(route: impl Into<String>, spec: NativeVerbSpec, handler: NativeHandler) -> Self
   .register_route(method: &str, path: impl Into<String>, handler: RouteHandler) -> Self
+  .with_builtin_site() -> Self                     // opt-in (ADR-0106); off by default
 ```
 
 - `route` is a REST/ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`).
@@ -39,6 +40,13 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   an unparseable or unsupported method (e.g. `CONNECT`/`TRACE`) is **warned to stderr and
   skipped**, never silently downgraded. `path` is an axum route pattern
   (`/.well-known/webfinger`, `/users/{id}`).
+- `with_builtin_site()` mounts the reference host's own demo static site (10 pages,
+  `/uses/{name}`, 3 assets, 6 example sources) AND the `repo_doc` fallback that serves six
+  top-level directories of the process's working directory read-only. Idempotent, no argument,
+  no disabling counterpart — **off is the default**, so those paths are ordinary free
+  custom-route territory unless this is called. The stock binary reads
+  `RESTACT_BUILTIN_SITE=1`/`true` for the same effect; an embedding binary is unaffected by
+  that variable and must call this method itself.
 - **Determinism rule:** under `RESTACT_ISOLATION=process` the worker re-execs the binary and
   rebuilds the builder — registrations must be identical to the parent's. Reading inherited
   env vars is fine; random/wall-clock decisions are not.
@@ -104,6 +112,10 @@ RouteError::new(status: u16, detail: impl Into<String>)         // -> applicatio
 `object_put_blob` / `query_objects` / `invoke` / `resolve_kind`, **each taking an explicit
 `&Principal`** — so the route chooses the identity it acts as. `Principal::anonymous` is the
 public default; a federation route verifies its own signatures and picks the principal.
+
+A `(path, method)` collision with a built-in route panics at startup. On a default
+`HostBuilder` the 20 built-in-site paths (`GET /`, `/index.html`, …) are NOT built-in — they
+collide only when `with_builtin_site()` is also called.
 
 ## Enablers (mostly ADR-0053)
 
