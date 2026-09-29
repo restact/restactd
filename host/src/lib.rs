@@ -1469,7 +1469,15 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
     let addr = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    println!("REST/ACT host (spike) on http://{addr}");
+    // ADR-0100 hardening ruling B (2026-09-25): report the address the OS
+    // ACTUALLY bound, via `listener.local_addr()`, never the configured
+    // `addr` string verbatim — for a fixed, nonzero port the two are the
+    // same text (byte-identical, pinned by
+    // `f_port_fixed_bind_boot_line_is_byte_identical_to_today`), but
+    // `RESTACT_BIND=<host>:0` asks the OS to choose a port, and printing the
+    // literal `:0` back is a port no caller can ever dial.
+    let bound_addr = listener.local_addr()?;
+    println!("REST/ACT host (spike) on http://{bound_addr}");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
