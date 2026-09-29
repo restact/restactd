@@ -211,6 +211,10 @@ fn free_port() -> u16 {
     l.local_addr().expect("local_addr").port()
 }
 
+#[path = "support/bound_port.rs"]
+mod bound_port;
+use bound_port::wait_for_bound_port;
+
 /// Every ADR-0100 knob this file exercises, explicitly unset on the
 /// baseline `Command` so one test's env never leaks into another's
 /// expectations by inheritance from the shell (matching every sibling
@@ -275,21 +279,40 @@ struct HostProc {
 }
 
 impl HostProc {
+    /// F-PORT (ADR-0100 C.10, review-C10.md N-1): hands the child a literal
+    /// `RESTACT_BIND=127.0.0.1:0` -- no port is reserved-and-dropped by this
+    /// harness -- and reads the REAL port the OS chose off the child's own
+    /// post-bind boot line (`bound_port::wait_for_bound_port`), the same
+    /// mechanism `support/c7a_host.rs::start_in` uses. `free_port()` above
+    /// stays, for the deliberately-closed-port controls elsewhere in this
+    /// file (e.g. `:1284`).
     fn start(extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
-        let port = free_port();
         let bin = env!("CARGO_BIN_EXE_restact-host");
         let mut cmd = Command::new(bin);
-        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         strip_telemetry_env(&mut cmd);
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn().expect("spawn restact-host");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stdout_log = Arc::new(Mutex::new(Vec::new()));
+        let stdout_log2 = stdout_log.clone();
+        std::thread::spawn(move || {
+            let mut stdout = stdout;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => stdout_log2.lock().expect("stdout mutex").extend_from_slice(&buf[..n]),
+                }
+            }
+        });
         let stderr = child.stderr.take().expect("piped stderr");
         let log = Arc::new(Mutex::new(Vec::new()));
         let log2 = log.clone();
@@ -303,6 +326,7 @@ impl HostProc {
                 }
             }
         });
+        let port = wait_for_bound_port(&mut child, &stdout_log, &log, Duration::from_secs(45));
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {

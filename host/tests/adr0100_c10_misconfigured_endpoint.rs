@@ -17,11 +17,18 @@
 //! line and C.7a's shutdown bound already exist. This file is new coverage
 //! of an existing mechanism (the closed-port shape specifically, as opposed
 //! to `adr0100_c7a_shutdown.rs`'s live/hung-collector shapes), so it is
-//! GREEN against unmodified C.7a–C.9 code; it reproduces the RED shutdown
-//! mutation below to prove it is a real pin, not a vacuous one.
+//! GREEN against unmodified C.7a–C.9 code.
 //!
-//! Mutation this file must catch: remove/inflate `telemetry.rs`'s
-//! `SHUTDOWN_BOUND` (2s) → the SIGTERM-exit-within-bound pin reddens.
+//! This file's shutdown assertion is NOT sensitive to removing/inflating
+//! `telemetry.rs`'s `SHUTDOWN_BOUND`: a closed port refuses the connection
+//! instantly (ECONNREFUSED), so shutdown here finishes fast regardless of
+//! the bound's value — a closed port is inherently insensitive to a
+//! shutdown-flush timeout. The bound itself is pinned by
+//! `adr0100_c7a_shutdown.rs::c7a_pin7b_hung_collector_exit_is_bounded`,
+//! whose hung-collector endpoint (accepts, never answers) is the shape that
+//! actually blocks on the bound; removing/inflating `SHUTDOWN_BOUND` reddens
+//! that test, not this one (review-C10.md B-2(a); verified live,
+//! state-C10.md §Mutations).
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
 //! --test adr0100_c10_misconfigured_endpoint`.

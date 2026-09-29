@@ -930,18 +930,21 @@ const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
 /// a non-test build WITHOUT `otel`, which has no caller.
 ///
 /// **ADR-0100 C.10 (C10-dec-1): this TARGET allowlist is deliberately kept
-/// level-agnostic — the fixed `INFO` export ceiling lives in
-/// [`export_level_ceiling`], a SEPARATE combinator applied only at the two
-/// export layer call sites (`otlp::trace_layer`/`otlp::log_layer`), never
-/// baked in here.** Reusing this exact function is also what
-/// `spans_tests.rs`'s `install_capture()` does to exercise facade SHAPE (span
-/// tree, event fields) in-process, with no export layer and no `RESTACT_LOG`
-/// interaction at all — deliberately reusing a level floor here (as the
-/// `install_capture()` doc comment above already explains for its OWN
-/// historical `LevelFilter::INFO` reversion) would silently change what that
-/// harness can see, for a reason that has nothing to do with export. See
-/// `export_level_ceiling`'s own doc comment for the R2-1 mechanism this
-/// splits away from the target check.
+/// level-agnostic — the fixed `INFO` export ceiling is NOT folded in here.
+/// It is a bare `tracing_subscriber::filter::LevelFilter::INFO`, composed
+/// with THIS function via `.and(...)` as a SEPARATE combinator, only at the
+/// two export layer call sites (`otlp::trace_layer`/`otlp::log_layer`) —
+/// there is no separate named `export_level_ceiling` function; the ceiling
+/// is that inline `LevelFilter::INFO` at each call site.** Reusing this
+/// exact function is also what `spans_tests.rs`'s `install_capture()` does
+/// to exercise facade SHAPE (span tree, event fields) in-process, with no
+/// export layer and no `RESTACT_LOG` interaction at all — deliberately
+/// reusing a level floor here (as the `install_capture()` doc comment above
+/// already explains for its OWN historical `LevelFilter::INFO` reversion)
+/// would silently change what that harness can see, for a reason that has
+/// nothing to do with export. See `otlp::trace_layer`/`otlp::log_layer`'s
+/// own doc comments for the R2-1 mechanism this splits away from the target
+/// check.
 #[cfg_attr(not(any(test, feature = "otel")), allow(dead_code))]
 pub(crate) fn export_filter<S>() -> impl tracing_subscriber::layer::Filter<S> {
     tracing_subscriber::filter::FilterFn::new(|meta: &tracing::Metadata<'_>| {
@@ -3140,11 +3143,14 @@ mod otlp {
     /// D3's `export=` term: a bounded, non-fatal `force_flush` right after
     /// the providers are built. Honest limit: it runs BEFORE the trace layer
     /// is installed, so the span queue is ALWAYS empty and the batch
-    /// processor exports nothing — in C.7a `export=` is therefore always
-    /// `ok` and says nothing about whether the collector is reachable;
-    /// `failed(…)` is effectively unreachable until a real reachability
-    /// probe (D3's test (iv), C.10). `<class>` is a closed enum, never an
-    /// error string: `timeout` or `error`.
+    /// processor exports nothing — `export=` is therefore always `ok` and
+    /// says nothing about whether the collector is reachable; `failed(…)`
+    /// is UNREACHABLE from this call site (M-1, ADR-0100 C.10, 2026-09-29):
+    /// D3(iv)'s misconfigured-endpoint control proved this live against a
+    /// closed port, and this ADR's C.10 ruling explicitly declined to add a
+    /// reachability probe to make `failed(…)` reachable here — see D3(iv)'s
+    /// own amendment for the operator-visible consequence. `<class>` is a
+    /// closed enum, never an error string: `timeout` or `error`.
     fn boot_flush(provider: Option<&SdkTracerProvider>) -> &'static str {
         let Some(p) = provider.cloned() else {
             return "ok";

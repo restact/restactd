@@ -9,8 +9,11 @@
 //! and conversely, WIDENING stderr verbosity (`RESTACT_LOG=debug`) must
 //! never widen export either. The fix: `RESTACT_LOG` is attached to the
 //! stderr layer ONLY (`.with_filter()`, never a bare `.with(filter)` on the
-//! whole registry), so `export_filter()`'s OWN fixed INFO ceiling —
-//! independent of whatever `RESTACT_LOG` says — is what governs export.
+//! whole registry), so a fixed `LevelFilter::INFO` — composed with
+//! `export_filter()` via `.and(...)` as a SEPARATE combinator at each export
+//! layer's own call site (`otlp::trace_layer`/`otlp::log_layer`), never
+//! folded into `export_filter()` itself — is what governs export, wholly
+//! independent of whatever `RESTACT_LOG` says.
 //!
 //! Three pins:
 //! - pin 1: under `RESTACT_LOG=warn`, a normal request still exports its
@@ -27,11 +30,12 @@
 //! RED before C.10: pin 1 fails (the `http.server` span/`restact.access`
 //! record never export under `RESTACT_LOG=warn`, R2-1's proven bug); pin 2
 //! fails as a NEGATIVE (the DEBUG `restact.sse` event WAS wrongly exported,
-//! because `export_filter()` had no level ceiling before this change).
+//! because neither export layer had a level ceiling before this change).
 //!
 //! Mutations this file must catch: put `RESTACT_LOG`'s filter back on the
 //! export layer (bare `.with(filter)` ahead of `trace_layer`/`log_layer`) →
-//! pin 1 RED; drop `export_filter()`'s INFO ceiling → pin 2 RED.
+//! pin 1 RED; drop the `LevelFilter::INFO` ceiling at the two export layer
+//! call sites → pin 2 RED.
 //!
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
 //! --test adr0100_c10_export_decouple`.
