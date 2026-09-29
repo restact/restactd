@@ -59,8 +59,8 @@ every upload might be malicious, and is built so that it doesn't matter.
 ## Quick start
 
 ```sh
-./scripts/bootstrap.sh          # install the toolchain (Rust + wasm tooling)
-cargo run -p restact-host       # serve the site + API on http://127.0.0.1:8080
+./scripts/bootstrap.sh                        # install the toolchain (Rust + wasm tooling)
+RESTACT_BUILTIN_SITE=1 cargo run -p restact-host  # serve the site + API on http://127.0.0.1:8080
 curl localhost:8080/healthz     # -> ok
 
 # invoke the bootstrapped demo verb
@@ -117,7 +117,7 @@ existing tool can.
 | [`examples/`](examples/) | Sample verbs - `:wordCount`, `:summarize`, [`render-html`](examples/render-html/) (renders these docs from object data), and the security-spine demos. |
 | [`conformance/`](conformance/) | Black-box conformance suite for any compliant server. |
 | [`mcp/`](mcp/) | verbsmith, the MCP bridge: exposes a REST/ACT host's verbs as MCP tools and its objects as MCP resources ([`mcp/CLAUDE.md`](mcp/CLAUDE.md)). |
-| [`site/`](site/) | Website + interactive playground (served by the host): author, deploy, and load/edit verbs, and browse/seed object data - a full build-and-test loop. |
+| [`site/`](site/) | Website + interactive playground (opt-in, `RESTACT_BUILTIN_SITE=1` — `make run` sets it): author, deploy, and load/edit verbs, and browse/seed object data - a full build-and-test loop. |
 | [`scripts/`](scripts/) | Bootstrap, builds, and the black-box test suites. |
 | [`plugins/`](plugins/) | AI-agent skills (Claude Code plugin marketplace + Codex/Cursor `.agents/skills`). |
 | [`Makefile`](Makefile) | Consolidated commands (`make help`) - build, run, test, CI gates, Docker. |
@@ -141,7 +141,8 @@ gated **object-data capability**
 ([ADR-0023](spec/decisions/0023-object-data-capability.md)) lets verbs read and write the data of
 the object they're bound to (`get`/`set`/`get-at`) and exposes a minimal data plane, dogfooded by
 rendering this project's own docs through a sandboxed verb (`docs/<name>:renderHTML`; see
-[`/docs.html`](site/docs.html)). The ambient **caller-identity capability**
+[`/docs.html`](site/docs.html), which needs `RESTACT_BUILTIN_SITE=1`). The ambient
+**caller-identity capability**
 ([ADR-0027](spec/decisions/0027-caller-identity-capability.md)) lets a verb read its runs-as-caller
 (`subject`/`roles`/`scopes`/`claim`) across all three tiers, for audit and per-user data. Remaining
 deferred work is catalogued in [`DEFERRED.md`](DEFERRED.md).

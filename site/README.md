@@ -12,8 +12,8 @@ it **same-origin**, so the live playground talks to the API with no CORS setup.
 ## View it
 
 ```sh
-cargo run -p restact-host           # serves the site + API on :8080
-open http://localhost:8080/         # landing page → "Open the playground →"
+RESTACT_BUILTIN_SITE=1 cargo run -p restact-host   # serves the site + API on :8080 (ADR-0106; off by default)
+open http://localhost:8080/                        # landing page → "Open the playground →"
 ```
 
 The host serves only the four fixed assets above (`RESTACT_SITE_DIR`, default `site/`) — no path

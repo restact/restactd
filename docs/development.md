@@ -58,7 +58,8 @@ Variables are overridable, e.g. `make docker-run PORT=9090 TAG=v0.1.0`.
 
 ```sh
 cargo build -p restact-host          # or: make build
-cargo run   -p restact-host          # serves the site + API on :8080  (make run)
+cargo run   -p restact-host          # serves the API on :8080; `make run` adds the site
+                                      # (RESTACT_BUILTIN_SITE=1, ADR-0106)
 ```
 
 Build an example verb (from its own directory, since it's outside the workspace):

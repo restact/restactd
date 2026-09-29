@@ -4,8 +4,10 @@ The wire surface of the reference host. This is a practical reference; the norma
 are in the [Internet-Draft](../spec/draft-byrd-restact-protocol-00.md) and the conceptual model in
 [`spec/concepts.md`](../spec/concepts.md).
 
-All API routes are under `/v1`. The host also serves `/healthz`, the discovery document, the
-static site, and curated in-repo documentation.
+All API routes are under `/v1`. The host also serves `/healthz` and the discovery document
+unconditionally, plus — opt-in via `RESTACT_BUILTIN_SITE=1`
+([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)) — the static site and
+curated in-repo documentation.
 
 > **`curl` + `{id}` patterns.** When a route contains literal braces (bound-verb patterns), pass
 > `-g` (globoff) or URL-encode them as `%7Bid%7D`, or curl mangles the path.
@@ -410,8 +412,8 @@ owner-filtered (feature token `operations-listing`).
 | `GET /healthz` | Liveness probe (`ok`). |
 | `POST /admin/reset` | Operator clean-reset (ADR-0047, opt-in) — see below. |
 | `POST /admin/checkpoint` | Durable checkpoint (ADR-0048, opt-in) — see below. |
-| `GET /` and the site pages | The static website + in-browser playground. |
-| In-repo docs | The host serves curated documentation directories (`spec/`, `openapi/`, `examples/`, `conformance/`, `wit/`, `docs/`) read-only, restricted to documentation file types. |
+| `GET /` and the site pages | The static website + in-browser playground — opt-in, `RESTACT_BUILTIN_SITE=1` ([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)); off by default. |
+| In-repo docs | The host serves curated documentation directories (`spec/`, `openapi/`, `examples/`, `conformance/`, `wit/`, `docs/`) read-only, restricted to documentation file types — the same opt-in switch as the site above (ADR-0106); off by default. |
 
 ### Operator clean-reset (`POST /admin/reset`)
 
