@@ -168,7 +168,7 @@ use http_util::{
     empty_response, etag_response, invoke_error_parts, invoke_error_to_problem, json_response,
     octet_response, options_response, problem, problem_value,
 };
-use site::{healthz, repo_doc, site_asset, use_case_page};
+use site::{healthz, repo_doc};
 
 // The HTTP handlers now live in the per-concern modules below; `build_router`
 // and the `handle_v1` dispatcher reference them by name.
@@ -596,11 +596,32 @@ struct RouteSpec {
 pub struct HostBuilder {
     native_verbs: Vec<(String, wasm_exec::NativeVerbSpec, wasm_exec::NativeHandler)>,
     routes: Vec<RouteSpec>,
+    // ADR-0106 D1: `#[derive(Default)]` gives `false` — no built-in site — which is
+    // the correct default under the ruling. `with_builtin_site()` below flips it;
+    // `build_router_with` (below) merges the site block + `repo_doc` fallback only
+    // when it's set, and `serve()` reads it via `builtin_site()` before building the
+    // router.
+    builtin_site: bool,
 }
 
 impl HostBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Mount the reference host's built-in static site AND its repo-doc fallback
+    /// (ADR-0106 D1). Chainable, consuming and idempotent, like
+    /// [`HostBuilder::register_route`]. There is no disabling counterpart: off is
+    /// the default, so nothing needs to turn the site off again.
+    pub fn with_builtin_site(mut self) -> Self {
+        self.builtin_site = true;
+        self
+    }
+
+    /// Read the switch (ADR-0106 D7) — used by `serve()` to choose the router it
+    /// builds, and by tests to assert the default builder's state.
+    pub(crate) fn builtin_site(&self) -> bool {
+        self.builtin_site
     }
 
     /// Register a native verb (ADR-0052) at `route`.
@@ -670,9 +691,11 @@ impl HostBuilder {
 }
 
 /// The stock host's extension set. By default it registers NOTHING (behavior is
-/// byte-identical to a host without ADR-0052). Setting `RESTACT_DEMO_NATIVE=1` adds
-/// THREE demo surfaces, none of which exist on a default host (I8, fix round 2 — this
-/// comment used to name only the first):
+/// byte-identical to a host without ADR-0052). Independently, setting
+/// `RESTACT_BUILTIN_SITE=1` mounts the built-in static site + the `repo_doc`
+/// in-repo-docs fallback (ADR-0106; off by default, see below). Setting
+/// `RESTACT_DEMO_NATIVE=1` adds THREE demo surfaces, none of which exist on a
+/// default host (I8, fix round 2 — this comment used to name only the first):
 /// - the native verb `sys:objects` — a function that lists the caller's readable
 ///   object paths via the native `query` capability (run-as-caller ACL) — so the
 ///   native-verb path can be exercised end-to-end (and under process isolation, since
@@ -684,6 +707,15 @@ impl HostBuilder {
 ///   off-box, not an inert read like the other two.
 fn configure_host() -> HostBuilder {
     let mut b = HostBuilder::new();
+    // ADR-0106 D2: independent of RESTACT_DEMO_NATIVE — an operator sets either,
+    // both or neither. Only `1`/`true` (trimmed, case-insensitive) turn the site
+    // on; anything else, including a typo, fails closed. Read only here, never in
+    // `run()`/`serve()`/`build_router` — an embedder fixes its own surface in code
+    // via `HostBuilder::with_builtin_site()`, and this variable has no effect on
+    // an embedding binary.
+    if env_bool("RESTACT_BUILTIN_SITE") {
+        b = b.with_builtin_site();
+    }
     let demo = env_bool("RESTACT_DEMO_NATIVE");
     if demo {
         let handler: wasm_exec::NativeHandler = Arc::new(|ctx: &mut wasm_exec::NativeCtx| {
@@ -889,8 +921,9 @@ fn configure_host() -> HostBuilder {
 }
 
 /// Run the host with the stock extension set ([`configure_host`] — the native demo
-/// verbs gated by `RESTACT_DEMO_NATIVE`, otherwise nothing). The `restact-host`
-/// binary's entry point.
+/// verbs gated by `RESTACT_DEMO_NATIVE`, otherwise nothing; the built-in static
+/// site + repo-doc fallback gated by `RESTACT_BUILTIN_SITE`, ADR-0106, otherwise
+/// off). The `restact-host` binary's entry point.
 pub fn run_default() -> anyhow::Result<()> {
     run(configure_host())
 }
@@ -1088,6 +1121,10 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // into the `Executor` arc — the same builder the worker uses. The custom HTTP
     // routes are taken out here for the parent's router (the worker serves no HTTP).
     let custom_routes = builder.take_routes();
+    // ADR-0106 D7: read before `builder` is otherwise consumed; the only site of
+    // this call in the whole binary (D6 — the field never travels through
+    // `AppState`, and `run_worker` never reaches this function at all).
+    let builtin_site = builder.builtin_site();
     builder.apply(&wexec);
     // The event bus (ADR-0039) is owned by the executor; grab a handle before
     // `wexec` is moved into the `Executor` arc so the SSE endpoint can tail the
@@ -1401,7 +1438,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // `authenticate_request` itself reads.
     let cors_jwt_secret = state.jwt_secret.clone();
     let cors_trusted_headers = state.trusted_headers.clone();
-    let app = build_router(state, custom_routes);
+    let app = build_router_with(state, custom_routes, builtin_site);
 
     // Cross-Origin Resource Sharing (ADR-0041). OFF by default: with no
     // `RESTACT_CORS_ALLOW_ORIGIN` the host emits no CORS headers, preserving the
@@ -1527,98 +1564,33 @@ async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Router {
+/// Build the application router, choosing whether the built-in static site +
+/// `repo_doc` fallback are mounted (ADR-0106). `build_router` (below) is a thin
+/// wrapper that passes `false`, so its nine existing test call sites keep
+/// exercising the production default; only `serve()` passes the builder's own
+/// [`HostBuilder::builtin_site`] flag.
+pub(crate) fn build_router_with(
+    state: Arc<AppState>,
+    custom_routes: Vec<RouteSpec>,
+    builtin_site: bool,
+) -> axum::Router {
     let mut router = axum::Router::new()
         .route("/healthz", get(healthz))
         // Readiness (ADR-0050 / review 4B-H3): liveness `/healthz` answers OK while the
         // HTTP listener is up; `/readyz` additionally probes the store (a `SELECT 1` on
         // PostgreSQL), so an orchestrator drains a node whose DB link is down instead of
         // routing to one that would fail-open. In-memory/filesystem stores are always ready.
-        .route("/readyz", get(readyz))
-        // Static site (Phase 6): served same-origin so the playground can call
-        // the API without CORS. Fixed filenames only — no path traversal.
-        .route(
-            "/",
-            get(|| site_asset("index.html", "text/html; charset=utf-8")),
-        )
-        .route(
-            "/index.html",
-            get(|| site_asset("index.html", "text/html; charset=utf-8")),
-        )
-        .route(
-            "/playground.html",
-            get(|| site_asset("playground.html", "text/html; charset=utf-8")),
-        )
-        .route(
-            "/why.html",
-            get(|| site_asset("why.html", "text/html; charset=utf-8")),
-        )
-        .route(
-            "/concepts.html",
-            get(|| site_asset("concepts.html", "text/html; charset=utf-8")),
-        )
-        .route(
-            "/demos.html",
-            get(|| site_asset("demos.html", "text/html; charset=utf-8")),
-        )
-        .route(
-            "/docs.html",
-            get(|| site_asset("docs.html", "text/html; charset=utf-8")),
-        )
-        .route(
-            "/use-cases.html",
-            get(|| site_asset("use-cases.html", "text/html; charset=utf-8")),
-        )
-        .route(
-            "/history.html",
-            get(|| site_asset("history.html", "text/html; charset=utf-8")),
-        )
-        .route(
-            "/reference.html",
-            get(|| site_asset("reference.html", "text/html; charset=utf-8")),
-        )
-        // Use-case detail pages live under site/uses/<name>.html — one handler,
-        // name validated to a bare *.html filename (no traversal).
-        .route("/uses/{name}", get(use_case_page))
-        .route(
-            "/style.css",
-            get(|| site_asset("style.css", "text/css; charset=utf-8")),
-        )
-        .route(
-            "/play.js",
-            get(|| site_asset("play.js", "application/javascript; charset=utf-8")),
-        )
-        .route(
-            "/reference.js",
-            get(|| site_asset("reference.js", "application/javascript; charset=utf-8")),
-        )
-        // The example verb sources, served so the playground editor's "load
-        // example" can fetch them — the same files the host bootstraps as the JS
-        // example verbs (ADR-0024).
-        .route(
-            "/examples/hello.js",
-            get(|| site_asset("examples/hello.js", "text/javascript; charset=utf-8")),
-        )
-        .route(
-            "/examples/whoami.js",
-            get(|| site_asset("examples/whoami.js", "text/javascript; charset=utf-8")),
-        )
-        .route(
-            "/examples/counter.js",
-            get(|| site_asset("examples/counter.js", "text/javascript; charset=utf-8")),
-        )
-        .route(
-            "/examples/hello.py",
-            get(|| site_asset("examples/hello.py", "text/x-python; charset=utf-8")),
-        )
-        .route(
-            "/examples/whoami.py",
-            get(|| site_asset("examples/whoami.py", "text/x-python; charset=utf-8")),
-        )
-        .route(
-            "/examples/counter.py",
-            get(|| site_asset("examples/counter.py", "text/x-python; charset=utf-8")),
-        )
+        .route("/readyz", get(readyz));
+    // ADR-0106 D1/D3/D7: the built-in static site (10 pages, the use-case
+    // route, 3 assets, 6 example sources — `site::site_routes()`) is merged
+    // ONLY when the switch is on, and BEFORE the custom-route loop below, so
+    // a site-on collision with an embedder's own route still panics at the
+    // same point it always has. Off by default: none of those paths exist,
+    // and they are ordinary custom-route territory for an embedder.
+    if builtin_site {
+        router = router.merge(site::site_routes());
+    }
+    router = router
         .route("/.well-known/restact", get(discovery))
         // The generated OpenAPI 3.1 document for the live surface (ADR-0054),
         // advertised as `service.openapi`. Unauthenticated, like discovery.
@@ -1692,17 +1664,22 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
         .route(
             "/v1/subscriptions/{id}",
             get(registrations::subscription_item).delete(registrations::subscription_item),
-        )
-        // Curated read-only access to in-repo docs (the rendered Internet-Draft,
-        // the OpenAPI extension, ADRs, examples, conformance) so the static
-        // site's `../spec/…`, `../openapi/`, etc. links resolve same-origin.
-        // Safelisted top-level dirs only, with canonicalized containment.
-        // Reverted from an earlier leftover
-        // `.fallback_service(axum::routing::any(repo_doc))` — moving
-        // `http.server` to the router-wide layer below removed the per-route
-        // `MethodRouter::layer` this used to pair with, so the two forms are
-        // equivalent now and the plain handler form is simpler.
-        .fallback(repo_doc);
+        );
+    // ADR-0106 D4: the site's own `repo_doc` fallback — curated read-only
+    // access to in-repo docs (the rendered Internet-Draft, the OpenAPI
+    // extension, ADRs, examples, conformance) so the static site's
+    // `../spec/…`, `../openapi/`, etc. links resolve same-origin. Safelisted
+    // top-level dirs only, with canonicalized containment. Mounted only when
+    // the site is on; a site-less host gets `site::not_found`, the SAME
+    // problem+json shape `repo_doc` already gives for any path outside its
+    // safelist (`site::not_found_response`), so a client cannot tell "site
+    // off" from "no such resource". Both accept any method, like today's
+    // `repo_doc`.
+    router = if builtin_site {
+        router.fallback(repo_doc)
+    } else {
+        router.fallback(site::not_found)
+    };
     // Custom routes (ADR-0052 Phase 2): the non-`/v1` surfaces an embedder mounts via
     // `HostBuilder::register_route` (WebFinger, ActivityPub actor/inbox, …). Added
     // before the body-limit layer + before state is baked in, so each sees the same
@@ -1739,6 +1716,16 @@ fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Ro
             MAX_MODULE_BYTES + 2 * 1024 * 1024,
         ))
         .with_state(state)
+}
+
+/// The production default: the built-in site off (ADR-0106 D1). Kept as its
+/// own entry point for its nine existing test call sites (`http_tests` ×6,
+/// `spans_tests` ×2, `mcp_facet` ×1) — `serve()` calls `build_router_with`
+/// directly with the builder's own flag, so this wrapper has no non-test
+/// caller any more.
+#[cfg(test)]
+fn build_router(state: Arc<AppState>, custom_routes: Vec<RouteSpec>) -> axum::Router {
+    build_router_with(state, custom_routes, false)
 }
 
 /// The `http.server` middleware span (ADR-0100 D4): method + matched route

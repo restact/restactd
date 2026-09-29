@@ -47,11 +47,13 @@ route) and `references/hostbuilder.md` for the full distilled API.
 
 ## The workflow
 
-1. **Build a `HostBuilder`** with `HostBuilder::new()`, chaining `.register_native_verb(...)`
-   and `.register_route(...)`. Both are chainable and return `Self`.
+1. **Build a `HostBuilder`** with `HostBuilder::new()`, chaining `.register_native_verb(...)`,
+   `.register_route(...)`, and (opt-in) `.with_builtin_site()`. All three are chainable and
+   return `Self`.
 2. **Serve** with `restact_host::run(builder)` — it opens the configured backends (the same
    `RESTACT_*` env vars as the stock host), applies your builder, bootstraps, and serves.
-   Every operational knob stays in the host config; embedding only *adds* verbs and routes.
+   Every operational knob stays in the host config; embedding only *adds* verbs, routes, and
+   (opt-in) the reference host's own demo site.
 
 ```rust
 use std::sync::Arc;
@@ -104,8 +106,10 @@ it deliberately omits the control plane, so a route can't reach `reset`/`remove`
   Native verbs must resolve identically in parent and worker. Reading env vars to decide what
   to register is fine (the worker inherits them); registering on a random seed or wall-clock
   is **not** — it would make the worker diverge.
-- **A colliding custom-route path panics at startup** (an operator error, surfaced loudly).
-  Custom routes are mounted only in the parent's router; native verbs, in both.
+- **A colliding custom-route `(path, method)` panics at startup** (an operator error, surfaced
+  loudly). Custom routes are mounted only in the parent's router; native verbs, in both. A
+  default `HostBuilder` mounts NO built-in site, so `GET /` and the other 19 site paths are
+  free — they collide only if `.with_builtin_site()` is on.
 - **Verify the live path.** `RESTACT_DEMO_NATIVE=1` against the *stock* binary registers a
   demo native verb (`sys:objects`), a native query verb, and a demo route
   (`/.well-known/demo-webfinger`) — exercise it before writing your own.

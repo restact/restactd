@@ -14,7 +14,7 @@ native host + example verbs + both scripting runners, in a slim non-root (uid 10
 |---|---|---|
 | `RESTACT_BIND` | `0.0.0.0:8080` | The host defaults to `127.0.0.1` (unreachable from outside the container), so the image overrides it. |
 | `RESTACT_DATA_DIR` | `/data` | A `VOLUME`; persist it. |
-| workdir | `/app` | So the relative default `RESTACT_*_WASM` paths + repo docs resolve. |
+| workdir | `/app` | So the relative default `RESTACT_*_WASM` paths resolve, and repo docs resolve when `RESTACT_BUILTIN_SITE=1` is set (ADR-0106; off by default — the image does NOT bake it in). |
 | healthcheck | `curl -fsS /healthz` | Liveness. |
 
 The scripting tiers (JS/Python) are **on by default**; `--build-arg WITH_JS=false` /

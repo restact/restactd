@@ -5,13 +5,14 @@ a **management plane** (upload, the `:verb/{code,policy,meta,props}` sub-resourc
 **invocation plane** (run a verb as `GET` function / `POST` action, under hard limits, with
 composition and runs-as-caller), and the bare-object **data plane** (`GET`/`PUT /v1/<obj>` — the
 noun). Verbs can read and write that object data through the gated `object` capability
-([ADR-0023]). It also serves the static [site](../site/) same-origin — including the project's docs,
-rendered live by the `docs:renderHTML` verb.
+([ADR-0023]). It can also serve the static [site](../site/) same-origin — including the project's
+docs, rendered live by the `docs:renderHTML` verb — opt-in via `RESTACT_BUILTIN_SITE=1`
+([ADR-0106]); off by default.
 
 ## Run
 
 ```sh
-cargo run -p restact-host          # serves http://127.0.0.1:8080
+cargo run -p restact-host          # serves the API on http://127.0.0.1:8080
 curl localhost:8080/healthz
 ```
 
@@ -26,7 +27,8 @@ Configuration is by environment variable (all optional):
 | `RESTACT_DEMO_WASM` | Path to a demo component bootstrapped on startup. |
 | `RESTACT_JS_RUNNER_WASM` | The shared QuickJS runner component for the `text/javascript` tier ([ADR-0024]). Default the built `examples/js-runner` path; absent → no JavaScript tier (discovery omits it; `PUT text/javascript` → 415). |
 | `RESTACT_DOCS_DIR`, `RESTACT_RENDER_WASM` | `bootstrap_docs` seeds `docs/*.md` as object data and deploys `docs:renderHTML` if the renderer wasm is present (ADR-0023); else skipped. |
-| `RESTACT_SITE_DIR` | Static-site root (default `site`). |
+| `RESTACT_SITE_DIR` | Static-site root (default `site`) — where the site's files are read from when it's on, and where the example-verb bootstrap finds `examples/` in every mode. |
+| `RESTACT_BUILTIN_SITE` | Set `1`/`true` to mount the built-in static site + the `repo_doc` in-repo-docs fallback ([ADR-0106]). Off by default; stock binary only — an embedding binary uses `HostBuilder::with_builtin_site()` instead. |
 | `RESTACT_QUOTA_FUEL`, `RESTACT_QUOTA_CALLS` | Per-tenant quota caps. |
 
 ## Source map (`src/`)
@@ -50,3 +52,4 @@ the host-specific ones). For the full developer workflow see [`../CLAUDE.md`](..
 [ADR-0019]: ../spec/decisions/0019-process-isolation-backend.md
 [ADR-0024]: ../spec/decisions/0024-js-scripting-embed-interpret.md
 [ADR-0026]: ../spec/decisions/0026-frontend-agnostic-identity-seam.md
+[ADR-0106]: ../spec/decisions/0106-builtin-site-off-by-default.md

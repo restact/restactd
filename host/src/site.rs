@@ -14,8 +14,12 @@ use axum::{
         HeaderValue, StatusCode, Uri,
     },
     response::Response,
+    routing::get,
+    Router,
 };
+use std::sync::Arc;
 
+use crate::app_state::AppState;
 use crate::http_util::problem;
 
 /// Cache directive for the served static site (HTML/JS/CSS/example sources).
@@ -27,6 +31,21 @@ const SITE_CACHE_CONTROL: HeaderValue = HeaderValue::from_static("no-cache");
 
 pub(crate) async fn healthz() -> &'static str {
     "ok\n"
+}
+
+/// The shared "no resource" 404 (ADR-0106 D4): `problem+json` naming the
+/// request path, byte-for-byte what `repo_doc` already returned for any path
+/// outside its safelist. Used directly as the router's fallback when the
+/// built-in site is off (`build_router_with`, `lib.rs`), and by `repo_doc`'s
+/// own refusals below, so the two can never drift.
+fn not_found_response(req_path: &str) -> Response {
+    problem(StatusCode::NOT_FOUND, "not-found", format!("no resource at {req_path}"), req_path)
+}
+
+/// Axum-handler form of [`not_found_response`] — mountable directly as
+/// `.fallback(site::not_found)`.
+pub(crate) async fn not_found(uri: Uri) -> Response {
+    not_found_response(uri.path())
 }
 
 /// Serve a fixed static-site asset from `RESTACT_SITE_DIR` (default `site`).
@@ -60,14 +79,7 @@ pub(crate) async fn repo_doc(uri: Uri) -> Response {
     let req_path = uri.path();
     let rel = req_path.trim_start_matches('/');
     let first = rel.split('/').next().unwrap_or("");
-    let nope = || {
-        problem(
-            StatusCode::NOT_FOUND,
-            "not-found",
-            format!("no resource at {req_path}"),
-            req_path,
-        )
-    };
+    let nope = || not_found_response(req_path);
     // Must name a safelisted directory and contain no traversal segments.
     if first.is_empty()
         || !SAFE.contains(&first)
@@ -203,6 +215,101 @@ pub(crate) async fn use_case_page(Path(name): Path<String>) -> Response {
         }
         Err(_) => problem(StatusCode::NOT_FOUND, "not-found", format!("no page '{name}'"), &name),
     }
+}
+
+/// The built-in static site's route block (ADR-0106 D1/D3): the 10 pages,
+/// the use-case detail route, the 3 assets and the 6 example sources — moved
+/// here as ONE contiguous block, unchanged, from `lib.rs`'s former
+/// unconditional `build_router`. Merged into the main router only when
+/// [`crate::HostBuilder::with_builtin_site`] turns the switch on
+/// (`build_router_with`, `lib.rs`), BEFORE the custom-route loop, so a
+/// site-on collision still panics at the same point it always has.
+pub(crate) fn site_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        // Static site (Phase 6): served same-origin so the playground can call
+        // the API without CORS. Fixed filenames only — no path traversal.
+        .route(
+            "/",
+            get(|| site_asset("index.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/index.html",
+            get(|| site_asset("index.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/playground.html",
+            get(|| site_asset("playground.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/why.html",
+            get(|| site_asset("why.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/concepts.html",
+            get(|| site_asset("concepts.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/demos.html",
+            get(|| site_asset("demos.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/docs.html",
+            get(|| site_asset("docs.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/use-cases.html",
+            get(|| site_asset("use-cases.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/history.html",
+            get(|| site_asset("history.html", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/reference.html",
+            get(|| site_asset("reference.html", "text/html; charset=utf-8")),
+        )
+        // Use-case detail pages live under site/uses/<name>.html — one handler,
+        // name validated to a bare *.html filename (no traversal).
+        .route("/uses/{name}", get(use_case_page))
+        .route(
+            "/style.css",
+            get(|| site_asset("style.css", "text/css; charset=utf-8")),
+        )
+        .route(
+            "/play.js",
+            get(|| site_asset("play.js", "application/javascript; charset=utf-8")),
+        )
+        .route(
+            "/reference.js",
+            get(|| site_asset("reference.js", "application/javascript; charset=utf-8")),
+        )
+        // The example verb sources, served so the playground editor's "load
+        // example" can fetch them — the same files the host bootstraps as the JS
+        // example verbs (ADR-0024).
+        .route(
+            "/examples/hello.js",
+            get(|| site_asset("examples/hello.js", "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/examples/whoami.js",
+            get(|| site_asset("examples/whoami.js", "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/examples/counter.js",
+            get(|| site_asset("examples/counter.js", "text/javascript; charset=utf-8")),
+        )
+        .route(
+            "/examples/hello.py",
+            get(|| site_asset("examples/hello.py", "text/x-python; charset=utf-8")),
+        )
+        .route(
+            "/examples/whoami.py",
+            get(|| site_asset("examples/whoami.py", "text/x-python; charset=utf-8")),
+        )
+        .route(
+            "/examples/counter.py",
+            get(|| site_asset("examples/counter.py", "text/x-python; charset=utf-8")),
+        )
 }
 
 #[cfg(test)]
