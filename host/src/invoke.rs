@@ -320,13 +320,15 @@ pub(crate) fn start_async(
     let route_s = route.to_string();
     let id2 = id.clone();
     let input = body.to_vec();
-    // ADR-0100 D4: the spawned continuation carries
-    // the KICKOFF request's span forward — without `.instrument()`, a tokio
-    // task starts with no ambient tracing context, so the continuation's own
-    // `restact.policy`/`restact.invoke` spans would start a disconnected
-    // SECOND trace instead of staying in the request that created them.
+    // ADR-0100 C.8 pin 10 (supersedes the pre-C.8 "carry the kickoff span
+    // forward" shape): a `tracing` registry closes a parent only after its
+    // children close, so instrumenting the continuation under the KICKOFF's
+    // own span held its `http.server` open for the continuation's whole
+    // duration (C.8a c1) — a 202 must end at the response instead. The
+    // continuation gets its OWN root trace, linked (never parented) to the
+    // kickoff's current context.
     use tracing::Instrument as _;
-    let kickoff_span = tracing::Span::current();
+    let continuation_root = crate::telemetry::new_async_root_linked_to_kickoff();
     tokio::spawn(
         async move {
             let st_inner = st.clone();
@@ -354,7 +356,7 @@ pub(crate) fn start_async(
             // already evicted — the `SharedState` impl enforces both.
             st.shared.op_settle(&id2, outcome);
         }
-        .instrument(kickoff_span),
+        .instrument(continuation_root),
     );
 
     let status_url = format!("/operations/{id}");

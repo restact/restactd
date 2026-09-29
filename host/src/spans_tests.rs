@@ -504,33 +504,40 @@ async fn http_server_span_is_router_wide_for_an_operation_item_route() {
     );
 }
 
-/// The async invocation's spawned continuation (`invoke.rs`'s
-/// `tokio::spawn`) carries the kickoff request's span forward via
-/// `.instrument(kickoff_span)` — without that carry, a tokio task starts
-/// with no ambient tracing context, so the continuation's own spans
-/// (`restact.policy`/`restact.invoke`) would start a SEPARATE, disconnected
-/// trace instead of staying nested under the request that created them —
-/// the whole point of "one trace per inbound HTTP request" (D4).
+/// ADR-0100 C.8 pin 10 superseding edit (orchestrator-ruled design, plan
+/// §1 C.8 "Async: LINK, recommended"): the async invocation's spawned
+/// continuation (`invoke.rs::start_async`) used to carry the KICKOFF
+/// request's span forward via `.instrument(kickoff_span)` — this test
+/// originally asserted that. C.8 changes the mechanism: `tracing`'s
+/// registry only closes a parent once every child has closed, so
+/// instrumenting the continuation under the kickoff's own span held the
+/// kickoff's `http.server` open for the continuation's whole background
+/// duration (C.8a spike finding c1) — a `202` must end at the response
+/// instead. The continuation is now instrumented under a FRESH ROOT
+/// (`restact.async.continuation`, `telemetry::new_async_root_linked_to_kickoff`)
+/// that is never a child of the kickoff — under the `otel` feature it
+/// carries a LINK (never a parent) back to the kickoff's context instead;
+/// this plain-`tracing`-capture test (compiled with or without `otel`)
+/// checks only what plain `tracing` parent/child edges can see: the
+/// continuation's spans roll up to that new root, NOT to the kickoff, and
+/// NOT to a poll's root either.
 ///
 /// A prior form of this test counted every root span in the whole capture
 /// window and demanded exactly one, `http.server` — but each poll `GET
 /// /operations/{id}` is its OWN inbound request, so it mints its OWN
 /// `http.server` root BY DESIGN (D4: "one trace per inbound HTTP request" —
 /// a poll is a request). That made the old assertion fail on green code
-/// too, the moment more than one poll was needed. The REAL invariant: the
-/// async CONTINUATION's spans (`restact.invoke`, and whatever it parents)
-/// must roll up to the KICKOFF request's `http.server` span specifically —
-/// not to a fresh root, and not to a poll's root. This identifies the
-/// kickoff span by its own identity (the POST to the dispatch route, i.e.
-/// `/v1/{*path}` — see `check 6`: `http.route` is the `MatchedPath`
-/// TEMPLATE), walks
-/// every captured `restact.invoke` span's parent chain up to its root, and
-/// asserts that root IS the kickoff span — while separately confirming the
-/// poll requests still got their own (unrelated) `http.server` roots, so
-/// this pin cannot be satisfied by a change that simply stops giving polls
-/// their own span.
+/// too, the moment more than one poll was needed. The invariant now under
+/// test: the async CONTINUATION's spans (`restact.invoke`, and whatever it
+/// parents) roll up to their OWN dedicated root — never the kickoff's
+/// `http.server` span, and never a poll's root.
+// Fix round 1 (review-C8.md check-list 4): renamed from
+// `async_operation_continuation_stays_in_the_kickoff_requests_trace` — that
+// name said the OPPOSITE of what this test (and the ruled C.8 design) now
+// asserts: the continuation gets its OWN new root and never rolls up to the
+// kickoff's trace.
 #[tokio::test]
-async fn async_operation_continuation_stays_in_the_kickoff_requests_trace() {
+async fn async_operation_continuation_gets_its_own_root_never_the_kickoffs_trace() {
     require_js_runner!();
     let st = js_state();
     deploy_js(&st, "verb=spans:asynccarry&kind=action", "function invoke(i){ return i; }").await;
@@ -606,9 +613,29 @@ async fn async_operation_continuation_stays_in_the_kickoff_requests_trace() {
         );
     }
 
+    // ADR-0100 C.8: the continuation's own dedicated root — never the
+    // kickoff's `http.server` span, never a poll's.
+    let continuation_roots = layer.spans_named("restact.async.continuation");
+    assert_eq!(
+        continuation_roots.len(),
+        1,
+        "expected exactly one restact.async.continuation root span; captured: {all_spans:?}"
+    );
+    let continuation_id = continuation_roots[0].id;
+    assert!(
+        continuation_roots[0].parent.is_none(),
+        "the continuation's own root must have no `tracing` parent (a fresh root, C.8 pin 10); \
+         captured: {all_spans:?}"
+    );
+    assert_ne!(
+        continuation_id, kickoff_id,
+        "the continuation's root must NEVER be the kickoff's own http.server span (C.8 pin 10 \
+         supersedes the pre-C.8 \"carry the kickoff span forward\" shape); captured: {all_spans:?}"
+    );
+
     // The invariant under test: every captured restact.invoke span's parent
-    // chain rolls up to the KICKOFF span specifically, never a fresh root
-    // and never a poll's root.
+    // chain rolls up to the CONTINUATION's own root — never the kickoff,
+    // never a fresh disconnected root, never a poll's root.
     let invokes = layer.spans_named("restact.invoke");
     assert!(
         !invokes.is_empty(),
@@ -630,10 +657,11 @@ async fn async_operation_continuation_stays_in_the_kickoff_requests_trace() {
             chain.push(current.id);
         }
         assert_eq!(
-            current.id, kickoff_id,
-            "restact.invoke (id {}) must carry the KICKOFF request's span — its root \
-             (chain {chain:?}) must be the kickoff http.server span (id {kickoff_id}), never a \
-             fresh disconnected root and never a poll's root; captured: {all_spans:?}",
+            current.id, continuation_id,
+            "restact.invoke (id {}) must carry the CONTINUATION's OWN root span — its root \
+             (chain {chain:?}) must be restact.async.continuation (id {continuation_id}), never \
+             the kickoff's http.server span (id {kickoff_id}), a fresh disconnected root, or a \
+             poll's root; captured: {all_spans:?}",
             invoke.id
         );
     }

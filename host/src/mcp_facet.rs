@@ -424,6 +424,14 @@ impl RestactMcpServer {
         }
 
         let name = params.name.as_ref();
+        // ADR-0100 C.8 (ruling 5): at least one exported LOG record must
+        // exist in an MCP call's trace (previously none did — the facet
+        // emitted no access line and no `restact.*` event fires inside a
+        // tool call). Reuses the SAME `restact.access` target/gate
+        // (`RESTACT_ACCESS_LOG`) the `/v1` plane uses, never a second
+        // mechanism; `enduser.id` (declared on `mcp_call_tool_span`, C.8)
+        // carries onto it via the log appender's own extension walk.
+        crate::access_log("MCP", name, principal.label(), StatusCode::OK);
         let args = params.arguments.unwrap_or_default();
         match name {
             INVOKE_VERB_TOOL => self.invoke_verb(args, principal, headers).await,

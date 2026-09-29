@@ -1041,6 +1041,108 @@ is the embedder's auth posture, exactly as the dissent argued — on an anonymou
 nothing, and on a host whose bearers are cheap to mint it grants whatever those bearers cost. This
 ADR states the rule; it does not claim the posture.
 
+**C.8 amendment (2026-09-29): R2 "graft at export" replaces the `set_parent`-after-creation
+mechanism; the sampler set, `parent_source`, worker `TRACEPARENT` and the async link are
+implemented as below.** `tracing-opentelemetry` 0.34 (the only release compatible with this ADR's
+pinned `opentelemetry` 0.33) starts the OTel span at the first enter or first child (the C.8a
+spike), so `OpenTelemetrySpanExt::set_parent` always returns `AlreadyStarted` by the time an auth
+decision is known — every deciding site runs deep inside the already-entered `http.server` future.
+The board's 3–3 split still resolved for the parent reading (D8 above); only the MECHANISM changes:
+
+- **Graft at export.** A `SpanProcessor`/`LogProcessor` pair (`host/src/telemetry.rs`, the ONE file
+  D1 permits to know OpenTelemetry) buffers a candidate root's descendants until the root itself
+  ends, then rewrites the WHOLE batch's trace id at once (a parent grant — the root's own span id
+  is unchanged, only the trace id and the root's `parent_span_id`/remote flag move), adds ONE link
+  (the anonymous case, or an overflow fallback — see below), or forwards the batch unmodified (no
+  inbound context at all). The sampler therefore still never sees a remote id — R2 makes that true
+  by construction, one level later than D8's original text assumed.
+- **`restact.trace.parent_source`** (`remote`/`local`) is stamped directly onto the exported root's
+  attributes by the graft processor at that same moment — never through a `tracing` span field,
+  since the deciding call sites do not hold a handle to the root span.
+- **Bounds (R2's required addition, the C.8a spike's verdict; logs joined the GLOBAL and log-side
+  counts, and the age sweep stopped dropping, in fix round 1, review-C8.md rulings 5a/5b/5c; the
+  SPAN-side per-root check was still spans-only until fix round 2, review-C8-r2.md m2).** A per-root
+  item budget (256, SPANS AND LOG RECORDS COUNTED TOGETHER on both sides), a global item budget
+  across every pending root (65,536), a concurrent-root budget (4,096, beyond which a new root is
+  simply never tracked), and an age sweep (300 s) for a root whose span never ends. (Corrected, fix
+  round 1: the realistic case is a slow upload with no body timeout, never a long-lived SSE stream —
+  D4 gives an SSE request's `http.server` no long-lived span at all; it ends when the handler
+  returns the stream.) Overflowing the per-root or global budget, from EITHER side, DEGRADES an
+  attempted parent grant to the link fallback, flushes the buffer unmodified, and counts — memory
+  never grows without bound. The age sweep degrades a root the SAME way rather than dropping it
+  outright (fixed round 1; it used to drop the buffer and forget the decision, so a request that
+  outlived the sweep exported with no parent, no link and no `parent_source` at all): the shard
+  entry itself is kept, because the root's own span has not ended yet, so there is no root to stamp
+  a link onto until it finally does — at which point the kept (now-overflowed) entry lets that stamp
+  still happen — but (fix round 2, m2) its CONCURRENT-ROOT budget slot is freed immediately at the
+  sweep, not held until the span actually ends, so a root whose `http.server` never closes cannot
+  hold that slot forever (round 1 held it, which was itself named as the m5 defect: 4,096 such roots
+  turned adoption off host-wide until restart). A late span or log
+  record whose OWN trace already ended (the async continuation's link, most often) is served by a
+  bounded tombstone FIFO (4,096) mapping the local id to its resolved remote id, or parked until the
+  target resolves if it is still open — and (fixed, ruling 5c) a parked entry whose target never
+  resolves is evicted by the SAME age rule, its span flushed rather than leaked.
+- **The sampler set** (`OTEL_TRACES_SAMPLER`): `always_on`, `always_off`, `traceidratio` (with
+  `OTEL_TRACES_SAMPLER_ARG`, a float in `[0, 1]`, default `1.0`), or unset (`1.0`) — every other
+  value, including any `parentbased_*` variant this ADR's D8 text once assumed as a rejected
+  alternative, `jaeger_remote`, and `xray`, is a `fatal:` boot refusal naming the variable, but
+  ONLY when an exporter would actually be built (D2's admission gate) — a bad value never refused
+  with no endpoint, `OTEL_SDK_DISABLED=true`, or inside a worker. The boot line prints the
+  effective ratio in Rust's `f64` `Debug` form (`sampler=1.0`, `sampler=0.01`, …). A span created
+  with a LOCAL (not remote) sampled link already attached is always sampled regardless of ratio —
+  this is what keeps a `202` kickoff and its background continuation (D8's async split, below)
+  captured together below ratio 1, since an inbound link added AFTER a span starts is otherwise
+  invisible to the sampler exactly like a parent would be.
+- **The async continuation** (`invoke.rs::start_async`) is a NEW ROOT, never instrumented under the
+  kickoff's own span — `tracing`'s registry closes a parent only after its children close, so the
+  pre-C.8 shape held the kickoff's `http.server` open for the continuation's whole background
+  duration. The `202` now ends at the response; the continuation links (`follows_from`) to the
+  kickoff's context, local→local, rewritten through the tombstone if the kickoff was itself grafted.
+- **Worker `TRACEPARENT`** (D9, below) is graft-aware: the child's Command carries the SAME id the
+  request was exported under (the inbound one if adopted, else the local one), read through the one
+  public accessor, `telemetry::outbound_traceparent()` — which also seeds the worker's OWN local
+  trace id (via `set_parent`, valid before the worker's first span is ever entered) so its stderr
+  JSON lines correlate, even though the worker still builds no exporter and joins no trace (D9's
+  "inert as a trace hop" is unchanged). A malformed or absent `TRACEPARENT` is ignored — the worker
+  starts a fresh local id, silently.
+- **stderr correlation** gains one production event: a PRE-DECISION debug-level line (the local id
+  only) fires before a parent grant is registered, and a correlation line (both ids) fires
+  immediately after — because the LIVE, in-memory span context is never mutated (only the exported
+  copy is, at the root's `on_end`), a line printed before the decision naturally still reads the
+  local id and every line from the correlation event onward reads the resolved one, simply by
+  having the stderr JSON formatter consult the same table the export path does.
+- **Non-D8 sites** (management, sub-token minting, MCP, and any other authenticating call site
+  outside the four named in D8) never call the graft decision at all — an inbound `traceparent`
+  there is inert, exactly as if D8 had never shipped.
+- **The stderr correlation line describes the AUTH-TIME DECISION, not the eventual export shape**
+  (fix round 1, review-C8.md ruling 7; reworded fix round 2, review-C8-r2.md ruling 1, since the
+  line fires when auth decides and a grant made there can still be downgraded LATER by the
+  request's own writes): a fresh grant reads "granted adoption … (export falls back to a link if
+  the per-root budget overflows)", never "adopted" — the export has not happened yet. Under
+  `always_off`, a ratio-excluded root, an untracked root (the concurrent-root budget was full), or a
+  root that had ALREADY overflowed — by item budget or by age — before this decision was even
+  reachable, the line names the same two ids and says so accurately (linked and WHICH of the two
+  reasons, or not grafted at all) instead. A pure `Option<Decision>`-to-text function
+  (`telemetry.rs`'s `correlation_text`) is the single source of every wording, pinned directly by
+  unit tests, plus one live-process pin for the `always_off` case.
+- **C.10 residuals named, not fixed, by fix round 1** (review-C8.md, 2026-09-29): (i) `on_start`
+  deep-clones every span via `exported_data()` just to read its name; (ii) the tombstone map is
+  guarded by ONE global mutex, not sharded like the pending-root table; (iii) the overflow/age-sweep
+  drop counter is visible only to in-process unit tests — no exported metric carries it yet; (iv) a
+  request that never carries (or carries a malformed) `traceparent` stays `Unknown`, and therefore
+  buffered, for its own WHOLE lifetime — buffering is paid by every sampled request that has no
+  header at all, not only a grafted one; (v) nothing joins an async continuation's trace id to its
+  kickoff's `202` on stderr — only the exported LINK does that join, and only for a backend that
+  reads links.
+- **C.10 residuals ADDED by fix round 2** (review-C8-r2.md, 2026-09-29, m3/m4 — named, not fixed):
+  (vi) one drain (a root's finalize, or the age sweep) can push up to the global 65,536-item budget's
+  worth of spans into the batch span processor's own fixed 2,048-slot queue in one go, all on that
+  one request's thread, and the OTel SDK batch processor drops whatever does not fit — "flushed,
+  never dropped" (this file's own C.8/C.8a bounds description, above) holds only up to that
+  processor-side capacity, not beyond it; (vii) `GraftProcessor::on_end` now also locks the
+  `aged_span_flush` mutex on EVERY call to check for sweep-queued spans, even when that queue is
+  empty — an atomic non-empty fast path would avoid the lock in the common case.
+
 ### D9 — The worker boundary: the parent's span is the child's whole story (option C)
 
 **Mechanism.** Under `RESTACT_ISOLATION=process` the child is a fresh process per invocation with a

@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use c7a_host::HostProc;
-use otlp_stub::{attr_keys, has_span_named, span_name, spans, trace_id, OtlpStub};
+use otlp_stub::{attr_keys, has_span_named, log_records, span_name, spans, trace_id, OtlpStub};
 
 /// See `adr0100_c7a_d2_gating.rs`: four default batch-schedule periods.
 const EXPORT_WAIT: Duration = Duration::from_secs(20);
@@ -102,27 +102,73 @@ const F2_FORBIDDEN_KEYS: &[&str] = &[
     "target",
 ];
 
-/// Pin 5: the sampler is set in code — `OTEL_TRACES_SAMPLER=always_off`
-/// (with `_ARG` for good measure) does not stop the root span exporting.
+/// Pin 5 (ADR-0100 C.8 superseding edit, orchestrator ruling 2026-09-28):
+/// C.7a's sampler was hard-coded `AlwaysOn`, so `OTEL_TRACES_SAMPLER` was
+/// never honoured and this pin asserted the root exported regardless. C.8
+/// makes the sampler local and ruled (ruling 1): under `always_off` NOTHING
+/// is recorded, and the `always_on` control in the SAME test does export —
+/// this is now a control pair, not a single "env ignored" assertion.
 #[test]
-fn c7a_pin5_env_sampler_always_off_still_exports_the_root() {
-    let stub = OtlpStub::start();
-    let host = HostProc::start(&[
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
+fn c7a_pin5_env_sampler_is_honoured_always_off_records_nothing_always_on_does() {
+    let off_stub = OtlpStub::start();
+    let mut off_host = HostProc::start(&[
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &off_stub.base_url()),
         ("OTEL_TRACES_SAMPLER", "always_off"),
         ("OTEL_TRACES_SAMPLER_ARG", "0"),
+        ("RESTACT_ACCESS_LOG", "1"),
     ]);
-    host.drive_traffic("pin5");
-    let got = stub.wait_for(EXPORT_WAIT, |r| has_span_named(r, "http.server"));
+    off_host.drive_traffic("pin5off");
+    // Fix round 1 (B2, review-C8.md): a bounded wait races the batch
+    // processor's own default 5 s schedule delay (`c7a_host.rs` scrubs
+    // `OTEL_BSP_SCHEDULE_DELAY`, so it stays at that default) — a 3 s window
+    // proved nothing, because the first export simply hadn't ticked yet
+    // either way. SIGTERM the host instead, the same bounded-shutdown flush
+    // every other pin in this suite relies on (`c8_support::collect`), so
+    // the assertion below is a real "off", not a race against an unflushed
+    // batch.
+    off_host.sigterm();
+    let exited = off_host.wait_exit(Duration::from_secs(30));
+    assert!(
+        exited.is_some(),
+        "harness: the always_off host did not exit within 30 s of SIGTERM; stderr:\n{}",
+        off_host.stderr_text()
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let off_reqs = off_stub.requests();
+    assert!(
+        !has_span_named(&off_reqs, "http.server"),
+        "pin 5 (ADR-0100 C.8 ruling 1): OTEL_TRACES_SAMPLER=always_off must record NOTHING, even after a \
+         flush; stub saw:\n{}\nstderr:\n{}",
+        off_stub.summary(),
+        off_host.stderr_text()
+    );
+    // Same-host presence control (B2): something DID flush and reach the
+    // stub after SIGTERM, so the absence above is a real "off" and not a
+    // dead stub or a harness no-op that could never have caught a
+    // wrongly-exporting host either.
+    assert!(
+        log_records(&off_reqs).iter().any(|r| r.scope == "restact.access"),
+        "harness: the always_off host's own access-log record never reached the stub after a flush; \
+         the negative above would be vacuous (it could never distinguish a correct host from a dead \
+         stub). stub saw:\n{}",
+        off_stub.summary()
+    );
+
+    let on_stub = OtlpStub::start();
+    let on_host = HostProc::start(&[
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &on_stub.base_url()),
+        ("OTEL_TRACES_SAMPLER", "always_on"),
+    ]);
+    on_host.drive_traffic("pin5on");
+    let got = on_stub.wait_for(EXPORT_WAIT, |r| has_span_named(r, "http.server"));
     assert!(
         got,
-        "pin 5 (F5): with OTEL_TRACES_SAMPLER=always_off in the environment the host's in-code \
-         sampler (AlwaysOn until C.8) must still export the `http.server` root within \
+        "control: OTEL_TRACES_SAMPLER=always_on must export the `http.server` root within \
          {EXPORT_WAIT:?}. Stub saw:\n{}\nstderr:\n{}",
-        stub.summary(),
-        host.stderr_text()
+        on_stub.summary(),
+        on_host.stderr_text()
     );
-    let root = spans(&stub.requests())
+    let root = spans(&on_stub.requests())
         .into_iter()
         .find(|s| span_name(s) == "http.server")
         .unwrap();

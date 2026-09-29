@@ -61,6 +61,20 @@ const POLICY_REASON: &str = "restact.policy.reason";
 const STORE_BACKEND: &str = "restact.store.backend";
 const STORE_OP: &str = "restact.store.op";
 const AGENT_TURN_ID: &str = "restact.agent.turn_id";
+/// ADR-0100 C.8 (D8): whether an exported `http.server` root's parent came
+/// from an adopted inbound `traceparent` (`"remote"`) or is the host's own
+/// local decision (`"local"` — anonymous, a link only, no inbound context at
+/// all, or the R2 per-root overflow fallback). Minted by the graft
+/// mechanism (`telemetry.rs`, the ONE module allowed to touch OTel types)
+/// directly onto the exported `SpanData`, never through a `tracing` span
+/// field — so this key is spelled here (D4's single-mint home) but recorded
+/// in `telemetry.rs`.
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+pub(crate) const PARENT_SOURCE: &str = "restact.trace.parent_source";
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+pub(crate) const PARENT_SOURCE_REMOTE: &str = "remote";
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+pub(crate) const PARENT_SOURCE_LOCAL: &str = "local";
 
 /// D4: "the `validate` refusal arm ... records `__unvalidated__`, never the
 /// caller's bytes" — a fixed sentinel, not derived from anything the caller
@@ -106,7 +120,10 @@ const SPAN_VERB_ROLLBACK: &str = "restact.verb.rollback";
 const SPAN_OBJECT_DELETE: &str = "restact.object.delete";
 const SPAN_SCHEDULE_FIRE: &str = "restact.schedule.fire";
 const SPAN_SUBSCRIPTION_DELIVER: &str = "restact.subscription.deliver";
-const SPAN_MCP_CALL_TOOL: &str = "restact.mcp.call_tool";
+/// Widened to `pub(crate)` (ADR-0100 C.8): the log appender's ONLY spelling
+/// of the `restact.mcp.call_tool` span name, used to carry `enduser.id` onto
+/// its own extension (MCP has no dedicated `restact.auth` child span).
+pub(crate) const SPAN_MCP_CALL_TOOL: &str = "restact.mcp.call_tool";
 
 // ── enduser.id / restact.caller.kind (D4's one function per plane) ───────
 
@@ -831,10 +848,34 @@ pub(crate) fn subscription_deliver_span() -> tracing::Span {
     tracing::info_span!(parent: None, SPAN_SUBSCRIPTION_DELIVER)
 }
 
+/// ADR-0100 C.8 pin 10 — the async continuation's OWN root (`parent: None`):
+/// a `202` kickoff's `http.server` ends at the response; the background
+/// continuation is a NEW trace that `follows_from` (a link, never a parent)
+/// the kickoff — see `telemetry::new_async_root_linked_to_kickoff`, which
+/// creates this span and adds that link before it is ever entered.
+pub(crate) fn async_continuation_span() -> tracing::Span {
+    tracing::info_span!(parent: None, "restact.async.continuation")
+}
+
+/// ADR-0100 C.8 (D9): entered once at the start of a `RESTACT_WORKER`
+/// child's request handling (`telemetry::enter_worker_root`) — a ROOT
+/// (`parent: None`) so the worker's local tracer (which attaches no
+/// processor and exports nothing) can still assign it a real trace id for
+/// stderr correlation, graft-aware via an inherited `TRACEPARENT` (D9).
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+pub(crate) fn worker_root_span() -> tracing::Span {
+    tracing::info_span!(parent: None, "restact.worker.root")
+}
+
 /// `restact.mcp.call_tool` (D4): wraps the MCP facet's tool call — arguments
 /// and result never recorded (D4's never-list: verb inputs/results).
+/// ADR-0100 C.8 (ruling 3, the C.7b carry m-2): declares `enduser.id` so
+/// `record_auth_success`'s call onto this span (MCP authenticates directly
+/// under it, with no dedicated `restact.auth` child) actually lands —
+/// previously the field did not exist here, so the `.record()` was a
+/// documented no-op.
 pub(crate) fn mcp_call_tool_span() -> tracing::Span {
-    tracing::info_span!(SPAN_MCP_CALL_TOOL)
+    tracing::info_span!(SPAN_MCP_CALL_TOOL, { ENDUSER_ID } = tracing::field::Empty)
 }
 
 // ── D5 metrics (C.9): instrument NAMES + label-key names live HERE; MINTING
@@ -1530,6 +1571,24 @@ pub(crate) const TARGET_LIFECYCLE: &str = "restact.lifecycle";
 /// above) — `TARGET_INVOKE`/the `restact.invoke` span already share a name
 /// the same way (review B6-c34.md n-2).
 pub(crate) const TARGET_AUTH: &str = "restact.auth";
+/// ADR-0100 C.8's R2 graft decision (`otlp::graft::decide`) — the
+/// pre-decision event and the correlation event it pairs with both fire on
+/// this target, DECLARED here rather than left at the module's default
+/// (`restact_host::telemetry::otlp::graft`) so pin 11's stderr fixture can
+/// pin an exact value instead of a module path that would move if the code
+/// were ever reorganized, and so a line on an OpenTelemetry-crate-family target
+/// (that crate's own diagnostics, e.g. its lazy first-instrument creation
+/// notice) can never be mistaken for one of these two events (fix round 1,
+/// review-C8.md B1). Both consts are `otel`-only: the R2 graft mechanism
+/// they name compiles only under that feature (`telemetry.rs`'s
+/// `mod otlp::graft`), so a default build never references them.
+#[cfg(feature = "otel")]
+pub(crate) const TARGET_GRAFT: &str = "restact.graft";
+/// The pre-decision event's fixed `message` (pin 11's ordering half,
+/// ADR-0100 C.8 ruling 5) — emitted before the graft table is ever touched,
+/// so a line carrying it always shows the LOCAL trace id.
+#[cfg(feature = "otel")]
+pub(crate) const MSG_PRE_GRAFT_DECISION: &str = "pre-graft-decision";
 /// ADR-0100 B.6 cluster 7a: `secrets.rs`'s secrets-backend boot interlocks —
 /// the FILE-backend open/boot-check fatal refusals, the partial-config and
 /// unrecognized-scheme fatal refusals, and (feature `openbao`) the
