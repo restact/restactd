@@ -557,7 +557,7 @@ see Sequencing's stage C list.
 | `restact.store.backend`, `restact.store.op` | `fs`/`pg`/`mem`; `get`, `put`, `cas`, `delete`, `list` | span, metric | `mem` is `MemStore`'s tag — a third value beyond the two durable backends this row originally documented; no test currently pins a specific `MemStore` value, so nothing depends on the name, but an exporter or dashboard built against just `fs`/`pg` should account for it. |
 | `restact.policy.decision`, `restact.policy.reason` | `allow`/`deny`; on deny only, one of `object-binding`, `policy`, `sub-token-scope` (closed) | span, metric (§6-5) | One `restact.policy` span per authorizing decision, at every site: the verb-arm execute-policy check (parent of `restact.invoke` for that call, per the tree diagram above), the object-binding gate, the sub-token confinement scope, the data-plane object READ gate (`object_read_allowed` — the ordinary `GET`/`HEAD` read decision, also reached off the reactor by the sub-token mint's own attenuation check), and every data-plane write/delete authorization decision — the JSON property write gate (`check_object_write`, one span per PUT regardless of property count), the object delete gate, the blob PUT's object-level write gate, the mediated secrets mount's delete gate, the verb-bound `object.set` write gate on an undeclared property, and the raw `$policy` read (gated on the same write/manage authority a `$policy` write needs) — never nested under `restact.store.op` (a raw store call under a policy span would misplace `restact.store.op`'s parent, which must stay a direct child of `restact.auth`). `allow` carries no reason. A successful secrets-mount delete mints TWO `allow` spans for what is one logical decision — the mediated pre-check (`data.rs:656`) and `object_delete`'s own gate, reached right after it (`data.rs:685`) — an accepted double-count, not a bug. |
 | `restact.auth.outcome` | `ok`/`rejected` | span, metric | Recorded on **every** `restact.auth` span, including a rejected authentication that carries no other field — no longer an empty span on failure. |
-| `restact.connector` | connector id (operator-configured) | span **only** | Never on a metric. The `validate` refusal arm (`host/src/egress.rs:1359-1366`) records **`__unvalidated__`**, never the caller's bytes — that arm audits with the caller-supplied `req.connector`. Every other arm records `req.connector` **after** it resolved to a readable, `$policy`-governed connector object — "validated" here means exists, readable, governed, never canonicalised or checked against an operator allowlist. **C.9 (D4 never-list):** a connector id is caller-mintable (any principal that can create an object can name a connector), so it is UNBOUNDED cardinality and never appears on `restact.egress.calls`/`.duration`/`.bytes` or `restact.llm.calls`/`.tokens` — those metrics carry only the bounded keys below. |
+| `restact.connector` | connector id (caller-mintable — any principal that can create an object can name one) | span **only** | Never on a metric. The `validate` refusal arm (`host/src/egress.rs:1359-1366`) records **`__unvalidated__`**, never the caller's bytes — that arm audits with the caller-supplied `req.connector`. Every other arm records `req.connector` **after** it resolved to a readable, `$policy`-governed connector object — "validated" here means exists, readable, governed, never canonicalised or checked against an operator allowlist. **C.9 (D4 never-list):** a connector id is caller-mintable (any principal that can create an object can name a connector), so it is UNBOUNDED cardinality and never appears on `restact.egress.calls`/`.duration`/`.bytes` or `restact.llm.calls`/`.tokens` — those metrics carry only the bounded keys below. |
 | `restact.egress.outcome` | ADR-0094 D9's outcome taxonomy | span, metric | Shared with `restact.llm.*` (`LlmError = EgressError`, so `egress_outcome()` classifies both). |
 | `restact.worker.exit` | `ok`, `timeout`, `killed`, `decode-failed`, `spawn-failed` | span, metric | `spawn-failed` covers the request's own `serde_json::to_vec` SERIALIZE failure (`process_exec.rs`'s `run_in_worker_inner`, before `Command::spawn` is even called) plus `Command::spawn`/stdout-take/`wait`/reader-panic failures — the worker never started, or the parent lost its own handle to it, before any output could exist. A stdin-write failure is NOT in that list: the child has already spawned by the time a write to it can fail, so it falls through to the wait/drain/decode path and is classified from what it actually did (`killed`/`decode-failed`/`ok`), never folded into `spawn-failed`; `decode-failed` is reserved for a genuinely malformed `WireResponse`. |
 | `restact.events.topic_class` | `object`, `anchor` | metric (§6-5) | `anchor` for an `@host/...` virtual topic (`is_host_topic`), else `object`. Used on `restact.events.published`; `restact.events.dropped` always carries a third value, `gap` (a broadcast-lag drop is not about any one topic's class). |
@@ -629,10 +629,10 @@ row here and a sentence saying why it is bounded.
 | `http.server.request.duration` | histogram (s), semconv buckets | method, route template, status code, scheme | tower layer |
 | `http.server.active_requests` | up-down counter | method, scheme | tower layer |
 | `restact.invoke.duration` | histogram (s) | **verb route pattern (view)**, kind, tier, outcome, caller kind | `Executor::invoke` |
-| `restact.invoke.fuel` | histogram | **verb route pattern (view)**, kind | `instantiate_and_call` |
+| `restact.invoke.fuel` | histogram | **verb route pattern (view)**, kind | the `Executor::invoke` root |
 | `restact.invoke.inflight` | up-down counter | tier (admitted, not currently emitted — the semaphore wrapper doesn't know the verb's tier at that layer), isolation (always emitted) | the blocking-pool semaphore (`host/src/invoke.rs:44`) |
 | `restact.worker.spawn.duration` | histogram (s) | exit class | `process_exec` |
-| `restact.store.op.duration` | histogram (s) | backend, op, outcome | the `Store` impls |
+| `restact.store.op.duration` | histogram (s) | backend, op, outcome | the 7 `restact.store.op` span sites |
 | `restact.events.subscribers` | gauge | — | `events.rs` |
 | `restact.events.published`, `restact.events.dropped` | counters | topic class (`object`, `anchor`, `gap`) | the `events.rs` ring |
 | `restact.schedule.fired` | counter | outcome | `spawn_schedule_loop` |
@@ -670,18 +670,24 @@ restart**, because an aggregate cannot be re-derived. Therefore every dashboard 
 down by route displays the overflow series, and one alert watches it.
 
 **The trade, stated.** A limit below 2000 makes the legibility attack — deploy enough verbs to fold
-every legitimate route into the overflow series — *cheaper*: at 500 an attacker needs 500 distinct
-deployed routes instead of 2000. That cost is bought for reviewability (an explicit number in a
-diff, a view that can be tested) and memory headroom, with three compensating controls: the
-overflow series is visible and alerted, `RESTACT_OBJECT_BINDING=strict` makes a deploy owner-gated
-(ADR-0030), and the unsampled per-route record of last resort is the **access log** of D10 — which
-is why D10 lands first.
+every legitimate route into the overflow series — *cheaper*. `cardinality_limit` counts attribute
+**sets**, not routes, and each route contributes as many sets as the OTHER labels on that
+instrument can combine into: on `restact.invoke.duration` (up to 8 outcomes × 3 caller kinds = 24
+sets per route) about **21** distinct deployed routes fold it at 500, and on
+`restact.verb.lifecycle` (6 ops × 2 outcomes × 3 caller kinds = 36 sets per route) about **14** do —
+not the 500 a route-only count would suggest. A legitimate host with 60–100 routes can therefore
+fold in ordinary traffic, not only under attack. That cost is bought for reviewability (an explicit
+number in a diff, a view that can be tested) and memory headroom, with three compensating controls:
+the overflow series is visible and alerted, `RESTACT_OBJECT_BINDING=strict` makes a deploy
+owner-gated (ADR-0030), and the unsampled per-route record of last resort is the **access log** of
+D10 — which is why D10 lands first.
 
 **Why 500.** It is a ruling, not a measurement. A view that merely restates 2000 is
 indistinguishable from no view and cannot be tested at a reachable cost, so the number must be
-below the default; 500 is above the route count this repo's examples and conformance suite produce,
-and low enough that the negative control costs 501 distinct values in CI rather than 2001. Raising
-it converges on the SDK default with no behavioural surprise and is a one-line change in one file.
+below the default; 500 is above the SET count (not the route count) this repo's examples and
+conformance suite produce, and low enough that the negative control costs 501 distinct values in CI
+rather than 2001. Raising it converges on the SDK default with no behavioural surprise and is a
+one-line change in one file.
 
 **`restact.guest.log.dropped` carries `reason` alone** and therefore needs no view. The adopted
 design's phrase "per-verb attribution in the counter only" cannot be honoured as a route **label**
@@ -702,8 +708,9 @@ ratio 1.0.
 reader, the limit set low, **`limit + 1` distinct route values pushed through each of the three
 listed instruments**, and the overflow series must appear at the **configured** number — a test
 that reddens if the view is inert, if it matches the wrong instrument, or if the number drifts.
-Plus: `model` absent from every `restact.llm.*` label set; `__unvalidated__` on the egress refusal
-arm; no metric anywhere carries `enduser.id` or a concrete object path.
+Plus: `model` absent from every `restact.llm.*` label set; no metric anywhere carries `enduser.id`
+or a concrete object path. (`__unvalidated__` is a SPAN-only sentinel — `restact.connector` never
+reaches a metric at all, D4's never-list above — so it is pinned there, not here.)
 
 **Residuals.** (a) The security expert's recorded minority view (S2b, adopted against 1–5) is that
 the route label belongs on spans only, with route rates derived at the collector, precisely because
@@ -713,7 +720,16 @@ sampling ratio and are untestable in a CI with no collector. (b) Past the limit,
 are gone until restart; only the access log still answers "which route". (c) The `attribute_keys`
 allowlist is the structural half of this decision and the `cardinality_limit` is the bound; neither
 protects an instrument that no view names, so **a new metric with a route label is a view edit in
-the same change** or it silently runs at 2000.
+the same change** or it silently runs at 2000. (d) **The provider residual (C.9 review round 1,
+not fixed this round):** with `otel` off, `facade::record_*` still builds owned `String`s (e.g.
+`record_http_duration` formats the status code through `Display`) before reaching the no-op —
+small per call, but not the "free with otel off" the original ruling intended; the fix is
+`&'static str`/borrowed values with `KeyValue` construction moved inside `otel_impl` only. With
+`otel` on, `telemetry.rs`'s per-instrument-KIND `Mutex<HashMap>` is held across every `.add`/
+`.record`, serializing every histogram record in the process regardless of whether an exporter is
+configured; per-instrument `OnceLock` statics (the mechanism this ADR's "behind a `OnceLock`"
+language already pointed at) need no lock. Both are logged here as scope for a future round, not
+silently dropped.
 
 ### D6 — The guest log: escape first, then a two-bucket limiter keyed on `invoker`
 
@@ -1059,7 +1075,12 @@ stderr correlation only.
 sub-invocation spans, no store timings, no per-call egress span from inside the child. And the
 child's stderr lines carry a trace id **only under `RESTACT_LOG_FORMAT=json`** — in the default
 message-only format the child's stderr has no correlation handle at all. An operator who wants
-child-line correlation turns on the JSON format; there is no third option in phase 1.
+child-line correlation turns on the JSON format; there is no third option in phase 1. The same
+boundary applies to metrics (C.9): the child builds no meter provider either, so any instrument a
+worker-side code path would otherwise increment (e.g. `restact.guest.log.dropped`, whose limiter
+runs inside the child under this isolation mode) never reaches the parent's exporter at all — the
+parent's own `restact.worker.spawn.duration` point is the whole metric-side story for that
+invocation, mirroring the span side above.
 
 **What a test pins.** The child's stdout is byte-exact under process isolation with telemetry
 configured, and the child prints no `telemetry:` line; the child's `Command` environment contains

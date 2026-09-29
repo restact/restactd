@@ -1783,12 +1783,23 @@ async fn http_server_span_middleware(
     if let Some(address) = &validated_address {
         telemetry::facade::record_server_address(&span, address);
     }
-    telemetry::facade::record_http_active(1, method_label, Some(scheme_label));
+    // ADR-0100 review B2: `active`'s `Drop` is the ONLY thing that must run on
+    // every exit path, including a client abort — when the peer disconnects
+    // while this future is still awaiting `next.run(req).await`, hyper drops
+    // the whole in-flight service future rather than letting it run to
+    // completion, so any code written to run "after the `.await`" (the
+    // pre-fix shape here) silently never executes. `active` is constructed
+    // INSIDE the instrumented async block (so it is dropped when THAT
+    // future is dropped, not merely when this outer fn returns) and released
+    // explicitly on the normal-completion path; the ruling is explicit that
+    // an aborted request records NO duration point (never a status-less one)
+    // — `active`'s `Drop` decrements the gauge and stops, nothing else.
     async move {
+        let mut active = HttpActiveGuard::new(method_label, Some(scheme_label));
         let resp = next.run(req).await;
         let status = resp.status().as_u16();
         telemetry::facade::record_http_status(&tracing::Span::current(), status);
-        telemetry::facade::record_http_active(-1, method_label, Some(scheme_label));
+        active.release();
         telemetry::facade::record_http_duration(
             method_label,
             matched_route.as_deref(),
@@ -1800,6 +1811,38 @@ async fn http_server_span_middleware(
     }
     .instrument(span)
     .await
+}
+
+/// ADR-0100 review B2: `http.server.active_requests`'s `+1`/`-1` pairing,
+/// made abort-safe with a drop guard — `Self::new` records `+1`; `release`
+/// (the normal-completion path) records `-1` and marks itself done so `Drop`
+/// is a no-op; a `Drop` that runs WITHOUT a prior `release` (the future was
+/// cancelled mid-request) records the same `-1` and, deliberately, nothing
+/// else — no duration point for a request that never finished.
+struct HttpActiveGuard {
+    method: &'static str,
+    scheme: Option<&'static str>,
+    released: bool,
+}
+
+impl HttpActiveGuard {
+    fn new(method: &'static str, scheme: Option<&'static str>) -> Self {
+        telemetry::facade::record_http_active(1, method, scheme);
+        Self { method, scheme, released: false }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            telemetry::facade::record_http_active(-1, self.method, self.scheme);
+            self.released = true;
+        }
+    }
+}
+
+impl Drop for HttpActiveGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Build an axum [`MethodRouter`] that adapts a [`RouteHandler`] (ADR-0052 Phase 2): it
@@ -2915,6 +2958,13 @@ fn sse_subscribe(
             )
         }
     };
+    // ADR-0100 review B4: `restact.events.subscribers` (D5: a host-wide
+    // total, no label) is kept current here, ONE increment per live
+    // subscription — never sampled from a topic's own receiver count at
+    // publish time (the prior mechanism). `subscriber_guard` is held for the
+    // stream's lifetime exactly like `permit` below and decrements on drop,
+    // covering a graceful stream end and a dropped/aborted connection alike.
+    let subscriber_guard = telemetry::facade::note_subscriber_connect();
     // M5: bound the stream's lifetime — `take_until` ends it after the max duration
     // (default 1 h) so a stream is never truly unbounded (it was also exempt from the
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
@@ -2997,8 +3047,10 @@ fn sse_subscribe(
     );
     let stream = bounded.map(move |ev| {
         // Hold the subscription permit for the stream's lifetime; dropped with the
-        // stream, releasing the slot.
+        // stream, releasing the slot. Same for `subscriber_guard` (B4): dropped
+        // with the stream, decrementing `restact.events.subscribers`.
         let _keep = &permit;
+        let _keep2 = &subscriber_guard;
         ev
     });
     let mut resp = Sse::new(stream)

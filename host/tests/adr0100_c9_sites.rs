@@ -181,6 +181,156 @@ const V1: &str = r#"function invoke(i){ return "v1"; }"#;
 const V2: &str = r#"function invoke(i){ return "v2"; }"#;
 const V3: &str = r#"function invoke(i){ return "v3"; }"#;
 
+/// Review B1: `restact.verb.lifecycle`'s `restact.verb.route` label comes
+/// ONLY from the registered pattern, resolved before this fixed
+/// `UNRESOLVED_ROUTE` sentinel's caller ever gets a say — never the
+/// caller's own raw route text. Drives (1) an ANONYMOUS upload to a
+/// sentinel route on an auth-configured host (the "anonymous-on-auth-host"
+/// 401 — reached without ever authenticating for real), (2) a 404 property
+/// op (`PUT :code`) on a route nothing was ever deployed at, (3) a real
+/// deploy then a `PUT :code` on a CONCRETE instance of that pattern, and
+/// (4) ~20 more distinct refused uploads. No exported lifecycle point may
+/// ever carry a sentinel or the concrete segment; the concrete-instance op
+/// must carry the deployed PATTERN; and the ~22 refused/unresolved ops must
+/// collapse under ONE fixed value rather than each consuming its own
+/// cardinality set (no overflow).
+#[test]
+fn c9_pinb1_lifecycle_route_is_the_registered_pattern_never_caller_text() {
+    let Some(runner) = require_js_runner() else { return };
+    let runner_s = runner.to_str().expect("utf8 runner path").to_string();
+    let stub = OtlpStub::start();
+    let mut host = HostProc::start(&[
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
+        ("RESTACT_TRUSTED_IDENTITY_HEADER", HEADER),
+        ("RESTACT_JS_RUNNER_WASM", &runner_s),
+    ]);
+
+    // (1) An ANONYMOUS upload to a sentinel route, refused before any deploy
+    // exists (auth is configured via RESTACT_TRUSTED_IDENTITY_HEADER above,
+    // so an anonymous caller is refused deploy outright).
+    const SENTINEL_UPLOAD: &str = "c9b1sentinelupload9x7q:touch";
+    let upload_401 = deploy_js(&host, None, SENTINEL_UPLOAD, "action", V1);
+    assert_eq!(upload_401, 401, "an anonymous upload must be refused on an auth-configured host");
+
+    // (2) A 404 property op on a route nothing was ever deployed at.
+    const SENTINEL_404: &str = "c9b1sentinel404m3vwk:touch";
+    let user = Some("c9-b1-user");
+    let put_404 = call(&host, "PUT", &format!("/v1/{SENTINEL_404}/code"), user, Some("text/javascript"), V1);
+    assert_eq!(put_404, 404, "PUT :code on an undeployed route must 404");
+
+    // (3) A real deploy, then a `PUT :code` on a CONCRETE instance — the
+    // point must carry the PATTERN, never the concrete segment.
+    const ROUTE: &str = "c9b1/{id}:touch";
+    let owner = Some("c9-b1-owner");
+    assert_eq!(deploy_js(&host, owner, ROUTE, "action", V1), 201, "deploy fixture verb");
+    let concrete = call(&host, "PUT", "/v1/c9b1/w123concrete:touch/code", owner, Some("text/javascript"), V2);
+    assert!((200..300).contains(&concrete), "PUT :code on a concrete instance: {concrete}");
+
+    // (4) ~20 more distinct refused uploads (each a DIFFERENT route
+    // pattern), so a fix that merely special-cases ONE sentinel string
+    // cannot pass by accident.
+    for i in 0..20 {
+        let route = format!("c9b1refused{i}xk9:touch");
+        let st = deploy_js(&host, None, &route, "action", V1);
+        assert_eq!(st, 401, "refused upload #{i}: {st}");
+    }
+
+    let (_, points) = stop_and_collect(&mut host, &stub);
+    let life = named(&points, "restact.verb.lifecycle");
+    let mut failures = Vec::new();
+
+    for p in &life {
+        if let Some(r) = p.attrs.get("restact.verb.route") {
+            if r.contains("sentinel") || r.contains("w123concrete") || r.contains("refused") {
+                failures.push(format!(
+                    "lifecycle point carries caller-controlled text in restact.verb.route: {r:?} ({:?})",
+                    p.attrs
+                ));
+            }
+        }
+    }
+    // Positive control: the concrete-instance op's point carries the PATTERN.
+    let concrete_pattern_count = sum_where(&points, "restact.verb.lifecycle", |p| {
+        p.attrs.get("restact.verb.route").map(String::as_str) == Some(ROUTE)
+            && p.attrs.get("restact.verb.lifecycle.op").map(String::as_str) == Some("code")
+    });
+    if concrete_pattern_count < 1.0 {
+        failures.push(format!(
+            "expected a lifecycle point for op=code route={ROUTE:?} (the concrete op's PATTERN)"
+        ));
+    }
+    // No overflow: ~22 refused/unresolved ops must collapse to ONE sentinel
+    // set, never each consuming its own.
+    let overflow = sum_where(&points, "restact.verb.lifecycle", |p| {
+        p.attrs.get("otel.metric.overflow").map(String::as_str) == Some("true")
+    });
+    if overflow != 0.0 {
+        failures.push(format!(
+            "refused/unresolved lifecycle ops pushed the instrument into overflow ({overflow}) — they must \
+             collapse to one fixed sentinel set, not each consume their own"
+        ));
+    }
+    assert!(failures.is_empty(), "pin B1 failures:\n{}\n\npoints:\n{}", failures.join("\n"), describe_points(&points));
+}
+
+/// Review B3: `restact.policy.decisions` counts a decision at the DATA-PLANE
+/// object write gate too (`wasm_exec/data.rs`'s `check_object_write`, one of
+/// the 7 sites the plan named that the pre-fix code never counted at all).
+/// `check_object_write`'s object-level gate is skipped entirely on the
+/// FIRST write to an object (no `$owner` yet — first-writer-owns, gated
+/// separately by the creation admission check, not this span), so the
+/// "allowed" arm here is the owner's SECOND write to their own
+/// already-owned object, not the create itself. Drives exactly one denied
+/// data-plane write (a non-owner PUT, 403) and exactly one allowed one (the
+/// owner's own follow-up write), on a fresh host with no other
+/// policy-bearing traffic, and asserts the counter carries exactly one
+/// point of each on this metric.
+#[test]
+fn c9_pinb3_data_plane_policy_decisions_are_counted_in_the_facade() {
+    let stub = OtlpStub::start();
+    let mut host = HostProc::start(&[
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
+        ("RESTACT_TRUSTED_IDENTITY_HEADER", HEADER),
+    ]);
+    let owner = Some("c9-b3-owner");
+    let intruder = Some("c9-b3-intruder");
+
+    // Owner creates the object (the FIRST write — no `$owner` yet, so the
+    // object-level policy gate in `check_object_write` is skipped and mints
+    // no point at all; see the doc comment above).
+    let create = call(&host, "PUT", "/v1/c9b3/obj", owner, Some("application/json"), r#"{"k":"v"}"#);
+    assert!((200..300).contains(&create), "owner create: {create}");
+
+    // The owner's OWN follow-up write — now `$owner` is set, so this DOES
+    // reach the object-level gate, and is allowed.
+    let update = call(&host, "PUT", "/v1/c9b3/obj", owner, Some("application/json"), r#"{"k":"v2"}"#);
+    assert!((200..300).contains(&update), "owner update: {update}");
+
+    // A different subject, with no grant, is refused.
+    let denied = call(&host, "PUT", "/v1/c9b3/obj", intruder, Some("application/json"), r#"{"k":"v3"}"#);
+    assert_eq!(denied, 403, "non-owner write must be refused: {denied}");
+
+    let (_, points) = stop_and_collect(&mut host, &stub);
+    const POLICY: &str = "restact.policy.decisions";
+    let allow = sum_where(&points, POLICY, |p| p.attrs.get("restact.policy.decision").map(String::as_str) == Some("allow"));
+    let deny = sum_where(&points, POLICY, |p| p.attrs.get("restact.policy.decision").map(String::as_str) == Some("deny"));
+    let mut failures = Vec::new();
+    if allow != 1.0 {
+        failures.push(format!("expected exactly one allow point, got {allow}"));
+    }
+    if deny != 1.0 {
+        failures.push(format!("expected exactly one deny point, got {deny}"));
+    }
+    for p in named(&points, POLICY) {
+        if p.attrs.get("restact.policy.decision").map(String::as_str) == Some("deny")
+            && !p.attrs.contains_key("restact.policy.reason")
+        {
+            failures.push(format!("a deny point must carry a reason: {:?}", p.attrs));
+        }
+    }
+    assert!(failures.is_empty(), "pin B3 failures:\n{}\n\npoints:\n{}", failures.join("\n"), describe_points(&points));
+}
+
 /// Pin 7.
 #[test]
 fn c9_pin7_lifecycle_counts_each_op_under_the_route_pattern() {

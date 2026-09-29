@@ -213,26 +213,17 @@ pub(crate) fn object_binding_gate(
     match &decision {
         GateDecision::Proceed | GateDecision::AutoCreate(_) => {
             crate::telemetry::facade::record_policy_allow(&span);
-            crate::telemetry::facade::record_policy_decision(true, None);
         }
         GateDecision::Reject { code: "object-binding", .. } => {
             crate::telemetry::facade::record_policy_deny(
                 &span,
                 crate::telemetry::facade::PolicyDenyReason::ObjectBinding,
             );
-            crate::telemetry::facade::record_policy_decision(
-                false,
-                Some(crate::telemetry::facade::PolicyDenyReason::ObjectBinding),
-            );
         }
         GateDecision::Reject { .. } => {
             crate::telemetry::facade::record_policy_deny(
                 &span,
                 crate::telemetry::facade::PolicyDenyReason::Policy,
-            );
-            crate::telemetry::facade::record_policy_decision(
-                false,
-                Some(crate::telemetry::facade::PolicyDenyReason::Policy),
             );
         }
     }
@@ -334,20 +325,30 @@ pub(crate) async fn upload_module(
             Err(resp) => return resp,
         };
         let deploy_span = crate::telemetry::facade::verb_deploy_span();
-        // `restact.verb.lifecycle` (D5, §6-5): the route is the CALLER's own
-        // `p.verb` (an upload's deploy destination, not a resolved
-        // registry entry — there is nothing else to resolve against for a
-        // brand-new deploy), captured before the move into `_inner`.
+        // `restact.verb.lifecycle` (D5, §6-5): `p.verb` is the caller's own
+        // REQUESTED destination — captured before the move into `_inner`,
+        // but never used as the metric's route label directly (review B1):
+        // an upload that never becomes a successful deploy (401
+        // anonymous-on-auth-host, 400, 409, 413, a malformed route, …) has
+        // no registered pattern behind it, and `p.verb` at that point is
+        // just whatever an unauthenticated caller chose to type. Only once
+        // `upload_module_inner` answers with success is `p.verb` actually
+        // the deployed pattern (a fresh deploy has nothing else to resolve
+        // against); every other outcome records the fixed
+        // `UNRESOLVED_ROUTE` sentinel instead.
         let route_pattern = p.verb.clone();
         let caller_kind = crate::telemetry::facade::caller_kind(&principal);
         let resp = upload_module_inner(state, p, raw_query, body, principal)
             .instrument(deploy_span)
             .await;
+        let success = resp.status().is_success();
+        let route_label =
+            if success { route_pattern.as_str() } else { crate::telemetry::facade::UNRESOLVED_ROUTE };
         crate::telemetry::facade::record_lifecycle(
             crate::telemetry::facade::LifecycleOp::Upload,
-            resp.status().is_success(),
+            success,
             caller_kind,
-            &route_pattern,
+            route_label,
         );
         resp
     }
@@ -795,13 +796,28 @@ pub(crate) fn property_op(
     };
     let _entered = span.enter();
     let lifecycle_op = crate::telemetry::facade::property_lifecycle_op(prop, method);
+    // ADR-0100 review B1: resolve the route's registered PATTERN — never
+    // `route` itself, which is the caller's CONCRETE path (`lib.rs`'s
+    // `handle_v1` builds it as `format!("{obj}:{verb}")` from the raw URL) —
+    // before the op runs. A DELETE :code that succeeds makes a post-op
+    // `verb_info` lookup return `None`, so the resolution must happen here,
+    // ahead of `property_op_inner`, not after it. An op on an undeployed
+    // route (404) resolves to nothing and gets the fixed `UNRESOLVED_ROUTE`
+    // sentinel — never the caller's raw text.
+    let route_pattern = lifecycle_op.map(|_| {
+        state
+            .exec
+            .verb_info(route)
+            .map(|i| i.route)
+            .unwrap_or_else(|| crate::telemetry::facade::UNRESOLVED_ROUTE.to_string())
+    });
     let resp = property_op_inner(state, route, prop, method, principal, headers, body);
     if let Some(op) = lifecycle_op {
         crate::telemetry::facade::record_lifecycle(
             op,
             resp.status().is_success(),
             crate::telemetry::facade::caller_kind(principal),
-            route,
+            route_pattern.as_deref().unwrap_or(crate::telemetry::facade::UNRESOLVED_ROUTE),
         );
     }
     resp

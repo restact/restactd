@@ -67,6 +67,17 @@ const AGENT_TURN_ID: &str = "restact.agent.turn_id";
 /// supplied.
 pub(crate) const UNVALIDATED_CONNECTOR: &str = "__unvalidated__";
 
+/// ADR-0100 review B1: `restact.verb.lifecycle`'s `restact.verb.route` label
+/// is the registry's rendered PATTERN, resolved before this fixed sentinel's
+/// caller ever gets to choose otherwise. Recorded instead of the caller's raw
+/// text whenever nothing resolved BEFORE this metric point is recorded — an
+/// upload that never became a successful deploy (401/400/409/413/…, so there
+/// is no deployed pattern to report), or a property/rollback op whose route
+/// never resolved to a deployed verb (404). Mirrors [`UNVALIDATED_CONNECTOR`]:
+/// a fixed value, never derived from anything a caller supplied — in
+/// particular never the caller's concrete object path.
+pub(crate) const UNRESOLVED_ROUTE: &str = "__unresolved__";
+
 // ── span names ──────────────────────────────────────────────────────────
 
 /// Widened to `pub(crate)` (ADR-0100 ruling 9, C.7b): the log appender
@@ -734,8 +745,15 @@ pub(crate) fn policy_span() -> tracing::Span {
     )
 }
 
+/// ADR-0100 review B3: also counts `restact.policy.decisions` — folded in
+/// here (rather than left to each of the ~11 call sites) so every site that
+/// already calls this function, including the 7 data-plane sites in
+/// `wasm_exec/data.rs` that never called `record_policy_decision` directly,
+/// counts by construction. Every other call site's own explicit
+/// `record_policy_decision` call is now a duplicate and has been removed.
 pub(crate) fn record_policy_allow(span: &tracing::Span) {
     span.record(POLICY_DECISION, "allow");
+    record_policy_decision(true, None);
 }
 
 /// `restact.policy.reason` (D4): a closed enum — pattern
@@ -759,10 +777,12 @@ impl PolicyDenyReason {
 }
 
 /// `reason` is one of the three closed [`PolicyDenyReason`] values — never a
-/// caller-derived string.
+/// caller-derived string. Also counts `restact.policy.decisions` — see
+/// [`record_policy_allow`]'s doc comment (review B3).
 pub(crate) fn record_policy_deny(span: &tracing::Span, reason: PolicyDenyReason) {
     span.record(POLICY_DECISION, "deny");
     span.record(POLICY_REASON, reason.as_str());
+    record_policy_decision(false, Some(reason));
 }
 
 /// `restact.store.op` (D4): `restact.store.backend` (`fs`/`pg`),
@@ -1033,12 +1053,44 @@ pub(crate) fn topic_class(topic: &str) -> EventsTopicClass {
     }
 }
 
-/// `restact.events.subscribers` (a gauge): the topic's live receiver count,
-/// recorded at publish time (`events.rs`'s `fan_out`) — cheap (no separate
-/// subscribe/unsubscribe bookkeeping) and always current for the topic that
-/// was just written to.
-pub(crate) fn record_events_subscribers(count: u64) {
+/// `restact.events.subscribers` (a gauge, D5: no label — a HOST-WIDE total,
+/// never per-topic): recorded from [`note_subscriber_connect`]'s running
+/// count, never sampled from whichever topic a publish happened to land on
+/// (review B4 — the prior mechanism recorded `fan_out`'s own topic's receiver
+/// count on every publish, which is last-write-wins across topics and never
+/// updated on subscribe/unsubscribe at all).
+fn record_events_subscribers(count: u64) {
     crate::telemetry::metrics::record_gauge(M_EVENTS_SUBSCRIBERS, count, &[]);
+}
+
+/// ADR-0100 review B4: a host-wide running total of live SSE subscribers —
+/// across every topic, since D5's row carries no label. Kept current at
+/// every subscribe ([`note_subscriber_connect`]) and every unsubscribe
+/// ([`SubscriberGuard`]'s `Drop`), the latter firing for a graceful stream
+/// end AND a dropped/aborted client connection alike (an ordinary Rust
+/// `Drop`, not tied to any particular exit path).
+static EVENTS_SUBSCRIBER_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// A live SSE subscription's lifetime token. Hold the returned guard for as
+/// long as the subscription's stream is alive; dropping it (including an
+/// implicit drop when the stream itself is dropped/cancelled) decrements the
+/// count and re-records the gauge.
+pub(crate) struct SubscriberGuard(());
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        let n = EVENTS_SUBSCRIBER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1;
+        record_events_subscribers(n.max(0) as u64);
+    }
+}
+
+/// Call once a live SSE subscription is actually created (after its
+/// concurrency permit is acquired, alongside it) — never for a subscribe
+/// attempt that was refused before a stream existed.
+pub(crate) fn note_subscriber_connect() -> SubscriberGuard {
+    let n = EVENTS_SUBSCRIBER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    record_events_subscribers(n.max(0) as u64);
+    SubscriberGuard(())
 }
 
 pub(crate) fn record_events_published(class: EventsTopicClass) {
@@ -1120,9 +1172,11 @@ pub(crate) fn property_lifecycle_op(prop: &str, method: &axum::http::Method) -> 
     }
 }
 
-/// `restact.verb.lifecycle` (D5's route view): `route_pattern` is always the
-/// DEPLOYED pattern (never a concrete path — the management plane addresses
-/// verbs by pattern text directly, so callers already have it).
+/// `restact.verb.lifecycle` (D5's route view): `route_pattern` is either the
+/// registry's rendered PATTERN (never a concrete path) or the fixed
+/// [`UNRESOLVED_ROUTE`] sentinel when nothing resolved before this point was
+/// recorded (review B1) — never the caller's raw route text, which an
+/// unauthenticated caller can set to anything up to the URI cap.
 pub(crate) fn record_lifecycle(op: LifecycleOp, outcome_ok: bool, caller_kind: &'static str, route_pattern: &str) {
     let a = [
         (LIFECYCLE_OP, op.as_str().to_string()),
@@ -1187,8 +1241,16 @@ pub(crate) fn record_auth_decision(mechanism: Option<&'static str>, outcome: &'s
 }
 
 /// `restact.policy.decisions`: `reason` is `None` on `allow` (D4: "allow
-/// carries no reason").
-pub(crate) fn record_policy_decision(decision_allow: bool, reason: Option<PolicyDenyReason>) {
+/// carries no reason"). ADR-0100 review B3: called ONLY from
+/// [`record_policy_allow`]/[`record_policy_deny`] now — every former direct
+/// call site (the root execute pre-check, the object-binding gate, the
+/// sub-token confinement gate) already calls one of those two, so folding
+/// the metric in there covers every `restact.policy` span site by
+/// construction, including the 7 data-plane sites in `wasm_exec/data.rs`
+/// that never had a direct call here at all. Kept as its own function
+/// (rather than inlined into both callers) so the counting logic has one
+/// body.
+fn record_policy_decision(decision_allow: bool, reason: Option<PolicyDenyReason>) {
     let a = attrs(&[
         (POLICY_DECISION, Some(if decision_allow { "allow".to_string() } else { "deny".to_string() })),
         (POLICY_REASON, reason.map(PolicyDenyReason::as_str).map(str::to_string)),

@@ -2910,15 +2910,10 @@ impl WasmtimeExecutor {
             let _policy_entered = policy_span.enter();
             if dv.policy.allows(Action::Execute, principal) {
                 crate::telemetry::facade::record_policy_allow(&policy_span);
-                crate::telemetry::facade::record_policy_decision(true, None);
             } else {
                 crate::telemetry::facade::record_policy_deny(
                     &policy_span,
                     crate::telemetry::facade::PolicyDenyReason::Policy,
-                );
-                crate::telemetry::facade::record_policy_decision(
-                    false,
-                    Some(crate::telemetry::facade::PolicyDenyReason::Policy),
                 );
             }
             // ADR-0100 D4: the `restact.invoke` span at the `Executor::invoke`

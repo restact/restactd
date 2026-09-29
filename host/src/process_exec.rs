@@ -843,15 +843,10 @@ impl Executor for ProcessExecutor {
         if let (Some(policy), Some(policy_span)) = (&policy, &policy_span) {
             if policy.allows(Action::Execute, principal) {
                 crate::telemetry::facade::record_policy_allow(policy_span);
-                crate::telemetry::facade::record_policy_decision(true, None);
             } else {
                 crate::telemetry::facade::record_policy_deny(
                     policy_span,
                     crate::telemetry::facade::PolicyDenyReason::Policy,
-                );
-                crate::telemetry::facade::record_policy_decision(
-                    false,
-                    Some(crate::telemetry::facade::PolicyDenyReason::Policy),
                 );
             }
         }

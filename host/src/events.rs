@@ -280,19 +280,22 @@ impl EventBus {
     /// write. The shared tail of `publish`/`publish_local`.
     fn fan_out(&self, ev: Event) {
         let ring_cap = self.ring_cap;
-        let subscriber_count = self.with_topic(&ev.topic, |t| {
+        self.with_topic(&ev.topic, |t| {
             t.ring.push_back(ev.clone());
             while t.ring.len() > ring_cap {
                 t.ring.pop_front();
             }
             let _ = t.tx.send(ev.clone());
-            t.tx.receiver_count() as u64
         });
         // ADR-0100 D5, §6-5: one point per publish, classified object vs.
-        // anchor (`@host/...`) topic; the gauge alongside it is a snapshot
-        // of THIS topic's live receiver count, not a running total.
+        // anchor (`@host/...`) topic. The subscriber GAUGE is NOT sampled
+        // here (review B4): recording this topic's own receiver count on
+        // every publish is last-write-wins across topics and never reflects
+        // subscribe/unsubscribe on a topic that stays quiet. The gauge is
+        // instead kept current at subscribe/unsubscribe time —
+        // `telemetry::facade::note_subscriber_connect`/`SubscriberGuard`,
+        // called from `lib.rs`'s `sse_subscribe`.
         crate::telemetry::facade::record_events_published(crate::telemetry::facade::topic_class(&ev.topic));
-        crate::telemetry::facade::record_events_subscribers(subscriber_count);
         // Global tap (ADR-0045): the subscription-delivery loop sees every publish; a
         // lagging/absent receiver is fine (send just returns Err).
         let _ = self.tap.send(ev.clone());
