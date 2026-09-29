@@ -1889,6 +1889,16 @@ fn custom_route_handler(
                 let principal = authenticate_in_span(&state, &parts.headers)
                     .await
                     .unwrap_or_else(|_| Principal::anonymous());
+                // ADR-0100 C.8 (D8 (iv)): this IS the authorizing resolution
+                // for every custom route (the doc comment above) — an
+                // adopted-or-linked traceparent here covers the whole D8
+                // surface for this site, including the swallowed-error
+                // (forged bearer) case, which correctly stays a link since
+                // `principal` is anonymous by then.
+                telemetry::decide_graft(
+                    parts.headers.get("traceparent").and_then(|v| v.to_str().ok()),
+                    !principal.is_anonymous(),
+                );
                 if let Some(resp) = sub_tokens::deny_unscoped(&principal, parts.uri.path()) {
                     return resp;
                 }
@@ -2322,6 +2332,11 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
     // handler Arcs are cheap to clone) so the worker can register the native verbs.
     let builder = builder.clone();
     let resp = std::thread::spawn(move || -> anyhow::Result<process_exec::WireResponse> {
+        // ADR-0100 C.8 (D9): held for the whole invocation so every span
+        // this worker creates gets a real trace id for stderr correlation
+        // — graft-aware via an inherited `TRACEPARENT` (pin 9), a fresh
+        // local id when it was absent or malformed (pin 9b).
+        let _worker_root = telemetry::enter_worker_root();
         let exec = build_worker_executor()?;
         // Native verbs (ADR-0052) are host code, not stored — register them in the
         // worker too (it re-runs the same binary + builder), so a native verb resolves
@@ -2632,6 +2647,11 @@ async fn list_objects_handler_inner(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // ADR-0100 C.8 (D8 (iii)): `GET /v1`'s own deciding resolution.
+    telemetry::decide_graft(
+        headers.get("traceparent").and_then(|v| v.to_str().ok()),
+        !principal.is_anonymous(),
+    );
     // ADR-0092 D4/D5: the unscoped collection listing has no per-object prefix
     // to confine a sub-token to — refused outright (see `sub_tokens`'s module doc).
     if let Some(resp) = sub_tokens::deny_unscoped(&principal, "/v1") {
@@ -2694,7 +2714,7 @@ async fn options_object_collection() -> Response {
 
 /// Whether the optional access log is enabled (env `RESTACT_ACCESS_LOG=1`/`true`),
 /// read once. Off by default to avoid log volume.
-fn access_log_enabled() -> bool {
+pub(crate) fn access_log_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| env_bool("RESTACT_ACCESS_LOG"))
 }
@@ -2715,7 +2735,7 @@ fn access_log_enabled() -> bool {
 /// longer be shown an attacker-chosen `subject=`/`status=` ahead of the real
 /// ones. `path` continues to come from the matched route parameter (never
 /// `req.uri()`) at every call site, unchanged by this escaping.
-fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
+pub(crate) fn access_log(method: &str, path: &str, subject: &str, status: StatusCode) {
     if access_log_enabled() {
         let path = crate::egress::escape_field(path);
         let subject = crate::egress::escape_field(subject);
@@ -3148,6 +3168,12 @@ async fn handle_v1_inner(
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
+            // ADR-0100 C.8 (D8 (iii)): the data plane's own deciding
+            // resolution.
+            telemetry::decide_graft(
+                headers.get("traceparent").and_then(|v| v.to_str().ok()),
+                !principal.is_anonymous(),
+            );
             // Classified up front (before the sub-token gate below needs
             // them) so the v1 confinement amendment can refuse SSE/`?meta=`
             // reads STRUCTURALLY rather than relying on the branches further
@@ -3359,6 +3385,12 @@ async fn handle_v1_inner(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    // ADR-0100 C.8 (D8 (iii)): the verb/management arm's own deciding
+    // resolution.
+    telemetry::decide_graft(
+        headers.get("traceparent").and_then(|v| v.to_str().ok()),
+        !principal.is_anonymous(),
+    );
     // ADR-0092 D4 (v1-amended): a path-scoped sub-token has NO authority on
     // this arm at all — verb invocation (function via GET or action via
     // POST) and every management-plane property read/write

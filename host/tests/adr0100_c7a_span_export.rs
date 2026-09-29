@@ -102,27 +102,47 @@ const F2_FORBIDDEN_KEYS: &[&str] = &[
     "target",
 ];
 
-/// Pin 5: the sampler is set in code — `OTEL_TRACES_SAMPLER=always_off`
-/// (with `_ARG` for good measure) does not stop the root span exporting.
+/// Pin 5 (ADR-0100 C.8 superseding edit, orchestrator ruling 2026-09-28):
+/// C.7a's sampler was hard-coded `AlwaysOn`, so `OTEL_TRACES_SAMPLER` was
+/// never honoured and this pin asserted the root exported regardless. C.8
+/// makes the sampler local and ruled (ruling 1): under `always_off` NOTHING
+/// is recorded, and the `always_on` control in the SAME test does export —
+/// this is now a control pair, not a single "env ignored" assertion.
 #[test]
-fn c7a_pin5_env_sampler_always_off_still_exports_the_root() {
-    let stub = OtlpStub::start();
-    let host = HostProc::start(&[
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
+fn c7a_pin5_env_sampler_is_honoured_always_off_records_nothing_always_on_does() {
+    let off_stub = OtlpStub::start();
+    let off_host = HostProc::start(&[
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &off_stub.base_url()),
         ("OTEL_TRACES_SAMPLER", "always_off"),
         ("OTEL_TRACES_SAMPLER_ARG", "0"),
     ]);
-    host.drive_traffic("pin5");
-    let got = stub.wait_for(EXPORT_WAIT, |r| has_span_named(r, "http.server"));
+    off_host.drive_traffic("pin5off");
+    // A bounded NEGATIVE wait: give a wrongly-exporting host every chance to
+    // show up, then assert it did not.
+    let false_positive = off_stub.wait_for(std::time::Duration::from_secs(3), |r| has_span_named(r, "http.server"));
+    assert!(
+        !false_positive,
+        "pin 5 (ADR-0100 C.8 ruling 1): OTEL_TRACES_SAMPLER=always_off must record NOTHING; stub \
+         saw:\n{}\nstderr:\n{}",
+        off_stub.summary(),
+        off_host.stderr_text()
+    );
+
+    let on_stub = OtlpStub::start();
+    let on_host = HostProc::start(&[
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &on_stub.base_url()),
+        ("OTEL_TRACES_SAMPLER", "always_on"),
+    ]);
+    on_host.drive_traffic("pin5on");
+    let got = on_stub.wait_for(EXPORT_WAIT, |r| has_span_named(r, "http.server"));
     assert!(
         got,
-        "pin 5 (F5): with OTEL_TRACES_SAMPLER=always_off in the environment the host's in-code \
-         sampler (AlwaysOn until C.8) must still export the `http.server` root within \
+        "control: OTEL_TRACES_SAMPLER=always_on must export the `http.server` root within \
          {EXPORT_WAIT:?}. Stub saw:\n{}\nstderr:\n{}",
-        stub.summary(),
-        host.stderr_text()
+        on_stub.summary(),
+        on_host.stderr_text()
     );
-    let root = spans(&stub.requests())
+    let root = spans(&on_stub.requests())
         .into_iter()
         .find(|s| span_name(s) == "http.server")
         .unwrap();

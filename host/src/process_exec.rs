@@ -305,6 +305,10 @@ impl ProcessExecutor {
             .env_remove("OTEL_EXPORTER_OTLP_METRICS_HEADERS")
             .env_remove("OTEL_EXPORTER_OTLP_LOGS_HEADERS")
             .env_remove("OTEL_SDK_DISABLED")
+            // ADR-0100 C.8 (D9): never inherit whatever `TRACEPARENT` this
+            // process itself might have on its own environment — the value
+            // below (if any) is the ONLY one the child ever sees.
+            .env_remove("TRACEPARENT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -313,6 +317,14 @@ impl ProcessExecutor {
         // (deliberately not removed above), reaching the verbs through the shared DB.
         if let Some(dir) = &self.data_dir {
             cmd.env("RESTACT_DATA_DIR", dir);
+        }
+        // ADR-0100 C.8 (D9): the graft-aware `TRACEPARENT` carrier — the
+        // inbound trace id this request was adopted onto (R2), or this
+        // request's own local trace id when nothing was adopted. Inert as
+        // a trace hop (D9): the child builds no exporter regardless
+        // (`telemetry::is_worker`), this is for stderr correlation only.
+        if let Some(tp) = crate::telemetry::outbound_traceparent() {
+            cmd.env("TRACEPARENT", tp);
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,

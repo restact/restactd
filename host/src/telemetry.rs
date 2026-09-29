@@ -390,6 +390,39 @@ pub(crate) fn is_worker() -> bool {
     std::env::var_os("RESTACT_WORKER").is_some()
 }
 
+/// ADR-0100 C.8 (D9) — entered once, at the start of the `RESTACT_WORKER`
+/// child's request handling (`lib.rs::run_worker`), so every span the
+/// worker's own execution creates gets a real (locally-assigned) trace id
+/// for stderr correlation — even though the worker builds no exporter and
+/// joins no trace (D9: "inert as a trace hop in phase 1"). If the parent set
+/// a well-formed `TRACEPARENT` on this child's `Command`, this span's
+/// context is seeded from it BEFORE the span is ever entered (the one point
+/// F1 confirms `set_parent` still works) — so every descendant span/log line
+/// carries that SAME trace id, matching pin 9's "the child's stderr JSON
+/// trace_id is the id its parent's spans are exported under". A malformed or
+/// absent `TRACEPARENT` is ignored: a fresh, ordinary local trace id (pin
+/// 9b).
+///
+/// Held for the lifetime of the worker's request handling; dropping it exits
+/// the span.
+pub struct WorkerRootGuard {
+    #[cfg(feature = "otel")]
+    _entered: Option<tracing::span::EnteredSpan>,
+    #[cfg(not(feature = "otel"))]
+    _noop: (),
+}
+
+pub fn enter_worker_root() -> WorkerRootGuard {
+    #[cfg(feature = "otel")]
+    {
+        WorkerRootGuard { _entered: otlp::graft::enter_worker_root() }
+    }
+    #[cfg(not(feature = "otel"))]
+    {
+        WorkerRootGuard { _noop: () }
+    }
+}
+
 fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
@@ -560,6 +593,14 @@ pub enum TelemetryError {
         signal: &'static str,
         var: &'static str,
     },
+    /// ADR-0100 C.8 ruling 1: `OTEL_TRACES_SAMPLER` is set to a value other
+    /// than `always_on`, `always_off`, `traceidratio`, or is unset (which
+    /// means unset is fine — this variant only fires for an explicit,
+    /// unaccepted value).
+    Sampler,
+    /// ADR-0100 C.8 ruling 2: `OTEL_TRACES_SAMPLER_ARG` does not parse as a
+    /// finite float in `[0, 1]`.
+    SamplerArg,
 }
 
 impl std::fmt::Display for TelemetryError {
@@ -588,6 +629,16 @@ impl std::fmt::Display for TelemetryError {
             TelemetryError::Exporter { signal, var } => write!(
                 f,
                 "could not build the OTLP {signal} exporter from {var} (is it an http:// URL?)"
+            ),
+            TelemetryError::Sampler => write!(
+                f,
+                "OTEL_TRACES_SAMPLER must be always_on, always_off, traceidratio, or unset \
+                 (parentbased_*/jaeger_remote/xray and any other value are refused — this host \
+                 decides sampling locally, ADR-0100 D8)"
+            ),
+            TelemetryError::SamplerArg => write!(
+                f,
+                "OTEL_TRACES_SAMPLER_ARG must be a finite number between 0 and 1 (or unset)"
             ),
         }
     }
@@ -636,12 +687,109 @@ pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, TelemetryError> {
 /// adopted parent, else the local one); in a `RESTACT_WORKER` child, the
 /// strictly-parsed `TRACEPARENT` it inherited. `None` when there is no
 /// context.
-///
-/// **C.8 phase-1 COMPILE-ONLY STUB (test-engineer, RED pins):** returns `None`
-/// unconditionally so `host/tests/adr0100_c8_outbound_traceparent.rs`
-/// compiles and fails on BEHAVIOUR. The C.8 implementer replaces this body.
 pub fn outbound_traceparent() -> Option<String> {
-    None
+    #[cfg(feature = "otel")]
+    {
+        otlp::graft::outbound_traceparent()
+    }
+    #[cfg(not(feature = "otel"))]
+    {
+        None
+    }
+}
+
+/// ADR-0100 D7/D8 — a strictly-parsed W3C `traceparent` header value: exactly
+/// `00-<32 lowercase hex>-<16 lowercase hex>-<2 hex>`, neither id all-zero,
+/// no trailing data. Feature-independent (plain string grammar, no
+/// OpenTelemetry type touched) so every call site in `lib.rs` can validate a
+/// header without itself naming an OTel type (D1).
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InboundTraceparent {
+    /// 32 lowercase hex chars.
+    pub(crate) trace_id: String,
+    /// 16 lowercase hex chars.
+    pub(crate) span_id: String,
+    /// The raw two-hex-digit flags byte (bit 0 is W3C `sampled`).
+    pub(crate) flags: u8,
+}
+
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+fn is_lower_hex(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+fn not_all_zero(s: &str) -> bool {
+    s.bytes().any(|b| b != b'0')
+}
+
+/// D8 (vi) / D7: strict parse — version `00` only, lowercase hex only,
+/// neither id all-zero, exactly four `-`-separated fields of the fixed
+/// lengths, no trailing bytes. `tracestate`/`baggage` are never read by any
+/// caller of this parser (D7) — that is enforced by this crate simply never
+/// calling anything else on those header values, not by this function.
+#[cfg_attr(not(feature = "otel"), allow(dead_code))]
+pub(crate) fn parse_traceparent(value: &str) -> Option<InboundTraceparent> {
+    let parts: Vec<&str> = value.split('-').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let [version, trace_id, span_id, flags] = [parts[0], parts[1], parts[2], parts[3]];
+    if version != "00" || trace_id.len() != 32 || span_id.len() != 16 || flags.len() != 2 {
+        return None;
+    }
+    if !is_lower_hex(trace_id) || !is_lower_hex(span_id) || !is_lower_hex(flags) {
+        return None;
+    }
+    if !not_all_zero(trace_id) || !not_all_zero(span_id) {
+        return None;
+    }
+    let flags = u8::from_str_radix(flags, 16).ok()?;
+    Some(InboundTraceparent {
+        trace_id: trace_id.to_string(),
+        span_id: span_id.to_string(),
+        flags,
+    })
+}
+
+/// ADR-0100 C.8 — D8's per-site decision, called ONLY from the four deciding
+/// `authenticate_request` call sites (ruling 3: every other authenticating
+/// call site in this crate never calls this at all, so its requests are
+/// never grafted or linked). `header` is the raw, unparsed `traceparent`
+/// header value (or absent); `authenticated` is
+/// `!principal.is_anonymous()`. A malformed header is silently ignored
+/// (D8 (vi)) — this function does nothing for it, exactly as for an absent
+/// header.
+/// ADR-0100 C.8 pin 10 — `invoke.rs::start_async`'s kickoff/continuation
+/// split: the returned span is a NEW ROOT (never a child of the kickoff)
+/// that already carries a LOCAL→LOCAL link to the kickoff's current context
+/// (added before the span is ever entered, so pin 10c's local-link sampler
+/// rule can see it). Must be called while the kickoff's `http.server` (or a
+/// descendant) is still the current span.
+pub(crate) fn new_async_root_linked_to_kickoff() -> tracing::Span {
+    #[cfg(feature = "otel")]
+    {
+        otlp::graft::new_async_root_linked_to_kickoff()
+    }
+    #[cfg(not(feature = "otel"))]
+    {
+        facade::async_continuation_span()
+    }
+}
+
+pub(crate) fn decide_graft(header: Option<&str>, authenticated: bool) {
+    #[cfg(feature = "otel")]
+    {
+        let Some(tp) = header.and_then(parse_traceparent) else {
+            return;
+        };
+        otlp::graft::decide(tp, authenticated);
+    }
+    #[cfg(not(feature = "otel"))]
+    {
+        let _ = (header, authenticated);
+    }
 }
 
 /// The real subscriber install: `EnvFilter` parse, then the stderr layer,
@@ -688,9 +836,16 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
         } else {
             None
         };
+        // ADR-0100 C.8 (D9): a `RESTACT_WORKER` child builds no exporter, but
+        // still gets a REAL (unexported) tracer purely so its spans are
+        // assigned real trace/span ids — stderr JSON correlation (D9) has
+        // nothing to read otherwise. `graft::worker_tracer` attaches no
+        // processor at all (nothing to export to, nothing retained).
+        let worker_tracer = (config.is_worker && exporting.is_none()).then(otlp::graft::worker_tracer);
         let trace_layer = exporting
             .as_ref()
             .and_then(otlp::Exporting::tracer)
+            .or(worker_tracer)
             .map(otlp::trace_layer);
         // ADR-0100 ruling 9 (C.7b): the hand-written log appender, gated by
         // the SAME `export_filter()` D6 gives the trace layer above (applied
@@ -799,9 +954,9 @@ mod otlp {
     use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
     use opentelemetry::Key;
     use opentelemetry_otlp::{Protocol, WithExportConfig as _};
-    use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
+    use opentelemetry_sdk::logs::{BatchLogProcessor, SdkLogger, SdkLoggerProvider};
     use opentelemetry_sdk::metrics::SdkMeterProvider;
-    use opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
+    use opentelemetry_sdk::trace::{BatchSpanProcessor, SdkTracer, SdkTracerProvider};
     use tracing::field::{Field, Visit};
     use tracing::{Level, Subscriber};
     use tracing_subscriber::filter::FilterExt as _;
@@ -810,7 +965,985 @@ mod otlp {
     use tracing_subscriber::Layer;
 
     use super::facade;
-    use super::{export_filter, redact_url, TelemetryConfig, TelemetryError, FACADE_TARGET};
+    use super::{export_filter, redact_url, InboundTraceparent, TelemetryConfig, TelemetryError, FACADE_TARGET};
+
+    /// ADR-0100 C.8 — D8's R2 mechanism ("graft at export"): `tracing-
+    /// opentelemetry` 0.34 starts the OTel span at the first enter or first
+    /// child (F1), so `set_parent` always returns `AlreadyStarted` by the
+    /// time an auth decision is known. Instead, a `SpanProcessor`/
+    /// `LogProcessor` pair buffers a pending root's descendants until the
+    /// root ends, then rewrites the WHOLE batch's trace id at once (a
+    /// parent grant), adds a link (an anonymous/overflow fallback), or
+    /// forwards it unmodified (no inbound context at all) — see
+    /// `GraftTable`'s doc comment for the state machine.
+    pub(super) mod graft {
+        use std::collections::{HashMap, VecDeque};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        use opentelemetry::logs::LogRecord as _;
+        use opentelemetry::trace::{
+            Link, SpanContext, SpanId, SpanKind, TraceContextExt as _, TraceFlags, TraceId, TraceState,
+        };
+        use opentelemetry::{Context, InstrumentationScope, KeyValue};
+        use opentelemetry_sdk::logs::{LogProcessor, SdkLogRecord};
+        use opentelemetry_sdk::trace::{
+            Sampler, SamplingDecision, SamplingResult, SdkTracer, SdkTracerProvider, ShouldSample,
+            Span as SdkSpan, SpanData, SpanProcessor,
+        };
+        use opentelemetry_sdk::Resource;
+
+        use super::super::facade;
+        use super::{InboundTraceparent, TelemetryError};
+
+        /// C.8a's proposed per-root cap (spans + logs together): comfortably
+        /// under a normal request's span count, well under the bounds pin's
+        /// `WRITES = 400` floor.
+        const MAX_ITEMS_PER_ROOT: usize = 256;
+        /// C.8a's proposed global cap across every pending root at once.
+        const GLOBAL_ITEM_BUDGET: usize = 65_536;
+        /// A hard ceiling on CONCURRENT pending roots — beyond this a new
+        /// root is simply never tracked (its request behaves exactly as it
+        /// did before C.8: no graft, no link, `parent_source` absent).
+        const MAX_ROOTS: usize = 4096;
+        /// The tombstone FIFO's cap — bounds memory for late (post-root-end)
+        /// stragglers that still need their link rewritten (the async
+        /// continuation case).
+        const TOMBSTONE_CAP: usize = 4096;
+        /// A root (its `http.server` span) that never ends — a long-lived
+        /// SSE stream is the live case — is evicted after this age so its
+        /// buffer cannot hold memory forever.
+        const ROOT_MAX_AGE: Duration = Duration::from_secs(300);
+        /// R2's "sharded ... lock" requirement (ruling 4): the pending-root
+        /// map is striped across this many independently-locked shards.
+        const SHARDS: usize = 16;
+
+        /// D8's per-root outcome, decided at most once per root (`decide`
+        /// only ever transitions `Unknown`).
+        #[derive(Clone, Copy, Debug)]
+        enum Decision {
+            /// No decision made yet (or ever) — resolves to `Local` at
+            /// root end if it never changes.
+            Unknown,
+            /// No inbound context, or the per-root/global budget was
+            /// overflowed before any auth decision was even reachable —
+            /// forward unmodified, `parent_source=local`, no link.
+            Local,
+            /// An anonymous caller's inbound context, or a Remote grant
+            /// downgraded by an R2 overflow (ruling 4's fallback) —
+            /// forward unmodified plus ONE link, `parent_source=local`.
+            Link { trace_id: TraceId, span_id: SpanId, flags: TraceFlags },
+            /// A non-anonymous caller's inbound context, adopted as the
+            /// root's parent — every span of the trace is rewritten onto
+            /// `trace_id`, `parent_source=remote`.
+            Remote { trace_id: TraceId, span_id: SpanId, flags: TraceFlags },
+        }
+
+        struct PendingRoot {
+            decision: Decision,
+            /// Every non-root span of this trace that has already ended,
+            /// held until the root itself ends (R2: the whole batch is
+            /// rewritten — or not — together, never split).
+            buffered_spans: Vec<SpanData>,
+            /// Log records emitted while the decision was still `Unknown`
+            /// (C.8a Q3) — once a decision is known, a later record is
+            /// rewritten-or-passed-through immediately, no buffering.
+            buffered_logs: Vec<(SdkLogRecord, InstrumentationScope)>,
+            /// Set once this root's per-root/global budget has been
+            /// exhausted — every later span of this root passes straight
+            /// through unmodified (R2 never re-buffers after giving up).
+            overflowed: bool,
+            started_at: Instant,
+        }
+
+        #[derive(Default)]
+        struct Shard {
+            pending: HashMap<TraceId, PendingRoot>,
+        }
+
+        type LogSink = dyn Fn(SdkLogRecord, InstrumentationScope) + Send + Sync;
+
+        /// The R2 mechanism's whole state, one instance per process (the
+        /// trace `SpanProcessor` and the log `LogProcessor` share it, so a
+        /// decision made while processing a span is visible to that root's
+        /// buffered log records and vice versa).
+        struct GraftTable {
+            shards: Vec<Mutex<Shard>>,
+            /// local trace id -> the remote (grafted) trace id it was
+            /// finally exported under — read by a late (post-root-end)
+            /// span or log record whose LINK still names the local id (the
+            /// async continuation case), and by the stderr JSON formatter.
+            tombstone: Mutex<(HashMap<TraceId, TraceId>, VecDeque<TraceId>)>,
+            /// Spans that ended carrying a link into a trace that was
+            /// STILL pending at that moment — released (and re-driven
+            /// through `on_span_end`) once that trace's root resolves.
+            link_waiters: Mutex<HashMap<TraceId, Vec<SpanData>>>,
+            global_items: AtomicUsize,
+            roots: AtomicUsize,
+            /// R2's required drop/overflow counter (ruling 4) — no metric
+            /// name is ruled yet (C.9 owns metric names), so this is
+            /// exposed only for the in-process unit tests below.
+            drops: AtomicU64,
+            log_sink: OnceLock<Box<LogSink>>,
+            max_items_per_root: usize,
+            global_item_budget: usize,
+            max_roots: usize,
+            tombstone_cap: usize,
+        }
+
+        impl GraftTable {
+            fn new() -> Self {
+                Self::with_limits(MAX_ITEMS_PER_ROOT, GLOBAL_ITEM_BUDGET, MAX_ROOTS, TOMBSTONE_CAP)
+            }
+
+            /// The production constants are fixed; a unit test shrinks them
+            /// so the bounds/overflow/sharding machinery is exercised
+            /// without allocating tens of thousands of fake spans.
+            fn with_limits(
+                max_items_per_root: usize,
+                global_item_budget: usize,
+                max_roots: usize,
+                tombstone_cap: usize,
+            ) -> Self {
+                Self {
+                    shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
+                    tombstone: Mutex::new((HashMap::new(), VecDeque::new())),
+                    link_waiters: Mutex::new(HashMap::new()),
+                    global_items: AtomicUsize::new(0),
+                    roots: AtomicUsize::new(0),
+                    drops: AtomicU64::new(0),
+                    log_sink: OnceLock::new(),
+                    max_items_per_root,
+                    global_item_budget,
+                    max_roots,
+                    tombstone_cap,
+                }
+            }
+
+            fn shard_for(&self, id: TraceId) -> &Mutex<Shard> {
+                let b = id.to_bytes();
+                let idx = usize::from(b[15]) % self.shards.len();
+                &self.shards[idx]
+            }
+
+            fn poisoned<T>(e: std::sync::PoisonError<T>) -> T {
+                e.into_inner()
+            }
+
+            fn set_log_sink<F>(&self, f: F)
+            where
+                F: Fn(SdkLogRecord, InstrumentationScope) + Send + Sync + 'static,
+            {
+                let _ = self.log_sink.set(Box::new(f));
+            }
+
+            fn emit_via_sink(&self, rec: SdkLogRecord, scope: InstrumentationScope) {
+                if let Some(sink) = self.log_sink.get() {
+                    sink(rec, scope);
+                }
+            }
+
+            #[cfg(test)]
+            fn drop_count(&self) -> u64 {
+                self.drops.load(Ordering::Relaxed)
+            }
+
+            #[cfg(test)]
+            fn pending_root_count(&self) -> usize {
+                self.roots.load(Ordering::Relaxed)
+            }
+
+            #[cfg(test)]
+            fn global_item_count(&self) -> usize {
+                self.global_items.load(Ordering::Relaxed)
+            }
+
+            /// `on_start` of a candidate root: tracked only under the
+            /// concurrent-root budget (ruling 4) — beyond it a root is
+            /// simply never registered, and every later call for its trace
+            /// id is a plain, harmless no-op (untracked passthrough).
+            fn start_root(&self, id: TraceId) -> bool {
+                if self.roots.load(Ordering::Relaxed) >= self.max_roots {
+                    return false;
+                }
+                let mut shard = self.shard_for(id).lock().unwrap_or_else(Self::poisoned);
+                if shard.pending.contains_key(&id) {
+                    return true;
+                }
+                shard.pending.insert(
+                    id,
+                    PendingRoot {
+                        decision: Decision::Unknown,
+                        buffered_spans: Vec::new(),
+                        buffered_logs: Vec::new(),
+                        overflowed: false,
+                        started_at: Instant::now(),
+                    },
+                );
+                self.roots.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+
+            fn is_pending(&self, id: TraceId) -> bool {
+                let shard = self.shard_for(id).lock().unwrap_or_else(Self::poisoned);
+                shard.pending.contains_key(&id)
+            }
+
+            /// D8's per-site decision (ruling 3: called only from the four
+            /// deciding sites) — only ever moves a root OUT of `Unknown`,
+            /// and downgrades a `Remote` grant to a `Link` if this root has
+            /// already overflowed (ruling 4's fallback applies to a
+            /// decision made AFTER the overflow too, not only one made
+            /// before it).
+            fn decide(&self, id: TraceId, decision: Decision) {
+                let mut shard = self.shard_for(id).lock().unwrap_or_else(Self::poisoned);
+                if let Some(root) = shard.pending.get_mut(&id) {
+                    if matches!(root.decision, Decision::Unknown) {
+                        root.decision = if root.overflowed {
+                            match decision {
+                                Decision::Remote { trace_id, span_id, flags } => {
+                                    Decision::Link { trace_id, span_id, flags }
+                                }
+                                other => other,
+                            }
+                        } else {
+                            decision
+                        };
+                    }
+                }
+            }
+
+            fn tombstone_lookup(&self, id: TraceId) -> Option<TraceId> {
+                let t = self.tombstone.lock().unwrap_or_else(Self::poisoned);
+                t.0.get(&id).copied()
+            }
+
+            fn tombstone_insert(&self, local: TraceId, remote: TraceId) {
+                let mut t = self.tombstone.lock().unwrap_or_else(Self::poisoned);
+                t.0.insert(local, remote);
+                t.1.push_back(local);
+                while t.1.len() > self.tombstone_cap {
+                    if let Some(old) = t.1.pop_front() {
+                        t.0.remove(&old);
+                    }
+                }
+            }
+
+            fn stamp_parent_source(sd: &mut SpanData, value: &'static str) {
+                sd.attributes.push(KeyValue::new(facade::PARENT_SOURCE, value));
+            }
+
+            fn rewrite_span_trace_id(sd: &mut SpanData, new_trace: TraceId) {
+                let sc = &sd.span_context;
+                sd.span_context =
+                    SpanContext::new(new_trace, sc.span_id(), sc.trace_flags(), sc.is_remote(), sc.trace_state().clone());
+            }
+
+            /// Rewrites every link of `sd` whose target trace is already
+            /// tombstoned; returns the trace id of a STILL-PENDING link
+            /// target, if any (the caller must park `sd` on it rather than
+            /// process it further this round).
+            fn rewrite_or_find_park_target(&self, sd: &mut SpanData) -> Option<TraceId> {
+                let mut park: Option<TraceId> = None;
+                for link in sd.links.links.iter_mut() {
+                    let ltid = link.span_context.trace_id();
+                    if let Some(remote) = self.tombstone_lookup(ltid) {
+                        link.span_context = SpanContext::new(
+                            remote,
+                            link.span_context.span_id(),
+                            link.span_context.trace_flags(),
+                            link.span_context.is_remote(),
+                            link.span_context.trace_state().clone(),
+                        );
+                    } else if park.is_none() && self.is_pending(ltid) {
+                        park = Some(ltid);
+                    }
+                }
+                park
+            }
+
+            /// The whole R2 span pipeline. Returns the spans to forward to
+            /// the inner (real) processor NOW — empty (buffered/parked),
+            /// one (an ordinary rewrite-or-passthrough), or many (a root's
+            /// finalization releasing its whole buffer at once).
+            fn on_span_end(&self, mut sd: SpanData) -> Vec<SpanData> {
+                if let Some(target) = self.rewrite_or_find_park_target(&mut sd) {
+                    let mut w = self.link_waiters.lock().unwrap_or_else(Self::poisoned);
+                    w.entry(target).or_default().push(sd);
+                    return Vec::new();
+                }
+                let tid = sd.span_context.trace_id();
+                if let Some(remote) = self.tombstone_lookup(tid) {
+                    Self::rewrite_span_trace_id(&mut sd, remote);
+                    return vec![sd];
+                }
+                let is_root = sd.parent_span_id == SpanId::INVALID;
+                let shard_mutex = self.shard_for(tid);
+                let mut shard = shard_mutex.lock().unwrap_or_else(Self::poisoned);
+                if is_root {
+                    let Some(root) = shard.pending.remove(&tid) else {
+                        return vec![sd];
+                    };
+                    drop(shard);
+                    self.roots.fetch_sub(1, Ordering::Relaxed);
+                    self.global_items.fetch_sub(root.buffered_spans.len(), Ordering::Relaxed);
+                    return self.finalize_root(tid, root, sd);
+                }
+                let Some(root) = shard.pending.get_mut(&tid) else {
+                    return vec![sd];
+                };
+                if root.overflowed {
+                    return vec![sd];
+                }
+                root.buffered_spans.push(sd);
+                let buffered_here = root.buffered_spans.len();
+                let global_now = self.global_items.fetch_add(1, Ordering::Relaxed) + 1;
+                if buffered_here > self.max_items_per_root || global_now > self.global_item_budget {
+                    root.overflowed = true;
+                    if let Decision::Remote { trace_id, span_id, flags } = root.decision {
+                        root.decision = Decision::Link { trace_id, span_id, flags };
+                    }
+                    let flushed = std::mem::take(&mut root.buffered_spans);
+                    drop(shard);
+                    self.global_items.fetch_sub(flushed.len(), Ordering::Relaxed);
+                    self.drops.fetch_add(1, Ordering::Relaxed);
+                    return flushed;
+                }
+                Vec::new()
+            }
+
+            fn finalize_root(&self, tid: TraceId, root: PendingRoot, mut sd: SpanData) -> Vec<SpanData> {
+                let decision = match root.decision {
+                    Decision::Unknown => Decision::Local,
+                    other => other,
+                };
+                let mut out = Vec::with_capacity(root.buffered_spans.len() + 1);
+                match decision {
+                    Decision::Local => {
+                        Self::stamp_parent_source(&mut sd, facade::PARENT_SOURCE_LOCAL);
+                        out.push(sd);
+                        out.extend(root.buffered_spans);
+                    }
+                    Decision::Link { trace_id, span_id, flags } => {
+                        Self::stamp_parent_source(&mut sd, facade::PARENT_SOURCE_LOCAL);
+                        sd.links.links.push(Link::new(
+                            SpanContext::new(trace_id, span_id, flags, true, TraceState::default()),
+                            Vec::new(),
+                            0,
+                        ));
+                        out.push(sd);
+                        out.extend(root.buffered_spans);
+                    }
+                    Decision::Remote { trace_id, span_id, .. } => {
+                        Self::stamp_parent_source(&mut sd, facade::PARENT_SOURCE_REMOTE);
+                        sd.parent_span_id = span_id;
+                        sd.parent_span_is_remote = true;
+                        Self::rewrite_span_trace_id(&mut sd, trace_id);
+                        out.push(sd);
+                        for mut child in root.buffered_spans {
+                            Self::rewrite_span_trace_id(&mut child, trace_id);
+                            out.push(child);
+                        }
+                        self.tombstone_insert(tid, trace_id);
+                    }
+                    Decision::Unknown => unreachable!("resolved to Local just above"),
+                }
+                // Flush any log records that were still buffered when the
+                // decision resolved (C.8a Q3).
+                let final_remote = match decision {
+                    Decision::Remote { trace_id, .. } => Some(trace_id),
+                    _ => None,
+                };
+                for (mut rec, scope) in root.buffered_logs {
+                    if let Some(remote) = final_remote {
+                        if let Some(tc) = rec.trace_context().cloned() {
+                            rec.set_trace_context(remote, tc.span_id, tc.trace_flags);
+                        }
+                    }
+                    self.emit_via_sink(rec, scope);
+                }
+                // Wake anything parked on THIS trace id (the async
+                // continuation's link, most likely).
+                let waiters = {
+                    let mut w = self.link_waiters.lock().unwrap_or_else(Self::poisoned);
+                    w.remove(&tid)
+                };
+                if let Some(waiters) = waiters {
+                    for parked in waiters {
+                        out.extend(self.on_span_end(parked));
+                    }
+                }
+                out
+            }
+
+            /// The log side (C.8a Q3): buffer only while the root's
+            /// decision is still `Unknown` (no bounds test exercises log
+            /// buffering the way the span side's `WRITES=400` pin does, so
+            /// this stays the simpler of the two: once a decision is known
+            /// a record is rewritten-or-passed-through immediately, never
+            /// held). Returns `true` when the caller should forward `data`
+            /// itself right now.
+            fn on_log_emit(&self, data: &mut SdkLogRecord, scope: &InstrumentationScope) -> bool {
+                let Some(tc) = data.trace_context().cloned() else {
+                    return true;
+                };
+                if let Some(remote) = self.tombstone_lookup(tc.trace_id) {
+                    data.set_trace_context(remote, tc.span_id, tc.trace_flags);
+                    return true;
+                }
+                let shard = self.shard_for(tc.trace_id);
+                let mut g = shard.lock().unwrap_or_else(Self::poisoned);
+                let Some(root) = g.pending.get_mut(&tc.trace_id) else {
+                    return true;
+                };
+                match root.decision {
+                    Decision::Remote { trace_id, .. } => {
+                        drop(g);
+                        data.set_trace_context(trace_id, tc.span_id, tc.trace_flags);
+                        true
+                    }
+                    Decision::Local | Decision::Link { .. } => true,
+                    Decision::Unknown => {
+                        root.buffered_logs.push((data.clone(), scope.clone()));
+                        false
+                    }
+                }
+            }
+
+            /// The stderr JSON formatter's graft-aware read (pin 11): the
+            /// LIVE in-memory span context is never mutated (only the
+            /// EXPORTED copy is, at `on_end`), so a line printed before the
+            /// decision naturally shows the local id and one printed after
+            /// shows the resolved one — this is the ONLY place that
+            /// distinction is computed.
+            fn resolved_display_trace_id(&self, local: TraceId) -> TraceId {
+                {
+                    let shard = self.shard_for(local).lock().unwrap_or_else(Self::poisoned);
+                    if let Some(root) = shard.pending.get(&local) {
+                        return match root.decision {
+                            Decision::Remote { trace_id, .. } => trace_id,
+                            _ => local,
+                        };
+                    }
+                }
+                self.tombstone_lookup(local).unwrap_or(local)
+            }
+
+            /// Evict roots older than `max_age` whose `http.server` span
+            /// never ended (a long-lived SSE stream is the live case) —
+            /// their buffered spans are dropped (never exported; the root
+            /// itself never reached `on_end` to decide anything for them
+            /// either) and counted, so memory never grows without bound.
+            fn sweep_aged(&self, max_age: Duration) -> usize {
+                let mut evicted = 0usize;
+                for shard_mutex in &self.shards {
+                    let mut shard = shard_mutex.lock().unwrap_or_else(Self::poisoned);
+                    let stale: Vec<TraceId> = shard
+                        .pending
+                        .iter()
+                        .filter(|(_, r)| r.started_at.elapsed() > max_age)
+                        .map(|(k, _)| *k)
+                        .collect();
+                    for tid in stale {
+                        if let Some(root) = shard.pending.remove(&tid) {
+                            self.roots.fetch_sub(1, Ordering::Relaxed);
+                            self.global_items.fetch_sub(root.buffered_spans.len(), Ordering::Relaxed);
+                            self.drops.fetch_add(1, Ordering::Relaxed);
+                            evicted += 1;
+                        }
+                    }
+                }
+                evicted
+            }
+        }
+
+        /// ADR-0100 C.8 ruling 4: the graft table's global budget, age
+        /// sweep, sharding and drop counter — written and run BEFORE any of
+        /// this file's C.8 production code existed (commit order: this
+        /// file's diff lands as the FIRST commit of the C.8 change).
+        #[cfg(test)]
+        mod graft_table_tests {
+            use super::*;
+
+            fn tid(n: u128) -> TraceId {
+                TraceId::from_bytes((n + 1).to_be_bytes())
+            }
+
+            fn sid(n: u64) -> SpanId {
+                SpanId::from_bytes((n + 1).to_be_bytes())
+            }
+
+            fn fake_span(trace: TraceId, span: SpanId, parent: SpanId) -> SpanData {
+                SpanData {
+                    span_context: SpanContext::new(trace, span, TraceFlags::SAMPLED, false, TraceState::default()),
+                    parent_span_id: parent,
+                    parent_span_is_remote: false,
+                    span_kind: SpanKind::Internal,
+                    name: "test.span".into(),
+                    start_time: std::time::SystemTime::UNIX_EPOCH,
+                    end_time: std::time::SystemTime::UNIX_EPOCH,
+                    attributes: Vec::new(),
+                    dropped_attributes_count: 0,
+                    events: Default::default(),
+                    links: Default::default(),
+                    status: Default::default(),
+                    instrumentation_scope: opentelemetry::InstrumentationScope::builder("test").build(),
+                }
+            }
+
+            fn fake_root(trace: TraceId, span: SpanId) -> SpanData {
+                fake_span(trace, span, SpanId::INVALID)
+            }
+
+            /// Per-root item budget: buffering past it degrades to an
+            /// unmodified flush plus (when a parent was desired) a link
+            /// fallback, and it is counted — memory never grows past the
+            /// bound.
+            #[test]
+            fn per_root_overflow_degrades_to_link_and_is_counted() {
+                let t = test_table_with_limits(4, 1_000, 100, 100);
+                let root = tid(1);
+                assert!(t.start_root(root));
+                t.decide(root, Decision::Remote { trace_id: tid(99), span_id: sid(99), flags: TraceFlags::SAMPLED });
+                let mut released = Vec::new();
+                for i in 0..6 {
+                    released.extend(t.on_span_end(fake_span(root, sid(i + 1), sid(0))));
+                }
+                assert_eq!(t.drop_count(), 1, "exactly one overflow must be counted");
+                assert!(released.len() >= 4, "the buffered items must be flushed, not lost");
+                for s in &released {
+                    assert_eq!(s.span_context.trace_id(), root, "an overflowed root's children stay LOCAL, unmodified");
+                }
+                let out = t.on_span_end(fake_root(root, sid(999)));
+                assert!(
+                    out.iter().any(|s| !s.links.links.is_empty()),
+                    "overflow must downgrade the desired Remote grant to a LINK fallback"
+                );
+                assert_eq!(t.pending_root_count(), 0, "the root must no longer be tracked after it ends");
+            }
+
+            /// The GLOBAL item budget bounds memory across every pending
+            /// root combined, independent of any one root's own budget.
+            #[test]
+            fn global_budget_overflow_is_counted_and_bounded() {
+                let t = test_table_with_limits(1_000, 2, 100, 100);
+                let a = tid(1);
+                let b = tid(2);
+                assert!(t.start_root(a));
+                assert!(t.start_root(b));
+                t.on_span_end(fake_span(a, sid(1), sid(0)));
+                t.on_span_end(fake_span(b, sid(2), sid(0)));
+                // The third buffered item crosses the global budget of 2,
+                // even though NEITHER root's own (much larger) per-root
+                // budget was reached.
+                t.on_span_end(fake_span(a, sid(3), sid(0)));
+                assert!(t.global_item_count() <= 2, "the global item count must never exceed the budget");
+                assert!(t.drop_count() >= 1, "a global-budget overflow must be counted");
+            }
+
+            /// The concurrent-root budget: beyond it, a new root is simply
+            /// never tracked — its trace behaves exactly as it did before
+            /// C.8 (no graft, no link, no `parent_source`).
+            #[test]
+            fn root_count_budget_stops_tracking_new_roots() {
+                let t = test_table_with_limits(10, 10_000, 2, 100);
+                assert!(t.start_root(tid(1)));
+                assert!(t.start_root(tid(2)));
+                assert!(!t.start_root(tid(3)), "a third concurrent root must be refused once the budget is full");
+                assert_eq!(t.pending_root_count(), 2);
+            }
+
+            /// An age-sweep evicts a root whose span never ends (a
+            /// long-lived stream is the live case), so its buffer cannot
+            /// hold memory forever.
+            #[test]
+            fn age_sweep_evicts_a_root_that_never_ends() {
+                let t = test_table_with_limits(1_000, 1_000, 100, 100);
+                let root = tid(1);
+                assert!(t.start_root(root));
+                t.on_span_end(fake_span(root, sid(1), sid(0)));
+                assert_eq!(t.pending_root_count(), 1);
+                std::thread::sleep(Duration::from_millis(5));
+                let evicted = t.sweep_aged(Duration::from_millis(1));
+                assert_eq!(evicted, 1);
+                assert_eq!(t.pending_root_count(), 0, "an aged-out root must free its slot");
+                assert!(t.drop_count() >= 1, "an age-sweep eviction must be counted too");
+            }
+
+            /// Sharding: many concurrently-pending roots, deliberately
+            /// chosen to land in different shards (`shard_for` keys on the
+            /// trace id's low byte), all resolve independently and
+            /// correctly — no cross-shard interference.
+            #[test]
+            fn sharded_roots_resolve_independently() {
+                let t = test_table_with_limits(10, 10_000, 1_000, 100);
+                let roots: Vec<TraceId> = (0..(SHARDS as u128 * 2)).map(tid).collect();
+                for r in &roots {
+                    assert!(t.start_root(*r));
+                }
+                assert_eq!(t.pending_root_count(), roots.len());
+                for (i, r) in roots.iter().enumerate() {
+                    if i % 2 == 0 {
+                        t.decide(
+                            *r,
+                            Decision::Remote { trace_id: tid(9000 + i as u128), span_id: sid(9000 + i as u64), flags: TraceFlags::SAMPLED },
+                        );
+                    }
+                }
+                for (i, r) in roots.iter().enumerate() {
+                    let root_span_id = sid(9990 + i as u64);
+                    let out = t.on_span_end(fake_root(*r, root_span_id));
+                    let root_span = out
+                        .iter()
+                        .find(|s| s.span_context.span_id() == root_span_id)
+                        .expect("root present");
+                    if i % 2 == 0 {
+                        assert_eq!(root_span.span_context.trace_id(), tid(9000 + i as u128));
+                        assert!(root_span.parent_span_is_remote);
+                    } else {
+                        assert_eq!(root_span.span_context.trace_id(), *r);
+                        assert!(!root_span.parent_span_is_remote);
+                    }
+                }
+                assert_eq!(t.pending_root_count(), 0);
+            }
+        }
+
+        fn table() -> &'static GraftTable {
+            static TABLE: OnceLock<GraftTable> = OnceLock::new();
+            static SWEEPER: OnceLock<()> = OnceLock::new();
+            let t = TABLE.get_or_init(GraftTable::new);
+            SWEEPER.get_or_init(|| {
+                let _ = std::thread::Builder::new().name("otel-graft-sweep".into()).spawn(|| loop {
+                    std::thread::sleep(Duration::from_secs(30));
+                    table().sweep_aged(ROOT_MAX_AGE);
+                });
+            });
+            t
+        }
+
+        #[cfg(test)]
+        fn test_table_with_limits(
+            max_items_per_root: usize,
+            global_item_budget: usize,
+            max_roots: usize,
+            tombstone_cap: usize,
+        ) -> GraftTable {
+            GraftTable::with_limits(max_items_per_root, global_item_budget, max_roots, tombstone_cap)
+        }
+
+        /// The trace id of the currently-entered `tracing` span's OTel
+        /// context, if any.
+        fn current_trace_id() -> Option<TraceId> {
+            use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+            let cx = tracing::Span::current().context();
+            let sc = cx.span().span_context().clone();
+            sc.is_valid().then(|| sc.trace_id())
+        }
+
+        fn to_trace_id(hex: &str) -> TraceId {
+            TraceId::from_hex(hex).unwrap_or(TraceId::INVALID)
+        }
+
+        fn to_span_id(hex: &str) -> SpanId {
+            SpanId::from_hex(hex).unwrap_or(SpanId::INVALID)
+        }
+
+        /// D8's per-site call (ruling 3): `authenticated` decides parent
+        /// (non-anonymous) vs. link (anonymous) — `tp` was already
+        /// strictly parsed by [`super::super::parse_traceparent`], so
+        /// nothing here re-validates it.
+        pub(crate) fn decide(tp: InboundTraceparent, authenticated: bool) {
+            let Some(local) = current_trace_id() else {
+                return;
+            };
+            let remote_trace = to_trace_id(&tp.trace_id);
+            let remote_span = to_span_id(&tp.span_id);
+            if remote_trace == TraceId::INVALID || remote_span == SpanId::INVALID {
+                return;
+            }
+            let flags = TraceFlags::new(tp.flags);
+            if authenticated {
+                // ADR-0100 C.8 ruling 5: a PRE-DECISION event (the local id
+                // only) BEFORE the table is touched, then the correlation
+                // event (both ids) right after — `resolved_display_trace_id`
+                // makes the first show the local id and the second (and
+                // everything after) show the grafted one.
+                tracing::debug!(local_trace_id = %local, "pre-graft-decision");
+                table().decide(local, Decision::Remote { trace_id: remote_trace, span_id: remote_span, flags });
+                tracing::debug!(
+                    local_trace_id = %local,
+                    remote_trace_id = %remote_trace,
+                    "trace {local} adopted as parent under inbound trace {remote_trace}"
+                );
+            } else {
+                table().decide(local, Decision::Link { trace_id: remote_trace, span_id: remote_span, flags });
+            }
+        }
+
+        /// [`super::trace_id_of`]'s graft-aware read.
+        pub(super) fn resolved_trace_id_for_display(local: TraceId) -> TraceId {
+            table().resolved_display_trace_id(local)
+        }
+
+        /// ADR-0100 C.8 pin 10 — see [`super::super::new_async_root_linked_to_kickoff`].
+        /// The link is added to the freshly-created span BEFORE it is ever
+        /// entered (F1: `add_link`, like `set_parent`, is only ever visible
+        /// to the sampler pre-start — this is exactly pin 10c's
+        /// requirement), targeting the KICKOFF's own current local context
+        /// (never its eventual grafted id — a later R2 finalize of the
+        /// kickoff rewrites this SAME link via the tombstone mechanism, C.8a
+        /// c2/c3).
+        pub(crate) fn new_async_root_linked_to_kickoff() -> tracing::Span {
+            use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+            let kickoff_cx = tracing::Span::current().context();
+            let kickoff_sc = kickoff_cx.span().span_context().clone();
+            let span = facade::async_continuation_span();
+            if kickoff_sc.is_valid() {
+                let link_sc = SpanContext::new(
+                    kickoff_sc.trace_id(),
+                    kickoff_sc.span_id(),
+                    kickoff_sc.trace_flags(),
+                    false,
+                    TraceState::default(),
+                );
+                span.add_link(link_sc);
+            }
+            span
+        }
+
+        /// R2's local-link sampling boost (D8: "or sampled when a LOCAL
+        /// (`!is_remote`) sampled link is present at start") wrapping
+        /// whichever base [`Sampler`] `OTEL_TRACES_SAMPLER`/`_ARG` resolved
+        /// to. The base samplers this host ever builds
+        /// (`AlwaysOn`/`AlwaysOff`/`TraceIdRatioBased`) all decide purely
+        /// from `trace_id` — never `parent_context` — so a remote parent
+        /// context (never attached to the ambient OTel context by this
+        /// host in the first place — R2 grafts at EXPORT, never earlier)
+        /// could not influence the ratio even without this wrapper; this
+        /// wrapper only ever WIDENS sampling, for a link this host itself
+        /// added (D8 (x)/pin 10c).
+        #[derive(Clone, Debug)]
+        pub(super) struct RestactSampler {
+            inner: Sampler,
+        }
+
+        impl RestactSampler {
+            pub(super) fn new(inner: Sampler) -> Self {
+                Self { inner }
+            }
+        }
+
+        impl ShouldSample for RestactSampler {
+            fn should_sample(
+                &self,
+                parent_context: Option<&Context>,
+                trace_id: TraceId,
+                name: &str,
+                span_kind: &SpanKind,
+                attributes: &[KeyValue],
+                links: &[Link],
+            ) -> SamplingResult {
+                let local_sampled_link = links
+                    .iter()
+                    .any(|l| !l.span_context.is_remote() && l.span_context.is_sampled());
+                if local_sampled_link {
+                    return SamplingResult {
+                        decision: SamplingDecision::RecordAndSample,
+                        attributes: Vec::new(),
+                        trace_state: parent_context
+                            .map(|c| c.span().span_context().trace_state().clone())
+                            .unwrap_or_default(),
+                    };
+                }
+                self.inner.should_sample(parent_context, trace_id, name, span_kind, attributes, links)
+            }
+        }
+
+        /// ADR-0100 C.8 rulings 1/2: the local sampler, resolved from
+        /// `OTEL_TRACES_SAMPLER`/`_ARG` — called ONLY while building an
+        /// EXPORTING host's provider (ruling 2: a build with no exporter
+        /// never reaches this at all). Returns the sampler AND the ratio
+        /// the boot line prints (`f64` `Debug` form).
+        pub(super) fn resolve_sampler() -> Result<(Sampler, f64), TelemetryError> {
+            let raw = std::env::var("OTEL_TRACES_SAMPLER").ok().filter(|v| !v.trim().is_empty());
+            match raw.as_deref().map(str::trim) {
+                None => Ok((Sampler::TraceIdRatioBased(1.0), 1.0)),
+                Some("always_on") => Ok((Sampler::AlwaysOn, 1.0)),
+                Some("always_off") => Ok((Sampler::AlwaysOff, 0.0)),
+                Some("traceidratio") => {
+                    let ratio = parse_sampler_arg()?;
+                    Ok((Sampler::TraceIdRatioBased(ratio), ratio))
+                }
+                Some(_) => Err(TelemetryError::Sampler),
+            }
+        }
+
+        fn parse_sampler_arg() -> Result<f64, TelemetryError> {
+            let raw = std::env::var("OTEL_TRACES_SAMPLER_ARG").ok().filter(|v| !v.trim().is_empty());
+            let Some(raw) = raw else {
+                return Ok(1.0);
+            };
+            match raw.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => Ok(v),
+                _ => Err(TelemetryError::SamplerArg),
+            }
+        }
+
+        /// ADR-0100 C.8 (D8's `SpanProcessor`/`SpanProcessor` pair, R2):
+        /// wraps the real batch processor `P`, deciding at `on_start`
+        /// whether a span is a candidate root (`http.server`, no parent)
+        /// and at `on_end` running the whole state machine above.
+        #[derive(Debug)]
+        pub(super) struct GraftProcessor<P> {
+            inner: P,
+        }
+
+        impl<P: SpanProcessor> GraftProcessor<P> {
+            pub(super) fn new(inner: P) -> Self {
+                Self { inner }
+            }
+        }
+
+        impl<P: SpanProcessor> SpanProcessor for GraftProcessor<P> {
+            fn on_start(&self, span: &mut SdkSpan, _cx: &Context) {
+                use opentelemetry::trace::Span as _;
+                if let Some(data) = span.exported_data() {
+                    if data.name == facade::SPAN_HTTP_SERVER && data.parent_span_id == SpanId::INVALID {
+                        table().start_root(span.span_context().trace_id());
+                    }
+                }
+            }
+
+            fn on_end(&self, sd: SpanData) {
+                for out in table().on_span_end(sd) {
+                    self.inner.on_end(out);
+                }
+            }
+
+            fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+                self.inner.force_flush()
+            }
+
+            fn shutdown_with_timeout(&self, timeout: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+                self.inner.shutdown_with_timeout(timeout)
+            }
+
+            fn set_resource(&mut self, resource: &Resource) {
+                self.inner.set_resource(resource);
+            }
+        }
+
+        /// The log-side counterpart: `emit` decides whether `data` goes
+        /// straight to `inner` or gets buffered inside the SAME
+        /// [`GraftTable`] the span side uses, keyed by the record's own
+        /// trace context.
+        #[derive(Debug)]
+        pub(super) struct GraftLogProcessor<P> {
+            inner: std::sync::Arc<P>,
+        }
+
+        impl<P: LogProcessor + 'static> GraftLogProcessor<P> {
+            pub(super) fn new(inner: P) -> Self {
+                let inner = std::sync::Arc::new(inner);
+                let sink = inner.clone();
+                table().set_log_sink(move |mut rec, scope| {
+                    sink.emit(&mut rec, &scope);
+                });
+                Self { inner }
+            }
+        }
+
+        impl<P: LogProcessor> LogProcessor for GraftLogProcessor<P> {
+            fn emit(&self, data: &mut SdkLogRecord, instrumentation: &InstrumentationScope) {
+                if table().on_log_emit(data, instrumentation) {
+                    self.inner.emit(data, instrumentation);
+                }
+            }
+
+            fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+                self.inner.force_flush()
+            }
+
+            fn shutdown_with_timeout(&self, timeout: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
+                self.inner.shutdown_with_timeout(timeout)
+            }
+        }
+
+        /// ADR-0100 C.8 (D9): a tracer that assigns real ids but is wired
+        /// to NO span processor at all — nothing it produces is ever held
+        /// or exported. Built once per `RESTACT_WORKER` child (never in the
+        /// parent) purely so the worker's own spans get a trace id for
+        /// stderr correlation.
+        pub(crate) fn worker_tracer() -> SdkTracer {
+            use opentelemetry::trace::TracerProvider as _;
+            SdkTracerProvider::builder()
+                .with_sampler(Sampler::AlwaysOn)
+                .build()
+                .tracer("restact-host")
+        }
+
+        /// The `TRACEPARENT` a `RESTACT_WORKER` child inherited, parsed
+        /// ONCE (a worker never re-execs itself). `None` for an absent or
+        /// malformed value (pin 9b: ignored, not an error) — carries both
+        /// the raw string ([`super::super::outbound_traceparent`]'s
+        /// server-side worker-branch return value must be byte-identical
+        /// to what the parent set) and the parsed [`Context`] (to seed the
+        /// worker's own root span's parent, D9).
+        fn worker_inherited() -> &'static Option<(String, Context)> {
+            static INHERITED: OnceLock<Option<(String, Context)>> = OnceLock::new();
+            INHERITED.get_or_init(|| {
+                let raw = std::env::var("TRACEPARENT").ok()?;
+                let tp = super::super::parse_traceparent(&raw)?;
+                let sc = SpanContext::new(
+                    to_trace_id(&tp.trace_id),
+                    to_span_id(&tp.span_id),
+                    TraceFlags::new(tp.flags),
+                    true,
+                    TraceState::default(),
+                );
+                Some((raw, Context::new().with_remote_span_context(sc)))
+            })
+        }
+
+        /// ADR-0100 C.8 §6-7: inside a `RESTACT_WORKER` child, returns
+        /// exactly the inherited `TRACEPARENT` (the parent already built it
+        /// correctly) — `None` when it was absent or malformed. In the
+        /// PARENT process (building a worker's `Command`, or an embedder's
+        /// own trusted-hop code, D.11), returns the CURRENT request's
+        /// context after the R2 graft decision: the inbound trace id for an
+        /// adopted parent, else the local one — never a link's target
+        /// (D7: a link is not adoption).
+        pub(crate) fn outbound_traceparent() -> Option<String> {
+            if super::super::is_worker() {
+                return worker_inherited().as_ref().map(|(raw, _)| raw.clone());
+            }
+            use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+            let cx = tracing::Span::current().context();
+            let sc = cx.span().span_context().clone();
+            if !sc.is_valid() {
+                return None;
+            }
+            let trace_id = table().resolved_display_trace_id(sc.trace_id());
+            let flags = if sc.is_sampled() { 1u8 } else { 0u8 };
+            Some(format!("00-{trace_id}-{}-{flags:02x}", sc.span_id()))
+        }
+
+        /// Entered once at the start of a worker's request handling
+        /// (D9) — seeds the span's parent from the inherited
+        /// `TRACEPARENT` (F1: `set_parent` works before the span is ever
+        /// entered) when one validated; otherwise the span starts a fresh,
+        /// ordinary local trace.
+        pub(crate) fn enter_worker_root() -> Option<tracing::span::EnteredSpan> {
+            use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+            let span = facade::worker_root_span();
+            if let Some((_, cx)) = worker_inherited() {
+                let _ = span.set_parent(cx.clone());
+            }
+            Some(span.entered())
+        }
+    }
 
     /// ADR-0100 ruling 7: the exporter's own request timeout, set
     /// programmatically so no `OTEL_EXPORTER_OTLP_TIMEOUT` read decides it.
@@ -852,7 +1985,16 @@ mod otlp {
         let cx = tracing_opentelemetry::get_otel_context(id, dispatch)?;
         let span = cx.span();
         let sc = span.span_context();
-        sc.is_valid().then(|| sc.trace_id().to_string())
+        if !sc.is_valid() {
+            return None;
+        }
+        // ADR-0100 C.8 pin 11: the LIVE span context is never mutated (only
+        // the exported copy is, in `GraftProcessor::on_end`, once the span
+        // actually ends) — so a line printed before a graft decision is
+        // known naturally reads the local id, and one printed after reads
+        // the resolved one, simply by consulting the SAME table the export
+        // path uses.
+        Some(graft::resolved_trace_id_for_display(sc.trace_id()).to_string())
     }
 
     /// The trace layer (plan F2): SPANS ONLY — events never become span
@@ -947,6 +2089,12 @@ mod otlp {
         /// already admitted an exporter (endpoint set, not disabled, not a
         /// worker).
         pub(super) fn build(config: &TelemetryConfig) -> Result<Self, TelemetryError> {
+            // ADR-0100 C.8 ruling 1/2: the sampler is resolved and validated
+            // BEFORE any provider is built — only an EXPORTING host (this
+            // function is only ever called when D2 has already admitted one)
+            // refuses a bad value; a build with no exporter never reaches
+            // here at all (pin 1d).
+            let (sampler, ratio) = graft::resolve_sampler()?;
             // F3 / ruling §6-2: refuse before ANY builder runs, so the
             // headers are never read into a request.
             for var in HEADER_VARS {
@@ -983,11 +2131,17 @@ mod otlp {
                         .with_timeout(EXPORT_TIMEOUT)
                         .build()
                         .map_err(|_| TelemetryError::Exporter { signal: "traces", var })?;
-                    // F5: the sampler is set in code; `OTEL_TRACES_SAMPLER`
-                    // is never honoured (a local ratio arrives with C.8).
+                    // ADR-0100 C.8 (D8): the local ratio sampler, wrapped by
+                    // R2's graft processor (buffers a pending root's spans
+                    // until its parent/link decision is known, then rewrites
+                    // trace ids at export — `set_parent` cannot be used
+                    // post-start, F1) and the local-link sampling boost
+                    // (pin 10c).
+                    let graft_span_processor =
+                        graft::GraftProcessor::new(BatchSpanProcessor::builder(exporter).build());
                     let provider = SdkTracerProvider::builder()
-                        .with_batch_exporter(exporter)
-                        .with_sampler(Sampler::AlwaysOn)
+                        .with_span_processor(graft_span_processor)
+                        .with_sampler(graft::RestactSampler::new(sampler))
                         .with_resource(resource.clone())
                         .build();
                     Some(provider)
@@ -1025,8 +2179,17 @@ mod otlp {
                         .with_timeout(EXPORT_TIMEOUT)
                         .build()
                         .map_err(|_| TelemetryError::Exporter { signal: "logs", var })?;
+                    // ADR-0100 C.8 (C.8a Q3): the log signal is regrafted
+                    // the SAME way — a pending root's log records are
+                    // buffered alongside its spans and restamped at flush
+                    // (never re-stamped once already flushed, so a record
+                    // made before the decision stays local — C.8a's own
+                    // constraint).
+                    let graft_log_processor = graft::GraftLogProcessor::new(
+                        BatchLogProcessor::builder(exporter).build(),
+                    );
                     let provider = SdkLoggerProvider::builder()
-                        .with_batch_exporter(exporter)
+                        .with_log_processor(graft_log_processor)
                         .with_resource(resource)
                         .build();
                     Some(provider)
@@ -1062,7 +2225,7 @@ mod otlp {
             // `redact_url`, the one path an operator URL takes to a log line.
             let shown = config.endpoint.as_deref().unwrap_or_default();
             let boot_line = format!(
-                "telemetry: otlp {} {signals} sampler=1.0 enduser=raw export={export}",
+                "telemetry: otlp {} {signals} sampler={ratio:?} enduser=raw export={export}",
                 redact_url(shown)
             );
             Ok(Self {
@@ -1408,6 +2571,28 @@ mod otlp {
                                 ..Default::default()
                             });
                         }
+                    }
+                }
+            }
+
+            // ADR-0100 C.8 (ruling 3, C.7b carry m-2): MCP authenticates
+            // DIRECTLY under `restact.mcp.call_tool` (no dedicated
+            // `restact.auth` child to carry FROM), so `record_auth_success`'s
+            // `enduser.id` lands on THIS span itself — recorded onto its OWN
+            // extension (never an ancestor walk; this span already outlives
+            // every log event inside the tool call).
+            if name == facade::SPAN_MCP_CALL_TOOL {
+                let mut v = NamedFieldVisitor::new(facade::ENDUSER_ID);
+                values.record(&mut v);
+                if let Some(value) = v.value {
+                    let mut ext = span.extensions_mut();
+                    if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
+                        rs.enduser_id = Some(value);
+                    } else {
+                        ext.insert(RouteSubjectExt {
+                            enduser_id: Some(value),
+                            ..Default::default()
+                        });
                     }
                 }
             }
