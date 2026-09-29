@@ -51,7 +51,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Read;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -145,10 +144,9 @@ macro_rules! require_js_runner {
     };
 }
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
-    l.local_addr().expect("local_addr").port()
-}
+#[path = "support/bound_port.rs"]
+mod bound_port;
+use bound_port::wait_for_bound_port;
 
 struct HostProc {
     child: Child,
@@ -164,10 +162,9 @@ impl HostProc {
     /// never leaks into another's expectations by inheritance from the shell.
     fn start(runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
-        let port = free_port();
         let bin = env!("CARGO_BIN_EXE_restact-host");
         let mut cmd = Command::new(bin);
-        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
             .env("RESTACT_JS_RUNNER_WASM", runner)
             .env_remove("RESTACT_GUEST_LOG_CEILING_PER_SEC")
@@ -179,13 +176,26 @@ impl HostProc {
             .env_remove("RESTACT_JWT_SECRET")
             .env_remove("RESTACT_TRUSTED_IDENTITY_HEADER")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn().expect("spawn restact-host");
+        let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
+        let stdout_log = Arc::new(Mutex::new(Vec::new()));
+        let stdout_log2 = stdout_log.clone();
+        std::thread::spawn(move || {
+            let mut stdout = stdout;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => stdout_log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
+                }
+            }
+        });
         let log = Arc::new(Mutex::new(Vec::new()));
         let log2 = log.clone();
         std::thread::spawn(move || {
@@ -198,6 +208,9 @@ impl HostProc {
                 }
             }
         });
+        // I-4: read the OS-chosen port off the boot line instead of
+        // reserve-and-dropping one before spawn.
+        let port = wait_for_bound_port(&mut child, &stdout_log, &log, Duration::from_secs(30));
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {

@@ -32,7 +32,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Read;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -87,10 +86,9 @@ macro_rules! require_js_runner {
 
 // ── Harness: spawn the real restact-host binary, capture its stderr ────────
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
-    l.local_addr().expect("local_addr").port()
-}
+#[path = "support/bound_port.rs"]
+mod bound_port;
+use bound_port::wait_for_bound_port;
 
 /// Every ADR-0100 telemetry knob this file exercises, explicitly unset on the
 /// baseline `Command` so one test's env never leaks into another's
@@ -126,13 +124,12 @@ impl HostProc {
     /// (non-fatal) boot to complete.
     fn start(runner: Option<&PathBuf>, extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
-        let port = free_port();
         let bin = env!("CARGO_BIN_EXE_restact-host");
         let mut cmd = Command::new(bin);
-        cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+        cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         strip_telemetry_env(&mut cmd);
         if let Some(r) = runner {
@@ -142,7 +139,20 @@ impl HostProc {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn().expect("spawn restact-host");
+        let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
+        let stdout_log = Arc::new(Mutex::new(Vec::new()));
+        let stdout_log2 = stdout_log.clone();
+        std::thread::spawn(move || {
+            let mut stdout = stdout;
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => stdout_log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
+                }
+            }
+        });
         let log = Arc::new(Mutex::new(Vec::new()));
         let log2 = log.clone();
         std::thread::spawn(move || {
@@ -155,6 +165,9 @@ impl HostProc {
                 }
             }
         });
+        // I-4: read the OS-chosen port off the boot line instead of
+        // reserve-and-dropping one before spawn.
+        let port = wait_for_bound_port(&mut child, &stdout_log, &log, Duration::from_secs(30));
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
@@ -256,10 +269,12 @@ impl Drop for HostProc {
 /// (`serve()`'s governed-creation interlock, `host/src/lib.rs`).
 fn spawn_expect_fast_exit(extra_env: &[(&str, &str)]) -> (String, ExitStatus) {
     let data = tempfile::tempdir().expect("tempdir");
-    let port = free_port();
     let bin = env!("CARGO_BIN_EXE_restact-host");
+    // `:0` is a syntactically valid RESTACT_BIND that is never actually
+    // bound on this pre-bind-refusal path (this function's own doc comment
+    // above) — no reserve-and-drop needed (hardening fix round 1, I-4).
     let mut cmd = Command::new(bin);
-    cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+    cmd.env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", data.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())

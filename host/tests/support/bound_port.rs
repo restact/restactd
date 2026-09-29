@@ -1,0 +1,211 @@
+//! F-PORT harness: spawn the real `restact-host` binary with a LITERAL
+//! `RESTACT_BIND` string (e.g. `"127.0.0.1:0"`) and read the port the OS
+//! actually chose off the post-bind boot line on stdout — never a port this
+//! harness guessed itself.
+//!
+//! `support/c7a_host.rs`'s `free_port()`/`start_in` pattern (bind `:0`,
+//! read the port back, drop the listener, then hand THAT port to the child
+//! as an explicit `RESTACT_BIND=127.0.0.1:{port}`) exists only because
+//! nothing on the child's stdout/stderr carried the RESOLVED address for an
+//! as-yet-unchosen port BEFORE ADR-0100 hardening ruling B landed — see that
+//! file's header comment, "The ONLY thing that would need a host change...".
+//! This helper is the other side of that gap: it hands the child a literal
+//! `:0` and trusts the boot line to report the real bound port — FIXED as
+//! of ruling B (`lib.rs`'s `println!("REST/ACT host (spike) on
+//! http://{bound_addr}")` prints `listener.local_addr()`, the address the
+//! OS actually bound, not the configured string), which is what makes this
+//! helper's `:0` shape possible at all; `c7a_host.rs`'s own reserve-and-drop
+//! shape predates that fix and is intentionally left alone here (out of
+//! scope for this file's job).
+//!
+//! I-4 migration status (hardening fix round 1, 2026-09-28) of the 10
+//! reserve-and-drop harnesses named in that review: migrated to
+//! `RESTACT_BIND=127.0.0.1:0` + [`wait_for_bound_port`] —
+//! `adr0100_span_stderr_unchanged.rs`, `adr0100_b6_c1_registrations_events.rs`,
+//! `adr0100_b6_c5_wasm_guest.rs` (both `HostProc` and `PipedHostProc`),
+//! `adr0100_b6_c7b_final_sites.rs`, `adr0100_guestlog_accesslog.rs`,
+//! `adr0100_b6_c34_mgmt_invoke_egress_llm.rs`'s `HostProc`,
+//! `adr0100_b6_c6_lib_boot.rs`'s `HostProc`/`start_without_data_dir`/
+//! `PipedHostProc`, `adr0100_b6_c2_store_pg.rs`, `adr0100_telemetry_boot.rs`'s
+//! `HostProc`. Migrated to a literal `:0` with NO boot-line wait (the child
+//! is expected to exit before ever binding, so there is no line to read) —
+//! `adr0100_b6_c34_mgmt_invoke_egress_llm.rs`'s `run_to_exit`,
+//! `adr0100_b6_c6_lib_boot.rs`'s `run_to_exit`,
+//! `adr0100_telemetry_boot.rs`'s `spawn_expect_fast_exit`. Left on
+//! [`free_port`] and NOT migrated: `support/c7a_host.rs` (out of scope for
+//! this file's job, per the header above).
+#![allow(dead_code)]
+
+use std::io::Read;
+use std::net::TcpListener;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Reserve-and-drop an ephemeral port, the same TOCTOU-accepting reservation
+/// `support/c7a_host.rs::free_port` uses — needed here only for the
+/// fixed-port control pin (F-PORT's third bullet), never for the `:0` pins
+/// themselves.
+pub fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
+    l.local_addr().expect("local_addr").port()
+}
+
+/// Poll a live-growing stdout buffer (from a child spawned with
+/// `RESTACT_BIND=127.0.0.1:0` and piped stdout) for the
+/// `"REST/ACT host (spike) on http://..."` boot line, and return the REAL
+/// port the OS bound — never a port a harness reserved-and-dropped itself
+/// (hardening fix round 1, I-4, 2026-09-28). This is the ONE shared home
+/// for that parsing: every `adr0100_*` harness in this suite that boots a
+/// real host and then dials it (a `HostProc`/`PipedHostProc`-shaped struct)
+/// calls this instead of copying the loop. Panics, with both captured
+/// streams, if the child exits before printing the line or if `timeout`
+/// elapses first — a harness bug, not the behavior under test. A caller
+/// whose child is expected to exit *before* ever binding (a pre-bind fatal
+/// refusal) must not call this at all; `RESTACT_BIND=127.0.0.1:0` is still
+/// the right literal for it (a syntactically valid address that is never
+/// actually bound), just with no boot-line wait — see
+/// `adr0100_b6_c34_mgmt_invoke_egress_llm.rs`'s `run_to_exit` and its
+/// siblings for that shape.
+pub fn wait_for_bound_port(
+    child: &mut Child,
+    stdout_log: &Arc<Mutex<Vec<u8>>>,
+    stderr_log: &Arc<Mutex<Vec<u8>>>,
+    timeout: Duration,
+) -> u16 {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = String::from_utf8_lossy(&stdout_log.lock().expect("stdout mutex")).into_owned();
+        if let Some(line) = text.lines().find(|l| l.starts_with("REST/ACT host (spike) on http://")) {
+            return line
+                .rsplit(':')
+                .next()
+                .and_then(|tail| tail.parse::<u16>().ok())
+                .unwrap_or_else(|| panic!("boot line carried no parseable port: {line:?}"));
+        }
+        if let Ok(Some(st)) = child.try_wait() {
+            let err = String::from_utf8_lossy(&stderr_log.lock().expect("stderr mutex")).into_owned();
+            panic!(
+                "restact-host exited ({st}) before printing its boot line; stdout:\n{text}\nstderr:\n{err}"
+            );
+        }
+        if Instant::now() > deadline {
+            let err = String::from_utf8_lossy(&stderr_log.lock().expect("stderr mutex")).into_owned();
+            panic!(
+                "restact-host never printed its boot line within {timeout:?}; stdout so far:\n{text}\nstderr so far:\n{err}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn spawn_reader(mut stream: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    let h = std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
+            }
+        }
+    });
+    (log, h)
+}
+
+pub struct BoundHost {
+    child: Child,
+    /// The literal `RESTACT_BIND` value this host was started with —
+    /// carried for assertion messages, not parsed.
+    pub bind_literal: String,
+    /// The exact `"REST/ACT host (spike) on http://..."` line, once seen.
+    pub boot_line: String,
+    /// The REAL port parsed out of `boot_line`'s own text — `None` if the
+    /// line never carried a `:<digits>` suffix at all (a harness failure,
+    /// not the behavior under test).
+    pub port: Option<u16>,
+    stdout: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stdout_reader: Option<std::thread::JoinHandle<()>>,
+    stderr_reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BoundHost {
+    /// Spawn `restact-host` with `RESTACT_BIND=<bind_literal>` (passed
+    /// through byte-for-byte — `"127.0.0.1:0"` for the `:0` pins,
+    /// `"127.0.0.1:<n>"` for the fixed-port control) and block (bounded)
+    /// until the boot line appears on stdout.
+    pub fn start(bind_literal: &str, extra_env: &[(&str, &str)]) -> Self {
+        let data = tempfile::tempdir().expect("tempdir");
+        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let mut cmd = Command::new(bin);
+        cmd.env("RESTACT_BIND", bind_literal)
+            .env("RESTACT_DATA_DIR", data.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn restact-host");
+        let (stdout, stdout_reader) = spawn_reader(child.stdout.take().expect("piped stdout"));
+        let (stderr, stderr_reader) = spawn_reader(child.stderr.take().expect("piped stderr"));
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let boot_line = loop {
+            let text = String::from_utf8_lossy(&stdout.lock().expect("stdout mutex")).into_owned();
+            if let Some(line) = text.lines().find(|l| l.starts_with("REST/ACT host (spike) on http://")) {
+                break line.to_string();
+            }
+            if let Ok(Some(st)) = child.try_wait() {
+                let out = String::from_utf8_lossy(&stdout.lock().expect("stdout mutex")).into_owned();
+                let err = String::from_utf8_lossy(&stderr.lock().expect("stderr mutex")).into_owned();
+                panic!(
+                    "restact-host exited ({st}) before printing its boot line \
+                     (RESTACT_BIND={bind_literal}); stdout:\n{out}\nstderr:\n{err}"
+                );
+            }
+            if Instant::now() > deadline {
+                let out = String::from_utf8_lossy(&stdout.lock().expect("stdout mutex")).into_owned();
+                let err = String::from_utf8_lossy(&stderr.lock().expect("stderr mutex")).into_owned();
+                panic!(
+                    "restact-host never printed its boot line within 30s \
+                     (RESTACT_BIND={bind_literal}); stdout:\n{out}\nstderr:\n{err}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let port = boot_line
+            .rsplit(':')
+            .next()
+            .and_then(|tail| tail.parse::<u16>().ok());
+        Self {
+            child,
+            bind_literal: bind_literal.to_string(),
+            boot_line,
+            port,
+            stdout,
+            stderr,
+            stdout_reader: Some(stdout_reader),
+            stderr_reader: Some(stderr_reader),
+        }
+    }
+
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().expect("stderr mutex")).into_owned()
+    }
+}
+
+impl Drop for BoundHost {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(h) = self.stdout_reader.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.stderr_reader.take() {
+            let _ = h.join();
+        }
+    }
+}

@@ -1506,7 +1506,23 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
     let addr = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    println!("REST/ACT host (spike) on http://{addr}");
+    // ADR-0100 hardening ruling B (2026-09-25): report the address the OS
+    // ACTUALLY bound, via `listener.local_addr()`, never the configured
+    // `addr` string verbatim — for a fixed, nonzero port given as a
+    // canonical IP literal (e.g. `127.0.0.1:8080`, `[::1]:8080`) the two
+    // print byte-identically (pinned by
+    // `f_port_fixed_bind_boot_line_is_byte_identical_to_today`), but that
+    // holds ONLY for an IP literal (hardening fix round 1, m-3,
+    // 2026-09-28): `RESTACT_BIND=localhost:8080` still prints
+    // `http://[::1]:8080` (the OS resolves the hostname before this line
+    // ever sees it — this line prints what was BOUND, not what was
+    // configured), and `RESTACT_BIND=<host>:0` asks the OS to choose a
+    // port, so printing the literal `:0` back would be a port no caller
+    // could ever dial. Tabularasa is unaffected either way: it has no
+    // parser of this line (readiness uses `/healthz` and discovery) and
+    // every `RESTACT_BIND` it sets is an IP literal.
+    let bound_addr = listener.local_addr()?;
+    println!("REST/ACT host (spike) on http://{bound_addr}");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -2128,17 +2144,26 @@ fn jwks_url_is_secure(url: &str) -> bool {
     };
     match parsed.scheme() {
         "https" => true,
-        "http" => match parsed.host() {
-            // `url` already normalizes a domain host to lowercase ASCII, so a
-            // literal string comparison is case-insensitive by construction.
-            // A trailing-dot FQDN (`localhost.`) is a DIFFERENT domain string
-            // and is refused here, not inferred as an alias via DNS.
-            Some(url::Host::Domain(d)) => d == "localhost",
-            Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
-            Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
-            None => false,
-        },
+        "http" => parsed.host().is_some_and(|h| host_is_loopback(&h)),
         _ => false, // any other scheme (or none) → refused
+    }
+}
+
+/// The definition of "loopback" [`jwks_url_is_secure`] uses, factored out so
+/// the ADR-0100 hardening OpenBao plaintext-to-non-loopback WARN
+/// (`secrets.rs`'s `open_openbao_backend`, 2026-09-25 ruling A1) shares the
+/// SAME `url::Url`-parsed definition rather than a second hand-rolled scan —
+/// exactly the class of bug (a naive `/`-splitting check reading a smuggled
+/// `#@127.0.0.1` fragment as the host) `jwks_url_is_secure`'s own doc comment
+/// documents for the JWKS case. `url` already normalizes a domain host to
+/// lowercase ASCII, so the literal comparison below is case-insensitive by
+/// construction; a trailing-dot FQDN (`localhost.`) is a DIFFERENT domain
+/// string and is refused here, not inferred as an alias via DNS.
+pub(crate) fn host_is_loopback(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Domain(d) => *d == "localhost",
+        url::Host::Ipv4(addr) => addr.is_loopback(),
+        url::Host::Ipv6(addr) => addr.is_loopback(),
     }
 }
 

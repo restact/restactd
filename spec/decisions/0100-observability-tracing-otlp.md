@@ -422,7 +422,7 @@ lock-establishment failure, and the `RESTACT_GOVERNED_CREATION` interlock) (B.6 
 disables the `restact.egress` target (e.g. `off`, or `info,restact.egress=off`) silences that
 refusal too, so the process exits 1 with no reason on stderr; the default filter never does this —
 the same holds for an explicit `RESTACT_LOG` that disables `restact.boot` (e.g. `off`, or
-`info,restact.boot=off`) against the three `lib.rs` refusals above. Since B.6 cluster 7a (2026-09-23), also `secrets.rs`'s eight `fatal:` secrets-backend-boot refusals on target `restact.secrets` (bad/missing `RESTACT_SECRETS_URL`, a failed secrets-file boot check, partial `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT` config, an unrecognized scheme, the OpenBao-selected-but-not-compiled refusal (fires WITHOUT the `openbao` Cargo feature), and, feature `openbao`, the OpenBao token-file-unset/open-failed/boot-check-failed refusals) — same residual: `off`, or `info,restact.secrets=off`, silences those refusals too, with no reason on stderr.
+`info,restact.boot=off`) against the three `lib.rs` refusals above. Since B.6 cluster 7a (2026-09-23), also `secrets.rs`'s ten `fatal:` secrets-backend-boot refusals on target `restact.secrets` (bad/missing `RESTACT_SECRETS_URL`, a failed secrets-file boot check, partial `RESTACT_SECRETS_URL`/`RESTACT_SECRETS_MOUNT` config, an unrecognized scheme, the OpenBao-selected-but-not-compiled refusal (fires WITHOUT the `openbao` Cargo feature), feature `openbao`'s token-file-unset/open-failed/boot-check-failed refusals, and, since the ADR-0100 hardening round (2026-09-25/28), OpenBao userinfo (A2) and query-or-fragment (I-1) refusals) — same residual: `off`, or `info,restact.secrets=off`, silences those refusals too, with no reason on stderr.
 EnvFilter target directives are also **prefix** matches — `tracing-subscriber`'s own matching
 (`filter/env/directive.rs:246`), independent of `export_filter`'s own prefix rule (D6) — and this
 prefix rule is why `restact.guest=off` reaches `restact.guest.audit.*` (and, since B.6 cluster 5,
@@ -452,7 +452,9 @@ guest-target paragraph below).
 `secrets.rs`, `lib.rs`) and the `RESTACT_WORKER` child's own response writer stay `println!` on
 purpose: they are boot/config summary banners, re-printed by `POST /admin/reset`'s reseed
 (`bootstrap_all`, `admin.rs:136`), plus the listen banner (`lib.rs`'s `REST/ACT host (spike) on
-http://{addr}`) and the shutdown banner (`lib.rs`'s `shutdown complete`) — never `RESTACT_LOG`-
+http://{bound_addr}` — `bound_addr` is `listener.local_addr()`, the address the OS actually bound,
+never the configured `RESTACT_BIND` string verbatim; hardening fix round 1, m-4, 2026-09-28) and
+the shutdown banner (`lib.rs`'s `shutdown complete`) — never `RESTACT_LOG`-
 filtered or JSON-wrapped, same posture as D3's one `telemetry:` boot line — or, for the worker
 response, the one stdout write rule 6 (D9) requires to exist at all. Enumerated, with the
 structural pin that keeps it from growing silently, in

@@ -495,7 +495,12 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
             // ADR-0100 ruling 9 (2026-09-24, P-4): defence in depth — an
             // operator-chosen `RESTACT_SECRETS_URL` can carry a userinfo even
             // on a scheme this host doesn't recognize.
-            let u = crate::telemetry::redact_url(&u);
+            //
+            // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url`
+            // (not plain `redact_url`) so a query string riding along an
+            // unrecognized-scheme URL (e.g. `ftp://host/secret?tok=...`)
+            // never reaches this fatal line either.
+            let u = crate::telemetry::redact_secrets_url(&u);
             tracing::error!(
                 target: crate::telemetry::facade::TARGET_SECRETS,
                 "fatal: RESTACT_SECRETS_URL='{u}' has an unrecognized scheme (expected file: or http(s)://, ADR-0087)"
@@ -515,8 +520,96 @@ pub(crate) fn open_secrets_backend_from_env() -> Option<Arc<dyn SecretsBackend>>
 /// env-var-free beyond its explicit parameters) — an unset, unreadable, or
 /// looser-than-0600 token file is FATAL (D3's dedicated row), exactly like a
 /// bad/unreachable OpenBao endpoint.
+///
+/// ADR-0100 hardening rulings A1/A2 (2026-09-25) plus hardening fix round 1's
+/// I-1 addendum (2026-09-28), checked here BEFORE any parsing/network call
+/// `OpenBaoSecretsBackend::open` would otherwise attempt, and on the RAW
+/// string (never gated on a successful `url::Url::parse` — review m-1):
+/// - **A2, userinfo is refused.** A `user:password@` authority in
+///   `RESTACT_SECRETS_URL` is FATAL, naming the variable and never the value —
+///   the backend credential is the token FILE (`RESTACT_SECRETS_TOKEN_FILE`),
+///   never inline in the URL.
+/// - **I-1, a query string or fragment is refused.** `?`/`#` anywhere in
+///   `RESTACT_SECRETS_URL` is FATAL, naming the variable and never the
+///   value — a query or fragment would otherwise leak through
+///   `map_ureq_err`'s Transport arm, the boot-check fatal and an anonymous
+///   runtime 503 `detail` (none of which `redact_secrets_url` reaches), and
+///   is never functional for a KV v2 mount path (review I-1).
+/// - **A1, plaintext http to a non-loopback host WARNs but still boots.**
+///   OpenBao/Vault behind a private, unencrypted network segment is a real
+///   (if discouraged) deployment shape, so this is a `warning:`, not a
+///   refusal — unlike A2, which has no legitimate use. The loopback test
+///   reuses [`host_is_loopback`], the SAME `url::Url`-parsed definition
+///   [`jwks_url_is_secure`] uses, rather than a second hand-rolled scan (the
+///   `http://evil.invalid#@127.0.0.1/…` smuggled-fragment class that defeated
+///   a naive `/`-splitting check before the JWKS fix applies here too — a
+///   fragment ends the authority, so `url::Url` reads the REAL host,
+///   `evil.invalid`, not the smuggled loopback literal after `#@`).
+///   The warning names ONLY `RESTACT_SECRETS_URL`, the scheme and the parsed
+///   host — never a query string or the configured mount/path.
 #[cfg(feature = "openbao")]
 fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
+    // ADR-0100 hardening fix round 1 (I-1, 2026-09-28,
+    // `.superpowers/sdd/observability-2026-09/review-hardening.md`): both
+    // checks below run on the RAW string, before `url::Url::parse` is ever
+    // attempted. The previous shape gated the userinfo check on a
+    // successful `url::Url::parse`, which an out-of-range port (e.g.
+    // `http://c7suser:SENTINELPW@127.0.0.1:99999`) fails — silently
+    // skipping A2 (review m-1). A raw scan of the authority can't be
+    // skipped this way. Precedent: the identical shape at `telemetry.rs`'s
+    // OTLP endpoint refusal (`has_userinfo`, `EndpointUserinfo`/
+    // `EndpointQuery`, C.7a review M-2) — not shared code (that helper
+    // lives inside the `otel`-feature-gated `exporting` submodule and is
+    // unavailable to this cfg), but the same conservative rule.
+    //
+    // A2, applied to the raw authority: ANY `@` before the first `/`, `?`
+    // or `#` after `://` (or anywhere in a scheme-less value) refuses. This
+    // is also what stops the `#@127.0.0.1`-style smuggled-fragment shape
+    // from reaching A1's loopback check below with a userinfo intact — a
+    // fragment marker found before the `@` means the `@` never lands in
+    // the raw authority at all.
+    let raw_authority = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+    let raw_authority_end = raw_authority.find(['/', '?', '#']).unwrap_or(raw_authority.len());
+    if raw_authority[..raw_authority_end].contains('@') {
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_SECRETS,
+            "fatal: RESTACT_SECRETS_URL carries userinfo (a user:password@ authority), which is refused — configure the OpenBao credential via RESTACT_SECRETS_TOKEN_FILE instead (ADR-0087 D3, ADR-0100 hardening ruling A2)"
+        );
+        std::process::exit(1);
+    }
+    // I-1: a query string or fragment is refused outright, checked on the
+    // RAW string as a whole (not just the authority) so it can't be routed
+    // around by putting one past the mount path either. Before this fix, a
+    // query/fragment reached `map_ureq_err`'s Transport arm, the boot-check
+    // fatal (which embeds that same `io::Error`), and an anonymous runtime
+    // 503 `detail` verbatim — `redact_url_in` there strips userinfo only —
+    // and A3's `redact_secrets_url` only covered two of those five echo
+    // sites (`parse_openbao_url`'s own fatals and the cannot-open closure
+    // below). Refusing at the front door closes all five at once: the same
+    // precedent as the OTLP endpoint refusal (`EndpointQuery` above) — a
+    // KV v2 mount path is a plain URL, a query before the first `/` sends
+    // the boot ping to `/`, and a query appended after the mount mangles
+    // every KV path the request line would otherwise carry, so nothing
+    // functional is lost.
+    if url.contains(['?', '#']) {
+        tracing::error!(
+            target: crate::telemetry::facade::TARGET_SECRETS,
+            "fatal: RESTACT_SECRETS_URL carries a query string or fragment (`?`/`#`), which is refused — an OpenBao KV v2 mount path is a plain URL (ADR-0100 hardening ruling A2, hardening fix round 1 I-1, 2026-09-28)"
+        );
+        std::process::exit(1);
+    }
+    if let Ok(parsed) = url::Url::parse(&url) {
+        if parsed.scheme() == "http" {
+            if let Some(host) = parsed.host() {
+                if !crate::host_is_loopback(&host) {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_SECRETS,
+                        "warning: RESTACT_SECRETS_URL uses plaintext http to a non-loopback host ({host}) — OpenBao traffic (tokens and secret values) crosses the network unencrypted; use https or restrict the endpoint to loopback (ADR-0100 hardening ruling A1)"
+                    );
+                }
+            }
+        }
+    }
     let token_file = env_opt("RESTACT_SECRETS_TOKEN_FILE").unwrap_or_else(|| {
         tracing::error!(
             target: crate::telemetry::facade::TARGET_SECRETS,
@@ -531,7 +624,27 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
                 // `user:password@` userinfo; `e` itself is `parse_openbao_url`'s
                 // own error (already redacted at its source) once that fix
                 // lands. Redact this line's own copy of `url` too.
-                let url = crate::telemetry::redact_url(&url);
+                //
+                // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url`
+                // so a query string never rides along either.
+                //
+                // CORRECTION (hardening fix round 1, 2026-09-28,
+                // review-hardening.md m-1): 48d94f0's commit message and an
+                // earlier version of this comment claimed userinfo "can no
+                // longer reach this closure at all post-A2" — false as of
+                // that commit: A2 ran only after `url::Url::parse`
+                // succeeded, and an out-of-range port
+                // (`http://user:pass@127.0.0.1:99999`) fails that parse,
+                // silently skipping A2 and reaching this closure with the
+                // userinfo still in `url`. This round's I-1 fix moved A2's
+                // userinfo (and a new query/fragment) check onto the RAW
+                // string, checked before ANY parse attempt, at the top of
+                // `open_openbao_backend` — so the claim is true now, and
+                // this `redact_secrets_url` call is genuinely defense in
+                // depth, not the mechanism, against any future caller of
+                // `open_openbao_backend` that doesn't route through that
+                // check.
+                let url = crate::telemetry::redact_secrets_url(&url);
                 tracing::error!(
                     target: crate::telemetry::facade::TARGET_SECRETS,
                     "fatal: cannot open the OpenBao secrets backend at RESTACT_SECRETS_URL={url} (RESTACT_SECRETS_TOKEN_FILE={token_file}): {e}"
@@ -550,7 +663,10 @@ fn open_openbao_backend(url: String) -> Option<Arc<dyn SecretsBackend>> {
     // redacted form so this boot banner's userinfo never reaches stdout, while
     // keeping the named-capture format string's literal source text (and this
     // site's `STDOUT_RESIDUAL_D3` allowlist fragment) unchanged.
-    let url = crate::telemetry::redact_url(&url);
+    //
+    // ADR-0100 hardening ruling A3 (2026-09-25): `redact_secrets_url` so a
+    // query string never reaches this success banner either.
+    let url = crate::telemetry::redact_secrets_url(&url);
     println!("secrets: openbao backend at {url} (ADR-0087)");
     Some(Arc::new(backend))
 }
