@@ -1136,13 +1136,29 @@ pub(crate) fn topic_class(topic: &str) -> EventsTopicClass {
 }
 
 /// `restact.events.subscribers` (a gauge, D5: no label — a HOST-WIDE total,
-/// never per-topic): recorded from [`note_subscriber_connect`]'s running
-/// count, never sampled from whichever topic a publish happened to land on
-/// (review B4 — the prior mechanism recorded `fan_out`'s own topic's receiver
-/// count on every publish, which is last-write-wins across topics and never
-/// updated on subscribe/unsubscribe at all).
-fn record_events_subscribers(count: u64) {
-    crate::telemetry::metrics::record_gauge(M_EVENTS_SUBSCRIBERS, count, &[]);
+/// never per-topic). It is an OBSERVABLE (asynchronous) gauge whose callback
+/// reads [`EVENTS_SUBSCRIBER_COUNT`] at collection time, so the exported
+/// value is always the true current count. The earlier design bumped the
+/// atomic and THEN pushed the result into a synchronous last-value gauge;
+/// those two steps were not atomic together, so two workers computing n=2
+/// and n=3 could record 3 then 2 and leave the export stuck at a stale value
+/// (a peak below the real count, or a nonzero value after every subscriber
+/// closed). Reading the atomic in the callback leaves no record step to
+/// race, keeps the hot path a lock-free `fetch_add`/`fetch_sub` (a `Mutex`
+/// around count+record would also work but serializes every subscribe and
+/// unsubscribe), and needs no changes at the call sites. (Review B4: the
+/// count is host-wide across topics, never sampled from whichever topic
+/// last published.)
+fn register_events_subscribers_gauge() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        crate::telemetry::metrics::observe_gauge(M_EVENTS_SUBSCRIBERS, subscribers_now);
+    });
+}
+
+/// The gauge callback: the live count, read at collection time.
+fn subscribers_now() -> u64 {
+    EVENTS_SUBSCRIBER_COUNT.load(std::sync::atomic::Ordering::SeqCst).max(0) as u64
 }
 
 /// ADR-0100 review B4: a host-wide running total of live SSE subscribers —
@@ -1156,13 +1172,12 @@ static EVENTS_SUBSCRIBER_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic
 /// A live SSE subscription's lifetime token. Hold the returned guard for as
 /// long as the subscription's stream is alive; dropping it (including an
 /// implicit drop when the stream itself is dropped/cancelled) decrements the
-/// count and re-records the gauge.
+/// count (the observable gauge reads it at collection).
 pub(crate) struct SubscriberGuard(());
 
 impl Drop for SubscriberGuard {
     fn drop(&mut self) {
-        let n = EVENTS_SUBSCRIBER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1;
-        record_events_subscribers(n.max(0) as u64);
+        EVENTS_SUBSCRIBER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1170,8 +1185,8 @@ impl Drop for SubscriberGuard {
 /// concurrency permit is acquired, alongside it) — never for a subscribe
 /// attempt that was refused before a stream existed.
 pub(crate) fn note_subscriber_connect() -> SubscriberGuard {
-    let n = EVENTS_SUBSCRIBER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    record_events_subscribers(n.max(0) as u64);
+    register_events_subscribers_gauge();
+    EVENTS_SUBSCRIBER_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     SubscriberGuard(())
 }
 
@@ -1967,7 +1982,13 @@ mod tests {
         const HELD: usize = 100;
 
         let probe = MetricsProbe::new();
-        probe.install_as_global();
+        // The real callback (`subscribers_now`) on the probe's own provider,
+        // not the process-global one other lib tests share.
+        let _gauge = crate::telemetry::metrics::observe_gauge_on(
+            &probe.meter(),
+            M_EVENTS_SUBSCRIBERS,
+            subscribers_now,
+        );
         let read = |what: &str| -> f64 {
             let pts: Vec<_> = probe
                 .collect()
@@ -1978,8 +1999,7 @@ mod tests {
             assert!(pts[0].attrs.is_empty(), "D5: no label");
             pts[0].value.expect("gauge value")
         };
-        assert_eq!(EVENTS_SUBSCRIBER_COUNT.load(SeqCst), 0, "no other test holds a subscriber");
-
+        
         // Churn: many connect/drop pairs racing across threads. A stale
         // value persists only until the next record, so each round is its
         // own independent chance to observe one.

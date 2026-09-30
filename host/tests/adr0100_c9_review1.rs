@@ -172,14 +172,14 @@ fn c9_reviewb4_subscriber_gauge_is_a_real_running_total_not_last_publish() {
     assert_eq!(deploy_js(&host, who, "c9b4pub:kick", "action", publish_js), 201, "deploy publish-kicker verb");
     let kick = call(&host, "POST", "/v1/c9b4pub:kick", who, None, "x");
     assert_eq!(kick, 200, "kick publish on topic B: {kick}");
-    // Wait for at least a couple of periodic flushes to land WHILE all
-    // three subscriptions are still open.
-    stub.wait_for(Duration::from_secs(5), |reqs| {
+    // Barrier that matches the assertion: poll (bounded) until an export
+    // shows the full total of 3 while all three subscriptions are open. The
+    // gauge is observable, so every export carries the live count; waiting
+    // for "some two exports of any value" would only sample the ramp-up.
+    stub.wait_for(Duration::from_secs(10), |reqs| {
         otlp_stub::metric_points(&otlp_stub::metrics_requests(reqs))
             .iter()
-            .filter(|p| p.name == "restact.events.subscribers")
-            .count()
-            >= 2
+            .any(|p| p.name == "restact.events.subscribers" && p.value >= 3.0)
     });
     let while_open = otlp_stub::metric_points(&otlp_stub::metrics_requests(&stub.requests()));
     let peak = while_open
@@ -194,11 +194,13 @@ fn c9_reviewb4_subscriber_gauge_is_a_real_running_total_not_last_publish() {
     for s in subs {
         drop(s);
     }
-    stub.wait_for(Duration::from_secs(5), |reqs| {
+    // Barrier that matches the assertion: the LATEST gauge value is 0 (not
+    // merely "some export was ever 0").
+    stub.wait_for(Duration::from_secs(10), |reqs| {
         otlp_stub::metric_points(&otlp_stub::metrics_requests(reqs))
             .iter()
-            .filter(|p| p.name == "restact.events.subscribers")
-            .any(|p| p.value == 0.0)
+            .rfind(|p| p.name == "restact.events.subscribers")
+            .is_some_and(|p| p.value == 0.0)
     });
     let after_close = otlp_stub::metric_points(&otlp_stub::metrics_requests(&stub.requests()));
     let latest_after_close =

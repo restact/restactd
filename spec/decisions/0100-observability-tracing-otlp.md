@@ -1710,6 +1710,13 @@ with its consequence stated:**
 - ~~**An `https://` OTLP endpoint booted `export=ok` and then lost every send.**~~ **CLOSED
   2026-09-29 (follow-up amendment).** A non-`http` endpoint scheme is now a fatal boot refusal on
   the generic and every per-signal endpoint variable.
+- ~~**`restact.events.subscribers` could export a stale value (C.9).**~~ **CLOSED 2026-09-29
+  (follow-up amendment).** The count update and the push into a synchronous last-value gauge were
+  not atomic together, so concurrent connects/drops could leave the export below the true count or
+  nonzero after every subscriber closed. It is now an observable gauge whose callback reads the live
+  atomic count at collection time (still label-free and host-wide; D5 unchanged). The other
+  count-shaped instruments (`http.server.active_requests`, invoke in-flight) are up-down counters,
+  which are commutative and have no such race.
 
 `restact.llm.provider` is filed as its own follow-up row in [`DEFERRED.md`](../../DEFERRED.md)'s new
 "Observability (ADR-0100)" section, not merely named here.

@@ -45,7 +45,7 @@ pub(crate) mod metrics {
         use std::collections::HashMap;
         use std::sync::{Mutex, OnceLock};
 
-        use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, UpDownCounter};
+        use opentelemetry::metrics::{Counter, Histogram, Meter, ObservableGauge, UpDownCounter};
         use opentelemetry::KeyValue;
 
         fn meter() -> &'static Meter {
@@ -82,11 +82,23 @@ pub(crate) mod metrics {
             reg.entry(name).or_insert_with(|| meter().i64_up_down_counter(name).build()).add(value, &kvs(attrs));
         }
 
-        pub(crate) fn record_gauge(name: &'static str, value: u64, attrs: &[(&'static str, String)]) {
-            static REG: OnceLock<Mutex<HashMap<&'static str, Gauge<u64>>>> = OnceLock::new();
+        /// Register a label-free OBSERVABLE (asynchronous) `u64` gauge whose
+        /// value is `read()` at each collection. Idempotent per `name` (the
+        /// instrument, and so its callback, is minted once and kept alive
+        /// in a registry). The exported value is whatever `read` returns at
+        /// collection time, so there is no separate record step to race
+        /// against the state it mirrors.
+        pub(crate) fn observe_gauge(name: &'static str, read: fn() -> u64) {
+            static REG: OnceLock<Mutex<HashMap<&'static str, ObservableGauge<u64>>>> = OnceLock::new();
             let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
             let mut reg = reg.lock().unwrap_or_else(poisoned);
-            reg.entry(name).or_insert_with(|| meter().u64_gauge(name).build()).record(value, &kvs(attrs));
+            reg.entry(name).or_insert_with(|| observe_gauge_on(meter(), name, read));
+        }
+
+        /// [`observe_gauge`]'s mint step against an explicit `meter` (a unit
+        /// test's own provider, so it never depends on the process-global one).
+        pub(crate) fn observe_gauge_on(meter: &Meter, name: &'static str, read: fn() -> u64) -> ObservableGauge<u64> {
+            meter.u64_observable_gauge(name).with_callback(move |o| o.observe(read(), &[])).build()
         }
     }
 
@@ -95,7 +107,7 @@ pub(crate) mod metrics {
         pub(crate) fn add_counter(_name: &'static str, _value: u64, _attrs: &[(&'static str, String)]) {}
         pub(crate) fn record_histogram(_name: &'static str, _value: f64, _attrs: &[(&'static str, String)]) {}
         pub(crate) fn add_updown(_name: &'static str, _value: i64, _attrs: &[(&'static str, String)]) {}
-        pub(crate) fn record_gauge(_name: &'static str, _value: u64, _attrs: &[(&'static str, String)]) {}
+        pub(crate) fn observe_gauge(_name: &'static str, _read: fn() -> u64) {}
     }
 }
 
@@ -3742,13 +3754,12 @@ pub mod metrics_probe {
             }
         }
 
-        /// Install this probe's provider as the process-global meter
-        /// provider, so the facade's own (global-meter) instruments export
-        /// through it. Only meaningful before the facade first mints the
-        /// instrument under test; a test binary owns that ordering.
+        /// A meter on this probe's own provider, for a unit test that mints
+        /// an instrument itself (never the process-global provider, which
+        /// other lib tests share).
         #[cfg(test)]
-        pub(crate) fn install_as_global(&self) {
-            opentelemetry::global::set_meter_provider(self.provider.clone());
+        pub(crate) fn meter(&self) -> opentelemetry::metrics::Meter {
+            self.provider.meter("facade-unit-test")
         }
 
         /// Flush and return every data point of the (cumulative) export.
