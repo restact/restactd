@@ -24,7 +24,8 @@
 //!    control — else 3–4 would pass on a tree the feature never reached);
 //! 3. (amended 2026-09-30, D12 optional TLS) nothing in the `otel` tree is a
 //!    FORBIDDEN TLS stack: `native-tls`, `openssl-sys`, `openssl`,
-//!    `hyper-tls`, `tokio-native-tls` (deny.toml's bans) or `aws-lc-rs` /
+//!    `hyper-tls`, `tokio-native-tls` (deny.toml has NO ban list, so this pin
+//!    is the ONLY guard) or `aws-lc-rs` /
 //!    `aws-lc-sys` (a C build needing cmake). The exporter's TLS is rustls on
 //!    the SAME `ring` provider ureq already links, via reqwest's
 //!    `rustls-no-provider` feature -- so the `otel` tree has exactly ONE
@@ -150,8 +151,6 @@ fn c7a_pin9_default_tree_has_no_opentelemetry() {
 fn c7a_pin9_otel_tree_has_rustls_on_ring_only_and_no_tracing_log() {
     let otel_tree = tree(Some("otel"));
     let otel_names = names(&otel_tree);
-    let default_names = names(&tree(None));
-
     // Positive control: the feature really reaches the tree.
     for want in ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "tracing-opentelemetry"] {
         assert!(
@@ -180,7 +179,6 @@ fn c7a_pin9_otel_tree_has_rustls_on_ring_only_and_no_tracing_log() {
     if rustls_versions.len() != 1 {
         failures.push(format!("exactly one `rustls` version expected in the `otel` tree, got {rustls_versions:?}"));
     }
-    let _ = &default_names;
     if otel_names.contains("tracing-log") {
         let paths: Vec<String> = {
             let mut stack: Vec<String> = Vec::new();

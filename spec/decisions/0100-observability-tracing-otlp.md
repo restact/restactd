@@ -2043,7 +2043,8 @@ Two defects found after the C.9/C.10 close, both fixed in one follow-up change.
    and each per-signal `…_{TRACES,METRICS,LOGS}_ENDPOINT` whose scheme is not `http://` now refuses
    to boot, in the same place and style as the headers, userinfo and query refusals: one `fatal:`
    line naming the variable and the fix, never the endpoint value. With no endpoint set nothing
-   changes. Phase 1's "no TLS backend" position (D12) is otherwise untouched. The scheme is judged
+   changes. Phase 1's "no TLS backend" position (D12) is otherwise untouched. *(Superseded by the
+   2026-09-30 amendment below: `https://` is now accepted and verified; only other schemes stay refused.)* The scheme is judged
    on the trimmed value, as the SDK receives it. **BREAKING (operator-visible):** a host configured
    with an `https://` endpoint used to boot (with dead telemetry) and now refuses to boot; point it at
    an `http://` collector.
@@ -2092,7 +2093,27 @@ an easy change, and it reverses only the refusal added by the 2026-09-29 amendme
    `host/tests/adr0100_otlp_tls.rs`: an https export to a TLS stub whose certificate is the trust
    root arrives (generic and per-signal endpoints), and the same stub under a DIFFERENT trust root
    receives a connection but zero requests, with the host still healthy.
-5. `docs/configuration.md` and the builder plugin's config cheatsheet are updated to match.
+5. **Fix round 1 (PR #161 review).**
+   - **An `http://` signal never needs a CA store (B1).** reqwest builds the platform verifier at
+     client build time whatever the URL scheme, and it errors when the system store is empty, so a
+     plain `http://` endpoint would have refused to boot on a slim image with no `ca-certificates`.
+     Each signal now gets its client by scheme: an `http://` signal gets its own blocking reqwest
+     client built with `tls_certs_only(Vec::new())` (zero roots, so the verifier is never
+     constructed, and any `https` redirect fails closed; still no skip-verify), built on a plain
+     thread; an `https://` signal keeps the SDK-built client (platform verifier, system roots).
+     Mixed per-signal endpoints therefore each get the right client. Pinned with BOTH
+     `SSL_CERT_FILE` (an empty file) and `SSL_CERT_DIR=""`, because `cargo test` injects the
+     system bundle otherwise.
+   - **`https://` with an empty store is a distinct boot refusal (N3)**, `TelemetryError::TrustStore`,
+     naming the system trust store, `ca-certificates` and `SSL_CERT_FILE`, not the URL.
+   - **The client-TLS variables are refused at boot (N2):** any non-empty
+     `OTEL_EXPORTER_OTLP_{,TRACES_,METRICS_,LOGS_}CERTIFICATE`, `…CLIENT_CERTIFICATE` or `…CLIENT_KEY`
+     with an exporter being built is a `fatal:` naming the variable (never its value) and pointing
+     at `SSL_CERT_FILE`/`SSL_CERT_DIR`, next to the `…HEADERS` refusal. They were previously ignored
+     silently.
+   - `SSL_CERT_FILE`/`SSL_CERT_DIR` replace the system store; a certificate failure logs as
+     `network error` (docs, N1/N8).
+6. `docs/configuration.md` and the builder plugin's config cheatsheet are updated to match.
 
 ## References
 

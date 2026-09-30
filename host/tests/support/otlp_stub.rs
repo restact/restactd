@@ -120,7 +120,7 @@ impl OtlpStub {
         stub
     }
 
-    /// The TLS stub's certificate as a PEM file (`None` for a plaintext stub).
+    /// The TLS stub's certificate as a PEM file. Panics for a plaintext stub.
     pub fn ca_file(&self) -> &std::path::Path {
         &self.tls.as_ref().expect("a TLS stub").ca_file
     }

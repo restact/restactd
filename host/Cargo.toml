@@ -160,8 +160,10 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 # before any exporter is built. Cargo unifies these features onto the
 # `reqwest` opentelemetry-otlp already depends on (0.13); one rustls in the
 # tree, no aws-lc, no OpenSSL (`adr0100_c7a_supply_chain.rs` pin 9). There is
-# NO skip-verify knob; `SSL_CERT_FILE`/`SSL_CERT_DIR` select the trust roots.
-reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider"] }
+# NO skip-verify knob; `SSL_CERT_FILE`/`SSL_CERT_DIR` REPLACE the trust roots.
+# `http://` signals get their own zero-root client (`blocking`), so they need no
+# CA store at all.
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider", "blocking"] }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
 
 # WebAssembly execution + capability-scoped host + resource limits.

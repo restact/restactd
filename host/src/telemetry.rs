@@ -616,6 +616,19 @@ pub enum TelemetryError {
         signal: &'static str,
         var: &'static str,
     },
+    /// The exporter for an `https://` endpoint could not be built: in
+    /// practice the platform verifier found no CA certificates (a slim image
+    /// without `ca-certificates`, or an empty/unreadable `SSL_CERT_FILE`).
+    /// Carries no endpoint value.
+    TrustStore {
+        signal: &'static str,
+        var: &'static str,
+    },
+    /// One of the OTLP client-TLS variables is set. The exporter never reads
+    /// them (its trust roots are the system store, `SSL_CERT_FILE`/
+    /// `SSL_CERT_DIR`), so honouring them silently would export nothing.
+    /// Carries the variable's NAME -- never its value.
+    CertificateVarSet(&'static str),
     /// ADR-0100 C.8 ruling 1: `OTEL_TRACES_SAMPLER` is set to a value other
     /// than `always_on`, `always_off`, `traceidratio`, or is unset (which
     /// means unset is fine — this variant only fires for an explicit,
@@ -658,6 +671,21 @@ impl std::fmt::Display for TelemetryError {
             TelemetryError::Exporter { signal, var } => write!(
                 f,
                 "could not build the OTLP {signal} exporter from {var} (is it an http:// or https:// URL?)"
+            ),
+            TelemetryError::TrustStore { signal, var } => write!(
+                f,
+                "could not build the OTLP {signal} exporter from {var}: an https:// endpoint \
+                 verifies the collector's certificate against the system trust store, and none \
+                 could be loaded (empty or unreadable). Install the ca-certificates package, or \
+                 point SSL_CERT_FILE at a PEM bundle that holds the collector's CA (it REPLACES \
+                 the system store)"
+            ),
+            TelemetryError::CertificateVarSet(var) => write!(
+                f,
+                "{var} is set while an OTLP exporter would be built, but it is not \
+                 supported by this host: an https:// endpoint is verified against the system trust store \
+                 only (no client certificates). Unset {var}; to trust a private CA use \
+                 SSL_CERT_FILE / SSL_CERT_DIR"
             ),
             TelemetryError::Sampler => write!(
                 f,
@@ -2817,6 +2845,24 @@ mod otlp {
         "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
     ];
 
+    /// The OTLP client-TLS variables the SDK would read (or an operator would
+    /// expect honoured) that this host does NOT support: refused at boot when
+    /// non-empty, like `HEADER_VARS`.
+    const CERTIFICATE_VARS: [&str; 12] = [
+        "OTEL_EXPORTER_OTLP_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",
+    ];
+
     /// The one subscriber this process installed, kept so the stderr JSON
     /// formatter can resolve a span's OTel context. A nested `get_default`
     /// inside an event's own dispatch cannot be relied on to return the real
@@ -2892,6 +2938,50 @@ mod otlp {
         let base = super::env_nonempty(ENDPOINT)?;
         let base = base.trim().trim_end_matches('/');
         Some((format!("{base}{path}"), ENDPOINT))
+    }
+
+    /// True when `url` starts with `https://` (ASCII case-insensitive).
+    fn is_https(url: &str) -> bool {
+        url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    }
+
+    /// Give a plaintext (`http://`) signal its OWN HTTP client, built with
+    /// zero TLS roots (`tls_certs_only(Vec::new())`): reqwest then never
+    /// constructs the platform verifier, so an `http://` endpoint boots on a
+    /// host with no CA trust store exactly as before TLS existed (PR #161
+    /// review B1), and any `https` hop such as a redirect fails closed. There
+    /// is no skip-verify. An `https://` signal keeps the SDK-built client
+    /// (platform verifier, system roots). Built on a plain thread, as the SDK
+    /// does, because `reqwest::blocking` panics inside a tokio context.
+    fn with_scheme_client<B: opentelemetry_otlp::WithHttpConfig>(
+        builder: B,
+        endpoint: &str,
+    ) -> Result<B, ()> {
+        if is_https(endpoint) {
+            return Ok(builder);
+        }
+        let client = std::thread::Builder::new()
+            .spawn(|| {
+                reqwest::blocking::Client::builder()
+                    .timeout(EXPORT_TIMEOUT)
+                    .tls_certs_only(Vec::new())
+                    .build()
+            })
+            .map_err(|_| ())?
+            .join()
+            .map_err(|_| ())?
+            .map_err(|_| ())?;
+        Ok(builder.with_http_client(client))
+    }
+
+    /// The build-failure error for `endpoint`'s scheme: an `https://` failure
+    /// is a trust-store problem, an `http://` one a plain exporter failure.
+    fn exporter_error(endpoint: &str, signal: &'static str, var: &'static str) -> TelemetryError {
+        if is_https(endpoint) {
+            TelemetryError::TrustStore { signal, var }
+        } else {
+            TelemetryError::Exporter { signal, var }
+        }
     }
 
     /// True when `url` starts with the `http://` or `https://` scheme (ASCII
@@ -2990,6 +3080,13 @@ mod otlp {
                     return Err(TelemetryError::HeadersSet(var));
                 }
             }
+            // N2 (PR #161 review): the client-TLS variables are never read, so
+            // a non-empty one is refused rather than silently ignored.
+            for var in CERTIFICATE_VARS {
+                if super::env_nonempty(var).is_some() {
+                    return Err(TelemetryError::CertificateVarSet(var));
+                }
+            }
             for var in [ENDPOINT, TRACES_ENDPOINT, METRICS_ENDPOINT, LOGS_ENDPOINT] {
                 let Some(v) = super::env_nonempty(var) else {
                     continue;
@@ -3025,13 +3122,15 @@ mod otlp {
 
             let tracer_provider = match signal_endpoint(TRACES_ENDPOINT, "/v1/traces") {
                 Some((endpoint, var)) => {
-                    let exporter = opentelemetry_otlp::SpanExporter::builder()
+                    let builder = opentelemetry_otlp::SpanExporter::builder()
                         .with_http()
                         .with_protocol(Protocol::HttpJson)
-                        .with_endpoint(endpoint)
-                        .with_timeout(EXPORT_TIMEOUT)
+                        .with_endpoint(endpoint.clone())
+                        .with_timeout(EXPORT_TIMEOUT);
+                    let exporter = with_scheme_client(builder, &endpoint)
+                        .map_err(|()| TelemetryError::Exporter { signal: "traces", var })?
                         .build()
-                        .map_err(|_| TelemetryError::Exporter { signal: "traces", var })?;
+                        .map_err(|_| exporter_error(&endpoint, "traces", var))?;
                     // ADR-0100 C.8 (D8): the local ratio sampler, wrapped by
                     // R2's graft processor (buffers a pending root's spans
                     // until its parent/link decision is known, then rewrites
@@ -3051,13 +3150,15 @@ mod otlp {
             };
             let meter_provider = match signal_endpoint(METRICS_ENDPOINT, "/v1/metrics") {
                 Some((endpoint, var)) => {
-                    let exporter = opentelemetry_otlp::MetricExporter::builder()
+                    let builder = opentelemetry_otlp::MetricExporter::builder()
                         .with_http()
                         .with_protocol(Protocol::HttpJson)
-                        .with_endpoint(endpoint)
-                        .with_timeout(EXPORT_TIMEOUT)
+                        .with_endpoint(endpoint.clone())
+                        .with_timeout(EXPORT_TIMEOUT);
+                    let exporter = with_scheme_client(builder, &endpoint)
+                        .map_err(|()| TelemetryError::Exporter { signal: "metrics", var })?
                         .build()
-                        .map_err(|_| TelemetryError::Exporter { signal: "metrics", var })?;
+                        .map_err(|_| exporter_error(&endpoint, "metrics", var))?;
                     let provider = meter_provider_builder()
                         .with_periodic_exporter(exporter)
                         .with_resource(resource.clone())
@@ -3073,13 +3174,15 @@ mod otlp {
             // shutdown as the other two signals (ruling 7).
             let log_provider = match signal_endpoint(LOGS_ENDPOINT, "/v1/logs") {
                 Some((endpoint, var)) => {
-                    let exporter = opentelemetry_otlp::LogExporter::builder()
+                    let builder = opentelemetry_otlp::LogExporter::builder()
                         .with_http()
                         .with_protocol(Protocol::HttpJson)
-                        .with_endpoint(endpoint)
-                        .with_timeout(EXPORT_TIMEOUT)
+                        .with_endpoint(endpoint.clone())
+                        .with_timeout(EXPORT_TIMEOUT);
+                    let exporter = with_scheme_client(builder, &endpoint)
+                        .map_err(|()| TelemetryError::Exporter { signal: "logs", var })?
                         .build()
-                        .map_err(|_| TelemetryError::Exporter { signal: "logs", var })?;
+                        .map_err(|_| exporter_error(&endpoint, "logs", var))?;
                     // ADR-0100 C.8 (C.8a Q3): the log signal is regrafted
                     // the SAME way — a pending root's log records are
                     // buffered alongside its spans and restamped at flush
