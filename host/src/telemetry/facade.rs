@@ -950,6 +950,44 @@ pub(crate) fn view_allowed_keys(instrument_name: &str) -> Option<&'static [&'sta
     }
 }
 
+/// ADR-0100 follow-up (2026-09-29): every host histogram's UCUM unit and
+/// explicit bucket boundaries, applied by the meter-provider view
+/// (`telemetry::otlp::meter_provider_builder`) BY INSTRUMENT NAME so the
+/// in-memory probe and the exporting provider agree. Without them the SDK's
+/// default `[0,5,10,25,…,10000]` applied: durations are recorded in SECONDS,
+/// so every request under 5 s shared one bucket and fuel (millions) fell into
+/// `+Inf`, and any percentile computed from the export was meaningless.
+/// `None` for every non-histogram name. The six histograms are exactly the
+/// `record_histogram` call sites in this file.
+#[cfg(feature = "otel")]
+pub(crate) fn histogram_spec(instrument_name: &str) -> Option<(&'static str, &'static [f64])> {
+    // OTel semconv's advice for `http.server.request.duration`, verbatim.
+    const HTTP_SECONDS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
+    // Not semconv (no convention covers verb invocation, worker spawn or a
+    // mediated egress call): the semconv shape, extended down to 1 ms (a
+    // trivial native verb, a warm worker) and up to 30 s, the default
+    // `RESTACT_MAX_VERB_WALL_MS` / `RESTACT_WORKER_TIMEOUT_MS` /
+    // `RESTACT_EGRESS_MAX_WALL_MS` ceiling, so a wall-clock-bound call lands
+    // in a finite bucket rather than `+Inf`.
+    const LONG_SECONDS: &[f64] = &[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+    // Not semconv: a store commit is a local file/memory write (tens of
+    // microseconds) or a Postgres round trip (milliseconds to the 10 s
+    // statement bound), so the scale starts at 100 us and stops at 10 s.
+    const STORE_SECONDS: &[f64] =
+        &[0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+    // Not semconv: wasm fuel spans a trivial verb (thousands) to the default
+    // `RESTACT_MAX_VERB_FUEL` ceiling (100 G). Decades from 1e3 to 1e11, with
+    // an extra 3x step across 1e5-1e8 where typical script verbs sit.
+    const FUEL: &[f64] = &[1e3, 1e4, 1e5, 3e5, 1e6, 3e6, 1e7, 3e7, 1e8, 1e9, 1e10, 1e11];
+    match instrument_name {
+        M_HTTP_DURATION => Some(("s", HTTP_SECONDS)),
+        M_INVOKE_DURATION | M_WORKER_SPAWN_DURATION | M_EGRESS_DURATION => Some(("s", LONG_SECONDS)),
+        M_STORE_OP_DURATION => Some(("s", STORE_SECONDS)),
+        M_INVOKE_FUEL => Some(("{fuel}", FUEL)),
+        _ => None,
+    }
+}
+
 /// `http.request.method`/`http.response.status_code` onto semconv's closed
 /// sets (reusing [`http_method`]/[`url_scheme`] above); `http.route` present
 /// only when matched.

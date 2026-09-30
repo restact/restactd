@@ -591,6 +591,11 @@ pub enum TelemetryError {
     /// ADR-0100 C.7a (review M-2): an endpoint variable carries a query
     /// string or fragment. Carries the variable's NAME — never its value.
     EndpointQuery(&'static str),
+    /// ADR-0100 follow-up (2026-09-29): an endpoint variable's scheme is not
+    /// `http`. The exporter is compiled without TLS, so an `https://`
+    /// endpoint would boot `export=ok` and then fail every send. Carries the
+    /// variable's NAME — never its value.
+    EndpointScheme(&'static str),
     /// ADR-0100 C.7a: the OTLP exporter for `signal` could not be built from
     /// the endpoint in `var`. The SDK's own error text is deliberately NOT
     /// carried: it quotes the endpoint value back.
@@ -630,6 +635,11 @@ impl std::fmt::Display for TelemetryError {
                 f,
                 "{var} carries a query string or fragment (`?`/`#`); an OTLP endpoint is a plain \
                  URL — credentials belong on the collector"
+            ),
+            TelemetryError::EndpointScheme(var) => write!(
+                f,
+                "{var} uses https (or another non-http scheme), but this build's OTLP exporter \
+                 has no TLS; use http:// to a collector on a trusted network"
             ),
             TelemetryError::Exporter { signal, var } => write!(
                 f,
@@ -2860,6 +2870,12 @@ mod otlp {
         Some((format!("{base}{path}"), ENDPOINT))
     }
 
+    /// True when `url` starts with the `http://` scheme (ASCII
+    /// case-insensitive, per RFC 3986 §3.1).
+    fn is_http_scheme(url: &str) -> bool {
+        url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    }
+
     /// True when `url`'s authority carries userinfo. Conservative on
     /// purpose: ANY `@` before the first `/`, `?` or `#` after the scheme
     /// separator (or anywhere before them in a scheme-less value) refuses.
@@ -2886,15 +2902,29 @@ mod otlp {
     /// per-row transcription), so this function names no `restact`-prefixed
     /// literal itself.
     pub(super) fn meter_provider_builder() -> opentelemetry_sdk::metrics::MeterProviderBuilder {
-        use opentelemetry_sdk::metrics::{Instrument, Stream};
+        use opentelemetry_sdk::metrics::{Aggregation, Instrument, Stream};
 
         SdkMeterProvider::builder().with_view(|i: &Instrument| {
-            let allowed = facade::view_allowed_keys(i.name())?;
-            Stream::builder()
-                .with_allowed_attribute_keys(allowed.iter().copied().map(opentelemetry::Key::from))
-                .with_cardinality_limit(facade::VIEW_CARDINALITY_LIMIT)
-                .build()
-                .ok()
+            let allowed = facade::view_allowed_keys(i.name());
+            let spec = facade::histogram_spec(i.name());
+            if allowed.is_none() && spec.is_none() {
+                return None;
+            }
+            let mut stream = Stream::builder();
+            if let Some(keys) = allowed {
+                stream = stream
+                    .with_allowed_attribute_keys(keys.iter().copied().map(opentelemetry::Key::from))
+                    .with_cardinality_limit(facade::VIEW_CARDINALITY_LIMIT);
+            }
+            // Follow-up (2026-09-29): a unit and explicit boundaries on every
+            // histogram (the SDK default is fitted to milliseconds).
+            if let Some((unit, boundaries)) = spec {
+                stream = stream.with_unit(unit).with_aggregation(Aggregation::ExplicitBucketHistogram {
+                    boundaries: boundaries.to_vec(),
+                    record_min_max: true,
+                });
+            }
+            stream.build().ok()
         })
     }
 
@@ -2938,6 +2968,13 @@ mod otlp {
                 // like userinfo, naming the variable only.
                 if v.contains(['?', '#']) {
                     return Err(TelemetryError::EndpointQuery(var));
+                }
+                // Follow-up (2026-09-29): the exporter has no TLS (reqwest and
+                // `opentelemetry-otlp` are built without a TLS feature), so
+                // anything but `http://` would export nothing while the boot
+                // line said `export=ok`. Refused, naming the variable only.
+                if !is_http_scheme(&v) {
+                    return Err(TelemetryError::EndpointScheme(var));
                 }
             }
 
