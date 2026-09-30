@@ -2683,7 +2683,17 @@ mod otlp {
         }
 
         impl<P: LogProcessor + 'static> GraftLogProcessor<P> {
-            pub(super) fn new(inner: P) -> Self {
+            /// The provider's `Resource` is applied to `inner` HERE, before
+            /// it is wrapped: `LogProcessor::set_resource` takes `&mut
+            /// self`, but `inner` is immediately shared (`Arc`) with the
+            /// graft sink closure, so the provider's own `set_resource`
+            /// call on this wrapper could not reach it (the default is a
+            /// no-op, which shipped log exports with an empty resource —
+            /// `unknown_service` in a backend). Setting it on the sole
+            /// owner first means the direct path and the sink-buffered path
+            /// export through the SAME already-resourced processor.
+            pub(super) fn new(mut inner: P, resource: &Resource) -> Self {
+                inner.set_resource(resource);
                 let inner = std::sync::Arc::new(inner);
                 let sink = inner.clone();
                 table().set_log_sink(move |mut rec, scope| {
@@ -3061,6 +3071,7 @@ mod otlp {
                     // constraint).
                     let graft_log_processor = graft::GraftLogProcessor::new(
                         BatchLogProcessor::builder(exporter).build(),
+                        &resource,
                     );
                     let provider = SdkLoggerProvider::builder()
                         .with_log_processor(graft_log_processor)

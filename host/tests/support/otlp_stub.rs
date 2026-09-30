@@ -327,9 +327,26 @@ pub struct LogRec {
     pub scope: String,
     /// The raw `logRecords[]` element.
     pub rec: serde_json::Value,
+    /// The enclosing `resourceLogs[].resource` object (empty attributes
+    /// when the exporter's resource never got set).
+    pub resource: serde_json::Value,
 }
 
 impl LogRec {
+    /// The string value of RESOURCE attribute `key`, if present.
+    pub fn resource_attr_str(&self, key: &str) -> Option<String> {
+        self.resource
+            .get("attributes")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .find(|a| a.get("key").and_then(|k| k.as_str()) == Some(key))
+            .and_then(|a| a.get("value"))
+            .and_then(|v| v.get("stringValue"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    }
+
     /// `body.stringValue`, `None` when the record carries no body at all
     /// (absent, `null`, or an empty `AnyValue`). A body of any OTHER
     /// `AnyValue` kind is returned as its JSON text so a pin never mistakes
@@ -407,7 +424,7 @@ pub fn log_records(reqs: &[Recorded]) -> Vec<LogRec> {
                     .unwrap_or("")
                     .to_string();
                 for rec in sl.get("logRecords").and_then(|v| v.as_array()).into_iter().flatten() {
-                    out.push(LogRec { path: r.path.clone(), scope: scope.clone(), rec: rec.clone() });
+                    out.push(LogRec { path: r.path.clone(), scope: scope.clone(), rec: rec.clone(), resource: rl.get("resource").cloned().unwrap_or_default() });
                 }
             }
         }

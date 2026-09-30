@@ -2043,6 +2043,14 @@ Two defects found after the C.9/C.10 close, both fixed in one follow-up change.
    on the trimmed value, as the SDK receives it. **BREAKING (operator-visible):** a host configured
    with an `https://` endpoint used to boot (with dead telemetry) and now refuses to boot; point it at
    an `http://` collector.
+3. **CLOSED: OTLP LOG exports now carry the resource (`service.name`).** `GraftLogProcessor` did not
+   forward `LogProcessor::set_resource`, so every log export had `resource.attributes: []` and a
+   backend filed host logs under `unknown_service` (traces and metrics were correct; the metrics
+   provider takes its resource through the builder and has no wrapper, so it never had the gap).
+   The resource is now applied to the batch processor in `GraftLogProcessor::new`, before the
+   processor is wrapped in the `Arc` it shares with the graft sink closure (`set_resource` needs
+   `&mut self`, unreachable afterwards), so the direct and the graft-buffered paths export with one
+   resource. Pinned by `host/tests/adr0100_followup_log_resource.rs` (one test per path).
 
 ## References
 
