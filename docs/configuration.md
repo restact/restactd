@@ -203,7 +203,7 @@ exports, and says so on its boot line (`telemetry: off (otel feature not compile
 | `OTEL_SDK_DISABLED` | *(unset)* | `true` builds no exporter, whatever else is set. |
 | `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` | *(SDK defaults)* | The exported resource. |
 
-**Two boot refusals**, each checked before any exporter is built, each exiting non-zero with a
+**Three boot refusals**, each checked before any exporter is built, each exiting non-zero with a
 `fatal:` line that names the variable and never prints its value, and each applying only when an
 exporter would be built (an endpoint set, `OTEL_SDK_DISABLED` not `true`):
 - `OTEL_EXPORTER_OTLP_HEADERS`, or any of its per-signal spellings (`…_TRACES_HEADERS`,
@@ -213,6 +213,9 @@ exporter would be built (an endpoint set, `OTEL_SDK_DISABLED` not `true`):
 - An endpoint variable (the base URL or any per-signal one) carries URL userinfo
   (`http://user:password@…`), or a query string or fragment (`?…` / `#…`). An endpoint is a plain
   URL; no credential may ride anywhere in it.
+- An endpoint variable's scheme is not `http://` (in practice `https://`). This build's exporter
+  has no TLS, so an `https://` endpoint would boot and then fail every send; use `http://` to a
+  collector on a trusted network. Enforced on the base URL and every per-signal variable.
 
 What leaves the process: the host's own request/invoke/store/policy spans, plus its own log
 records, exported through a hand-written appender (never `opentelemetry-appender-tracing`, whose
@@ -344,11 +347,11 @@ every other label on that instrument, so a legitimate host can fold well under 5
 in ordinary traffic). Past the limit the SDK folds every further set into one synthetic point
 carrying `otel.metric.overflow=true` and no route — permanent until restart, which is why the
 **access log** (below) stays the record of last resort once that happens. No metric anywhere
-carries `enduser.id` or a concrete object path. One residual, not yet closed: `restact.llm.calls`/
+carries `enduser.id` or a concrete object path. **Histogram units and buckets:** `http.server.request.duration` is `s` with the semconv boundaries (0.005 to 10 s); `restact.invoke.duration`, `restact.worker.spawn.duration` and `restact.egress.duration` are `s` over 0.001 to 30 s; `restact.store.op.duration` is `s` over 0.0001 to 10 s; `restact.invoke.fuel` is `{fuel}` over 1e3 to 1e11. One residual, not yet closed: `restact.llm.calls`/
 `.tokens` omit a `provider` label — the validated connector kind is not yet threaded from
 `dispatch` to the metering call site, so today those two instruments carry only `outcome`/
 `direction`. Transport is **plaintext** `http/json` (no TLS stack
-is compiled in), so point it at a collector on your own network, never across the internet; the
+is compiled in; an `https://` endpoint is refused at boot), so point it at a collector on your own network, never across the internet; the
 standard proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) **are** honoured on
 the export connection. Each export request times out after 10 s; the log signal's own batch queue
 follows the OTel SDK's standard `OTEL_BLRP_*` environment variables for its **queue size**
