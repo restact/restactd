@@ -76,7 +76,8 @@ fn c9_pin1_route_view_folds_at_500_on_exactly_the_three_instruments() {
     for (name, _) in VIEWED {
         probe.record(name, kind_of(name), &sets);
     }
-    // Controls: a real D5 instrument no view names, and a made-up one.
+    // Controls: a real D5 instrument whose view names no cardinality limit
+    // (its histogram view sets boundaries only), and a made-up one.
     for name in ["restact.store.op.duration", "c9.unviewed.histogram"] {
         probe.record(name, kind_of(name), &sets);
     }

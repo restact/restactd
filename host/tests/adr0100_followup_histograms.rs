@@ -42,8 +42,8 @@ fn table() -> Vec<(&'static str, &'static str, &'static [f64], f64, usize)> {
         ("restact.invoke.duration", "s", LONG, 30.5, 13),
         ("restact.worker.spawn.duration", "s", LONG, 30.5, 13),
         ("restact.egress.duration", "s", LONG, 30.5, 13),
-        ("restact.store.op.duration", "s", STORE, 30.5, 15),
-        ("restact.store.op.duration", "s", STORE, 20.0, 14),
+        ("restact.store.op.duration", "s", STORE, 30.5, 17),
+        ("restact.store.op.duration", "s", STORE, 20.0, 16),
     ]
 }
 

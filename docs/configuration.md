@@ -216,6 +216,8 @@ exporter would be built (an endpoint set, `OTEL_SDK_DISABLED` not `true`):
 - An endpoint variable's scheme is not `http://` (in practice `https://`). This build's exporter
   has no TLS, so an `https://` endpoint would boot and then fail every send; use `http://` to a
   collector on a trusted network. Enforced on the base URL and every per-signal variable.
+  **BREAKING (operator-visible):** an `https://` endpoint used to boot with dead telemetry; it now
+  refuses to boot.
 
 What leaves the process: the host's own request/invoke/store/policy spans, plus its own log
 records, exported through a hand-written appender (never `opentelemetry-appender-tracing`, whose

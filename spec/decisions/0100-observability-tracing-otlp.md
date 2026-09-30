@@ -2020,8 +2020,8 @@ Two defects found after the C.9/C.10 close, both fixed in one follow-up change.
    | Instrument | Unit | Boundaries |
    |---|---|---|
    | `http.server.request.duration` | `s` | semconv advice: 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10 |
-   | `restact.invoke.duration`, `restact.worker.spawn.duration`, `restact.egress.duration` | `s` | 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 (semconv shape extended to 1 ms and to the 30 s default wall ceiling) |
-   | `restact.store.op.duration` | `s` | 0.0001 to 10 (a local write is tens of microseconds; a Postgres round trip reaches the statement bound) |
+   | `restact.invoke.duration`, `restact.worker.spawn.duration`, `restact.egress.duration` | `s` | 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60 (semconv shape extended to 1 ms and to 60 s: buckets are upper-inclusive and a call cut off at the 30 s default wall ceiling records slightly more than 30 s, so 60 s keeps it in (30,60] rather than `+Inf`) |
+   | `restact.store.op.duration` | `s` | 0.0001 to 60 (a local write is tens of microseconds; a Postgres round trip reaches the 30 s default `RESTACT_PG_STATEMENT_TIMEOUT_MS`; the 10 s figure is the pool-acquire timeout, not a statement bound) |
    | `restact.invoke.fuel` | `{fuel}` | 1e3 to 1e11 in decades, plus 3x steps across 1e5-1e8 (the default fuel ceiling is 100 G) |
 
    Every non-semconv set is justified in a comment beside `histogram_spec` in
@@ -2032,7 +2032,10 @@ Two defects found after the C.9/C.10 close, both fixed in one follow-up change.
    and each per-signal `…_{TRACES,METRICS,LOGS}_ENDPOINT` whose scheme is not `http://` now refuses
    to boot, in the same place and style as the headers, userinfo and query refusals: one `fatal:`
    line naming the variable and the fix, never the endpoint value. With no endpoint set nothing
-   changes. Phase 1's "no TLS backend" position (D12) is otherwise untouched.
+   changes. Phase 1's "no TLS backend" position (D12) is otherwise untouched. The scheme is judged
+   on the trimmed value, as the SDK receives it. **BREAKING (operator-visible):** a host configured
+   with an `https://` endpoint used to boot (with dead telemetry) and now refuses to boot; point it at
+   an `http://` collector.
 
 ## References
 

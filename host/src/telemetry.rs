@@ -2973,7 +2973,9 @@ mod otlp {
                 // `opentelemetry-otlp` are built without a TLS feature), so
                 // anything but `http://` would export nothing while the boot
                 // line said `export=ok`. Refused, naming the variable only.
-                if !is_http_scheme(&v) {
+                // Judged on the TRIMMED value, exactly as `signal_endpoint` hands it
+                // to the SDK (`env_nonempty` does not trim).
+                if !is_http_scheme(v.trim()) {
                     return Err(TelemetryError::EndpointScheme(var));
                 }
             }

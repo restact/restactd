@@ -965,16 +965,19 @@ pub(crate) fn histogram_spec(instrument_name: &str) -> Option<(&'static str, &'s
     const HTTP_SECONDS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
     // Not semconv (no convention covers verb invocation, worker spawn or a
     // mediated egress call): the semconv shape, extended down to 1 ms (a
-    // trivial native verb, a warm worker) and up to 30 s, the default
+    // trivial native verb, a warm worker) and up to 60 s. 30 s is the default
     // `RESTACT_MAX_VERB_WALL_MS` / `RESTACT_WORKER_TIMEOUT_MS` /
-    // `RESTACT_EGRESS_MAX_WALL_MS` ceiling, so a wall-clock-bound call lands
-    // in a finite bucket rather than `+Inf`.
-    const LONG_SECONDS: &[f64] = &[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+    // `RESTACT_EGRESS_MAX_WALL_MS` ceiling; buckets are upper-inclusive and a
+    // call cut off at that deadline records slightly MORE than 30 s, so the
+    // 60 s bound keeps it in (30,60] rather than `+Inf`. `+Inf` therefore
+    // means a call outlived twice the default ceiling.
+    const LONG_SECONDS: &[f64] = &[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
     // Not semconv: a store commit is a local file/memory write (tens of
-    // microseconds) or a Postgres round trip (milliseconds to the 10 s
-    // statement bound), so the scale starts at 100 us and stops at 10 s.
+    // microseconds) or a Postgres round trip (milliseconds up to the
+    // 30 s default `RESTACT_PG_STATEMENT_TIMEOUT_MS`; the 10 s figure is the
+    // pool-ACQUIRE timeout), so the scale starts at 100 us and stops at 60 s.
     const STORE_SECONDS: &[f64] =
-        &[0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+        &[0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
     // Not semconv: wasm fuel spans a trivial verb (thousands) to the default
     // `RESTACT_MAX_VERB_FUEL` ceiling (100 G). Decades from 1e3 to 1e11, with
     // an extra 3x step across 1e5-1e8 where typical script verbs sit.
