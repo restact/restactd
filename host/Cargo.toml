@@ -48,6 +48,8 @@ otel = [
     "dep:opentelemetry_sdk",
     "dep:opentelemetry-otlp",
     "dep:tracing-opentelemetry",
+    "dep:reqwest",
+    "dep:rustls",
 ]
 
 [dependencies]
@@ -125,8 +127,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 # it a `default-features = false` build fails at boot with "no HTTP client is
 # configured"; it runs on an SDK-owned std::thread, no tokio), `logs` (the
 # C.7b signal) and `internal-logs` (export failures surface as `tracing`
-# events rather than failing silently). NO TLS feature: phase 1 is plaintext to
-# an in-network collector (D12 "Mechanism — TLS"). `tracing-opentelemetry`
+# events rather than failing silently). No TLS feature HERE: TLS (optional, via
+# an `https://` endpoint) is enabled by the `reqwest`/`rustls` lines below
+# (D12 "Mechanism — TLS", amended 2026-09-30). `tracing-opentelemetry`
 # carries `default-features = false` because its default set includes
 # `tracing-log`, which would restore the log-bridge precondition the
 # 2026-09-22 D1 amendment removed (plan F2).
@@ -146,6 +149,22 @@ opentelemetry-otlp = { version = "0.33", optional = true, default-features = fal
     "internal-logs",
 ] }
 tracing-opentelemetry = { version = "0.34", optional = true, default-features = false }
+# ADR-0100 D12 amendment (2026-09-30, Chris: "add the ability to have it be
+# encrypted as an option"): optional TLS for the exporter, so an `https://`
+# endpoint is accepted. `opentelemetry-otlp`'s own `reqwest-rustls` feature
+# would pull reqwest's `rustls` = aws-lc-rs (a C build needing cmake), so the
+# TLS is enabled here instead: reqwest `rustls-no-provider` (rustls, hyper-rustls,
+# the system-store platform verifier) plus a `rustls` on the SAME `ring`
+# provider ureq already links. reqwest panics at client build when no process
+# provider is installed, so `telemetry::install_tls_provider` installs ring
+# before any exporter is built. Cargo unifies these features onto the
+# `reqwest` opentelemetry-otlp already depends on (0.13); one rustls in the
+# tree, no aws-lc, no OpenSSL (`adr0100_c7a_supply_chain.rs` pin 9). There is
+# NO skip-verify knob; `SSL_CERT_FILE`/`SSL_CERT_DIR` REPLACE the trust roots.
+# `http://` signals get their own zero-root client (`blocking`), so they need no
+# CA store at all.
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider", "blocking"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
 
 # WebAssembly execution + capability-scoped host + resource limits.
 wasmtime = "48"

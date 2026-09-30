@@ -1545,7 +1545,9 @@ An **explicit export timeout** is set programmatically (proposed: **10 s**), so 
 never stalls anything on a request path and no `OTEL_EXPORTER_OTLP_TIMEOUT` read decides it (RA7's
 per-field short-circuit is what makes setting it deterministic).
 
-**Mechanism — TLS.** **No TLS backend is compiled in phase 1.** Plaintext OTLP to an in-network
+**Mechanism — TLS.** *(Superseded in part by the 2026-09-30 amendment below: `https://` is now an
+optional, verified transport; the rustls-only and no-C-TLS guard rules stand.)* **No TLS backend
+is compiled in phase 1.** Plaintext OTLP to an in-network
 collector, stated here before any operator points a host at `https://`. When TLS is added it is
 **rustls-only**, and a guard asserts that `--features otel` adds no `native-tls` and no
 `openssl-sys` to the tree — a C TLS stack must not enter the process that executes untrusted verbs.
@@ -1568,7 +1570,8 @@ scope is untouched because this feature does not reach it.
    bundle to the **OS trust store** with no feature to opt out; the default crypto provider changes
    **ring → aws-lc-rs**; and slim container bases ship no root CAs, so a component that worked on
    0.12 fails at runtime on 0.13 until `ca-certificates` is installed.
-3. **Phase 1 compiles no TLS, so none of the three applies yet.** They arm themselves the day TLS
+3. **Phase 1 compiles no TLS, so none of the three applies yet** *(they armed on 2026-09-30; see
+   that amendment, which answers the crypto-provider question)*. They arm themselves the day TLS
    is enabled on this channel — which is why the rustls-only rule, the no-C-TLS guard, and the open
    question of whether to pin one workspace crypto provider (`rustls-no-provider` plus an explicit
    `CryptoProvider::install_default()`) are written down **now**, in the change that brings the
@@ -1936,8 +1939,9 @@ even against an unreachable endpoint.
 > the standard `OTEL_*` variables do the rest: `OTEL_SDK_DISABLED`, `OTEL_SERVICE_NAME`,
 > `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` (`traceidratio`,
 > default `1.0`, always applied **locally** — an inbound `sampled` flag never raises this host's
-> rate). Phase 1 speaks OTLP `http/json` over **plaintext** to an in-network collector; point it at
-> a collector on your compose network or in-cluster, never across the internet.
+> rate). OTLP is `http/json`; an `http://` endpoint is **plaintext** (an in-network collector on
+> your compose network or in-cluster, never across the internet) and an `https://` endpoint is TLS,
+> verified against the system CA store (2026-09-30 amendment).
 >
 > `OTEL_EXPORTER_OTLP_HEADERS` and its per-signal spellings are **never read by this host** — a
 > backend credential belongs on the collector, which is the only process that knows your backend.
@@ -2039,7 +2043,8 @@ Two defects found after the C.9/C.10 close, both fixed in one follow-up change.
    and each per-signal `…_{TRACES,METRICS,LOGS}_ENDPOINT` whose scheme is not `http://` now refuses
    to boot, in the same place and style as the headers, userinfo and query refusals: one `fatal:`
    line naming the variable and the fix, never the endpoint value. With no endpoint set nothing
-   changes. Phase 1's "no TLS backend" position (D12) is otherwise untouched. The scheme is judged
+   changes. Phase 1's "no TLS backend" position (D12) is otherwise untouched. *(Superseded by the
+   2026-09-30 amendment below: `https://` is now accepted and verified; only other schemes stay refused.)* The scheme is judged
    on the trimmed value, as the SDK receives it. **BREAKING (operator-visible):** a host configured
    with an `https://` endpoint used to boot (with dead telemetry) and now refuses to boot; point it at
    an `http://` collector.
@@ -2051,6 +2056,64 @@ Two defects found after the C.9/C.10 close, both fixed in one follow-up change.
    processor is wrapped in the `Arc` it shares with the graft sink closure (`set_resource` needs
    `&mut self`, unreachable afterwards), so the direct and the graft-buffered paths export with one
    resource. Pinned by `host/tests/adr0100_followup_log_resource.rs` (one test per path).
+
+## Amendment (2026-09-30) — optional TLS for the OTLP exporter (`https://` endpoints)
+
+**Requested by Chris, 2026-09-30:** "If it is an easy change, I'd like to add the ability to have it
+be encrypted as an option. We can keep it unencrypted for our needs deploying it locally." It was
+an easy change, and it reverses only the refusal added by the 2026-09-29 amendment's item 2.
+
+1. **The scheme is the option; there is no new flag.** `OTEL_EXPORTER_OTLP_ENDPOINT` and each
+   per-signal `…_{TRACES,METRICS,LOGS}_ENDPOINT` accept `http://` (plaintext, exactly as before)
+   and `https://` (TLS). Any other scheme is still a fatal boot error naming the variable, and the
+   userinfo, query/fragment and `…HEADERS` refusals are unchanged. **BREAKING in reverse:** the
+   2026-09-29 "an `https://` endpoint refuses to boot" behaviour is gone; that endpoint now boots
+   and exports.
+2. **Mechanism.** `opentelemetry-otlp`'s `reqwest-rustls` feature forwards to reqwest 0.13's
+   `rustls`, which selects the **aws-lc-rs** provider (a C build needing cmake). It is not used.
+   `host/Cargo.toml` enables reqwest's **`rustls-no-provider`** (rustls, hyper-rustls, the
+   `rustls-platform-verifier`) directly, and a direct `rustls` dependency on the **`ring`** provider
+   the host already links through `ureq`. reqwest panics at client build when no process-wide
+   provider is installed (it does so for an `http://` endpoint too), so
+   `telemetry::install_tls_provider` installs `ring` before any exporter is built. This answers
+   the open question the reqwest ruling's item 3 recorded (pin one provider with
+   `rustls-no-provider` plus `install_default()`); it is `ring`, the one already present. The
+   `otel` tree gains `reqwest`'s TLS crates only: no `aws-lc-rs`/`aws-lc-sys`, no `native-tls`,
+   no `openssl`, exactly one `rustls` (0.23) version. `cargo deny check` is clean.
+   `adr0100_c7a_supply_chain.rs` pin 9 is rewritten from "no TLS crate" to "no forbidden TLS
+   crate, one rustls, ring present" and fails on any of those mutations.
+3. **Trust roots are the system CA store**, via the platform verifier (on Linux, the
+   `rustls-native-certs` store). `SSL_CERT_FILE` / `SSL_CERT_DIR` replace it, which is the
+   operator's private-CA route and the test injection point. `OTEL_EXPORTER_OTLP_CERTIFICATE` is
+   **not** supported: opentelemetry-otlp 0.33's http path has no CA option (only its tonic path
+   does), so honouring it would mean a hand-built reqwest client; not done. A slim container base
+   needs `ca-certificates` (the reqwest ruling's consequence 2 is now live).
+4. **There is no skip-verify knob, anywhere.** `egress.rs`'s source scan (no `danger_accept_invalid*`
+   and friends) still passes because no such call exists. Pinned by
+   `host/tests/adr0100_otlp_tls.rs`: an https export to a TLS stub whose certificate is the trust
+   root arrives (generic and per-signal endpoints), and the same stub under a DIFFERENT trust root
+   receives a connection but zero requests, with the host still healthy.
+5. **Fix round 1 (PR #161 review).**
+   - **An `http://` signal never needs a CA store (B1).** reqwest builds the platform verifier at
+     client build time whatever the URL scheme, and it errors when the system store is empty, so a
+     plain `http://` endpoint would have refused to boot on a slim image with no `ca-certificates`.
+     Each signal now gets its client by scheme: an `http://` signal gets its own blocking reqwest
+     client built with `tls_certs_only(Vec::new())` (zero roots, so the verifier is never
+     constructed, and any `https` redirect fails closed; still no skip-verify), built on a plain
+     thread; an `https://` signal keeps the SDK-built client (platform verifier, system roots).
+     Mixed per-signal endpoints therefore each get the right client. Pinned with BOTH
+     `SSL_CERT_FILE` (an empty file) and `SSL_CERT_DIR=""`, because `cargo test` injects the
+     system bundle otherwise.
+   - **`https://` with an empty store is a distinct boot refusal (N3)**, `TelemetryError::TrustStore`,
+     naming the system trust store, `ca-certificates` and `SSL_CERT_FILE`, not the URL.
+   - **The client-TLS variables are refused at boot (N2):** any non-empty
+     `OTEL_EXPORTER_OTLP_{,TRACES_,METRICS_,LOGS_}CERTIFICATE`, `…CLIENT_CERTIFICATE` or `…CLIENT_KEY`
+     with an exporter being built is a `fatal:` naming the variable (never its value) and pointing
+     at `SSL_CERT_FILE`/`SSL_CERT_DIR`, next to the `…HEADERS` refusal. They were previously ignored
+     silently.
+   - `SSL_CERT_FILE`/`SSL_CERT_DIR` replace the system store; a certificate failure logs as
+     `network error` (docs, N1/N8).
+6. `docs/configuration.md` and the builder plugin's config cheatsheet are updated to match.
 
 ## References
 
