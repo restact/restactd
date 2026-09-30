@@ -393,3 +393,50 @@ fn followup_no_endpoint_control_boot_line_is_off() {
     assert!(stderr.contains("telemetry: off (no OTEL_EXPORTER_OTLP_ENDPOINT)"), "stderr:\n{stderr}");
     assert!(fatal_lines(&stderr).is_empty(), "stderr:\n{stderr}");
 }
+
+/// F1: the scheme is judged on the TRIMMED value, exactly as the SDK sees it.
+/// A leading-space `http://` endpoint used to boot and export; it must still.
+#[test]
+fn followup_leading_space_http_endpoint_boots_and_exports() {
+    let stub = OtlpStub::start();
+    let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &format!(" {}", stub.base_url()))]);
+    host.drive_traffic("spacehttp");
+    assert!(
+        wait_for_trace_export(&stub),
+        "a leading-space http:// endpoint must boot and export; saw:\n{}\nstderr:\n{}",
+        stub.summary(),
+        host.stderr_text()
+    );
+}
+
+/// F1 negative: a leading-space `https://` endpoint is still refused.
+#[test]
+fn followup_leading_space_https_endpoint_is_refused() {
+    let (stderr, status) =
+        spawn_expect_exit(&[("OTEL_EXPORTER_OTLP_ENDPOINT", " https://fuspacehttpssentinel.invalid:4318")], REFUSAL_WAIT);
+    let status = status.unwrap_or_else(|| panic!("the host BOOTED with a leading-space https endpoint. stderr:\n{stderr}"));
+    assert!(!status.success(), "exit must be non-zero");
+    let fatals = fatal_lines(&stderr);
+    assert!(fatals.iter().any(|l| l.contains("OTEL_EXPORTER_OTLP_ENDPOINT") && l.contains("https")), "{fatals:?}");
+    assert!(!stderr.contains("fuspacehttpssentinel"), "endpoint host echoed:\n{stderr}");
+}
+
+/// F6: a valid general endpoint must not mask a bad per-signal one. Only the
+/// METRICS variable is `https://`; the refusal names METRICS, and the path
+/// sentinel never reaches stderr.
+#[test]
+fn followup_https_metrics_endpoint_is_refused_even_with_a_valid_general_endpoint() {
+    let stub = OtlpStub::start();
+    let (stderr, status) = spawn_expect_exit(
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
+            ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "https://collector.invalid/fupathsentinel"),
+        ],
+        REFUSAL_WAIT,
+    );
+    let status = status.unwrap_or_else(|| panic!("the host BOOTED with an https metrics endpoint. stderr:\n{stderr}"));
+    assert!(!status.success(), "exit must be non-zero");
+    let fatals = fatal_lines(&stderr);
+    assert!(fatals.iter().any(|l| l.contains("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")), "{fatals:?}");
+    assert!(!stderr.contains("fupathsentinel"), "path sentinel echoed:\n{stderr}");
+}
