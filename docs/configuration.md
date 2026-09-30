@@ -213,11 +213,9 @@ exporter would be built (an endpoint set, `OTEL_SDK_DISABLED` not `true`):
 - An endpoint variable (the base URL or any per-signal one) carries URL userinfo
   (`http://user:password@…`), or a query string or fragment (`?…` / `#…`). An endpoint is a plain
   URL; no credential may ride anywhere in it.
-- An endpoint variable's scheme is not `http://` (in practice `https://`). This build's exporter
-  has no TLS, so an `https://` endpoint would boot and then fail every send; use `http://` to a
-  collector on a trusted network. Enforced on the base URL and every per-signal variable.
-  **BREAKING (operator-visible):** an `https://` endpoint used to boot with dead telemetry; it now
-  refuses to boot.
+- An endpoint variable's scheme is neither `http://` nor `https://`. Enforced on the base URL and
+  every per-signal variable. (`https://` is accepted since the 2026-09-30 amendment; it was
+  refused from 2026-09-29 to 2026-09-30, while the exporter had no TLS.)
 
 What leaves the process: the host's own request/invoke/store/policy spans, plus its own log
 records, exported through a hand-written appender (never `opentelemetry-appender-tracing`, whose
@@ -352,8 +350,7 @@ carrying `otel.metric.overflow=true` and no route — permanent until restart, w
 carries `enduser.id` or a concrete object path. **Histogram units and buckets:** `http.server.request.duration` is `s` with the semconv boundaries (0.005 to 10 s); `restact.invoke.duration`, `restact.worker.spawn.duration` and `restact.egress.duration` are `s` over 0.001 to 30 s; `restact.store.op.duration` is `s` over 0.0001 to 10 s; `restact.invoke.fuel` is `{fuel}` over 1e3 to 1e11. One residual, not yet closed: `restact.llm.calls`/
 `.tokens` omit a `provider` label — the validated connector kind is not yet threaded from
 `dispatch` to the metering call site, so today those two instruments carry only `outcome`/
-`direction`. Transport is **plaintext** `http/json` (no TLS stack
-is compiled in; an `https://` endpoint is refused at boot), so point it at a collector on your own network, never across the internet; the
+`direction`. Transport is `http/json`: an `http://` endpoint is **plaintext**, so point it at a collector on your own network, never across the internet, and an `https://` endpoint is TLS (rustls on `ring`), the collector's certificate verified against the system CA store (`SSL_CERT_FILE`/`SSL_CERT_DIR` select a private CA; `OTEL_EXPORTER_OTLP_CERTIFICATE` is not supported; there is no skip-verify option; a slim container image needs `ca-certificates`); the
 standard proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) **are** honoured on
 the export connection. Each export request times out after 10 s; the log signal's own batch queue
 follows the OTel SDK's standard `OTEL_BLRP_*` environment variables for its **queue size**

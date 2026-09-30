@@ -603,10 +603,11 @@ pub enum TelemetryError {
     /// ADR-0100 C.7a (review M-2): an endpoint variable carries a query
     /// string or fragment. Carries the variable's NAME — never its value.
     EndpointQuery(&'static str),
-    /// ADR-0100 follow-up (2026-09-29): an endpoint variable's scheme is not
-    /// `http`. The exporter is compiled without TLS, so an `https://`
-    /// endpoint would boot `export=ok` and then fail every send. Carries the
-    /// variable's NAME — never its value.
+    /// ADR-0100 follow-up (2026-09-29, amended 2026-09-30): an endpoint
+    /// variable's scheme is neither `http` nor `https`. (`https://` used to
+    /// be refused too, while the exporter had no TLS; D12's 2026-09-30
+    /// amendment made it an accepted option.) Carries the variable's NAME —
+    /// never its value.
     EndpointScheme(&'static str),
     /// ADR-0100 C.7a: the OTLP exporter for `signal` could not be built from
     /// the endpoint in `var`. The SDK's own error text is deliberately NOT
@@ -650,12 +651,13 @@ impl std::fmt::Display for TelemetryError {
             ),
             TelemetryError::EndpointScheme(var) => write!(
                 f,
-                "{var} uses https (or another non-http scheme), but this build's OTLP exporter \
-                 has no TLS; use http:// to a collector on a trusted network"
+                "{var} must be an http:// or https:// URL (https:// verifies the collector's \
+                 certificate against the system CA store; http:// is plaintext, for a collector \
+                 on a trusted network)"
             ),
             TelemetryError::Exporter { signal, var } => write!(
                 f,
-                "could not build the OTLP {signal} exporter from {var} (is it an http:// URL?)"
+                "could not build the OTLP {signal} exporter from {var} (is it an http:// or https:// URL?)"
             ),
             TelemetryError::Sampler => write!(
                 f,
@@ -2892,10 +2894,21 @@ mod otlp {
         Some((format!("{base}{path}"), ENDPOINT))
     }
 
-    /// True when `url` starts with the `http://` scheme (ASCII
+    /// True when `url` starts with the `http://` or `https://` scheme (ASCII
     /// case-insensitive, per RFC 3986 §3.1).
-    fn is_http_scheme(url: &str) -> bool {
+    fn is_http_or_https_scheme(url: &str) -> bool {
         url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    }
+
+    /// Install `ring` as the process-wide rustls provider. reqwest (built
+    /// with `rustls-no-provider`, so that no second provider such as aws-lc
+    /// is compiled) panics at client build without one -- for an `http://`
+    /// endpoint too. `ring` is the provider the host already links via
+    /// `ureq`. Idempotent: `Err` means a provider is already installed,
+    /// which is fine.
+    fn install_tls_provider() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
     }
 
     /// True when `url`'s authority carries userinfo. Conservative on
@@ -2991,16 +3004,20 @@ mod otlp {
                 if v.contains(['?', '#']) {
                     return Err(TelemetryError::EndpointQuery(var));
                 }
-                // Follow-up (2026-09-29): the exporter has no TLS (reqwest and
-                // `opentelemetry-otlp` are built without a TLS feature), so
-                // anything but `http://` would export nothing while the boot
-                // line said `export=ok`. Refused, naming the variable only.
-                // Judged on the TRIMMED value, exactly as `signal_endpoint` hands it
-                // to the SDK (`env_nonempty` does not trim).
-                if !is_http_scheme(v.trim()) {
+                // Follow-up (2026-09-29), amended 2026-09-30: only `http://`
+                // and `https://` are exporter endpoints (TLS is the optional
+                // `https://`); anything else would export nothing while the
+                // boot line said `export=ok`. Refused, naming the variable
+                // only. Judged on the TRIMMED value, exactly as
+                // `signal_endpoint` hands it to the SDK (`env_nonempty` does
+                // not trim).
+                if !is_http_or_https_scheme(v.trim()) {
                     return Err(TelemetryError::EndpointScheme(var));
                 }
             }
+
+            // Before any exporter builds its HTTP client (see the fn's note).
+            install_tls_provider();
 
             // `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES` are honoured
             // through the SDK's default resource detectors.

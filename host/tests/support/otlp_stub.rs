@@ -9,6 +9,14 @@
 //! headers and body. A body that parses as JSON is kept parsed too, because
 //! D12 pins the codec to `http/json` so the pins can read it.
 //!
+//! TLS (ADR-0100 D12 amendment 2026-09-30, optional `https://` exporter):
+//! [`OtlpStub::start_tls`] serves the same recorder behind rustls, with a
+//! fresh self-signed certificate for `127.0.0.1`/`localhost` whose PEM the
+//! stub writes to a file ([`OtlpStub::ca_file`]) so a test can hand it to the
+//! host as `SSL_CERT_FILE` (the system-store override the exporter's platform
+//! verifier honours) -- or hand it a DIFFERENT stub's file, to prove an
+//! untrusted certificate is rejected.
+//!
 //! Two modes:
 //! - [`OtlpStub::start`] answers every request `200 {}` (a valid, empty
 //!   `Export*ServiceResponse`).
@@ -23,6 +31,7 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -61,6 +70,13 @@ pub struct OtlpStub {
     records: Arc<Mutex<Vec<Recorded>>>,
     connections: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
+    tls: Option<TlsMaterial>,
+}
+
+/// The TLS stub's certificate, kept alive (its temp dir) with the stub.
+struct TlsMaterial {
+    _dir: tempfile::TempDir,
+    ca_file: PathBuf,
 }
 
 impl OtlpStub {
@@ -80,15 +96,41 @@ impl OtlpStub {
     /// taken.
     pub fn try_start_on(addr: &str) -> Option<Self> {
         let listener = TcpListener::bind(addr).ok()?;
-        Some(Self::from_listener(listener, Mode::Answer))
+        Some(Self::from_listener(listener, Mode::Answer, None))
+    }
+
+    /// A stub that answers every request `200 {}` over TLS (rustls, ring),
+    /// with a fresh self-signed certificate valid for `127.0.0.1`/`localhost`.
+    pub fn start_tls() -> Self {
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .expect("self-signed certificate");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_file = dir.path().join("ca.pem");
+        std::fs::write(&ca_file, cert.cert.pem()).expect("write CA pem");
+        let cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec())],
+                rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).expect("key"),
+            )
+            .expect("server config");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub OTLP receiver on :0");
+        let mut stub = Self::from_listener(listener, Mode::Answer, Some(Arc::new(cfg)));
+        stub.tls = Some(TlsMaterial { _dir: dir, ca_file });
+        stub
+    }
+
+    /// The TLS stub's certificate as a PEM file (`None` for a plaintext stub).
+    pub fn ca_file(&self) -> &std::path::Path {
+        &self.tls.as_ref().expect("a TLS stub").ca_file
     }
 
     fn start_mode(mode: Mode) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub OTLP receiver on :0");
-        Self::from_listener(listener, mode)
+        Self::from_listener(listener, mode, None)
     }
 
-    fn from_listener(listener: TcpListener, mode: Mode) -> Self {
+    fn from_listener(listener: TcpListener, mode: Mode, tls: Option<Arc<rustls::ServerConfig>>) -> Self {
         let port = listener.local_addr().expect("stub local_addr").port();
         let records = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicUsize::new(0));
@@ -101,20 +143,31 @@ impl OtlpStub {
                 }
                 let Ok(stream) = conn else { continue };
                 c2.fetch_add(1, Ordering::SeqCst);
-                let (r3, s3) = (r2.clone(), s2.clone());
-                std::thread::spawn(move || serve_connection(stream, &r3, &s3, mode));
+                let (r3, s3, t3) = (r2.clone(), s2.clone(), tls.clone());
+                std::thread::spawn(move || match t3 {
+                    None => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                        serve_connection(stream, &r3, &s3, mode);
+                    }
+                    Some(cfg) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                        let Ok(conn) = rustls::ServerConnection::new(cfg) else { return };
+                        serve_connection(rustls::StreamOwned::new(conn, stream), &r3, &s3, mode);
+                    }
+                });
             }
         });
-        Self { port, records, connections, stop }
+        Self { port, records, connections, stop, tls: None }
     }
 
     pub fn port(&self) -> u16 {
         self.port
     }
 
-    /// `http://127.0.0.1:<port>` — a base URL, no path.
+    /// `http://127.0.0.1:<port>` (`https://` for a TLS stub) — a base URL, no path.
     pub fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        format!("{scheme}://127.0.0.1:{}", self.port)
     }
 
     pub fn requests(&self) -> Vec<Recorded> {
@@ -170,10 +223,7 @@ impl Drop for OtlpStub {
     }
 }
 
-fn serve_connection(stream: TcpStream, records: &Mutex<Vec<Recorded>>, stop: &AtomicBool, mode: Mode) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let Ok(write_half) = stream.try_clone() else { return };
-    let mut writer = write_half;
+fn serve_connection<S: Read + Write>(stream: S, records: &Mutex<Vec<Recorded>>, stop: &AtomicBool, mode: Mode) {
     let mut reader = BufReader::new(stream);
     loop {
         let Some(rec) = read_request(&mut reader) else { return };
@@ -185,6 +235,7 @@ fn serve_connection(stream: TcpStream, records: &Mutex<Vec<Recorded>>, stop: &At
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                     body.len()
                 );
+                let writer = reader.get_mut();
                 if writer.write_all(head.as_bytes()).is_err() || writer.write_all(body).is_err() {
                     return;
                 }
@@ -203,7 +254,7 @@ fn serve_connection(stream: TcpStream, records: &Mutex<Vec<Recorded>>, stop: &At
     }
 }
 
-fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Recorded> {
+fn read_request<S: Read>(reader: &mut BufReader<S>) -> Option<Recorded> {
     let mut line = String::new();
     if reader.read_line(&mut line).ok()? == 0 {
         return None;
@@ -238,7 +289,7 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Recorded> {
     Some(Recorded { method, path, headers, body, json })
 }
 
-fn read_chunked(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
+fn read_chunked<S: Read>(reader: &mut BufReader<S>) -> Option<Vec<u8>> {
     let mut body = Vec::new();
     loop {
         let mut size_line = String::new();

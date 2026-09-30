@@ -4,8 +4,9 @@
 //! Why a Rust test that shells out to `cargo tree`, not a `scripts/` check:
 //! it runs in the SAME gate line as every other C.7a pin
 //! (`cargo test -p restact-host --features otel`), so the two mutations it
-//! exists for — restore `tracing-opentelemetry`'s default features, or add
-//! `reqwest/rustls` — go RED where the implementer is already looking, with
+//! exists for — restore `tracing-opentelemetry`'s default features, or let the
+//! exporter's TLS pull in a second crypto provider (`aws-lc-rs`, the C build)
+//! or an OpenSSL — go RED where the implementer is already looking, with
 //! no extra Makefile wiring to forget. `cargo tree` reads the lockfile and
 //! the local registry only (`--offline --locked`), builds nothing, and takes
 //! no build lock (the in-crate `process_exec` tests already run `cargo`
@@ -21,13 +22,14 @@
 //! 1. the default tree has NO `opentelemetry*` / `tracing-opentelemetry`;
 //! 2. the `--features otel` tree has the feature's crates (the positive
 //!    control — else 3–4 would pass on a tree the feature never reached);
-//! 3. nothing under an OTel crate's subtree is a TLS stack (`native-tls`,
-//!    `openssl-sys`, `openssl`, `rustls`, `hyper-tls`, `hyper-rustls`,
-//!    `tokio-rustls`, `tokio-native-tls`, `rustls-platform-verifier`) — note
-//!    `rustls` IS in the default tree (ureq's, for OIDC/JWKS), which is why
-//!    this is a subtree check and a set-difference check, never a bare
-//!    "absent from the tree";
-//! 4. the feature ADDS none of those crates to the tree at all;
+//! 3. (amended 2026-09-30, D12 optional TLS) nothing in the `otel` tree is a
+//!    FORBIDDEN TLS stack: `native-tls`, `openssl-sys`, `openssl`,
+//!    `hyper-tls`, `tokio-native-tls` (deny.toml's bans) or `aws-lc-rs` /
+//!    `aws-lc-sys` (a C build needing cmake). The exporter's TLS is rustls on
+//!    the SAME `ring` provider ureq already links, via reqwest's
+//!    `rustls-no-provider` feature -- so the `otel` tree has exactly ONE
+//!    `rustls` version and `ring` is in it;
+//! 4. the feature ADDS none of the forbidden crates, and no second `rustls`;
 //! 5. `tracing-log` appears nowhere in the `otel` tree.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -35,16 +37,16 @@
 use std::collections::BTreeSet;
 use std::process::Command;
 
+/// Crates the exporter's TLS must never pull in (2026-09-30 amendment: the
+/// rustls family is now permitted, on ring only).
 const TLS_CRATES: &[&str] = &[
     "native-tls",
     "openssl-sys",
     "openssl",
-    "rustls",
     "hyper-tls",
-    "hyper-rustls",
-    "tokio-rustls",
     "tokio-native-tls",
-    "rustls-platform-verifier",
+    "aws-lc-rs",
+    "aws-lc-sys",
 ];
 
 fn is_otel_root(name: &str) -> bool {
@@ -91,6 +93,29 @@ fn tree(features: Option<&str>) -> Vec<(usize, String)> {
         .collect()
 }
 
+/// Distinct versions of crate `name` in the tree (`cargo tree --format {p}`
+/// prints `name vX.Y.Z ...`).
+fn versions_of(features: Option<&str>, name: &str) -> BTreeSet<String> {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root").to_path_buf();
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.current_dir(&repo).args([
+        "tree", "-p", "restact-host", "-e", "normal", "--prefix", "none", "--format", "{p}", "--offline",
+        "--locked",
+    ]);
+    if let Some(f) = features {
+        cmd.args(["--features", f]);
+    }
+    let out = cmd.output().expect("run cargo tree");
+    assert!(out.status.success(), "cargo tree failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            (it.next()? == name).then(|| it.next().unwrap_or_default().to_string())
+        })
+        .collect()
+}
+
 fn names(t: &[(usize, String)]) -> BTreeSet<String> {
     t.iter().map(|(_, n)| n.clone()).collect()
 }
@@ -122,7 +147,7 @@ fn c7a_pin9_default_tree_has_no_opentelemetry() {
 }
 
 #[test]
-fn c7a_pin9_otel_tree_adds_no_tls_and_no_tracing_log() {
+fn c7a_pin9_otel_tree_has_rustls_on_ring_only_and_no_tracing_log() {
     let otel_tree = tree(Some("otel"));
     let otel_names = names(&otel_tree);
     let default_names = names(&tree(None));
@@ -138,13 +163,24 @@ fn c7a_pin9_otel_tree_adds_no_tls_and_no_tracing_log() {
 
     let mut failures = Vec::new();
     for path in bad_in_otel_subtrees(&otel_tree, TLS_CRATES) {
-        failures.push(format!("TLS crate under an OTel crate (D12: no TLS in phase 1): {path}"));
+        failures.push(format!("forbidden TLS crate under an OTel crate (D12 amendment 2026-09-30): {path}"));
     }
     for c in TLS_CRATES {
-        if otel_names.contains(*c) && !default_names.contains(*c) {
-            failures.push(format!("`--features otel` ADDS {c} to the tree (D12: no TLS in phase 1)"));
+        if otel_names.contains(*c) {
+            failures.push(format!("the `otel` tree contains {c}: rustls on ring only, no OpenSSL, no aws-lc"));
         }
     }
+    // Positive controls: TLS really is reachable from the exporter, on ring.
+    for want in ["reqwest", "hyper-rustls", "rustls-platform-verifier", "ring"] {
+        if !otel_names.contains(want) {
+            failures.push(format!("control: the `otel` tree must contain {want} (https:// export, ring provider)"));
+        }
+    }
+    let rustls_versions = versions_of(Some("otel"), "rustls");
+    if rustls_versions.len() != 1 {
+        failures.push(format!("exactly one `rustls` version expected in the `otel` tree, got {rustls_versions:?}"));
+    }
+    let _ = &default_names;
     if otel_names.contains("tracing-log") {
         let paths: Vec<String> = {
             let mut stack: Vec<String> = Vec::new();
