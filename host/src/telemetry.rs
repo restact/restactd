@@ -3545,6 +3545,12 @@ pub mod metrics_probe {
     pub struct Point {
         pub instrument: String,
         pub attrs: BTreeMap<String, String>,
+        /// The exported instrument unit (`""` when none).
+        pub unit: String,
+        /// Explicit bucket boundaries (histograms only; empty otherwise).
+        pub bounds: Vec<f64>,
+        /// Per-bucket counts (histograms only; `bounds.len() + 1` entries).
+        pub bucket_counts: Vec<u64>,
     }
 
     /// The latest cumulative export, flattened.
@@ -3556,16 +3562,29 @@ pub mod metrics_probe {
             it.map(|kv| (kv.key.as_str().to_string(), kv.value.as_str().into_owned()))
                 .collect()
         }
-        fn points<T>(name: &str, data: &MetricData<T>, out: &mut Vec<Point>) {
-            let mut push = |a: BTreeMap<String, String>| {
-                out.push(Point { instrument: name.to_string(), attrs: a });
+        fn points<T>(name: &str, unit: &str, data: &MetricData<T>, out: &mut Vec<Point>) {
+            let mut push = |a: BTreeMap<String, String>, bounds: Vec<f64>, bucket_counts: Vec<u64>| {
+                out.push(Point {
+                    instrument: name.to_string(),
+                    attrs: a,
+                    unit: unit.to_string(),
+                    bounds,
+                    bucket_counts,
+                });
             };
             match data {
-                MetricData::Histogram(h) => h.data_points().for_each(|p| push(attrs(p.attributes()))),
-                MetricData::Sum(s) => s.data_points().for_each(|p| push(attrs(p.attributes()))),
-                MetricData::Gauge(g) => g.data_points().for_each(|p| push(attrs(p.attributes()))),
+                MetricData::Histogram(h) => h.data_points().for_each(|p| {
+                    push(attrs(p.attributes()), p.bounds().collect(), p.bucket_counts().collect());
+                }),
+                MetricData::Sum(s) => s
+                    .data_points()
+                    .for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new())),
+                MetricData::Gauge(g) => g
+                    .data_points()
+                    .for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new())),
                 MetricData::ExponentialHistogram(h) => {
-                    h.data_points().for_each(|p| push(attrs(p.attributes())));
+                    h.data_points()
+                        .for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new()));
                 }
             }
         }
@@ -3573,9 +3592,9 @@ pub mod metrics_probe {
         for scope in metrics.scope_metrics() {
             for m in scope.metrics() {
                 match m.data() {
-                    AggregatedMetrics::F64(d) => points(m.name(), d, &mut out),
-                    AggregatedMetrics::U64(d) => points(m.name(), d, &mut out),
-                    AggregatedMetrics::I64(d) => points(m.name(), d, &mut out),
+                    AggregatedMetrics::F64(d) => points(m.name(), m.unit(), d, &mut out),
+                    AggregatedMetrics::U64(d) => points(m.name(), m.unit(), d, &mut out),
+                    AggregatedMetrics::I64(d) => points(m.name(), m.unit(), d, &mut out),
                 }
             }
         }
@@ -3644,6 +3663,18 @@ pub mod metrics_probe {
                     let c = meter.u64_counter(name).build();
                     attr_sets.iter().for_each(|a| c.add(1, &kvs(a)));
                 }
+            }
+        }
+
+        /// Record ONE `value` on the histogram `instrument` (an `f64`
+        /// histogram; a `u64` one for `Kind::U64Histogram`, value truncated)
+        /// under `attrs` — for pins on where a representative value lands.
+        pub fn record_value(&self, instrument: &str, kind: Kind, value: f64, attrs: &[(String, String)]) {
+            let meter = self.provider.meter("followup-probe");
+            let kvs: Vec<KeyValue> = attrs.iter().map(|(k, v)| KeyValue::new(k.clone(), v.clone())).collect();
+            match kind {
+                Kind::U64Histogram => meter.u64_histogram(instrument.to_string()).build().record(value as u64, &kvs),
+                _ => meter.f64_histogram(instrument.to_string()).build().record(value, &kvs),
             }
         }
 
