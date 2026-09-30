@@ -45,7 +45,7 @@ pub(crate) mod metrics {
         use std::collections::HashMap;
         use std::sync::{Mutex, OnceLock};
 
-        use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, UpDownCounter};
+        use opentelemetry::metrics::{Counter, Histogram, Meter, ObservableGauge, UpDownCounter};
         use opentelemetry::KeyValue;
 
         fn meter() -> &'static Meter {
@@ -82,11 +82,23 @@ pub(crate) mod metrics {
             reg.entry(name).or_insert_with(|| meter().i64_up_down_counter(name).build()).add(value, &kvs(attrs));
         }
 
-        pub(crate) fn record_gauge(name: &'static str, value: u64, attrs: &[(&'static str, String)]) {
-            static REG: OnceLock<Mutex<HashMap<&'static str, Gauge<u64>>>> = OnceLock::new();
+        /// Register a label-free OBSERVABLE (asynchronous) `u64` gauge whose
+        /// value is `read()` at each collection. Idempotent per `name` (the
+        /// instrument, and so its callback, is minted once and kept alive
+        /// in a registry). The exported value is whatever `read` returns at
+        /// collection time, so there is no separate record step to race
+        /// against the state it mirrors.
+        pub(crate) fn observe_gauge(name: &'static str, read: fn() -> u64) {
+            static REG: OnceLock<Mutex<HashMap<&'static str, ObservableGauge<u64>>>> = OnceLock::new();
             let reg = REG.get_or_init(|| Mutex::new(HashMap::new()));
             let mut reg = reg.lock().unwrap_or_else(poisoned);
-            reg.entry(name).or_insert_with(|| meter().u64_gauge(name).build()).record(value, &kvs(attrs));
+            reg.entry(name).or_insert_with(|| observe_gauge_on(meter(), name, read));
+        }
+
+        /// [`observe_gauge`]'s mint step against an explicit `meter` (a unit
+        /// test's own provider, so it never depends on the process-global one).
+        pub(crate) fn observe_gauge_on(meter: &Meter, name: &'static str, read: fn() -> u64) -> ObservableGauge<u64> {
+            meter.u64_observable_gauge(name).with_callback(move |o| o.observe(read(), &[])).build()
         }
     }
 
@@ -95,7 +107,7 @@ pub(crate) mod metrics {
         pub(crate) fn add_counter(_name: &'static str, _value: u64, _attrs: &[(&'static str, String)]) {}
         pub(crate) fn record_histogram(_name: &'static str, _value: f64, _attrs: &[(&'static str, String)]) {}
         pub(crate) fn add_updown(_name: &'static str, _value: i64, _attrs: &[(&'static str, String)]) {}
-        pub(crate) fn record_gauge(_name: &'static str, _value: u64, _attrs: &[(&'static str, String)]) {}
+        pub(crate) fn observe_gauge(_name: &'static str, _read: fn() -> u64) {}
     }
 }
 
@@ -591,6 +603,11 @@ pub enum TelemetryError {
     /// ADR-0100 C.7a (review M-2): an endpoint variable carries a query
     /// string or fragment. Carries the variable's NAME — never its value.
     EndpointQuery(&'static str),
+    /// ADR-0100 follow-up (2026-09-29): an endpoint variable's scheme is not
+    /// `http`. The exporter is compiled without TLS, so an `https://`
+    /// endpoint would boot `export=ok` and then fail every send. Carries the
+    /// variable's NAME — never its value.
+    EndpointScheme(&'static str),
     /// ADR-0100 C.7a: the OTLP exporter for `signal` could not be built from
     /// the endpoint in `var`. The SDK's own error text is deliberately NOT
     /// carried: it quotes the endpoint value back.
@@ -630,6 +647,11 @@ impl std::fmt::Display for TelemetryError {
                 f,
                 "{var} carries a query string or fragment (`?`/`#`); an OTLP endpoint is a plain \
                  URL — credentials belong on the collector"
+            ),
+            TelemetryError::EndpointScheme(var) => write!(
+                f,
+                "{var} uses https (or another non-http scheme), but this build's OTLP exporter \
+                 has no TLS; use http:// to a collector on a trusted network"
             ),
             TelemetryError::Exporter { signal, var } => write!(
                 f,
@@ -2661,7 +2683,17 @@ mod otlp {
         }
 
         impl<P: LogProcessor + 'static> GraftLogProcessor<P> {
-            pub(super) fn new(inner: P) -> Self {
+            /// The provider's `Resource` is applied to `inner` HERE, before
+            /// it is wrapped: `LogProcessor::set_resource` takes `&mut
+            /// self`, but `inner` is immediately shared (`Arc`) with the
+            /// graft sink closure, so the provider's own `set_resource`
+            /// call on this wrapper could not reach it (the default is a
+            /// no-op, which shipped log exports with an empty resource —
+            /// `unknown_service` in a backend). Setting it on the sole
+            /// owner first means the direct path and the sink-buffered path
+            /// export through the SAME already-resourced processor.
+            pub(super) fn new(mut inner: P, resource: &Resource) -> Self {
+                inner.set_resource(resource);
                 let inner = std::sync::Arc::new(inner);
                 let sink = inner.clone();
                 table().set_log_sink(move |mut rec, scope| {
@@ -2860,6 +2892,12 @@ mod otlp {
         Some((format!("{base}{path}"), ENDPOINT))
     }
 
+    /// True when `url` starts with the `http://` scheme (ASCII
+    /// case-insensitive, per RFC 3986 §3.1).
+    fn is_http_scheme(url: &str) -> bool {
+        url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    }
+
     /// True when `url`'s authority carries userinfo. Conservative on
     /// purpose: ANY `@` before the first `/`, `?` or `#` after the scheme
     /// separator (or anywhere before them in a scheme-less value) refuses.
@@ -2886,15 +2924,29 @@ mod otlp {
     /// per-row transcription), so this function names no `restact`-prefixed
     /// literal itself.
     pub(super) fn meter_provider_builder() -> opentelemetry_sdk::metrics::MeterProviderBuilder {
-        use opentelemetry_sdk::metrics::{Instrument, Stream};
+        use opentelemetry_sdk::metrics::{Aggregation, Instrument, Stream};
 
         SdkMeterProvider::builder().with_view(|i: &Instrument| {
-            let allowed = facade::view_allowed_keys(i.name())?;
-            Stream::builder()
-                .with_allowed_attribute_keys(allowed.iter().copied().map(opentelemetry::Key::from))
-                .with_cardinality_limit(facade::VIEW_CARDINALITY_LIMIT)
-                .build()
-                .ok()
+            let allowed = facade::view_allowed_keys(i.name());
+            let spec = facade::histogram_spec(i.name());
+            if allowed.is_none() && spec.is_none() {
+                return None;
+            }
+            let mut stream = Stream::builder();
+            if let Some(keys) = allowed {
+                stream = stream
+                    .with_allowed_attribute_keys(keys.iter().copied().map(opentelemetry::Key::from))
+                    .with_cardinality_limit(facade::VIEW_CARDINALITY_LIMIT);
+            }
+            // Follow-up (2026-09-29): a unit and explicit boundaries on every
+            // histogram (the SDK default is fitted to milliseconds).
+            if let Some((unit, boundaries)) = spec {
+                stream = stream.with_unit(unit).with_aggregation(Aggregation::ExplicitBucketHistogram {
+                    boundaries: boundaries.to_vec(),
+                    record_min_max: true,
+                });
+            }
+            stream.build().ok()
         })
     }
 
@@ -2938,6 +2990,15 @@ mod otlp {
                 // like userinfo, naming the variable only.
                 if v.contains(['?', '#']) {
                     return Err(TelemetryError::EndpointQuery(var));
+                }
+                // Follow-up (2026-09-29): the exporter has no TLS (reqwest and
+                // `opentelemetry-otlp` are built without a TLS feature), so
+                // anything but `http://` would export nothing while the boot
+                // line said `export=ok`. Refused, naming the variable only.
+                // Judged on the TRIMMED value, exactly as `signal_endpoint` hands it
+                // to the SDK (`env_nonempty` does not trim).
+                if !is_http_scheme(v.trim()) {
+                    return Err(TelemetryError::EndpointScheme(var));
                 }
             }
 
@@ -3010,6 +3071,7 @@ mod otlp {
                     // constraint).
                     let graft_log_processor = graft::GraftLogProcessor::new(
                         BatchLogProcessor::builder(exporter).build(),
+                        &resource,
                     );
                     let provider = SdkLoggerProvider::builder()
                         .with_log_processor(graft_log_processor)
@@ -3545,6 +3607,36 @@ pub mod metrics_probe {
     pub struct Point {
         pub instrument: String,
         pub attrs: BTreeMap<String, String>,
+        /// The exported instrument unit (`""` when none).
+        pub unit: String,
+        /// Explicit bucket boundaries (histograms only; empty otherwise).
+        pub bounds: Vec<f64>,
+        /// Per-bucket counts (histograms only; `bounds.len() + 1` entries).
+        pub bucket_counts: Vec<u64>,
+        /// The exported value (`Sum` and `Gauge` points only; `None` for
+        /// histograms).
+        pub value: Option<f64>,
+    }
+
+    /// Lossy widening of the three numeric point types to `f64`, for
+    /// [`Point::value`].
+    trait AsF64: Copy {
+        fn as_f64(self) -> f64;
+    }
+    impl AsF64 for f64 {
+        fn as_f64(self) -> f64 {
+            self
+        }
+    }
+    impl AsF64 for u64 {
+        fn as_f64(self) -> f64 {
+            self as f64
+        }
+    }
+    impl AsF64 for i64 {
+        fn as_f64(self) -> f64 {
+            self as f64
+        }
     }
 
     /// The latest cumulative export, flattened.
@@ -3556,16 +3648,30 @@ pub mod metrics_probe {
             it.map(|kv| (kv.key.as_str().to_string(), kv.value.as_str().into_owned()))
                 .collect()
         }
-        fn points<T>(name: &str, data: &MetricData<T>, out: &mut Vec<Point>) {
-            let mut push = |a: BTreeMap<String, String>| {
-                out.push(Point { instrument: name.to_string(), attrs: a });
+        fn points<T: AsF64>(name: &str, unit: &str, data: &MetricData<T>, out: &mut Vec<Point>) {
+            let mut push = |a: BTreeMap<String, String>, bounds: Vec<f64>, bucket_counts: Vec<u64>, value: Option<f64>| {
+                out.push(Point {
+                    instrument: name.to_string(),
+                    attrs: a,
+                    unit: unit.to_string(),
+                    bounds,
+                    bucket_counts,
+                    value,
+                });
             };
             match data {
-                MetricData::Histogram(h) => h.data_points().for_each(|p| push(attrs(p.attributes()))),
-                MetricData::Sum(s) => s.data_points().for_each(|p| push(attrs(p.attributes()))),
-                MetricData::Gauge(g) => g.data_points().for_each(|p| push(attrs(p.attributes()))),
+                MetricData::Histogram(h) => h.data_points().for_each(|p| {
+                    push(attrs(p.attributes()), p.bounds().collect(), p.bucket_counts().collect(), None);
+                }),
+                MetricData::Sum(s) => s.data_points().for_each(|p| {
+                    push(attrs(p.attributes()), Vec::new(), Vec::new(), Some(p.value().as_f64()));
+                }),
+                MetricData::Gauge(g) => g.data_points().for_each(|p| {
+                    push(attrs(p.attributes()), Vec::new(), Vec::new(), Some(p.value().as_f64()));
+                }),
                 MetricData::ExponentialHistogram(h) => {
-                    h.data_points().for_each(|p| push(attrs(p.attributes())));
+                    h.data_points()
+                        .for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new(), None));
                 }
             }
         }
@@ -3573,9 +3679,9 @@ pub mod metrics_probe {
         for scope in metrics.scope_metrics() {
             for m in scope.metrics() {
                 match m.data() {
-                    AggregatedMetrics::F64(d) => points(m.name(), d, &mut out),
-                    AggregatedMetrics::U64(d) => points(m.name(), d, &mut out),
-                    AggregatedMetrics::I64(d) => points(m.name(), d, &mut out),
+                    AggregatedMetrics::F64(d) => points(m.name(), m.unit(), d, &mut out),
+                    AggregatedMetrics::U64(d) => points(m.name(), m.unit(), d, &mut out),
+                    AggregatedMetrics::I64(d) => points(m.name(), m.unit(), d, &mut out),
                 }
             }
         }
@@ -3645,6 +3751,26 @@ pub mod metrics_probe {
                     attr_sets.iter().for_each(|a| c.add(1, &kvs(a)));
                 }
             }
+        }
+
+        /// Record ONE `value` on the histogram `instrument` (an `f64`
+        /// histogram; a `u64` one for `Kind::U64Histogram`, value truncated)
+        /// under `attrs` — for pins on where a representative value lands.
+        pub fn record_value(&self, instrument: &str, kind: Kind, value: f64, attrs: &[(String, String)]) {
+            let meter = self.provider.meter("followup-probe");
+            let kvs: Vec<KeyValue> = attrs.iter().map(|(k, v)| KeyValue::new(k.clone(), v.clone())).collect();
+            match kind {
+                Kind::U64Histogram => meter.u64_histogram(instrument.to_string()).build().record(value as u64, &kvs),
+                _ => meter.f64_histogram(instrument.to_string()).build().record(value, &kvs),
+            }
+        }
+
+        /// A meter on this probe's own provider, for a unit test that mints
+        /// an instrument itself (never the process-global provider, which
+        /// other lib tests share).
+        #[cfg(test)]
+        pub(crate) fn meter(&self) -> opentelemetry::metrics::Meter {
+            self.provider.meter("facade-unit-test")
         }
 
         /// Flush and return every data point of the (cumulative) export.

@@ -326,3 +326,117 @@ fn c7a_pin4_control_same_endpoint_without_userinfo_exports() {
         host.stderr_text()
     );
 }
+
+// ── Follow-up (2026-09-29): a non-http scheme is refused ────────────────
+//
+// The exporter is compiled without TLS (reqwest and `opentelemetry-otlp`
+// carry no TLS feature), so an `https://` endpoint used to boot with
+// `export=ok` and then fail every send, visible only as `opentelemetry_sdk`
+// ERROR lines — silent data loss. It is now a fatal boot refusal, on the
+// generic AND every per-signal variable, naming the variable and the fix and
+// never echoing the endpoint.
+
+/// `https://` on the generic and on each per-signal variable: exit non-zero,
+/// exactly one `fatal:` line naming the variable and `https`, the host part
+/// of the endpoint never on stderr.
+#[test]
+fn followup_https_endpoint_is_refused_naming_the_fix_without_echo() {
+    let mut failures = Vec::new();
+    for var in [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    ] {
+        let ep = "https://fuhttpssentinelhost.invalid:4318";
+        let (stderr, status) = spawn_expect_exit(&[(var, ep)], REFUSAL_WAIT);
+        let Some(status) = status else {
+            failures.push(format!("{var}: the host BOOTED with an https endpoint; it must refuse. stderr:\n{stderr}"));
+            continue;
+        };
+        if status.success() {
+            failures.push(format!("{var}: exited 0; a refusal must exit non-zero"));
+        }
+        let fatals = fatal_lines(&stderr);
+        if fatals.len() != 1 {
+            failures.push(format!("{var}: expected exactly one `fatal:` line, got {fatals:?}"));
+        }
+        if !fatals.iter().any(|l| l.contains(var) && l.contains("https") && l.contains("http://")) {
+            failures.push(format!("{var}: no `fatal:` line names {var}, https and the http:// fix: {fatals:?}"));
+        }
+        if stderr.contains("fuhttpssentinelhost") {
+            failures.push(format!("{var}: the endpoint host reached stderr:\n{stderr}"));
+        }
+    }
+    assert!(failures.is_empty(), "https refusal failures:\n{}", failures.join("\n---\n"));
+}
+
+/// Control: an `http://` endpoint still boots and exports.
+#[test]
+fn followup_http_endpoint_control_boots_and_exports() {
+    let stub = OtlpStub::start();
+    let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url())]);
+    host.drive_traffic("httpctl");
+    assert!(
+        wait_for_trace_export(&stub),
+        "an http:// endpoint must boot and export; saw:\n{}\nstderr:\n{}",
+        stub.summary(),
+        host.stderr_text()
+    );
+}
+
+/// Control: no endpoint at all is unchanged — the `off` boot line, no refusal.
+#[test]
+fn followup_no_endpoint_control_boot_line_is_off() {
+    let host = HostProc::start(&[]);
+    let stderr = host.stderr_text();
+    assert!(stderr.contains("telemetry: off (no OTEL_EXPORTER_OTLP_ENDPOINT)"), "stderr:\n{stderr}");
+    assert!(fatal_lines(&stderr).is_empty(), "stderr:\n{stderr}");
+}
+
+/// F1: the scheme is judged on the TRIMMED value, exactly as the SDK sees it.
+/// A leading-space `http://` endpoint used to boot and export; it must still.
+#[test]
+fn followup_leading_space_http_endpoint_boots_and_exports() {
+    let stub = OtlpStub::start();
+    let host = HostProc::start(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &format!(" {}", stub.base_url()))]);
+    host.drive_traffic("spacehttp");
+    assert!(
+        wait_for_trace_export(&stub),
+        "a leading-space http:// endpoint must boot and export; saw:\n{}\nstderr:\n{}",
+        stub.summary(),
+        host.stderr_text()
+    );
+}
+
+/// F1 negative: a leading-space `https://` endpoint is still refused.
+#[test]
+fn followup_leading_space_https_endpoint_is_refused() {
+    let (stderr, status) =
+        spawn_expect_exit(&[("OTEL_EXPORTER_OTLP_ENDPOINT", " https://fuspacehttpssentinel.invalid:4318")], REFUSAL_WAIT);
+    let status = status.unwrap_or_else(|| panic!("the host BOOTED with a leading-space https endpoint. stderr:\n{stderr}"));
+    assert!(!status.success(), "exit must be non-zero");
+    let fatals = fatal_lines(&stderr);
+    assert!(fatals.iter().any(|l| l.contains("OTEL_EXPORTER_OTLP_ENDPOINT") && l.contains("https")), "{fatals:?}");
+    assert!(!stderr.contains("fuspacehttpssentinel"), "endpoint host echoed:\n{stderr}");
+}
+
+/// F6: a valid general endpoint must not mask a bad per-signal one. Only the
+/// METRICS variable is `https://`; the refusal names METRICS, and the path
+/// sentinel never reaches stderr.
+#[test]
+fn followup_https_metrics_endpoint_is_refused_even_with_a_valid_general_endpoint() {
+    let stub = OtlpStub::start();
+    let (stderr, status) = spawn_expect_exit(
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
+            ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "https://collector.invalid/fupathsentinel"),
+        ],
+        REFUSAL_WAIT,
+    );
+    let status = status.unwrap_or_else(|| panic!("the host BOOTED with an https metrics endpoint. stderr:\n{stderr}"));
+    assert!(!status.success(), "exit must be non-zero");
+    let fatals = fatal_lines(&stderr);
+    assert!(fatals.iter().any(|l| l.contains("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT")), "{fatals:?}");
+    assert!(!stderr.contains("fupathsentinel"), "path sentinel echoed:\n{stderr}");
+}

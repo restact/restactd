@@ -950,6 +950,47 @@ pub(crate) fn view_allowed_keys(instrument_name: &str) -> Option<&'static [&'sta
     }
 }
 
+/// ADR-0100 follow-up (2026-09-29): every host histogram's UCUM unit and
+/// explicit bucket boundaries, applied by the meter-provider view
+/// (`telemetry::otlp::meter_provider_builder`) BY INSTRUMENT NAME so the
+/// in-memory probe and the exporting provider agree. Without them the SDK's
+/// default `[0,5,10,25,…,10000]` applied: durations are recorded in SECONDS,
+/// so every request under 5 s shared one bucket and fuel (millions) fell into
+/// `+Inf`, and any percentile computed from the export was meaningless.
+/// `None` for every non-histogram name. The six histograms are exactly the
+/// `record_histogram` call sites in this file.
+#[cfg(feature = "otel")]
+pub(crate) fn histogram_spec(instrument_name: &str) -> Option<(&'static str, &'static [f64])> {
+    // OTel semconv's advice for `http.server.request.duration`, verbatim.
+    const HTTP_SECONDS: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
+    // Not semconv (no convention covers verb invocation, worker spawn or a
+    // mediated egress call): the semconv shape, extended down to 1 ms (a
+    // trivial native verb, a warm worker) and up to 60 s. 30 s is the default
+    // `RESTACT_MAX_VERB_WALL_MS` / `RESTACT_WORKER_TIMEOUT_MS` /
+    // `RESTACT_EGRESS_MAX_WALL_MS` ceiling; buckets are upper-inclusive and a
+    // call cut off at that deadline records slightly MORE than 30 s, so the
+    // 60 s bound keeps it in (30,60] rather than `+Inf`. `+Inf` therefore
+    // means a call outlived twice the default ceiling.
+    const LONG_SECONDS: &[f64] = &[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
+    // Not semconv: a store commit is a local file/memory write (tens of
+    // microseconds) or a Postgres round trip (milliseconds up to the
+    // 30 s default `RESTACT_PG_STATEMENT_TIMEOUT_MS`; the 10 s figure is the
+    // pool-ACQUIRE timeout), so the scale starts at 100 us and stops at 60 s.
+    const STORE_SECONDS: &[f64] =
+        &[0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
+    // Not semconv: wasm fuel spans a trivial verb (thousands) to the default
+    // `RESTACT_MAX_VERB_FUEL` ceiling (100 G). Decades from 1e3 to 1e11, with
+    // an extra 3x step across 1e5-1e8 where typical script verbs sit.
+    const FUEL: &[f64] = &[1e3, 1e4, 1e5, 3e5, 1e6, 3e6, 1e7, 3e7, 1e8, 1e9, 1e10, 1e11];
+    match instrument_name {
+        M_HTTP_DURATION => Some(("s", HTTP_SECONDS)),
+        M_INVOKE_DURATION | M_WORKER_SPAWN_DURATION | M_EGRESS_DURATION => Some(("s", LONG_SECONDS)),
+        M_STORE_OP_DURATION => Some(("s", STORE_SECONDS)),
+        M_INVOKE_FUEL => Some(("{fuel}", FUEL)),
+        _ => None,
+    }
+}
+
 /// `http.request.method`/`http.response.status_code` onto semconv's closed
 /// sets (reusing [`http_method`]/[`url_scheme`] above); `http.route` present
 /// only when matched.
@@ -1095,13 +1136,29 @@ pub(crate) fn topic_class(topic: &str) -> EventsTopicClass {
 }
 
 /// `restact.events.subscribers` (a gauge, D5: no label — a HOST-WIDE total,
-/// never per-topic): recorded from [`note_subscriber_connect`]'s running
-/// count, never sampled from whichever topic a publish happened to land on
-/// (review B4 — the prior mechanism recorded `fan_out`'s own topic's receiver
-/// count on every publish, which is last-write-wins across topics and never
-/// updated on subscribe/unsubscribe at all).
-fn record_events_subscribers(count: u64) {
-    crate::telemetry::metrics::record_gauge(M_EVENTS_SUBSCRIBERS, count, &[]);
+/// never per-topic). It is an OBSERVABLE (asynchronous) gauge whose callback
+/// reads [`EVENTS_SUBSCRIBER_COUNT`] at collection time, so the exported
+/// value is always the true current count. The earlier design bumped the
+/// atomic and THEN pushed the result into a synchronous last-value gauge;
+/// those two steps were not atomic together, so two workers computing n=2
+/// and n=3 could record 3 then 2 and leave the export stuck at a stale value
+/// (a peak below the real count, or a nonzero value after every subscriber
+/// closed). Reading the atomic in the callback leaves no record step to
+/// race, keeps the hot path a lock-free `fetch_add`/`fetch_sub` (a `Mutex`
+/// around count+record would also work but serializes every subscribe and
+/// unsubscribe), and needs no changes at the call sites. (Review B4: the
+/// count is host-wide across topics, never sampled from whichever topic
+/// last published.)
+fn register_events_subscribers_gauge() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        crate::telemetry::metrics::observe_gauge(M_EVENTS_SUBSCRIBERS, subscribers_now);
+    });
+}
+
+/// The gauge callback: the live count, read at collection time.
+fn subscribers_now() -> u64 {
+    EVENTS_SUBSCRIBER_COUNT.load(std::sync::atomic::Ordering::SeqCst).max(0) as u64
 }
 
 /// ADR-0100 review B4: a host-wide running total of live SSE subscribers —
@@ -1115,13 +1172,12 @@ static EVENTS_SUBSCRIBER_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic
 /// A live SSE subscription's lifetime token. Hold the returned guard for as
 /// long as the subscription's stream is alive; dropping it (including an
 /// implicit drop when the stream itself is dropped/cancelled) decrements the
-/// count and re-records the gauge.
+/// count (the observable gauge reads it at collection).
 pub(crate) struct SubscriberGuard(());
 
 impl Drop for SubscriberGuard {
     fn drop(&mut self) {
-        let n = EVENTS_SUBSCRIBER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) - 1;
-        record_events_subscribers(n.max(0) as u64);
+        EVENTS_SUBSCRIBER_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1129,8 +1185,8 @@ impl Drop for SubscriberGuard {
 /// concurrency permit is acquired, alongside it) — never for a subscribe
 /// attempt that was refused before a stream existed.
 pub(crate) fn note_subscriber_connect() -> SubscriberGuard {
-    let n = EVENTS_SUBSCRIBER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    record_events_subscribers(n.max(0) as u64);
+    register_events_subscribers_gauge();
+    EVENTS_SUBSCRIBER_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     SubscriberGuard(())
 }
 
@@ -1907,5 +1963,88 @@ mod tests {
         // guarantee is pinned in `process_exec.rs`.
         assert_eq!(InvokeOutcome::from_wire_tag("not-a-real-outcome"), None);
         assert_eq!(InvokeOutcome::from_wire_tag(""), None);
+    }
+
+    /// ADR-0100 C.9 gauge-race pin: `restact.events.subscribers` is the LIVE
+    /// running total whatever the interleaving of connects and drops across
+    /// threads. A count-then-record pair that is not atomic together can
+    /// export a stale value permanently (a peak below the true count, a
+    /// nonzero value after every guard dropped).
+    #[cfg(feature = "otel")]
+    #[test]
+    fn subscribers_gauge_is_the_true_count_under_concurrent_connect_and_drop() {
+        use crate::telemetry::metrics_probe::MetricsProbe;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        const THREADS: usize = 8;
+        const CYCLES: usize = 5000;
+        const ROUNDS: usize = 8;
+        const HELD: usize = 100;
+
+        let probe = MetricsProbe::new();
+        // The real callback (`subscribers_now`) on the probe's own provider,
+        // not the process-global one other lib tests share.
+        let _gauge = crate::telemetry::metrics::observe_gauge_on(
+            &probe.meter(),
+            M_EVENTS_SUBSCRIBERS,
+            subscribers_now,
+        );
+        let read = |what: &str| -> f64 {
+            let pts: Vec<_> = probe
+                .collect()
+                .into_iter()
+                .filter(|p| p.instrument == "restact.events.subscribers")
+                .collect();
+            assert_eq!(pts.len(), 1, "{what}: exactly one label-free series, got {pts:?}");
+            assert!(pts[0].attrs.is_empty(), "D5: no label");
+            pts[0].value.expect("gauge value")
+        };
+        
+        // Churn: many connect/drop pairs racing across threads. A stale
+        // value persists only until the next record, so each round is its
+        // own independent chance to observe one.
+        for round in 0..ROUNDS {
+            let barrier = std::sync::Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        barrier.wait();
+                        for _ in 0..CYCLES {
+                            drop(note_subscriber_connect());
+                        }
+                    });
+                }
+            });
+            assert_eq!(EVENTS_SUBSCRIBER_COUNT.load(SeqCst), 0);
+            assert_eq!(read(&format!("after churn round {round}, all closed")), 0.0);
+        }
+
+        // Hold a known count across threads.
+        let barrier = std::sync::Barrier::new(THREADS);
+        let held: Vec<Vec<SubscriberGuard>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        (0..HELD).map(|_| note_subscriber_connect()).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().expect("thread")).collect()
+        });
+        let n = (THREADS * HELD) as f64;
+        assert_eq!(read("all held"), n);
+
+        // Release them concurrently.
+        let barrier = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|s| {
+            for guards in held {
+                s.spawn(|| {
+                    barrier.wait();
+                    drop(guards);
+                });
+            }
+        });
+        assert_eq!(read("all released"), 0.0);
     }
 }

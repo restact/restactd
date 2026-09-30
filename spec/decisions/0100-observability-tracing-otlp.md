@@ -708,10 +708,10 @@ row here and a sentence saying why it is bounded.
 
 | Metric | Type | Labels | Source |
 |---|---|---|---|
-| `http.server.request.duration` | histogram (s), semconv buckets | method, route template, status code, scheme | tower layer |
+| `http.server.request.duration` | histogram (`s`), semconv buckets | method, route template, status code, scheme | tower layer |
 | `http.server.active_requests` | up-down counter | method, scheme | tower layer |
 | `restact.invoke.duration` | histogram (s) | **verb route pattern (view)**, kind, tier, outcome, caller kind | `Executor::invoke` |
-| `restact.invoke.fuel` | histogram | **verb route pattern (view)**, kind | the `Executor::invoke` root |
+| `restact.invoke.fuel` | histogram (`{fuel}`) | **verb route pattern (view)**, kind | the `Executor::invoke` root |
 | `restact.invoke.inflight` | up-down counter | tier (admitted, not currently emitted — the semaphore wrapper doesn't know the verb's tier at that layer), isolation (always emitted) | the blocking-pool semaphore (`host/src/invoke.rs:44`) |
 | `restact.worker.spawn.duration` | histogram (s) | exit class | `process_exec` |
 | `restact.store.op.duration` | histogram (s) | backend, op, outcome | the 7 `restact.store.op` span sites |
@@ -1702,6 +1702,22 @@ with its consequence stated:**
   deliberately declined (C10-dec-1 above: doing so would change default stderr output) rather than
   fixed, so the allowlist entry is correct but presently inert.
 
+- ~~**Histogram percentiles were meaningless (C.9).**~~ **CLOSED 2026-09-29 (follow-up amendment).**
+  Every host histogram was built with no unit and no boundaries, so the SDK's default
+  `[0,5,10,…,10000]` applied to values recorded in seconds (every request under 5 s in one bucket)
+  and to fuel in the millions (`+Inf`). Each histogram now carries a UCUM unit and explicit
+  boundaries through the meter-provider view.
+- ~~**An `https://` OTLP endpoint booted `export=ok` and then lost every send.**~~ **CLOSED
+  2026-09-29 (follow-up amendment).** A non-`http` endpoint scheme is now a fatal boot refusal on
+  the generic and every per-signal endpoint variable.
+- ~~**`restact.events.subscribers` could export a stale value (C.9).**~~ **CLOSED 2026-09-29
+  (follow-up amendment).** The count update and the push into a synchronous last-value gauge were
+  not atomic together, so concurrent connects/drops could leave the export below the true count or
+  nonzero after every subscriber closed. It is now an observable gauge whose callback reads the live
+  atomic count at collection time (still label-free and host-wide; D5 unchanged). The other
+  count-shaped instruments (`http.server.active_requests`, invoke in-flight) are up-down counters,
+  which are commutative and have no such race.
+
 `restact.llm.provider` is filed as its own follow-up row in [`DEFERRED.md`](../../DEFERRED.md)'s new
 "Observability (ADR-0100)" section, not merely named here.
 
@@ -1993,6 +2009,48 @@ even against an unreachable endpoint.
 > promises, and the access log escaped before its scope is widened. Read that ADR's binding
 > principle before treating any telemetry record as evidence: telemetry is never the system of
 > record.
+
+## Amendment (2026-09-29) — histogram units and buckets; a non-http OTLP endpoint is refused
+
+Two defects found after the C.9/C.10 close, both fixed in one follow-up change.
+
+1. **Every histogram now has a unit and explicit bucket boundaries.** The six histograms
+   (`http.server.request.duration`, `restact.invoke.duration`, `restact.invoke.fuel`,
+   `restact.worker.spawn.duration`, `restact.store.op.duration`, `restact.egress.duration`) were
+   built with neither, so the OpenTelemetry SDK's default boundaries `[0,5,10,25,50,75,100,250,500,
+   750,1000,2500,5000,7500,10000]` applied. Durations are recorded in seconds, so every request
+   under 5 s fell into one bucket, and fuel (millions) fell into `+Inf`; any percentile computed from
+   the export was wrong. The unit and boundaries now ride the same meter-provider view
+   (`meter_provider_builder`, by instrument name) as D5's allowlist and cardinality limit, both of
+   which are unchanged, as is every label set.
+
+   | Instrument | Unit | Boundaries |
+   |---|---|---|
+   | `http.server.request.duration` | `s` | semconv advice: 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10 |
+   | `restact.invoke.duration`, `restact.worker.spawn.duration`, `restact.egress.duration` | `s` | 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60 (semconv shape extended to 1 ms and to 60 s: buckets are upper-inclusive and a call cut off at the 30 s default wall ceiling records slightly more than 30 s, so 60 s keeps it in (30,60] rather than `+Inf`) |
+   | `restact.store.op.duration` | `s` | 0.0001 to 60 (a local write is tens of microseconds; a Postgres round trip reaches the 30 s default `RESTACT_PG_STATEMENT_TIMEOUT_MS`; the 10 s figure is the pool-acquire timeout, not a statement bound) |
+   | `restact.invoke.fuel` | `{fuel}` | 1e3 to 1e11 in decades, plus 3x steps across 1e5-1e8 (the default fuel ceiling is 100 G) |
+
+   Every non-semconv set is justified in a comment beside `histogram_spec` in
+   `host/src/telemetry/facade.rs`.
+2. **A non-`http` OTLP endpoint is a fatal boot error.** The exporter is compiled with no TLS, yet an
+   `https://` endpoint was accepted, the boot line said `export=ok`, and every send then failed,
+   visible only as `opentelemetry_sdk` ERROR lines: silent data loss. `OTEL_EXPORTER_OTLP_ENDPOINT`
+   and each per-signal `…_{TRACES,METRICS,LOGS}_ENDPOINT` whose scheme is not `http://` now refuses
+   to boot, in the same place and style as the headers, userinfo and query refusals: one `fatal:`
+   line naming the variable and the fix, never the endpoint value. With no endpoint set nothing
+   changes. Phase 1's "no TLS backend" position (D12) is otherwise untouched. The scheme is judged
+   on the trimmed value, as the SDK receives it. **BREAKING (operator-visible):** a host configured
+   with an `https://` endpoint used to boot (with dead telemetry) and now refuses to boot; point it at
+   an `http://` collector.
+3. **CLOSED: OTLP LOG exports now carry the resource (`service.name`).** `GraftLogProcessor` did not
+   forward `LogProcessor::set_resource`, so every log export had `resource.attributes: []` and a
+   backend filed host logs under `unknown_service` (traces and metrics were correct; the metrics
+   provider takes its resource through the builder and has no wrapper, so it never had the gap).
+   The resource is now applied to the batch processor in `GraftLogProcessor::new`, before the
+   processor is wrapped in the `Arc` it shares with the graft sink closure (`set_resource` needs
+   `&mut self`, unreachable afterwards), so the direct and the graft-buffered paths export with one
+   resource. Pinned by `host/tests/adr0100_followup_log_resource.rs` (one test per path).
 
 ## References
 
