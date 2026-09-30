@@ -3590,6 +3590,30 @@ pub mod metrics_probe {
         pub bounds: Vec<f64>,
         /// Per-bucket counts (histograms only; `bounds.len() + 1` entries).
         pub bucket_counts: Vec<u64>,
+        /// The exported value (`Sum` and `Gauge` points only; `None` for
+        /// histograms).
+        pub value: Option<f64>,
+    }
+
+    /// Lossy widening of the three numeric point types to `f64`, for
+    /// [`Point::value`].
+    trait AsF64: Copy {
+        fn as_f64(self) -> f64;
+    }
+    impl AsF64 for f64 {
+        fn as_f64(self) -> f64 {
+            self
+        }
+    }
+    impl AsF64 for u64 {
+        fn as_f64(self) -> f64 {
+            self as f64
+        }
+    }
+    impl AsF64 for i64 {
+        fn as_f64(self) -> f64 {
+            self as f64
+        }
     }
 
     /// The latest cumulative export, flattened.
@@ -3601,29 +3625,30 @@ pub mod metrics_probe {
             it.map(|kv| (kv.key.as_str().to_string(), kv.value.as_str().into_owned()))
                 .collect()
         }
-        fn points<T>(name: &str, unit: &str, data: &MetricData<T>, out: &mut Vec<Point>) {
-            let mut push = |a: BTreeMap<String, String>, bounds: Vec<f64>, bucket_counts: Vec<u64>| {
+        fn points<T: AsF64>(name: &str, unit: &str, data: &MetricData<T>, out: &mut Vec<Point>) {
+            let mut push = |a: BTreeMap<String, String>, bounds: Vec<f64>, bucket_counts: Vec<u64>, value: Option<f64>| {
                 out.push(Point {
                     instrument: name.to_string(),
                     attrs: a,
                     unit: unit.to_string(),
                     bounds,
                     bucket_counts,
+                    value,
                 });
             };
             match data {
                 MetricData::Histogram(h) => h.data_points().for_each(|p| {
-                    push(attrs(p.attributes()), p.bounds().collect(), p.bucket_counts().collect());
+                    push(attrs(p.attributes()), p.bounds().collect(), p.bucket_counts().collect(), None);
                 }),
-                MetricData::Sum(s) => s
-                    .data_points()
-                    .for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new())),
-                MetricData::Gauge(g) => g
-                    .data_points()
-                    .for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new())),
+                MetricData::Sum(s) => s.data_points().for_each(|p| {
+                    push(attrs(p.attributes()), Vec::new(), Vec::new(), Some(p.value().as_f64()));
+                }),
+                MetricData::Gauge(g) => g.data_points().for_each(|p| {
+                    push(attrs(p.attributes()), Vec::new(), Vec::new(), Some(p.value().as_f64()));
+                }),
                 MetricData::ExponentialHistogram(h) => {
                     h.data_points()
-                        .for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new()));
+                        .for_each(|p| push(attrs(p.attributes()), Vec::new(), Vec::new(), None));
                 }
             }
         }
@@ -3715,6 +3740,15 @@ pub mod metrics_probe {
                 Kind::U64Histogram => meter.u64_histogram(instrument.to_string()).build().record(value as u64, &kvs),
                 _ => meter.f64_histogram(instrument.to_string()).build().record(value, &kvs),
             }
+        }
+
+        /// Install this probe's provider as the process-global meter
+        /// provider, so the facade's own (global-meter) instruments export
+        /// through it. Only meaningful before the facade first mints the
+        /// instrument under test; a test binary owns that ordering.
+        #[cfg(test)]
+        pub(crate) fn install_as_global(&self) {
+            opentelemetry::global::set_meter_provider(self.provider.clone());
         }
 
         /// Flush and return every data point of the (cumulative) export.

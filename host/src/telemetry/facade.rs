@@ -1949,4 +1949,82 @@ mod tests {
         assert_eq!(InvokeOutcome::from_wire_tag("not-a-real-outcome"), None);
         assert_eq!(InvokeOutcome::from_wire_tag(""), None);
     }
+
+    /// ADR-0100 C.9 gauge-race pin: `restact.events.subscribers` is the LIVE
+    /// running total whatever the interleaving of connects and drops across
+    /// threads. A count-then-record pair that is not atomic together can
+    /// export a stale value permanently (a peak below the true count, a
+    /// nonzero value after every guard dropped).
+    #[cfg(feature = "otel")]
+    #[test]
+    fn subscribers_gauge_is_the_true_count_under_concurrent_connect_and_drop() {
+        use crate::telemetry::metrics_probe::MetricsProbe;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        const THREADS: usize = 8;
+        const CYCLES: usize = 5000;
+        const ROUNDS: usize = 8;
+        const HELD: usize = 100;
+
+        let probe = MetricsProbe::new();
+        probe.install_as_global();
+        let read = |what: &str| -> f64 {
+            let pts: Vec<_> = probe
+                .collect()
+                .into_iter()
+                .filter(|p| p.instrument == "restact.events.subscribers")
+                .collect();
+            assert_eq!(pts.len(), 1, "{what}: exactly one label-free series, got {pts:?}");
+            assert!(pts[0].attrs.is_empty(), "D5: no label");
+            pts[0].value.expect("gauge value")
+        };
+        assert_eq!(EVENTS_SUBSCRIBER_COUNT.load(SeqCst), 0, "no other test holds a subscriber");
+
+        // Churn: many connect/drop pairs racing across threads. A stale
+        // value persists only until the next record, so each round is its
+        // own independent chance to observe one.
+        for round in 0..ROUNDS {
+            let barrier = std::sync::Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        barrier.wait();
+                        for _ in 0..CYCLES {
+                            drop(note_subscriber_connect());
+                        }
+                    });
+                }
+            });
+            assert_eq!(EVENTS_SUBSCRIBER_COUNT.load(SeqCst), 0);
+            assert_eq!(read(&format!("after churn round {round}, all closed")), 0.0);
+        }
+
+        // Hold a known count across threads.
+        let barrier = std::sync::Barrier::new(THREADS);
+        let held: Vec<Vec<SubscriberGuard>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        (0..HELD).map(|_| note_subscriber_connect()).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().expect("thread")).collect()
+        });
+        let n = (THREADS * HELD) as f64;
+        assert_eq!(read("all held"), n);
+
+        // Release them concurrently.
+        let barrier = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|s| {
+            for guards in held {
+                s.spawn(|| {
+                    barrier.wait();
+                    drop(guards);
+                });
+            }
+        });
+        assert_eq!(read("all released"), 0.0);
+    }
 }
