@@ -137,7 +137,7 @@ host plus the example verbs and both scripting-tier runners; the runtime image i
 **non-root** Debian that binds `0.0.0.0:8080` and persists to a `/data` volume.
 
 ```sh
-make docker-build                    # docker build -t ghcr.io/cognitivegears/restact:dev .
+make docker-build                    # docker build -t ghcr.io/stackumi/restact:dev .
 make docker-run                      # -p 8080:8080, persisting to the `restact-data` volume
 # raw equivalents:
 docker build -t restact:dev .
@@ -152,7 +152,7 @@ curl localhost:8080/healthz          # -> ok
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
 - CI builds the image on every PR and publishes it to the private GHCR package
-  `ghcr.io/cognitivegears/restact` on pushes to `main` and on `v*` tags
+  `ghcr.io/stackumi/restact` on pushes to `main` and on `v*` tags
   ([`.github/workflows/docker.yml`](../.github/workflows/docker.yml)). The image targets
   `linux/amd64`.
 

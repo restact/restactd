@@ -27,7 +27,7 @@ is an explicit `./plugins/<name>` path, the form shipping Claude Code
 releases install — bare names via `metadata.pluginRoot` are refused):
 
 ```
-/plugin marketplace add cognitivegears/restact      # or a local path to a checkout
+/plugin marketplace add stackumi/restact      # or a local path to a checkout
 /plugin install restact-client@restact
 /plugin install restact-builder@restact
 ```
@@ -41,7 +41,7 @@ automatically):
 # or for every project (installs to ~/.agents/skills):
 ./plugins/install-skills.sh --global
 # no permanent checkout? one-liner:
-git clone --depth 1 https://github.com/cognitivegears/restact /tmp/restact \
+git clone --depth 1 https://github.com/stackumi/restact /tmp/restact \
   && /tmp/restact/plugins/install-skills.sh --plugin restact-client --project .
 ```
 
@@ -82,7 +82,7 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/verbsmit
    entirely.
 3. A no-release-yet tag, an unsupported platform, or a failed
    download/sha-verify falls back to `cargo install --git
-   https://github.com/cognitivegears/restact` (pinned to the release tag when
+   https://github.com/stackumi/restact` (pinned to the release tag when
    one exists, else plain `HEAD`) into the same cache dir. A bad sha256 is
    never `exec`'d — it always falls through to this cargo path instead, with a
    stderr warning. Every diagnostic goes to stderr; stdout is reserved for the

@@ -23,7 +23,7 @@
 #   RESTACT_FIX_DEMO / RESTACT_FIX_WC / RESTACT_FIX_NET   fixture component paths (optional)
 set -euo pipefail
 
-CLONE_URL="https://github.com/cognitivegears/rest_act"
+CLONE_URL="https://github.com/stackumi/restact"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/restact-conformance/rest_act"
 
 has_conformance() { [ -f "$1/conformance/Cargo.toml" ]; }

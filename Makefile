@@ -10,7 +10,7 @@
 # lot, after which `make run` has the demo / docs / JS / Python tiers available.
 
 # ---- Overridable variables (e.g. `make docker-run PORT=9090 TAG=v0.1.0`) -----
-IMAGE      ?= ghcr.io/cognitivegears/restact
+IMAGE      ?= ghcr.io/stackumi/restact
 TAG        ?= dev
 PORT       ?= 8080
 DATA_VOL   ?= restact-data

@@ -892,7 +892,7 @@ impl ServerHandler for VerbsmithServer {
         };
         let mut instructions = format!(
             "This server bridges a REST/ACT host (see \
-             https://github.com/cognitivegears/restact): each MCP tool is a REST/ACT \
+             https://github.com/stackumi/restact): each MCP tool is a REST/ACT \
              verb discovered from the host's /.well-known/restact manifest, invoked \
              with the caller's own authority (verbsmith holds no credentials of its \
              own — it forwards the bearer token it was given, end to end). Workflow: \
