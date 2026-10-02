@@ -1,0 +1,32 @@
+name: Install the pinned Rust toolchain
+description: >
+  Installs exactly the toolchain, components and targets named in rust-toolchain.toml
+  (whose version mise.toml owns; `make check-toolchain-pin` keeps them equal). Never
+  "newest stable" — a new Rust release is a deliberate bump, not a surprise CI break.
+  Must run after actions/checkout.
+inputs:
+  extra-target:
+    description: An additional rustup target to install for the pinned toolchain (e.g. a release matrix target).
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        EXTRA_TARGET: ${{ inputs.extra-target }}
+      run: |
+        set -eu
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+        fi
+        # No toolchain argument: rustup >= 1.28 installs what rust-toolchain.toml names,
+        # including its components and targets.
+        rustup toolchain install --profile minimal
+        if [ -n "$EXTRA_TARGET" ]; then
+          rustup target add "$EXTRA_TARGET"
+        fi
+        rustc --version
+        cargo --version

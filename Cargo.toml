@@ -16,7 +16,7 @@ edition = "2021"
 # Provisional license — conventional Rust dual-license. Confirm before any
 # public release / RFC submission (see /spec/decisions).
 license = "Apache-2.0 OR MIT"
-rust-version = "1.85"
+rust-version = "1.99"
 
 # Security-critical host: encode the invariants we already satisfy so they can't
 # silently rot (BP-H1). The host contains zero `unsafe` and zero panicking calls

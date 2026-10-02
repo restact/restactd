@@ -261,7 +261,9 @@ rmcp = { version = "3.1", default-features = false, features = [
 # Cross-process object-write locks under `RESTACT_ISOLATION=process` (ADR-0072):
 # `flock(2)` through a SAFE wrapper. `unsafe_code = "forbid"` is a workspace lint so a
 # raw `libc` call is not an option, and `std::fs::File::lock()` stabilized in Rust
-# 1.89 while the workspace floor is `rust-version = "1.85"` — so neither is available.
+# 1.89 while the workspace floor was `rust-version = "1.85"` when this was written — so neither was
+# available. The floor is now the pinned toolchain (1.99), so `File::lock` exists; moving off
+# `rustix` is a separate change and is not made here.
 # `rustix` is already in the dependency tree (wasmtime / tempfile), so this adds no new
 # vendored crate and no new supply-chain surface. Unix-only: `rustix::fs` has no
 # Windows backend, and this host's release targets are Linux + macOS (see
