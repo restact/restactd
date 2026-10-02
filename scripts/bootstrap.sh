@@ -4,6 +4,9 @@
 # Idempotent: safe to re-run. Installs the Rust toolchain + wasm targets,
 # the WebAssembly component tooling, and the RFC authoring tooling.
 set -euo pipefail
+# rustup resolves rust-toolchain.toml from the current directory: run from the repo root so
+# the pinned toolchain is what gets installed, wherever this script is invoked from.
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 

@@ -6,8 +6,8 @@
 # fails unless all three agree. To bump Rust, edit all three together.
 #
 # Why pinned, not `stable` (2026-10-01): Rust 1.99.0 deprecated `AtomicU64::fetch_update`
-# and clippy runs with `-D warnings`, so an unpinned `stable` turned every CI job red the
-# day a new release shipped. The pin makes a new Rust release a deliberate bump.
+# and clippy runs with `-D warnings`, so an unpinned `stable` turned every clippy CI job red
+# the day 1.99.0 shipped. The pin makes a new Rust release a deliberate bump.
 #
 # Node is used by two things, so a checkout without it has a red `make ci`:
 #   * `make js-test` / CI's "Playground JS tests" step — `node --test
