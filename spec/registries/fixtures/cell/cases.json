@@ -885,6 +885,26 @@
           {
             "part": "language",
             "state": "text"
+          },
+          {
+            "part": "run",
+            "state": "wired"
+          },
+          {
+            "part": "settings[0]",
+            "state": "omitted"
+          },
+          {
+            "part": "status",
+            "state": "text"
+          },
+          {
+            "part": "output[0]",
+            "state": "text"
+          },
+          {
+            "part": "output[1]",
+            "state": "text"
           }
         ],
         "texts": {
