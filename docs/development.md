@@ -5,8 +5,12 @@ How to build, run, test, and extend the project. New to the codebase? Read
 
 ## Toolchain
 
-The pinned toolchain is in [`rust-toolchain.toml`](../rust-toolchain.toml): stable Rust + the
-`wasm32-wasip2` target + `rustfmt`/`clippy`. The one-time setup:
+Rust is pinned to an exact version (currently 1.99.0). [`mise.toml`](../mise.toml) is the source
+of truth; [`rust-toolchain.toml`](../rust-toolchain.toml) mirrors it (plus the `wasm32-wasip2`
+target and `rustfmt`/`clippy`) for rustup-only callers and CI, and the workspace `rust-version`
+in `Cargo.toml` is its major.minor. `make check-toolchain-pin` fails if the three disagree.
+**To bump Rust, edit all three together** and fix what the new clippy reports. CI installs the
+pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time setup:
 
 ```sh
 ./scripts/bootstrap.sh

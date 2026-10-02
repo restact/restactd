@@ -8,14 +8,15 @@ set -euo pipefail
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
 # ---------------------------------------------------------------------------
-# Rust toolchain (pinned by rust-toolchain.toml: stable + wasm32-wasip2)
+# Rust toolchain (pinned by rust-toolchain.toml, mirroring mise.toml: exact version + wasm32-wasip2)
 # ---------------------------------------------------------------------------
 say "Rust toolchain"
 if ! command -v rustup >/dev/null 2>&1; then
   echo "rustup not found — install from https://rustup.rs and re-run." >&2
   exit 1
 fi
-rustup show active-toolchain >/dev/null 2>&1 || rustup default stable
+# No argument: installs exactly what rust-toolchain.toml names (components + targets too).
+rustup toolchain install --profile minimal
 rustup target add wasm32-wasip2
 
 cargo --version

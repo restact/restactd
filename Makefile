@@ -127,6 +127,10 @@ deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (adv
 	cargo deny --manifest-path $(PY_MANIFEST) check --config deny.toml
 	cargo deny --manifest-path $(SDK_MANIFEST) check --config deny.toml
 
+.PHONY: check-toolchain-pin
+check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Cargo.toml rust-version == its major.minor
+	./scripts/check-toolchain-pin.sh
+
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
 	@for p in wit/*.wit; do \

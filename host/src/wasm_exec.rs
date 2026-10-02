@@ -2238,7 +2238,7 @@ fn build_linker(engine: &Engine) -> Result<Linker<HostState>> {
 /// frames see a budget that already accounts for it.
 fn reserve_fuel(pool: &AtomicU64, want: u64) -> u64 {
     let mut granted = 0;
-    let _ = pool.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+    let _ = pool.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
         granted = cur.min(want);
         Some(cur - granted)
     });
@@ -2248,7 +2248,7 @@ fn reserve_fuel(pool: &AtomicU64, want: u64) -> u64 {
 /// Return `amount` fuel to the shared `pool` (saturating, so a refund can't wrap).
 fn refund_fuel(pool: &AtomicU64, amount: u64) {
     if amount > 0 {
-        let _ = pool.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let _ = pool.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             Some(cur.saturating_add(amount))
         });
     }
