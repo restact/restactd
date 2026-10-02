@@ -1,10 +1,13 @@
-# Repo-local toolchain pin (2026-09-15, the dependency-currency audit).
+# Repo-local toolchain pin (2026-09-15 dependency-currency audit; Rust added 2026-10-01).
 #
-# Node ONLY. Rust is deliberately NOT pinned here: `rust-toolchain.toml` already
-# pins the channel (`stable`) plus the `wasm32-wasip2` target and the
-# rustfmt/clippy components, and rustup honours that file for every cargo
-# invocation in this checkout. Putting rust in mise as well would give two
-# sources of truth for the same fact.
+# THIS FILE IS THE SOURCE OF TRUTH for the Rust version. `rust-toolchain.toml` mirrors it
+# for rustup-only callers (CI, contributors without mise), and `Cargo.toml`'s
+# `rust-version` is its major.minor. `make check-toolchain-pin` (in CI's lint-test job)
+# fails unless all three agree. To bump Rust, edit all three together.
+#
+# Why pinned, not `stable` (2026-10-01): Rust 1.99.0 deprecated `AtomicU64::fetch_update`
+# and clippy runs with `-D warnings`, so an unpinned `stable` turned every CI job red the
+# day a new release shipped. The pin makes a new Rust release a deliberate bump.
 #
 # Node is used by two things, so a checkout without it has a red `make ci`:
 #   * `make js-test` / CI's "Playground JS tests" step — `node --test
@@ -18,3 +21,4 @@
 # Wiring a `node-version: 24` setup-node step into ci.yml is tracked in DEFERRED.md.
 [tools]
 node = "24"
+rust = { version = "1.99.0", components = "rustfmt,clippy", targets = "wasm32-wasip2" }

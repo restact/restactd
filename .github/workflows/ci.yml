@@ -42,14 +42,13 @@ jobs:
     runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip2
-          components: clippy
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
+      - name: toolchain pin agrees across mise.toml, rust-toolchain.toml, Cargo.toml
+        run: make check-toolchain-pin
       - name: clippy (workspace, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
       # The `openbao` feature has its own lint surface (secrets_openbao.rs); the
@@ -125,9 +124,7 @@ jobs:
     runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip2
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v7
         with:
@@ -364,9 +361,7 @@ jobs:
     runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip2
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v7
         with:
@@ -417,10 +412,7 @@ jobs:
       - name: docker info (proves the dind sidecar's daemon is reachable)
         run: docker info
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip2
-          components: clippy
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
       # The `postgres` feature has its own lint surface (sqlx queries, the PG impls);
       # the default `lint-test` clippy does NOT compile it, so gate it here.
@@ -463,10 +455,7 @@ jobs:
     runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip2
-          components: clippy
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@v2
       - name: clippy (--features otel, warnings are errors)
         run: cargo clippy -p restact-host --features otel --all-targets -- -D warnings
@@ -486,7 +475,7 @@ jobs:
     runs-on: arc-restact   # self-hosted ARC on discovery (see cbyrd01/stackcraft infra/arc)
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-toolchain
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny@0.19.8
