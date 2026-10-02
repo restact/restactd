@@ -1474,10 +1474,15 @@ collection controls (Since v0.19):** `gridColumn.sortToggle`, `gridColumn.menu`,
 `dataGrid.addRow`, and `boardColumn.add` render as though absent on that nested surface. Their
 `action` entries reshape or grow the collection the embed displays — its sort, its columns,
 its rows or cards — rather than being content of it, and the embedded verb cannot omit them because
-it cannot tell that it is being embedded. The exception names these four slots and nothing else;
-an `action` anywhere else on the surface renders unchanged. (`add` in the list above already
-reached `boardColumn.add`; this sentence settles that it applies although that field's entries
-are `action` nodes.) `readonly` is **presentational only and never an authorization control**:
+it cannot tell that it is being embedded. The exception names these four slots and `cell.settings` (below), and
+nothing else; an `action` anywhere else on the surface renders unchanged. (`add` in the list above
+already reached `boardColumn.add`; this sentence settles that it applies although that field's
+entries are `action` nodes.) **`cell.settings` (Since v0.20, amended 2026-10-02) is the fifth
+control the exception names:** a `cell` rendered on a `chrome: "readonly"` surface renders its
+`settings` entries as though absent, for the same reason the four collection controls do — they
+change how the cell behaves rather than being content of it, and the embedded verb cannot omit
+them because it cannot tell that it is being embedded. `cell.run` is **not** affected: an invoking
+`action` is content and renders unchanged. `readonly` is **presentational only and never an authorization control**:
 the server's policy governs every write regardless
 (advisory-validation rule) — an embed with full chrome shown to a reader who lacks write rights is
 exactly as safe as one with `readonly`, which merely stops showing affordances a dashboard does
@@ -1493,12 +1498,13 @@ One cost is not cosmetic: an author who upgrades an existing `chrome: "none"` em
 ignores the unrecognized value — an author targeting mixed-version clients keeps `none`, because
 `readonly` is not a superset there.
 
+The `cell.settings` addition (v0.20 amendment, 2026-10-02) is likewise a client obligation only.
 The v0.19 collection-control exception is a client obligation only: a v0.16–v0.18 client that
 renders `gridColumn.menu` (and, on its reading of the facet list, `boardColumn.add`) on a
 read-only surface stays a conforming client of its own version, and nothing on the wire differs.
 
 Since: v0.7 (`move`, `remove`: v0.7 amendment, 2026-07-24; `chrome`: v0.10 amendment,
-2026-08-04; `chrome: "readonly"`: v0.16; the read-only collection-control exception: v0.19). Status: provisional.
+2026-08-04; `chrome: "readonly"`: v0.16; the read-only collection-control exception: v0.19; `cell.settings` named in it: v0.20 amendment, 2026-10-02). Status: provisional.
 
 ### `toolbar`
 
@@ -1716,9 +1722,9 @@ client never runs anything. A run belongs to the server: it is invoked through `
 | `language` | string | no | A small text label on the source (presence rule), as `code.language`. It MUST never reach a class name or attribute (text rule). It isn't rendered when the source isn't. |
 | `edit` | edit facet | no | **Authoring material.** Per the **`edit` facet contract**, governing the source; `kind` is expected to be `"multiline"`. If `edit.value` is absent, the editor is seeded from `source`. When neither is present the facet is **ignored** (read-only), because a blur on an unseeded editor would commit an empty value over the stored code. It isn't wired when the source isn't rendered. |
 | `run` | `action` node | no | The control that runs the cell: one `action` node, under the `action` contract unchanged. That covers the route rule before wiring, `input`, `confirm`, `emphasis`, `tone` and the notification rule, including the re-render on success that brings the new `output`. A value that is not an object whose `type` is exactly `"action"` is **ignored**, and so is an `action` its own contract renders inert (a route failing the route rule, a missing or empty `label`): no run control renders (typed-entry rule, single-node slots). Nullish → no run control. |
-| `settings` | `action`[] | no | **Authoring material.** Controls that change how the cell behaves rather than running it (for example, switching between showing the last saved run and evaluating on every view). Each entry follows the `action` contract, rendered in order; typed-entry rule (`action` only). A nullish entry renders nothing, and a non-array is `[]` (malformed-input rule). |
+| `settings` | `action`[] | no | **Authoring material.** Controls that change how the cell behaves rather than running it (for example, switching between showing the last saved run and evaluating on every view). Each entry follows the `action` contract, rendered in order; typed-entry rule (`action` only). A nullish entry renders nothing, and a non-array is `[]` (malformed-input rule). **On a `chrome: "readonly"` surface (a `viewEmbed` with that chrome, or a `cell`'s own `output`) the entries render as though absent** (v0.20 amendment, 2026-10-02); `run` is unaffected. |
 | `status` | `{label, tone?}` | no | The state of the cell's last run, as the server states it (for example "not yet run" or "edited since last run"). `label` and `tone` follow the `badge` node's `label` and `tone` rows, by reference: `label` as text; `tone` a strict whitelist and presentational only. Absent or not an object → no status. The client never derives a status. |
-| `output` | node[] | no | What the last run produced, rendered in order (node-position rule); non-array → `[]` (malformed-input rule). **It is a read-only surface:** a client MUST NOT wire any facet the **Facet contracts** section defines, under whatever field name, on any node at any depth within `output`. Each such node renders as if its facets were absent. Everything else renders as on a `chrome: "readonly"` surface: invoking nodes and navigation render unchanged, and the collection controls (`gridColumn.sortToggle`, `gridColumn.menu`, `dataGrid.addRow`, `boardColumn.add`, Since v0.19) render as though absent. The suppression stops at a nested surface: a `viewEmbed` within `output` renders its fetched document under that document's own rules. |
+| `output` | node[] | no | What the last run produced, rendered in order (node-position rule); non-array → `[]` (malformed-input rule). **It is a read-only surface:** a client MUST NOT wire any facet the **Facet contracts** section defines, under whatever field name, on any node at any depth within `output`. Each such node renders as if its facets were absent. Everything else renders as on a `chrome: "readonly"` surface: invoking nodes and navigation render unchanged, and the collection controls (`gridColumn.sortToggle`, `gridColumn.menu`, `dataGrid.addRow`, `boardColumn.add`, Since v0.19, and `cell.settings` of a `cell` nested in `output`) render as though absent. The suppression stops at a nested surface: a `viewEmbed` within `output` renders its fetched document under that document's own rules. |
 | `label` | string | no | The cell's name, as text. A client uses it as the cell's accessible name (the `toolbar.label` posture) and MAY display it. |
 | `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**: the cell moves and is removed as one block. |
 
