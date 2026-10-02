@@ -704,7 +704,7 @@ docker run -d -p 8080:8080 \
   -e RESTACT_ISOLATION=process \
   -e RESTACT_QUOTA_FUEL=1000000000 -e RESTACT_QUOTA_CALLS=10000 -e RESTACT_QUOTA_WINDOW_SECS=86400 \
   -v restact-data:/data \
-  ghcr.io/cognitivegears/restact:latest
+  ghcr.io/stackumi/restact:latest
 ```
 
 > A **bind-mounted** data dir (`-v ./data:/data`) must be writable by the image's non-root user

@@ -2,7 +2,7 @@
 
 > Every REST/ACT verb is an MCP tool — and an agent that's missing a tool can forge one.
 
-**verbsmith** is the MCP bridge for [REST/ACT](https://github.com/cognitivegears/restact) hosts,
+**verbsmith** is the MCP bridge for [REST/ACT](https://github.com/stackumi/restact) hosts,
 plus the demo that motivates it: an agent that, mid-task, notices the tool it needs doesn't
 exist, **writes it as a verb, deploys it, and uses it** — capability-confined, metered, and
 policy-gated the whole way by the host.
@@ -237,5 +237,5 @@ behavior. Record non-obvious design decisions the way the parent repos do.
 ## License
 
 Provisionally `Apache-2.0 OR MIT` (to be confirmed before public release) — matching
-[restact](https://github.com/cognitivegears/restact) and
+[restact](https://github.com/stackumi/restact) and
 [sigilverse](https://github.com/cognitivegears/sigilverse).

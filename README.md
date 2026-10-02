@@ -100,7 +100,7 @@ decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0054).
 `restact-client` (drive any live REST/ACT server: discovery, auth, publishing verbs — and on Claude
 Code, a bundled MCP server with live `mcp__restact__*` tools) and `restact-builder` (embed the
 host, build verb-based apps, validate conformance) — installable in Claude Code (`/plugin
-marketplace add cognitivegears/restact`), Codex CLI, and Cursor ([`plugins/README.md`](plugins/README.md)).
+marketplace add stackumi/restact`), Codex CLI, and Cursor ([`plugins/README.md`](plugins/README.md)).
 See **[`DEMO.md`](DEMO.md)** for a live, human-runnable walkthrough: seed a real book library,
 install `restact-client`, and watch an agent forge a new verb over MCP to answer a question no
 existing tool can.
