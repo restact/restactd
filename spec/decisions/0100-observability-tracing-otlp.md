@@ -2106,14 +2106,15 @@ an easy change, and it reverses only the refusal added by the 2026-09-29 amendme
      system bundle otherwise.
    - **`https://` with an empty store is a distinct boot refusal (N3)**, `TelemetryError::TrustStore`,
      naming the system trust store, `ca-certificates` and `SSL_CERT_FILE`, not the URL.
+     A malformed `https://` endpoint URL is a plain exporter failure
+     (`TelemetryError::Exporter`), never the trust-store refusal: only an HTTP-client build
+     failure on an `https://` endpoint blames the trust store.
    - **BREAKING: the client-TLS variables are refused at boot (N2):** any non-empty
      `OTEL_EXPORTER_OTLP_{,TRACES_,METRICS_,LOGS_}CERTIFICATE`, `…CLIENT_CERTIFICATE` or `…CLIENT_KEY`
      with an exporter being built is a `fatal:` naming the variable (never its value) and pointing
      at `SSL_CERT_FILE`/`SSL_CERT_DIR`, next to the `…HEADERS` refusal. They were previously ignored
      silently, so an existing deployment that set one now fails to start (remove it, or move to
-   `SSL_CERT_FILE`/`SSL_CERT_DIR`). A malformed `https://` endpoint URL is a plain exporter
-   failure (`TelemetryError::Exporter`), never the trust-store refusal: only an HTTP-client
-   build failure on an `https://` endpoint blames the trust store.
+   `SSL_CERT_FILE`/`SSL_CERT_DIR`).
    - `SSL_CERT_FILE`/`SSL_CERT_DIR` replace the system store; a certificate failure logs as
      `network error` (docs, N1/N8).
 6. `docs/configuration.md` and the builder plugin's config cheatsheet are updated to match.

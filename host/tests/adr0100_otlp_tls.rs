@@ -261,6 +261,13 @@ fn malformed_https_endpoint_is_not_blamed_on_the_trust_store() {
             Some(st) if st.success() => continue,
             Some(_) => {}
         }
+        // Positive pin: the refusal must be the plain Exporter text, not merely
+        // "not the trust store" (an `EndpointScheme` mapping also avoids the blame).
+        if !fatals.contains("could not build the OTLP") || fatals.contains("must be an http://") {
+            failures.push(format!(
+                "{bad:?}: fatal is not the Exporter refusal (`could not build the OTLP ... exporter from ...`):\n{fatals}"
+            ));
+        }
         for blame in ["trust store", "ca-certificates", "SSL_CERT_FILE"] {
             if fatals.contains(blame) {
                 failures.push(format!(

@@ -150,10 +150,10 @@ impl Config {
                 })?;
                 if !is_loopback(&addr) && get(ALLOW_NONLOOPBACK_VAR).is_none() {
                     anyhow::bail!(
-                        "VERBSMITH_LISTEN '{raw}' is off loopback: the bridge forwards \
-                         callers' bearers and has no authentication of its own, so set \
-                         {ALLOW_NONLOOPBACK_VAR} (any value) to acknowledge serving \
-                         beyond this machine"
+                        "VERBSMITH_LISTEN '{raw}' is off loopback: the bridge has no \
+                         authentication of its own, so VERBSMITH_BEARER becomes the identity \
+                         of anyone who can reach the port; set {ALLOW_NONLOOPBACK_VAR} \
+                         (any value) to acknowledge serving beyond this machine"
                     );
                 }
                 Some(addr)

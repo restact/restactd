@@ -4,8 +4,9 @@
 //! endpoint itself, so stdout is free, but diagnostics stay on stderr regardless for
 //! one consistent operational story across both transports.
 //!
-//! Logging: the bridge installs no log subscriber; if one is added, cap dependency
-//! targets at INFO — `tests/debug_log_leak.rs` guards it.
+//! Logging: the bridge installs no log subscriber; if one is added it must write to
+//! stderr (never stdout, which is the MCP wire on stdio) and cap dependency targets at
+//! INFO — `tests/debug_log_leak.rs` guards both.
 
 mod bridge;
 mod config;
