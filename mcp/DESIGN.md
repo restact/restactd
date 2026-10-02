@@ -687,7 +687,8 @@ host B: 201 Created                                   -- lands on host B, NOT th
 - **DNS rebinding / non-loopback binding is the operator's responsibility beyond the default.**
   `StreamableHttpServerConfig::default()`'s `allowed_hosts` already restricts to
   `localhost`/`127.0.0.1`/`::1`; binding `VERBSMITH_LISTEN` to a non-loopback address is supported
-  but the security note above applies — no additional bridge-side hardening (e.g. an explicit
+  only with the `VERBSMITH_ALLOW_NONLOOPBACK` acknowledgement (boot refuses without it and warns
+  once on stderr with it), and the security note above applies — no additional bridge-side hardening (e.g. an explicit
   `allowed_hosts` override surfaced through config) shipped with this milestone.
 
 ## M5 — cold-start agent affordances (landed)

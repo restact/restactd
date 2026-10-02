@@ -3,6 +3,10 @@
 //! stderr instead (see `main` below) — on Streamable HTTP the wire is the `/mcp` HTTP
 //! endpoint itself, so stdout is free, but diagnostics stay on stderr regardless for
 //! one consistent operational story across both transports.
+//!
+//! Logging: the bridge installs no log subscriber; if one is added it must write to
+//! stderr (never stdout, which is the MCP wire on stdio) and cap dependency targets at
+//! INFO — `tests/debug_log_leak.rs` guards both.
 
 mod bridge;
 mod config;
@@ -118,6 +122,13 @@ async fn main() -> anyhow::Result<()> {
             running.waiting().await.context("serving MCP session")?;
         }
         Some(addr) => {
+            if !config::is_loopback(&addr) {
+                eprintln!(
+                    "warning: serving MCP off loopback ({addr}) because {} is set; \
+                     the bridge has no authentication of its own",
+                    config::ALLOW_NONLOOPBACK_VAR
+                );
+            }
             eprintln!("verbsmith: serving MCP over Streamable HTTP at http://{addr}/mcp");
             transport::serve(
                 addr,

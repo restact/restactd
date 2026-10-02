@@ -2974,10 +2974,24 @@ mod otlp {
         Ok(builder.with_http_client(client))
     }
 
-    /// The build-failure error for `endpoint`'s scheme: an `https://` failure
-    /// is a trust-store problem, an `http://` one a plain exporter failure.
-    fn exporter_error(endpoint: &str, signal: &'static str, var: &'static str) -> TelemetryError {
-        if is_https(endpoint) {
+    /// The build-failure error for `endpoint`'s scheme and the SDK's failure
+    /// kind. An `InvalidConfiguration` (a malformed endpoint URL, a bad header)
+    /// is a plain exporter failure whatever the scheme: blaming the trust
+    /// store for a typo'd `https://` URL would send the operator the wrong
+    /// way. Only an `https://` `InternalFailure` (the HTTP client could not be
+    /// built, i.e. the system trust store is unusable) is a trust-store error.
+    fn exporter_error(
+        endpoint: &str,
+        err: &opentelemetry_otlp::ExporterBuildError,
+        signal: &'static str,
+        var: &'static str,
+    ) -> TelemetryError {
+        if is_https(endpoint)
+            && !matches!(
+                err,
+                opentelemetry_otlp::ExporterBuildError::InvalidConfiguration(_)
+            )
+        {
             TelemetryError::TrustStore { signal, var }
         } else {
             TelemetryError::Exporter { signal, var }
@@ -3130,7 +3144,7 @@ mod otlp {
                     let exporter = with_scheme_client(builder, &endpoint)
                         .map_err(|()| TelemetryError::Exporter { signal: "traces", var })?
                         .build()
-                        .map_err(|_| exporter_error(&endpoint, "traces", var))?;
+                        .map_err(|e| exporter_error(&endpoint, &e, "traces", var))?;
                     // ADR-0100 C.8 (D8): the local ratio sampler, wrapped by
                     // R2's graft processor (buffers a pending root's spans
                     // until its parent/link decision is known, then rewrites
@@ -3158,7 +3172,7 @@ mod otlp {
                     let exporter = with_scheme_client(builder, &endpoint)
                         .map_err(|()| TelemetryError::Exporter { signal: "metrics", var })?
                         .build()
-                        .map_err(|_| exporter_error(&endpoint, "metrics", var))?;
+                        .map_err(|e| exporter_error(&endpoint, &e, "metrics", var))?;
                     let provider = meter_provider_builder()
                         .with_periodic_exporter(exporter)
                         .with_resource(resource.clone())
@@ -3182,7 +3196,7 @@ mod otlp {
                     let exporter = with_scheme_client(builder, &endpoint)
                         .map_err(|()| TelemetryError::Exporter { signal: "logs", var })?
                         .build()
-                        .map_err(|_| exporter_error(&endpoint, "logs", var))?;
+                        .map_err(|e| exporter_error(&endpoint, &e, "logs", var))?;
                     // ADR-0100 C.8 (C.8a Q3): the log signal is regrafted
                     // the SAME way — a pending root's log records are
                     // buffered alongside its spans and restamped at flush

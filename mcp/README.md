@@ -150,7 +150,11 @@ one-time local setup cost, not a per-push one.
   `host:port` (e.g. `127.0.0.1:8080`) to instead serve MCP's Streamable HTTP transport at
   `http://<host:port>/mcp`. An invalid socket address is a startup error. Binding a
   non-loopback address makes any configured `VERBSMITH_BEARER`/`VERBSMITH_BEARER_<NAME>` the
-  default identity for anyone who can reach the port — see DESIGN.md's M4 security note.
+  default identity for anyone who can reach the port — see DESIGN.md's M4 security note — so
+  it **refuses to start** unless `VERBSMITH_ALLOW_NONLOOPBACK` is set (any value). With the
+  acknowledgement the bridge boots and prints one `warning:` line on stderr. Loopback means a
+  parsed IP in 127.0.0.0/8 or `::1`; `::ffff:127.0.0.1` is not loopback and needs the
+  acknowledgement; hostnames are rejected (no resolver).
 
 **Host(s)**
 

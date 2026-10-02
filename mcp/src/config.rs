@@ -57,6 +57,16 @@ pub struct Config {
     pub multi_host: bool,
 }
 
+/// Loopback means a parsed IP in 127.0.0.0/8 or `::1`. An IPv4-mapped IPv6 address
+/// (`::ffff:127.0.0.1`) is deliberately NOT loopback (one segment-exact rule; write
+/// `127.0.0.1` or `[::1]`).
+pub fn is_loopback(addr: &std::net::SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
+/// The `VERBSMITH_LISTEN` acknowledgement variable (a presence flag).
+pub const ALLOW_NONLOOPBACK_VAR: &str = "VERBSMITH_ALLOW_NONLOOPBACK";
+
 const DEFAULT_HOST_URL: &str = "http://127.0.0.1:8080";
 
 /// `VERBSMITH_HOSTS` host names must match this alphabet/length (hand-rolled rather
@@ -138,6 +148,14 @@ impl Config {
                         "VERBSMITH_LISTEN must be a host:port socket address, got '{raw}'"
                     )
                 })?;
+                if !is_loopback(&addr) && get(ALLOW_NONLOOPBACK_VAR).is_none() {
+                    anyhow::bail!(
+                        "VERBSMITH_LISTEN '{raw}' is off loopback: the bridge has no \
+                         authentication of its own, so VERBSMITH_BEARER becomes the identity \
+                         of anyone who can reach the port; set {ALLOW_NONLOOPBACK_VAR} \
+                         (any value) to acknowledge serving beyond this machine"
+                    );
+                }
                 Some(addr)
             }
         };
@@ -505,6 +523,96 @@ mod tests {
         let err =
             Config::from_vars(&vars(&[("VERBSMITH_LISTEN", "not-a-socket-addr")])).unwrap_err();
         assert!(err.to_string().contains("VERBSMITH_LISTEN"));
+    }
+
+    // --- Network-mode lock: VERBSMITH_LISTEN off loopback needs an acknowledgement ----
+    //
+    // Hardening item 1 (Chris, 2026-09-23). Loopback = 127.0.0.0/8 and ::1, decided by
+    // PARSING the address (never a "localhost" string match). Everything else refuses
+    // unless `VERBSMITH_ALLOW_NONLOOPBACK` is set (a presence flag, like stackumi's
+    // `STACKUMI_ALLOW_NONLOOPBACK`). The `warning:` line on boot is pinned at process
+    // level in `mcp/tests/listen_guard.rs`.
+
+    const ACK: &str = "VERBSMITH_ALLOW_NONLOOPBACK";
+
+    fn listen_result(addr: &str, ack: bool) -> anyhow::Result<Option<std::net::SocketAddr>> {
+        let mut pairs = vec![("VERBSMITH_LISTEN".to_string(), addr.to_string())];
+        if ack {
+            pairs.push((ACK.to_string(), "1".to_string()));
+        }
+        Config::from_vars(&vars_owned(pairs)).map(|c| c.listen)
+    }
+
+    #[test]
+    fn listen_non_loopback_refuses_without_the_acknowledgement() {
+        for addr in [
+            "0.0.0.0:9310",
+            "192.168.1.20:9310",
+            "10.0.0.5:9310",
+            "[::]:9310",
+            "[2001:db8::1]:9310",
+            // IPv4-mapped IPv6 is NOT treated as loopback, even when it maps 127.0.0.1:
+            // `Ipv6Addr::is_loopback` is false for it and a segment-exact definition
+            // keeps one rule. Operators who mean loopback write 127.0.0.1 or [::1].
+            "[::ffff:127.0.0.1]:9310",
+        ] {
+            let err = listen_result(addr, false)
+                .expect_err(&format!("{addr} is off loopback and must be refused"));
+            let msg = err.to_string();
+            assert!(msg.contains("VERBSMITH_LISTEN"), "{addr}: {msg}");
+            assert!(
+                msg.contains(ACK),
+                "{addr}: refusal must name the ack var: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn listen_non_loopback_with_the_acknowledgement_boots() {
+        for addr in [
+            "0.0.0.0:9310",
+            "192.168.1.20:9310",
+            "[::]:9310",
+            "[::ffff:127.0.0.1]:9310",
+        ] {
+            let got = listen_result(addr, true).unwrap();
+            assert_eq!(got, Some(addr.parse().unwrap()), "{addr}");
+        }
+    }
+
+    #[test]
+    fn listen_loopback_never_needs_the_acknowledgement() {
+        for addr in [
+            "127.0.0.1:9310",
+            // The whole 127.0.0.0/8 block is loopback, not just .1.
+            "127.0.0.2:9310",
+            "127.255.255.254:9310",
+            "[::1]:9310",
+        ] {
+            let got = listen_result(addr, false).unwrap();
+            assert_eq!(got, Some(addr.parse().unwrap()), "{addr}");
+        }
+    }
+
+    #[test]
+    fn listen_hostname_is_refused_even_with_the_acknowledgement() {
+        // A hostname cannot be proven loopback without resolving it, and resolution is
+        // attacker-influenceable config-time state. The address must be a literal IP
+        // socket address; `localhost` is not special-cased. (Already true via the
+        // SocketAddr parse — pinned so a "friendlier" resolver never relaxes it.)
+        for ack in [false, true] {
+            let err = listen_result("localhost:9310", ack).unwrap_err();
+            assert!(err.to_string().contains("VERBSMITH_LISTEN"));
+        }
+    }
+
+    #[test]
+    fn listen_ack_is_not_needed_when_listen_is_unset_or_blank() {
+        assert_eq!(
+            Config::from_vars(&vars(&[(ACK, "1")])).unwrap().listen,
+            None
+        );
+        assert_eq!(listen_result("   ", false).unwrap(), None);
     }
 
     // --- M5: VERBSMITH_OPENAPI / VERBSMITH_OPENAPI_<NAME> ----------------------------

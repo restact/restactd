@@ -156,7 +156,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 # TLS is enabled here instead: reqwest `rustls-no-provider` (rustls, hyper-rustls,
 # the system-store platform verifier) plus a `rustls` on the SAME `ring`
 # provider ureq already links. reqwest panics at client build when no process
-# provider is installed, so `telemetry::install_tls_provider` installs ring
+# provider is installed, so `telemetry::otlp::install_tls_provider` installs ring
 # before any exporter is built. Cargo unifies these features onto the
 # `reqwest` opentelemetry-otlp already depends on (0.13); one rustls in the
 # tree, no aws-lc, no OpenSSL (`adr0100_c7a_supply_chain.rs` pin 9). There is
