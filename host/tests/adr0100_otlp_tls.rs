@@ -227,3 +227,140 @@ fn empty_otlp_certificate_variable_does_not_refuse() {
     host.drive_traffic("emptycert");
     assert!(stub.wait_for(EXPORT_WAIT, |r| has_span_named(r, "http.server")), "{}", stub.summary());
 }
+
+// ---------------------------------------------------------------------------
+// D-889 residuals R1-R3 (restact PR #161 re-review), hardening wave 2026-10.
+// ---------------------------------------------------------------------------
+
+/// R1: the trust-store fatal is for an EMPTY STORE only. A malformed `https://`
+/// URL fails the exporter build for a different reason, and telling the
+/// operator to "install ca-certificates" for a typo'd URL is confidently
+/// wrong. The system store is left intact here (default `SSL_CERT_*`), so any
+/// build failure is the URL's. Whatever the refusal says, it must NOT blame the
+/// trust store and it must still refuse (never boot with a dead exporter).
+#[test]
+fn malformed_https_endpoint_is_not_blamed_on_the_trust_store() {
+    let mut failures = Vec::new();
+    // Each is `https://` followed by something no HTTP client can parse as an
+    // authority. (The refusal gates earlier in boot -- userinfo, `?`/`#`, scheme
+    // -- do not catch these; they reach the exporter build.)
+    for bad in [
+        "https://exa mple.com",
+        "https://[::1",
+        "https://:notaport",
+        "https://",
+    ] {
+        let (stderr, status) =
+            spawn_expect_exit(&[("OTEL_EXPORTER_OTLP_ENDPOINT", bad)], REFUSAL_WAIT);
+        let fatals = fatal_lines(&stderr).join("\n");
+        match status {
+            // A value the builder accepts lazily (it only fails at send time) is
+            // out of R1's scope; the case is skipped, but at least one must bite
+            // (asserted below) so the test is never wholly vacuous.
+            None => continue,
+            Some(st) if st.success() => continue,
+            Some(_) => {}
+        }
+        for blame in ["trust store", "ca-certificates", "SSL_CERT_FILE"] {
+            if fatals.contains(blame) {
+                failures.push(format!(
+                    "{bad:?}: fatal blames the trust store ({blame:?}):\n{fatals}"
+                ));
+            }
+        }
+        failures.push(String::new()); // marks "this case refused" -- see the filter below
+    }
+    let refused = failures.iter().filter(|f| f.is_empty()).count();
+    let blamed: Vec<_> = failures.into_iter().filter(|f| !f.is_empty()).collect();
+    assert!(blamed.is_empty(), "{}", blamed.join("\n---\n"));
+    assert!(
+        refused > 0,
+        "no malformed https:// value was refused at boot -- the exporter build accepts them all lazily, \
+         so R1's premise cannot be exercised; pick values that fail the build"
+    );
+}
+
+/// R2: the plaintext (`http://`) signal's own client carries `EXPORT_TIMEOUT`
+/// (10 s). A collector that accepts the connection and never answers must be
+/// cut off by that timeout. Dropping `.timeout(EXPORT_TIMEOUT)` from
+/// `with_scheme_client` leaves reqwest's blocking default (30 s), so the
+/// connection would still be open at the 25 s deadline below.
+#[test]
+fn http_client_gives_up_on_a_black_hole_collector_within_the_export_timeout() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint = format!("http://127.0.0.1:{port}/v1/traces");
+    let host = HostProc::start(&[
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint.as_str()),
+        // Flush spans promptly so the first export lands early in the window.
+        ("OTEL_BSP_SCHEDULE_DELAY", "200"),
+    ]);
+    let (waiter_tx, waiter_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let accepted = Instant::now();
+        conn.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let deadline = accepted + Duration::from_secs(25);
+        loop {
+            match conn.read(&mut buf) {
+                Ok(0) => {
+                    let _ = waiter_tx.send(Some(accepted.elapsed()));
+                    return;
+                }
+                Ok(_) => {} // the request itself; never answer it
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => {
+                    let _ = waiter_tx.send(Some(accepted.elapsed()));
+                    return;
+                }
+            }
+            if Instant::now() > deadline {
+                let _ = waiter_tx.send(None);
+                return;
+            }
+        }
+    });
+    host.drive_traffic("blackhole");
+    let closed_after = waiter_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the black-hole collector never saw an export connection")
+        .unwrap_or_else(|| {
+            panic!(
+                "the exporter held a connection to an unresponsive collector for 25 s -- \
+                 the http:// client has no 10 s timeout; stderr:\n{}",
+                host.stderr_text()
+            )
+        });
+    assert!(
+        closed_after >= Duration::from_secs(5) && closed_after <= Duration::from_secs(20),
+        "the client must give up near EXPORT_TIMEOUT (10 s), gave up after {closed_after:?}"
+    );
+}
+
+/// R3: control for N2's refusal. The certificate variables are refused only
+/// where an exporter is being built; with NO endpoint configured the host
+/// never builds one, so a stray certificate variable (inherited from a shared
+/// environment) must not stop the host booting.
+#[test]
+fn certificate_variables_do_not_refuse_when_no_exporter_is_built() {
+    for var in [
+        "OTEL_EXPORTER_OTLP_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE",
+        "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+        "OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE",
+    ] {
+        // `HostProc::start` panics if the host does not come up.
+        let host = HostProc::start(&[(var, "/nonexistent/NOEXPORTER.pem")]);
+        assert_eq!(host.get("/healthz"), 200, "{var}: host must boot and serve");
+    }
+}
