@@ -18,13 +18,17 @@ runs:
       run: |
         set -eu
         if ! command -v rustup >/dev/null 2>&1; then
-          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.cargo/bin:$PATH"
         fi
         # No toolchain argument: rustup >= 1.28 installs what rust-toolchain.toml names,
         # including its components and targets.
-        rustup toolchain install --profile minimal
+        rustup toolchain install --profile minimal --no-self-update
+        # Make the pin the DEFAULT too, so a step that runs cargo outside the checkout
+        # (e.g. scripts/check-bindings.sh's throwaway tree) gets the same toolchain instead
+        # of the image's own stable, and the fresh-rustup path above has a default at all.
+        rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
         if [ -n "$EXTRA_TARGET" ]; then
           rustup target add "$EXTRA_TARGET"
         fi

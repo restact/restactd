@@ -4,7 +4,7 @@
 name = "verbsmith"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.99"  # = the workspace pin; see mise.toml
 license = "Apache-2.0 OR MIT"
 publish = false
 description = "MCP bridge for REST/ACT hosts: verbs as tools, objects as resources, and a self-extending-toolset demo"

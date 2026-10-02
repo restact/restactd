@@ -144,7 +144,7 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 	./scripts/check-bindings.sh
 
 .PHONY: ci
-ci: clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny plugins-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: check-toolchain-pin clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny plugins-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke

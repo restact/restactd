@@ -33,10 +33,10 @@ one.
   workspace `rust-version` in `Cargo.toml` is its major.minor (the code is promised only on that
   version and newer). `make check-toolchain-pin` (CI's lint-test job) fails on any disagreement.
   **Bumping Rust = edit all three together**, fix whatever the new clippy reports, and re-run
-  `make clippy clippy-otel` plus the postgres clippy leg. CI installs the pin through
+  `make clippy clippy-otel` plus the postgres and openbao clippy legs. CI installs the pin through
   `.github/actions/rust-toolchain` (reads `rust-toolchain.toml`); never reintroduce
   `dtolnay/rust-toolchain@stable` — Rust 1.99.0 deprecated `AtomicU64::fetch_update` and turned
-  every unpinned `-D warnings` clippy run red on release day (2026-09-28).
+  every unpinned `-D warnings` clippy run red the day it shipped (2026-10-01).
 - **The host binds `127.0.0.1:8080`.** Only one instance at a time; restart by killing whatever is
   *listening on that port* — `lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill` — **never**
   `pkill -f target/debug/restact-host`: that regex matches by binary path, not port, so it kills
