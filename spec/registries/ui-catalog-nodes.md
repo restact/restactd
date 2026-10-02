@@ -28,8 +28,9 @@ the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md)
 [ADR-0097](../decisions/0097-ui-catalog-v015-semantic-tone.md),
 [ADR-0098](../decisions/0098-ui-catalog-v016-slot-fixes.md),
 [ADR-0101](../decisions/0101-ui-catalog-v017-new-surfaces.md),
-[ADR-0103](../decisions/0103-ui-catalog-v018-text-markdown.md), and
-[ADR-0105](../decisions/0105-ui-catalog-v019-collection-controls.md).
+[ADR-0103](../decisions/0103-ui-catalog-v018-text-markdown.md),
+[ADR-0105](../decisions/0105-ui-catalog-v019-collection-controls.md), and
+[ADR-0107](../decisions/0107-ui-catalog-v020-cell.md).
 
 - Registration policy: **Specification Required** (see [`README.md`](README.md)).
 - Registry-specific rule: **additive-only** — a registered node type is never removed or
@@ -76,7 +77,9 @@ These rules apply to every node type; per-node entries reference them rather tha
   exactly `action`. A value that is not an object whose `type` is exactly `"action"` is
   **ignored**: the slot's affordance is absent, as for any malformed optional field
   (malformed-input rule), because a slot has no position of its own in which a placeholder could
-  stand. It is never re-interpreted as the node it names.
+  stand. It is never re-interpreted as the node it names. **Since v0.20**, the entry list
+  `cell.settings` (`action` only) joins the four entry lists above, and `cell.run` joins the
+  single-node slots.
 - **Identity rule (Since v0.11).** Any node MAY carry an optional `id`: a **string** chosen by
   the emitting verb, opaque to the client. It is a *rendering-stability key*: a client MAY use
   it solely to decide whether a node in one document is "the same" node as one in a
@@ -182,6 +185,17 @@ These rules apply to every node type; per-node entries reference them rather tha
   **The two single-node action slots deviate the same way (Since v0.19):** a successful invocation
   through `gridColumn.sortToggle` or `dataGrid.addRow` surfaces **no** `ok` notification — the
   re-rendered grid is the success signal — and the `err` half applies unchanged.
+- **Authoring-material rule (Since v0.20).** A client MAY offer a *viewing presentation*: a way
+  of rendering a document for using it rather than authoring it (for example, a view/edit
+  switch). In a viewing presentation a client MAY omit any field that a node entry designates
+  **authoring material**, and only those fields. In this version only the `cell` entry designates
+  any. Every other field renders as in any other presentation, and a client that offers no viewing
+  presentation renders authoring material like any other field. In a viewing presentation a
+  client MAY also decline to wire any facet; the node then renders as if the facet were absent
+  (read-only). Both are presentational only, never an authorization or confidentiality control:
+  omitted content is still in the document the client received, and the server's policy governs
+  every write regardless (advisory-validation rule). A server that must not disclose a field
+  omits it from the document.
 
 The document root MUST be a `page` ([`../presentation-verbs.md`](../presentation-verbs.md) §4).
 
@@ -194,12 +208,13 @@ list it. Per the unknown-field rule, a facet on any other node is ignored. Two c
 used below: **edit-capable** = `text`, `heading`, `todo`, `quote`, `code` (plus `page.titleEdit`;
 plus `callout` and the thirteen component carriers, since a v0.8 amendment, 2026-07-30 — see
 "Component carriers" below; plus `externalLink`, a component carrier since its v0.10
-registration); **block-capable** = `text`, `heading`, `todo`, `quote`, `code`,
+registration; plus `cell`, since its v0.20 registration, whose `edit` governs its `source`);
+**block-capable** = `text`, `heading`, `todo`, `quote`, `code`,
 `image`, `callout`, `divider` (plus `viewEmbed`, since a v0.7 amendment, 2026-07-24 — see the
 `viewEmbed` entry; plus the same thirteen component carriers, since the same v0.8 amendment;
 plus `externalLink`, since its v0.10 registration; plus `chartView`, since its v0.13
 registration — block-capable **only**, deliberately not edit-capable: see the `chartView`
-entry).
+entry; plus `cell`, since its v0.20 registration).
 Since v0.5 the grid's embedded shapes also carry facets: `gridColumn` and `gridCell` are
 edit-capable (each may carry `edit`), `gridRow` is remove-capable (may carry `remove`), and the
 `dataGrid` node carries a `compose` facet under the field name `addColumn` (a second, on-label use
@@ -253,7 +268,7 @@ An edit-capable node may carry `edit`:
 | `target` | string (object path) | yes | MUST pass the path rule; missing or invalid → facet ignored. Sent verbatim as commit input; the client never fetches it. |
 | `field` | string | yes | Consumed iff a non-empty string; else the facet is ignored. Sent verbatim as commit input; MUST never reach a class name, attribute, or markup (it is data and is never displayed). |
 | `kind` | `"line"` \| `"multiline"` \| `"check"` \| `"select"` \| `"date"` \| `"number"` \| `"url"` \| `"relation"` \| `"multiselect"` | yes | Strict whitelist (`select`/`date`/`number`/`url` added Since v0.5; `relation` Since v0.7; `multiselect` Since v0.17). Absent, non-string, or unrecognized → **the facet is ignored** (read-only render) — deliberately not a fallback to another kind: editing a value through the wrong control shape would commit garbage, and ignore-on-unknown is the forward-compatibility mechanism by which later versions add kinds without breaking older clients (a pre-v0.5 client renders the four new kinds read-only by exactly this rule, a pre-v0.7 client renders `relation` cells read-only the same way, and a pre-v0.17 client renders `multiselect` cells read-only the same way — additive growth as designed). The raw value MUST never reach a class name or attribute (text rule). The v0.5 kinds map to native input controls — `number` a number input (committed value the control's dot-decimal string), `date` a date input (committed value `YYYY-MM-DD`), `url` a `type="url"` input (line semantics), `select` a text input backed by a `options` datalist (below). `relation` (Since v0.7): the current value is a **JSON-encoded array of opaque id tokens**; the client renders it as removable chips plus a picker fed by the **column's** `choices` (see the `gridColumn` shape — emitted once per column, never per cell), and commit posts the JSON-encoded id array as `value` through the unchanged commit contract. `multiselect` (Since v0.17): the current value is a **JSON-encoded array of tag strings** — each tag is its own display text, never an id resolved through a candidate list; the client renders the tags as removable chips, **one chip per entry, in array order**, plus an entry field with typeahead over the **facet's own** `options` (per field, as for `select` — never a column's `choices`). **Create-on-type is part of the contract:** a typed token absent from `options` is legal and the client MUST offer to add it; an empty or absent `options` never disables the control. Commit posts the JSON-encoded array of the chips, in chip order, as `value` through the unchanged commit contract; `"[]"` clears. Seed, token and commit details are the **`multiselect` editing rules** below. |
-| `value` | string | no | The editor's seed text. Present (presence rule) → the swapped-in control is seeded with exactly this string; absent → seeded with the node's own canonical display string (per-carrier: `text.value`, `heading.value`, `quote.value`, `code.value`, `todo.label`, `page.title`; `callout.value` since a v0.8 amendment, 2026-07-30; for a `gridCell`, `gridCell.value`; for a `gridColumn` rename, `gridColumn.label`; for a `boardCard` or `calendarItem`, its `label`). The thirteen component carriers of the same v0.8 amendment have no canonical display string: on them an `edit` whose `value` is absent is **ignored** (read-only render) — see "Component carriers" above. A verb that renders `runs` supplies the stored rich-text source here, so the user edits source, not a lossy flattening. |
+| `value` | string | no | The editor's seed text. Present (presence rule) → the swapped-in control is seeded with exactly this string; absent → seeded with the node's own canonical display string (per-carrier: `text.value`, `heading.value`, `quote.value`, `code.value`, `todo.label`, `page.title`; `callout.value` since a v0.8 amendment, 2026-07-30; for a `gridCell`, `gridCell.value`; for a `gridColumn` rename, `gridColumn.label`; for a `boardCard` or `calendarItem`, its `label`; for a `cell`, `cell.source` (Since v0.20)). The thirteen component carriers of the same v0.8 amendment have no canonical display string: on them an `edit` whose `value` is absent is **ignored** (read-only render) — see "Component carriers" above. On a `cell`, an `edit` whose `value` is absent while `source` is also absent is **ignored** (see the `cell` entry). A verb that renders `runs` supplies the stored rich-text source here, so the user edits source, not a lossy flattening. |
 | `options` | string[] | no | Since v0.5. Consumed **only** when `kind` is `"select"` or (Since v0.17) `"multiselect"`: for `select`, the suggestion list (datalist) for the combobox; for `multiselect`, the entry field's typeahead candidates (the **`multiselect` editing rules** below) — each entry rendered as text (non-string entries dropped individually; non-array → no suggestions). The suggestions never constrain the committed value — the server validates (advisory-validation rule), and the control is deliberately open (a closed set without an option-management UI would deadlock an option-less column). For `multiselect` the openness is normative: an empty or absent `options` never disables the control, and create-on-type is required. Present-but-unconsumed for any other `kind` → ignored (unknown-field rule). |
 | `split` / `merge` | string (verb route) | no | Each consumed independently iff it passes the route rule; an invalid entry disables only that behavior, never the whole facet. Semantics below. |
 
@@ -575,6 +590,7 @@ if it implements this contract, and renders it only under this contract, never a
 | `diffView` | v0.12 | provisional |
 | `chartView` | v0.13 | provisional |
 | `sandboxIframe` | v0.14 | provisional |
+| `cell` | v0.20 | provisional |
 
 ## Node contracts
 
@@ -801,7 +817,8 @@ Both fields are minted on `action` only. A `form`'s submit is the surface's prin
 construction and needs no marker; a `link` navigates rather than commits, so a danger treatment on
 one would name no destructive act. The fields travel with the `action` node wherever it appears —
 a `card.actions` entry, a `toolbar` item, a `menu` entry, the `gridColumn.sortToggle` and
-`dataGrid.addRow` slots (Since v0.19) — because those carriers add no behavior
+`dataGrid.addRow` slots (Since v0.19), the `cell.run` slot and `cell.settings` entries (Since
+v0.20) — because those carriers add no behavior
 of their own and every entry keeps its own contract; a client renders the treatment in whatever
 form its compact or disclosed context allows.
 
@@ -1115,6 +1132,10 @@ Since: v0.4. Status: provisional.
 A verbatim monospace block. **No syntax highlighting**: highlighting is client-side
 interpretation of untrusted content (a tokenizer at the trust boundary) and is deliberately
 outside the contract; a conforming client renders the value as plain monospace text.
+
+Non-normative (Since v0.20): code that runs is a `cell`, which carries its own source, run
+control, status and output. `code` stays the display of code that doesn't run, and code shown
+inside prose can also be a fenced block in `text.markdown`.
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
@@ -1680,5 +1701,50 @@ naming the unknown type — strictly safer than rendering; no discovery token of
 gate (the credential dependency above is [ADR-0092]'s token, not this node's).
 
 Since: v0.14. Status: provisional.
+
+### `cell`
+
+A runnable code cell as one node: the code, the control that runs it, the state of its last run,
+and what that run produced. A client can therefore tell a cell from a `code` snippet by its type,
+and can present a cell for use without its authoring material (the authoring-material rule). The
+client never runs anything. A run belongs to the server: it is invoked through `run` like any
+`action`, and its result arrives as `output` in a later document.
+
+| Field | Type | Required | Client obligation |
+|---|---|---|---|
+| `source` | string | no | The cell's code, rendered as `code.value` is: as text, whitespace-preserving and monospace, never parsed, tokenized, highlighted or executed. Absent (presence rule) → no source is rendered. |
+| `language` | string | no | A small text label on the source (presence rule), as `code.language`. It MUST never reach a class name or attribute (text rule). It isn't rendered when the source isn't. |
+| `edit` | edit facet | no | **Authoring material.** Per the **`edit` facet contract**, governing the source; `kind` is expected to be `"multiline"`. If `edit.value` is absent, the editor is seeded from `source`. When neither is present the facet is **ignored** (read-only), because a blur on an unseeded editor would commit an empty value over the stored code. It isn't wired when the source isn't rendered. |
+| `run` | `action` node | no | The control that runs the cell: one `action` node, under the `action` contract unchanged. That covers the route rule before wiring, `input`, `confirm`, `emphasis`, `tone` and the notification rule, including the re-render on success that brings the new `output`. A value that is not an object whose `type` is exactly `"action"` is **ignored**, and so is an `action` its own contract renders inert (a route failing the route rule, a missing or empty `label`): no run control renders (typed-entry rule, single-node slots). Nullish → no run control. |
+| `settings` | `action`[] | no | **Authoring material.** Controls that change how the cell behaves rather than running it (for example, switching between showing the last saved run and evaluating on every view). Each entry follows the `action` contract, rendered in order; typed-entry rule (`action` only). A nullish entry renders nothing, and a non-array is `[]` (malformed-input rule). |
+| `status` | `{label, tone?}` | no | The state of the cell's last run, as the server states it (for example "not yet run" or "edited since last run"). `label` and `tone` follow the `badge` node's `label` and `tone` rows, by reference: `label` as text; `tone` a strict whitelist and presentational only. Absent or not an object → no status. The client never derives a status. |
+| `output` | node[] | no | What the last run produced, rendered in order (node-position rule); non-array → `[]` (malformed-input rule). **It is a read-only surface:** a client MUST NOT wire any facet the **Facet contracts** section defines, under whatever field name, on any node at any depth within `output`. Each such node renders as if its facets were absent. Everything else renders as on a `chrome: "readonly"` surface: invoking nodes and navigation render unchanged, and the collection controls (`gridColumn.sortToggle`, `gridColumn.menu`, `dataGrid.addRow`, `boardColumn.add`, Since v0.19) render as though absent. The suppression stops at a nested surface: a `viewEmbed` within `output` renders its fetched document under that document's own rules. |
+| `label` | string | no | The cell's name, as text. A client uses it as the cell's accessible name (the `toolbar.label` posture) and MAY display it. |
+| `move` / `remove` | move/remove facets | no | Per the **`move` and `remove` facet contracts**: the cell moves and is removed as one block. |
+
+**Rendering.** A cell renders as one unit, in this order: the source with its language label; then
+one control group holding `run`, the `settings` entries and `status`, in that order; then
+`output`. Layout and styling are the client's choice, and the order is normative.
+
+**Viewing presentation.** `edit` and `settings` are authoring material. A client MAY omit them in
+a viewing presentation (the authoring-material rule): the source then renders read-only, and the
+settings are not rendered. Every other part renders in every presentation: `source` with its
+`language` label, `run`, `status` and `output`, with `label` as the accessible name. Running
+executes the source with the authority of whoever activates `run`, and the source is what that
+person consents to. It is therefore content, never authoring material, and it is displayed
+wherever `run` is.
+
+**Facets.** `cell` is edit-capable (its `edit` governs `source`) and block-capable. It is not a
+component carrier.
+
+Old-client degradation: a pre-v0.20 client renders the whole node as an inert placeholder naming
+the unknown type, so the source, run control, status and output are all absent there. No field
+can soften that, since such a client ignores every field of the node. An author who must reach
+pre-v0.20 clients keeps emitting the composition this node replaces (a `code` node, a `toolbar`
+of `action`s and a `badge`, and the output nodes as siblings), which remains valid catalog. There
+is no discovery token, because a cell needs no server feature. The registering consumer ships
+client and server in lockstep, where the degradation carries no weight.
+
+Since: v0.20. Status: provisional.
 
 [ADR-0092]: ../decisions/0092-path-scoped-sub-tokens.md

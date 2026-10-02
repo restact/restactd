@@ -121,6 +121,9 @@ registry both speak, they agree.
 - A client MUST render an unknown node `type` as an inert placeholder; it MUST NOT
   interpret unknown nodes as markup or skip-and-reparent their children.
 - A client MUST ignore unknown fields on known node types.
+- A client MAY offer a viewing presentation that omits the fields the registry designates
+  *authoring material* (the registry's authoring-material rule, Since v0.20). The omission is
+  presentational only, never an authorization or confidentiality control.
 - A client MUST restrict any URL-valued field to safe schemes.
 - The root node of a UI document MUST be a `page`.
 - A verb producing `application/vnd.restact.ui+json` MUST be `kind=function`.
@@ -146,6 +149,9 @@ The catalog is closed and the client is trusted; therefore:
   output.
 - Markdown source is parsed to a closed element set with no raw-HTML path; raw HTML inside it
   renders as literal text.
+- A `cell`'s source is never evaluated by the client. A cell runs only through its `run`
+  control, an ordinary `action`, and what a run produced arrives as the cell's `output`, a
+  read-only surface on which no facet is wired.
 - Unknown node types are inert. A newer verb targeting a richer catalog degrades safely on an older
   client.
 - A view runs **run-as-caller**, so it can place in the document only data the caller may read; the

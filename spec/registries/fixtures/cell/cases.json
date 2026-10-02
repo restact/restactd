@@ -1,0 +1,949 @@
+{
+  "format": "restact-cell-fixtures/1",
+  "routes": [
+    "ws/demo:runCell",
+    "ws/demo:blockPatch",
+    "ws/demo:blockMove",
+    "ws/demo:blockRemove",
+    "ws/demo:viewSort",
+    "ws/demo:rowAdd",
+    ":go",
+    ":home"
+  ],
+  "cases": [
+    {
+      "id": "minimal",
+      "note": "No field is present: nothing renders inside the cell, and nothing throws.",
+      "presentation": "full",
+      "input": {
+        "type": "cell"
+      },
+      "expect": {
+        "parts": []
+      }
+    },
+    {
+      "id": "complete-order",
+      "note": "Every field. The source unit, then the control group (run, settings, status), then the output, in that order; the cell's own move and remove are wired.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "label": "Cell 1",
+        "source": "const x = 6 * 7;\nx",
+        "language": "js",
+        "edit": {
+          "verb": "ws/demo:blockPatch",
+          "target": "ws/demo/pages/p1/blocks/b1",
+          "field": "text",
+          "kind": "multiline",
+          "value": "const x = 6 * 7;\nx"
+        },
+        "run": {
+          "type": "action",
+          "verb": "ws/demo:runCell",
+          "label": "Run",
+          "input": {
+            "page": "p1",
+            "block": "b1"
+          }
+        },
+        "settings": [
+          {
+            "type": "action",
+            "verb": "ws/demo:blockPatch",
+            "label": "Turn on live updates",
+            "input": {
+              "target": "ws/demo/pages/p1/blocks/b1",
+              "field": "config",
+              "value": "{\"live\":true}"
+            },
+            "confirm": "Evaluate this cell every time the page is viewed?"
+          }
+        ],
+        "status": {
+          "label": "Run #1",
+          "tone": "ok"
+        },
+        "output": [
+          {
+            "type": "text",
+            "value": "42"
+          },
+          {
+            "type": "code",
+            "value": "[1, 2, 3]"
+          }
+        ],
+        "move": {
+          "verb": "ws/demo:blockMove",
+          "target": "ws/demo/pages/p1/blocks/b1"
+        },
+        "remove": {
+          "verb": "ws/demo:blockRemove",
+          "target": "ws/demo/pages/p1/blocks/b1"
+        }
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "editable"
+          },
+          {
+            "part": "language",
+            "state": "text"
+          },
+          {
+            "part": "run",
+            "state": "wired"
+          },
+          {
+            "part": "settings[0]",
+            "state": "wired"
+          },
+          {
+            "part": "status",
+            "state": "text"
+          },
+          {
+            "part": "output[0]",
+            "state": "text"
+          },
+          {
+            "part": "output[1]",
+            "state": "text"
+          }
+        ],
+        "texts": {
+          "source": "const x = 6 * 7;\nx",
+          "language": "js",
+          "status": "Run #1"
+        },
+        "accessibleName": "Cell 1",
+        "statusTone": "ok",
+        "cellFacets": {
+          "move": "wired",
+          "remove": "wired"
+        }
+      }
+    },
+    {
+      "id": "language-hostile",
+      "note": "`language` is a text label only (text rule): it reaches no class name or attribute, and no element is created from it.",
+      "presentation": "full",
+      "variants": [
+        {
+          "note": "A markup break-out attempt.",
+          "input": {
+            "type": "cell",
+            "source": "print(1)",
+            "language": "\"><script>"
+          },
+          "expect": {
+            "parts": [
+              {
+                "part": "source",
+                "state": "text"
+              },
+              {
+                "part": "language",
+                "state": "text"
+              }
+            ],
+            "texts": {
+              "language": "\"><script>"
+            },
+            "notInAttributes": [
+              "\"><script>"
+            ],
+            "forbiddenElements": [
+              "script"
+            ]
+          }
+        },
+        {
+          "note": "The `class=\"language-x\"` idiom that syntax highlighters key on.",
+          "input": {
+            "type": "cell",
+            "source": "print(1)",
+            "language": "language-js"
+          },
+          "expect": {
+            "parts": [
+              {
+                "part": "source",
+                "state": "text"
+              },
+              {
+                "part": "language",
+                "state": "text"
+              }
+            ],
+            "texts": {
+              "language": "language-js"
+            },
+            "notInAttributes": [
+              "language-js"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "source-hostile",
+      "note": "The source is text only: never parsed, evaluated or turned into an element.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "source": "<img src=x onerror=alert(1)>"
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "text"
+          }
+        ],
+        "texts": {
+          "source": "<img src=x onerror=alert(1)>"
+        },
+        "forbiddenElements": [
+          "img"
+        ]
+      }
+    },
+    {
+      "id": "edit-seed-from-source",
+      "note": "`edit.value` is absent, so the editor is seeded from `source`.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "source": "a",
+        "edit": {
+          "verb": "ws/demo:blockPatch",
+          "target": "ws/demo/pages/p1/blocks/b1",
+          "field": "text",
+          "kind": "multiline"
+        }
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "editable"
+          }
+        ],
+        "editorSeed": "a"
+      }
+    },
+    {
+      "id": "edit-unseeded-ignored",
+      "note": "Neither `edit.value` nor `source` is present: the facet is ignored, because a blur on an unseeded editor would commit an empty value over the stored code.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "edit": {
+          "verb": "ws/demo:blockPatch",
+          "target": "ws/demo/pages/p1/blocks/b1",
+          "field": "text",
+          "kind": "multiline"
+        }
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "absent"
+          }
+        ],
+        "editorSeed": null
+      }
+    },
+    {
+      "id": "run-not-action",
+      "note": "`run` is a single-node slot (`action` only): a `link` is ignored, so no run control renders and nothing navigates.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "source": "1 + 1",
+        "run": {
+          "type": "link",
+          "view": ":home",
+          "label": "Run"
+        }
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "text"
+          },
+          {
+            "part": "run",
+            "state": "absent"
+          }
+        ]
+      }
+    },
+    {
+      "id": "run-bad-route",
+      "note": "An `action` that its own contract renders inert (the route fails the route rule) is ignored as well: no run control renders.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "source": "1 + 1",
+        "run": {
+          "type": "action",
+          "verb": "https://x/y",
+          "label": "Run"
+        }
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "text"
+          },
+          {
+            "part": "run",
+            "state": "absent"
+          }
+        ]
+      }
+    },
+    {
+      "id": "run-array",
+      "note": "An array is not an `action` object: it is ignored, and never re-interpreted as a list or as its first entry.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "source": "1 + 1",
+        "run": [
+          {
+            "type": "action",
+            "verb": "ws/demo:runCell",
+            "label": "Run",
+            "input": {
+              "page": "p1",
+              "block": "b1"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "text"
+          },
+          {
+            "part": "run",
+            "state": "absent"
+          }
+        ]
+      }
+    },
+    {
+      "id": "run-null",
+      "note": "No run control; the status and output still render.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "source": "1 + 1",
+        "run": null,
+        "status": {
+          "label": "Run #3"
+        },
+        "output": [
+          {
+            "type": "text",
+            "value": "2"
+          }
+        ]
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "text"
+          },
+          {
+            "part": "run",
+            "state": "absent"
+          },
+          {
+            "part": "status",
+            "state": "text"
+          },
+          {
+            "part": "output[0]",
+            "state": "text"
+          }
+        ]
+      }
+    },
+    {
+      "id": "settings-typed",
+      "note": "Typed-entry rule (`action` only): a wrong-typed entry renders the placeholder in its position, including a bare string that the node-position rule alone would render as text. A nullish entry renders nothing.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "settings": [
+          {
+            "type": "action",
+            "verb": "ws/demo:blockPatch",
+            "label": "Turn on live updates",
+            "input": {
+              "target": "ws/demo/pages/p1/blocks/b1",
+              "field": "config",
+              "value": "{\"live\":true}"
+            },
+            "confirm": "Evaluate this cell every time the page is viewed?"
+          },
+          {
+            "type": "form"
+          },
+          "x",
+          null
+        ]
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "settings[0]",
+            "state": "wired"
+          },
+          {
+            "part": "settings[1]",
+            "state": "placeholder"
+          },
+          {
+            "part": "settings[2]",
+            "state": "placeholder"
+          },
+          {
+            "part": "settings[3]",
+            "state": "absent"
+          }
+        ]
+      }
+    },
+    {
+      "id": "settings-non-array",
+      "note": "A non-array is `[]` (malformed-input rule).",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "settings": "x"
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "settings",
+            "state": "absent"
+          }
+        ]
+      }
+    },
+    {
+      "id": "status-tone",
+      "note": "`status.label` and `status.tone` follow the `badge` rows: the tone is a strict whitelist, and a status that is not an object renders nothing.",
+      "presentation": "full",
+      "variants": [
+        {
+          "note": "A whitelisted tone.",
+          "input": {
+            "type": "cell",
+            "status": {
+              "label": "Run #1",
+              "tone": "ok"
+            }
+          },
+          "expect": {
+            "parts": [
+              {
+                "part": "status",
+                "state": "text"
+              }
+            ],
+            "texts": {
+              "status": "Run #1"
+            },
+            "statusTone": "ok"
+          }
+        },
+        {
+          "note": "An unknown tone falls back to the untoned treatment, and the raw value reaches no class name or attribute.",
+          "input": {
+            "type": "cell",
+            "status": {
+              "label": "Run #1",
+              "tone": "evil class"
+            }
+          },
+          "expect": {
+            "parts": [
+              {
+                "part": "status",
+                "state": "text"
+              }
+            ],
+            "texts": {
+              "status": "Run #1"
+            },
+            "statusTone": null,
+            "notInAttributes": [
+              "evil"
+            ]
+          }
+        },
+        {
+          "note": "A bare string is not a status object: no status renders.",
+          "input": {
+            "type": "cell",
+            "status": "Run #1"
+          },
+          "expect": {
+            "parts": [
+              {
+                "part": "status",
+                "state": "absent"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "output-facets-suppressed",
+      "note": "`output` is a read-only surface: no facet is wired on any node at any depth, though each node still renders.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "output": [
+          {
+            "type": "text",
+            "value": "top",
+            "edit": {
+              "verb": "ws/demo:blockPatch",
+              "target": "ws/demo/pages/p1/blocks/b9",
+              "field": "text",
+              "kind": "line",
+              "value": "top"
+            }
+          },
+          {
+            "type": "card",
+            "title": "Nested",
+            "fields": [
+              {
+                "type": "text",
+                "value": "inner",
+                "edit": {
+                  "verb": "ws/demo:blockPatch",
+                  "target": "ws/demo/pages/p1/blocks/b10",
+                  "field": "text",
+                  "kind": "line",
+                  "value": "inner"
+                },
+                "move": {
+                  "verb": "ws/demo:blockMove",
+                  "target": "ws/demo/pages/p1/blocks/b10"
+                },
+                "remove": {
+                  "verb": "ws/demo:blockRemove",
+                  "target": "ws/demo/pages/p1/blocks/b10"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "output[0]",
+            "state": "text"
+          },
+          {
+            "part": "output[1]",
+            "state": "text"
+          }
+        ],
+        "wiredFacets": 0
+      }
+    },
+    {
+      "id": "output-actions-live",
+      "note": "Invoking nodes inside `output` render unchanged: an `action` is wired.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "output": [
+          {
+            "type": "action",
+            "verb": ":go",
+            "label": "Go"
+          }
+        ]
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "output[0]",
+            "state": "wired"
+          }
+        ]
+      }
+    },
+    {
+      "id": "output-non-array",
+      "note": "A non-array is `[]` (malformed-input rule): no output, and no per-character rendering of the string.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "output": "hello"
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "output",
+            "state": "absent"
+          }
+        ]
+      }
+    },
+    {
+      "id": "viewing-omits",
+      "note": "The viewing presentation omits the authoring material, `edit` and `settings`, and nothing else: the source renders read-only and every other part renders.",
+      "presentation": "viewing",
+      "input": {
+        "type": "cell",
+        "label": "Cell 1",
+        "source": "const x = 6 * 7;\nx",
+        "language": "js",
+        "edit": {
+          "verb": "ws/demo:blockPatch",
+          "target": "ws/demo/pages/p1/blocks/b1",
+          "field": "text",
+          "kind": "multiline",
+          "value": "const x = 6 * 7;\nx"
+        },
+        "run": {
+          "type": "action",
+          "verb": "ws/demo:runCell",
+          "label": "Run",
+          "input": {
+            "page": "p1",
+            "block": "b1"
+          }
+        },
+        "settings": [
+          {
+            "type": "action",
+            "verb": "ws/demo:blockPatch",
+            "label": "Turn on live updates",
+            "input": {
+              "target": "ws/demo/pages/p1/blocks/b1",
+              "field": "config",
+              "value": "{\"live\":true}"
+            },
+            "confirm": "Evaluate this cell every time the page is viewed?"
+          }
+        ],
+        "status": {
+          "label": "Run #1",
+          "tone": "ok"
+        },
+        "output": [
+          {
+            "type": "text",
+            "value": "42"
+          },
+          {
+            "type": "code",
+            "value": "[1, 2, 3]"
+          }
+        ],
+        "move": {
+          "verb": "ws/demo:blockMove",
+          "target": "ws/demo/pages/p1/blocks/b1"
+        },
+        "remove": {
+          "verb": "ws/demo:blockRemove",
+          "target": "ws/demo/pages/p1/blocks/b1"
+        }
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "text"
+          },
+          {
+            "part": "language",
+            "state": "text"
+          },
+          {
+            "part": "run",
+            "state": "wired"
+          },
+          {
+            "part": "settings[0]",
+            "state": "omitted"
+          },
+          {
+            "part": "status",
+            "state": "text"
+          },
+          {
+            "part": "output[0]",
+            "state": "text"
+          },
+          {
+            "part": "output[1]",
+            "state": "text"
+          }
+        ],
+        "editorSeed": null,
+        "accessibleName": "Cell 1"
+      }
+    },
+    {
+      "id": "viewing-run-one-step",
+      "note": "Run stays one activation in the viewing presentation: no step comes between the activation and the invocation.",
+      "presentation": "viewing",
+      "input": {
+        "type": "cell",
+        "label": "Cell 1",
+        "source": "const x = 6 * 7;\nx",
+        "language": "js",
+        "edit": {
+          "verb": "ws/demo:blockPatch",
+          "target": "ws/demo/pages/p1/blocks/b1",
+          "field": "text",
+          "kind": "multiline",
+          "value": "const x = 6 * 7;\nx"
+        },
+        "run": {
+          "type": "action",
+          "verb": "ws/demo:runCell",
+          "label": "Run",
+          "input": {
+            "page": "p1",
+            "block": "b1"
+          }
+        },
+        "settings": [
+          {
+            "type": "action",
+            "verb": "ws/demo:blockPatch",
+            "label": "Turn on live updates",
+            "input": {
+              "target": "ws/demo/pages/p1/blocks/b1",
+              "field": "config",
+              "value": "{\"live\":true}"
+            },
+            "confirm": "Evaluate this cell every time the page is viewed?"
+          }
+        ],
+        "status": {
+          "label": "Run #1",
+          "tone": "ok"
+        },
+        "output": [
+          {
+            "type": "text",
+            "value": "42"
+          },
+          {
+            "type": "code",
+            "value": "[1, 2, 3]"
+          }
+        ],
+        "move": {
+          "verb": "ws/demo:blockMove",
+          "target": "ws/demo/pages/p1/blocks/b1"
+        },
+        "remove": {
+          "verb": "ws/demo:blockRemove",
+          "target": "ws/demo/pages/p1/blocks/b1"
+        }
+      },
+      "steps": [
+        "activate:run"
+      ],
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "text"
+          },
+          {
+            "part": "language",
+            "state": "text"
+          },
+          {
+            "part": "run",
+            "state": "wired"
+          },
+          {
+            "part": "settings[0]",
+            "state": "omitted"
+          },
+          {
+            "part": "status",
+            "state": "text"
+          },
+          {
+            "part": "output[0]",
+            "state": "text"
+          },
+          {
+            "part": "output[1]",
+            "state": "text"
+          }
+        ],
+        "invocations": [
+          {
+            "verb": "ws/demo:runCell",
+            "input": {
+              "page": "p1",
+              "block": "b1"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "viewing-source-kept",
+      "note": "The source is content, never authoring material: in the viewing presentation it is displayed exactly as given. No viewing case in this corpus expects `source` to be `omitted`.",
+      "presentation": "viewing",
+      "input": {
+        "type": "cell",
+        "label": "Cell 1",
+        "source": "const x = 6 * 7;\nx",
+        "language": "js",
+        "edit": {
+          "verb": "ws/demo:blockPatch",
+          "target": "ws/demo/pages/p1/blocks/b1",
+          "field": "text",
+          "kind": "multiline",
+          "value": "const x = 6 * 7;\nx"
+        },
+        "run": {
+          "type": "action",
+          "verb": "ws/demo:runCell",
+          "label": "Run",
+          "input": {
+            "page": "p1",
+            "block": "b1"
+          }
+        },
+        "settings": [
+          {
+            "type": "action",
+            "verb": "ws/demo:blockPatch",
+            "label": "Turn on live updates",
+            "input": {
+              "target": "ws/demo/pages/p1/blocks/b1",
+              "field": "config",
+              "value": "{\"live\":true}"
+            },
+            "confirm": "Evaluate this cell every time the page is viewed?"
+          }
+        ],
+        "status": {
+          "label": "Run #1",
+          "tone": "ok"
+        },
+        "output": [
+          {
+            "type": "text",
+            "value": "42"
+          },
+          {
+            "type": "code",
+            "value": "[1, 2, 3]"
+          }
+        ],
+        "move": {
+          "verb": "ws/demo:blockMove",
+          "target": "ws/demo/pages/p1/blocks/b1"
+        },
+        "remove": {
+          "verb": "ws/demo:blockRemove",
+          "target": "ws/demo/pages/p1/blocks/b1"
+        }
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "text"
+          },
+          {
+            "part": "language",
+            "state": "text"
+          }
+        ],
+        "texts": {
+          "source": "const x = 6 * 7;\nx",
+          "language": "js"
+        }
+      }
+    },
+    {
+      "id": "output-collection-controls",
+      "note": "`output` renders as a `chrome: \"readonly\"` surface does, including the collection controls: the column header stays a plain label and no trailing add-row control renders.",
+      "presentation": "full",
+      "input": {
+        "type": "cell",
+        "output": [
+          {
+            "type": "dataGrid",
+            "columns": [
+              {
+                "label": "Name",
+                "sortToggle": {
+                  "type": "action",
+                  "verb": "ws/demo:viewSort",
+                  "label": "Sort ascending",
+                  "input": {
+                    "column": "name"
+                  }
+                }
+              }
+            ],
+            "rows": [
+              {
+                "cells": [
+                  {
+                    "value": "Ada"
+                  }
+                ]
+              }
+            ],
+            "addRow": {
+              "type": "action",
+              "verb": "ws/demo:rowAdd",
+              "label": "Add row"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "output[0]",
+            "state": "text"
+          }
+        ],
+        "outputControls": {
+          "gridColumn.sortToggle": "absent",
+          "dataGrid.addRow": "absent"
+        }
+      }
+    }
+  ]
+}
