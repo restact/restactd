@@ -914,6 +914,55 @@
       }
     },
     {
+      "id": "readonly-surface-settings",
+      "note": "A cell on a `chrome: \"readonly\"` surface (for example an embed with that chrome) renders no `settings`, because they are named by the read-only exception. `run` is content and still renders, and so do the source, status and output.",
+      "presentation": "full",
+      "surface": "readonly",
+      "input": {
+        "type": "cell",
+        "source": "const x = 6 * 7;\nx",
+        "run": {
+          "type": "action",
+          "verb": "ws/demo:runCell",
+          "label": "Run"
+        },
+        "settings": [
+          {
+            "type": "action",
+            "verb": "ws/demo:blockPatch",
+            "label": "Turn on live updates",
+            "input": {
+              "field": "config",
+              "value": "{\"live\":true}"
+            }
+          }
+        ],
+        "status": {
+          "label": "Ran just now"
+        }
+      },
+      "expect": {
+        "parts": [
+          {
+            "part": "source",
+            "state": "text"
+          },
+          {
+            "part": "run",
+            "state": "wired"
+          },
+          {
+            "part": "settings[0]",
+            "state": "absent"
+          },
+          {
+            "part": "status",
+            "state": "text"
+          }
+        ]
+      }
+    },
+    {
       "id": "output-collection-controls",
       "note": "`output` renders as a `chrome: \"readonly\"` surface does, including the collection controls: the column header stays a plain label and no trailing add-row control renders.",
       "presentation": "full",

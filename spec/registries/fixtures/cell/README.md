@@ -7,6 +7,7 @@ it. It pins the parts a second client is most likely to get wrong:
 - the rendering order;
 - the typed `run` slot and `settings` list;
 - the read-only `output` surface, collection controls included;
+- a cell on a `chrome: "readonly"` surface, whose `settings` render as absent while `run` renders;
 - what a viewing presentation may omit. It omits `edit` and `settings`, and never the source.
 
 The contract is normative, and this corpus is not. If a fixture and the contract disagree, the
@@ -48,6 +49,10 @@ The file is one JSON object:
     other omission, so no viewing case lets `source`, `language`, `run`, `status` or `output` be
     `omitted`. A client MAY also decline to wire any facet in a viewing presentation, so viewing
     cases do not check the cell's `move` and `remove`.
+- **`surface`** (optional) is `"readonly"`: the cell is rendered on a `chrome: "readonly"` surface,
+  for example inside a `viewEmbed` with that chrome. Absent means an ordinary surface. On a
+  readonly surface the cell's `settings` are `absent` in every presentation (v0.20 amendment,
+  2026-10-02, a MUST and not the MAY of the viewing presentation), and `run` is unaffected.
 - **`steps`** (optional) is a list of actions taken after rendering. There is one step kind,
   `"activate:run"`: activate the run control once, by pointer or keyboard.
 

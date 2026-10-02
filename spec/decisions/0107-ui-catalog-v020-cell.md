@@ -1,6 +1,6 @@
 # ADR-0107 — UI catalog v0.20: `cell`, a runnable code cell as one node, and the authoring-material rule
 
-- Status: proposed
+- Status: proposed (amended 2026-10-02: see "Amendment 2026-10-02")
 - Date: 2026-10-02
 
 ## Context
@@ -259,3 +259,25 @@ v0.19 text. On the same date he settled the two semantic collisions with v0.19, 
 disposition and the `output` surface's collection controls, as recorded in D3 and D4. The consumer
 records the change, proposed and approved, in its `docs/spec-changes.md` (`stackumi/stackumi`),
 filed with its adoption of v0.20.
+
+## Amendment 2026-10-02 — `cell.settings` is absent on a `chrome: "readonly"` surface
+
+Chris approved this on 2026-10-02, the day v0.20 merged (restact PR #166), after the registering
+consumer's adoption work found that a page holding a cell, embedded `readonly`, still showed the
+cell's settings. It reverses ruling 4 above and the first "deliberately not in v0.20" item in D5.
+
+- **The rule.** A `cell` rendered on a `chrome: "readonly"` surface (a `viewEmbed` with that chrome,
+  or a `cell`'s own `output`, which D3 makes a readonly surface) renders its `settings` entries as
+  though absent. It is the fifth control the read-only exception names, beside
+  `gridColumn.sortToggle`, `gridColumn.menu`, `dataGrid.addRow` and `boardColumn.add`, and for the
+  reason v0.19 gave: the embedded verb cannot omit them, because it cannot tell it is being embedded.
+- **`cell.run` is unaffected.** An invoking `action` is content and renders unchanged.
+- **Nothing else changes.** No field, default, fallback or other rule moves.
+- **No new version.** This is an in-place amendment of a client obligation, as ADR-0105 D4 amended
+  the v0.16 `readonly` paragraph (precedents ADR-0074 and ADR-0101 D4). Nothing on the wire
+  differs, v0.20 merged the same day, and the registering consumer is its only consumer and ships
+  client and server in lockstep, so no client exists that implements the old reading. The node
+  count stays 41.
+- **Edited text:** the `readonly` paragraph's exception and `Since` line, the `cell` entry's
+  `settings` and `output` rows, and the fixture corpus (`cell/cases.json`, case
+  `readonly-surface-settings`, with the new `surface` case member).
