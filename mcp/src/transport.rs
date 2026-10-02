@@ -72,8 +72,9 @@ pub async fn serve(
         Arc::new(LocalSessionManager::default()),
         // Defaults include `allowed_hosts: ["localhost", "127.0.0.1", "::1"]` (DNS
         // rebinding protection) — fine for the loopback-listener case `VERBSMITH_
-        // LISTEN` is documented for; a non-loopback deploy would need to widen this
-        // explicitly, which isn't wired up as a separate knob (see the M4 spike
+        // LISTEN` is documented for; a non-loopback bind (which needs the
+        // `VERBSMITH_ALLOW_NONLOOPBACK` acknowledgement, see `config.rs`) would need to
+        // widen this explicitly, which isn't wired up as a separate knob (see the M4 spike
         // report's security notes) since `VERBSMITH_LISTEN` has no such deployment
         // story yet.
         StreamableHttpServerConfig::default(),

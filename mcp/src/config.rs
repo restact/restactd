@@ -57,6 +57,16 @@ pub struct Config {
     pub multi_host: bool,
 }
 
+/// Loopback means a parsed IP in 127.0.0.0/8 or `::1`. An IPv4-mapped IPv6 address
+/// (`::ffff:127.0.0.1`) is deliberately NOT loopback (one segment-exact rule; write
+/// `127.0.0.1` or `[::1]`).
+pub fn is_loopback(addr: &std::net::SocketAddr) -> bool {
+    addr.ip().is_loopback()
+}
+
+/// The `VERBSMITH_LISTEN` acknowledgement variable (a presence flag).
+pub const ALLOW_NONLOOPBACK_VAR: &str = "VERBSMITH_ALLOW_NONLOOPBACK";
+
 const DEFAULT_HOST_URL: &str = "http://127.0.0.1:8080";
 
 /// `VERBSMITH_HOSTS` host names must match this alphabet/length (hand-rolled rather
@@ -138,6 +148,14 @@ impl Config {
                         "VERBSMITH_LISTEN must be a host:port socket address, got '{raw}'"
                     )
                 })?;
+                if !is_loopback(&addr) && get(ALLOW_NONLOOPBACK_VAR).is_none() {
+                    anyhow::bail!(
+                        "VERBSMITH_LISTEN '{raw}' is off loopback: the bridge forwards \
+                         callers' bearers and has no authentication of its own, so set \
+                         {ALLOW_NONLOOPBACK_VAR} (any value) to acknowledge serving \
+                         beyond this machine"
+                    );
+                }
                 Some(addr)
             }
         };
