@@ -7,7 +7,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
     ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ResourceContents,
-    ResourceTemplate, ServerCapabilities, ServerInfo,
+    ResourceTemplate, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
@@ -884,7 +884,7 @@ impl ServerHandler for VerbsmithServer {
     /// advertised in `tools/list` otherwise (see `tools::build_catalog`'s gate) and
     /// mentioning the notification they trigger would be misleading if nothing here can
     /// ever send it.
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let data_tools = if self.allow_data_writes {
             "list_objects/get_object/put_object/delete_object"
         } else {
@@ -926,7 +926,7 @@ impl ServerHandler for VerbsmithServer {
             );
         }
 
-        ServerInfo::new(
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tool_list_changed()
