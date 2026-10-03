@@ -157,7 +157,7 @@ The catalog is closed and the client is trusted; therefore:
 - A view runs **run-as-caller**, so it can place in the document only data the caller may read; the
   document cannot become a data-exfiltration channel past the object ACLs.
 
-The **conformance reference implementation** is the tabularasa client (`cognitivegears/tabularasa`,
+The **conformance reference implementation** is the tabularasa client (now `stackumi/stackumi`,
 `client/src/render.ts`); [`demo/tabularasa/ui/app.js`](../demo/tabularasa/ui/app.js) remains the
 minimal single-file example. The contract is this document plus the registry, not either
 implementation.

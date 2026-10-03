@@ -57,15 +57,44 @@ if [ "${CURL_SHOULD_FAIL:-0}" = "1" ]; then
   echo "curl: simulated download failure" >&2
   exit 22
 fi
-out="" prev=""
+out="" prev="" url=""
 for a in "$@"; do
   [ "$prev" = "-o" ] && out="$a"
+  case "$a" in https://*) url="$a" ;; esac
   prev="$a"
 done
+# GitHub API (private-repo path): release JSON on stdout, asset bytes via -o.
+case "$url" in
+  */releases/tags/*)
+    printf '{"assets":[{"name":"%s","id":4242}]}' "${CURL_ASSET_NAME:-nope}"
+    exit 0 ;;
+esac
 [ -n "$out" ] && printf '%s' "${CURL_FIXTURE_CONTENT:-not-a-real-tarball}" >"$out"
 exit 0
 STUB
 chmod +x "$STUBBIN/curl"
+
+# gh: stands in for the real /usr/bin/gh (never touches the network or the
+# user's credentials). `gh release download TAG --repo R --pattern P --dir D`
+# writes $CURL_FIXTURE_CONTENT to D/P and logs to $GH_LOG; fails when
+# $GH_SHOULD_FAIL=1.
+cat >"$STUBBIN/gh" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${GH_LOG:-}" ] && printf 'gh %s\n' "$*" >>"$GH_LOG"
+if [ "${GH_SHOULD_FAIL:-0}" = "1" ]; then
+  echo "gh: simulated failure" >&2
+  exit 1
+fi
+pat="" dir="" prev=""
+for a in "$@"; do
+  [ "$prev" = "--pattern" ] && pat="$a"
+  [ "$prev" = "--dir" ] && dir="$a"
+  prev="$a"
+done
+printf '%s' "${CURL_FIXTURE_CONTENT:-not-a-real-tarball}" >"$dir/$pat"
+exit 0
+STUB
+chmod +x "$STUBBIN/gh"
 
 # cargo: never builds anything real. Records every invocation to $CARGO_LOG;
 # on success (the default) it drops a fake `verbsmith` executable at
@@ -74,7 +103,7 @@ chmod +x "$STUBBIN/curl"
 # failed install.
 cat >"$STUBBIN/cargo" <<'STUB'
 #!/usr/bin/env bash
-[ -n "${CARGO_LOG:-}" ] && printf 'cargo %s\n' "$*" >>"$CARGO_LOG"
+[ -n "${CARGO_LOG:-}" ] && printf 'cargo %s [CARGO_NET_GIT_FETCH_WITH_CLI=%s]\n' "$*" "${CARGO_NET_GIT_FETCH_WITH_CLI:-}" >>"$CARGO_LOG"
 if [ "${CARGO_SHOULD_FAIL:-0}" = "1" ]; then
   echo "cargo: simulated install failure" >&2
   exit 1
@@ -367,6 +396,52 @@ if [ -f "$CARGO_LOG7" ] && grep -q -- '--tag v1.2.3' "$CARGO_LOG7"; then
   pass "corrupt-tarball fallback pins cargo install to the release tag (v1.2.3)"
 else
   fail "expected cargo install --tag v1.2.3, got: $(cat "$CARGO_LOG7" 2>/dev/null)"
+fi
+
+# ============================================================================
+# 8. Private-repo auth. gh fails + GITHUB_TOKEN -> GitHub API with a Bearer
+#    header (token never logged); gh fails + no token -> cargo fallback with a
+#    clear stderr line, curl never invoked; the cargo fallback always sets
+#    CARGO_NET_GIT_FETCH_WITH_CLI=true.
+# ============================================================================
+S8="$(scratch_bootstrap s8-auth)"
+FIX8="fixture-tarball-bytes"
+write_pins "$(dirname "$S8")" "v1.2.3" "$(printf '%s' "$FIX8" | sha256sum | awk '{print $1}')"
+CACHE8="$(fresh_cache_home s8-auth)"
+CURL_LOG8="$TMP/s8-curl.log"
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE8" \
+  GH_SHOULD_FAIL=1 GITHUB_TOKEN="s3cret-token-value" CURL_LOG="$CURL_LOG8" \
+  CURL_ASSET_NAME="verbsmith-v1.2.3-x86_64-unknown-linux-gnu.tar.gz" CURL_FIXTURE_CONTENT="$FIX8" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S8" 2>"$TMP/s8.err")" || true
+if grep -q 'sha256 verified' "$TMP/s8.err" && grep -q 'Authorization: Bearer s3cret-token-value' "$CURL_LOG8" \
+  && grep -q 'releases/assets/4242' "$CURL_LOG8"; then
+  pass "gh failure + GITHUB_TOKEN: asset fetched via the API asset endpoint with a Bearer header"
+else
+  fail "expected API download with Bearer token; stderr: $(cat "$TMP/s8.err"); curl log: $(cat "$CURL_LOG8" 2>/dev/null)"
+fi
+if grep -q 's3cret-token-value' "$TMP/s8.err"; then
+  fail "the token leaked to stderr"
+else
+  pass "the token is never echoed"
+fi
+
+S9="$(scratch_bootstrap s9-notoken)"
+write_pins "$(dirname "$S9")" "v1.2.3" "0000000000000000000000000000000000000000000000000000000000000000"
+CACHE9="$(fresh_cache_home s9-notoken)"
+CURL_LOG9="$TMP/s9-curl.log"
+CARGO_LOG9="$TMP/s9-cargo.log"
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE9" \
+  GH_SHOULD_FAIL=1 CURL_LOG="$CURL_LOG9" CARGO_LOG="$CARGO_LOG9" \
+  FAKE_UNAME_S=Linux FAKE_UNAME_M=x86_64 "$S9" 2>"$TMP/s9.err")" || true
+if [ "$out" = "cargo-fallback-verbsmith-ran" ] && grep -q 'GITHUB_TOKEN' "$TMP/s9.err" && [ ! -s "$CURL_LOG9" ]; then
+  pass "no gh success and no token: clear stderr line, straight to cargo, curl never invoked"
+else
+  fail "no-credential path wrong; out='$out' stderr: $(cat "$TMP/s9.err")"
+fi
+if grep -q 'CARGO_NET_GIT_FETCH_WITH_CLI=true' "$CARGO_LOG9"; then
+  pass "cargo fallback sets CARGO_NET_GIT_FETCH_WITH_CLI=true"
+else
+  fail "cargo fallback must set CARGO_NET_GIT_FETCH_WITH_CLI=true: $(cat "$CARGO_LOG9" 2>/dev/null)"
 fi
 
 if [ "$FAILURES" -gt 0 ]; then
