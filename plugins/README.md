@@ -79,11 +79,16 @@ The bootstrap script's resolution order, in `plugins/restact-client/mcp/verbsmit
    `verbsmith-<tag>-<target>.tar.gz` from that GitHub Release into
    `${XDG_CACHE_HOME:-$HOME/.cache}/restact/verbsmith/<tag>/`, verify it
    against the pinned sha256, and unpack — a cache hit skips the download
-   entirely.
+   entirely. The repo is private, so the download is authenticated:
+   `gh release download` when `gh` is on PATH, else the GitHub API asset
+   endpoint with `GITHUB_TOKEN`/`GH_TOKEN` (never echoed); with neither, it
+   goes straight to step 3.
 3. A no-release-yet tag, an unsupported platform, or a failed
    download/sha-verify falls back to `cargo install --git
    https://github.com/stackumi/restact` (pinned to the release tag when
-   one exists, else plain `HEAD`) into the same cache dir. A bad sha256 is
+   one exists, else plain `HEAD`) into the same cache dir, with
+   `CARGO_NET_GIT_FETCH_WITH_CLI=true` so the fetch uses your git credential
+   helper. A bad sha256 is
    never `exec`'d — it always falls through to this cargo path instead, with a
    stderr warning. Every diagnostic goes to stderr; stdout is reserved for the
    MCP stdio JSON-RPC channel the whole script exists to hand off to.

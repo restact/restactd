@@ -8,7 +8,10 @@
 #      this script): detect the platform's Rust target triple, download
 #      `verbsmith-<tag>-<target>.tar.gz` from the matching GitHub Release,
 #      verify it against the pinned sha256, unpack, exec. A cache hit skips
-#      the download entirely.
+#      the download entirely. The repo is private, so the download is
+#      authenticated: `gh release download` when `gh` is on PATH (and works),
+#      else the GitHub API asset endpoint with $GITHUB_TOKEN / $GH_TOKEN, else (no
+#      credential at all) straight to step 3.
 #   3. Any failure above (no release yet, unsupported platform, download or
 #      sha mismatch) falls back to `cargo install --git` (HEAD, or the pinned
 #      tag if one exists) into the same cache dir.
@@ -84,6 +87,9 @@ cargo_fallback() {
   fi
 
   mkdir -p "$root"
+  # The repo is private: let cargo shell out to git so the user's credential
+  # helper (gh auth setup-git, keychain, ...) can authenticate the fetch.
+  export CARGO_NET_GIT_FETCH_WITH_CLI=true
   local args=(install --git "https://github.com/$REPO" --root "$root")
   if [ -n "${VERBSMITH_RELEASE_TAG:-}" ]; then
     args+=(--tag "$VERBSMITH_RELEASE_TAG")
@@ -150,10 +156,50 @@ fi
 
 mkdir -p "$TAG_DIR"
 TARBALL="$TAG_DIR/$ASSET"
-URL="https://github.com/$REPO/releases/download/$VERBSMITH_RELEASE_TAG/$ASSET"
 
-log "downloading $URL"
-if ! curl -fsSL "$URL" -o "$TARBALL"; then
+# asset_id_of <asset-name> — read a release JSON on stdin, print the named
+# asset's numeric id (jq, else python3). Empty output = not found / no parser.
+asset_id_of() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg n "$1" '.assets[]? | select(.name == $n) | .id' | head -n1
+  elif command -v python3 >/dev/null 2>&1; then
+    ASSET="$1" python3 -c 'import json,os,sys
+for a in json.load(sys.stdin).get("assets", []):
+    if a.get("name") == os.environ["ASSET"]:
+        print(a["id"]); break'
+  fi
+}
+
+# download_asset <tag> <asset> <dest> — fetch a release asset from the PRIVATE
+# repo. Returns nonzero on any failure (caller falls back to cargo). Never
+# prints a token; all output goes to stderr.
+download_asset() {
+  local tag="$1" asset="$2" dest="$3" tmp token asset_id
+  if command -v gh >/dev/null 2>&1; then
+    tmp="$(mktemp -d)"
+    log "downloading $asset via gh release download ($REPO $tag)"
+    if gh release download "$tag" --repo "$REPO" --pattern "$asset" --dir "$tmp" >&2 \
+      && [ -f "$tmp/$asset" ] && mv "$tmp/$asset" "$dest"; then
+      rm -rf "$tmp"
+      return 0
+    fi
+    rm -rf "$tmp"
+    log "gh release download failed"
+  fi
+  token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+  if [ -z "$token" ]; then
+    log "no gh CLI and no GITHUB_TOKEN/GH_TOKEN — cannot download from the private repo $REPO"
+    return 1
+  fi
+  log "downloading $asset via the GitHub API ($REPO $tag)"
+  asset_id="$(curl -fsSL -H "Authorization: Bearer $token" -H 'Accept: application/vnd.github+json' \
+    "https://api.github.com/repos/$REPO/releases/tags/$tag" | asset_id_of "$asset")" || return 1
+  [ -n "$asset_id" ] || return 1
+  curl -fsSL -H "Authorization: Bearer $token" -H 'Accept: application/octet-stream' \
+    "https://api.github.com/repos/$REPO/releases/assets/$asset_id" -o "$dest"
+}
+
+if ! download_asset "$VERBSMITH_RELEASE_TAG" "$ASSET" "$TARBALL"; then
   rm -f "$TARBALL"
   cargo_fallback "download of $ASSET failed"
 fi
