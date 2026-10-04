@@ -19,7 +19,9 @@ require_js_runner
 
 HOSTENV="RESTACT_BIND=127.0.0.1:$M9_PORT"
 
-GATED_TOOLS='["set_verb_policy","set_verb_props","create_schedule","create_subscription","delete_registration","put_blob","get_blob","rollback_verb"]'
+# rollback_verb is gated by VERBSMITH_ALLOW_DEPLOY, which defaults ON, so it is not absent here;
+# the unit test rollback_verb_follows_allow_deploy pins both directions of that gate.
+GATED_TOOLS='["set_verb_policy","set_verb_props","create_schedule","create_subscription","delete_registration","put_blob","get_blob"]'
 READ_TOOLS='["get_verb","verb_history","get_policy","host_features","list_registrations","get_operation"]'
 
 # Burns ~3.6 s of CPU in the host before its own fuel budget ends it (429), so a 1 s
