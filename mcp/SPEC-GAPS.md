@@ -291,3 +291,11 @@ orchestrator and Chris, not this bridge.
 **Interim:** verbsmith offers `if_match` only on `put_object`, `delete_object` and `deploy_verb`'s
 plain code redeploy (`PUT :code`), and refuses it everywhere else, including a `deploy_verb` that creates a route or redeploys with options (both go through `POST /v1/modules`) (absent from the schema, tool error at call time, never
 sent), so a guard that the host would silently skip is never reported as applied.
+
+**Related (M9 task 2): a replacement is born public.** An owner replacement through
+`POST /v1/modules` resets the verb's policy to the default (read and execute public) before a
+client can restore it, and a new verb is created public the same way. The standard offers no
+private-by-default upload and no atomic create-with-policy, so `deploy_verb` refuses an options
+redeploy of an existing route (DESIGN.md D23); a new verb created with options, including
+`runs_as=owner`, is public between its create and its policy write (pre-existing; the web UI's path
+is the same). Closed by a host change in the next PR, not by this bridge.

@@ -30,8 +30,10 @@ pub struct DeployArgs {
     pub object: String,
     pub verb: String,
     pub kind: VerbKind,
-    #[serde(default = "default_language")]
-    pub language: String,
+    /// Absent means "the verb's own media type" on a redeploy and `text/javascript` on a
+    /// create (`DeployArgs::language_or_default`): a schema default would make an
+    /// explicit choice undetectable.
+    pub language: Option<String>,
     pub source: String,
     #[serde(default)]
     pub calls: Option<Vec<String>>,
@@ -54,13 +56,20 @@ pub struct DeployArgs {
     pub llm: Option<String>,
 }
 
+impl DeployArgs {
+    /// The language for a create, or for a redeploy of a verb with no recorded media type.
+    pub fn language_or_default(&self) -> String {
+        self.language.clone().unwrap_or_else(default_language)
+    }
+}
+
 impl Default for DeployArgs {
     fn default() -> DeployArgs {
         DeployArgs {
             object: String::new(),
             verb: String::new(),
             kind: VerbKind::Function,
-            language: default_language(),
+            language: None,
             source: String::new(),
             calls: None,
             produces: None,
@@ -227,47 +236,27 @@ pub async fn deploy_impl(
         VerbKind::Action => "action",
     };
 
-    let mut policy_restored = false;
-    let mut restore_failure: Option<String> = None;
     let (invocation, created, runs_as_owner) = if !route_exists {
-        let params = module_params(&route, kind, &args, None);
+        let params = module_params(&route, kind, &args);
         let owner = args.runs_as.as_deref() == Some("owner");
         let invocation = host
-            .post_module_params(&params, &args.language, &args.source)
+            .post_module_params(&params, &args.language_or_default(), &args.source)
             .await;
         (invocation, true, owner)
-    } else if !options_redeploy {
-        let owner = existing.and_then(|e| e.verb.runs_as.as_deref()) == Some("owner");
-        let invocation = host.put_code(&route, &args.language, &args.source).await;
-        (invocation, false, owner)
+    } else if options_redeploy {
+        // `POST /v1/modules` on an existing route replaces the verb and, on today's host,
+        // resets its policy to public until the bridge could put it back: not atomic, so
+        // not offered (DESIGN D23). Nothing is sent.
+        return Ok((options_redeploy_refused(&args), false));
     } else {
-        // The "V2" redeploy: `POST /v1/modules` replaces every declaration, so rebuild
-        // them from the verb's own descriptor and override only what was given.
-        let descriptor = match read_descriptor(host, &route).await {
-            Ok(d) => d,
-            Err(refusal) => return Ok((refusal, false)),
-        };
-        let params = module_params(&route, kind, &args, Some(&descriptor));
-        let owner = params.iter().any(|(k, v)| k == "runs_as" && v == "owner");
-        // Policy: an owner replacement may reset it (ADR-0108 D3) or keep it; read it
-        // before and after, and put the old one back unless the caller set `exec`.
-        let before = if args.exec.is_none() {
-            match read_policy(host, &route).await {
-                Ok(p) => Some(p),
-                Err(refusal) => return Ok((refusal, false)),
-            }
-        } else {
-            None
-        };
-        let invocation = host
-            .post_module_params(&params, &args.language, &args.source)
-            .await;
-        if let (Some(before), Ok(Invocation::Ok { .. })) = (&before, &invocation) {
-            match restore_policy(host, &route, before).await {
-                Ok(restored) => policy_restored = restored,
-                Err(why) => restore_failure = Some(why),
-            }
-        }
+        // A plain code redeploy keeps the verb's own media type unless the caller named one.
+        let owner = existing.and_then(|e| e.verb.runs_as.as_deref()) == Some("owner");
+        let language = args.language.clone().unwrap_or_else(|| {
+            existing
+                .and_then(|e| e.verb.source_media_type.clone())
+                .unwrap_or_else(default_language)
+        });
+        let invocation = host.put_code(&route, &language, &args.source).await;
         (invocation, false, owner)
     };
     let invocation = match invocation {
@@ -281,31 +270,7 @@ pub async fn deploy_impl(
             if runs_as_owner && uses_llm_global(&args.source) {
                 warnings.push(D12_WARNING.to_string());
             }
-            let mut result = deploy_success_result(&route, &tool_name, body, created, &warnings);
-            if policy_restored {
-                if let Some(s) = result.structured_content.as_mut() {
-                    s["policyRestored"] = json!(true);
-                }
-                result.content.push(ContentBlock::text(
-                    "The host reset the verb's policy on replacement; the previous policy was \
-                     put back."
-                        .to_string(),
-                ));
-            }
-            if let Some(why) = restore_failure {
-                // The verb IS deployed (so the catalog changed) but its policy is not what
-                // it was: never a clean success.
-                if let Some(s) = result.structured_content.as_mut() {
-                    s["policyRestored"] = json!(false);
-                    s["policyRestoreError"] = json!(why);
-                }
-                result.content.push(ContentBlock::text(format!(
-                    "Warning: the verb was redeployed but its policy changed and could not be \
-                     put back ({why}). Check its policy with get_verb and set it with \
-                     set_verb_policy."
-                )));
-                result.is_error = Some(true);
-            }
+            let result = deploy_success_result(&route, &tool_name, body, created, &warnings);
             Ok((result, true))
         }
         // A REST/ACT problem is the deploy attempt having run and failed at the host
@@ -369,84 +334,17 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
         || args.llm.is_some()
 }
 
-const INTERFACE_PREFIX: &str = "rest-act:plugin/";
-
-/// The `POST /v1/modules` query for a deploy. `base` is `None` for a new route (only the
-/// given arguments are sent) and the verb's descriptor for a redeploy (every declaration
-/// is carried over, then the given arguments override). `exec` is sent only when given.
-fn module_params(
-    route: &str,
-    kind: &str,
-    args: &DeployArgs,
-    base: Option<&Value>,
-) -> Vec<(String, String)> {
-    let mut p: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
-    if let Some(d) = base {
-        let caps = d.get("capabilities");
-        if let Some(graph) = d.get("callGraph").and_then(Value::as_array) {
-            let verbs: Vec<&str> = graph
-                .iter()
-                .filter_map(|e| e.get("verb").and_then(Value::as_str))
-                .collect();
-            if !verbs.is_empty() {
-                p.insert("calls", verbs.join(","));
-            }
-        }
-        if let Some(fuel) = caps
-            .and_then(|c| c.get("maxComputeUnits"))
-            .and_then(Value::as_u64)
-        {
-            p.insert("fuel", fuel.to_string());
-        }
-        if let Some(bytes) = caps
-            .and_then(|c| c.get("maxMemoryBytes"))
-            .and_then(Value::as_u64)
-        {
-            p.insert("mem_mb", bytes.div_ceil(1024 * 1024).to_string());
-        }
-        if let Some(secs) = caps
-            .and_then(|c| c.get("maxDurationSeconds"))
-            .and_then(Value::as_f64)
-        {
-            p.insert("wall_ms", format!("{}", (secs * 1000.0).round() as u64));
-        }
-        // A grant the verb does not hold stays withheld: a redeploy never widens.
-        if let Some(interfaces) = caps
-            .and_then(|c| c.get("interfaces"))
-            .and_then(Value::as_array)
-        {
-            for (param, name) in [
-                ("compose", "compose"),
-                ("object", "object"),
-                ("event", "event"),
-                ("llm", "llm"),
-            ] {
-                let want = format!("{INTERFACE_PREFIX}{name}");
-                if !interfaces.iter().any(|i| i.as_str() == Some(&want)) {
-                    p.insert(param, "deny".to_string());
-                }
-            }
-        }
-        if let Some(v) = d.get("produces").and_then(Value::as_str) {
-            p.insert("produces", v.to_string());
-        }
-        if let Some(v) = d.get("description").and_then(Value::as_str) {
-            p.insert("description", v.to_string());
-        }
-        if d.get("runsAs").and_then(Value::as_str) == Some("owner") {
-            p.insert("runs_as", "owner".to_string());
-        }
-        if d.get("invoker").and_then(Value::as_bool) == Some(true) {
-            p.insert("invoker", "1".to_string());
-        }
-    }
-    // Given arguments override. `calls`: an explicit empty list clears the edges on a
-    // redeploy and is simply omitted on a create.
-    if let Some(calls) = &args.calls {
-        match calls_csv(&Some(calls.clone())) {
-            Some(csv) => p.insert("calls", csv),
-            None => p.remove("calls"),
-        };
+/// The `POST /v1/modules` query for a NEW route: exactly the given arguments, nothing
+/// defaulted in. `exec` is sent only when given; `invoker:false` is omitted (the host
+/// accepts only `invoker=1`).
+fn module_params(route: &str, kind: &str, args: &DeployArgs) -> Vec<(String, String)> {
+    let mut out = vec![
+        ("verb".to_string(), route.to_string()),
+        ("kind".to_string(), kind.to_string()),
+        ("lang".to_string(), args.language_or_default()),
+    ];
+    if let Some(csv) = calls_csv(&args.calls) {
+        out.push(("calls".to_string(), csv));
     }
     for (key, value) in [
         ("produces", args.produces.clone()),
@@ -462,106 +360,50 @@ fn module_params(
         ("llm", args.llm.clone()),
     ] {
         if let Some(v) = value {
-            p.insert(key, v);
+            out.push((key.to_string(), v));
         }
     }
-    match args.invoker {
-        // The host accepts only `invoker=1`; `false` is the absence of the grant.
-        Some(true) => {
-            p.insert("invoker", "1".to_string());
-        }
-        Some(false) => {
-            p.remove("invoker");
-        }
-        None => {}
+    if args.invoker == Some(true) {
+        out.push(("invoker".to_string(), "1".to_string()));
     }
-    let mut out = vec![
-        ("verb".to_string(), route.to_string()),
-        ("kind".to_string(), kind.to_string()),
-        ("lang".to_string(), args.language.clone()),
-    ];
-    out.extend(p.into_iter().map(|(k, v)| (k.to_string(), v)));
     out
 }
 
-fn refusal(message: String) -> CallToolResult {
+/// The tool error for an options redeploy of an existing route, naming what was asked for.
+fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
+    let named: Vec<&str> = [
+        ("calls", args.calls.is_some()),
+        ("produces", args.produces.is_some()),
+        ("runs_as", args.runs_as.is_some()),
+        ("invoker", args.invoker.is_some()),
+        ("exec", args.exec.is_some()),
+        ("fuel", args.fuel.is_some()),
+        ("mem_mb", args.mem_mb.is_some()),
+        ("wall_ms", args.wall_ms.is_some()),
+        ("description", args.description.is_some()),
+        ("compose", args.compose.is_some()),
+        ("object_data", args.object_data.is_some()),
+        ("event", args.event.is_some()),
+        ("llm", args.llm.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(k, given)| given.then_some(k))
+    .collect();
+    let message = format!(
+        "deploy_verb cannot change {} on an existing verb yet: that replaces the verb through \
+         POST /v1/modules, and a host that creates verbs public would expose it until its \
+         policy is put back. It needs a host that creates verbs private (coming next). Nothing \
+         was changed. A redeploy with only `source` (and optionally `language`) still works \
+         and keeps the verb's declarations and policy.",
+        named.join(", ")
+    );
     let mut result = CallToolResult::structured_error(json!({
-        "title": "options redeploy refused",
+        "title": "options redeploy not supported",
         "detail": message,
+        "options": named,
     }));
     result.content = vec![ContentBlock::text(message)];
     result
-}
-
-/// `GET <route>/meta` -> the verb descriptor. Unreadable is a refusal, never a lossy
-/// redeploy.
-async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<Value, CallToolResult> {
-    match host.read_object(&format!("{route}/meta")).await {
-        Ok(Invocation::Ok { body, .. }) => Ok(body.get("verb").cloned().unwrap_or(body)),
-        Ok(Invocation::Problem(p)) => Err(refusal(format!(
-            "an options redeploy needs read on the verb: GET {route}/meta failed ({}). \
-             Nothing was changed.",
-            p.detail.as_deref().unwrap_or("no detail")
-        ))),
-        Err(err) => Err(refusal(format!(
-            "an options redeploy needs read on the verb: GET {route}/meta failed ({err}). \
-             Nothing was changed."
-        ))),
-    }
-}
-
-/// The three policy keys a replacement can reset; `owner` is never written back.
-const POLICY_KEYS: [&str; 3] = ["read", "execute", "write"];
-
-async fn read_policy(host: &HostCall<'_>, route: &str) -> Result<Value, CallToolResult> {
-    match host.read_object(&format!("{route}/policy")).await {
-        Ok(Invocation::Ok { body, .. }) => Ok(body),
-        Ok(Invocation::Problem(p)) => Err(refusal(format!(
-            "an options redeploy needs read on the verb's policy: GET {route}/policy failed \
-             ({}). Nothing was changed.",
-            p.detail.as_deref().unwrap_or("no detail")
-        ))),
-        Err(err) => Err(refusal(format!(
-            "an options redeploy needs read on the verb's policy: GET {route}/policy failed \
-             ({err}). Nothing was changed."
-        ))),
-    }
-}
-
-/// After the POST: re-read the policy and, if it differs from `before`, put `before`
-/// back. `Ok(true)` = restored, `Ok(false)` = nothing to restore.
-async fn restore_policy(host: &HostCall<'_>, route: &str, before: &Value) -> Result<bool, String> {
-    let after = match host.read_object(&format!("{route}/policy")).await {
-        Ok(Invocation::Ok { body, .. }) => body,
-        Ok(Invocation::Problem(p)) => {
-            return Err(format!(
-                "re-reading the policy failed: {}",
-                p.detail.as_deref().unwrap_or("no detail")
-            ))
-        }
-        Err(err) => return Err(format!("re-reading the policy failed: {err}")),
-    };
-    let pick = |v: &Value| -> serde_json::Map<String, Value> {
-        POLICY_KEYS
-            .iter()
-            .filter_map(|k| v.get(*k).map(|x| (k.to_string(), x.clone())))
-            .collect()
-    };
-    let wanted = pick(before);
-    if wanted == pick(&after) {
-        return Ok(false);
-    }
-    match host
-        .put_object(&format!("{route}/policy"), &Value::Object(wanted))
-        .await
-    {
-        Ok(Invocation::Ok { .. }) => Ok(true),
-        Ok(Invocation::Problem(p)) => Err(format!(
-            "putting the previous policy back failed: {}",
-            p.detail.as_deref().unwrap_or("no detail")
-        )),
-        Err(err) => Err(format!("putting the previous policy back failed: {err}")),
-    }
 }
 
 /// Append a hint line naming the authoring guide to a tool error's text content — see
@@ -696,7 +538,7 @@ mod tests {
             "source": "return 1;"
         })))
         .unwrap();
-        assert_eq!(args.language, "text/javascript");
+        assert_eq!(args.language_or_default(), "text/javascript");
     }
 
     #[test]
@@ -772,7 +614,7 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
@@ -806,7 +648,7 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Action,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: Some(vec!["demo:greet".to_string(), "demo:wave".to_string()]),
             produces: Some("text/plain".to_string()),
@@ -848,7 +690,7 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
@@ -898,7 +740,7 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "not valid js".to_string(),
             calls: None,
             produces: None,
@@ -972,7 +814,7 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "not valid js".to_string(),
             calls: None,
             produces: None,
@@ -1118,7 +960,7 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
@@ -1159,7 +1001,7 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
@@ -1197,7 +1039,7 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
@@ -1242,15 +1084,6 @@ mod m9_deploy_tests {
         json!({"owner": "sub:wiz", "read": "public", "execute": "public", "write": "owner"})
     }
 
-    fn widened_policy() -> Value {
-        json!({
-            "owner": "sub:wiz",
-            "read": ["public"],
-            "execute": ["sub:wiz", "sub:bob"],
-            "write": ["owner", "sub:bob"]
-        })
-    }
-
     /// A deployed owner-run verb with every declaration the redeploy must preserve: a
     /// wildcard `calls` edge, limits, a description, `produces`, `runsAs`, `invoker`, and
     /// every grant.
@@ -1284,18 +1117,6 @@ mod m9_deploy_tests {
             "runsAs": "owner",
             "invoker": true
         })
-    }
-
-    /// Interfaces of a verb whose compose/event/llm grants were withheld at deploy time.
-    fn withheld_descriptor() -> Value {
-        let mut d = full_descriptor();
-        d["capabilities"]["interfaces"] = json!([
-            "rest-act:plugin/host",
-            "rest-act:plugin/object",
-            "rest-act:plugin/identity"
-        ]);
-        d["capabilities"]["networkAccess"] = json!("none");
-        d
     }
 
     /// A deliberately plain verb: caller-runs, no extras.
@@ -1472,13 +1293,6 @@ mod m9_deploy_tests {
         posts.remove(0)
     }
 
-    fn policy_puts(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
-        host.requests()
-            .into_iter()
-            .filter(|r| r.method == "PUT" && r.path.ends_with("/policy"))
-            .collect()
-    }
-
     fn all_text(result: &CallToolResult) -> String {
         result
             .content
@@ -1497,23 +1311,6 @@ mod m9_deploy_tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
-    }
-
-    /// The query a redeploy of `full_descriptor()` must send when nothing is overridden.
-    fn full_descriptor_query() -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("verb", ROUTE),
-            ("kind", "function"),
-            ("lang", "text/javascript"),
-            ("calls", "*:accept,demo:greet"),
-            ("fuel", "5000000"),
-            ("mem_mb", "64"),
-            ("wall_ms", "2000"),
-            ("produces", "text/plain"),
-            ("description", "Shouts."),
-            ("runs_as", "owner"),
-            ("invoker", "1"),
-        ]
     }
 
     // --- create: new route --------------------------------------------------------------
@@ -1624,244 +1421,106 @@ mod m9_deploy_tests {
 
     // --- options redeploy (V2): declaration-preserving -------------------------------------
 
-    #[tokio::test]
-    async fn options_redeploy_changing_only_wall_ms_changes_only_the_duration() {
-        let host = host_for(World::with(full_descriptor())).await;
-        let (result, changed) = deploy(&host, json!({"wall_ms": 20000})).await;
-        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
-        assert!(changed);
-        let post = one_post(&host);
-        let mut want = pairs(&full_descriptor_query());
-        want.insert("wall_ms".into(), "20000".into());
-        assert_eq!(
-            query(&post),
-            want,
-            "everything but wall_ms must round-trip from the descriptor: calls (including the \
-             `*:accept` wildcard), the other limits, description, produces, runs_as, invoker; \
-             no `exec` (the caller gave none) and no grant is withheld (all were granted)"
-        );
-        assert_eq!(post.body, b"return 1;");
-        assert_eq!(structured(&result)["created"], json!(false));
-    }
-
-    #[tokio::test]
-    async fn options_redeploy_changing_only_description_keeps_the_limits_exactly() {
-        let host = host_for(World::with(full_descriptor())).await;
-        let (_, _) = deploy(&host, json!({"description": "Louder."})).await;
-        let mut want = pairs(&full_descriptor_query());
-        want.insert("description".into(), "Louder.".into());
-        // maxDurationSeconds 2.0 must come back as wall_ms=2000 (seconds to milliseconds), not
-        // 2, 2.0 or dropped; maxMemoryBytes 67108864 as mem_mb=64.
-        assert_eq!(query(&one_post(&host)), want);
-    }
-
-    #[tokio::test]
-    async fn options_redeploy_round_trips_withheld_grants() {
-        let host = host_for(World::with(withheld_descriptor())).await;
-        let (_, _) = deploy(&host, json!({"wall_ms": 3000})).await;
-        let q = query(&one_post(&host));
-        for cap in ["compose", "event", "llm"] {
-            assert_eq!(
-                q.get(cap).map(String::as_str),
-                Some("deny"),
-                "a grant the verb never had must not be silently widened by a redeploy: {q:?}"
-            );
-        }
-        assert!(
-            !q.contains_key("object"),
-            "object WAS granted, so nothing is sent: {q:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn options_redeploy_invoker_false_drops_the_grant_and_runs_as_stays() {
-        let host = host_for(World::with(full_descriptor())).await;
-        let (_, _) = deploy(&host, json!({"invoker": false})).await;
-        let q = query(&one_post(&host));
-        assert!(!q.contains_key("invoker"), "{q:?}");
-        assert_eq!(q.get("runs_as").map(String::as_str), Some("owner"), "{q:?}");
-    }
-
-    #[tokio::test]
-    async fn options_redeploy_can_add_runs_as_to_a_plain_verb() {
-        let host = host_for(World::with(plain_descriptor())).await;
-        let (_, _) = deploy(&host, json!({"runs_as": "owner"})).await;
-        let q = query(&one_post(&host));
-        assert_eq!(q.get("runs_as").map(String::as_str), Some("owner"), "{q:?}");
-        assert!(!q.contains_key("invoker"), "{q:?}");
-        assert!(!q.contains_key("description"), "{q:?}");
-    }
-
-    /// Orchestrator ruling 3: `calls`/`produces` named for an EXISTING route are
-    /// declarations, never silently dropped by a bare `PUT :code`. They take the options
-    /// path (the host's `POST /v1/modules` accepts both) and override the descriptor's.
-    #[tokio::test]
-    async fn calls_and_produces_on_an_existing_route_are_carried_not_ignored() {
-        let host = host_for(World::with(full_descriptor())).await;
-        let (result, _) = deploy(
-            &host,
-            json!({"calls": ["demo:wave"], "produces": "text/html"}),
-        )
-        .await;
-        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
-        let q = query(&one_post(&host));
-        assert_eq!(
-            q.get("calls").map(String::as_str),
-            Some("demo:wave"),
-            "{q:?}"
-        );
-        assert_eq!(
-            q.get("produces").map(String::as_str),
-            Some("text/html"),
-            "{q:?}"
-        );
-        assert_eq!(q.get("wall_ms").map(String::as_str), Some("2000"), "{q:?}");
-        assert!(
-            host.requests()
-                .iter()
-                .all(|r| !(r.method == "PUT" && r.path.ends_with("/code"))),
-            "not a bare PUT"
-        );
-    }
-
     // --- policy: read before and after, restore unless exec was given ----------------------
 
+    // --- options redeploy of an existing route is refused (review B1, orchestrator ruling) ---
+
+    /// Every option, each alone, on an existing route: a tool error naming it, and nothing
+    /// but discovery reaches the host. (Includes `calls`/`produces`, which ride the same
+    /// replacing path and must never be silently dropped.)
     #[tokio::test]
-    async fn options_redeploy_restores_a_policy_the_host_reset() {
-        let mut world = World::with(full_descriptor());
-        world.policy = widened_policy();
-        world.post_resets_policy = true;
-        let host = host_for(world).await;
-        let (result, _) = deploy(&host, json!({"wall_ms": 20000})).await;
-        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
-
-        let puts = policy_puts(&host);
-        assert_eq!(puts.len(), 1, "the prior policy is put back exactly once");
-        let body: Value = serde_json::from_slice(&puts[0].body).unwrap();
-        for key in ["read", "execute", "write"] {
-            assert_eq!(body[key], widened_policy()[key], "{key}: {body}");
+    async fn every_option_on_an_existing_route_is_refused_and_nothing_is_sent() {
+        for extra in [
+            json!({"runs_as": "owner"}),
+            json!({"invoker": true}),
+            json!({"invoker": false}),
+            json!({"exec": "owner"}),
+            json!({"exec": "public"}),
+            json!({"fuel": 1000}),
+            json!({"mem_mb": 16}),
+            json!({"wall_ms": 20000}),
+            json!({"description": "Louder."}),
+            json!({"compose": "deny"}),
+            json!({"object_data": "deny"}),
+            json!({"event": "deny"}),
+            json!({"llm": "deny"}),
+            json!({"calls": ["demo:wave"]}),
+            json!({"calls": []}),
+            json!({"produces": "text/html"}),
+        ] {
+            let host = host_for(World::with(full_descriptor())).await;
+            let (result, changed) = deploy(&host, extra.clone()).await;
+            assert_eq!(result.is_error, Some(true), "{extra}");
+            assert!(!changed, "{extra}");
+            let key = extra
+                .as_object()
+                .and_then(|m| m.keys().next().cloned())
+                .unwrap_or_default();
+            assert!(
+                all_text(&result).contains(&key),
+                "{extra}: {}",
+                all_text(&result)
+            );
+            assert!(
+                all_text(&result).contains("source"),
+                "must say a source-only redeploy still works: {}",
+                all_text(&result)
+            );
+            let sent: Vec<String> = host
+                .requests()
+                .iter()
+                .filter(|r| !r.path.starts_with("/.well-known"))
+                .map(|r| format!("{} {}", r.method, r.path))
+                .collect();
+            assert!(
+                sent.is_empty(),
+                "{extra}: nothing may be sent, got {sent:?}"
+            );
         }
-        assert_eq!(structured(&result)["policyRestored"], json!(true));
+    }
 
-        // Order: the policy is read before the POST and again after it.
-        let order: Vec<String> = host
+    /// A source-only redeploy still works, never touches the policy, and keeps the verb's
+    /// own source media type unless the caller names one (review spec gap).
+    #[tokio::test]
+    async fn source_only_redeploy_keeps_the_descriptors_media_type_unless_language_is_given() {
+        let mut descriptor = full_descriptor();
+        descriptor["sourceMediaType"] = json!("text/x-custom");
+        let host = host_for(World::with(descriptor.clone())).await;
+        let (result, _) = deploy(&host, json!({})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let put = host
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "PUT")
+            .expect("a PUT :code");
+        assert_eq!(put.header("content-type"), Some("text/x-custom"));
+        assert!(host
             .requests()
             .iter()
-            .filter(|r| r.path.ends_with("/policy") || r.path.starts_with("/v1/modules"))
-            .map(|r| format!("{} {}", r.method, r.path.split('?').next().unwrap_or("")))
-            .collect();
+            .all(|r| !r.path.contains("policy") && r.method != "POST"));
+
+        let host = host_for(World::with(descriptor)).await;
+        let (_, _) = deploy(&host, json!({"language": "text/javascript"})).await;
+        let put = host
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "PUT")
+            .unwrap();
+        assert_eq!(put.header("content-type"), Some("text/javascript"));
+    }
+
+    /// A create with no `language` is `text/javascript`.
+    #[tokio::test]
+    async fn create_without_language_uses_text_javascript() {
+        let host = host_for(World::absent()).await;
+        let (_, _) = deploy(&host, json!({})).await;
         assert_eq!(
-            order,
-            vec![
-                format!("GET /v1/{ROUTE}/policy"),
-                "POST /v1/modules".to_string(),
-                format!("GET /v1/{ROUTE}/policy"),
-                format!("PUT /v1/{ROUTE}/policy"),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn options_redeploy_leaves_a_policy_the_host_preserved_alone() {
-        let mut world = World::with(full_descriptor());
-        world.policy = widened_policy();
-        world.post_resets_policy = false;
-        let host = host_for(world).await;
-        let (result, _) = deploy(&host, json!({"wall_ms": 20000})).await;
-        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
-        assert!(
-            policy_puts(&host).is_empty(),
-            "nothing changed, so nothing is put back"
-        );
-        assert_ne!(structured(&result)["policyRestored"], json!(true));
-    }
-
-    #[tokio::test]
-    async fn options_redeploy_with_exec_sends_it_and_does_not_restore_over_it() {
-        let mut world = World::with(full_descriptor());
-        world.policy = widened_policy();
-        world.post_resets_policy = true;
-        let host = host_for(world).await;
-        let (result, _) = deploy(&host, json!({"exec": "owner"})).await;
-        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
-        let q = query(&one_post(&host));
-        assert_eq!(q.get("exec").map(String::as_str), Some("owner"), "{q:?}");
-        assert!(
-            policy_puts(&host).is_empty(),
-            "the caller asked to change the policy; restoring the old one would undo that"
-        );
-        assert_ne!(structured(&result)["policyRestored"], json!(true));
-    }
-
-    #[tokio::test]
-    async fn a_failed_policy_restore_is_never_reported_as_a_clean_success() {
-        let mut world = World::with(full_descriptor());
-        world.policy = widened_policy();
-        world.post_resets_policy = true;
-        world.put_policy_status = 403;
-        let host = host_for(world).await;
-        let (result, _) = deploy(&host, json!({"wall_ms": 20000})).await;
-        assert_ne!(structured(&result)["policyRestored"], json!(true));
-        let text = all_text(&result).to_lowercase();
-        assert!(
-            result.is_error == Some(true) || text.contains("policy"),
-            "the deploy succeeded but the policy was reset and could not be put back; the \
-             caller must be told, got: {text}"
-        );
-        assert!(
-            text.contains("policy"),
-            "the result must name the policy: {text}"
+            query(&one_post(&host)).get("lang").map(String::as_str),
+            Some("text/javascript")
         );
     }
 
     // --- refusals ---------------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn unreadable_meta_refuses_the_options_redeploy_and_sends_no_post() {
-        let mut world = World::with(full_descriptor());
-        world.meta_status = 403;
-        let host = host_for(world).await;
-        let (result, changed) = deploy(&host, json!({"wall_ms": 20000})).await;
-        assert_eq!(result.is_error, Some(true));
-        assert!(!changed);
-        assert!(
-            all_text(&result).contains("an options redeploy needs read on the verb"),
-            "{}",
-            all_text(&result)
-        );
-        assert!(
-            module_posts(&host).is_empty() && host.requests().iter().all(|r| r.method == "GET"),
-            "a lossy redeploy must never be attempted: {:?}",
-            host.requests()
-                .iter()
-                .map(|r| format!("{} {}", r.method, r.path))
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_non_owner_exec_on_a_replacement_surfaces_the_hosts_400() {
-        let mut world = World::with(full_descriptor());
-        world.post_reply = Some((
-            400,
-            r#"{"status":400,"restact_code":"invalid-input","detail":"exec is a policy shorthand; a non-owner redeploy may not change policy this way"}"#
-                .to_string(),
-        ));
-        let host = host_for(world).await;
-        let (result, changed) = deploy(&host, json!({"exec": "public"})).await;
-        assert_eq!(result.is_error, Some(true));
-        assert!(!changed);
-        assert_eq!(structured(&result)["status"], json!(400));
-        assert!(
-            all_text(&result).contains("policy shorthand"),
-            "the host's reason must reach the caller: {}",
-            all_text(&result)
-        );
-        assert!(
-            policy_puts(&host).is_empty(),
-            "a refused deploy must not trigger a policy restore"
-        );
-    }
 
     /// `POST /v1/modules` ignores If-Match, so an options redeploy cannot honour it either
     /// (SPEC-GAPS (k), the 2026-10-03 ruling): refused, never sent, never silently
@@ -2042,19 +1701,5 @@ mod m9_deploy_tests {
         let host = host_for(World::with(plain_descriptor())).await;
         let (result, _) = deploy(&host, json!({"source": LLM_SOURCE})).await;
         assert_no_warning(&result);
-    }
-
-    #[tokio::test]
-    async fn d12_warns_on_an_options_redeploy_of_an_existing_owner_verb() {
-        let host = host_for(World::with(full_descriptor())).await;
-        let (result, _) = deploy(&host, json!({"wall_ms": 20000, "source": LLM_SOURCE})).await;
-        assert_d12_warning(&result);
-    }
-
-    #[tokio::test]
-    async fn d12_warns_when_an_options_redeploy_makes_a_plain_verb_owner_run() {
-        let host = host_for(World::with(plain_descriptor())).await;
-        let (result, _) = deploy(&host, json!({"runs_as": "owner", "source": LLM_SOURCE})).await;
-        assert_d12_warning(&result);
     }
 }

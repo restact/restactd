@@ -2,7 +2,7 @@
 # M9 — request plumbing: opt-in flag matrix (DESIGN.md D22), `host_features`, request options
 # (`if_match`, `filter`), `VERBSMITH_REQUEST_TIMEOUT_SECS`, and compact tool output. Written
 # BEFORE the implementation (TDD): task 1's cases were red until it landed; the deploy_verb rounds
-# (run_deploy_round, run_deploy_auth_round) are red until M9 task 2 lands.
+# (run_deploy_round, run_deploy_auth_round) cover M9 task 2.
 #
 # Port/kill discipline: this suite runs its host on its OWN port and kills only by the PID lib.sh
 # recorded (`stop_host`) — it deliberately has no by-pattern kill (the older suites' `pkill -f`
@@ -295,7 +295,7 @@ meta_of()   { curl -gs "$BASE/v1/$1/meta" | jq -S '.verb'; }
 policy_of() { curl -gs "$BASE/v1/$1/policy" | jq -S '.'; }
 
 run_deploy_round() {
-  say "M9 task 2 — deploy_verb options: create, declaration-preserving redeploy, policy, created, D12 echo"
+  say "M9 task 2 — deploy_verb options: create, options redeploy refused, created, D12 echo"
   start_host "$HOSTENV" || exit 1
   mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_VERB_ADMIN=1
 
@@ -324,44 +324,22 @@ run_deploy_round() {
     "$BASE/v1/modules?verb=demo:pol&kind=action&lang=text/javascript&runs_as=owner&invoker=1&description=Owns+it.&calls=*:accept")
   [ "$RC" = "201" ] || bad "seed of demo:pol failed (RC=$RC)"
 
-  # --- an options redeploy changing ONLY wall_ms: a meta diff shows only the duration ---
-  BEFORE=$(meta_of demo:pol)
-  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:2}; }","wall_ms":1500}}'
-  if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and .result.structuredContent.created == false' >/dev/null 2>&1; then
-    ok "options redeploy succeeds and reports created:false"
-  else
-    bad "options redeploy should succeed with created:false: $BODY"
-  fi
-  AFTER=$(meta_of demo:pol)
-  if [ "$(printf '%s' "$BEFORE" | jq -S '.capabilities.maxDurationSeconds = 1.5')" = "$AFTER" ]; then
-    ok "meta diff after redeploy(wall_ms=1500): only maxDurationSeconds changed (runsAs, invoker, description, calls, limits, grants survive)"
-  else
-    bad "the redeploy changed more than the duration: $(diff <(printf '%s' "$BEFORE") <(printf '%s' "$AFTER") | head -20)"
-  fi
-
-  # --- policy: widened before, unchanged after a redeploy that names no exec ---
+  # --- an options redeploy of an EXISTING route is refused, sends nothing, and leaves the
+  # verb's declarations and policy exactly as they were (POST /v1/modules would reset the policy
+  # to public on today's host; review B1) ---
   req PUT "$BASE/v1/demo:pol/policy" '{"execute":["owner"]}'
   is_2xx || bad "seed policy PUT failed ($RC): $BODY"
+  BEFORE=$(meta_of demo:pol)
   PBEFORE=$(policy_of demo:pol)
-  if printf '%s' "$PBEFORE" | jq -e '.execute == "owner"' >/dev/null 2>&1; then
-    ok "seed: policy narrowed to execute=owner (differs from the host's replacement default)"
-  else
-    bad "seed policy not as expected: $PBEFORE"
-  fi
-  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:3}; }","wall_ms":1600}}'
-  if [ "$(policy_of demo:pol)" = "$PBEFORE" ]; then
-    ok "a redeploy without exec leaves the policy unchanged"
-  else
-    bad "policy changed across a redeploy that named no exec: $(policy_of demo:pol)"
-  fi
-
-  # --- exec given: it is applied ---
-  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:4}; }","exec":"public"}}'
-  if policy_of demo:pol | jq -e '.execute == "public"' >/dev/null 2>&1; then
-    ok "a redeploy that names exec=public applies it (the policy is not restored over it)"
-  else
-    bad "exec=public was not applied: $(policy_of demo:pol)"
-  fi
+  for ARGS in '"wall_ms":1500' '"exec":"public"' '"runs_as":"owner"' '"llm":"deny"' '"calls":["demo:x"]' '"description":"x"'; do
+    mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:2}; }",'"$ARGS"'}}'
+    if printf '%s' "$BODY" | jq -e '.result.isError == true and ([.result.content[].text] | join(" ") | test("cannot change"))' >/dev/null 2>&1 \
+       && [ "$(meta_of demo:pol)" = "$BEFORE" ] && [ "$(policy_of demo:pol)" = "$PBEFORE" ]; then
+      ok "options redeploy of an existing route ($ARGS) is refused; meta and policy untouched"
+    else
+      bad "options redeploy ($ARGS) should be refused with nothing changed: $BODY"
+    fi
+  done
 
   # --- source-only redeploy: declarations and policy untouched, created:false ---
   BEFORE=$(meta_of demo:pol)
@@ -406,7 +384,7 @@ run_deploy_round() {
 }
 
 run_deploy_auth_round() {
-  say "M9 task 2 — a non-owner write-grantee passing exec on a replacement gets the host's 400"
+  say "M9 task 2 — a non-owner write-grantee passing exec on an existing verb is refused"
   local WIZ BOB
   WIZ=$(mint '{"sub":"wiz","exp":9999999999}')
   BOB=$(mint '{"sub":"bob","exp":9999999999}')
@@ -420,12 +398,11 @@ run_deploy_auth_round() {
   mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$BOB" VERBSMITH_ALLOW_VERB_ADMIN=1
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"co","kind":"function","source":"function invoke(i){ return {ok:2}; }","exec":"public"}}'
   if printf '%s' "$BODY" | jq -e '
-      .result.isError == true and (.result.structuredContent.status == 400)
-      and ([.result.content[].text] | join(" ") | test("exec"))
+      .result.isError == true and ([.result.content[].text] | join(" ") | test("cannot change exec"))
     ' >/dev/null 2>&1; then
-    ok "a non-owner passing exec on a replacement: tool error carrying the host's 400 (ADR-0060 D2)"
+    ok "a non-owner passing exec on an existing verb: refused by the bridge before anything is sent"
   else
-    bad "expected a 400 tool error for a non-owner exec: $BODY"
+    bad "expected a refusal for exec on an existing verb: $BODY"
   fi
   PAFTER=$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/v1/demo:co/policy" | jq -S '.')
   [ "$PBEFORE" = "$PAFTER" ] && ok "the refused redeploy left demo:co's policy as it was" || bad "policy moved: $PAFTER"

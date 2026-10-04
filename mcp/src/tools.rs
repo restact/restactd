@@ -760,7 +760,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
         "language".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "Source media type, e.g. \"text/javascript\". Defaults to \"text/javascript\" if omitted.",
+            "description": "Source media type, e.g. \"text/javascript\". On a new verb it defaults to \"text/javascript\"; on a redeploy it defaults to the verb's own media type.",
         }),
     );
     properties.insert(
@@ -789,7 +789,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
         "description".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "A one-line description recorded on the verb. On an existing route, naming this (or any option below) redeploys through POST /v1/modules, carrying over every declaration you do not name."
+            "description": "A one-line description recorded on the verb. Options (this and everything below, plus calls/produces) apply to a NEW verb only; naming one on an existing verb is refused until the host creates verbs private. A redeploy with only `source` keeps the verb's declarations and policy."
         }),
     );
     for (key, what) in [

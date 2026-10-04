@@ -1420,40 +1420,42 @@ different hazard from registering a schedule or reading files, and an operator s
 without the others. Default-open for the new flags was rejected: these tools change who a verb runs
 as and what the host does on its own clock, so an upgrade must never grant them.
 
-### D23 — `deploy_verb` options, declaration-preserving redeploys, `created`, the D12 echo
+### D23 — `deploy_verb` options on a new verb, a refused options redeploy, `created`, the D12 echo
 
-**Decision.** `deploy_verb` takes every option the web UI's deploy panel does. Ungated (under
-`ALLOW_DEPLOY`): `fuel`, `mem_mb`, `wall_ms`, `description`, and the four withholds `compose`,
-`object_data`, `event`, `llm`, each a closed enum of `"deny"` only. Under `ALLOW_VERB_ADMIN`:
-`runs_as` (`"owner"` only), `invoker` (bool; `false` is omitted, the host takes only `invoker=1`),
-`exec` (`"public"|"owner"`). A value outside its set is `invalid_params` at parse time, because the
-host reads an unknown value as unset and a swallowed "grant" would be confidently false.
+**Decision.** `deploy_verb` takes every option the web UI's deploy panel does, **for a new verb**.
+Ungated (under `ALLOW_DEPLOY`): `fuel`, `mem_mb`, `wall_ms`, `description`, and the four withholds
+`compose`, `object_data`, `event`, `llm`, each a closed enum of `"deny"` only. Under
+`ALLOW_VERB_ADMIN`: `runs_as` (`"owner"` only), `invoker` (bool; `false` is omitted, the host takes
+only `invoker=1`), `exec` (`"public"|"owner"`). A value outside its set is `invalid_params` at parse
+time, because the host reads an unknown value as unset and a swallowed "grant" would be
+confidently false.
 
 **The withhold for object data is `object_data`, not `object`.** The host's query parameter is
 `object=deny`, but `object` is already this tool's route-object argument; one JSON key cannot be
 both. The bridge maps `object_data` to the host's `object`.
 
-**Three paths, told apart by discovery and by whether any declaration was named.**
+**Two paths, told apart by discovery.**
 1. New route: `POST /v1/modules` with exactly the given parameters; `created: true`. Nothing is
    read first.
 2. Existing route, no declaration named: a bare `PUT :code`; `created: false`; policy and
-   declarations untouched. (A `calls` or `produces` named on an existing route counts as a
-   declaration: the options path carries it, since the host accepts both there, rather than a bare
-   PUT silently dropping it.)
-3. Existing route, any declaration named (the "V2" redeploy): `GET :meta`, rebuild the full
-   declaration set from the descriptor (`calls` from `callGraph`, `fuel`/`mem_mb`/`wall_ms` from
-   `capabilities`, withheld grants from the missing `rest-act:plugin/*` interfaces, `produces`,
-   `description`, `runsAs`, `invoker`), override only the given arguments, `POST /v1/modules`.
-   `POST /v1/modules` replaces every declaration, so omitting one would silently reset it.
-   `exec` is sent only when the caller gave it.
+   declarations untouched. `language` defaults to the verb's own `sourceMediaType` from discovery
+   (`text/javascript` only when none is recorded); a create defaults to `text/javascript`. The
+   schema carries no `language` default, so an explicit choice is detectable.
 
-**Policy.** Unless `exec` was given, the policy is read before the POST and again after; if it
-differs, the prior `read`/`execute`/`write` are `PUT` back and the result carries
-`policyRestored: true`. This is correct whether the host resets policy on an owner replacement or
-keeps it (ADR-0108 D3). A restore that fails is not a clean success: the result is a tool error
-naming the policy (the verb IS deployed). `GET :meta` or `GET :policy` unreadable refuses the
-redeploy with "an options redeploy needs read on the verb" and sends nothing: never a lossy
-redeploy.
+**Refused: an options redeploy of an existing route.** Naming any of `calls`, `produces`,
+`runs_as`, `invoker`, `exec`, a limit, `description` or a withhold on a verb that already exists is a
+tool error that names them and sends nothing. Reason: replacing a verb goes through
+`POST /v1/modules`, which on today's host builds a fresh default policy (read and execute public)
+and applies it before any caller could put the prior policy back; the bridge cannot make that atomic.
+A first implementation (declaration-preserving, restoring the policy afterwards) was proven by
+execution to expose an owner-only elevated verb to other principals during the window, and to
+leave it exposed when the restore failed. Re-enabling it waits for a host whose upload path
+creates and replaces verbs private (the next PR). A source-only redeploy still works.
+
+**Known exposure on a NEW verb (pre-existing, not introduced here).** On today's host a verb
+created with options, including `runs_as=owner`, is public between its create and any policy write.
+The web UI's deploy path has the same window. It is closed by the born-private upload path, not by
+this bridge.
 
 **`if_match`.** Only on a plain code redeploy. It is refused on a new route and on an options
 redeploy, both of which go through `POST /v1/modules`, which ignores it (D22, `SPEC-GAPS.md` (k)).
@@ -1461,11 +1463,6 @@ redeploy, both of which go through `POST /v1/modules`, which ignores it (D22, `S
 **D12 echo.** When the resulting verb runs as its owner and its source references the `llm`
 global, the result carries `warnings: ["..."]` (also a model-visible text block): an elevated verb
 that uses `llm` makes its `execute` policy the spend policy of every connector it names (upstream
-ADR-0095 B4). Non-blocking. The runs-as comes from the argument (create), the rebuilt declaration
-set (options redeploy) or discovery's `runsAs` (source-only redeploy). Detection is textual
-(identifier `llm`, no identifier character either side), so a string or comment over-warns; obfuscated
-access is a documented residual.
-
-**Known residual.** A redeploy carries a withheld grant forward from the descriptor's interface
-list. A verb whose old source never imported `llm` (so the interface is absent) keeps `llm`
-withheld even if the new source does; the host then refuses the import, which is the safe direction.
+ADR-0095 B4). Non-blocking. The runs-as comes from the argument (create) or discovery's `runsAs`
+(source-only redeploy). Detection is textual (identifier `llm`, no identifier character either
+side), so a string or comment over-warns; obfuscated access is a documented residual.
