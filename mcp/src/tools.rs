@@ -138,14 +138,16 @@ const RESERVED_NAMES: [&str; 7] = [
     INVOKE_VERB_TOOL_NAME,
 ];
 
-/// The one `if_match` property every write tool carries (M9, D22).
-fn if_match_property() -> Value {
+/// The `if_match` property, offered ONLY where the host enforces If-Match (`put_object`,
+/// `delete_object`, `deploy_verb`'s redeploy; M9 fix round 1, DESIGN.md D22).
+fn if_match_property(what: &str) -> Value {
     json!({
         "type": "string",
-        "description": "An ETag, sent as If-Match: the write is refused with 412 unless the \
-            resource still has this ETag. Needs the host's `conditional-requests` feature; \
-            a host that does not advertise it gets a tool error, never a silently \
-            unconditional write."
+        "description": format!(
+            "An ETag, sent as If-Match: {what} is refused with 412 unless the resource still \
+             has this ETag. Needs the host's `conditional-requests` feature; a host without \
+             it gets a tool error, never a silently unconditional write."
+        )
     })
 }
 
@@ -790,7 +792,14 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             "description": "A one-line description recorded on the verb."
         }),
     );
-    properties.insert("if_match".to_string(), if_match_property());
+    properties.insert(
+        "if_match".to_string(),
+        if_match_property(
+            "the redeploy (PUT :code) of an EXISTING route. A new route is created through \
+             POST /v1/modules, which ignores If-Match, so the option is refused there and \
+             the deploy",
+        ),
+    );
     // D22: the arguments that change who a verb runs as or who may run it exist ONLY
     // under VERBSMITH_ALLOW_VERB_ADMIN, absent from the schema otherwise (and refused at
     // call time, `admin_tools::check_deploy_args`).
@@ -864,7 +873,6 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "The verb name to delete, e.g. \"shout\" in \"demo:shout\"."
         }),
     );
-    properties.insert("if_match".to_string(), if_match_property());
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -1069,7 +1077,7 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "String-valued properties to write."
         }),
     );
-    properties.insert("if_match".to_string(), if_match_property());
+    properties.insert("if_match".to_string(), if_match_property("the write"));
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -1102,7 +1110,7 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /v1 prefix)."
         }),
     );
-    properties.insert("if_match".to_string(), if_match_property());
+    properties.insert("if_match".to_string(), if_match_property("the write"));
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -3452,5 +3460,41 @@ mod tests {
         );
         assert!(!text.contains('\n'));
         assert_eq!(result.structured_content, Some(body));
+    }
+
+    #[test]
+    fn if_match_is_offered_only_where_the_host_enforces_it() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            allow_data_writes: true,
+            allow_verb_admin: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let has = |name: &str| {
+            find_tool(&catalog, name)
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.contains_key("if_match"))
+        };
+        for name in ["put_object", "delete_object", "deploy_verb"] {
+            assert!(has(name), "{name} is host-enforced: if_match belongs");
+        }
+        for name in [
+            "delete_verb",
+            "rollback_verb",
+            "set_verb_policy",
+            "set_verb_props",
+            "get_object",
+            "list_objects",
+            "invoke_verb",
+        ] {
+            assert!(
+                !has(name),
+                "{name}: the host ignores If-Match, the schema must not offer it"
+            );
+        }
     }
 }

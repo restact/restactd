@@ -123,10 +123,27 @@ pub async fn deploy_impl(
 ) -> Result<(CallToolResult, bool), McpError> {
     let route = format!("{}:{}", args.object, args.verb);
 
-    let doc = host.discover().await.map_err(|err| {
-        McpError::internal_error(format!("discovery failed before deploy: {err}"), None)
-    })?;
+    let doc = match host.discover().await {
+        Ok(doc) => doc,
+        Err(err) if err.downcast_ref::<crate::host::RequestTimedOut>().is_some() => {
+            return tools::host_failure(err).map(|result| (result, false));
+        }
+        Err(err) => {
+            return Err(McpError::internal_error(
+                format!("discovery failed before deploy: {err}"),
+                None,
+            ));
+        }
+    };
     let route_exists = doc.verbs.iter().any(|entry| entry.route == route);
+    // `POST /v1/modules` (a new route) ignores If-Match; only `PUT :code` enforces it.
+    // Never send an option the host will not honour (DESIGN.md D22).
+    if !route_exists && host.if_match_set() {
+        return Ok((
+            crate::admin_tools::if_match_unenforced("deploy_verb creating a NEW route"),
+            false,
+        ));
+    }
 
     let invocation = if route_exists {
         host.put_code(&route, &args.language, &args.source).await

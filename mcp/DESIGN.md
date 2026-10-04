@@ -1380,8 +1380,15 @@ feature (`schedules`, `event-subscriptions`) in discovery, so a flag cannot list
 cannot serve. `VERBSMITH_FILE_ROOT` is carried as a path in `Config` but only its presence reaches
 the catalog; the tasks that read files own the path confinement.
 
-**Request options.** `if_match` (sent as `If-Match`) is accepted on `put_object`, `delete_object`,
-`deploy_verb`, `delete_verb` and `rollback_verb`/`set_verb_policy` when those land; `idempotency_key`
+**Request options.** `if_match` (sent as `If-Match`) is offered ONLY where the host enforces it:
+`put_object`, `delete_object`, and `deploy_verb` on a REDEPLOY of an existing route (`PUT :code`).
+The host ignores `If-Match` on `DELETE :code`, `POST /v1/modules` (a new route), `PUT :policy` and
+`POST :rollback`, and `conditional-requests` is a data-plane token that says nothing about those
+routes (`SPEC-GAPS.md` (k)). So `delete_verb`, `rollback_verb`, `set_verb_policy` and
+`set_verb_props` do not carry the argument in their schema, and every dispatcher refuses it at call
+time with a tool error saying the host does not enforce it on that route; `deploy_verb` learns after
+its discovery fetch whether the route exists and refuses `if_match` on a new route the same way. The
+option is never accepted and then sent unenforced. `idempotency_key`
 (sent as `Idempotency-Key`) on `invoke_verb`, for an action only; `filter`/`read_mask` on
 `list_objects`. Each is checked against a FRESH discovery fetch, made only when the option is given:
 `if_match` needs `conditional-requests`, `filter`/`read_mask` need `object-query`. An option whose

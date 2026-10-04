@@ -272,3 +272,22 @@ convenience filter over an already-ACL-filtered result). The known cost: with a 
 caller may need several `pageToken`-driven round-trips to exhaust one prefix's matches, since the
 filter only ever sees one host page at a time and can't ask the host to skip non-matching entries
 before they're even paginated.
+
+## (k) Verb-management routes ignore `If-Match`, and no token says so — OPEN
+
+**Wanted:** M9's `if_match` option (DESIGN.md D22) on the management writes an agent makes: `DELETE
+:verb/code`, `POST /v1/modules`, `PUT :verb/policy`, `POST :verb/rollback`. A lost-update guard on a
+verb delete or policy change is the same need as on a data-plane write.
+
+**Found:** the reference host honours `If-Match` only on the data plane and on `PUT :verb/code`
+(`host/src/management.rs`); the four routes above read no `If-Match`. The `conditional-requests`
+feature token (`spec/registries/feature-tokens.md`) is scoped to the data plane, so discovery gives a
+client no way to learn which management routes are conditional.
+
+**Recommended:** if conditional management writes are wanted, honour `If-Match` on those routes
+(412 on mismatch) and advertise it by a token. That is a host/standard change and goes through the
+orchestrator and Chris, not this bridge.
+
+**Interim:** verbsmith offers `if_match` only on `put_object`, `delete_object` and `deploy_verb`'s
+redeploy, and refuses it everywhere else (absent from the schema, tool error at call time, never
+sent), so a guard that the host would silently skip is never reported as applied.

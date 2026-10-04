@@ -174,9 +174,9 @@ impl HostClient {
         if let Some(token) = bearer {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await?;
+        let response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
-        let bytes = response.bytes().await?;
+        let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
         if !status.is_success() {
             // Truncated to the same limit `problem::Problem::synthesize` uses for a
             // non-problem+json error body — a misbehaving/non-conformant host
@@ -506,6 +506,11 @@ impl<'a> HostCall<'a> {
     pub fn with_options(mut self, options: RequestOptions) -> HostCall<'a> {
         self.options = options;
         self
+    }
+
+    /// Whether the caller asked for a conditional request (`If-Match`).
+    pub fn if_match_set(&self) -> bool {
+        self.options.if_match.is_some()
     }
 
     fn ctx(&self) -> CallCtx<'_> {

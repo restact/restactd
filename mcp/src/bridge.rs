@@ -212,6 +212,27 @@ impl VerbsmithServer {
         })
     }
 
+    /// `discover_or_error` for a TOOL call: a deadline overrun comes back as `Ok(Err(tool
+    /// error))` that says it timed out, anything else stays the protocol error.
+    async fn discover_for_tool(
+        host: &HostClient,
+        bearer: Option<&str>,
+    ) -> Result<Result<crate::discovery::DiscoveryDoc, CallToolResult>, McpError> {
+        match host.with_bearer(bearer).discover().await {
+            Ok(doc) => Ok(Ok(doc)),
+            Err(err) if err.downcast_ref::<host::RequestTimedOut>().is_some() => {
+                match tools::host_failure(err) {
+                    Ok(result) => Ok(Err(result)),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(err) => Err(McpError::internal_error(
+                format!("discovery failed: {err}"),
+                None,
+            )),
+        }
+    }
+
     /// `Some(tool error)` when `options` name a feature this host does not advertise —
     /// the one fresh discovery fetch happens only when an option was actually given.
     async fn refuse_unadvertised(
@@ -222,7 +243,10 @@ impl VerbsmithServer {
         if options.is_empty() {
             return Ok(None);
         }
-        let doc = Self::discover_or_error(host, bearer).await?;
+        let doc = match Self::discover_for_tool(host, bearer).await? {
+            Ok(doc) => doc,
+            Err(timed_out) => return Ok(Some(timed_out)),
+        };
         Ok(options
             .check_advertised(&doc.service.features)
             .err()
@@ -719,6 +743,9 @@ impl VerbsmithServer {
             ));
         }
 
+        if let Some(refused) = admin_tools::if_match_refusal(name, arguments.as_ref()) {
+            return Ok((refused, false));
+        }
         if name == tools::DEPLOY_VERB_TOOL_NAME {
             admin_tools::check_deploy_args(arguments.as_ref(), &self.gates())?;
         }
@@ -774,6 +801,9 @@ impl VerbsmithServer {
                 None,
             ));
         }
+        if let Some(refused) = admin_tools::if_match_refusal(name, arguments.as_ref()) {
+            return Ok(refused);
+        }
 
         let requested_host = arguments
             .as_ref()
@@ -793,7 +823,10 @@ impl VerbsmithServer {
         if name == tools::LIST_OBJECTS_TOOL_NAME {
             let args = tools::parse_list_objects_args(arguments)?;
             if args.filter.is_some() || args.read_mask.is_some() {
-                let doc = Self::discover_or_error(host, bearer).await?;
+                let doc = match Self::discover_for_tool(host, bearer).await? {
+                    Ok(doc) => doc,
+                    Err(timed_out) => return Ok(timed_out),
+                };
                 if let Err(message) = tools::check_list_options(
                     args.filter.as_deref(),
                     args.read_mask.as_deref(),
@@ -829,6 +862,9 @@ impl VerbsmithServer {
         if let Some(reason) = admin_tools::refusal(name, &self.gates()) {
             return Err(McpError::invalid_params(reason, None));
         }
+        if let Some(refused) = admin_tools::if_match_refusal(name, arguments.as_ref()) {
+            return Ok(refused);
+        }
         let requested_host = arguments
             .as_ref()
             .and_then(|args| args.get("host"))
@@ -839,8 +875,10 @@ impl VerbsmithServer {
             .get(host_idx)
             .ok_or_else(|| McpError::internal_error("no host configured", None))?;
         if name == admin_tools::HOST_FEATURES {
-            let doc = Self::discover_or_error(host, bearer).await?;
-            return Ok(admin_tools::host_features_result(&doc));
+            return Ok(match Self::discover_for_tool(host, bearer).await? {
+                Ok(doc) => admin_tools::host_features_result(&doc),
+                Err(timed_out) => timed_out,
+            });
         }
         Ok(admin_tools::not_implemented(name))
     }
@@ -883,6 +921,11 @@ impl VerbsmithServer {
             .and_then(|args| args.get("host"))
             .and_then(serde_json::Value::as_str);
         let host_idx = self.resolve_host(requested_host)?;
+        if let Some(refused) =
+            admin_tools::if_match_refusal(tools::INVOKE_VERB_TOOL_NAME, arguments.as_ref())
+        {
+            return Ok(refused);
+        }
         let raw_arguments = arguments.clone();
         let args = tools::parse_invoke_verb_args(arguments)?;
         let host = self
@@ -3226,5 +3269,272 @@ mod tests {
 
         let captured = handle.await.unwrap();
         assert_eq!(captured.path, "/v1/ws/m11fixture:rowCreate");
+    }
+
+    // --- M9 fix round 1: if_match scope, call-time refusal arms, option wiring --------
+
+    fn obj(value: serde_json::Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    fn error_text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    const DISCOVERY_CONDITIONAL: &[u8] =
+        br#"{"service":{"features":["conditional-requests","object-query"]},"verbs":[]}"#;
+    const DISCOVERY_BARE: &[u8] = br#"{"service":{"features":["data-plane"]},"verbs":[]}"#;
+    const DISCOVERY_WITH_ROUTE: &[u8] = br#"{"service":{"features":["conditional-requests"]},"verbs":[{"route":"demo:shout","verb":{"name":"shout","kind":"function"}}]}"#;
+    const JSON_CT: &str = "content-type: application/json\r\n";
+
+    /// The host ignores If-Match on `DELETE :code`, so the bridge must refuse the option
+    /// there and never send the request (an unreachable host proves nothing was sent).
+    #[tokio::test]
+    async fn delete_verb_with_if_match_is_refused_and_never_sent() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None);
+        let (result, changed) = server
+            .call_builtin_tool_impl(
+                tools::DELETE_VERB_TOOL_NAME,
+                obj(serde_json::json!({"object": "demo", "verb": "x", "if_match": "\"e\""})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert!(
+            error_text(&result).contains("does not enforce"),
+            "{}",
+            error_text(&result)
+        );
+    }
+
+    #[tokio::test]
+    async fn if_match_is_refused_on_every_tool_whose_route_the_host_does_not_enforce() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None).with_opt_in(true, true, true);
+        for name in [
+            admin_tools::ROLLBACK_VERB,
+            admin_tools::SET_VERB_POLICY,
+            admin_tools::SET_VERB_PROPS,
+        ] {
+            let result = server
+                .call_admin_tool_impl(name, obj(serde_json::json!({"if_match": "\"e\""})), None)
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true), "{name}");
+            assert!(error_text(&result).contains("does not enforce"), "{name}");
+        }
+        let result = server
+            .call_invoke_verb_impl(
+                obj(serde_json::json!({"route": "a:b", "if_match": "\"e\""})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(error_text(&result).contains("does not enforce"));
+        let result = server
+            .call_builtin_data_tool_impl(
+                tools::GET_OBJECT_TOOL_NAME,
+                obj(serde_json::json!({"path": "a", "if_match": "\"e\""})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(error_text(&result).contains("does not enforce"));
+    }
+
+    /// A new route deploys through `POST /v1/modules`, which ignores If-Match: refused
+    /// after the (header-free) discovery, with no second request.
+    #[tokio::test]
+    async fn deploy_verb_on_a_new_route_with_if_match_is_refused() {
+        let (url, handle) = mock_sequence(vec![
+            (200, JSON_CT.to_string(), DISCOVERY_CONDITIONAL),
+            (200, JSON_CT.to_string(), DISCOVERY_CONDITIONAL),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let mut args = deploy_args_json(None).unwrap();
+        args.insert("if_match".to_string(), serde_json::json!("\"e\""));
+        let (result, changed) = server
+            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None)
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert!(
+            error_text(&result).contains("does not enforce"),
+            "{}",
+            error_text(&result)
+        );
+        let captured = handle.await.unwrap();
+        assert!(
+            captured.iter().all(|r| r.method == "GET"),
+            "only discovery may be sent"
+        );
+    }
+
+    /// A redeploy goes through `PUT :code`, which the host guards: the header is sent.
+    #[tokio::test]
+    async fn deploy_verb_redeploy_with_if_match_sends_the_header_on_the_put() {
+        let (url, handle) = mock_sequence(vec![
+            (200, JSON_CT.to_string(), DISCOVERY_WITH_ROUTE),
+            (200, JSON_CT.to_string(), DISCOVERY_WITH_ROUTE),
+            (204, String::new(), b""),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let mut args = deploy_args_json(None).unwrap();
+        args.insert("if_match".to_string(), serde_json::json!("\"e1\""));
+        let (result, _) = server
+            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None)
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
+        let captured = handle.await.unwrap();
+        let put = captured.iter().find(|r| r.method == "PUT").unwrap();
+        assert_eq!(put.header("if-match"), Some("\"e1\""));
+    }
+
+    /// Layer two for every M9 gated tool, one arm each, before tasks 3-5 give them bodies.
+    #[tokio::test]
+    async fn gated_tools_are_refused_at_call_time_with_every_gate_closed() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server_full(host, false, true, None);
+        for name in [
+            admin_tools::ROLLBACK_VERB,
+            admin_tools::SET_VERB_POLICY,
+            admin_tools::SET_VERB_PROPS,
+            admin_tools::CREATE_SCHEDULE,
+            admin_tools::CREATE_SUBSCRIPTION,
+            admin_tools::DELETE_REGISTRATION,
+            admin_tools::PUT_BLOB,
+            admin_tools::GET_BLOB,
+        ] {
+            let err = server
+                .call_admin_tool_impl(name, None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn put_blob_needs_both_data_writes_and_file_root_at_call_time() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        // file root set, data writes off -> refused naming the data-writes flag
+        let server = single_host_server_full(host.clone(), true, false, None)
+            .with_opt_in(false, false, true);
+        let err = server
+            .call_admin_tool_impl(admin_tools::PUT_BLOB, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("VERBSMITH_ALLOW_DATA_WRITES"),
+            "{}",
+            err.message
+        );
+        // data writes on, no file root -> refused naming the root
+        let server = single_host_server_full(host, true, true, None);
+        let err = server
+            .call_admin_tool_impl(admin_tools::PUT_BLOB, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("VERBSMITH_FILE_ROOT"),
+            "{}",
+            err.message
+        );
+        // each flag alone opens exactly its own tools
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None).with_opt_in(false, true, false);
+        let result = server
+            .call_admin_tool_impl(admin_tools::CREATE_SCHEDULE, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.is_error,
+            Some(true),
+            "gate open: reaches the stub body"
+        );
+    }
+
+    /// The bridge, not just `check_advertised`, refuses an option whose feature the host
+    /// does not advertise, and sends nothing after the discovery.
+    #[tokio::test]
+    async fn if_match_against_a_host_without_conditional_requests_is_refused_by_the_bridge() {
+        let (url, handle) = mock_sequence(vec![(200, JSON_CT.to_string(), DISCOVERY_BARE)]).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let result = server
+            .call_builtin_data_tool_impl(
+                tools::PUT_OBJECT_TOOL_NAME,
+                obj(serde_json::json!({"path": "a/b", "value": {"k": "v"}, "if_match": "\"e\""})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(error_text(&result).contains("conditional-requests"));
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn list_filter_against_a_host_without_object_query_is_refused_by_the_bridge() {
+        let (url, handle) = mock_sequence(vec![(200, JSON_CT.to_string(), DISCOVERY_BARE)]).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let result = server
+            .call_builtin_data_tool_impl(
+                tools::LIST_OBJECTS_TOOL_NAME,
+                obj(serde_json::json!({"filter": "kind=book"})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(error_text(&result).contains("object-query"));
+        assert_eq!(handle.await.unwrap().len(), 1);
+    }
+
+    /// A discovery fetch that outlives the request timeout is a TOOL error that says it
+    /// timed out, not a -32603 protocol error.
+    #[tokio::test]
+    async fn discovery_timeout_in_a_tool_is_a_tool_error_that_says_timed_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let host =
+            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let server = single_host_server(host, true, None);
+        let result = server
+            .call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None)
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            error_text(&result).contains("timed out"),
+            "{}",
+            error_text(&result)
+        );
+        hold.abort();
     }
 }

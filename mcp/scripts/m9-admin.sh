@@ -8,7 +8,7 @@
 # lines would take down every other agent's host and bridge on a shared box).
 set -u
 cd "$(dirname "$0")/.." || exit 1
-M9_PORT="${M9_PORT:-8092}"
+M9_PORT="${M9_PORT:-18192}"
 BASE="http://127.0.0.1:$M9_PORT"
 # shellcheck source=SCRIPTDIR/lib.sh
 . scripts/lib.sh
@@ -96,7 +96,7 @@ run_flags_round() {
   if printf '%s' "$BODY" | jq -e --argjson g "$GATED_TOOLS" '
       ([.result.tools[].name] as $n | [$g[] | select(. as $t | $n | index($t) | not)] | length) == 0
     ' >/dev/null 2>&1; then
-    ok "tools/list with every flag set lists all eight gated tools"
+    ok "tools/list with every flag set lists all seven gated tools"
   else
     bad "a gated tool is missing with its flag set: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
   fi
@@ -222,8 +222,46 @@ run_timeout_round() {
   stop_host
 }
 
+run_ifmatch_scope_round() {
+  say "M9 — if_match only where the host enforces it: delete_verb refuses it and the verb survives"
+  start_host "$HOSTENV" || exit 1
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+    --data-binary 'function invoke(i){return {ok:true}}' "$BASE/v1/modules?verb=demo:keep&kind=function&lang=text/javascript")
+  [ "$RC" = "201" ] || bad "seed of demo:keep failed (RC=$RC)"
+  mcp_start VERBSMITH_HOST_URL="$BASE"
+
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '
+      ([.result.tools[] | select(.name=="delete_verb") | .inputSchema.properties | has("if_match")] | any) | not
+    ' >/dev/null 2>&1; then
+    ok "delete_verb's schema does not offer if_match (the host ignores it on DELETE :code)"
+  else
+    bad "delete_verb schema offers if_match: $BODY"
+  fi
+
+  mcp_req tools/call '{"name":"delete_verb","arguments":{"object":"demo","verb":"keep","if_match":"\"stale-etag\""}}'
+  if printf '%s' "$BODY" | jq -e '
+      .result.isError == true and ([.result.content[].text] | join(" ") | test("does not enforce"))
+    ' >/dev/null 2>&1; then
+    ok "delete_verb with if_match is a tool error saying the host does not enforce it"
+  else
+    bad "delete_verb with if_match should be refused: $BODY"
+  fi
+
+  req GET "$BASE/.well-known/restact"
+  if printf '%s' "$BODY" | jq -e '[.verbs[].route] | index("demo:keep") != null' >/dev/null 2>&1; then
+    ok "the refused delete_verb changed nothing: demo:keep still exists"
+  else
+    bad "demo:keep was deleted despite the refusal: $BODY"
+  fi
+
+  mcp_stop
+  stop_host
+}
+
 run_default_round
 run_flags_round
+run_ifmatch_scope_round
 run_options_round
 run_timeout_round
 

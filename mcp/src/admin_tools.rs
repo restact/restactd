@@ -52,6 +52,43 @@ pub(crate) const ALL: [&str; 14] = [
     GET_BLOB,
 ];
 
+/// The tools that accept `if_match`: exactly where the host enforces `If-Match`
+/// (the data plane, and `PUT :verb/code` — which is `deploy_verb` on a REDEPLOY; a new
+/// route goes through `POST /v1/modules`, which ignores it, so `deploy_impl` refuses it
+/// there). Every other built-in refuses the option rather than send it unenforced.
+const IF_MATCH_TOOLS: [&str; 3] = [
+    crate::tools::PUT_OBJECT_TOOL_NAME,
+    crate::tools::DELETE_OBJECT_TOOL_NAME,
+    crate::tools::DEPLOY_VERB_TOOL_NAME,
+];
+
+/// The tool error for an `if_match` on a route the host does not enforce it on.
+pub(crate) fn if_match_unenforced(what: &str) -> CallToolResult {
+    let message = format!(
+        "'if_match' is not supported on {what}: the host does not enforce If-Match on that \
+         route, so the request was not sent (a conditional write that ran unconditionally \
+         would be worse than none)"
+    );
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "if_match not enforced",
+        "detail": message,
+    }));
+    result.content = vec![ContentBlock::text(message)];
+    result
+}
+
+/// `Some(tool error)` when `arguments` carry `if_match` and `name` is not one of the
+/// host-enforced tools. Checked at call time by every built-in dispatcher.
+pub(crate) fn if_match_refusal(
+    name: &str,
+    arguments: Option<&JsonObject>,
+) -> Option<CallToolResult> {
+    let given = arguments
+        .and_then(|args| args.get("if_match"))
+        .is_some_and(|v| !v.is_null());
+    (given && !IF_MATCH_TOOLS.contains(&name)).then(|| if_match_unenforced(&format!("'{name}'")))
+}
+
 /// `deploy_verb` arguments that need `VERBSMITH_ALLOW_VERB_ADMIN`.
 pub(crate) const VERB_ADMIN_DEPLOY_ARGS: [&str; 3] = ["runs_as", "invoker", "exec"];
 
@@ -197,7 +234,6 @@ pub(crate) fn tools_for(
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
                 ("sha256", string("The history entry's hash to restore.")),
-                ("if_match", string("An ETag; sent as If-Match. Needs the host's `conditional-requests` feature.")),
             ]),
             &["object", "verb", "sha256"],
             multi_host,
@@ -212,7 +248,6 @@ pub(crate) fn tools_for(
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
                 ("policy", json!({"type": "object", "description": "The policy to set."})),
-                ("if_match", string("An ETag; sent as If-Match. Needs the host's `conditional-requests` feature.")),
             ]),
             &["object", "verb", "policy"],
             multi_host,
