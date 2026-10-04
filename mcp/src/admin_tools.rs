@@ -322,11 +322,11 @@ pub(crate) fn tools_for(
             ));
         }
     }
-    if gates.file_root {
+    if gates.file_root && any_host("binary-values") {
         if gates.allow_data_writes {
             out.push(write_tool(
                 PUT_BLOB,
-                "Uploads a file under VERBSMITH_FILE_ROOT as an object's binary value. Declared; its body arrives with the blobs task.",
+                "Uploads a file under VERBSMITH_FILE_ROOT as an object's binary value (PUT /v1/<path> with the raw bytes). The file path is relative to the root and may not climb out of it or follow a symlink out; files over VERBSMITH_MAX_BLOB_BYTES are refused before anything is sent.",
                 props(&[
                     ("path", string("The object's path.")),
                     ("file", string("A file path under VERBSMITH_FILE_ROOT.")),
@@ -339,11 +339,15 @@ pub(crate) fn tools_for(
         }
         out.push(write_tool(
             GET_BLOB,
-            "Downloads an object's binary value to a file under VERBSMITH_FILE_ROOT. Declared; its body arrives with the blobs task.",
+            "Downloads an object's binary value to a file under VERBSMITH_FILE_ROOT (never overwrites unless overwrite is true, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file.",
             props(&[
                 ("path", string("The object's path.")),
                 ("file", string("A file path under VERBSMITH_FILE_ROOT.")),
                 ("overwrite", boolean("Replace an existing file.")),
+                (
+                    "inline",
+                    boolean("Return the bytes as base64 (at most 64 KiB) instead of writing the file."),
+                ),
             ]),
             &["path", "file"],
             multi_host,

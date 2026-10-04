@@ -1,48 +1,455 @@
 //! `put_blob` / `get_blob` (M9 task 4, DESIGN.md D26): file-root confinement for the bytes
-//! a blob tool reads or writes on the local disk.
+//! a blob tool reads or writes on the local disk, plus the two tool bodies.
 //!
-//! TEST-FIRST STUB. Only the declarations and the two spec constants exist so the failing
-//! tests below compile; every resolver body is `todo!()` until the implementer replaces
-//! it. The contract the tests pin is on each function's doc comment.
+//! The resolvers answer on the WHOLE path, never a prefix: the shape is refused first (an
+//! absolute path, any `..`, a NUL, a trailing slash, no named component), then every component
+//! is looked at on disk. Reads canonicalise and require the real path to sit inside the
+//! canonical root (a symlink that stays inside is fine; one that leaves is not). Writes are
+//! stricter: no component of the parent chain may be a symlink and the target itself may
+//! never be one, so a write never travels through a link, and no directory is ever created.
+//!
+//! Residual race (stated, not hidden): std has no `openat`, so a directory in the parent
+//! chain swapped for a symlink between the check and the write is not excluded by the open
+//! itself. The target is created with `O_EXCL|O_NOFOLLOW` in a temp file and the parent is
+//! re-verified immediately before the rename, which narrows the window to those two syscalls.
 
-use std::path::{Path, PathBuf};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
+use rmcp::ErrorData as McpError;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::bridge::VerbsmithServer;
+use crate::host::{BlobFetch, BlobTooLarge, HostClient, Invocation};
 
 /// `VERBSMITH_MAX_BLOB_BYTES`'s default: the largest file `put_blob` sends (25 MiB).
-#[allow(dead_code)]
 pub(crate) const DEFAULT_MAX_BLOB_BYTES: usize = 25 * 1024 * 1024;
 
 /// The most `get_blob { inline: true }` returns as base64 (64 KiB); larger is refused.
-#[allow(dead_code)]
 pub(crate) const INLINE_MAX_BYTES: usize = 64 * 1024;
+
+/// The feature token both blob tools need.
+const BINARY_VALUES: &str = "binary-values";
+
+/// The relative components of `file`, or the reason its shape is refused.
+fn shape(file: &str) -> Result<Vec<&std::ffi::OsStr>, String> {
+    if file.contains('\0') {
+        return Err("the file path holds a NUL byte".to_string());
+    }
+    if file.ends_with('/') {
+        return Err(format!(
+            "the file path {file:?} ends in '/', so it names a directory"
+        ));
+    }
+    let mut parts = Vec::new();
+    for component in Path::new(file).components() {
+        match component {
+            Component::Normal(name) => parts.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "the file path {file:?} holds a '..' segment; paths are relative to \
+                     VERBSMITH_FILE_ROOT and may not climb"
+                ))
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "the file path {file:?} is absolute; give a path relative to \
+                     VERBSMITH_FILE_ROOT"
+                ))
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("the file path names the root itself, not a file".to_string());
+    }
+    Ok(parts)
+}
+
+fn canonical_root(root: &Path) -> Result<PathBuf, String> {
+    std::fs::canonicalize(root).map_err(|err| {
+        format!(
+            "VERBSMITH_FILE_ROOT ({}) is not usable: {err}",
+            root.display()
+        )
+    })
+}
 
 /// Resolve `file` (a path RELATIVE to `root`) for READING by `put_blob`.
 ///
 /// `Ok(path)` only when, after canonicalisation, the target is a regular file whose real
 /// path is inside the canonical `root`. Refused (`Err(reason)`): an absolute `file`
-/// (even one that points inside the root), any `..` that leaves the root (interior
-/// `a/../../x` included), a NUL byte, a trailing slash, the root itself (`""`, `"."`),
-/// a symlink anywhere in the path (final component or a directory in the middle) that
-/// resolves outside the root, a missing file, and any non-regular file (a directory).
-#[allow(dead_code)]
+/// (even one that points inside the root), any `..` (interior `a/../../x` included), a NUL
+/// byte, a trailing slash, the root itself (`""`, `"."`), a symlink anywhere in the path
+/// (final component or a directory in the middle) that resolves outside the root, a missing
+/// file, and any non-regular file (a directory).
 pub(crate) fn resolve_read(root: &Path, file: &str) -> Result<PathBuf, String> {
-    let _ = (root, file);
-    todo!("task 4 implementation")
+    let parts = shape(file)?;
+    let root = canonical_root(root)?;
+    let mut joined = root.clone();
+    joined.extend(parts);
+    let real = std::fs::canonicalize(&joined)
+        .map_err(|err| format!("cannot read {file:?} under VERBSMITH_FILE_ROOT: {err}"))?;
+    if !real.starts_with(&root) {
+        return Err(format!(
+            "{file:?} resolves outside VERBSMITH_FILE_ROOT (through a symlink)"
+        ));
+    }
+    let meta = std::fs::metadata(&real)
+        .map_err(|err| format!("cannot read {file:?} under VERBSMITH_FILE_ROOT: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("{file:?} is not a regular file"));
+    }
+    Ok(real)
 }
 
 /// Resolve `file` (relative to `root`) for WRITING by `get_blob`.
 ///
 /// `Ok(path)` is the path to create or replace: its PARENT must already exist, be a
 /// directory and canonicalise inside the canonical `root` (this function never creates a
-/// directory). Refused (`Err(reason)`): everything `resolve_read` refuses by shape
-/// (absolute, escaping `..`, NUL, trailing slash, the root itself, a symlinked directory
-/// component that leaves the root), a missing parent, an existing directory at the
+/// directory). Refused (`Err(reason)`): everything `resolve_read` refuses by shape, a
+/// missing parent, a symlink in any directory component, an existing directory at the
 /// target, ANY symlink already at the target (even with `overwrite`, and even one that
-/// points inside the root: a write must never go through a link), and an existing
-/// regular file unless `overwrite`.
-#[allow(dead_code)]
+/// points inside the root: a write must never go through a link), any other non-regular
+/// target, and an existing regular file unless `overwrite`.
 pub(crate) fn resolve_write(root: &Path, file: &str, overwrite: bool) -> Result<PathBuf, String> {
-    let _ = (root, file, overwrite);
-    todo!("task 4 implementation")
+    let mut parts = shape(file)?;
+    let root = canonical_root(root)?;
+    let name = parts
+        .pop()
+        .ok_or_else(|| "the file path names the root itself, not a file".to_string())?;
+    let mut parent = root.clone();
+    for dir in parts {
+        parent.push(dir);
+        match std::fs::symlink_metadata(&parent) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "{file:?} passes through a symlinked directory; writes never follow a link"
+                ))
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{file:?} passes through something that is not a directory"
+                ))
+            }
+            Err(_) => {
+                return Err(format!(
+                    "the directory for {file:?} does not exist under VERBSMITH_FILE_ROOT; \
+                     get_blob never creates directories"
+                ))
+            }
+        }
+    }
+    let real_parent = std::fs::canonicalize(&parent)
+        .map_err(|err| format!("cannot resolve the directory for {file:?}: {err}"))?;
+    if !real_parent.starts_with(&root) {
+        return Err(format!("{file:?} resolves outside VERBSMITH_FILE_ROOT"));
+    }
+    let target = real_parent.join(name);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{file:?} is a symlink; a write never goes through a link (even with overwrite)"
+        )),
+        Ok(meta) if meta.is_dir() => Err(format!("{file:?} is a directory")),
+        Ok(meta) if !meta.is_file() => Err(format!("{file:?} is not a regular file")),
+        Ok(_) if !overwrite => Err(format!(
+            "{file:?} already exists; pass overwrite: true to replace it"
+        )),
+        Ok(_) => Ok(target),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(target),
+        Err(err) => Err(format!("cannot inspect {file:?}: {err}")),
+    }
+}
+
+/// Write `bytes` to `target` (a path `resolve_write` returned): a temp file in the same
+/// directory (`O_EXCL|O_NOFOLLOW`, mode 0600 until renamed), then a rename, so an
+/// interrupted write never leaves a partial file under the real name. Without `overwrite`
+/// the final step is a `hard_link` (which fails on an existing name) rather than a rename,
+/// so a file that appeared since the check is never replaced.
+fn write_atomically(
+    root: &Path,
+    target: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| "the target has no parent directory".to_string())?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| "the target has no file name".to_string())?;
+    let tmp = parent.join(format!(
+        ".{}.verbsmith-{}.part",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let io = |what: &str, err: std::io::Error| format!("{what}: {err}");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc_o_nofollow())
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|err| io("creating the temporary file", err))?;
+    let outcome = (|| -> Result<(), String> {
+        file.write_all(bytes).map_err(|err| io("writing", err))?;
+        file.sync_all().map_err(|err| io("syncing", err))?;
+        // Re-verify the directory right before it matters.
+        let real_parent = std::fs::canonicalize(parent).map_err(|err| io("resolving", err))?;
+        let root = canonical_root(root)?;
+        if !real_parent.starts_with(&root) || real_parent != parent {
+            return Err("the target directory changed during the write; aborted".to_string());
+        }
+        if overwrite {
+            std::fs::rename(&tmp, target).map_err(|err| io("renaming into place", err))
+        } else {
+            std::fs::hard_link(&tmp, target)
+                .map_err(|err| io("the file appeared during the download; not replaced", err))
+        }
+    })();
+    if outcome.is_err() || !overwrite {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    outcome
+}
+
+/// `O_NOFOLLOW` for this platform (Linux and macOS values), so no libc dependency is needed.
+fn libc_o_nofollow() -> i32 {
+    if cfg!(target_os = "linux") {
+        0o400000
+    } else {
+        0x100
+    }
+}
+
+/// Standard-alphabet, padded base64 (no dependency for 30 lines).
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct PutBlobArgs {
+    path: String,
+    file: String,
+    content_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GetBlobArgs {
+    path: String,
+    file: String,
+    #[serde(default)]
+    overwrite: Option<bool>,
+    #[serde(default)]
+    inline: Option<bool>,
+}
+
+fn tool_error(title: &str, detail: &str) -> CallToolResult {
+    let mut result = CallToolResult::structured_error(json!({"title": title, "detail": detail}));
+    result.content = vec![ContentBlock::text(detail.to_string())];
+    result
+}
+
+/// A `content_type` that is a single plausible media type: non-empty, printable ASCII, no
+/// whitespace-only or control characters (it becomes a header value).
+fn check_content_type(content_type: &str) -> Result<(), String> {
+    let ok = !content_type.trim().is_empty()
+        && content_type
+            .chars()
+            .all(|c| c.is_ascii_graphic() || c == ' ')
+        && content_type.contains('/');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "'content_type' ({content_type:?}) must be a media type like image/png"
+        ))
+    }
+}
+
+/// Dispatch `put_blob` / `get_blob`. The caller has already refused a closed gate and an
+/// `if_match`.
+pub(crate) async fn call(
+    server: &VerbsmithServer,
+    name: &str,
+    arguments: Option<JsonObject>,
+    host: &HostClient,
+    bearer: Option<&str>,
+) -> Result<CallToolResult, McpError> {
+    let Some(root) = server.file_root() else {
+        return Err(McpError::invalid_params(
+            format!("'{name}' is disabled: VERBSMITH_FILE_ROOT is not set"),
+            None,
+        ));
+    };
+    let doc = match VerbsmithServer::discover_for_tool(host, bearer).await? {
+        Ok(doc) => doc,
+        Err(timed_out) => return Ok(timed_out),
+    };
+    if !doc.service.has_feature(BINARY_VALUES) {
+        return Ok(crate::tools::option_refusal(&format!(
+            "'{name}' needs the host's `{BINARY_VALUES}` feature, which this host does not \
+             advertise; nothing was sent"
+        )));
+    }
+    let call = host.with_bearer(bearer);
+    if name == crate::admin_tools::PUT_BLOB {
+        let args: PutBlobArgs = crate::forge::deserialize_args(arguments, name)?;
+        if let Err(refusal) = crate::route::check_blob_path(&args.path) {
+            return Ok(tool_error("route not addressable", &refusal.to_string()));
+        }
+        if let Err(why) = check_content_type(&args.content_type) {
+            return Ok(tool_error("invalid content type", &why));
+        }
+        let file = match resolve_read(root, &args.file) {
+            Ok(file) => file,
+            Err(why) => return Ok(tool_error("file refused", &why)),
+        };
+        let max = server.max_blob_bytes();
+        let bytes = match read_bounded(&file, max) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(size)) => {
+                return Ok(tool_error(
+                    "file too large",
+                    &format!(
+                        "{:?} is {size} bytes, over the local cap of {max} bytes \
+                         (VERBSMITH_MAX_BLOB_BYTES); nothing was sent",
+                        args.file
+                    ),
+                ))
+            }
+            Err(why) => return Ok(tool_error("file refused", &why)),
+        };
+        let size = bytes.len();
+        return match call.put_blob(&args.path, bytes, &args.content_type).await {
+            Ok(Invocation::Ok { status, .. }) => {
+                let mut result = CallToolResult::success(vec![ContentBlock::text(format!(
+                    "Uploaded {size} bytes to '{}' as {}.",
+                    args.path, args.content_type
+                ))]);
+                result.structured_content = Some(json!({
+                    "path": args.path,
+                    "bytes": size,
+                    "contentType": args.content_type,
+                    "status": status,
+                }));
+                Ok(result)
+            }
+            Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
+            Err(err) => crate::tools::host_failure(err),
+        };
+    }
+
+    let args: GetBlobArgs = crate::forge::deserialize_args(arguments, name)?;
+    if let Err(refusal) = crate::route::check_blob_path(&args.path) {
+        return Ok(tool_error("route not addressable", &refusal.to_string()));
+    }
+    let inline = args.inline == Some(true);
+    let target = if inline {
+        None
+    } else {
+        match resolve_write(root, &args.file, args.overwrite == Some(true)) {
+            Ok(target) => Some(target),
+            Err(why) => return Ok(tool_error("file refused", &why)),
+        }
+    };
+    let cap = if inline {
+        INLINE_MAX_BYTES
+    } else {
+        server.max_blob_bytes()
+    };
+    let reply = match call.get_blob_bounded(&args.path, cap).await {
+        Ok(BlobFetch::Ok(reply)) => reply,
+        Ok(BlobFetch::Problem(problem)) => return Ok(problem.into_tool_error()),
+        Err(err) => {
+            if err.downcast_ref::<BlobTooLarge>().is_some() {
+                let detail = if inline {
+                    format!(
+                        "the blob is larger than the inline cap of {INLINE_MAX_BYTES} bytes \
+                         (64 KiB); fetch it to a file instead (inline: false)"
+                    )
+                } else {
+                    format!(
+                        "the blob is larger than {cap} bytes (VERBSMITH_MAX_BLOB_BYTES), so it \
+                         was not downloaded"
+                    )
+                };
+                return Ok(tool_error("blob too large", &detail));
+            }
+            return crate::tools::host_failure(err);
+        }
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("bytes".to_string(), json!(reply.bytes.len()));
+    out.insert("contentType".to_string(), json!(reply.content_type));
+    out.insert("etag".to_string(), json!(reply.etag));
+    let summary = match target {
+        Some(target) => {
+            if let Err(why) =
+                write_atomically(root, &target, &reply.bytes, args.overwrite == Some(true))
+            {
+                return Ok(tool_error("write failed", &why));
+            }
+            out.insert("file".to_string(), json!(args.file));
+            format!("Wrote {} bytes to {:?}.", reply.bytes.len(), args.file)
+        }
+        None => {
+            out.insert("base64".to_string(), json!(base64(&reply.bytes)));
+            format!("Returned {} bytes inline as base64.", reply.bytes.len())
+        }
+    };
+    let mut result = CallToolResult::success(vec![ContentBlock::text(summary)]);
+    result.structured_content = Some(Value::Object(out));
+    Ok(result)
+}
+
+/// Read `path` (a regular file `resolve_read` returned) refusing to allocate past `max`:
+/// `Ok(Err(size))` when the file is over the cap. Opened `O_NOFOLLOW`, so a symlink swapped in
+/// after the check is an error, not a redirect; the length is taken from the OPEN handle.
+fn read_bounded(path: &Path, max: usize) -> Result<Result<Vec<u8>, u64>, String> {
+    use std::io::Read;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc_o_nofollow())
+        .open(path)
+        .map_err(|err| format!("cannot open the file: {err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("cannot stat the file: {err}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > max as u64 {
+        return Ok(Err(meta.len()));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    // `take` guards a file that grows after the stat.
+    file.take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("reading the file: {err}"))?;
+    if bytes.len() > max {
+        return Ok(Err(bytes.len() as u64));
+    }
+    Ok(Ok(bytes))
 }
 
 #[cfg(test)]

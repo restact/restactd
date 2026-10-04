@@ -57,10 +57,12 @@ pub async fn serve(
     openapi_env_configured: Vec<bool>,
     opt_in: (bool, bool, bool),
     max_source_bytes: usize,
+    max_blob_bytes: usize,
+    file_root: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     let service = StreamableHttpService::new(
         move || {
-            Ok(VerbsmithServer::new(
+            let server = VerbsmithServer::new(
                 hosts.clone(),
                 host_names.clone(),
                 multi_host,
@@ -71,7 +73,12 @@ pub async fn serve(
                 openapi_env_configured.clone(),
             )
             .with_opt_in(opt_in.0, opt_in.1, opt_in.2)
-            .with_max_source_bytes(max_source_bytes))
+            .with_max_source_bytes(max_source_bytes)
+            .with_max_blob_bytes(max_blob_bytes);
+            Ok(match file_root.clone() {
+                Some(root) => server.with_file_root(root),
+                None => server,
+            })
         },
         Arc::new(LocalSessionManager::default()),
         // Defaults include `allowed_hosts: ["localhost", "127.0.0.1", "::1"]` (DNS

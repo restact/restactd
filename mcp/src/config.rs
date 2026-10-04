@@ -66,7 +66,7 @@ pub struct Config {
     // or empty => those tools are absent.
     pub file_root: Option<std::path::PathBuf>,
     // `VERBSMITH_MAX_BLOB_BYTES`: the largest file `put_blob` sends (default 25 MiB,
-    // `blobs::DEFAULT_MAX_BLOB_BYTES`). TEST-FIRST STUB: carried but never parsed yet.
+    // `blobs::DEFAULT_MAX_BLOB_BYTES`).
     pub max_blob_bytes: usize,
     // `VERBSMITH_REQUEST_TIMEOUT_SECS`: per-request HTTP timeout; `None` keeps the
     // client's built-in default.
@@ -172,6 +172,16 @@ impl Config {
                 ),
             },
         };
+        let max_blob_bytes = match get("VERBSMITH_MAX_BLOB_BYTES") {
+            None => crate::blobs::DEFAULT_MAX_BLOB_BYTES,
+            Some(raw) if raw.is_empty() => crate::blobs::DEFAULT_MAX_BLOB_BYTES,
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(bytes) if bytes > 0 => bytes,
+                _ => anyhow::bail!(
+                    "VERBSMITH_MAX_BLOB_BYTES must be a positive integer, got '{raw}'"
+                ),
+            },
+        };
         // Unset or empty => host default (None). Anything else must be a positive
         // integer; garbage or 0 fails startup rather than silently falling back — a
         // config error here is a startup error, matching the rest of this module.
@@ -220,7 +230,7 @@ impl Config {
             allow_verb_admin,
             allow_registrations,
             file_root,
-            max_blob_bytes: 0,
+            max_blob_bytes,
             request_timeout_secs,
             max_source_bytes,
         })

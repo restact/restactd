@@ -132,9 +132,13 @@ pub struct VerbsmithServer {
     // listing) and layer two (`call_tool`'s call-time refusal), never one alone.
     allow_verb_admin: bool,
     allow_registrations: bool,
-    // `VERBSMITH_FILE_ROOT` is set. The path itself is not held here: nothing in this
-    // task reads a file, and the tasks that do own the confinement.
+    // `VERBSMITH_FILE_ROOT` is set (the gate), and the directory itself (what `blobs.rs`
+    // confines every read and write to). `file_root` without a path cannot happen from
+    // `main`; a test that opens only the gate gets a call-time refusal from `blobs::call`.
     file_root: bool,
+    file_root_path: Option<std::path::PathBuf>,
+    // `VERBSMITH_MAX_BLOB_BYTES` (D26): the largest file `put_blob` sends or `get_blob` saves.
+    max_blob_bytes: usize,
     // `VERBSMITH_MAX_SOURCE_BYTES` (D24): the largest source `get_verb` returns.
     max_source_bytes: usize,
 }
@@ -164,6 +168,8 @@ impl VerbsmithServer {
             allow_verb_admin: false,
             allow_registrations: false,
             file_root: false,
+            file_root_path: None,
+            max_blob_bytes: crate::blobs::DEFAULT_MAX_BLOB_BYTES,
             max_source_bytes: crate::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
         }
     }
@@ -194,19 +200,24 @@ impl VerbsmithServer {
     }
 
     /// Confine `put_blob`/`get_blob` to `root` (`VERBSMITH_FILE_ROOT`) and open their gate.
-    /// TEST-FIRST STUB (M9 task 4): opens the gate but does not keep `root`.
-    #[allow(dead_code)]
     pub fn with_file_root(mut self, root: std::path::PathBuf) -> VerbsmithServer {
-        let _ = root;
         self.file_root = true;
+        self.file_root_path = Some(root);
         self
     }
 
-    /// Set `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB). TEST-FIRST STUB: ignored.
-    #[allow(dead_code)]
-    pub fn with_max_blob_bytes(self, max_blob_bytes: usize) -> VerbsmithServer {
-        let _ = max_blob_bytes;
+    /// Set `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB).
+    pub fn with_max_blob_bytes(mut self, max_blob_bytes: usize) -> VerbsmithServer {
+        self.max_blob_bytes = max_blob_bytes;
         self
+    }
+
+    pub(crate) fn file_root(&self) -> Option<&std::path::Path> {
+        self.file_root_path.as_deref()
+    }
+
+    pub(crate) fn max_blob_bytes(&self) -> usize {
+        self.max_blob_bytes
     }
 
     /// Every gate, as the catalog and the call-time refusal read them.
@@ -908,6 +919,9 @@ impl VerbsmithServer {
                 Ok(doc) => admin_tools::host_features_result(&doc),
                 Err(timed_out) => timed_out,
             });
+        }
+        if name == admin_tools::PUT_BLOB || name == admin_tools::GET_BLOB {
+            return crate::blobs::call(self, name, arguments, host, bearer).await;
         }
         crate::verb_admin::call(self, name, arguments, host, bearer).await
     }

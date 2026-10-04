@@ -1568,3 +1568,52 @@ on `read_object`, `put_object` and `delete_object`. A refused route at `verb_url
 with a character outside `[A-Za-z0-9._~{}-]` (a space, `@`, `+`, non-ASCII) is refused by the verb
 tools even where the host could store it. Widening it is a one-line change to `route::segment_ok`
 once an operator needs a character, with a test that the URL layer addresses it unchanged.
+
+### D26 — blobs: a file root that is checked on the whole path
+
+`put_blob {path, file, content_type}` uploads a file as an object's binary value
+(`PUT /v1/<path>`, raw bytes, exact `Content-Type`); `get_blob {path, file, overwrite?, inline?}`
+saves one (`GET /v1/<path>`) and returns `{bytes, contentType, etag}`. Both need
+`VERBSMITH_FILE_ROOT` and the host's `binary-values` (listed only then, and checked against a
+discovery fetch at call time); `put_blob` also needs `VERBSMITH_ALLOW_DATA_WRITES`. Neither takes
+`if_match`.
+
+**The resolver (`blobs.rs`) answers on the whole path, never a prefix** (validators that checked
+only the prefix shipped twice before). The shape is refused first: an absolute path (even one
+inside the root), ANY `..` (so `a/../../x` and `../root/a` alike), a NUL, a trailing `/`, no named
+component (`""`, `.`). Then the disk is consulted:
+
+- **Read.** Canonicalise the whole path; the real path must sit inside the canonical root and be a
+  regular file. A symlink that stays inside the root is accepted, one that leaves is not. The file
+  is opened `O_NOFOLLOW` and its length is taken from the open handle, so a link swapped in after
+  the check is an error, not a redirect.
+- **Write.** Stricter: no directory in the parent chain may be a symlink, the parent must exist
+  (never created), and the target may never be a symlink (live, dangling, or pointing inside the
+  root: a write never travels through a link), a directory or any non-regular file. An existing
+  file needs `overwrite: true`.
+- **Landing.** The bytes go to a temp file in the target's directory (`O_EXCL|O_NOFOLLOW`, mode
+  0600), the parent is re-verified, then the temp file is renamed into place (`overwrite`) or
+  hard-linked (no `overwrite`, so a file that appeared since the check is never replaced). An
+  interrupted download leaves no partial file under the real name. A 404/413 writes nothing.
+- **Residual, stated.** std has no `openat`, so a parent directory swapped for a symlink between
+  the check and the temp-file create is not excluded by the open itself; the re-verification
+  before the rename narrows it to two syscalls. Closing it needs a directory-fd walk (a dependency)
+  and the root is the operator's own directory, so this is recorded rather than built.
+
+**Bounds.** `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB) caps what `put_blob` sends (the length is
+checked on the open handle BEFORE the bytes are allocated, and `take` guards a file that grows) and
+what `get_blob` saves (a declared `Content-Length` over the cap is refused before the body is read,
+and the read is abandoned the moment it passes the cap; `host.rs`'s `BlobTooLarge`). `inline: true`
+returns `base64` (standard alphabet, padded) and writes nothing, for at most 64 KiB; `file` stays
+required by the schema and is ignored. The host's own 413 on an upload is a tool error carrying
+the problem.
+
+**Object path.** Every blob path goes through `route::check_blob_path`: all of `data_path`'s rules
+(facet characters, `%`, `\`, control characters, dot segments, edge whitespace) plus interior
+whitespace and any non-ASCII character, because the URL layer would percent-encode them into a
+spelling the caller never checked. `host.rs` re-runs it, so a call site that forgot cannot reach the
+wire. This is a recorded narrowing like D24's.
+
+**Black box.** The reference host advertises `binary-values` unconditionally (ADR-0053), so the
+"not advertised" direction is unit-tested against a mock host only; `scripts/m9-blobs.sh` covers the
+rest against the real host.

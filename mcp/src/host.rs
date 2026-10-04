@@ -757,33 +757,111 @@ impl HostCall<'_> {
     }
 
     /// `PUT {base}/v1/<path>` with the RAW `bytes` and `Content-Type: content_type`
-    /// (the host stores a non-JSON body as a content-addressed blob; M9 task 4).
-    /// TEST-FIRST STUB: the body is `todo!()`. Contract: `path` goes through
-    /// `check_data_url` and refuses a facet before anything is sent; a non-2xx reply is
+    /// (the host stores a non-JSON body as a content-addressed blob; M9 task 4). `path` goes
+    /// through `check_blob_path` before anything is sent; a non-2xx reply is
     /// `Invocation::Problem` (the host's own 413 included).
-    #[allow(dead_code)]
     pub async fn put_blob(
         &self,
         path: &str,
         bytes: Vec<u8>,
         content_type: &str,
     ) -> anyhow::Result<Invocation> {
-        let _ = (path, bytes, content_type);
-        todo!("task 4 implementation")
+        crate::route::check_blob_path(path)?;
+        let url = format!("{}/v1/{path}", self.host.base_url);
+        let request = self
+            .host
+            .client
+            .put(&url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes);
+        self.host.execute(request, &self.ctx()).await
     }
 
     /// `GET {base}/v1/<path>` returning the body BYTES verbatim (never lossy-decoded as
     /// text), the stored `Content-Type` and the `ETag`. Same path rules as `put_blob`.
-    /// TEST-FIRST STUB: the body is `todo!()`.
+    /// Unbounded; the tools use `get_blob_bounded`.
     #[allow(dead_code)]
     pub async fn get_blob(&self, path: &str) -> anyhow::Result<BlobFetch> {
-        let _ = path;
-        todo!("task 4 implementation")
+        self.get_blob_bounded(path, usize::MAX).await
+    }
+
+    /// `get_blob` that stops reading the moment the body passes `max_bytes` (a declared
+    /// `Content-Length` over the cap is refused before the body is read), failing with
+    /// `BlobTooLarge` rather than truncating.
+    pub async fn get_blob_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<BlobFetch> {
+        crate::route::check_blob_path(path)?;
+        let url = format!("{}/v1/{path}", self.host.base_url);
+        let mut request = self.host.client.get(&url);
+        if let Some(token) = self.bearer {
+            request = request.bearer_auth(token);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|err| self.host.classify(err))?;
+        let status = response.status();
+        let header = |name: reqwest::header::HeaderName| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let content_type = header(reqwest::header::CONTENT_TYPE);
+        let etag = header(reqwest::header::ETAG);
+        if status.is_success()
+            && response
+                .content_length()
+                .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| self.host.classify(err))?
+        {
+            // A problem body is small by contract; the cap guards the success body.
+            if status.is_success() && bytes.len() + chunk.len() > max_bytes {
+                return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            return Ok(BlobFetch::Problem(Problem::from_http(
+                status.as_u16(),
+                content_type.as_deref(),
+                &bytes,
+            )));
+        }
+        Ok(BlobFetch::Ok(BlobReply {
+            bytes,
+            content_type,
+            etag,
+        }))
     }
 }
 
+/// A blob body longer than the cap the caller set.
+#[derive(Debug)]
+pub struct BlobTooLarge {
+    pub max_bytes: usize,
+}
+
+impl std::fmt::Display for BlobTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the blob is larger than {} bytes", self.max_bytes)
+    }
+}
+
+impl std::error::Error for BlobTooLarge {}
+
 /// A fetched blob: the exact bytes plus the headers `get_blob` reports.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobReply {
     pub bytes: Vec<u8>,
@@ -792,7 +870,6 @@ pub struct BlobReply {
 }
 
 /// `HostCall::get_blob`'s outcome: the blob, or the host's problem reply (404, 403, ...).
-#[allow(dead_code)]
 #[derive(Debug)]
 pub enum BlobFetch {
     Ok(BlobReply),

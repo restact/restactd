@@ -16,6 +16,8 @@ description: Read and write object data on a REST/ACT (restact) server — the n
 > environments, or a bridge with data writes disabled. The object tools refuse
 > a path with `?`, `#` or `:` (a verb facet or `?meta=policy`); use
 > `get_policy` for an object's policy and `get_verb`/`invoke_verb` for verbs.
+> Binary values: `put_blob`/`get_blob` (only when `VERBSMITH_FILE_ROOT` is set; see
+> `references/objects.md`).
 
 > **Iron rule: discover first.** `GET <base>/.well-known/restact` — the data
 > plane needs feature `data-plane`; listing needs `object-listing`; `$policy`

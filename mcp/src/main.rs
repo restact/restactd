@@ -148,7 +148,12 @@ async fn main() -> anyhow::Result<()> {
                 config.allow_registrations,
                 config.file_root.is_some(),
             )
-            .with_max_source_bytes(config.max_source_bytes);
+            .with_max_source_bytes(config.max_source_bytes)
+            .with_max_blob_bytes(config.max_blob_bytes);
+            let server = match config.file_root.clone() {
+                Some(root) => server.with_file_root(root),
+                None => server,
+            };
             let running = server
                 .serve(rmcp::transport::stdio())
                 .await
@@ -180,6 +185,8 @@ async fn main() -> anyhow::Result<()> {
                     config.file_root.is_some(),
                 ),
                 config.max_source_bytes,
+                config.max_blob_bytes,
+                config.file_root.clone(),
             )
             .await?;
         }

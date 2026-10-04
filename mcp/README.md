@@ -26,6 +26,7 @@ service's verbs appear as MCP tools.
 | `get_verb` / `verb_history` (built-in tools) | `GET <obj>:<verb>/meta` + `/policy` (+ `/code` as bounded text with `source: true`) / `GET <obj>:<verb>/history` |
 | `rollback_verb` (built-in tool; `VERBSMITH_ALLOW_DEPLOY`) | `POST <obj>:<verb>/rollback` |
 | `set_verb_policy` / `set_verb_props` (built-in tools; `VERBSMITH_ALLOW_VERB_ADMIN`) | `PUT <obj>:<verb>/policy` (per-action merge) / `PUT <obj>:<verb>/props` |
+| `put_blob` / `get_blob` (built-in tools; `VERBSMITH_FILE_ROOT`, needs `binary-values`; `put_blob` also `VERBSMITH_ALLOW_DATA_WRITES`) | `PUT /v1/<path>` with the raw file bytes and `Content-Type` / `GET /v1/<path>` saved to a file under the root (or base64 with `inline`, at most 64 KiB), returning `{bytes, contentType, etag}` |
 | `get_policy` (built-in tool) | `GET /v1/<path>?meta=policy[&raw=1]` (needs `object-policy-read`) |
 | `invoke_verb` (built-in tool) | invoke ANY verb by its raw route (function → `GET /v1/<route>`, action → `POST /v1/<route>`), kind resolved from discovery with a one-shot re-discovery for a route the bridge hasn't seen yet — the always-present escape hatch for MCP clients that cache `tools/list` at connect time and never surface a just-deployed verb's dynamic tool |
 | `list_objects` (built-in tool) | `GET /v1` (ACL-filtered object listing, `prefix`/`pageSize`/`pageToken`) |
@@ -111,6 +112,7 @@ the reference host
 | ✅ M8 — static generic invocation | the always-present `invoke_verb` built-in: invoke any verb by raw route (function → GET, action → POST, kind resolved from the discovery snapshot with a one-shot re-discovery for unknown routes), ungated by `VERBSMITH_ALLOW_DEPLOY`/`VERBSMITH_ALLOW_DATA_WRITES` — the server-side defense against MCP clients that cache `tools/list` at connect time and therefore never see a just-forged verb's dynamic tool, the exact failure a live Claude Agent SDK session hit downstream (tabularasa M4; see DESIGN.md's M8 section) |
 | ✅ M9 — admin plumbing (task 1) | opt-in flags `VERBSMITH_ALLOW_VERB_ADMIN`/`VERBSMITH_ALLOW_REGISTRATIONS`/`VERBSMITH_FILE_ROOT` and the flag matrix (DESIGN.md D22); `if_match`/`idempotency_key`/`filter`/`read_mask` request options refused when the host does not advertise their feature; `VERBSMITH_REQUEST_TIMEOUT_SECS`; compact tool output (one minified text block plus `structuredContent`); the `host_features` read tool. The admin tools themselves are declared but answer "not implemented" until D23-D27 |
 | ✅ M9 — verb admin (task 3) | `get_verb` (descriptor, policy, source as bounded text), `verb_history`, `rollback_verb`, `set_verb_policy` (per-action merge, no `owner`), `set_verb_props`, `get_policy`; one safe route/URL builder every verb tool shares (refuses `%`, `\`, `?`, `#`, dot segments rather than misaddress a verb); the facet refusal on the object tools (DESIGN.md D24) |
+| ✅ M9 — blobs (task 4) | `put_blob`/`get_blob` confined to `VERBSMITH_FILE_ROOT` (whole-path resolver: no `..`, absolute path or symlink escape; writes never follow a link, never create directories, land via temp file + rename), `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB), `inline` base64 for at most 64 KiB (DESIGN.md D26) |
 | ✅ M9 — `deploy_verb` options (task 2) | limits, `description`, withholds (`compose`/`object_data`/`event`/`llm`), admin-gated `runs_as`/`invoker`/`exec`; options apply to new verbs (an options redeploy of an existing route is refused until the host creates verbs private); a code redeploy keeps the verb's media type; `created` flag; the D12 `llm` spend-policy warning (DESIGN.md D23) |
 
 ## Build & test
@@ -211,7 +213,9 @@ one-time local setup cost, not a per-push one.
   `create_subscription`/`delete_registration` (when the host advertises the feature). A gated
   call is refused with `invalid_params` even if the tool was never listed.
 - `VERBSMITH_FILE_ROOT` — a directory; unset keeps `put_blob`/`get_blob` absent (`put_blob` also
-  needs `VERBSMITH_ALLOW_DATA_WRITES`).
+  needs `VERBSMITH_ALLOW_DATA_WRITES`; both need the host to advertise `binary-values`).
+- `VERBSMITH_MAX_BLOB_BYTES` — the largest file `put_blob` sends and `get_blob` saves, a positive
+  integer; unset keeps 26214400 (25 MiB). Over it is a tool error naming this variable.
 - `VERBSMITH_MAX_SOURCE_BYTES` — the largest source `get_verb` returns, a positive integer; unset
   keeps 262144. Over it is a tool error naming this variable, never a truncation.
 - `VERBSMITH_REQUEST_TIMEOUT_SECS` — per-request HTTP timeout to the host, a positive integer;

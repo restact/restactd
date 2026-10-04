@@ -187,6 +187,23 @@ pub(crate) fn data_path(field: &str, path: &str) -> Result<(), McpError> {
     Ok(())
 }
 
+/// The object path a blob tool may address: everything `data_path` refuses, plus any non-ASCII
+/// character (the URL layer percent-encodes it, so the host would see a different spelling
+/// than the one the caller checked). Typed as `UnsafeRoute` so `tools::host_failure` answers
+/// it with a tool error.
+pub(crate) fn check_blob_path(path: &str) -> Result<(), UnsafeRoute> {
+    if let Err(err) = data_path("path", path) {
+        return Err(UnsafeRoute(err.message.to_string()));
+    }
+    if !path.is_ascii() || path.contains(char::is_whitespace) {
+        return Err(UnsafeRoute(format!(
+            "'path' ({path:?}) holds a non-ASCII or whitespace character; blob paths are plain \
+             ASCII so the host sees the object the caller named; nothing was sent"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
