@@ -334,6 +334,7 @@ impl HostClient {
     /// `Content-Type` header carries `language` too (matching `put_code` and
     /// `scripts/lib.sh deploy_js`'s existing convention) even though the host reads the
     /// media type from `lang=`, so the request stays truthful about its own body.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn post_module(
         &self,
@@ -358,6 +359,26 @@ impl HostClient {
             .client
             .post(&url)
             .query(&params)
+            .header(reqwest::header::CONTENT_TYPE, language)
+            .body(source.to_string());
+        self.execute(request, ctx).await
+    }
+
+    /// `POST {base}/v1/modules?<params>` with an explicit query — the D23 deploy, which
+    /// carries every declaration the caller (or a redeploy's rebuilt descriptor) names.
+    /// `params` must include `verb`, `kind` and `lang`.
+    async fn post_module_params(
+        &self,
+        params: &[(String, String)],
+        language: &str,
+        source: &str,
+        ctx: &CallCtx<'_>,
+    ) -> anyhow::Result<Invocation> {
+        let url = format!("{}/v1/modules", self.base_url);
+        let request = self
+            .client
+            .post(&url)
+            .query(params)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
         self.execute(request, ctx).await
@@ -572,6 +593,7 @@ impl HostCall<'_> {
             .await
     }
 
+    #[cfg(test)]
     pub async fn post_module(
         &self,
         route: &str,
@@ -583,6 +605,17 @@ impl HostCall<'_> {
     ) -> anyhow::Result<Invocation> {
         self.host
             .post_module(route, kind, language, source, calls, produces, &self.ctx())
+            .await
+    }
+
+    pub async fn post_module_params(
+        &self,
+        params: &[(String, String)],
+        language: &str,
+        source: &str,
+    ) -> anyhow::Result<Invocation> {
+        self.host
+            .post_module_params(params, language, source, &self.ctx())
             .await
     }
 

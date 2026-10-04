@@ -789,16 +789,40 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
         "description".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "A one-line description recorded on the verb."
+            "description": "A one-line description recorded on the verb. On an existing route, naming this (or any option below) redeploys through POST /v1/modules, carrying over every declaration you do not name."
         }),
     );
+    for (key, what) in [
+        ("fuel", "Compute-unit (fuel) limit for one run."),
+        ("mem_mb", "Memory limit for one run, in MiB."),
+        ("wall_ms", "Wall-clock limit for one run, in milliseconds."),
+    ] {
+        properties.insert(
+            key.to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": what}),
+        );
+    }
+    for (key, what) in [
+        ("compose", "compose (calling other verbs)"),
+        ("object_data", "object data (reading and writing objects); the host's own `object=deny` parameter, renamed here because `object` is the route's object"),
+        ("event", "event publishing"),
+        ("llm", "the llm connector capability"),
+    ] {
+        properties.insert(
+            key.to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["deny"],
+                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares; a grant is never offered here, and a redeploy keeps anything already withheld.")
+            }),
+        );
+    }
     properties.insert(
         "if_match".to_string(),
-        if_match_property(
-            "the redeploy (PUT :code) of an EXISTING route. A new route is created through \
-             POST /v1/modules, which ignores If-Match, so the option is refused there and \
-             the deploy",
-        ),
+        serde_json::json!({
+            "type": "string",
+            "description": "An ETag, sent as If-Match on a plain code redeploy (PUT :code) of an existing route only. A new route and a redeploy that names any option go through POST /v1/modules, which ignores If-Match, so the call is refused there and nothing is written (a conditional write that ran unconditionally would be worse than none). Needs the host's `conditional-requests` feature."
+        }),
     );
     // D22: the arguments that change who a verb runs as or who may run it exist ONLY
     // under VERBSMITH_ALLOW_VERB_ADMIN, absent from the schema otherwise (and refused at
@@ -809,7 +833,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             serde_json::json!({
                 "type": "string",
                 "enum": ["owner"],
-                "description": "Run the verb as its owner instead of the caller."
+                "description": "Run the verb as its owner instead of the caller. Hazard: an owner-run verb that uses the llm global makes its execute policy the spend policy of every connector it names; the result warns when you do that."
             }),
         );
         properties.insert(
@@ -3520,7 +3544,7 @@ mod tests {
                 "{key} must not allow negatives"
             );
         }
-        for key in ["compose", "object", "event", "llm"] {
+        for key in ["compose", "object_data", "event", "llm"] {
             assert_eq!(
                 props.get(key).and_then(|p| p.get("enum")),
                 Some(&serde_json::json!(["deny"])),

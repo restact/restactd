@@ -101,7 +101,7 @@ run_default_round() {
   mcp_req tools/list '{}'
   if printf '%s' "$BODY" | jq -e '
       (.result.tools[] | select(.name=="deploy_verb") | .inputSchema.properties) as $p
-      | ["fuel","mem_mb","wall_ms","description","compose","object","event","llm","if_match"]
+      | ["fuel","mem_mb","wall_ms","description","compose","object_data","event","llm","if_match"]
       | all(. as $k | $p | has($k))
     ' >/dev/null 2>&1; then
     ok "deploy_verb schema offers the ungated options (fuel, mem_mb, wall_ms, description, compose/object/event/llm)"

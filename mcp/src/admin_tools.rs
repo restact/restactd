@@ -140,18 +140,6 @@ pub(crate) fn check_deploy_args(
             ));
         }
     }
-    // The schema declares these (D22) but the deploy body that sends them is the next
-    // task's (D23). Refuse rather than accept and silently deploy without them.
-    for key in VERB_ADMIN_DEPLOY_ARGS.iter().chain(["description"].iter()) {
-        if arguments.contains_key(*key) {
-            return Err(McpError::invalid_params(
-                format!(
-                    "deploy_verb argument '{key}' is declared but not implemented in this build yet"
-                ),
-                None,
-            ));
-        }
-    }
     Ok(())
 }
 

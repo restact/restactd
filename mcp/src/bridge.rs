@@ -3663,7 +3663,7 @@ mod tests {
             ("wall_ms", serde_json::json!(4000)),
             ("description", serde_json::json!("Shouts.")),
             ("compose", serde_json::json!("deny")),
-            ("object", serde_json::json!("deny")),
+            ("object_data", serde_json::json!("deny")),
             ("event", serde_json::json!("deny")),
             ("llm", serde_json::json!("deny")),
         ] {

@@ -36,6 +36,47 @@ pub struct DeployArgs {
     #[serde(default)]
     pub calls: Option<Vec<String>>,
     pub produces: Option<String>,
+    /// D23 options. `runs_as`/`invoker`/`exec` are admin-gated (`check_deploy_args`).
+    /// Values are closed at parse time (`parse_deploy_args`): a value the host would
+    /// treat as "unset" must not be accepted and silently dropped.
+    pub runs_as: Option<String>,
+    pub invoker: Option<bool>,
+    pub exec: Option<String>,
+    pub fuel: Option<u64>,
+    pub mem_mb: Option<u64>,
+    pub wall_ms: Option<u64>,
+    pub description: Option<String>,
+    pub compose: Option<String>,
+    /// The tool argument for the host's `object=deny` grant. The host's query parameter
+    /// is `object`, but that is already this tool's route-object argument.
+    pub object_data: Option<String>,
+    pub event: Option<String>,
+    pub llm: Option<String>,
+}
+
+impl Default for DeployArgs {
+    fn default() -> DeployArgs {
+        DeployArgs {
+            object: String::new(),
+            verb: String::new(),
+            kind: VerbKind::Function,
+            language: default_language(),
+            source: String::new(),
+            calls: None,
+            produces: None,
+            runs_as: None,
+            invoker: None,
+            exec: None,
+            fuel: None,
+            mem_mb: None,
+            wall_ms: None,
+            description: None,
+            compose: None,
+            object_data: None,
+            event: None,
+            llm: None,
+        }
+    }
 }
 
 /// `delete_verb`'s arguments — just the two route components.
@@ -69,7 +110,29 @@ pub fn parse_deploy_args(arguments: Option<JsonObject>) -> Result<DeployArgs, Mc
     let args: DeployArgs = deserialize_args(arguments, "deploy_verb")?;
     require_non_empty("object", &args.object)?;
     require_non_empty("verb", &args.verb)?;
+    require_closed("runs_as", args.runs_as.as_deref(), &["owner"])?;
+    require_closed("exec", args.exec.as_deref(), &["public", "owner"])?;
+    for (name, value) in [
+        ("compose", &args.compose),
+        ("object_data", &args.object_data),
+        ("event", &args.event),
+        ("llm", &args.llm),
+    ] {
+        require_closed(name, value.as_deref(), &["deny"])?;
+    }
     Ok(args)
+}
+
+/// An option whose value set is closed: anything outside `allowed` is `invalid_params`,
+/// never passed on (the host reads an unknown value as "unset").
+fn require_closed(field: &str, value: Option<&str>, allowed: &[&str]) -> Result<(), McpError> {
+    match value {
+        Some(v) if !allowed.contains(&v) => Err(McpError::invalid_params(
+            format!("'{field}' must be one of {allowed:?}, got {v:?}"),
+            None,
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Parse a `delete_verb` `tools/call` argument object — see `parse_deploy_args`.
@@ -135,43 +198,116 @@ pub async fn deploy_impl(
             ));
         }
     };
-    let route_exists = doc.verbs.iter().any(|entry| entry.route == route);
-    // `POST /v1/modules` (a new route) ignores If-Match; only `PUT :code` enforces it.
-    // Never send an option the host will not honour (DESIGN.md D22).
-    if !route_exists && host.if_match_set() {
-        return Ok((
-            crate::admin_tools::if_match_unenforced("deploy_verb creating a NEW route"),
-            false,
-        ));
+    let existing = doc.verbs.iter().find(|entry| entry.route == route);
+    let route_exists = existing.is_some();
+    let options_redeploy = route_exists && has_option_arguments(&args);
+    // `POST /v1/modules` (a new route, or an options redeploy) ignores If-Match; only
+    // `PUT :code` enforces it. Never send an option the host will not honour (D22).
+    if host.if_match_set() {
+        if !route_exists {
+            return Ok((
+                crate::admin_tools::if_match_unenforced("deploy_verb creating a NEW route"),
+                false,
+            ));
+        }
+        if options_redeploy {
+            return Ok((
+                crate::admin_tools::if_match_unenforced(
+                    "deploy_verb redeploying an existing route with options (it goes through \
+                     POST /v1/modules)",
+                ),
+                false,
+            ));
+        }
     }
 
-    let invocation = if route_exists {
-        host.put_code(&route, &args.language, &args.source).await
+    let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
+    let kind = match args.kind {
+        VerbKind::Function => "function",
+        VerbKind::Action => "action",
+    };
+
+    let mut policy_restored = false;
+    let mut restore_failure: Option<String> = None;
+    let (invocation, created, runs_as_owner) = if !route_exists {
+        let params = module_params(&route, kind, &args, None);
+        let owner = args.runs_as.as_deref() == Some("owner");
+        let invocation = host
+            .post_module_params(&params, &args.language, &args.source)
+            .await;
+        (invocation, true, owner)
+    } else if !options_redeploy {
+        let owner = existing.and_then(|e| e.verb.runs_as.as_deref()) == Some("owner");
+        let invocation = host.put_code(&route, &args.language, &args.source).await;
+        (invocation, false, owner)
     } else {
-        let kind = match args.kind {
-            VerbKind::Function => "function",
-            VerbKind::Action => "action",
+        // The "V2" redeploy: `POST /v1/modules` replaces every declaration, so rebuild
+        // them from the verb's own descriptor and override only what was given.
+        let descriptor = match read_descriptor(host, &route).await {
+            Ok(d) => d,
+            Err(refusal) => return Ok((refusal, false)),
         };
-        let calls = calls_csv(&args.calls);
-        host.post_module(
-            &route,
-            kind,
-            &args.language,
-            &args.source,
-            calls.as_deref(),
-            args.produces.as_deref(),
-        )
-        .await
+        let params = module_params(&route, kind, &args, Some(&descriptor));
+        let owner = params.iter().any(|(k, v)| k == "runs_as" && v == "owner");
+        // Policy: an owner replacement may reset it (ADR-0108 D3) or keep it; read it
+        // before and after, and put the old one back unless the caller set `exec`.
+        let before = if args.exec.is_none() {
+            match read_policy(host, &route).await {
+                Ok(p) => Some(p),
+                Err(refusal) => return Ok((refusal, false)),
+            }
+        } else {
+            None
+        };
+        let invocation = host
+            .post_module_params(&params, &args.language, &args.source)
+            .await;
+        if let (Some(before), Ok(Invocation::Ok { .. })) = (&before, &invocation) {
+            match restore_policy(host, &route, before).await {
+                Ok(restored) => policy_restored = restored,
+                Err(why) => restore_failure = Some(why),
+            }
+        }
+        (invocation, false, owner)
     };
     let invocation = match invocation {
         Ok(invocation) => invocation,
         Err(err) => return tools::host_failure(err).map(|result| (result, false)),
     };
 
-    let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
-
     match invocation {
-        Invocation::Ok { body, .. } => Ok((deploy_success_result(&route, &tool_name, body), true)),
+        Invocation::Ok { body, .. } => {
+            let mut warnings = Vec::new();
+            if runs_as_owner && uses_llm_global(&args.source) {
+                warnings.push(D12_WARNING.to_string());
+            }
+            let mut result = deploy_success_result(&route, &tool_name, body, created, &warnings);
+            if policy_restored {
+                if let Some(s) = result.structured_content.as_mut() {
+                    s["policyRestored"] = json!(true);
+                }
+                result.content.push(ContentBlock::text(
+                    "The host reset the verb's policy on replacement; the previous policy was \
+                     put back."
+                        .to_string(),
+                ));
+            }
+            if let Some(why) = restore_failure {
+                // The verb IS deployed (so the catalog changed) but its policy is not what
+                // it was: never a clean success.
+                if let Some(s) = result.structured_content.as_mut() {
+                    s["policyRestored"] = json!(false);
+                    s["policyRestoreError"] = json!(why);
+                }
+                result.content.push(ContentBlock::text(format!(
+                    "Warning: the verb was redeployed but its policy changed and could not be \
+                     put back ({why}). Check its policy with get_verb and set it with \
+                     set_verb_policy."
+                )));
+                result.is_error = Some(true);
+            }
+            Ok((result, true))
+        }
         // A REST/ACT problem is the deploy attempt having run and failed at the host
         // (unregistered language, invalid source, ...) — a tool-level error the caller
         // should see, same posture as a regular verb call's `Invocation::Problem` in
@@ -192,6 +328,239 @@ pub async fn deploy_impl(
             }
             Ok((result, false))
         }
+    }
+}
+
+/// D12 (upstream ADR-0095 B4), echoed to the model when an owner-run verb uses `llm`.
+const D12_WARNING: &str = "Warning: this verb runs as its owner and its source uses the `llm` \
+    global. An elevated verb that uses llm makes its execute policy the spend policy of every \
+    connector it names (upstream ADR-0095 B4), so keep its execute list narrower than the \
+    connector's read grant and never let an agent subject execute it.";
+
+/// Whether `source` references the `llm` global: the identifier `llm` with no identifier
+/// character on either side. Textual on purpose (strings and comments over-warn);
+/// obfuscated access (`globalThis["l"+"lm"]`) is a documented residual.
+fn uses_llm_global(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    bytes.windows(3).enumerate().any(|(i, w)| {
+        w == b"llm"
+            && (i == 0 || !ident(bytes[i - 1]))
+            && bytes.get(i + 3).is_none_or(|b| !ident(*b))
+    })
+}
+
+/// Whether the caller named any declaration: such a redeploy must go through
+/// `POST /v1/modules` (a bare `PUT :code` carries none of them). `calls` and `produces`
+/// count — a declaration given for an existing route must never be silently ignored.
+fn has_option_arguments(args: &DeployArgs) -> bool {
+    args.calls.is_some()
+        || args.produces.is_some()
+        || args.runs_as.is_some()
+        || args.invoker.is_some()
+        || args.exec.is_some()
+        || args.fuel.is_some()
+        || args.mem_mb.is_some()
+        || args.wall_ms.is_some()
+        || args.description.is_some()
+        || args.compose.is_some()
+        || args.object_data.is_some()
+        || args.event.is_some()
+        || args.llm.is_some()
+}
+
+const INTERFACE_PREFIX: &str = "rest-act:plugin/";
+
+/// The `POST /v1/modules` query for a deploy. `base` is `None` for a new route (only the
+/// given arguments are sent) and the verb's descriptor for a redeploy (every declaration
+/// is carried over, then the given arguments override). `exec` is sent only when given.
+fn module_params(
+    route: &str,
+    kind: &str,
+    args: &DeployArgs,
+    base: Option<&Value>,
+) -> Vec<(String, String)> {
+    let mut p: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    if let Some(d) = base {
+        let caps = d.get("capabilities");
+        if let Some(graph) = d.get("callGraph").and_then(Value::as_array) {
+            let verbs: Vec<&str> = graph
+                .iter()
+                .filter_map(|e| e.get("verb").and_then(Value::as_str))
+                .collect();
+            if !verbs.is_empty() {
+                p.insert("calls", verbs.join(","));
+            }
+        }
+        if let Some(fuel) = caps
+            .and_then(|c| c.get("maxComputeUnits"))
+            .and_then(Value::as_u64)
+        {
+            p.insert("fuel", fuel.to_string());
+        }
+        if let Some(bytes) = caps
+            .and_then(|c| c.get("maxMemoryBytes"))
+            .and_then(Value::as_u64)
+        {
+            p.insert("mem_mb", bytes.div_ceil(1024 * 1024).to_string());
+        }
+        if let Some(secs) = caps
+            .and_then(|c| c.get("maxDurationSeconds"))
+            .and_then(Value::as_f64)
+        {
+            p.insert("wall_ms", format!("{}", (secs * 1000.0).round() as u64));
+        }
+        // A grant the verb does not hold stays withheld: a redeploy never widens.
+        if let Some(interfaces) = caps
+            .and_then(|c| c.get("interfaces"))
+            .and_then(Value::as_array)
+        {
+            for (param, name) in [
+                ("compose", "compose"),
+                ("object", "object"),
+                ("event", "event"),
+                ("llm", "llm"),
+            ] {
+                let want = format!("{INTERFACE_PREFIX}{name}");
+                if !interfaces.iter().any(|i| i.as_str() == Some(&want)) {
+                    p.insert(param, "deny".to_string());
+                }
+            }
+        }
+        if let Some(v) = d.get("produces").and_then(Value::as_str) {
+            p.insert("produces", v.to_string());
+        }
+        if let Some(v) = d.get("description").and_then(Value::as_str) {
+            p.insert("description", v.to_string());
+        }
+        if d.get("runsAs").and_then(Value::as_str) == Some("owner") {
+            p.insert("runs_as", "owner".to_string());
+        }
+        if d.get("invoker").and_then(Value::as_bool) == Some(true) {
+            p.insert("invoker", "1".to_string());
+        }
+    }
+    // Given arguments override. `calls`: an explicit empty list clears the edges on a
+    // redeploy and is simply omitted on a create.
+    if let Some(calls) = &args.calls {
+        match calls_csv(&Some(calls.clone())) {
+            Some(csv) => p.insert("calls", csv),
+            None => p.remove("calls"),
+        };
+    }
+    for (key, value) in [
+        ("produces", args.produces.clone()),
+        ("description", args.description.clone()),
+        ("runs_as", args.runs_as.clone()),
+        ("exec", args.exec.clone()),
+        ("fuel", args.fuel.map(|v| v.to_string())),
+        ("mem_mb", args.mem_mb.map(|v| v.to_string())),
+        ("wall_ms", args.wall_ms.map(|v| v.to_string())),
+        ("compose", args.compose.clone()),
+        ("object", args.object_data.clone()),
+        ("event", args.event.clone()),
+        ("llm", args.llm.clone()),
+    ] {
+        if let Some(v) = value {
+            p.insert(key, v);
+        }
+    }
+    match args.invoker {
+        // The host accepts only `invoker=1`; `false` is the absence of the grant.
+        Some(true) => {
+            p.insert("invoker", "1".to_string());
+        }
+        Some(false) => {
+            p.remove("invoker");
+        }
+        None => {}
+    }
+    let mut out = vec![
+        ("verb".to_string(), route.to_string()),
+        ("kind".to_string(), kind.to_string()),
+        ("lang".to_string(), args.language.clone()),
+    ];
+    out.extend(p.into_iter().map(|(k, v)| (k.to_string(), v)));
+    out
+}
+
+fn refusal(message: String) -> CallToolResult {
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "options redeploy refused",
+        "detail": message,
+    }));
+    result.content = vec![ContentBlock::text(message)];
+    result
+}
+
+/// `GET <route>/meta` -> the verb descriptor. Unreadable is a refusal, never a lossy
+/// redeploy.
+async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<Value, CallToolResult> {
+    match host.read_object(&format!("{route}/meta")).await {
+        Ok(Invocation::Ok { body, .. }) => Ok(body.get("verb").cloned().unwrap_or(body)),
+        Ok(Invocation::Problem(p)) => Err(refusal(format!(
+            "an options redeploy needs read on the verb: GET {route}/meta failed ({}). \
+             Nothing was changed.",
+            p.detail.as_deref().unwrap_or("no detail")
+        ))),
+        Err(err) => Err(refusal(format!(
+            "an options redeploy needs read on the verb: GET {route}/meta failed ({err}). \
+             Nothing was changed."
+        ))),
+    }
+}
+
+/// The three policy keys a replacement can reset; `owner` is never written back.
+const POLICY_KEYS: [&str; 3] = ["read", "execute", "write"];
+
+async fn read_policy(host: &HostCall<'_>, route: &str) -> Result<Value, CallToolResult> {
+    match host.read_object(&format!("{route}/policy")).await {
+        Ok(Invocation::Ok { body, .. }) => Ok(body),
+        Ok(Invocation::Problem(p)) => Err(refusal(format!(
+            "an options redeploy needs read on the verb's policy: GET {route}/policy failed \
+             ({}). Nothing was changed.",
+            p.detail.as_deref().unwrap_or("no detail")
+        ))),
+        Err(err) => Err(refusal(format!(
+            "an options redeploy needs read on the verb's policy: GET {route}/policy failed \
+             ({err}). Nothing was changed."
+        ))),
+    }
+}
+
+/// After the POST: re-read the policy and, if it differs from `before`, put `before`
+/// back. `Ok(true)` = restored, `Ok(false)` = nothing to restore.
+async fn restore_policy(host: &HostCall<'_>, route: &str, before: &Value) -> Result<bool, String> {
+    let after = match host.read_object(&format!("{route}/policy")).await {
+        Ok(Invocation::Ok { body, .. }) => body,
+        Ok(Invocation::Problem(p)) => {
+            return Err(format!(
+                "re-reading the policy failed: {}",
+                p.detail.as_deref().unwrap_or("no detail")
+            ))
+        }
+        Err(err) => return Err(format!("re-reading the policy failed: {err}")),
+    };
+    let pick = |v: &Value| -> serde_json::Map<String, Value> {
+        POLICY_KEYS
+            .iter()
+            .filter_map(|k| v.get(*k).map(|x| (k.to_string(), x.clone())))
+            .collect()
+    };
+    let wanted = pick(before);
+    if wanted == pick(&after) {
+        return Ok(false);
+    }
+    match host
+        .put_object(&format!("{route}/policy"), &Value::Object(wanted))
+        .await
+    {
+        Ok(Invocation::Ok { .. }) => Ok(true),
+        Ok(Invocation::Problem(p)) => Err(format!(
+            "putting the previous policy back failed: {}",
+            p.detail.as_deref().unwrap_or("no detail")
+        )),
+        Err(err) => Err(format!("putting the previous policy back failed: {err}")),
     }
 }
 
@@ -252,7 +621,13 @@ fn meaningful_host_body(body: &Value) -> Option<Value> {
     }
 }
 
-fn deploy_success_result(route: &str, tool_name: &str, host_body: Value) -> CallToolResult {
+fn deploy_success_result(
+    route: &str,
+    tool_name: &str,
+    host_body: Value,
+    created: bool,
+    warnings: &[String],
+) -> CallToolResult {
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
     // (for clients that honor tools/list_changed and re-list) and an immediate
     // invoke_verb recipe (for clients whose tool list was cached at connect time and
@@ -265,12 +640,17 @@ fn deploy_success_result(route: &str, tool_name: &str, host_body: Value) -> Call
          via the invoke_verb tool with route '{route}' (no tools/list round-trip \
          needed; use that if '{tool_name}' does not appear in your tool list)."
     );
-    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    let mut content = vec![ContentBlock::text(text)];
+    content.extend(warnings.iter().map(|w| ContentBlock::text(w.clone())));
+    let mut result = CallToolResult::success(content);
     // D9: `route`/`tool` are ALWAYS present; `host` only when the host's response body
     // is actually meaningful (see `meaningful_host_body`) — an empty-204 PUT redeploy
     // (or a bare `{}` POST-create response) shouldn't clutter every deploy's
     // structured content with a key that never carries anything.
-    let mut structured = json!({"route": route, "tool": tool_name});
+    let mut structured = json!({"route": route, "tool": tool_name, "created": created});
+    if !warnings.is_empty() {
+        structured["warnings"] = json!(warnings);
+    }
     if let Some(host) = meaningful_host_body(&host_body) {
         structured["host"] = host;
     }
@@ -396,6 +776,7 @@ mod tests {
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (_result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -429,6 +810,7 @@ mod tests {
             source: "return 1;".to_string(),
             calls: Some(vec!["demo:greet".to_string(), "demo:wave".to_string()]),
             produces: Some("text/plain".to_string()),
+            ..Default::default()
         };
 
         let (_result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -470,6 +852,7 @@ mod tests {
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -519,6 +902,7 @@ mod tests {
             source: "not valid js".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -592,6 +976,7 @@ mod tests {
             source: "not valid js".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         }
     }
 
@@ -737,6 +1122,7 @@ mod tests {
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -777,6 +1163,7 @@ mod tests {
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -814,6 +1201,7 @@ mod tests {
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (result, _changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -1155,7 +1543,7 @@ mod m9_deploy_tests {
             json!({
                 "fuel": 123456, "mem_mb": 32, "wall_ms": 9000,
                 "description": "Says it loud.",
-                "compose": "deny", "object": "deny", "event": "deny", "llm": "deny",
+                "compose": "deny", "object_data": "deny", "event": "deny", "llm": "deny",
                 "exec": "owner", "runs_as": "owner", "invoker": true
             }),
         )
@@ -1302,6 +1690,38 @@ mod m9_deploy_tests {
         assert_eq!(q.get("runs_as").map(String::as_str), Some("owner"), "{q:?}");
         assert!(!q.contains_key("invoker"), "{q:?}");
         assert!(!q.contains_key("description"), "{q:?}");
+    }
+
+    /// Orchestrator ruling 3: `calls`/`produces` named for an EXISTING route are
+    /// declarations, never silently dropped by a bare `PUT :code`. They take the options
+    /// path (the host's `POST /v1/modules` accepts both) and override the descriptor's.
+    #[tokio::test]
+    async fn calls_and_produces_on_an_existing_route_are_carried_not_ignored() {
+        let host = host_for(World::with(full_descriptor())).await;
+        let (result, _) = deploy(
+            &host,
+            json!({"calls": ["demo:wave"], "produces": "text/html"}),
+        )
+        .await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert_eq!(
+            q.get("calls").map(String::as_str),
+            Some("demo:wave"),
+            "{q:?}"
+        );
+        assert_eq!(
+            q.get("produces").map(String::as_str),
+            Some("text/html"),
+            "{q:?}"
+        );
+        assert_eq!(q.get("wall_ms").map(String::as_str), Some("2000"), "{q:?}");
+        assert!(
+            host.requests()
+                .iter()
+                .all(|r| !(r.method == "PUT" && r.path.ends_with("/code"))),
+            "not a bare PUT"
+        );
     }
 
     // --- policy: read before and after, restore unless exec was given ----------------------
@@ -1485,7 +1905,7 @@ mod m9_deploy_tests {
             // Only "deny" exists: a "grant"/"allow" would be silently swallowed while a
             // redeploy keeps the withheld grant, the confidently-false case.
             json!({"compose": "allow"}),
-            json!({"object": "grant"}),
+            json!({"object_data": "grant"}),
             json!({"event": ""}),
             json!({"llm": true}),
             json!({"fuel": -1}),

@@ -1353,9 +1353,8 @@ bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- s
 M9 gives the Claude Code plugin and the in-app agent admin actions as tools, so neither reaches for
 a bearer in Bash. Task 1 lands the plumbing every later M9 tool hangs on; D23-D27 add the tools'
 bodies. Until then every declared tool except `host_features` answers a call with a "declared but
-not implemented" tool error, never a silent no-op, and `deploy_verb` refuses `runs_as`, `invoker`,
-`exec` and `description` the same way (they are in the schema because D22 puts them there; the
-body that sends them is D23's).
+not implemented" tool error, never a silent no-op, and `deploy_verb`'s options were refused the same
+way until D23 gave them a body.
 
 ### D22 — a flag matrix, enforced at listing AND at call time, and request options that never drop silently
 
@@ -1382,8 +1381,8 @@ the catalog; the tasks that read files own the path confinement.
 
 **Request options.** `if_match` (sent as `If-Match`) is offered ONLY where the host enforces it:
 `put_object`, `delete_object`, and `deploy_verb` on a REDEPLOY of an existing route (`PUT :code`).
-The host ignores `If-Match` on `DELETE :code`, `POST /v1/modules` (a new route), `PUT :policy` and
-`POST :rollback`, and `conditional-requests` is a data-plane token that says nothing about those
+The host ignores `If-Match` on `DELETE :code`, `POST /v1/modules` (a new route, or an options redeploy, D23), `PUT :policy`,
+`PUT :props` and `POST :rollback`, and `conditional-requests` is a data-plane token that says nothing about those
 routes (`SPEC-GAPS.md` (k)). So `delete_verb`, `rollback_verb`, `set_verb_policy` and
 `set_verb_props` do not carry the argument in their schema, and every dispatcher refuses it at call
 time with a tool error saying the host does not enforce it on that route; `deploy_verb` learns after
@@ -1420,3 +1419,53 @@ limit.
 different hazard from registering a schedule or reading files, and an operator should open one
 without the others. Default-open for the new flags was rejected: these tools change who a verb runs
 as and what the host does on its own clock, so an upgrade must never grant them.
+
+### D23 — `deploy_verb` options, declaration-preserving redeploys, `created`, the D12 echo
+
+**Decision.** `deploy_verb` takes every option the web UI's deploy panel does. Ungated (under
+`ALLOW_DEPLOY`): `fuel`, `mem_mb`, `wall_ms`, `description`, and the four withholds `compose`,
+`object_data`, `event`, `llm`, each a closed enum of `"deny"` only. Under `ALLOW_VERB_ADMIN`:
+`runs_as` (`"owner"` only), `invoker` (bool; `false` is omitted, the host takes only `invoker=1`),
+`exec` (`"public"|"owner"`). A value outside its set is `invalid_params` at parse time, because the
+host reads an unknown value as unset and a swallowed "grant" would be confidently false.
+
+**The withhold for object data is `object_data`, not `object`.** The host's query parameter is
+`object=deny`, but `object` is already this tool's route-object argument; one JSON key cannot be
+both. The bridge maps `object_data` to the host's `object`.
+
+**Three paths, told apart by discovery and by whether any declaration was named.**
+1. New route: `POST /v1/modules` with exactly the given parameters; `created: true`. Nothing is
+   read first.
+2. Existing route, no declaration named: a bare `PUT :code`; `created: false`; policy and
+   declarations untouched. (A `calls` or `produces` named on an existing route counts as a
+   declaration: the options path carries it, since the host accepts both there, rather than a bare
+   PUT silently dropping it.)
+3. Existing route, any declaration named (the "V2" redeploy): `GET :meta`, rebuild the full
+   declaration set from the descriptor (`calls` from `callGraph`, `fuel`/`mem_mb`/`wall_ms` from
+   `capabilities`, withheld grants from the missing `rest-act:plugin/*` interfaces, `produces`,
+   `description`, `runsAs`, `invoker`), override only the given arguments, `POST /v1/modules`.
+   `POST /v1/modules` replaces every declaration, so omitting one would silently reset it.
+   `exec` is sent only when the caller gave it.
+
+**Policy.** Unless `exec` was given, the policy is read before the POST and again after; if it
+differs, the prior `read`/`execute`/`write` are `PUT` back and the result carries
+`policyRestored: true`. This is correct whether the host resets policy on an owner replacement or
+keeps it (ADR-0108 D3). A restore that fails is not a clean success: the result is a tool error
+naming the policy (the verb IS deployed). `GET :meta` or `GET :policy` unreadable refuses the
+redeploy with "an options redeploy needs read on the verb" and sends nothing: never a lossy
+redeploy.
+
+**`if_match`.** Only on a plain code redeploy. It is refused on a new route and on an options
+redeploy, both of which go through `POST /v1/modules`, which ignores it (D22, `SPEC-GAPS.md` (k)).
+
+**D12 echo.** When the resulting verb runs as its owner and its source references the `llm`
+global, the result carries `warnings: ["..."]` (also a model-visible text block): an elevated verb
+that uses `llm` makes its `execute` policy the spend policy of every connector it names (upstream
+ADR-0095 B4). Non-blocking. The runs-as comes from the argument (create), the rebuilt declaration
+set (options redeploy) or discovery's `runsAs` (source-only redeploy). Detection is textual
+(identifier `llm`, no identifier character either side), so a string or comment over-warns; obfuscated
+access is a documented residual.
+
+**Known residual.** A redeploy carries a withheld grant forward from the descriptor's interface
+list. A verb whose old source never imported `llm` (so the interface is absent) keeps `llm`
+withheld even if the new source does; the host then refuses the import, which is the safe direction.
