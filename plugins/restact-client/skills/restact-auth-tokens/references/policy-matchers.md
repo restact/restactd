@@ -14,6 +14,7 @@ grants); a single matcher may be written as a bare string.
 | `scope:<s>` | caller's token carries the scope | `scope` (space-separated) |
 | `claim:<k>=<v>` | scalar claim equality | any other string/number/bool claim |
 | `prop:<name>` | caller's subject equals THIS object's `<name>` property value (feature `prop-matchers`; valid ONLY in property ACLs and object `$policy` — `400` in verb policy) | `sub` vs instance data |
+| `readers:<path>` | caller may currently `read` the object at `<path>` — the same decision a `GET /v1/<path>` by that caller would reach (feature `readers-matchers`, ADR-0108; valid ONLY in verb policy — `400` in object `$policy` and property ACLs) | the object's `$policy`/anchor at request time |
 
 ## Verb policy (`GET`/`PUT /v1/<obj>:<verb>/policy`)
 
@@ -23,8 +24,17 @@ grants); a single matcher may be written as a bare string.
 
 - Dimensions: `read` (see code/meta), `execute` (invoke), `write` (replace
   code/policy/props). `owner` is set at deploy and readable in `…/meta`.
-- Defaults: `read`/`execute` = `public`, `write` = `owner`.
-- `PUT` replaces what you send → `204`; an unrecognized matcher or empty list →
+- Defaults: on a host advertising `verb-private-default` (ADR-0108) a verb
+  deployed through `POST /v1/modules` is born `owner` for `read`, `execute` and
+  `write`; `exec=public` at deploy opens `execute`. Older hosts: `read`/`execute`
+  = `public`, `write` = `owner`.
+- `readers:<path>` shares a verb with whoever can see an object, live: sharing
+  or unsharing the object changes the verb's audience on the next request with
+  no policy write. `<path>` is a concrete object path (no leading `/`, no
+  `{…}`, no verb). An absent or unreadable object admits no one, so keep
+  `owner` in the list: `{"execute": ["owner", "readers:ws/1"]}`.
+- `PUT` replaces the actions you send (omitted ones keep their value) → `204`;
+  an unrecognized matcher or empty list →
   `400` (fail-closed validation).
 
 ## Object `$policy` (data plane, feature `object-policy`)

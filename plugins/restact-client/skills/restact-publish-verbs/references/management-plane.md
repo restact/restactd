@@ -12,12 +12,22 @@ curl -is -X OPTIONS "$BASE/v1/docs:summarize/code"   # the Allow set for a prope
 
 | Op | Request | Result |
 |---|---|---|
-| Read | `GET …/code` (`Accept: text/javascript` etc. negotiates source vs wasm) | the stored source / component |
-| Replace | `PUT …/code` with `Content-Type` = the language | `204`; wrong type → `415`, oversized → `413`, parse failure → `422` |
-| Remove | `DELETE …/code` | `204` — un-deploys; on a shadowed native verb this re-exposes the native default |
+| Read | `GET …/code` (`Accept: text/javascript` etc. negotiates source vs wasm) | the stored source / component; `ETag` = its sha256 |
+| Replace | `PUT …/code` with `Content-Type` = the language (optional `If-Match`) | `204` + new `ETag`; wrong type → `415`, oversized → `413`, parse failure → `422`, stale `If-Match` → `412` |
+| Remove | `DELETE …/code` (optional `If-Match`†) | `204` — un-deploys; on a shadowed native verb this re-exposes the native default |
 
 Read-back before replace is the safe iteration loop: `GET` the current source,
-edit, `PUT` it back — and keep a local copy so you can restore.
+edit, `PUT` it back with `If-Match: <the ETag you read>` — and keep a local copy
+so you can restore.
+
+† **Conditional management (feature `verb-conditional-requests`, ADR-0108).**
+`code`, `policy` and `props` each carry their own `ETag` (a policy edit never
+invalidates the code tag, or the reverse). `If-Match` is honoured on
+`DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback`
+(compared with the current code tag); a stale tag → `412 precondition-failed`,
+nothing changes. Without the feature only `PUT …/code` honours `If-Match` and
+the others ignore it, so never rely on it there. Preconditions are checked after
+authorization: no right → `401`/`403`, never `412`.
 
 **Prototype overrides:** `PUT /v1/docs/42:noise/code` defines `noise` *on that
 entity* — an override; `GET` returns the *effective* code, resolving up the
@@ -32,9 +42,13 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 ```
 
 `{owner?, read, execute, write}`; each action a matcher or OR-list
-(`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:k=v`). Defaults:
-read/execute `public`, write `owner`. Bad matcher → `400` (fail-closed). See
-the `restact-auth-tokens` skill for matcher semantics.
+(`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:k=v`, and
+`readers:<path>` with feature `readers-matchers`). A new verb is born
+owner-only for every action on a host advertising `verb-private-default`
+(older hosts: read/execute `public`, write `owner`). An omitted action keeps its
+current value. `GET` returns an `ETag`† and `PUT` accepts `If-Match`†. Bad
+matcher → `400` (fail-closed). See the `restact-auth-tokens` skill for matcher
+semantics.
 
 ## `…/meta` — read-only descriptor
 
@@ -47,11 +61,13 @@ this?").
 
 `GET …/props` reads the verb's data-property profile; `PUT …/props` declares
 properties (name, `scope: instance|shared`, `final`, per-property read/write
-`acl`) → `204` (feature `data-properties`). Declared ACLs govern both the data
+`acl`) → `204` (feature `data-properties`); `ETag`/`If-Match`† as for policy. Declared ACLs govern both the data
 plane and in-verb `obj.get`/`obj.set`.
 
 ## Idempotent redeploys
 
 `POST /v1/modules` on a route you own **replaces** the verb — safe to re-run in
-seed scripts. To tear down: `DELETE …/code`. In coupled object-binding modes,
+seed scripts. With `verb-private-default` the re-run keeps the policy you set
+(`exec` overrides `execute` only); add `If-None-Match: *` (feature
+`verb-conditional-requests`) when a re-run must never overwrite an existing verb. To tear down: `DELETE …/code`. In coupled object-binding modes,
 deleting the *object* (`DELETE /v1/<obj>`) cascades to its bound verbs.

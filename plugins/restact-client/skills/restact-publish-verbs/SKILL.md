@@ -56,13 +56,15 @@ description: Publish, update, and manage verbs on a REST/ACT (restact) server. U
    ```
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
-   `mem_mb`, `wall_ms`, `runs_as`, `object/compose/event=deny`):
+   `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`):
    `references/publish-options.md`.
 4. **Test immediately** — invoke it (`restact-http-basics` skill,
    `../restact-http-basics/scripts/invoke.sh`). A `422` at deploy names the
    syntax error; a runtime exception surfaces as `script-error` with the
    message in the problem `detail` (your debugging channel).
-5. **Set policy if needed** — default is public-read/public-execute/owner-write:
+5. **Set policy if needed** — a new verb is owner-only on hosts advertising
+   `verb-private-default` (older hosts: public-read/public-execute/owner-write);
+   `exec=public` at deploy opens execution, `PUT …/policy` sets anything else:
 
    ```sh
    curl -gsS -X PUT -H 'Content-Type: application/json' \

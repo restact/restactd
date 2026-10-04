@@ -61,8 +61,11 @@ stripped); an authenticated read of `…:<verb>/meta` serves the full descriptor
 | `property-inheritance` | per-property `inherit` up the object ancestry |
 | `caller-identity` / `caller-groups` | verbs reading the caller / the `groups` claim + `group:` matcher |
 | `prop-matchers` | `prop:<name>` matchers in property ACLs / object `$policy` |
+| `readers-matchers` | `readers:<path>` in verb policy — whoever may read that object, checked live (ADR-0108) |
 | `compose-patterns` | wildcard `*:<verb>` entries in `?calls=` |
 | `runs-as-owner` | `?runs_as=owner` deploys (setuid-style verbs) |
+| `verb-private-default` | new verbs are born owner-only; `exec=public`\|`owner` is strict; an owner re-upload keeps the policy (ADR-0108) |
+| `verb-conditional-requests` | per-facet `ETag`s on `:verb/code`/`policy`/`props`, `If-Match` on every verb-management write, `If-None-Match: *` create-only `POST /v1/modules` (ADR-0108) |
 | `active-properties` / `bare-path-accessor-dispatch` / `set-list-accessors` | accessor-verb dispatch details |
 | `lifecycle-hooks` | `onCreate`/`onChange`/`onDelete` hook firing |
 | `event-subscriptions` / `verb-subscriptions` | SSE object streams / `POST /v1/subscriptions` |
