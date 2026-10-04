@@ -3625,4 +3625,155 @@ mod tests {
             "starts a sentence: {text}"
         );
     }
+
+    // --- M9 task 3: verb admin tool schemas (DESIGN.md D24-D25) -------------------------
+
+    fn all_open() -> Gates {
+        Gates {
+            allow_deploy: true,
+            allow_data_writes: true,
+            allow_verb_admin: true,
+            allow_registrations: false,
+            file_root: false,
+        }
+    }
+
+    fn schema_of(tool: &str) -> (Vec<String>, Vec<String>, serde_json::Map<String, Value>) {
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_open());
+        let t = find_tool(&catalog, tool);
+        assert_eq!(
+            t.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "{tool}: an exact schema"
+        );
+        let props = t
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut keys: Vec<String> = props.keys().cloned().collect();
+        keys.sort();
+        let mut required: Vec<String> = t
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        required.sort();
+        (keys, required, props)
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn get_verb_and_verb_history_schemas() {
+        let (keys, required, props) = schema_of("get_verb");
+        assert_eq!(keys, strings(&["object", "source", "verb"]));
+        assert_eq!(required, strings(&["object", "verb"]));
+        assert_eq!(props["source"]["type"], "boolean");
+        let (keys, required, _) = schema_of("verb_history");
+        assert_eq!(keys, strings(&["object", "verb"]));
+        assert_eq!(required, strings(&["object", "verb"]));
+    }
+
+    #[test]
+    fn rollback_verb_schema_takes_the_hash_triple_and_no_if_match() {
+        let (keys, required, props) = schema_of("rollback_verb");
+        assert_eq!(
+            keys,
+            strings(&[
+                "object",
+                "sha256",
+                "sourceMediaType",
+                "sourceSha256",
+                "verb"
+            ]),
+            "exactly the host's rollback body plus the route"
+        );
+        assert_eq!(required, strings(&["object", "sha256", "verb"]));
+        for k in ["sha256", "sourceSha256", "sourceMediaType"] {
+            assert_eq!(props[k]["type"], "string", "{k}");
+        }
+    }
+
+    #[test]
+    fn set_verb_policy_schema_states_the_per_action_merge() {
+        let (keys, required, props) = schema_of("set_verb_policy");
+        assert_eq!(
+            keys,
+            strings(&["object", "policy", "verb"]),
+            "no if_match until PR B"
+        );
+        assert_eq!(required, strings(&["object", "policy", "verb"]));
+        assert_eq!(props["policy"]["type"], "object");
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_open());
+        let description = find_tool(&catalog, "set_verb_policy")
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase();
+        assert!(
+            description.contains("keeps its current value"),
+            "the merge rule must be in the description the model reads: {description}"
+        );
+        let policy_props = props["policy"]
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for action in ["read", "execute", "write"] {
+            assert!(
+                policy_props.contains_key(action),
+                "the policy schema must name '{action}' so the model knows it is settable"
+            );
+        }
+    }
+
+    /// The host's props body is an ARRAY of declarations (`parse_props_body`); a schema
+    /// that says `object` makes the tool unusable.
+    #[test]
+    fn set_verb_props_schema_declares_an_array() {
+        let (keys, required, props) = schema_of("set_verb_props");
+        assert_eq!(keys, strings(&["dataProperties", "object", "verb"]));
+        assert_eq!(required, strings(&["dataProperties", "object", "verb"]));
+        assert_eq!(props["dataProperties"]["type"], "array");
+        assert!(
+            props["dataProperties"].get("items").is_some(),
+            "describe the declaration shape: {}",
+            props["dataProperties"]
+        );
+    }
+
+    #[test]
+    fn get_policy_schema() {
+        let (keys, required, props) = schema_of("get_policy");
+        assert_eq!(keys, strings(&["path", "raw"]));
+        assert_eq!(required, strings(&["path"]));
+        assert_eq!(props["raw"]["type"], "boolean");
+    }
+
+    /// No admin tool offers `if_match`: the host ignores it on every one of these routes.
+    #[test]
+    fn no_verb_admin_tool_offers_if_match() {
+        for tool in [
+            "get_verb",
+            "verb_history",
+            "get_policy",
+            "rollback_verb",
+            "set_verb_policy",
+            "set_verb_props",
+        ] {
+            let (keys, _, _) = schema_of(tool);
+            assert!(!keys.iter().any(|k| k == "if_match"), "{tool}");
+        }
+    }
 }

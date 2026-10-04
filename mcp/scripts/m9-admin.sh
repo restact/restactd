@@ -429,6 +429,353 @@ run_deploy_auth_round() {
   stop_host
 }
 
+# call <tool> <arguments-json>: a tools/call whose arguments are built by jq (no quoting accidents).
+call() { mcp_req tools/call "$(jq -nc --arg n "$1" --argjson a "$2" '{name:$n,arguments:$a}')"; }
+# .result is a real object (a JSON-RPC error has none) and is not a tool error.
+tool_ok() { printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true' >/dev/null 2>&1; }
+# a tool error OR a JSON-RPC error: the call did not succeed.
+refused_call() { printf '%s' "$BODY" | jq -e '(has("error")) or (.result.isError == true)' >/dev/null 2>&1; }
+# the policy of a route as sorted JSON with every matcher list normalised to an array.
+npolicy_of() { curl -gs "$BASE/v1/$1/policy" | jq -S '{owner, read: ([.read]|flatten), execute: ([.execute]|flatten), write: ([.write]|flatten)}'; }
+code_of() { curl -gs "$BASE/v1/$1/code"; }
+
+run_verb_admin_round() {
+  say "M9 task 3 — verb admin tools: get_verb, verb_history, rollback_verb, set_verb_policy, set_verb_props, get_policy"
+  start_host "$HOSTENV" || exit 1
+  local V1='function invoke(i){return {v:1}}' V2='function invoke(i){return {v:2}}'
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$V1" \
+    "$BASE/v1/modules?verb=demo:adm&kind=function&lang=text/javascript")
+  [ "$RC" = "201" ] || bad "seed of demo:adm failed (RC=$RC)"
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: text/javascript' --data-binary "$V2" "$BASE/v1/demo:adm/code")
+  [ "$RC" = "204" ] || bad "redeploy of demo:adm failed (RC=$RC)"
+  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_VERB_ADMIN=1
+
+  # --- schema: the props tool takes an array (the host's body), rollback takes the hash triple ---
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '
+      ([.result.tools[] | select(.name=="set_verb_props") | .inputSchema.properties.dataProperties.type] == ["array"])
+      and ([.result.tools[] | select(.name=="rollback_verb") | .inputSchema.properties | has("sourceSha256") and has("sourceMediaType")] == [true])
+      and ([.result.tools[] | select(.name=="set_verb_policy" or .name=="set_verb_props" or .name=="rollback_verb") | .inputSchema.properties | has("if_match")] | any | not)
+    ' >/dev/null 2>&1; then
+    ok "schemas: set_verb_props.dataProperties is an array; rollback_verb has the triple; no if_match on any of the three"
+  else
+    bad "admin tool schemas are wrong: $(printf '%s' "$BODY" | jq -c '[.result.tools[] | select(.name|test("verb_(props|policy)|rollback")) | {name, p: .inputSchema.properties}]')"
+  fi
+
+  # --- get_verb ---
+  call get_verb '{"object":"demo","verb":"adm"}'
+  if tool_ok && printf '%s' "$BODY" | jq -e '.result.structuredContent.verb.name == "adm" and .result.structuredContent.verb.kind == "function" and (.result.structuredContent | has("source") | not)' >/dev/null 2>&1; then
+    ok "get_verb returns the descriptor and no source by default"
+  else
+    bad "get_verb should return the descriptor only: $BODY"
+  fi
+  if [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent.policy')" = "$(curl -gs "$BASE/v1/demo:adm/policy" | jq -cS '.')" ]; then
+    ok "get_verb includes the verb's policy (owner, read, execute, write), as the host reports it"
+  else
+    bad "get_verb should return the policy: $BODY"
+  fi
+  call get_verb '{"object":"demo","verb":"adm","source":true}'
+  if tool_ok && [ "$(printf '%s' "$BODY" | jq -r '.result.structuredContent.source')" = "$V2" ]; then
+    ok "get_verb source:true returns the current source text verbatim"
+  else
+    bad "get_verb source:true should return $V2: $BODY"
+  fi
+
+  # --- verb_history is the host's own, newest first ---
+  local HOSTHIST
+  HOSTHIST=$(curl -gs "$BASE/v1/demo:adm/history" | jq -cS '.history')
+  call verb_history '{"object":"demo","verb":"adm"}'
+  if tool_ok && [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent.history')" = "$HOSTHIST" ] \
+     && [ "$(printf '%s' "$HOSTHIST" | jq 'length')" = "1" ]; then
+    ok "verb_history returns the host's history unchanged (one superseded entry)"
+  else
+    bad "verb_history differs from the host's history ($HOSTHIST): $BODY"
+  fi
+
+  # --- rollback restores the prior hash: stale echo refused first, then the real triple ---
+  # (A source verb's `sha256` is the shared runner's hash: the versions differ by sourceSha256.)
+  local SHA SSHA SMT CURSRC
+  SHA=$(printf '%s' "$HOSTHIST" | jq -r '.[0].sha256')
+  SSHA=$(printf '%s' "$HOSTHIST" | jq -r '.[0].sourceSha256')
+  SMT=$(printf '%s' "$HOSTHIST" | jq -r '.[0].sourceMediaType')
+  CURSRC=$(curl -gs "$BASE/v1/demo:adm/history" | jq -r '.sourceSha256')
+  [ "$SSHA" != "$CURSRC" ] || bad "precondition: the history entry should differ from the current source"
+  call rollback_verb '{"object":"demo","verb":"adm","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}'
+  if refused_call && [ "$(code_of demo:adm)" = "$V2" ]; then
+    ok "rollback_verb to an unknown hash is a tool error and the code is unchanged"
+  else
+    bad "an unknown rollback target should fail with nothing changed: $BODY"
+  fi
+  call rollback_verb "$(jq -nc --arg s "$SHA" --arg ss "$SSHA" --arg m "$SMT" '{object:"demo",verb:"adm",sha256:$s,sourceSha256:$ss,sourceMediaType:$m}')"
+  if tool_ok && [ "$(code_of demo:adm)" = "$V1" ] && [ "$(curl -gs "$BASE/v1/demo:adm/history" | jq -r '.sourceSha256')" = "$SSHA" ]; then
+    ok "rollback_verb restores the prior version: the host serves the first source again"
+  else
+    bad "rollback_verb should restore source $SSHA (current was $CURSRC): $BODY / now $(code_of demo:adm)"
+  fi
+  call get_verb '{"object":"demo","verb":"adm","source":true}'
+  if tool_ok && [ "$(printf '%s' "$BODY" | jq -r '.result.structuredContent.source')" = "$V1" ]; then
+    ok "get_verb after the rollback reads the restored source"
+  else
+    bad "get_verb should show the restored source: $BODY"
+  fi
+
+  # --- set_verb_policy merges per action: execute only, read and write untouched ---
+  req PUT "$BASE/v1/demo:adm/policy" '{"read":"owner","write":["owner","sub:bob"]}'
+  is_2xx || bad "seed policy PUT failed ($RC): $BODY"
+  local PBEFORE PAFTER
+  PBEFORE=$(npolicy_of demo:adm)
+  if [ "$(printf '%s' "$PBEFORE" | jq -c '.execute')" != '["public"]' ]; then bad "precondition: execute should start public: $PBEFORE"; fi
+  call set_verb_policy '{"object":"demo","verb":"adm","policy":{"execute":["owner"]}}'
+  PAFTER=$(npolicy_of demo:adm)
+  if tool_ok \
+     && [ "$(printf '%s' "$PAFTER" | jq -c '.execute')" = '["owner"]' ] \
+     && [ "$(printf '%s' "$PAFTER" | jq -c '.read')" = "$(printf '%s' "$PBEFORE" | jq -c '.read')" ] \
+     && [ "$(printf '%s' "$PAFTER" | jq -c '.write')" = "$(printf '%s' "$PBEFORE" | jq -c '.write')" ]; then
+    ok "set_verb_policy {execute} changes execute only: read and write (with sub:bob) are unchanged"
+  else
+    bad "set_verb_policy must merge per action. before=$PBEFORE after=$PAFTER: $BODY"
+  fi
+  PBEFORE=$PAFTER
+  call set_verb_policy '{"object":"demo","verb":"adm","policy":{"read":["public"]}}'
+  PAFTER=$(npolicy_of demo:adm)
+  if tool_ok && [ "$(printf '%s' "$PAFTER" | jq -c '.read')" = '["public"]' ] \
+     && [ "$(printf '%s' "$PAFTER" | jq -c '.execute')" = "$(printf '%s' "$PBEFORE" | jq -c '.execute')" ]; then
+    ok "set_verb_policy {read} leaves the execute set earlier alone"
+  else
+    bad "a second partial policy write clobbered another action. before=$PBEFORE after=$PAFTER: $BODY"
+  fi
+  call set_verb_policy '{"object":"demo","verb":"adm","policy":"owner"}'
+  if refused_call && printf '%s' "$BODY" | jq -e '.error.code == -32602' >/dev/null 2>&1; then
+    ok "set_verb_policy with a non-object policy is invalid_params"
+  else
+    bad "a string policy should be invalid_params: $BODY"
+  fi
+
+  # --- set_verb_props takes the declarations array ---
+  call set_verb_props '{"object":"demo","verb":"adm","dataProperties":[{"name":"note","scope":"shared","default":"hi"}]}'
+  if tool_ok && curl -gs "$BASE/v1/demo:adm/props" | jq -e '[.dataProperties[].name] == ["note"]' >/dev/null 2>&1; then
+    ok "set_verb_props declares the property on the host"
+  else
+    bad "set_verb_props should declare 'note': $BODY / $(curl -gs "$BASE/v1/demo:adm/props")"
+  fi
+  call set_verb_props '{"object":"demo","verb":"adm","dataProperties":{"note":"x"}}'
+  if refused_call && curl -gs "$BASE/v1/demo:adm/props" | jq -e '[.dataProperties[].name] == ["note"]' >/dev/null 2>&1; then
+    ok "set_verb_props with an object (not an array) is refused and the declarations survive"
+  else
+    bad "an object dataProperties should be refused: $BODY"
+  fi
+
+  # --- get_policy reads ?meta=policy, raw adds raw=1 ---
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"title":"Dune"}' "$BASE/v1/library/book/1")
+  [ "$RC" = "204" ] || bad "seed object library/book/1 failed (RC=$RC)"
+  call get_policy '{"path":"library/book/1"}'
+  if tool_ok && [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent')" = "$(curl -gs "$BASE/v1/library/book/1?meta=policy" | jq -cS '.')" ]; then
+    ok "get_policy returns the host's ?meta=policy body"
+  else
+    bad "get_policy should return the object's policy: $BODY"
+  fi
+  call get_policy '{"path":"library/book/1","raw":true}'
+  if tool_ok && [ "$(printf '%s' "$BODY" | jq -cS '.result.structuredContent')" = "$(curl -gs "$BASE/v1/library/book/1?meta=policy&raw=1" | jq -cS '.')" ]; then
+    ok "get_policy raw:true returns the stored (raw=1) policy"
+  else
+    bad "get_policy raw:true should send raw=1: $BODY"
+  fi
+
+  # --- F2.6 facet refusal: the data tools cannot reach a verb facet or a metadata channel ---
+  PBEFORE=$(npolicy_of demo:adm)
+  call put_object '{"path":"demo:adm/policy","value":{"execute":"public"}}'
+  if printf '%s' "$BODY" | jq -e '.error.code == -32602' >/dev/null 2>&1 && [ "$(npolicy_of demo:adm)" = "$PBEFORE" ]; then
+    ok "put_object on a verb facet path is invalid_params and the policy is untouched"
+  else
+    bad "put_object demo:adm/policy must be refused: $BODY"
+  fi
+  for P in 'library/book/1?meta=policy' 'library/book/1#x' 'library/book/1%3Fmeta=policy' 'library/book/1%3Av' 'library/book/1:v'; do
+    call get_object "$(jq -nc --arg p "$P" '{path:$p}')"
+    if printf '%s' "$BODY" | jq -e '.error.code == -32602' >/dev/null 2>&1; then
+      ok "get_object path '$P' is invalid_params"
+    else
+      bad "get_object path '$P' must be refused: $BODY"
+    fi
+  done
+  call get_object '{"path":"library/book/1?meta=policy"}'
+  printf '%s' "$BODY" | jq -e '.error.message | test("get_policy")' >/dev/null 2>&1 \
+    && ok "the ?meta=policy refusal names get_policy" || bad "the refusal should name get_policy: $BODY"
+  call invoke_verb '{"route":"demo:adm/policy"}'
+  if printf '%s' "$BODY" | jq -e '.error.code == -32602 and (.error.message | test("set_verb_policy|get_verb|verb_history|rollback_verb|set_verb_props|deploy_verb"))' >/dev/null 2>&1; then
+    ok "invoke_verb on a facet-suffixed route is invalid_params and names the dedicated tool"
+  else
+    bad "invoke_verb demo:adm/policy must be refused naming a tool: $BODY"
+  fi
+  call put_object '{"path":"library/book/2","value":{"title":"Emma"}}'
+  tool_ok && ok "a plain object path is still accepted by put_object" || bad "plain put_object refused: $BODY"
+
+  # --- an alias spelling of the route is that route ---
+  call set_verb_policy '{"object":"demo/","verb":"adm","policy":{"execute":["public"]}}'
+  if tool_ok && [ "$(npolicy_of demo:adm | jq -c '.execute')" = '["public"]' ]; then
+    ok "set_verb_policy through the alias 'demo/' lands on demo:adm"
+  else
+    bad "alias spelling should reach demo:adm: $BODY / $(npolicy_of demo:adm)"
+  fi
+  local H0
+  H0=$(curl -gs "$BASE/v1/demo:adm/history" | jq -c '.history[0]')
+  PBEFORE=$(npolicy_of demo:adm)
+  call rollback_verb "$(printf '%s' "$H0" | jq -c '{object:"demo/",verb:"adm",sha256:.sha256,sourceSha256:.sourceSha256,sourceMediaType:.sourceMediaType}')"
+  if tool_ok && [ "$(code_of demo:adm)" = "$V2" ] && [ "$(npolicy_of demo:adm)" = "$PBEFORE" ]; then
+    ok "rollback_verb through the alias 'demo/' lands on demo:adm and leaves its policy as it was"
+  else
+    bad "the alias rollback should restore V2 on demo:adm with the policy untouched: $BODY / $(code_of demo:adm)"
+  fi
+
+  # --- a route no discovery lists is an error, nothing is created ---
+  call set_verb_policy '{"object":"demo","verb":"ghost","policy":{"execute":["owner"]}}'
+  if refused_call; then ok "set_verb_policy on an unknown verb fails"; else bad "unknown verb should fail: $BODY"; fi
+
+  mcp_stop
+  stop_host
+}
+
+run_literal_route_round() {
+  say "M9 task 3 — a literal route (%2F, dot segments, facet-bearing verb) never reaches a DIFFERENT verb"
+  start_host "$HOSTENV" || exit 1
+  # `a%252Fb` in the query decodes to the literal route `a%2Fb:pol`; `a/b:pol` is the verb a raw
+  # interpolation of it would hit, `demo:real` the one `demo/../demo` would collapse to.
+  local R1='function invoke(i){return {real:1}}' R2='function invoke(i){return {real:2}}'
+  for spec in "a%252Fb:pol|function invoke(i){return {lit:1}}" "a/b:pol|$R1" "demo/../demo:pol|function invoke(i){return {lit:2}}" "demo:pol|$R2"; do
+    RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "${spec#*|}" \
+      "$BASE/v1/modules?verb=${spec%%|*}&kind=function&lang=text/javascript")
+    [ "$RC" = "201" ] || bad "seed of ${spec%%|*} failed (RC=$RC)"
+  done
+  req GET "$BASE/.well-known/restact"
+  printf '%s' "$BODY" | jq -e '[.verbs[].route] | (index("a%2Fb:pol") != null) and (index("a/b:pol") != null)' >/dev/null 2>&1 \
+    || bad "precondition: both the literal and the real route should be listed: $(printf '%s' "$BODY" | jq -c '[.verbs[].route]')"
+  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_VERB_ADMIN=1
+  local PA PB
+  PA=$(npolicy_of a/b:pol)
+  PB=$(npolicy_of demo:pol)
+
+  call set_verb_policy '{"object":"a%2Fb","verb":"pol","policy":{"execute":["owner"]}}'
+  [ "$(npolicy_of a/b:pol)" = "$PA" ] && ok "set_verb_policy on 'a%2Fb' left the REAL a/b:pol policy alone" || bad "a%2Fb reached a/b:pol: $BODY"
+  call set_verb_policy '{"object":"demo/../demo","verb":"pol","policy":{"execute":["owner"]}}'
+  if [ "$(npolicy_of demo:pol)" = "$PB" ] && refused_call; then
+    ok "set_verb_policy on 'demo/../demo' is refused and demo:pol is untouched"
+  else
+    bad "demo/../demo must be refused: $BODY"
+  fi
+  call invoke_verb '{"route":"a%2Fb:pol"}'
+  if printf '%s' "$BODY" | jq -e '(.result.structuredContent.real? // null) == null' >/dev/null 2>&1; then
+    ok "invoke_verb 'a%2Fb:pol' did not run the REAL a/b:pol"
+  else
+    bad "invoke_verb a%2Fb:pol ran a/b:pol: $BODY"
+  fi
+  call get_verb '{"object":"a%2Fb","verb":"pol","source":true}'
+  if ! printf '%s' "$BODY" | jq -e '(.result.structuredContent.source? // "") | test("real")' >/dev/null 2>&1; then
+    ok "get_verb 'a%2Fb' did not read the REAL a/b:pol's source"
+  else
+    bad "get_verb a%2Fb returned a/b:pol's source: $BODY"
+  fi
+  call deploy_verb '{"object":"a%2Fb","verb":"pol","kind":"function","source":"function invoke(i){return {hijacked:true}}"}'
+  [ "$(code_of a/b:pol)" = "$R1" ] && ok "deploy_verb on 'a%2Fb' did not overwrite the REAL a/b:pol" || bad "a%2Fb deploy overwrote a/b:pol: $(code_of a/b:pol)"
+  call deploy_verb '{"object":"demo/../demo","verb":"pol","kind":"function","source":"function invoke(i){return {hijacked:true}}"}'
+  [ "$(code_of demo:pol)" = "$R2" ] && ok "deploy_verb on 'demo/../demo' did not overwrite demo:pol" || bad "dot-segment deploy overwrote demo:pol: $(code_of demo:pol)"
+  call delete_verb '{"object":"a%2Fb","verb":"pol"}'
+  req GET "$BASE/.well-known/restact"
+  printf '%s' "$BODY" | jq -e '[.verbs[].route] | index("a/b:pol") != null' >/dev/null 2>&1 \
+    && ok "delete_verb on 'a%2Fb' did not delete the REAL a/b:pol" || bad "a%2Fb delete removed a/b:pol"
+  call delete_verb '{"object":"demo/../demo","verb":"pol"}'
+  req GET "$BASE/.well-known/restact"
+  printf '%s' "$BODY" | jq -e '[.verbs[].route] | index("demo:pol") != null' >/dev/null 2>&1 \
+    && ok "delete_verb on 'demo/../demo' did not delete demo:pol" || bad "dot-segment delete removed demo:pol"
+  call set_verb_policy '{"object":"demo","verb":"pol/policy","policy":{"execute":["owner"]}}'
+  refused_call && ok "a verb name carrying a facet ('pol/policy') is refused" || bad "facet-bearing verb name accepted: $BODY"
+
+  mcp_stop
+  stop_host
+}
+
+run_verb_admin_gates_round() {
+  say "M9 task 3 — gates: rollback_verb follows ALLOW_DEPLOY, set_verb_policy/props follow ALLOW_VERB_ADMIN"
+  start_host "$HOSTENV" || exit 1
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary 'function invoke(i){return {v:1}}' \
+    "$BASE/v1/modules?verb=demo:gate&kind=function&lang=text/javascript")
+  [ "$RC" = "201" ] || bad "seed of demo:gate failed (RC=$RC)"
+  local PBEFORE
+  PBEFORE=$(npolicy_of demo:gate)
+
+  # deploy off, verb-admin on
+  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_DEPLOY=false VERBSMITH_ALLOW_VERB_ADMIN=1
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '
+      ([.result.tools[].name] as $n | ($n | index("rollback_verb")) == null and ($n | index("set_verb_policy")) != null and ($n | index("set_verb_props")) != null and ($n | index("get_verb")) != null)
+    ' >/dev/null 2>&1; then
+    ok "ALLOW_DEPLOY=false hides rollback_verb only; the verb-admin tools and reads stay"
+  else
+    bad "wrong listing with ALLOW_DEPLOY=false: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
+  fi
+  call rollback_verb '{"object":"demo","verb":"gate","sha256":"abc"}'
+  if printf '%s' "$BODY" | jq -e '.error.code == -32602 and (.error.message | test("VERBSMITH_ALLOW_DEPLOY"))' >/dev/null 2>&1; then
+    ok "calling rollback_verb anyway is invalid_params naming VERBSMITH_ALLOW_DEPLOY"
+  else
+    bad "rollback_verb with deploy off should be refused naming the flag: $BODY"
+  fi
+  call get_verb '{"object":"demo","verb":"gate"}'
+  tool_ok && ok "get_verb works with ALLOW_DEPLOY=false" || bad "reads must not need a gate: $BODY"
+  mcp_stop
+
+  # deploy on, verb-admin off
+  mcp_start VERBSMITH_HOST_URL="$BASE"
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '([.result.tools[].name] as $n | ($n | index("rollback_verb")) != null and ($n | index("set_verb_policy")) == null and ($n | index("set_verb_props")) == null)' >/dev/null 2>&1; then
+    ok "default flags: rollback_verb listed, set_verb_policy/props absent"
+  else
+    bad "wrong default listing: $(printf '%s' "$BODY" | jq -c '[.result.tools[].name]')"
+  fi
+  for T in 'set_verb_policy|{"object":"demo","verb":"gate","policy":{"execute":["owner"]}}' 'set_verb_props|{"object":"demo","verb":"gate","dataProperties":[]}'; do
+    call "${T%%|*}" "${T#*|}"
+    if printf '%s' "$BODY" | jq -e '.error.code == -32602 and (.error.message | test("VERBSMITH_ALLOW_VERB_ADMIN"))' >/dev/null 2>&1 \
+       && [ "$(npolicy_of demo:gate)" = "$PBEFORE" ]; then
+      ok "${T%%|*} with valid arguments and no flag: invalid_params naming VERBSMITH_ALLOW_VERB_ADMIN, nothing changed"
+    else
+      bad "${T%%|*} should be refused at call time: $BODY"
+    fi
+  done
+  call set_verb_policy '{"object":"demo","verb":"gate","policy":{"execute":["owner"]},"if_match":"\"x\""}'
+  refused_call && ok "an if_match on set_verb_policy is refused at call time" || bad "if_match accepted: $BODY"
+  mcp_stop
+  stop_host
+}
+
+run_source_bound_round() {
+  say "M9 task 3 — get_verb source is bounded by VERBSMITH_MAX_SOURCE_BYTES (over the bound is an error, never a truncation)"
+  start_host "$HOSTENV" || exit 1
+  local PAD SRC
+  PAD=$(printf 'x%.0s' $(seq 1 200))
+  SRC="function invoke(i){ /* $PAD */ return {big:true}; }"
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$SRC" \
+    "$BASE/v1/modules?verb=demo:big&kind=function&lang=text/javascript")
+  [ "$RC" = "201" ] || bad "seed of demo:big failed (RC=$RC)"
+
+  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_MAX_SOURCE_BYTES=64
+  call get_verb '{"object":"demo","verb":"big","source":true}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true and ([.result.content[].text] | join(" ") | test("VERBSMITH_MAX_SOURCE_BYTES")) and ((.result.structuredContent | has("source")) | not)' >/dev/null 2>&1; then
+    ok "a 250-byte source over VERBSMITH_MAX_SOURCE_BYTES=64 is a tool error naming the knob, with no source in it"
+  else
+    bad "an over-bound source must be a tool error: $BODY"
+  fi
+  call get_verb '{"object":"demo","verb":"big"}'
+  tool_ok && ok "the same verb without source:true is unaffected by the bound" || bad "the bound must only apply to source: $BODY"
+  mcp_stop
+
+  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_MAX_SOURCE_BYTES=100000
+  call get_verb '{"object":"demo","verb":"big","source":true}'
+  if tool_ok && [ "$(printf '%s' "$BODY" | jq -r '.result.structuredContent.source')" = "$SRC" ]; then
+    ok "a raised VERBSMITH_MAX_SOURCE_BYTES returns the whole source"
+  else
+    bad "with the bound raised the source should come back whole: $BODY"
+  fi
+  mcp_stop
+  stop_host
+}
+
 run_default_round
 run_flags_round
 run_ifmatch_scope_round
@@ -436,5 +783,9 @@ run_options_round
 run_timeout_round
 run_deploy_round
 run_deploy_auth_round
+run_verb_admin_round
+run_literal_route_round
+run_verb_admin_gates_round
+run_source_bound_round
 
 summary

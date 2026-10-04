@@ -1572,6 +1572,34 @@ mod m9_deploy_tests {
         assert_ne!(canonical_route("a/b:v"), canonical_route("a/c:v"));
     }
 
+    /// Task 2 re-review M1: the pins that kill the four mutations the first table let
+    /// survive (first-`:` split, leading-`{`-only wildcard, trimmed verb, lowercased segments).
+    #[test]
+    fn canonical_route_pins_the_rules_the_first_table_left_open() {
+        // the LAST colon splits the verb; an empty segment inside the object part is dropped
+        assert_eq!(canonical_route("a:x//y:v"), "a:x/y:v");
+        assert_eq!(canonical_route("/c:d//e/:v"), "c:d/e:v");
+        // a first-colon split would make these two differ from their spelling above
+        assert_eq!(canonical_route("c:d//e:v"), canonical_route("c:d/e:v"));
+        assert_ne!(canonical_route("c:d/e:v"), canonical_route("c/d/e:v"));
+        // a wildcard needs BOTH braces (host `parse_pattern`): one brace is a literal
+        assert_eq!(canonical_route("t/{b:v"), "t/{b:v");
+        assert_eq!(canonical_route("t/b}:v"), "t/b}:v");
+        assert_ne!(canonical_route("t/{b:v"), canonical_route("t/{id}:v"));
+        // the verb is kept exactly: no trimming, no case folding
+        assert_eq!(canonical_route("a:v "), "a:v ");
+        assert_ne!(canonical_route("a:v "), canonical_route("a:v"));
+        assert_eq!(canonical_route("a:Shout"), "a:Shout");
+        assert_ne!(canonical_route("a:Shout"), canonical_route("a:shout"));
+        // segments are kept exactly: no case folding, no trimming
+        assert_eq!(canonical_route("A/b:v"), "A/b:v");
+        assert_ne!(canonical_route("A/b:v"), canonical_route("a/b:v"));
+        assert_ne!(canonical_route("a /b:v"), canonical_route("a/b:v"));
+        // dot segments are literals to the host's registry, never collapsed
+        assert_eq!(canonical_route("demo/../demo:v"), "demo/../demo:v");
+        assert_eq!(canonical_route("demo/./demo:v"), "demo/./demo:v");
+    }
+
     #[tokio::test]
     async fn alias_spellings_of_an_existing_route_are_the_existing_route() {
         for alias in ["demo/", "/demo", "demo//", "//demo//"] {
