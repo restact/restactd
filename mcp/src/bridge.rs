@@ -135,6 +135,8 @@ pub struct VerbsmithServer {
     // `VERBSMITH_FILE_ROOT` is set. The path itself is not held here: nothing in this
     // task reads a file, and the tasks that do own the confinement.
     file_root: bool,
+    // `VERBSMITH_MAX_SOURCE_BYTES` (D24): the largest source `get_verb` returns.
+    max_source_bytes: usize,
 }
 
 impl VerbsmithServer {
@@ -162,7 +164,18 @@ impl VerbsmithServer {
             allow_verb_admin: false,
             allow_registrations: false,
             file_root: false,
+            max_source_bytes: crate::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
         }
+    }
+
+    /// Set `VERBSMITH_MAX_SOURCE_BYTES` (the default is 256 KiB).
+    pub fn with_max_source_bytes(mut self, max_source_bytes: usize) -> VerbsmithServer {
+        self.max_source_bytes = max_source_bytes;
+        self
+    }
+
+    pub(crate) fn max_source_bytes(&self) -> usize {
+        self.max_source_bytes
     }
 
     /// Open the M9 opt-in gates (`VERBSMITH_ALLOW_VERB_ADMIN`,
@@ -214,7 +227,7 @@ impl VerbsmithServer {
 
     /// `discover_or_error` for a TOOL call: a deadline overrun comes back as `Ok(Err(tool
     /// error))` that says it timed out, anything else stays the protocol error.
-    async fn discover_for_tool(
+    pub(crate) async fn discover_for_tool(
         host: &HostClient,
         bearer: Option<&str>,
     ) -> Result<Result<crate::discovery::DiscoveryDoc, CallToolResult>, McpError> {
@@ -880,7 +893,7 @@ impl VerbsmithServer {
                 Err(timed_out) => timed_out,
             });
         }
-        Ok(admin_tools::not_implemented(name))
+        crate::verb_admin::call(self, name, arguments, host, bearer).await
     }
 
     /// The route's kind on `host_idx` per the CURRENT catalog snapshot, if it's there
@@ -1012,7 +1025,11 @@ impl VerbsmithServer {
         })?;
 
         let (route, arguments) = if tools::route_is_templated(&entry.route) {
-            tools::resolve_templated_route(&entry.route, arguments)?
+            let (route, arguments) = tools::resolve_templated_route(&entry.route, arguments)?;
+            // The substituted `__path` is caller text going into a URL: the same builder
+            // refuses it (an exact route comes from discovery and is re-checked by host.rs).
+            crate::route::check_route(&route).map_err(|why| McpError::invalid_params(why, None))?;
+            (route, arguments)
         } else {
             (entry.route.clone(), arguments)
         };
@@ -5332,5 +5349,121 @@ mod m9_verb_admin_tests {
             "{:?}",
             sent(&host)
         );
+    }
+    // =====================================================================================
+    // Orchestrator rulings 2026-10-03 the first test round did not pin
+    // =====================================================================================
+
+    /// A CREATE names its route in the POST query, not the path, but the same validator
+    /// applies: a route the builder cannot address safely is never created either (it would
+    /// be an unaddressable verb, and for `..` segments a different verb's neighbour).
+    #[tokio::test]
+    async fn deploy_verb_create_of_a_literal_unsafe_route_is_refused_and_sends_nothing() {
+        let unsafe_routes = ENCODABLE_LITERAL_ROUTES
+            .iter()
+            .chain(MUST_REFUSE_ROUTES.iter());
+        for (object, verb) in unsafe_routes {
+            let host = permissive_host(&[]).await;
+            let srv = server(&host.url, true, true);
+            let outcome = run_object_verb_tool(
+                &srv,
+                tools::DEPLOY_VERB_TOOL_NAME,
+                json!({"object": object, "verb": verb, "kind": "function", "source": "return 1;"}),
+            )
+            .await;
+            assert!(
+                refused(&outcome),
+                "{object}:{verb}: {:?}",
+                outcome.as_ref().map(text)
+            );
+            assert!(
+                host.requests()
+                    .iter()
+                    .all(|r| r.method == "GET" && r.path == DISCOVERY),
+                "{object}:{verb}: nothing may be created, sent {:?}",
+                sent(&host)
+            );
+        }
+    }
+
+    /// `list_objects`'s `prefix` is narrowed bridge-side, but it is the same kind of path
+    /// text: a facet or unsafe character is refused exactly as on `get_object`'s `path`.
+    #[tokio::test]
+    async fn list_objects_prefix_gets_the_same_facet_and_unsafe_character_refusal() {
+        let mut bad: Vec<&str> = FACET_PATHS.to_vec();
+        bad.extend(["ws/a\\b", "ws/%2e%2e/b", "ws/../b", "ws/./b", "a%2Fb"]);
+        for prefix in bad {
+            let host = permissive_host(&[]).await;
+            let srv = server(&host.url, true, true);
+            let result = bounded(srv.call_builtin_data_tool_impl(
+                tools::LIST_OBJECTS_TOOL_NAME,
+                args(json!({"prefix": prefix})),
+                None,
+            ))
+            .await;
+            assert!(refused(&result), "prefix {prefix:?}: {result:?}");
+            assert!(
+                host.requests().is_empty(),
+                "prefix {prefix:?}: {:?}",
+                sent(&host)
+            );
+        }
+        for ok in ["ws/a", "ws/", "library/book/1", "ws/a.b"] {
+            let host = permissive_host(&[]).await;
+            let srv = server(&host.url, true, true);
+            let result = bounded(srv.call_builtin_data_tool_impl(
+                tools::LIST_OBJECTS_TOOL_NAME,
+                args(json!({"prefix": ok})),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(
+                result.is_error,
+                Some(true),
+                "prefix {ok:?}: {}",
+                text(&result)
+            );
+        }
+    }
+
+    /// The bridge offers no ownership transfer (the web UI has none either): an `owner` key
+    /// in the policy body is a clear tool error and nothing is sent.
+    #[tokio::test]
+    async fn set_verb_policy_refuses_an_owner_key_and_sends_nothing() {
+        for key in ["owner", "Owner"] {
+            let (host, world) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, true, true);
+            let before = world.lock().unwrap().verbs[ROUTE].policy.clone();
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::SET_VERB_POLICY,
+                args(json!({"object": "demo", "verb": "shout",
+                            "policy": {"execute": ["owner"], key: "sub:mallory"}})),
+                None,
+            ))
+            .await;
+            assert!(refused(&result), "{key}: {result:?}");
+            let message = match &result {
+                Ok(r) => text(r),
+                Err(e) => e.message.to_string(),
+            };
+            assert!(
+                message.contains("owner") && message.to_lowercase().contains("transfer"),
+                "{key}: say why: {message}"
+            );
+            assert!(non_discovery(&host).is_empty(), "{key}: {:?}", sent(&host));
+            assert_eq!(world.lock().unwrap().verbs[ROUTE].policy, before);
+        }
+        // an `owner` VALUE inside an action list is the normal role name, not the key
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, true);
+        let ok = bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(json!({"object": "demo", "verb": "shout", "policy": {"write": ["owner"]}})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(ok.is_error, Some(true), "{}", text(&ok));
     }
 }

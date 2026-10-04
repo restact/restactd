@@ -56,6 +56,7 @@ pub async fn serve(
     docs: Vec<Option<LoadedDoc>>,
     openapi_env_configured: Vec<bool>,
     opt_in: (bool, bool, bool),
+    max_source_bytes: usize,
 ) -> anyhow::Result<()> {
     let service = StreamableHttpService::new(
         move || {
@@ -69,7 +70,8 @@ pub async fn serve(
                 docs.clone(),
                 openapi_env_configured.clone(),
             )
-            .with_opt_in(opt_in.0, opt_in.1, opt_in.2))
+            .with_opt_in(opt_in.0, opt_in.1, opt_in.2)
+            .with_max_source_bytes(max_source_bytes))
         },
         Arc::new(LocalSessionManager::default()),
         // Defaults include `allowed_hosts: ["localhost", "127.0.0.1", "::1"]` (DNS

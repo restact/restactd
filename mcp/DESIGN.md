@@ -1348,7 +1348,7 @@ bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- s
   `(route, kind)` composite key for the analogous lookup, and the asymmetry is intentional, not
   an oversight.
 
-## M9 — admin plumbing: opt-in flags, request options, `host_features`, compact output (task 1 landed)
+## M9 — admin plumbing: opt-in flags, request options, `host_features`, compact output (tasks 1-3 landed)
 
 M9 gives the Claude Code plugin and the in-app agent admin actions as tools, so neither reaches for
 a bearer in Bash. Task 1 lands the plumbing every later M9 tool hangs on; D23-D27 add the tools'
@@ -1479,3 +1479,74 @@ create. `POST /v1/modules` has no create-only precondition, so a verb created by
 between is replaced (policy reset, declarations lost). No bridge-side fix exists. PR B adds
 `If-None-Match: *` on `POST /v1/modules` (a create-only precondition) and the bridge will send it
 on every create; the born-private upload path alone closes the exposure but not the overwrite.
+
+### D24 — one safe route/URL builder, and the facet refusal
+
+**Defect class.** A route or object path is text the model supplies, and raw interpolation into
+`/v1/<route>/code` let a literal route address a DIFFERENT verb: `a%2Fb`, `a\b`, `a?b`, `a#b`
+and `demo/../demo` all collapse to another path in the URL layer (dot segments collapse even when
+percent-encoded; `?` and `#` end the path). Live runs through the bridge overwrote and deleted the
+wrong verb. A verb name carrying `/`, `?` or `#` (`pol/policy`) addresses a facet, not a verb.
+
+**Rule: refuse, never encode.** The host's canonical form has none of these characters, so there
+is nothing legitimate to encode. `route.rs` is the one builder:
+
+- `check_route(route)`: the last `:` splits the verb (as the host does); each object segment is
+  `[A-Za-z0-9._~{}-]` and never `.` or `..`; the verb is `[A-Za-z0-9_-]+`.
+- `verb_route(object, verb)` (every `object` + `verb` tool) validates and drops empty object
+  segments; `invoke_route(route)` (`invoke_verb`) does the same and refuses a `/code`, `/policy`,
+  `/props`, `/meta`, `/history` or `/rollback` suffix naming the dedicated tools.
+- `HostClient::verb_url` in `host.rs` is the only function that turns a verb route into a URL
+  and re-runs `check_route`, so a call site that forgot its own check still cannot reach the wire.
+- Who uses it: `deploy_verb` (a CREATE as much as a redeploy: the route rides in the POST query but
+  a route that cannot be addressed afterwards is never created), `delete_verb`, `invoke_verb`,
+  `get_verb`, `verb_history`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, and a
+  templated dynamic verb's substituted `__path`.
+- Existing routes resolve through `forge::canonical_route` to the route discovery names, so
+  `demo/`, `/demo` and `things/{wsid}` are the verbs `demo:..` and `things/{id}:..`. A route
+  discovery does not list is `invalid_params` and only the discovery fetch is sent.
+
+**Facet refusal (F2.6).** `get_object`, `put_object`, `delete_object`, `get_policy` and
+`list_objects`'s `prefix` refuse (`invalid_params`, nothing sent) a path containing `?`, `#` or
+`:`, raw or percent-encoded (`%3A`, `%3F`, `%23`), naming the dedicated tools and `get_policy` for
+`?meta=policy`; and a path with `%`, `\`, a control character or a `.`/`..` segment. The host
+splits a `/v1/` path on its LAST `:` and everything after is a verb facet (a `:` in the object part
+is a 501), so no object id can contain one. The refusal covers the `prefix` although it is filtered
+bridge-side, so one rule holds on every path-shaped argument.
+
+**Admin tools.**
+
+| Tool | Host call | Gate |
+|---|---|---|
+| `get_verb {object, verb, source?}` | `GET :meta`, `GET :policy`, with `source: true` `GET :code` | read |
+| `verb_history {object, verb}` | `GET :history` (newest first, unreordered) | read |
+| `rollback_verb {object, verb, sha256, sourceSha256?, sourceMediaType?}` | `POST :rollback` | `ALLOW_DEPLOY` |
+| `set_verb_policy {object, verb, policy}` | `PUT :policy` | `ALLOW_VERB_ADMIN` |
+| `set_verb_props {object, verb, dataProperties[]}` | `PUT :props` | `ALLOW_VERB_ADMIN` |
+| `get_policy {path, raw?}` | `GET /v1/<path>?meta=policy[&raw=1]` | read, needs `object-policy-read` |
+
+- **`get_verb` source is TEXT**, read from the raw reply (a source that parses as JSON is still a
+  string) and bounded by `VERBSMITH_MAX_SOURCE_BYTES` (positive integer, default 262144, inclusive,
+  counts bytes). Over the bound is a tool error naming the knob, never a truncation, and the read is
+  abandoned at the bound so a huge source is not held whole. A non-UTF-8 body is a tool error.
+- **`get_verb` also returns the policy** (`:meta` carries none). On 401/403 the answer keeps the
+  meta (and source) and says the policy was "not readable"; any other policy failure is a tool
+  error.
+- **`rollback_verb`** sends `sourceSha256`/`sourceMediaType` when given and omits them otherwise.
+  For a source verb the history `sha256` is the shared runner hash, so the full triple from
+  `verb_history` is needed to name one source version.
+- **`set_verb_policy` merges per action**: only the actions named are sent, an absent action keeps
+  its value on the host. A non-object policy is `invalid_params`. An `owner` key (any case) is
+  refused with a tool error: the host would reassign ownership, the bridge offers no ownership
+  transfer and the web UI has none, so channel parity holds by omission.
+- **`set_verb_props`** takes an ARRAY (the host's body; an object is a 400 there), sent bare.
+- **No `if_match`** on `set_verb_policy`, `set_verb_props`, `rollback_verb`, `delete_verb`: the host
+  ignores it on those routes until its PR B, so it is refused at call time (D22) and absent from
+  every schema.
+- `rollback_verb` and the other admin tools do not notify `tools/list_changed`: a rollback keeps
+  the verb's route and kind.
+
+**Accepted narrowing.** The whitelist is stricter than the host for object segments: a segment
+with a character outside `[A-Za-z0-9._~{}-]` (a space, `@`, `+`, non-ASCII) is refused by the verb
+tools even where the host could store it. Widening it is a one-line change to `route::segment_ok`
+once an operator needs a character, with a test that the URL layer addresses it unchanged.

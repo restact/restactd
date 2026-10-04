@@ -141,6 +141,16 @@ pub enum Invocation {
     Problem(Problem),
 }
 
+/// The outcome of a bounded source read (`HostClient::verb_get_code`).
+pub enum CodeReply {
+    Text(String),
+    /// More than the caller's byte bound.
+    TooLarge,
+    /// The reply was not valid UTF-8 (a compiled component, say): not text to return.
+    NotText,
+    Problem(Problem),
+}
+
 impl HostClient {
     pub fn new(url: &str, bearer: Option<String>) -> anyhow::Result<HostClient> {
         Self::with_timeout(url, bearer, REQUEST_TIMEOUT)
@@ -204,7 +214,7 @@ impl HostClient {
         input: Option<&Value>,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/{route}", self.base_url);
+        let url = self.verb_url(route, None)?;
         let mut request = match kind {
             VerbKind::Function => self.client.get(&url),
             VerbKind::Action => self.client.post(&url),
@@ -315,7 +325,7 @@ impl HostClient {
         source: &str,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/{route}/code", self.base_url);
+        let url = self.verb_url(route, Some("code"))?;
         let request = self
             .client
             .put(&url)
@@ -389,8 +399,89 @@ impl HostClient {
     /// `Invocation::Ok` by `execute` the same way any other empty 2xx body is (the
     /// `$raw` fallback with `is_json = false`).
     async fn delete_code(&self, route: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/{route}/code", self.base_url);
+        let url = self.verb_url(route, Some("code"))?;
         self.execute(self.client.delete(&url), ctx).await
+    }
+
+    /// THE one place a verb route becomes a URL: `{base}/v1/<route>[/<facet>]`. The route is
+    /// checked by `route::check_route` here, at the last step, so no caller can reach the
+    /// wire with a route the safe builder refuses (DESIGN.md D24) even by skipping its own
+    /// tool-level check. A refusal is an error, never an encoding.
+    fn verb_url(&self, route: &str, facet: Option<&str>) -> anyhow::Result<String> {
+        crate::route::check_route(route).map_err(anyhow::Error::msg)?;
+        Ok(match facet {
+            Some(facet) => format!("{}/v1/{route}/{facet}", self.base_url),
+            None => format!("{}/v1/{route}", self.base_url),
+        })
+    }
+
+    /// `GET {base}/v1/<route>/<facet>` for a readable verb facet (`meta`, `history`,
+    /// `policy`), JSON-parsed like every other host read.
+    async fn verb_get(
+        &self,
+        route: &str,
+        facet: &str,
+        ctx: &CallCtx<'_>,
+    ) -> anyhow::Result<Invocation> {
+        let url = self.verb_url(route, Some(facet))?;
+        self.execute(self.client.get(&url), ctx).await
+    }
+
+    /// `GET {base}/v1/<route>/code` as TEXT, bounded: the reply is read chunk by chunk and
+    /// abandoned the moment it passes `max_bytes`, so a huge source is never held whole and
+    /// is never truncated into a success. The body is NOT JSON-parsed first (a source that
+    /// happens to be valid JSON is still text).
+    async fn verb_get_code(
+        &self,
+        route: &str,
+        max_bytes: usize,
+        ctx: &CallCtx<'_>,
+    ) -> anyhow::Result<CodeReply> {
+        let url = self.verb_url(route, Some("code"))?;
+        let mut request = self.client.get(&url);
+        if let Some(token) = ctx.bearer {
+            request = request.bearer_auth(token);
+        }
+        let mut response = request.send().await.map_err(|err| self.classify(err))?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| self.classify(err))? {
+            bytes.extend_from_slice(&chunk);
+            if status.is_success() && bytes.len() > max_bytes {
+                return Ok(CodeReply::TooLarge);
+            }
+        }
+        if !status.is_success() {
+            return Ok(CodeReply::Problem(Problem::from_http(
+                status.as_u16(),
+                content_type.as_deref(),
+                &bytes,
+            )));
+        }
+        Ok(match String::from_utf8(bytes) {
+            Ok(text) => CodeReply::Text(text),
+            Err(_) => CodeReply::NotText,
+        })
+    }
+
+    /// `PUT`/`POST {base}/v1/<route>/<facet>` with a JSON body (`policy`, `props`,
+    /// `rollback`).
+    async fn verb_write(
+        &self,
+        method: reqwest::Method,
+        route: &str,
+        facet: &str,
+        body: &Value,
+        ctx: &CallCtx<'_>,
+    ) -> anyhow::Result<Invocation> {
+        let url = self.verb_url(route, Some(facet))?;
+        let request = self.client.request(method, &url).json(body);
+        self.execute(request, ctx).await
     }
 
     /// A borrowed, per-request view over this client carrying a bearer override — see
@@ -621,6 +712,36 @@ impl HostCall<'_> {
 
     pub async fn delete_code(&self, route: &str) -> anyhow::Result<Invocation> {
         self.host.delete_code(route, &self.ctx()).await
+    }
+
+    pub async fn verb_get(&self, route: &str, facet: &str) -> anyhow::Result<Invocation> {
+        self.host.verb_get(route, facet, &self.ctx()).await
+    }
+
+    pub async fn verb_get_code(&self, route: &str, max_bytes: usize) -> anyhow::Result<CodeReply> {
+        self.host.verb_get_code(route, max_bytes, &self.ctx()).await
+    }
+
+    pub async fn verb_put(
+        &self,
+        route: &str,
+        facet: &str,
+        body: &Value,
+    ) -> anyhow::Result<Invocation> {
+        self.host
+            .verb_write(reqwest::Method::PUT, route, facet, body, &self.ctx())
+            .await
+    }
+
+    pub async fn verb_post(
+        &self,
+        route: &str,
+        facet: &str,
+        body: &Value,
+    ) -> anyhow::Result<Invocation> {
+        self.host
+            .verb_write(reqwest::Method::POST, route, facet, body, &self.ctx())
+            .await
     }
 
     pub async fn put_object(&self, path: &str, value: &Value) -> anyhow::Result<Invocation> {

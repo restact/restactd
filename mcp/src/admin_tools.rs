@@ -156,7 +156,7 @@ pub(crate) fn tools_for(
     let mut out = vec![
         read_tool(
             GET_VERB,
-            "Reads a verb's descriptor (GET <object>:<verb>/meta) and, with `source: true`, its source.",
+            "Reads a verb: its descriptor (GET <object>:<verb>/meta) and its policy (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error). With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to VERBSMITH_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
@@ -168,7 +168,7 @@ pub(crate) fn tools_for(
         ),
         read_tool(
             VERB_HISTORY,
-            "Lists a verb's deploy history, newest first (GET <object>:<verb>/history).",
+            "Lists a verb's deploy history, newest first, with the current hash (GET <object>:<verb>/history). Each entry's sha256, sourceSha256 and sourceMediaType are what rollback_verb takes.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
@@ -179,10 +179,10 @@ pub(crate) fn tools_for(
         ),
         read_tool(
             GET_POLICY,
-            "Reads an object's access policy (GET /v1/<path>?meta=policy).",
+            "Reads an object's access policy (GET /v1/<path>?meta=policy); needs the host's `object-policy-read` feature. Use this, not get_object, for an object's policy.",
             props(&[
                 ("path", string("The object's path.")),
-                ("raw", boolean("Return the stored policy rather than the effective one.")),
+                ("raw", boolean("Return the stored policy rather than the effective one (adds raw=1).")),
             ]),
             &["path"],
             multi_host,
@@ -217,11 +217,16 @@ pub(crate) fn tools_for(
     if gates.allow_deploy {
         out.push(write_tool(
             ROLLBACK_VERB,
-            "Restores a prior version of a verb from its history (POST <object>:<verb>/rollback).",
+            "Restores a prior version of a verb from its history (POST <object>:<verb>/rollback). Take the hashes from verb_history; for a source verb pass the entry's sourceSha256 and sourceMediaType too (its sha256 is the shared runner hash, so sha256 alone cannot name a source version).",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
                 ("sha256", string("The history entry's hash to restore.")),
+                ("sourceSha256", string("The history entry's sourceSha256, when it has one.")),
+                (
+                    "sourceMediaType",
+                    string("The history entry's sourceMediaType, when it has one."),
+                ),
             ]),
             &["object", "verb", "sha256"],
             multi_host,
@@ -231,11 +236,22 @@ pub(crate) fn tools_for(
     if gates.allow_verb_admin {
         out.push(write_tool(
             SET_VERB_POLICY,
-            "Sets a verb's execute/write policy (PUT <object>:<verb>/policy). An action you leave out keeps its current value.",
+            "Sets a verb's read/execute/write policy (PUT <object>:<verb>/policy). The merge is per action: an action you leave out keeps its current value, so {\"execute\": [\"owner\"]} changes only execute. There is no ownership transfer: an `owner` key is refused.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
-                ("policy", json!({"type": "object", "description": "The policy to set."})),
+                (
+                    "policy",
+                    json!({
+                        "type": "object",
+                        "description": "The actions to set; each is a matcher string or an array of matcher strings (e.g. \"public\", \"owner\", \"sub:alice\"). Name only what should change.",
+                        "properties": {
+                            "read": policy_action("Who may read the verb's descriptor, source and history."),
+                            "execute": policy_action("Who may invoke the verb."),
+                            "write": policy_action("Who may redeploy, roll back and edit the verb."),
+                        },
+                    }),
+                ),
             ]),
             &["object", "verb", "policy"],
             multi_host,
@@ -243,13 +259,28 @@ pub(crate) fn tools_for(
         ));
         out.push(write_tool(
             SET_VERB_PROPS,
-            "Sets a verb's data properties (PUT <object>:<verb>/props).",
+            "Replaces a verb's declared data properties (PUT <object>:<verb>/props) with the array you give; send the whole list.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
                 (
                     "dataProperties",
-                    json!({"type": "object", "description": "The data properties to set."}),
+                    json!({
+                        "type": "array",
+                        "description": "The complete list of declarations; an empty array removes them all.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "scope": {"type": "string", "enum": ["instance", "shared"]},
+                                "final": {"type": "boolean"},
+                                "type": {"type": "string"},
+                                "default": {"type": "string"},
+                                "inherit": {"type": "boolean"},
+                            },
+                            "required": ["name"],
+                        },
+                    }),
                 ),
             ]),
             &["object", "verb", "dataProperties"],
@@ -352,6 +383,16 @@ fn props(entries: &[(&str, Value)]) -> Props {
 
 fn string(description: &str) -> Value {
     json!({"type": "string", "description": description})
+}
+
+fn policy_action(description: &str) -> Value {
+    json!({
+        "description": description,
+        "anyOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"type": "string"}},
+        ],
+    })
 }
 
 fn boolean(description: &str) -> Value {

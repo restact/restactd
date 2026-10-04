@@ -1203,7 +1203,11 @@ pub struct InvokeVerbArgs {
 /// Every field is optional, so a missing/empty `arguments` object is valid (lists the
 /// first page of everything).
 pub fn parse_list_objects_args(arguments: Option<JsonObject>) -> Result<ListObjectsArgs, McpError> {
-    deserialize_args(arguments, LIST_OBJECTS_TOOL_NAME)
+    let args: ListObjectsArgs = deserialize_args(arguments, LIST_OBJECTS_TOOL_NAME)?;
+    if let Some(prefix) = args.prefix.as_deref() {
+        crate::route::data_path("prefix", prefix)?;
+    }
+    Ok(args)
 }
 
 /// Parse a `get_object`/`delete_object` `tools/call` argument object — both share the
@@ -1214,6 +1218,7 @@ pub fn parse_object_path_args(
 ) -> Result<ObjectPathArgs, McpError> {
     let args: ObjectPathArgs = deserialize_args(arguments, tool_name)?;
     require_non_empty("path", &args.path)?;
+    crate::route::data_path("path", &args.path)?;
     Ok(args)
 }
 
@@ -1221,6 +1226,7 @@ pub fn parse_object_path_args(
 pub fn parse_put_object_args(arguments: Option<JsonObject>) -> Result<PutObjectArgs, McpError> {
     let args: PutObjectArgs = deserialize_args(arguments, PUT_OBJECT_TOOL_NAME)?;
     require_non_empty("path", &args.path)?;
+    crate::route::data_path("path", &args.path)?;
     Ok(args)
 }
 
@@ -1229,8 +1235,11 @@ pub fn parse_put_object_args(arguments: Option<JsonObject>) -> Result<PutObjectA
 /// against the host's discovery document in `bridge::call_invoke_verb_impl`, the
 /// authoritative source, not by any bridge-side route-grammar shadow check.
 pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVerbArgs, McpError> {
-    let args: InvokeVerbArgs = deserialize_args(arguments, INVOKE_VERB_TOOL_NAME)?;
+    let mut args: InvokeVerbArgs = deserialize_args(arguments, INVOKE_VERB_TOOL_NAME)?;
     require_non_empty("route", &args.route)?;
+    // The one safe route builder (D24): a facet suffix is refused naming the dedicated
+    // tools, an unaddressable route is refused, and empty object segments are dropped.
+    args.route = crate::route::invoke_route(&args.route)?;
     Ok(args)
 }
 

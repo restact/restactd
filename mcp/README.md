@@ -23,6 +23,10 @@ service's verbs appear as MCP tools.
 | `resources/list` / `resources/read` | the object data plane (`GET /v1`, `GET /v1/<obj>`) |
 | `deploy_verb` (built-in tool) | `POST /v1/modules` for a brand-new route / `PUT /v1/<obj>:<verb>/code` to redeploy an existing one (`Content-Type` = source language; JS/Python tiers need no toolchain) |
 | `delete_verb` (built-in tool) | `DELETE /v1/<obj>:<verb>/code` |
+| `get_verb` / `verb_history` (built-in tools) | `GET <obj>:<verb>/meta` + `/policy` (+ `/code` as bounded text with `source: true`) / `GET <obj>:<verb>/history` |
+| `rollback_verb` (built-in tool; `VERBSMITH_ALLOW_DEPLOY`) | `POST <obj>:<verb>/rollback` |
+| `set_verb_policy` / `set_verb_props` (built-in tools; `VERBSMITH_ALLOW_VERB_ADMIN`) | `PUT <obj>:<verb>/policy` (per-action merge) / `PUT <obj>:<verb>/props` |
+| `get_policy` (built-in tool) | `GET /v1/<path>?meta=policy[&raw=1]` (needs `object-policy-read`) |
 | `invoke_verb` (built-in tool) | invoke ANY verb by its raw route (function → `GET /v1/<route>`, action → `POST /v1/<route>`), kind resolved from discovery with a one-shot re-discovery for a route the bridge hasn't seen yet — the always-present escape hatch for MCP clients that cache `tools/list` at connect time and never surface a just-deployed verb's dynamic tool |
 | `list_objects` (built-in tool) | `GET /v1` (ACL-filtered object listing, `prefix`/`pageSize`/`pageToken`) |
 | `get_object` (built-in tool) | `GET /v1/<path>` |
@@ -106,6 +110,7 @@ the reference host
 | ✅ M7 — data-plane tools + spec-first instructions | four built-in tools bridging `GET /v1`/`GET`/`PUT`/`DELETE /v1/<path>` (`list_objects`/`get_object`/`put_object`/`delete_object`; the two writes gated by `VERBSMITH_ALLOW_DATA_WRITES`), plus `initialize`'s instructions rewritten into a spec-first numbered recipe (demo feedback: agents were curling the data plane and never reading the OpenAPI spec resource) |
 | ✅ M8 — static generic invocation | the always-present `invoke_verb` built-in: invoke any verb by raw route (function → GET, action → POST, kind resolved from the discovery snapshot with a one-shot re-discovery for unknown routes), ungated by `VERBSMITH_ALLOW_DEPLOY`/`VERBSMITH_ALLOW_DATA_WRITES` — the server-side defense against MCP clients that cache `tools/list` at connect time and therefore never see a just-forged verb's dynamic tool, the exact failure a live Claude Agent SDK session hit downstream (tabularasa M4; see DESIGN.md's M8 section) |
 | ✅ M9 — admin plumbing (task 1) | opt-in flags `VERBSMITH_ALLOW_VERB_ADMIN`/`VERBSMITH_ALLOW_REGISTRATIONS`/`VERBSMITH_FILE_ROOT` and the flag matrix (DESIGN.md D22); `if_match`/`idempotency_key`/`filter`/`read_mask` request options refused when the host does not advertise their feature; `VERBSMITH_REQUEST_TIMEOUT_SECS`; compact tool output (one minified text block plus `structuredContent`); the `host_features` read tool. The admin tools themselves are declared but answer "not implemented" until D23-D27 |
+| ✅ M9 — verb admin (task 3) | `get_verb` (descriptor, policy, source as bounded text), `verb_history`, `rollback_verb`, `set_verb_policy` (per-action merge, no `owner`), `set_verb_props`, `get_policy`; one safe route/URL builder every verb tool shares (refuses `%`, `\`, `?`, `#`, dot segments rather than misaddress a verb); the facet refusal on the object tools (DESIGN.md D24) |
 | ✅ M9 — `deploy_verb` options (task 2) | limits, `description`, withholds (`compose`/`object_data`/`event`/`llm`), admin-gated `runs_as`/`invoker`/`exec`; options apply to new verbs (an options redeploy of an existing route is refused until the host creates verbs private); a code redeploy keeps the verb's media type; `created` flag; the D12 `llm` spend-policy warning (DESIGN.md D23) |
 
 ## Build & test
@@ -207,6 +212,8 @@ one-time local setup cost, not a per-push one.
   call is refused with `invalid_params` even if the tool was never listed.
 - `VERBSMITH_FILE_ROOT` — a directory; unset keeps `put_blob`/`get_blob` absent (`put_blob` also
   needs `VERBSMITH_ALLOW_DATA_WRITES`).
+- `VERBSMITH_MAX_SOURCE_BYTES` — the largest source `get_verb` returns, a positive integer; unset
+  keeps 262144. Over it is a tool error naming this variable, never a truncation.
 - `VERBSMITH_REQUEST_TIMEOUT_SECS` — per-request HTTP timeout to the host, a positive integer;
   unset keeps the built-in 30 s. An overrun is a tool error that says it timed out.
 - `VERBSMITH_OPENAPI` — optional; a file path or `http(s)://` URL to an operator-supplied,

@@ -68,6 +68,9 @@ pub struct Config {
     // `VERBSMITH_REQUEST_TIMEOUT_SECS`: per-request HTTP timeout; `None` keeps the
     // client's built-in default.
     pub request_timeout_secs: Option<u64>,
+    // `VERBSMITH_MAX_SOURCE_BYTES`: the largest source `get_verb` returns (default 256 KiB;
+    // over it is a tool error, never a truncation).
+    pub max_source_bytes: usize,
 }
 
 /// Loopback means a parsed IP in 127.0.0.0/8 or `::1`. An IPv4-mapped IPv6 address
@@ -156,6 +159,16 @@ impl Config {
                 ),
             },
         };
+        let max_source_bytes = match get("VERBSMITH_MAX_SOURCE_BYTES") {
+            None => crate::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
+            Some(raw) if raw.is_empty() => crate::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(bytes) if bytes > 0 => bytes,
+                _ => anyhow::bail!(
+                    "VERBSMITH_MAX_SOURCE_BYTES must be a positive integer, got '{raw}'"
+                ),
+            },
+        };
         // Unset or empty => host default (None). Anything else must be a positive
         // integer; garbage or 0 fails startup rather than silently falling back — a
         // config error here is a startup error, matching the rest of this module.
@@ -205,6 +218,7 @@ impl Config {
             allow_registrations,
             file_root,
             request_timeout_secs,
+            max_source_bytes,
         })
     }
 }
@@ -785,6 +799,24 @@ mod tests {
         );
         let config = Config::from_vars(&vars(&[("VERBSMITH_FILE_ROOT", "")])).unwrap();
         assert_eq!(config.file_root, None);
+    }
+
+    #[test]
+    fn max_source_bytes_defaults_parses_and_rejects_garbage() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(config.max_source_bytes, 256 * 1024);
+        let config = Config::from_vars(&vars(&[("VERBSMITH_MAX_SOURCE_BYTES", "64")])).unwrap();
+        assert_eq!(config.max_source_bytes, 64);
+        let zero = Config::from_vars(&vars(&[("VERBSMITH_MAX_SOURCE_BYTES", "0")]));
+        let negative = Config::from_vars(&vars(&[("VERBSMITH_MAX_SOURCE_BYTES", "-1")]));
+        let garbage = Config::from_vars(&vars(&[("VERBSMITH_MAX_SOURCE_BYTES", "lots")]));
+        for err in [zero, negative, garbage] {
+            let err = err.unwrap_err();
+            assert!(
+                err.to_string().contains("VERBSMITH_MAX_SOURCE_BYTES"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

@@ -193,7 +193,10 @@ pub async fn deploy_impl(
     host_name: &str,
     multi_host: bool,
 ) -> Result<(CallToolResult, bool), McpError> {
-    let route = format!("{}:{}", args.object, args.verb);
+    // The one safe route builder (D24): refuses a route no URL can address faithfully, for a
+    // create (whose route rides in the POST query) as much as a redeploy, before anything is
+    // sent, and drops empty object segments.
+    let route = crate::route::verb_route(&args.object, &args.verb)?;
 
     let doc = match host.discover().await {
         Ok(doc) => doc,
@@ -460,7 +463,8 @@ pub async fn delete_impl(
     host_name: &str,
     multi_host: bool,
 ) -> Result<(CallToolResult, bool), McpError> {
-    let route = format!("{}:{}", args.object, args.verb);
+    // Same builder as deploy: a route it refuses is never sent (D24).
+    let route = crate::route::verb_route(&args.object, &args.verb)?;
 
     let invocation = match host.delete_code(&route).await {
         Ok(invocation) => invocation,

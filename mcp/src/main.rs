@@ -18,8 +18,10 @@ mod host;
 mod openapi;
 mod problem;
 mod resources;
+mod route;
 mod tools;
 mod transport;
+mod verb_admin;
 
 use anyhow::Context;
 use rmcp::ServiceExt;
@@ -144,7 +146,8 @@ async fn main() -> anyhow::Result<()> {
                 config.allow_verb_admin,
                 config.allow_registrations,
                 config.file_root.is_some(),
-            );
+            )
+            .with_max_source_bytes(config.max_source_bytes);
             let running = server
                 .serve(rmcp::transport::stdio())
                 .await
@@ -175,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
                     config.allow_registrations,
                     config.file_root.is_some(),
                 ),
+                config.max_source_bytes,
             )
             .await?;
         }
