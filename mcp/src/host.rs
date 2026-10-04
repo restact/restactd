@@ -755,6 +755,48 @@ impl HostCall<'_> {
     pub async fn delete_object(&self, path: &str) -> anyhow::Result<Invocation> {
         self.host.delete_object(path, &self.ctx()).await
     }
+
+    /// `PUT {base}/v1/<path>` with the RAW `bytes` and `Content-Type: content_type`
+    /// (the host stores a non-JSON body as a content-addressed blob; M9 task 4).
+    /// TEST-FIRST STUB: the body is `todo!()`. Contract: `path` goes through
+    /// `check_data_url` and refuses a facet before anything is sent; a non-2xx reply is
+    /// `Invocation::Problem` (the host's own 413 included).
+    #[allow(dead_code)]
+    pub async fn put_blob(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> anyhow::Result<Invocation> {
+        let _ = (path, bytes, content_type);
+        todo!("task 4 implementation")
+    }
+
+    /// `GET {base}/v1/<path>` returning the body BYTES verbatim (never lossy-decoded as
+    /// text), the stored `Content-Type` and the `ETag`. Same path rules as `put_blob`.
+    /// TEST-FIRST STUB: the body is `todo!()`.
+    #[allow(dead_code)]
+    pub async fn get_blob(&self, path: &str) -> anyhow::Result<BlobFetch> {
+        let _ = path;
+        todo!("task 4 implementation")
+    }
+}
+
+/// A fetched blob: the exact bytes plus the headers `get_blob` reports.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobReply {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+    pub etag: Option<String>,
+}
+
+/// `HostCall::get_blob`'s outcome: the blob, or the host's problem reply (404, 403, ...).
+#[allow(dead_code)]
+#[derive(Debug)]
+pub enum BlobFetch {
+    Ok(BlobReply),
+    Problem(Problem),
 }
 
 // Hand-rolled mock HTTP server (per M0-A brief: no wiremock), factored into its own
@@ -972,7 +1014,7 @@ pub(crate) mod mock {
 
 #[cfg(test)]
 mod tests {
-    use super::mock::mock_once;
+    use super::mock::{mock_once, mock_router, problem_reply};
     use super::*;
 
     #[tokio::test]
@@ -1722,5 +1764,138 @@ mod tests {
             );
         }
         assert!(mock.requests().is_empty(), "{:?}", mock.requests().len());
+    }
+
+    // --- M9 task 4: put_blob / get_blob host calls (D26) ------------------------------
+
+    /// Not valid UTF-8 and holding a NUL, so a text round-trip corrupts it.
+    const PNGISH: [u8; 12] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80,
+    ];
+
+    #[tokio::test]
+    async fn put_blob_sends_the_raw_bytes_with_the_given_content_type() {
+        let mock = mock_router(|_| (201, String::new(), Vec::new())).await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let result = host
+            .with_bearer(Some("tok"))
+            .put_blob("art/logo", PNGISH.to_vec(), "image/png")
+            .await
+            .unwrap();
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1, "exactly one request, no preamble");
+        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(reqs[0].path, "/v1/art/logo");
+        assert_eq!(reqs[0].header("content-type"), Some("image/png"));
+        assert_eq!(reqs[0].header("authorization"), Some("Bearer tok"));
+        assert_eq!(reqs[0].body, PNGISH.to_vec(), "bytes verbatim");
+        assert!(matches!(result, Invocation::Ok { status: 201, .. }));
+    }
+
+    #[tokio::test]
+    async fn put_blob_surfaces_the_hosts_413_as_a_problem() {
+        let mock = mock_router(|_| problem_reply(413, "blob exceeds the cap")).await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        match host
+            .with_bearer(None)
+            .put_blob("art/logo", PNGISH.to_vec(), "image/png")
+            .await
+            .unwrap()
+        {
+            Invocation::Problem(p) => assert_eq!(p.status, Some(413)),
+            Invocation::Ok { .. } => panic!("a 413 must be a problem"),
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_calls_refuse_a_facet_or_unsafe_path_before_anything_is_sent() {
+        let mock = mock_router(|_| (204, String::new(), Vec::new())).await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        // control: a plain path is sent, so an empty request log below means "refused"
+        host.with_bearer(None)
+            .put_blob("art/ok", vec![1], "image/png")
+            .await
+            .unwrap();
+        let sent_before = mock.requests().len();
+        assert_eq!(sent_before, 1);
+        for p in [
+            " art/x",
+            "art/x ",
+            "art/x?meta=policy",
+            "art/x#frag",
+            "art/x:verb",
+            "art/x/policy?raw=1",
+            "art/%2e%2e/x",
+            "art/../x",
+            "art/./x",
+            "art/a%2Fb",
+            "art\\x",
+            "art/\nx",
+        ] {
+            let call = host.with_bearer(None);
+            assert!(
+                call.put_blob(p, vec![1], "image/png").await.is_err(),
+                "put_blob {p:?} must be refused"
+            );
+            assert!(
+                call.get_blob(p).await.is_err(),
+                "get_blob {p:?} must be refused"
+            );
+        }
+        assert_eq!(
+            mock.requests().len(),
+            sent_before,
+            "a refused path must send nothing: {:?}",
+            mock.requests()
+                .iter()
+                .map(|r| r.path.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_blob_returns_the_exact_bytes_content_type_and_etag() {
+        let mock = mock_router(|_| {
+            (
+                200,
+                "content-type: image/png\r\netag: \"abc123\"\r\n".to_string(),
+                PNGISH.to_vec(),
+            )
+        })
+        .await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let fetched = host
+            .with_bearer(Some("tok"))
+            .get_blob("art/logo")
+            .await
+            .unwrap();
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(reqs[0].path, "/v1/art/logo");
+        assert_eq!(reqs[0].header("authorization"), Some("Bearer tok"));
+        match fetched {
+            BlobFetch::Ok(reply) => {
+                assert_eq!(reply.bytes, PNGISH.to_vec(), "bytes are not text-decoded");
+                assert_eq!(reply.content_type.as_deref(), Some("image/png"));
+                assert_eq!(reply.etag.as_deref(), Some("\"abc123\""));
+            }
+            BlobFetch::Problem(p) => panic!("expected the blob, got {p:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn get_blob_surfaces_a_404_as_a_problem() {
+        let mock = mock_router(|_| problem_reply(404, "no such object")).await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        match host
+            .with_bearer(None)
+            .get_blob("art/missing")
+            .await
+            .unwrap()
+        {
+            BlobFetch::Problem(p) => assert_eq!(p.status, Some(404)),
+            BlobFetch::Ok(_) => panic!("a 404 must be a problem"),
+        }
     }
 }

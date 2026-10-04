@@ -193,6 +193,22 @@ impl VerbsmithServer {
         self
     }
 
+    /// Confine `put_blob`/`get_blob` to `root` (`VERBSMITH_FILE_ROOT`) and open their gate.
+    /// TEST-FIRST STUB (M9 task 4): opens the gate but does not keep `root`.
+    #[allow(dead_code)]
+    pub fn with_file_root(mut self, root: std::path::PathBuf) -> VerbsmithServer {
+        let _ = root;
+        self.file_root = true;
+        self
+    }
+
+    /// Set `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB). TEST-FIRST STUB: ignored.
+    #[allow(dead_code)]
+    pub fn with_max_blob_bytes(self, max_blob_bytes: usize) -> VerbsmithServer {
+        let _ = max_blob_bytes;
+        self
+    }
+
     /// Every gate, as the catalog and the call-time refusal read them.
     fn gates(&self) -> Gates {
         Gates {
@@ -5633,5 +5649,602 @@ mod m9_verb_admin_tests {
                 sent(&host)
             );
         }
+    }
+}
+
+// --- M9 task 4: put_blob / get_blob tools (D26) ------------------------------------------
+//
+// Written BEFORE the implementation (TDD). Drives `call_admin_tool_impl` against a
+// request-capturing mock host and a real scratch directory. Every refusal test runs a
+// CONTROL call first (a valid call that must succeed), so it cannot pass against a
+// stub that answers every call with an error.
+#[cfg(test)]
+mod m9_blob_tests {
+    use super::*;
+    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
+    use serde_json::{json, Value};
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    const PNGISH: [u8; 12] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80,
+    ];
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    struct Scratch {
+        base: PathBuf,
+        root: PathBuf,
+        outside: PathBuf,
+    }
+
+    impl Scratch {
+        fn new() -> Scratch {
+            let base = std::env::temp_dir().join(format!(
+                "verbsmith-blobtool-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::SeqCst)
+            ));
+            let root = base.join("root");
+            let outside = base.join("outside");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            Scratch {
+                base,
+                root,
+                outside,
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn obj(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn sc(result: &CallToolResult) -> Value {
+        result.structured_content.clone().unwrap_or(Value::Null)
+    }
+
+    fn refused(result: &Result<CallToolResult, McpError>) -> bool {
+        match result {
+            Err(_) => true,
+            Ok(r) => r.is_error == Some(true),
+        }
+    }
+
+    fn succeeded(result: &Result<CallToolResult, McpError>) -> bool {
+        matches!(result, Ok(r) if r.is_error != Some(true))
+    }
+
+    /// Requests other than the discovery fetch.
+    fn data_requests(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+        host.requests()
+            .into_iter()
+            .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
+            .collect()
+    }
+
+    /// A host advertising `features`: stores PUTs to `/v1/art/*` (201), serves
+    /// `/v1/art/logo` (PNGISH), `/v1/art/big` (70000 bytes) and 404s the rest.
+    async fn host_with(features: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| {
+            if req.method == "GET" && req.path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": features}, "verbs": []}),
+                );
+            }
+            match (req.method.as_str(), req.path.as_str()) {
+                ("PUT", p) if p.starts_with("/v1/art/") => (201, String::new(), Vec::new()),
+                ("GET", "/v1/art/logo") => (
+                    200,
+                    "content-type: image/png\r\netag: \"e1\"\r\n".to_string(),
+                    PNGISH.to_vec(),
+                ),
+                ("GET", "/v1/art/big") => (
+                    200,
+                    "content-type: application/octet-stream\r\netag: \"e2\"\r\n".to_string(),
+                    vec![7u8; 70_000],
+                ),
+                _ => problem_reply(404, "no such object"),
+            }
+        })
+        .await
+    }
+
+    const BLOB_FEATURES: &[&str] = &["data-plane", "binary-values"];
+
+    fn server(host: &MockHost, root: &Path) -> VerbsmithServer {
+        let client = HostClient::new(&host.url, None).unwrap();
+        VerbsmithServer::new(
+            vec![client],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_file_root(root.to_path_buf())
+    }
+
+    async fn call(
+        srv: &VerbsmithServer,
+        name: &str,
+        args: Value,
+    ) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_admin_tool_impl(name, obj(args), None)).await
+    }
+
+    // --- put_blob -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn put_blob_uploads_the_file_bytes_with_the_content_type() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let result = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/logo", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(succeeded(&result), "{result:?}");
+        let sent = data_requests(&host);
+        assert_eq!(
+            sent.len(),
+            1,
+            "one PUT: {:?}",
+            sent.iter().map(|r| &r.path).collect::<Vec<_>>()
+        );
+        assert_eq!(sent[0].method, "PUT");
+        assert_eq!(sent[0].path, "/v1/art/logo");
+        assert_eq!(sent[0].header("content-type"), Some("image/png"));
+        assert_eq!(sent[0].body, PNGISH.to_vec());
+    }
+
+    #[tokio::test]
+    async fn put_blob_refuses_a_file_over_the_local_cap_and_sends_nothing() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("small.bin"), vec![1u8; 100]).unwrap();
+        std::fs::write(fs.root.join("big.bin"), vec![2u8; 101]).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root).with_max_blob_bytes(100);
+        let ok = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/small", "file": "small.bin", "content_type": "application/octet-stream"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "a file AT the cap is allowed: {ok:?}");
+        let before = data_requests(&host).len();
+        let over = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/big", "file": "big.bin", "content_type": "application/octet-stream"}),
+        )
+        .await;
+        assert!(refused(&over), "{over:?}");
+        let msg = match &over {
+            Ok(r) => text(r),
+            Err(e) => e.message.to_string(),
+        };
+        assert!(
+            msg.contains("VERBSMITH_MAX_BLOB_BYTES"),
+            "names the knob: {msg}"
+        );
+        assert_eq!(
+            data_requests(&host).len(),
+            before,
+            "nothing sent for the oversize file"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_blob_surfaces_the_hosts_413() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
+        let host = mock_router(|req| {
+            if req.method == "GET" && req.path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": ["data-plane", "binary-values"]}, "verbs": []}),
+                );
+            }
+            if req.path == "/v1/art/ok" {
+                return (201, String::new(), Vec::new());
+            }
+            problem_reply(413, "blob exceeds RESTACT_MAX_BLOB_BYTES")
+        })
+        .await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "{ok:?}");
+        let r = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/toobig", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await
+        .expect("a host 413 is a tool error, not a protocol error");
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(sc(&r)["status"], 413, "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn put_blob_refuses_a_facet_or_unsafe_object_path_before_anything_is_sent() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let before = data_requests(&host).len();
+        for p in [
+            "art/x?meta=policy",
+            "art/x#f",
+            "art/x:verb",
+            "art/x%3Fmeta=policy",
+            "art/x/../y",
+            "art/a%2Fb",
+            "art/x policy",
+            "art/x\u{0}",
+            "art/x\\y",
+            "art/\u{e9}",
+        ] {
+            let r = call(
+                &srv,
+                "put_blob",
+                json!({"path": p, "file": "logo.png", "content_type": "image/png"}),
+            )
+            .await;
+            assert!(refused(&r), "{p:?} must be refused: {r:?}");
+        }
+        assert_eq!(
+            data_requests(&host).len(),
+            before,
+            "no refused path reached the host"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_blob_refuses_files_outside_the_root_and_sends_nothing() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
+        std::fs::write(fs.outside.join("secret.txt"), b"secret").unwrap();
+        std::fs::create_dir_all(fs.root.join("sub")).unwrap();
+        symlink(fs.outside.join("secret.txt"), fs.root.join("leak.txt")).unwrap();
+        symlink(&fs.outside, fs.root.join("portal")).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let before = data_requests(&host).len();
+        let abs = fs.outside.join("secret.txt");
+        for f in [
+            "../outside/secret.txt",
+            "sub/../../outside/secret.txt",
+            abs.to_str().unwrap(),
+            "leak.txt",
+            "portal/secret.txt",
+            "sub",
+            "",
+            ".",
+            "logo.png/",
+            "logo.png\u{0}",
+            "missing.png",
+        ] {
+            let r = call(
+                &srv,
+                "put_blob",
+                json!({"path": "art/x", "file": f, "content_type": "text/plain"}),
+            )
+            .await;
+            assert!(refused(&r), "{f:?} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn put_blob_against_a_host_without_binary_values_sends_no_put() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
+        let with = host_with(BLOB_FEATURES).await;
+        let ok = call(
+            &server(&with, &fs.root),
+            "put_blob",
+            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let without = host_with(&["data-plane"]).await;
+        let r = call(
+            &server(&without, &fs.root),
+            "put_blob",
+            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert!(
+            data_requests(&without).is_empty(),
+            "no PUT without the feature"
+        );
+    }
+
+    // --- get_blob -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn get_blob_writes_the_exact_bytes_and_reports_bytes_content_type_and_etag() {
+        let fs = Scratch::new();
+        std::fs::create_dir_all(fs.root.join("dl")).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "dl/logo.png"}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.is_error, Some(true), "{}", text(&r));
+        assert_eq!(
+            std::fs::read(fs.root.join("dl/logo.png")).unwrap(),
+            PNGISH.to_vec()
+        );
+        let out = sc(&r);
+        assert_eq!(out["bytes"], PNGISH.len());
+        assert_eq!(out["contentType"], "image/png");
+        assert_eq!(out["etag"], "\"e1\"");
+    }
+
+    #[tokio::test]
+    async fn get_blob_never_overwrites_without_the_flag() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("keep.png"), b"precious").unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "fresh.png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        for args in [
+            json!({"path": "art/logo", "file": "keep.png"}),
+            json!({"path": "art/logo", "file": "keep.png", "overwrite": false}),
+        ] {
+            let r = call(&srv, "get_blob", args).await;
+            assert!(refused(&r), "{r:?}");
+            assert_eq!(
+                std::fs::read(fs.root.join("keep.png")).unwrap(),
+                b"precious",
+                "the existing file stays byte-identical"
+            );
+        }
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "keep.png", "overwrite": true}),
+        )
+        .await;
+        assert!(succeeded(&r), "{r:?}");
+        assert_eq!(
+            std::fs::read(fs.root.join("keep.png")).unwrap(),
+            PNGISH.to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_blob_never_creates_directories_or_escapes_the_root() {
+        let fs = Scratch::new();
+        std::fs::write(fs.outside.join("secret.txt"), b"secret").unwrap();
+        symlink(&fs.outside, fs.root.join("portal")).unwrap();
+        symlink(fs.outside.join("secret.txt"), fs.root.join("to-secret")).unwrap();
+        symlink(fs.outside.join("not-yet.txt"), fs.root.join("to-dangling")).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "fresh.png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let abs = fs.outside.join("abs.png");
+        for (f, overwrite) in [
+            ("nope/deeper/x.png", true),
+            ("../outside/x.png", true),
+            ("portal/x.png", true),
+            ("to-secret", true),
+            ("to-dangling", true),
+            (abs.to_str().unwrap(), true),
+            ("", true),
+            ("x.png/", true),
+            ("x\u{0}.png", true),
+        ] {
+            let r = call(
+                &srv,
+                "get_blob",
+                json!({"path": "art/logo", "file": f, "overwrite": overwrite}),
+            )
+            .await;
+            assert!(refused(&r), "{f:?} must be refused: {r:?}");
+        }
+        assert!(!fs.root.join("nope").exists(), "no directory was created");
+        assert_eq!(
+            std::fs::read(fs.outside.join("secret.txt")).unwrap(),
+            b"secret"
+        );
+        for leaked in ["x.png", "not-yet.txt", "abs.png"] {
+            assert!(
+                !fs.outside.join(leaked).exists(),
+                "{leaked} written outside the root"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_blob_refuses_a_facet_object_path_before_anything_is_sent() {
+        let fs = Scratch::new();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "fresh.png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let before = data_requests(&host).len();
+        for p in [
+            "art/logo?meta=policy",
+            "art/logo#f",
+            "art/logo:x",
+            "art/../logo",
+            "art/a%2Fb",
+        ] {
+            let r = call(&srv, "get_blob", json!({"path": p, "file": "other.png"})).await;
+            assert!(refused(&r), "{p:?} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before);
+        assert!(!fs.root.join("other.png").exists());
+    }
+
+    #[tokio::test]
+    async fn get_blob_writes_nothing_when_the_host_answers_404() {
+        let fs = Scratch::new();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "fresh.png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/missing", "file": "gone.png"}),
+        )
+        .await
+        .expect("a host 404 is a tool error");
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(sc(&r)["status"], 404);
+        assert!(
+            !fs.root.join("gone.png").exists(),
+            "no empty file left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_blob_against_a_host_without_binary_values_is_refused() {
+        let fs = Scratch::new();
+        let with = host_with(BLOB_FEATURES).await;
+        let ok = call(
+            &server(&with, &fs.root),
+            "get_blob",
+            json!({"path": "art/logo", "file": "fresh.png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let without = host_with(&["data-plane"]).await;
+        let r = call(
+            &server(&without, &fs.root),
+            "get_blob",
+            json!({"path": "art/logo", "file": "second.png"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert!(data_requests(&without).is_empty());
+        assert!(!fs.root.join("second.png").exists());
+    }
+
+    #[tokio::test]
+    async fn get_blob_inline_returns_base64_and_is_capped_at_64_kib() {
+        let fs = Scratch::new();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        // PNGISH is 12 bytes; its standard base64 (with padding):
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "inline.png", "inline": true}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.is_error, Some(true), "{}", text(&r));
+        let out = sc(&r);
+        assert_eq!(out["base64"], "iVBORw0KGgoA//6A", "{out}");
+        assert_eq!(out["bytes"], PNGISH.len());
+        assert_eq!(out["contentType"], "image/png");
+        assert_eq!(out["etag"], "\"e1\"");
+        // 70000 bytes is over 64 KiB (65536): refused, naming the cap, nothing written
+        let big = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/big", "file": "big.bin", "inline": true}),
+        )
+        .await;
+        assert!(refused(&big), "{big:?}");
+        let msg = match &big {
+            Ok(r) => text(r),
+            Err(e) => e.message.to_string(),
+        };
+        assert!(
+            msg.contains("65536") || msg.contains("64 KiB"),
+            "names the cap: {msg}"
+        );
+        assert!(!fs.root.join("big.bin").exists());
+        // the same blob is fine when written to a file instead
+        let to_file = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/big", "file": "big.bin"}),
+        )
+        .await;
+        assert!(succeeded(&to_file), "{to_file:?}");
+        assert_eq!(
+            std::fs::read(fs.root.join("big.bin")).unwrap().len(),
+            70_000
+        );
     }
 }

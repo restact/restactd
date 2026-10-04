@@ -65,6 +65,9 @@ pub struct Config {
     // `VERBSMITH_FILE_ROOT`: the directory `put_blob`/`get_blob` are confined to. Unset
     // or empty => those tools are absent.
     pub file_root: Option<std::path::PathBuf>,
+    // `VERBSMITH_MAX_BLOB_BYTES`: the largest file `put_blob` sends (default 25 MiB,
+    // `blobs::DEFAULT_MAX_BLOB_BYTES`). TEST-FIRST STUB: carried but never parsed yet.
+    pub max_blob_bytes: usize,
     // `VERBSMITH_REQUEST_TIMEOUT_SECS`: per-request HTTP timeout; `None` keeps the
     // client's built-in default.
     pub request_timeout_secs: Option<u64>,
@@ -217,6 +220,7 @@ impl Config {
             allow_verb_admin,
             allow_registrations,
             file_root,
+            max_blob_bytes: 0,
             request_timeout_secs,
             max_source_bytes,
         })
@@ -799,6 +803,27 @@ mod tests {
         );
         let config = Config::from_vars(&vars(&[("VERBSMITH_FILE_ROOT", "")])).unwrap();
         assert_eq!(config.file_root, None);
+    }
+
+    #[test]
+    fn max_blob_bytes_defaults_parses_and_rejects_garbage() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert_eq!(config.max_blob_bytes, 25 * 1024 * 1024);
+        let config = Config::from_vars(&vars(&[("VERBSMITH_MAX_BLOB_BYTES", "")])).unwrap();
+        assert_eq!(config.max_blob_bytes, 25 * 1024 * 1024);
+        let config = Config::from_vars(&vars(&[("VERBSMITH_MAX_BLOB_BYTES", "2048")])).unwrap();
+        assert_eq!(config.max_blob_bytes, 2048);
+        for bad in ["0", "-1", "lots", "1.5"] {
+            let get = vars_owned(vec![(
+                "VERBSMITH_MAX_BLOB_BYTES".to_string(),
+                bad.to_string(),
+            )]);
+            let err = Config::from_vars(&get).expect_err(bad);
+            assert!(
+                err.to_string().contains("VERBSMITH_MAX_BLOB_BYTES"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]

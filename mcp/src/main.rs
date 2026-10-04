@@ -9,6 +9,7 @@
 //! INFO — `tests/debug_log_leak.rs` guards both.
 
 mod admin_tools;
+mod blobs;
 mod bridge;
 mod config;
 mod discovery;

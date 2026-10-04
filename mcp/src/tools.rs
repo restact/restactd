@@ -3331,6 +3331,107 @@ mod tests {
     }
 
     #[test]
+    fn blob_tools_need_the_binary_values_feature_as_well_as_the_flags() {
+        let both = Gates {
+            file_root: true,
+            allow_data_writes: true,
+            ..all_closed()
+        };
+        // control: with the feature advertised both tools are listed
+        let rich = rich_doc();
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &rich)],
+            false,
+            &both,
+        ));
+        assert!(have.iter().any(|n| n == "put_blob"));
+        assert!(have.iter().any(|n| n == "get_blob"));
+        // the same flags against a host that does not advertise binary-values
+        let bare = doc_with_features(&["data-plane", "code-management", "object-query"]);
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &bare)],
+            false,
+            &both,
+        ));
+        for t in ["put_blob", "get_blob"] {
+            assert!(
+                !have.iter().any(|n| n == t),
+                "{t} must be absent when binary-values is not advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn blob_tools_in_a_multi_host_catalog_follow_each_hosts_features() {
+        let both = Gates {
+            file_root: true,
+            allow_data_writes: true,
+            ..all_closed()
+        };
+        let rich = rich_doc();
+        let bare = doc_with_features(&["data-plane"]);
+        // one host advertising the feature is enough to list the tool (like the
+        // registration tools), and neither advertising it is not
+        let one = names(&build_catalog_with_gates(
+            &[hd(0, "alpha", &bare), hd(1, "beta", &rich)],
+            true,
+            &both,
+        ));
+        assert!(one.iter().any(|n| n == "put_blob"));
+        let none = names(&build_catalog_with_gates(
+            &[hd(0, "alpha", &bare), hd(1, "beta", &bare)],
+            true,
+            &both,
+        ));
+        assert!(!none.iter().any(|n| n == "put_blob" || n == "get_blob"));
+    }
+
+    #[test]
+    fn blob_tool_schemas_declare_the_documented_arguments() {
+        let both = Gates {
+            file_root: true,
+            allow_data_writes: true,
+            ..all_closed()
+        };
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &both);
+        let props_of = |name: &str| -> (Vec<String>, Vec<String>) {
+            let tool = catalog.tools.iter().find(|t| t.name == name).unwrap();
+            let props = tool
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let required = tool
+                .input_schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            (props, required)
+        };
+        let (props, required) = props_of("put_blob");
+        for k in ["path", "file", "content_type"] {
+            assert!(props.iter().any(|p| p == k), "put_blob lacks {k}");
+            assert!(required.iter().any(|p| p == k), "put_blob must require {k}");
+        }
+        let (props, required) = props_of("get_blob");
+        for k in ["path", "file", "overwrite", "inline"] {
+            assert!(props.iter().any(|p| p == k), "get_blob lacks {k}");
+        }
+        for k in ["path", "file"] {
+            assert!(required.iter().any(|p| p == k), "get_blob must require {k}");
+        }
+        assert!(!required.iter().any(|p| p == "inline" || p == "overwrite"));
+    }
+
+    #[test]
     fn blob_tools_follow_file_root_and_data_writes() {
         let doc = rich_doc();
         let root_only = Gates {
