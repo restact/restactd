@@ -105,6 +105,7 @@ the reference host
 | ✅ M6 — self-discovered OpenAPI (ADR-0054) | `openapi::resolve`'s per-host chain — env override → discovery-advertised `service.openapi` → conventional `<base>/openapi.json`/`.yaml` probe → none — so a bridge with no `VERBSMITH_OPENAPI` configured still gets enrichment from a host that advertises or serves one itself; lazy re-resolution picks up a host that comes up (or starts publishing a document) after the bridge already started, on the next `tools/list` |
 | ✅ M7 — data-plane tools + spec-first instructions | four built-in tools bridging `GET /v1`/`GET`/`PUT`/`DELETE /v1/<path>` (`list_objects`/`get_object`/`put_object`/`delete_object`; the two writes gated by `VERBSMITH_ALLOW_DATA_WRITES`), plus `initialize`'s instructions rewritten into a spec-first numbered recipe (demo feedback: agents were curling the data plane and never reading the OpenAPI spec resource) |
 | ✅ M8 — static generic invocation | the always-present `invoke_verb` built-in: invoke any verb by raw route (function → GET, action → POST, kind resolved from the discovery snapshot with a one-shot re-discovery for unknown routes), ungated by `VERBSMITH_ALLOW_DEPLOY`/`VERBSMITH_ALLOW_DATA_WRITES` — the server-side defense against MCP clients that cache `tools/list` at connect time and therefore never see a just-forged verb's dynamic tool, the exact failure a live Claude Agent SDK session hit downstream (tabularasa M4; see DESIGN.md's M8 section) |
+| ✅ M9 — admin plumbing (task 1) | opt-in flags `VERBSMITH_ALLOW_VERB_ADMIN`/`VERBSMITH_ALLOW_REGISTRATIONS`/`VERBSMITH_FILE_ROOT` and the flag matrix (DESIGN.md D22); `if_match`/`idempotency_key`/`filter`/`read_mask` request options refused when the host does not advertise their feature; `VERBSMITH_REQUEST_TIMEOUT_SECS`; compact tool output (one minified text block plus `structuredContent`); the `host_features` read tool. The admin tools themselves are declared but answer "not implemented" until D23-D27 |
 
 ## Build & test
 
@@ -198,6 +199,15 @@ one-time local setup cost, not a per-push one.
 - `VERBSMITH_ALLOW_DATA_WRITES` — set `false`/`0` to hide `put_object`/`delete_object` (the two
   data-plane WRITE built-in tools; M7) — `list_objects`/`get_object` (reads) are never gated by
   this. Independent of `VERBSMITH_ALLOW_DEPLOY`: an operator can disable one without the other.
+- `VERBSMITH_ALLOW_VERB_ADMIN`, `VERBSMITH_ALLOW_REGISTRATIONS` — **default closed** (M9, DESIGN.md
+  D22): `1`/`true` opens them. Verb admin lists `set_verb_policy`/`set_verb_props` and adds
+  `runs_as`/`invoker`/`exec` to `deploy_verb`'s schema; registrations lists `create_schedule`/
+  `create_subscription`/`delete_registration` (when the host advertises the feature). A gated
+  call is refused with `invalid_params` even if the tool was never listed.
+- `VERBSMITH_FILE_ROOT` — a directory; unset keeps `put_blob`/`get_blob` absent (`put_blob` also
+  needs `VERBSMITH_ALLOW_DATA_WRITES`).
+- `VERBSMITH_REQUEST_TIMEOUT_SECS` — per-request HTTP timeout to the host, a positive integer;
+  unset keeps the built-in 30 s. An overrun is a tool error that says it timed out.
 - `VERBSMITH_OPENAPI` — optional; a file path or `http(s)://` URL to an operator-supplied,
   x-restact-annotated OpenAPI 3.1 document describing the host's verbs (see
   `openapi/`). A tool whose route+method matches an `x-restact-verb` operation in the

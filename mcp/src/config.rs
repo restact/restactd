@@ -55,12 +55,18 @@ pub struct Config {
     // derived from `hosts.len() > 1`: a single `VERBSMITH_HOSTS` entry is deliberately
     // still "multi-host mode" per the M4 brief, even though there's only one host.
     pub multi_host: bool,
-    // M9 STUB (test-engineer): opt-in flags + request timeout. Real parsing is the
-    // implementer's job (default OFF when unset; `VERBSMITH_REQUEST_TIMEOUT_SECS`
-    // positive integer, garbage/0 a startup error). Always off/None until then.
+    // M9 (DESIGN.md D22): the opt-in flags. Unlike `allow_deploy`/`allow_data_writes`
+    // (default ON), these are default OFF: only `1`/`true` (case-insensitive) open them.
+    // `allow_verb_admin` gates `set_verb_policy`/`set_verb_props` and `deploy_verb`'s
+    // `runs_as`/`invoker`/`exec` arguments; `allow_registrations` gates
+    // `create_schedule`/`create_subscription`/`delete_registration`.
     pub allow_verb_admin: bool,
     pub allow_registrations: bool,
+    // `VERBSMITH_FILE_ROOT`: the directory `put_blob`/`get_blob` are confined to. Unset
+    // or empty => those tools are absent.
     pub file_root: Option<std::path::PathBuf>,
+    // `VERBSMITH_REQUEST_TIMEOUT_SECS`: per-request HTTP timeout; `None` keeps the
+    // client's built-in default.
     pub request_timeout_secs: Option<u64>,
 }
 
@@ -130,6 +136,26 @@ impl Config {
             None => true,
             Some(raw) => !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0"),
         };
+        // M9: default-OFF opt-in flags — only "1"/"true" open them.
+        let opt_in = |key: &str| {
+            get(key)
+                .is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        };
+        let allow_verb_admin = opt_in("VERBSMITH_ALLOW_VERB_ADMIN");
+        let allow_registrations = opt_in("VERBSMITH_ALLOW_REGISTRATIONS");
+        let file_root = get("VERBSMITH_FILE_ROOT")
+            .filter(|raw| !raw.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        let request_timeout_secs = match get("VERBSMITH_REQUEST_TIMEOUT_SECS") {
+            None => None,
+            Some(raw) if raw.is_empty() => None,
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(secs) if secs > 0 => Some(secs),
+                _ => anyhow::bail!(
+                    "VERBSMITH_REQUEST_TIMEOUT_SECS must be a positive integer, got '{raw}'"
+                ),
+            },
+        };
         // Unset or empty => host default (None). Anything else must be a positive
         // integer; garbage or 0 fails startup rather than silently falling back — a
         // config error here is a startup error, matching the rest of this module.
@@ -175,10 +201,10 @@ impl Config {
             page_size,
             listen,
             multi_host,
-            allow_verb_admin: false,
-            allow_registrations: false,
-            file_root: None,
-            request_timeout_secs: None,
+            allow_verb_admin,
+            allow_registrations,
+            file_root,
+            request_timeout_secs,
         })
     }
 }

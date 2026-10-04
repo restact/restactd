@@ -13,13 +13,14 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 
+use crate::admin_tools;
 use crate::discovery::VerbKind;
 use crate::forge;
 use crate::guide;
-use crate::host::{self, HostClient, Invocation};
+use crate::host::{self, HostClient, Invocation, RequestOptions};
 use crate::openapi::LoadedDoc;
 use crate::resources;
-use crate::tools::{self, Catalog, CatalogEntry, HostDiscovery};
+use crate::tools::{self, Catalog, CatalogEntry, Gates, HostDiscovery};
 
 /// The `verbsmith:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
 /// M3/ADR-0054): whatever OpenAPI document `openapi::resolve`'s chain landed on for a
@@ -126,6 +127,14 @@ pub struct VerbsmithServer {
     // doc comment); a host WITHOUT one keeps getting another chance on every
     // `tools/list` until something resolves.
     openapi_env_configured: Vec<bool>,
+    // M9 (D22): the opt-in gates beyond `allow_deploy`/`allow_data_writes`. All default
+    // closed; `with_opt_in` opens them. Consulted in layer one (`refresh_catalog`'s
+    // listing) and layer two (`call_tool`'s call-time refusal), never one alone.
+    allow_verb_admin: bool,
+    allow_registrations: bool,
+    // `VERBSMITH_FILE_ROOT` is set. The path itself is not held here: nothing in this
+    // task reads a file, and the tasks that do own the confinement.
+    file_root: bool,
 }
 
 impl VerbsmithServer {
@@ -150,7 +159,74 @@ impl VerbsmithServer {
             page_size,
             docs: tokio::sync::RwLock::new(docs),
             openapi_env_configured,
+            allow_verb_admin: false,
+            allow_registrations: false,
+            file_root: false,
         }
+    }
+
+    /// Open the M9 opt-in gates (`VERBSMITH_ALLOW_VERB_ADMIN`,
+    /// `VERBSMITH_ALLOW_REGISTRATIONS`, `VERBSMITH_FILE_ROOT`). A builder rather than three
+    /// more positional booleans on `new`, so every existing caller keeps every gate closed.
+    pub fn with_opt_in(
+        mut self,
+        allow_verb_admin: bool,
+        allow_registrations: bool,
+        file_root: bool,
+    ) -> VerbsmithServer {
+        self.allow_verb_admin = allow_verb_admin;
+        self.allow_registrations = allow_registrations;
+        self.file_root = file_root;
+        self
+    }
+
+    /// Every gate, as the catalog and the call-time refusal read them.
+    fn gates(&self) -> Gates {
+        Gates {
+            allow_deploy: self.allow_deploy,
+            allow_data_writes: self.allow_data_writes,
+            allow_verb_admin: self.allow_verb_admin,
+            allow_registrations: self.allow_registrations,
+            file_root: self.file_root,
+        }
+    }
+
+    /// The caller's `if_match` / `idempotency_key` arguments as request options. A
+    /// non-string value is `invalid_params`, never silently ignored.
+    fn request_options(
+        arguments: Option<&rmcp::model::JsonObject>,
+    ) -> Result<RequestOptions, McpError> {
+        let read = |key: &str| -> Result<Option<String>, McpError> {
+            match arguments.and_then(|args| args.get(key)) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+                Some(_) => Err(McpError::invalid_params(
+                    format!("'{key}' must be a string"),
+                    None,
+                )),
+            }
+        };
+        Ok(RequestOptions {
+            if_match: read("if_match")?,
+            idempotency_key: read("idempotency_key")?,
+        })
+    }
+
+    /// `Some(tool error)` when `options` name a feature this host does not advertise —
+    /// the one fresh discovery fetch happens only when an option was actually given.
+    async fn refuse_unadvertised(
+        host: &HostClient,
+        bearer: Option<&str>,
+        options: &RequestOptions,
+    ) -> Result<Option<CallToolResult>, McpError> {
+        if options.is_empty() {
+            return Ok(None);
+        }
+        let doc = Self::discover_or_error(host, bearer).await?;
+        Ok(options
+            .check_advertised(&doc.service.features)
+            .err()
+            .map(|message| tools::option_refusal(&message)))
     }
 
     /// Every `verbsmith:spec/openapi[/name]` resource this server currently has a doc
@@ -283,12 +359,8 @@ impl VerbsmithServer {
                 schemas: docs[*idx].as_ref().map(|d| &d.schemas),
             })
             .collect();
-        let catalog = tools::build_catalog(
-            &host_discoveries,
-            self.multi_host(),
-            self.allow_deploy,
-            self.allow_data_writes,
-        );
+        let catalog =
+            tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates());
         *self.catalog.write().await = Some(catalog);
         Ok(())
     }
@@ -647,6 +719,9 @@ impl VerbsmithServer {
             ));
         }
 
+        if name == tools::DEPLOY_VERB_TOOL_NAME {
+            admin_tools::check_deploy_args(arguments.as_ref(), &self.gates())?;
+        }
         let requested_host = arguments
             .as_ref()
             .and_then(|args| args.get("host"))
@@ -656,7 +731,11 @@ impl VerbsmithServer {
             .hosts
             .get(host_idx)
             .ok_or_else(|| McpError::internal_error("no host configured", None))?;
-        let call = host.with_bearer(bearer);
+        let options = Self::request_options(arguments.as_ref())?;
+        if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options).await? {
+            return Ok((refused, false));
+        }
+        let call = host.with_bearer(bearer).with_options(options);
         let host_name = self.host_names[host_idx].as_str();
 
         if name == tools::DEPLOY_VERB_TOOL_NAME {
@@ -705,10 +784,24 @@ impl VerbsmithServer {
             .hosts
             .get(host_idx)
             .ok_or_else(|| McpError::internal_error("no host configured", None))?;
-        let call = host.with_bearer(bearer);
+        let options = Self::request_options(arguments.as_ref())?;
+        if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options).await? {
+            return Ok(refused);
+        }
+        let call = host.with_bearer(bearer).with_options(options);
 
         if name == tools::LIST_OBJECTS_TOOL_NAME {
             let args = tools::parse_list_objects_args(arguments)?;
+            if args.filter.is_some() || args.read_mask.is_some() {
+                let doc = Self::discover_or_error(host, bearer).await?;
+                if let Err(message) = tools::check_list_options(
+                    args.filter.as_deref(),
+                    args.read_mask.as_deref(),
+                    &doc.service.features,
+                ) {
+                    return Ok(tools::option_refusal(&message));
+                }
+            }
             tools::list_objects_impl(&call, args).await
         } else if name == tools::GET_OBJECT_TOOL_NAME {
             let args = tools::parse_object_path_args(arguments, name)?;
@@ -720,6 +813,36 @@ impl VerbsmithServer {
             let args = tools::parse_object_path_args(arguments, name)?;
             tools::delete_object_impl(&call, args).await
         }
+    }
+
+    /// Dispatch for the M9 tools in `admin_tools` (D22), called by `call_tool` before the
+    /// discovered-verb catalog. Layer two of the gate: a tool whose gate is closed is
+    /// `invalid_params` here whatever `tools/list` showed. Only `host_features` has a body
+    /// in this task; the rest answer with a "not implemented" tool error until their own
+    /// task lands (see the `admin_tools` module doc).
+    async fn call_admin_tool_impl(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(reason) = admin_tools::refusal(name, &self.gates()) {
+            return Err(McpError::invalid_params(reason, None));
+        }
+        let requested_host = arguments
+            .as_ref()
+            .and_then(|args| args.get("host"))
+            .and_then(serde_json::Value::as_str);
+        let host_idx = self.resolve_host(requested_host)?;
+        let host = self
+            .hosts
+            .get(host_idx)
+            .ok_or_else(|| McpError::internal_error("no host configured", None))?;
+        if name == admin_tools::HOST_FEATURES {
+            let doc = Self::discover_or_error(host, bearer).await?;
+            return Ok(admin_tools::host_features_result(&doc));
+        }
+        Ok(admin_tools::not_implemented(name))
     }
 
     /// The route's kind on `host_idx` per the CURRENT catalog snapshot, if it's there
@@ -760,6 +883,7 @@ impl VerbsmithServer {
             .and_then(|args| args.get("host"))
             .and_then(serde_json::Value::as_str);
         let host_idx = self.resolve_host(requested_host)?;
+        let raw_arguments = arguments.clone();
         let args = tools::parse_invoke_verb_args(arguments)?;
         let host = self
             .hosts
@@ -794,8 +918,15 @@ impl VerbsmithServer {
         };
 
         let input = args.input.map(serde_json::Value::Object);
+        // `idempotency_key` rides an action only: a function is a GET and has nothing to
+        // dedupe.
+        let options = match kind {
+            VerbKind::Action => Self::request_options(raw_arguments.as_ref())?,
+            VerbKind::Function => RequestOptions::default(),
+        };
         match host
             .with_bearer(bearer)
+            .with_options(options)
             .invoke(&args.route, kind, input.as_ref())
             .await
         {
@@ -805,10 +936,7 @@ impl VerbsmithServer {
             // surfaces sees byte-identical result shapes.
             Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
             Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
-            Err(err) => Err(McpError::internal_error(
-                format!("host call failed: {err}"),
-                None,
-            )),
+            Err(err) => tools::host_failure(err),
         }
     }
 
@@ -860,10 +988,7 @@ impl VerbsmithServer {
             // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
             // The bridge itself stays healthy; only this one call is reported failed.
             Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
-            Err(err) => Err(McpError::internal_error(
-                format!("host call failed: {err}"),
-                None,
-            )),
+            Err(err) => tools::host_failure(err),
         }
     }
 }
@@ -1006,6 +1131,13 @@ impl ServerHandler for VerbsmithServer {
                 }
             }
             return Ok(result.into());
+        }
+
+        if admin_tools::is_admin_tool(name) {
+            return self
+                .call_admin_tool_impl(name, params.arguments, bearer)
+                .await
+                .map(Into::into);
         }
 
         // The four M7 data-plane built-ins — same "reserved name, dispatched before the

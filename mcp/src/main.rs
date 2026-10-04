@@ -8,6 +8,7 @@
 //! stderr (never stdout, which is the MCP wire on stdio) and cap dependency targets at
 //! INFO — `tests/debug_log_leak.rs` guards both.
 
+mod admin_tools;
 mod bridge;
 mod config;
 mod discovery;
@@ -34,8 +35,15 @@ async fn main() -> anyhow::Result<()> {
         // fallback — see `config::HostConfig::bearer`'s doc comment), not the raw
         // global `config.bearer` uniformly: that would ignore per-host overrides in
         // multi-host mode.
-        let client = host::HostClient::new(&host_config.url, host_config.bearer.clone())
-            .with_context(|| format!("building HTTP client for host '{}'", host_config.name))?;
+        let client = match config.request_timeout_secs {
+            Some(secs) => host::HostClient::with_timeout(
+                &host_config.url,
+                host_config.bearer.clone(),
+                std::time::Duration::from_secs(secs),
+            ),
+            None => host::HostClient::new(&host_config.url, host_config.bearer.clone()),
+        }
+        .with_context(|| format!("building HTTP client for host '{}'", host_config.name))?;
         hosts.push(client);
         host_names.push(host_config.name.clone());
     }
@@ -51,7 +59,8 @@ async fn main() -> anyhow::Result<()> {
     // `verbsmith:spec/openapi[/name]` resource).
     let mut docs = Vec::with_capacity(config.hosts.len());
     for (host_config, client) in config.hosts.iter().zip(hosts.iter()) {
-        let doc = openapi::resolve(&host_config.name, host_config.openapi.as_deref(), client).await?;
+        let doc =
+            openapi::resolve(&host_config.name, host_config.openapi.as_deref(), client).await?;
         docs.push(doc);
     }
     // Parallel to `hosts`/`docs`: whether each host had an env override configured at
@@ -74,7 +83,8 @@ async fn main() -> anyhow::Result<()> {
         .collect::<Vec<_>>()
         .join(", ");
     eprintln!(
-        "verbsmith: bridging [{host_summary}] (deploy {}, data writes {}, multi-host {})",
+        "verbsmith: bridging [{host_summary}] (deploy {}, data writes {}, verb admin {}, \
+         registrations {}, file root {}, multi-host {})",
         if config.allow_deploy {
             "allowed"
         } else {
@@ -84,6 +94,21 @@ async fn main() -> anyhow::Result<()> {
             "allowed"
         } else {
             "disabled"
+        },
+        if config.allow_verb_admin {
+            "allowed"
+        } else {
+            "disabled"
+        },
+        if config.allow_registrations {
+            "allowed"
+        } else {
+            "disabled"
+        },
+        if config.file_root.is_some() {
+            "set"
+        } else {
+            "unset"
         },
         if config.multi_host { "on" } else { "off" }
     );
@@ -114,6 +139,11 @@ async fn main() -> anyhow::Result<()> {
                 config.page_size,
                 docs,
                 openapi_env_configured,
+            )
+            .with_opt_in(
+                config.allow_verb_admin,
+                config.allow_registrations,
+                config.file_root.is_some(),
             );
             let running = server
                 .serve(rmcp::transport::stdio())
@@ -140,6 +170,11 @@ async fn main() -> anyhow::Result<()> {
                 config.page_size,
                 docs,
                 openapi_env_configured,
+                (
+                    config.allow_verb_admin,
+                    config.allow_registrations,
+                    config.file_root.is_some(),
+                ),
             )
             .await?;
         }

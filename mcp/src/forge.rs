@@ -146,8 +146,10 @@ pub async fn deploy_impl(
         )
         .await
     };
-    let invocation = invocation
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    let invocation = match invocation {
+        Ok(invocation) => invocation,
+        Err(err) => return tools::host_failure(err).map(|result| (result, false)),
+    };
 
     let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
 
@@ -199,10 +201,10 @@ pub async fn delete_impl(
 ) -> Result<(CallToolResult, bool), McpError> {
     let route = format!("{}:{}", args.object, args.verb);
 
-    let invocation = host
-        .delete_code(&route)
-        .await
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    let invocation = match host.delete_code(&route).await {
+        Ok(invocation) => invocation,
+        Err(err) => return tools::host_failure(err).map(|result| (result, false)),
+    };
 
     let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
 

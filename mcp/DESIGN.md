@@ -1347,3 +1347,69 @@ bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- s
   so one route cannot be both kinds — recorded only because `SchemaIndex` (M5) chose a
   `(route, kind)` composite key for the analogous lookup, and the asymmetry is intentional, not
   an oversight.
+
+## M9 — admin plumbing: opt-in flags, request options, `host_features`, compact output (task 1 landed)
+
+M9 gives the Claude Code plugin and the in-app agent admin actions as tools, so neither reaches for
+a bearer in Bash. Task 1 lands the plumbing every later M9 tool hangs on; D23-D27 add the tools'
+bodies. Until then every declared tool except `host_features` answers a call with a "declared but
+not implemented" tool error, never a silent no-op, and `deploy_verb` refuses `runs_as`, `invoker`,
+`exec` and `description` the same way (they are in the schema because D22 puts them there; the
+body that sends them is D23's).
+
+### D22 — a flag matrix, enforced at listing AND at call time, and request options that never drop silently
+
+**Decision.** Three new opt-in gates, all **default closed** (only `1`/`true`, case-insensitive,
+opens a flag) — the opposite of `VERBSMITH_ALLOW_DEPLOY`/`VERBSMITH_ALLOW_DATA_WRITES`, which stay
+default open with their M2/M7 meaning:
+
+| Tool or argument | Gate |
+|---|---|
+| `get_verb`, `verb_history`, `get_policy`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
+| `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
+| `deploy_verb` `runs_as`/`invoker`/`exec`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
+| `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
+| `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
+| `get_blob` | `FILE_ROOT` |
+
+With a gate closed the tool is absent from `tools/list`, a gated argument is absent from the schema,
+and a call that names either anyway is `invalid_params`. The refusal is checked at call time too
+(`admin_tools::refusal`, `admin_tools::check_deploy_args`): a client that cached an older list, or
+guessed a name, gets the same answer. The registration tools additionally need the host's own
+feature (`schedules`, `event-subscriptions`) in discovery, so a flag cannot list a tool the host
+cannot serve. `VERBSMITH_FILE_ROOT` is carried as a path in `Config` but only its presence reaches
+the catalog; the tasks that read files own the path confinement.
+
+**Request options.** `if_match` (sent as `If-Match`) is accepted on `put_object`, `delete_object`,
+`deploy_verb`, `delete_verb` and `rollback_verb`/`set_verb_policy` when those land; `idempotency_key`
+(sent as `Idempotency-Key`) on `invoke_verb`, for an action only; `filter`/`read_mask` on
+`list_objects`. Each is checked against a FRESH discovery fetch, made only when the option is given:
+`if_match` needs `conditional-requests`, `filter`/`read_mask` need `object-query`. An option whose
+feature the host does not advertise is a **tool error naming the feature and the request is not
+sent** — a conditional write that silently became unconditional would be worse than no option.
+`Idempotency-Key` has no discovery token in the host, so it is never refused. Options ride every
+request a call issues except discovery, so a task that makes several requests per call (D23's
+redeploy) applies them to each. A discovered verb's own tool takes no `idempotency_key`: its
+arguments ARE the verb's input body, and a reserved key would collide with a verb's field; use
+`invoke_verb`.
+
+**Timeout.** `VERBSMITH_REQUEST_TIMEOUT_SECS` (positive integer; `0` or garbage is a startup error)
+replaces the 30 s whole-request deadline for host requests only; the OpenAPI fetch keeps its fixed
+bound. An overrun is a **tool** error that says it timed out (`host::RequestTimedOut`, lifted from
+`reqwest`'s `is_timeout`), not an opaque protocol error, because the host may still be working and
+an agent must tell "slow" from "broken".
+
+**Compact output.** `tools::json_success_result` emits exactly one `TextContent` holding the minified
+body, plus `structuredContent` (MCP's backwards-compatibility SHOULD for structured output). The
+pretty-printed copy was deleted: an agent paid for every duplicated byte. M0-M8's suites assert on
+`structuredContent`, so none needed a text-shape edit.
+
+**`host_features`.** Always listed (a read). Returns `{features, serviceConfig}` from a fresh
+discovery fetch; `serviceConfig` is the host's own `service` object (unknown keys preserved through
+`ServiceInfo`'s flattened `extra`). This replaces the plugin's "cannot read the discovery document"
+limit.
+
+**Why not.** A single `ALLOW_ADMIN` switch was rejected: setting a verb's `runs_as` or policy is a
+different hazard from registering a schedule or reading files, and an operator should open one
+without the others. Default-open for the new flags was rejected: these tools change who a verb runs
+as and what the host does on its own clock, so an upgrade must never grant them.

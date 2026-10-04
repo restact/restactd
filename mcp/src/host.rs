@@ -40,12 +40,41 @@ const MAX_REDIRECTS: usize = 5;
 /// matching body-size cap, which this helper can't enforce since that's a per-response,
 /// not per-client, concern).
 pub(crate) fn http_client() -> reqwest::Result<reqwest::Client> {
+    http_client_with_timeout(REQUEST_TIMEOUT)
+}
+
+/// `http_client` with an operator-chosen whole-request deadline
+/// (`VERBSMITH_REQUEST_TIMEOUT_SECS`, M9/D22). Only the host client uses this; the
+/// OpenAPI fetch keeps the fixed default, since its body cap and tarpit bound are a
+/// separate concern from how long an operator lets a verb run.
+pub(crate) fn http_client_with_timeout(timeout: Duration) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
         .build()
 }
+
+/// A host request that outlived the bridge's whole-request deadline. A distinct error
+/// type (not just a `reqwest::Error` string) so the tool layer can answer with a TOOL
+/// error that says it was a timeout, instead of an opaque protocol error.
+#[derive(Debug)]
+pub struct RequestTimedOut {
+    pub after: Duration,
+}
+
+impl std::fmt::Display for RequestTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the host request timed out after {}s (VERBSMITH_REQUEST_TIMEOUT_SECS); the \
+             host may still be working on it",
+            self.after.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for RequestTimedOut {}
 
 /// Extract the caller's own bearer from a Streamable HTTP MCP request, if this request
 /// arrived that way at all: rmcp's `StreamableHttpService` injects the raw
@@ -86,6 +115,7 @@ pub struct HostClient {
     base_url: String,
     bearer: Option<String>,
     client: reqwest::Client,
+    timeout: Duration,
 }
 
 /// The outcome of invoking a verb: either a (possibly non-2xx-but-still-JSON... no,
@@ -113,11 +143,21 @@ pub enum Invocation {
 
 impl HostClient {
     pub fn new(url: &str, bearer: Option<String>) -> anyhow::Result<HostClient> {
-        let client = http_client()?;
+        Self::with_timeout(url, bearer, REQUEST_TIMEOUT)
+    }
+
+    /// `new` with an explicit whole-request deadline (`VERBSMITH_REQUEST_TIMEOUT_SECS`).
+    pub fn with_timeout(
+        url: &str,
+        bearer: Option<String>,
+        timeout: Duration,
+    ) -> anyhow::Result<HostClient> {
+        let client = http_client_with_timeout(timeout)?;
         Ok(HostClient {
             base_url: url.trim_end_matches('/').to_string(),
             bearer,
             client,
+            timeout,
         })
     }
 
@@ -162,7 +202,7 @@ impl HostClient {
         route: &str,
         kind: VerbKind,
         input: Option<&Value>,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
         let url = format!("{}/v1/{route}", self.base_url);
         let mut request = match kind {
@@ -172,7 +212,7 @@ impl HostClient {
         if let Some(body) = input {
             request = request.json(body);
         }
-        self.execute(request, bearer).await
+        self.execute(request, ctx).await
     }
 
     /// `GET {base}/v1/<path_and_query>` — the object data-plane read (draft
@@ -184,10 +224,10 @@ impl HostClient {
     async fn read_object(
         &self,
         path_and_query: &str,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
         let url = format!("{}/v1/{path_and_query}", self.base_url);
-        self.execute(self.client.get(&url), bearer).await
+        self.execute(self.client.get(&url), ctx).await
     }
 
     /// `GET {base}/v1?pageSize=N&pageToken=T` — the object collection listing (draft
@@ -200,7 +240,9 @@ impl HostClient {
         &self,
         page_size: Option<u32>,
         page_token: Option<&str>,
-        bearer: Option<&str>,
+        filter: Option<&str>,
+        read_mask: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
         let url = format!("{}/v1", self.base_url);
         let mut params: Vec<(&str, String)> = Vec::new();
@@ -210,8 +252,16 @@ impl HostClient {
         if let Some(token) = page_token {
             params.push(("pageToken", token.to_string()));
         }
+        // M9: the host's AIP-160/161 query parameters (`object-query`), percent-encoded
+        // by `.query()` like `pageToken`.
+        if let Some(filter) = filter {
+            params.push(("filter", filter.to_string()));
+        }
+        if let Some(mask) = read_mask {
+            params.push(("read_mask", mask.to_string()));
+        }
         let request = self.client.get(&url).query(&params);
-        self.execute(request, bearer).await
+        self.execute(request, ctx).await
     }
 
     /// The host's base URL, no trailing slash — used to build/parse MCP resource URIs,
@@ -231,11 +281,11 @@ impl HostClient {
         &self,
         path: &str,
         value: &Value,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
         let url = format!("{}/v1/{path}", self.base_url);
         let request = self.client.put(&url).json(value);
-        self.execute(request, bearer).await
+        self.execute(request, ctx).await
     }
 
     /// `DELETE {base}/v1/<path>` — remove an object's stored data (draft §Addressing;
@@ -243,9 +293,9 @@ impl HostClient {
     /// verbs/shared state, entirely a host-side decision). Bridges the `delete_object`
     /// built-in tool (M7) — see `put_object`'s doc comment for how this differs from
     /// `delete_code`, which removes a VERB's code, not an object's data.
-    async fn delete_object(&self, path: &str, bearer: Option<&str>) -> anyhow::Result<Invocation> {
+    async fn delete_object(&self, path: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
         let url = format!("{}/v1/{path}", self.base_url);
-        self.execute(self.client.delete(&url), bearer).await
+        self.execute(self.client.delete(&url), ctx).await
     }
 
     /// `PUT {base}/v1/<route>/code` — redeploy an EXISTING route's source (management
@@ -263,7 +313,7 @@ impl HostClient {
         route: &str,
         language: &str,
         source: &str,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
         let url = format!("{}/v1/{route}/code", self.base_url);
         let request = self
@@ -271,7 +321,7 @@ impl HostClient {
             .put(&url)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
-        self.execute(request, bearer).await
+        self.execute(request, ctx).await
     }
 
     /// `POST {base}/v1/modules?verb=<route>&kind=<kind>&lang=<language>[&calls=<csv>]
@@ -293,7 +343,7 @@ impl HostClient {
         source: &str,
         calls: Option<&str>,
         produces: Option<&str>,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
         let url = format!("{}/v1/modules", self.base_url);
         let mut params: Vec<(&str, &str)> =
@@ -310,16 +360,16 @@ impl HostClient {
             .query(&params)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
-        self.execute(request, bearer).await
+        self.execute(request, ctx).await
     }
 
     /// `DELETE {base}/v1/<route>/code` — remove a route's code (management surface
     /// bridging `delete_verb`; draft §Addressing). 204 on success, folded into
     /// `Invocation::Ok` by `execute` the same way any other empty 2xx body is (the
     /// `$raw` fallback with `is_json = false`).
-    async fn delete_code(&self, route: &str, bearer: Option<&str>) -> anyhow::Result<Invocation> {
+    async fn delete_code(&self, route: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
         let url = format!("{}/v1/{route}/code", self.base_url);
-        self.execute(self.client.delete(&url), bearer).await
+        self.execute(self.client.delete(&url), ctx).await
     }
 
     /// A borrowed, per-request view over this client carrying a bearer override — see
@@ -333,6 +383,19 @@ impl HostClient {
         HostCall {
             host: self,
             bearer: bearer.or(self.bearer.as_deref()),
+            options: RequestOptions::default(),
+        }
+    }
+
+    /// A transport error, with a deadline overrun lifted into the typed
+    /// `RequestTimedOut` so the tool layer can report it as a timeout.
+    fn classify(&self, err: reqwest::Error) -> anyhow::Error {
+        if err.is_timeout() {
+            anyhow::Error::new(RequestTimedOut {
+                after: self.timeout,
+            })
+        } else {
+            anyhow::Error::new(err)
         }
     }
 
@@ -344,20 +407,26 @@ impl HostClient {
     async fn execute(
         &self,
         mut request: reqwest::RequestBuilder,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        if let Some(token) = bearer {
+        if let Some(token) = ctx.bearer {
             request = request.bearer_auth(token);
         }
+        if let Some(etag) = ctx.options.if_match.as_deref() {
+            request = request.header(reqwest::header::IF_MATCH, etag);
+        }
+        if let Some(key) = ctx.options.idempotency_key.as_deref() {
+            request = request.header("Idempotency-Key", key);
+        }
 
-        let response = request.send().await?;
+        let response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let bytes = response.bytes().await?;
+        let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
 
         if status.is_success() {
             // A 2xx body that isn't JSON is tolerated, not an error (draft doesn't
@@ -384,9 +453,9 @@ impl HostClient {
     }
 }
 
-/// M9 STUB (test-engineer): per-request header options. `if_match` -> `If-Match`,
-/// `idempotency_key` -> `Idempotency-Key`. Real emission is the implementer's job.
-#[allow(dead_code)] // M9 stub: remove when wired
+/// Per-request header options (M9, DESIGN.md D22): `if_match` -> `If-Match`,
+/// `idempotency_key` -> `Idempotency-Key`. Sent on every request a `HostCall` issues
+/// except discovery (a conditional or idempotent discovery GET means nothing).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestOptions {
     pub if_match: Option<String>,
@@ -394,12 +463,23 @@ pub struct RequestOptions {
 }
 
 impl RequestOptions {
-    /// M9 STUB: `Err(message)` naming the unadvertised feature when `if_match` is set
-    /// but `features` lacks `conditional-requests`; `Ok(())` otherwise (an
-    /// `idempotency_key` is never feature-gated).
-    #[allow(dead_code)]
-    pub fn check_advertised(&self, _features: &[String]) -> Result<(), String> {
-        todo!("M9: refuse an option whose feature is unadvertised")
+    /// `Err(message)` naming the unadvertised feature when `if_match` is set but
+    /// `features` lacks `conditional-requests`; an option is never silently dropped.
+    /// `Idempotency-Key` carries no feature token: the host's discovery advertises
+    /// none for it, and a host that ignores the header simply does not dedupe.
+    pub fn check_advertised(&self, features: &[String]) -> Result<(), String> {
+        if self.if_match.is_some() && !features.iter().any(|f| f == "conditional-requests") {
+            return Err(
+                "'if_match' needs the host's `conditional-requests` feature, which this host \
+                 does not advertise; the write was not sent"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.if_match.is_none() && self.idempotency_key.is_none()
     }
 }
 
@@ -411,13 +491,28 @@ impl RequestOptions {
 pub struct HostCall<'a> {
     host: &'a HostClient,
     bearer: Option<&'a str>,
+    options: RequestOptions,
+}
+
+/// What a private `HostClient` method needs per request: the resolved bearer plus the
+/// caller's request options. Borrowed from the `HostCall` that issued it.
+struct CallCtx<'a> {
+    bearer: Option<&'a str>,
+    options: &'a RequestOptions,
 }
 
 impl<'a> HostCall<'a> {
-    /// M9 STUB: attach request options to every request this view sends.
-    #[allow(dead_code)]
-    pub fn with_options(self, _options: RequestOptions) -> HostCall<'a> {
-        todo!("M9: carry RequestOptions into execute()")
+    /// Attach request options to every request this view sends (except discovery).
+    pub fn with_options(mut self, options: RequestOptions) -> HostCall<'a> {
+        self.options = options;
+        self
+    }
+
+    fn ctx(&self) -> CallCtx<'_> {
+        CallCtx {
+            bearer: self.bearer,
+            options: &self.options,
+        }
     }
 }
 
@@ -432,11 +527,11 @@ impl HostCall<'_> {
         kind: VerbKind,
         input: Option<&Value>,
     ) -> anyhow::Result<Invocation> {
-        self.host.invoke(route, kind, input, self.bearer).await
+        self.host.invoke(route, kind, input, &self.ctx()).await
     }
 
     pub async fn read_object(&self, path_and_query: &str) -> anyhow::Result<Invocation> {
-        self.host.read_object(path_and_query, self.bearer).await
+        self.host.read_object(path_and_query, &self.ctx()).await
     }
 
     pub async fn list_objects(
@@ -444,8 +539,20 @@ impl HostCall<'_> {
         page_size: Option<u32>,
         page_token: Option<&str>,
     ) -> anyhow::Result<Invocation> {
+        self.list_objects_query(page_size, page_token, None, None)
+            .await
+    }
+
+    /// `list_objects` with the M9 `filter`/`read_mask` query parameters.
+    pub async fn list_objects_query(
+        &self,
+        page_size: Option<u32>,
+        page_token: Option<&str>,
+        filter: Option<&str>,
+        read_mask: Option<&str>,
+    ) -> anyhow::Result<Invocation> {
         self.host
-            .list_objects(page_size, page_token, self.bearer)
+            .list_objects(page_size, page_token, filter, read_mask, &self.ctx())
             .await
     }
 
@@ -456,7 +563,7 @@ impl HostCall<'_> {
         source: &str,
     ) -> anyhow::Result<Invocation> {
         self.host
-            .put_code(route, language, source, self.bearer)
+            .put_code(route, language, source, &self.ctx())
             .await
     }
 
@@ -470,20 +577,20 @@ impl HostCall<'_> {
         produces: Option<&str>,
     ) -> anyhow::Result<Invocation> {
         self.host
-            .post_module(route, kind, language, source, calls, produces, self.bearer)
+            .post_module(route, kind, language, source, calls, produces, &self.ctx())
             .await
     }
 
     pub async fn delete_code(&self, route: &str) -> anyhow::Result<Invocation> {
-        self.host.delete_code(route, self.bearer).await
+        self.host.delete_code(route, &self.ctx()).await
     }
 
     pub async fn put_object(&self, path: &str, value: &Value) -> anyhow::Result<Invocation> {
-        self.host.put_object(path, value, self.bearer).await
+        self.host.put_object(path, value, &self.ctx()).await
     }
 
     pub async fn delete_object(&self, path: &str) -> anyhow::Result<Invocation> {
-        self.host.delete_object(path, self.bearer).await
+        self.host.delete_object(path, &self.ctx()).await
     }
 }
 

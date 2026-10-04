@@ -1,0 +1,390 @@
+//! M9 bridge tools beyond M2/M7/M8 (DESIGN.md D22): the flag matrix, the tool
+//! declarations that hang off it, and the call-time refusal that backs the listing.
+//!
+//! Task 1 of M9 lands the PLUMBING only: which tool is listed under which gate, and
+//! that a gated call is refused at call time, never by the listing alone. Of these
+//! tools only `host_features` has a body here; every other declaration answers a call
+//! with a tool error saying it is declared but not yet implemented, until its own task
+//! (D23-D27) replaces `not_implemented` with the real host call. A declared-but-inert
+//! tool is deliberately a loud tool error, never a silent no-op.
+
+use std::sync::Arc;
+
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
+use rmcp::ErrorData as McpError;
+use serde_json::{json, Value};
+
+use crate::discovery::DiscoveryDoc;
+use crate::tools::Gates;
+
+pub(crate) const GET_VERB: &str = "get_verb";
+pub(crate) const VERB_HISTORY: &str = "verb_history";
+pub(crate) const GET_POLICY: &str = "get_policy";
+pub(crate) const HOST_FEATURES: &str = "host_features";
+pub(crate) const LIST_REGISTRATIONS: &str = "list_registrations";
+pub(crate) const GET_OPERATION: &str = "get_operation";
+pub(crate) const ROLLBACK_VERB: &str = "rollback_verb";
+pub(crate) const SET_VERB_POLICY: &str = "set_verb_policy";
+pub(crate) const SET_VERB_PROPS: &str = "set_verb_props";
+pub(crate) const CREATE_SCHEDULE: &str = "create_schedule";
+pub(crate) const CREATE_SUBSCRIPTION: &str = "create_subscription";
+pub(crate) const DELETE_REGISTRATION: &str = "delete_registration";
+pub(crate) const PUT_BLOB: &str = "put_blob";
+pub(crate) const GET_BLOB: &str = "get_blob";
+
+/// Every tool name this module owns, so `tools::RESERVED_NAMES` (which keeps a
+/// discovered verb from shadowing a built-in) and `bridge::call_tool`'s reserved-name
+/// dispatch both read ONE list.
+pub(crate) const ALL: [&str; 14] = [
+    GET_VERB,
+    VERB_HISTORY,
+    GET_POLICY,
+    HOST_FEATURES,
+    LIST_REGISTRATIONS,
+    GET_OPERATION,
+    ROLLBACK_VERB,
+    SET_VERB_POLICY,
+    SET_VERB_PROPS,
+    CREATE_SCHEDULE,
+    CREATE_SUBSCRIPTION,
+    DELETE_REGISTRATION,
+    PUT_BLOB,
+    GET_BLOB,
+];
+
+/// `deploy_verb` arguments that need `VERBSMITH_ALLOW_VERB_ADMIN`.
+pub(crate) const VERB_ADMIN_DEPLOY_ARGS: [&str; 3] = ["runs_as", "invoker", "exec"];
+
+pub(crate) fn is_admin_tool(name: &str) -> bool {
+    ALL.contains(&name)
+}
+
+/// The call-time refusal for a gated tool: `Some(reason)` when `gates` do not open
+/// `name`. The listing in `tools/list` uses the same predicate through
+/// `tools::build_catalog_with_gates`, but a client can name a tool it never saw listed
+/// (a cached list, a guess), so `bridge::call_tool` asks this again.
+pub(crate) fn refusal(name: &str, gates: &Gates) -> Option<String> {
+    let (open, needs) = match name {
+        ROLLBACK_VERB => (gates.allow_deploy, "VERBSMITH_ALLOW_DEPLOY"),
+        SET_VERB_POLICY | SET_VERB_PROPS => (gates.allow_verb_admin, "VERBSMITH_ALLOW_VERB_ADMIN"),
+        CREATE_SCHEDULE | CREATE_SUBSCRIPTION | DELETE_REGISTRATION => {
+            (gates.allow_registrations, "VERBSMITH_ALLOW_REGISTRATIONS")
+        }
+        PUT_BLOB => {
+            if !gates.allow_data_writes {
+                return Some(format!(
+                    "'{name}' is disabled: VERBSMITH_ALLOW_DATA_WRITES=false"
+                ));
+            }
+            (gates.file_root, "VERBSMITH_FILE_ROOT")
+        }
+        GET_BLOB => (gates.file_root, "VERBSMITH_FILE_ROOT"),
+        _ => return None,
+    };
+    (!open).then(|| format!("'{name}' is disabled: {needs} is not set"))
+}
+
+/// The call-time refusal for `deploy_verb`'s admin-only arguments: naming one without
+/// `VERBSMITH_ALLOW_VERB_ADMIN` is `invalid_params`, whatever `tools/list` showed.
+pub(crate) fn check_deploy_args(
+    arguments: Option<&JsonObject>,
+    gates: &Gates,
+) -> Result<(), McpError> {
+    let Some(arguments) = arguments else {
+        return Ok(());
+    };
+    for key in VERB_ADMIN_DEPLOY_ARGS {
+        if arguments.contains_key(key) && !gates.allow_verb_admin {
+            return Err(McpError::invalid_params(
+                format!(
+                    "deploy_verb argument '{key}' is disabled: VERBSMITH_ALLOW_VERB_ADMIN is not set"
+                ),
+                None,
+            ));
+        }
+    }
+    // The schema declares these (D22) but the deploy body that sends them is the next
+    // task's (D23). Refuse rather than accept and silently deploy without them.
+    for key in VERB_ADMIN_DEPLOY_ARGS.iter().chain(["description"].iter()) {
+        if arguments.contains_key(*key) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "deploy_verb argument '{key}' is declared but not implemented in this build yet"
+                ),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Which gated tools the catalog lists. `any_host` answers "does at least one host
+/// advertise this feature token" (the registration tools need the host's own feature as
+/// well as the flag).
+pub(crate) fn tools_for(
+    gates: &Gates,
+    docs: &[&DiscoveryDoc],
+    multi_host: bool,
+    host_names: &[&str],
+) -> Vec<Tool> {
+    let any_host = |token: &str| docs.iter().any(|d| d.service.has_feature(token));
+    let mut out = vec![
+        read_tool(
+            GET_VERB,
+            "Reads a verb's descriptor (GET <object>:<verb>/meta) and, with `source: true`, its source.",
+            props(&[
+                ("object", string("The object part of the route.")),
+                ("verb", string("The verb name.")),
+                ("source", boolean("Also return the verb's source text.")),
+            ]),
+            &["object", "verb"],
+            multi_host,
+            host_names,
+        ),
+        read_tool(
+            VERB_HISTORY,
+            "Lists a verb's deploy history, newest first (GET <object>:<verb>/history).",
+            props(&[
+                ("object", string("The object part of the route.")),
+                ("verb", string("The verb name.")),
+            ]),
+            &["object", "verb"],
+            multi_host,
+            host_names,
+        ),
+        read_tool(
+            GET_POLICY,
+            "Reads an object's access policy (GET /v1/<path>?meta=policy).",
+            props(&[
+                ("path", string("The object's path.")),
+                ("raw", boolean("Return the stored policy rather than the effective one.")),
+            ]),
+            &["path"],
+            multi_host,
+            host_names,
+        ),
+        read_tool(
+            HOST_FEATURES,
+            "Returns the host's advertised optional features and service configuration, from a fresh discovery fetch: `{features, serviceConfig}`.",
+            props(&[]),
+            &[],
+            multi_host,
+            host_names,
+        ),
+        read_tool(
+            LIST_REGISTRATIONS,
+            "Lists the host's schedules and event subscriptions. Declared; its body arrives with the registrations task.",
+            props(&[]),
+            &[],
+            multi_host,
+            host_names,
+        ),
+        read_tool(
+            GET_OPERATION,
+            "Reads an async operation's status. Declared; its body arrives with the registrations task.",
+            props(&[("id", string("The operation id."))]),
+            &["id"],
+            multi_host,
+            host_names,
+        ),
+    ];
+
+    if gates.allow_deploy {
+        out.push(write_tool(
+            ROLLBACK_VERB,
+            "Restores a prior version of a verb from its history (POST <object>:<verb>/rollback).",
+            props(&[
+                ("object", string("The object part of the route.")),
+                ("verb", string("The verb name.")),
+                ("sha256", string("The history entry's hash to restore.")),
+                ("if_match", string("An ETag; sent as If-Match. Needs the host's `conditional-requests` feature.")),
+            ]),
+            &["object", "verb", "sha256"],
+            multi_host,
+            host_names,
+        ));
+    }
+    if gates.allow_verb_admin {
+        out.push(write_tool(
+            SET_VERB_POLICY,
+            "Sets a verb's execute/write policy (PUT <object>:<verb>/policy). An action you leave out keeps its current value.",
+            props(&[
+                ("object", string("The object part of the route.")),
+                ("verb", string("The verb name.")),
+                ("policy", json!({"type": "object", "description": "The policy to set."})),
+                ("if_match", string("An ETag; sent as If-Match. Needs the host's `conditional-requests` feature.")),
+            ]),
+            &["object", "verb", "policy"],
+            multi_host,
+            host_names,
+        ));
+        out.push(write_tool(
+            SET_VERB_PROPS,
+            "Sets a verb's data properties (PUT <object>:<verb>/props).",
+            props(&[
+                ("object", string("The object part of the route.")),
+                ("verb", string("The verb name.")),
+                (
+                    "dataProperties",
+                    json!({"type": "object", "description": "The data properties to set."}),
+                ),
+            ]),
+            &["object", "verb", "dataProperties"],
+            multi_host,
+            host_names,
+        ));
+    }
+    if gates.allow_registrations {
+        if any_host("schedules") {
+            out.push(write_tool(
+                CREATE_SCHEDULE,
+                "Creates a schedule. Declared; its body arrives with the registrations task.",
+                props(&[]),
+                &[],
+                multi_host,
+                host_names,
+            ));
+        }
+        if any_host("event-subscriptions") {
+            out.push(write_tool(
+                CREATE_SUBSCRIPTION,
+                "Creates an event subscription. Declared; its body arrives with the registrations task.",
+                props(&[]),
+                &[],
+                multi_host,
+                host_names,
+            ));
+        }
+        if any_host("schedules") || any_host("event-subscriptions") {
+            out.push(write_tool(
+                DELETE_REGISTRATION,
+                "Deletes a schedule or subscription. Declared; its body arrives with the registrations task.",
+                props(&[("id", string("The registration id."))]),
+                &["id"],
+                multi_host,
+                host_names,
+            ));
+        }
+    }
+    if gates.file_root {
+        if gates.allow_data_writes {
+            out.push(write_tool(
+                PUT_BLOB,
+                "Uploads a file under VERBSMITH_FILE_ROOT as an object's binary value. Declared; its body arrives with the blobs task.",
+                props(&[
+                    ("path", string("The object's path.")),
+                    ("file", string("A file path under VERBSMITH_FILE_ROOT.")),
+                    ("content_type", string("The media type to store.")),
+                ]),
+                &["path", "file", "content_type"],
+                multi_host,
+                host_names,
+            ));
+        }
+        out.push(write_tool(
+            GET_BLOB,
+            "Downloads an object's binary value to a file under VERBSMITH_FILE_ROOT. Declared; its body arrives with the blobs task.",
+            props(&[
+                ("path", string("The object's path.")),
+                ("file", string("A file path under VERBSMITH_FILE_ROOT.")),
+                ("overwrite", boolean("Replace an existing file.")),
+            ]),
+            &["path", "file"],
+            multi_host,
+            host_names,
+        ));
+    }
+    out
+}
+
+/// The error a declared-but-unbuilt tool answers a call with.
+pub(crate) fn not_implemented(name: &str) -> CallToolResult {
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "not implemented",
+        "detail": format!("'{name}' is declared but not implemented in this build yet"),
+    }));
+    result.content = vec![ContentBlock::text(format!(
+        "'{name}' is declared but not implemented in this build yet"
+    ))];
+    result
+}
+
+/// `host_features`'s body: `{features, serviceConfig}` from a discovery fetch.
+pub(crate) fn host_features_result(doc: &DiscoveryDoc) -> CallToolResult {
+    let service_config = serde_json::to_value(&doc.service).unwrap_or(Value::Null);
+    crate::tools::json_success_result(json!({
+        "features": doc.service.features,
+        "serviceConfig": service_config,
+    }))
+}
+
+type Props = serde_json::Map<String, Value>;
+
+fn props(entries: &[(&str, Value)]) -> Props {
+    entries
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect()
+}
+
+fn string(description: &str) -> Value {
+    json!({"type": "string", "description": description})
+}
+
+fn boolean(description: &str) -> Value {
+    json!({"type": "boolean", "description": description})
+}
+
+fn tool(
+    name: &'static str,
+    description: &str,
+    mut properties: Props,
+    required: &[&str],
+    multi_host: bool,
+    host_names: &[&str],
+    annotations: ToolAnnotations,
+) -> Tool {
+    if multi_host {
+        crate::tools::insert_host_property(&mut properties, host_names);
+    }
+    let schema: Arc<JsonObject> = crate::tools::exact_schema(properties, required);
+    Tool::new(name, description.to_string(), schema).annotate(annotations)
+}
+
+fn read_tool(
+    name: &'static str,
+    description: &str,
+    properties: Props,
+    required: &[&str],
+    multi_host: bool,
+    host_names: &[&str],
+) -> Tool {
+    tool(
+        name,
+        description,
+        properties,
+        required,
+        multi_host,
+        host_names,
+        ToolAnnotations::new().read_only(true).idempotent(true),
+    )
+}
+
+fn write_tool(
+    name: &'static str,
+    description: &str,
+    properties: Props,
+    required: &[&str],
+    multi_host: bool,
+    host_names: &[&str],
+) -> Tool {
+    tool(
+        name,
+        description,
+        properties,
+        required,
+        multi_host,
+        host_names,
+        ToolAnnotations::new().open_world(false),
+    )
+}

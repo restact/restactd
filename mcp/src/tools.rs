@@ -138,6 +138,17 @@ const RESERVED_NAMES: [&str; 7] = [
     INVOKE_VERB_TOOL_NAME,
 ];
 
+/// The one `if_match` property every write tool carries (M9, D22).
+fn if_match_property() -> Value {
+    json!({
+        "type": "string",
+        "description": "An ETag, sent as If-Match: the write is refused with 412 unless the \
+            resource still has this ETag. Needs the host's `conditional-requests` feature; \
+            a host that does not advertise it gets a tool error, never a silently \
+            unconditional write."
+    })
+}
+
 /// The reserved argument name a wildcard-templated route's own dynamic tool uses to
 /// carry the concrete object path a call binds to (restact#78). A single full-path
 /// string, not one property per `{param}` segment: a template can repeat a param name
@@ -431,12 +442,33 @@ pub struct HostDiscovery<'a> {
 /// from before deploy was disabled. `allow_data_writes` (M7) is the analogous layer-one
 /// gate for `put_object`/`delete_object` — `list_objects`/`get_object` are unconditional,
 /// since they're reads (see the data-plane built-ins section below).
+#[cfg(test)]
 pub fn build_catalog(
     docs: &[HostDiscovery],
     multi_host: bool,
     allow_deploy: bool,
     allow_data_writes: bool,
 ) -> Catalog {
+    build_catalog_with_gates(
+        docs,
+        multi_host,
+        &Gates {
+            allow_deploy,
+            allow_data_writes,
+            ..Gates::default()
+        },
+    )
+}
+
+/// `build_catalog` under the full M9 flag matrix (DESIGN.md D22): layer one of every
+/// gate. `gates.allow_deploy`/`allow_data_writes` keep their M2/M7 meaning; the rest
+/// are the opt-in flags.
+pub fn build_catalog_with_gates(
+    docs: &[HostDiscovery],
+    multi_host: bool,
+    gates: &Gates,
+) -> Catalog {
+    let (allow_deploy, allow_data_writes) = (gates.allow_deploy, gates.allow_data_writes);
     // One flattened, sortable entry per discovered route across every host — a named
     // struct rather than a positional tuple (clippy::type_complexity's floor for "too
     // many fields to keep straight positionally" is lower than this, and a 6-tuple
@@ -468,8 +500,11 @@ pub fn build_catalog(
     }
     entries.sort_by(|a, b| a.route.cmp(b.route));
 
-    let mut used_names: std::collections::HashSet<String> =
-        RESERVED_NAMES.iter().map(|s| s.to_string()).collect();
+    let mut used_names: std::collections::HashSet<String> = RESERVED_NAMES
+        .iter()
+        .chain(crate::admin_tools::ALL.iter())
+        .map(|s| s.to_string())
+        .collect();
     let mut tools = Vec::with_capacity(entries.len());
     let mut by_name = HashMap::with_capacity(entries.len());
 
@@ -536,7 +571,11 @@ pub fn build_catalog(
     // discovered-verb-shaped `CatalogEntry` (host/route/kind) doesn't apply to a built-in
     // that decides its own host call per-request.
     if allow_deploy {
-        tools.push(deploy_verb_tool(multi_host, &host_names));
+        tools.push(deploy_verb_tool(
+            multi_host,
+            &host_names,
+            gates.allow_verb_admin,
+        ));
         tools.push(delete_verb_tool(multi_host, &host_names));
     }
 
@@ -561,12 +600,20 @@ pub fn build_catalog(
         tools.push(delete_object_tool(multi_host, &host_names));
     }
 
+    // M9: the read tools and whichever opt-in tools their flags open.
+    let doc_refs: Vec<&DiscoveryDoc> = docs.iter().map(|hd| hd.doc).collect();
+    tools.extend(crate::admin_tools::tools_for(
+        gates,
+        &doc_refs,
+        multi_host,
+        &host_names,
+    ));
+
     Catalog { tools, by_name }
 }
 
-/// M9 STUB (test-engineer): every layer-one gate the catalog honors. `file_root` is
-/// "`VERBSMITH_FILE_ROOT` is set".
-#[allow(dead_code)] // M9 stub: remove when wired
+/// Every layer-one gate the catalog honors (DESIGN.md D22). `file_root` is
+/// "`VERBSMITH_FILE_ROOT` is set"; the path itself never reaches the catalog.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Gates {
     pub allow_deploy: bool,
@@ -576,32 +623,63 @@ pub struct Gates {
     pub file_root: bool,
 }
 
-/// M9 STUB: the catalog under the full flag matrix (DESIGN.md D22).
-#[allow(dead_code)]
-pub fn build_catalog_with_gates(
-    _docs: &[HostDiscovery],
-    _multi_host: bool,
-    _gates: &Gates,
-) -> Catalog {
-    todo!("M9: flag matrix")
+/// `Err(message naming the feature)` when `filter`/`read_mask` is given but the host
+/// does not advertise `object-query` — refused, never silently dropped.
+pub fn check_list_options(
+    filter: Option<&str>,
+    read_mask: Option<&str>,
+    features: &[String],
+) -> Result<(), String> {
+    if (filter.is_some() || read_mask.is_some()) && !features.iter().any(|f| f == "object-query") {
+        return Err(
+            "'filter' and 'read_mask' need the host's `object-query` feature, which this \
+             host does not advertise; the listing was not sent"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
-/// M9 STUB: `Err(message naming the feature)` when `filter`/`read_mask` is given
-/// but `object-query` is not in `features`.
-#[allow(dead_code)]
-pub fn check_list_options(
-    _filter: Option<&str>,
-    _read_mask: Option<&str>,
-    _features: &[String],
-) -> Result<(), String> {
-    todo!("M9: refuse filter/read_mask without object-query")
+/// The tool error for a request option the host does not advertise the feature for.
+pub(crate) fn option_refusal(message: &str) -> CallToolResult {
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "feature not advertised",
+        "detail": message,
+    }));
+    result.content = vec![ContentBlock::text(message.to_string())];
+    result
+}
+
+/// A host call that failed before an HTTP answer. A deadline overrun
+/// (`VERBSMITH_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
+/// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
+/// protocol-level `host call failed`.
+pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
+    if err.downcast_ref::<crate::host::RequestTimedOut>().is_some() {
+        let detail = err.to_string();
+        let mut result = CallToolResult::structured_error(json!({
+            "title": "request timed out",
+            "detail": detail,
+        }));
+        result.content = vec![ContentBlock::text(format!(
+            "Host request timed out: {detail}"
+        ))];
+        return Ok(result);
+    }
+    Err(McpError::internal_error(
+        format!("host call failed: {err}"),
+        None,
+    ))
 }
 
 /// Assemble a bridge-owned tool's exact-shape input schema: `properties` plus
 /// `required`, with `additionalProperties: false` — shared by `deploy_verb_tool`/
 /// `delete_verb_tool` below, unlike a discovered verb's maximally permissive
 /// `permissive_schema`, since we know these two tools' shapes precisely.
-fn exact_schema(properties: serde_json::Map<String, Value>, required: &[&str]) -> Arc<JsonObject> {
+pub(crate) fn exact_schema(
+    properties: serde_json::Map<String, Value>,
+    required: &[&str],
+) -> Arc<JsonObject> {
     let mut schema = serde_json::Map::new();
     schema.insert("type".to_string(), Value::String("object".to_string()));
     schema.insert("properties".to_string(), Value::Object(properties));
@@ -615,7 +693,10 @@ fn exact_schema(properties: serde_json::Map<String, Value>, required: &[&str]) -
 /// names, defaulting to the first one in `VERBSMITH_HOSTS` declaration order. Never
 /// added in single-host mode — that keeps the M2 schema shape byte-identical there
 /// (no client that only ever ran against one host should see a new property appear).
-fn insert_host_property(properties: &mut serde_json::Map<String, Value>, host_names: &[&str]) {
+pub(crate) fn insert_host_property(
+    properties: &mut serde_json::Map<String, Value>,
+    host_names: &[&str],
+) {
     let default_host = host_names.first().copied().unwrap_or_default();
     properties.insert(
         "host".to_string(),
@@ -645,7 +726,7 @@ fn forge_tool_annotations() -> ToolAnnotations {
 /// `exact_schema`'s doc comment for why this isn't the permissive schema every
 /// discovered verb gets. `multi_host`/`host_names` control the optional `host`
 /// property (see `insert_host_property`); `host_names` is otherwise unused.
-fn deploy_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: bool) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "object".to_string(),
@@ -702,6 +783,42 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "The media type this verb's output is produced as, e.g. \"text/plain\". Omit to use the host's default."
         }),
     );
+    properties.insert(
+        "description".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "A one-line description recorded on the verb."
+        }),
+    );
+    properties.insert("if_match".to_string(), if_match_property());
+    // D22: the arguments that change who a verb runs as or who may run it exist ONLY
+    // under VERBSMITH_ALLOW_VERB_ADMIN, absent from the schema otherwise (and refused at
+    // call time, `admin_tools::check_deploy_args`).
+    if allow_verb_admin {
+        properties.insert(
+            "runs_as".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["owner"],
+                "description": "Run the verb as its owner instead of the caller."
+            }),
+        );
+        properties.insert(
+            "invoker".to_string(),
+            serde_json::json!({
+                "type": "boolean",
+                "description": "Let the verb see the invoking principal."
+            }),
+        );
+        properties.insert(
+            "exec".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["public", "owner"],
+                "description": "Who may execute the verb."
+            }),
+        );
+    }
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -747,6 +864,7 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "The verb name to delete, e.g. \"shout\" in \"demo:shout\"."
         }),
     );
+    properties.insert("if_match".to_string(), if_match_property());
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -793,6 +911,14 @@ fn invoke_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "The verb's JSON input object — sent as the request body, \
                 exactly what calling the verb's own tool with these arguments would \
                 send. Omit for no input."
+        }),
+    );
+    properties.insert(
+        "idempotency_key".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Sent as Idempotency-Key on an action (POST) invocation, so a \
+                retried call is applied once on a host that honors it. Ignored for a function."
         }),
     );
     if multi_host {
@@ -858,6 +984,23 @@ fn list_objects_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         serde_json::json!({
             "type": "string",
             "description": "An opaque continuation token from a previous call's nextPageToken, to fetch the next page."
+        }),
+    );
+    properties.insert(
+        "filter".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "A server-side filter expression over object fields, e.g. \
+                \"kind=book\". Needs the host's `object-query` feature; refused with a tool \
+                error where it is not advertised."
+        }),
+    );
+    properties.insert(
+        "read_mask".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "A comma-separated list of fields to project into each listed \
+                object. Needs the host's `object-query` feature."
         }),
     );
     if multi_host {
@@ -926,6 +1069,7 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "String-valued properties to write."
         }),
     );
+    properties.insert("if_match".to_string(), if_match_property());
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -958,6 +1102,7 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /v1 prefix)."
         }),
     );
+    properties.insert("if_match".to_string(), if_match_property());
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -992,6 +1137,9 @@ pub struct ListObjectsArgs {
     pub page_size: Option<u32>,
     #[serde(rename = "pageToken")]
     pub page_token: Option<String>,
+    // M9: the host's `filter=` / `read_mask=` (`object-query` feature).
+    pub filter: Option<String>,
+    pub read_mask: Option<String>,
 }
 
 /// `get_object`'s/`delete_object`'s shared shape — just the object path.
@@ -1063,8 +1211,11 @@ pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVer
 /// `delete_object_success_result` below), so their own success result instead names
 /// the object path that was written/deleted.
 pub(crate) fn json_success_result(body: Value) -> CallToolResult {
-    let pretty = serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string());
-    let mut result = CallToolResult::success(vec![ContentBlock::text(pretty)]);
+    // M9 (D22): exactly ONE text block holding the minified body, plus
+    // `structuredContent` — MCP's backwards-compatibility SHOULD for a tool with
+    // structured output, and no pretty-printed or summary copy of the same bytes (an
+    // agent paid for every duplicate).
+    let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
     result.structured_content = Some(body);
     result
 }
@@ -1079,10 +1230,18 @@ pub async fn list_objects_impl(
     host: &HostCall<'_>,
     args: ListObjectsArgs,
 ) -> Result<CallToolResult, McpError> {
-    let invocation = host
-        .list_objects(args.page_size, args.page_token.as_deref())
+    let invocation = match host
+        .list_objects_query(
+            args.page_size,
+            args.page_token.as_deref(),
+            args.filter.as_deref(),
+            args.read_mask.as_deref(),
+        )
         .await
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    {
+        Ok(invocation) => invocation,
+        Err(err) => return host_failure(err),
+    };
     match invocation {
         Invocation::Ok { mut body, .. } => {
             if let Some(prefix) = args.prefix.as_deref() {
@@ -1122,10 +1281,10 @@ pub async fn get_object_impl(
     host: &HostCall<'_>,
     args: ObjectPathArgs,
 ) -> Result<CallToolResult, McpError> {
-    let invocation = host
-        .read_object(&args.path)
-        .await
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    let invocation = match host.read_object(&args.path).await {
+        Ok(invocation) => invocation,
+        Err(err) => return host_failure(err),
+    };
     match invocation {
         Invocation::Ok { body, .. } => Ok(json_success_result(body)),
         Invocation::Problem(problem) => Ok(problem.into_tool_error()),
@@ -1139,10 +1298,10 @@ pub async fn put_object_impl(
     host: &HostCall<'_>,
     args: PutObjectArgs,
 ) -> Result<CallToolResult, McpError> {
-    let invocation = host
-        .put_object(&args.path, &args.value)
-        .await
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    let invocation = match host.put_object(&args.path, &args.value).await {
+        Ok(invocation) => invocation,
+        Err(err) => return host_failure(err),
+    };
     match invocation {
         Invocation::Ok { .. } => Ok(put_object_success_result(&args.path)),
         Invocation::Problem(problem) => Ok(problem.into_tool_error()),
@@ -1163,10 +1322,10 @@ pub async fn delete_object_impl(
     host: &HostCall<'_>,
     args: ObjectPathArgs,
 ) -> Result<CallToolResult, McpError> {
-    let invocation = host
-        .delete_object(&args.path)
-        .await
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    let invocation = match host.delete_object(&args.path).await {
+        Ok(invocation) => invocation,
+        Err(err) => return host_failure(err),
+    };
     match invocation {
         Invocation::Ok { .. } => Ok(delete_object_success_result(&args.path)),
         Invocation::Problem(problem) => Ok(problem.into_tool_error()),
@@ -2405,6 +2564,7 @@ mod tests {
                 prefix: None,
                 page_size: Some(5),
                 page_token: Some("tok".to_string()),
+                ..Default::default()
             },
         )
         .await
@@ -2434,6 +2594,7 @@ mod tests {
                 prefix: Some("library/book".to_string()),
                 page_size: None,
                 page_token: None,
+                ..Default::default()
             },
         )
         .await
