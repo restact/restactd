@@ -668,6 +668,17 @@ pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpErro
         ))];
         return Ok(result);
     }
+    // A route the safe builder refused is the caller's input, not a server fault: a tool
+    // error the model can read.
+    if let Some(refusal) = err.downcast_ref::<crate::route::UnsafeRoute>() {
+        let detail = refusal.to_string();
+        let mut result = CallToolResult::structured_error(json!({
+            "title": "route not addressable",
+            "detail": detail,
+        }));
+        result.content = vec![ContentBlock::text(detail)];
+        return Ok(result);
+    }
     Err(McpError::internal_error(
         format!("host call failed: {err}"),
         None,

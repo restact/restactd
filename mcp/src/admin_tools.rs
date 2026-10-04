@@ -245,6 +245,8 @@ pub(crate) fn tools_for(
                     json!({
                         "type": "object",
                         "description": "The actions to set; each is a matcher string or an array of matcher strings (e.g. \"public\", \"owner\", \"sub:alice\"). Name only what should change.",
+                        "additionalProperties": false,
+                        "minProperties": 1,
                         "properties": {
                             "read": policy_action("Who may read the verb's descriptor, source and history."),
                             "execute": policy_action("Who may invoke the verb."),

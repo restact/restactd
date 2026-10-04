@@ -544,6 +544,19 @@ run_verb_admin_round() {
   else
     bad "a second partial policy write clobbered another action. before=$PBEFORE after=$PAFTER: $BODY"
   fi
+
+  # --- a key the host would silently ignore is refused, never reported as success ---
+  PBEFORE=$(npolicy_of demo:adm)
+  local BADKEY
+  for BADKEY in exec executes Execute 'execute '; do
+    call set_verb_policy "$(jq -nc --arg k "$BADKEY" '{object:"demo",verb:"adm",policy:{($k):["owner"]}}')"
+    PAFTER=$(npolicy_of demo:adm)
+    if ! tool_ok && [ "$PAFTER" = "$PBEFORE" ]; then
+      ok "set_verb_policy with the key '$BADKEY' is refused and the policy is unchanged"
+    else
+      bad "set_verb_policy '$BADKEY' must be refused, not a false success: $BODY"
+    fi
+  done
   call set_verb_policy '{"object":"demo","verb":"adm","policy":"owner"}'
   if refused_call && printf '%s' "$BODY" | jq -e '.error.code == -32602' >/dev/null 2>&1; then
     ok "set_verb_policy with a non-object policy is invalid_params"

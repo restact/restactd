@@ -5466,4 +5466,172 @@ mod m9_verb_admin_tests {
         .unwrap();
         assert_ne!(ok.is_error, Some(true), "{}", text(&ok));
     }
+    // =====================================================================================
+    // Fix round 1 (review B1, M1, M2, M4)
+    // =====================================================================================
+
+    /// B1: the host reads exactly `read`, `execute`, `write` (and `owner`) and silently ignores
+    /// every other key, so a forwarded typo would report success while nothing changed. Every
+    /// key outside the closed set is refused, nothing is sent, and `exec` gets a hint.
+    #[tokio::test]
+    async fn set_verb_policy_refuses_any_key_but_read_execute_write_and_an_empty_policy() {
+        let cases = [
+            json!({"exec": "owner"}),
+            json!({"executes": ["owner"]}),
+            json!({"Execute": "owner"}),
+            json!({"execute ": "owner"}),
+            json!({" owner": "sub:mallory"}),
+            json!({"delete": ["owner"]}),
+            json!({"manage": ["owner"]}),
+            json!({"execute": ["owner"], "exec": "owner"}),
+            json!({}),
+        ];
+        for bad in cases {
+            let (host, world) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, true, true);
+            let before = world.lock().unwrap().verbs[ROUTE].policy.clone();
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::SET_VERB_POLICY,
+                args(json!({"object": "demo", "verb": "shout", "policy": bad})),
+                None,
+            ))
+            .await;
+            assert!(refused(&result), "{bad}: {result:?}");
+            let message = match &result {
+                Ok(r) => text(r),
+                Err(e) => e.message.to_string(),
+            };
+            assert!(
+                message.contains("read")
+                    && message.contains("execute")
+                    && message.contains("write"),
+                "{bad}: name the three keys: {message}"
+            );
+            assert!(non_discovery(&host).is_empty(), "{bad}: {:?}", sent(&host));
+            assert_eq!(world.lock().unwrap().verbs[ROUTE].policy, before, "{bad}");
+        }
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, true);
+        let err = bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(json!({"object": "demo", "verb": "shout", "policy": {"exec": "owner"}})),
+            None,
+        ))
+        .await;
+        let message = match &err {
+            Ok(r) => text(r),
+            Err(e) => e.message.to_string(),
+        };
+        assert!(
+            message.contains("did you mean 'execute'"),
+            "exec hint: {message}"
+        );
+        // all three real keys together are fine
+        let ok = bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(json!({"object": "demo", "verb": "shout",
+                        "policy": {"read": "public", "execute": ["owner"], "write": ["owner"]}})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(ok.is_error, Some(true), "{}", text(&ok));
+    }
+
+    /// M1: the URL layer trims leading and trailing whitespace from the whole URL, so a path
+    /// ending in a space reached the object without it. Refused on every object tool.
+    #[tokio::test]
+    async fn object_tools_refuse_a_path_with_leading_or_trailing_whitespace() {
+        for path in ["ws/a ", " ws/a", "ws/a\t", "ws/a  "] {
+            for tool in [
+                tools::GET_OBJECT_TOOL_NAME,
+                tools::PUT_OBJECT_TOOL_NAME,
+                tools::DELETE_OBJECT_TOOL_NAME,
+            ] {
+                let host = permissive_host(&[]).await;
+                let srv = server(&host.url, true, true);
+                let a = if tool == tools::PUT_OBJECT_TOOL_NAME {
+                    json!({"path": path, "value": {"k": "v"}})
+                } else {
+                    json!({"path": path})
+                };
+                let result = bounded(srv.call_builtin_data_tool_impl(tool, args(a), None)).await;
+                assert!(refused(&result), "{tool} {path:?}: {result:?}");
+                assert!(
+                    host.requests().is_empty(),
+                    "{tool} {path:?}: {:?}",
+                    sent(&host)
+                );
+            }
+        }
+        // an interior space is addressable and stays allowed
+        let host = permissive_host(&[]).await;
+        let srv = server(&host.url, true, true);
+        let r = bounded(srv.call_builtin_data_tool_impl(
+            tools::GET_OBJECT_TOOL_NAME,
+            args(json!({"path": "ws/a b"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    }
+
+    /// M2: a templated dynamic tool refuses a hostile `__path` and sends nothing.
+    #[tokio::test]
+    async fn templated_dynamic_tool_refuses_a_hostile_path_and_sends_nothing() {
+        for path in [
+            "things/..",
+            "things/%2e%2e",
+            "things/a%2Fb",
+            "things/a?x",
+            "things/a#x",
+            "things/a\\b",
+        ] {
+            let host = permissive_host(&[]).await;
+            let srv = server(&host.url, true, true);
+            let entry = CatalogEntry {
+                host: 0,
+                route: "things/{id}:inc".to_string(),
+                kind: VerbKind::Action,
+            };
+            let result =
+                bounded(srv.call_dynamic_verb_impl(&entry, args(json!({"__path": path})), None))
+                    .await;
+            assert!(refused(&result), "{path}: {result:?}");
+            assert!(host.requests().is_empty(), "{path}: {:?}", sent(&host));
+        }
+    }
+
+    /// M4: a discovered literal-unsafe route's dynamic tool is a TOOL error (the model can
+    /// read it), never a JSON-RPC internal error.
+    #[tokio::test]
+    async fn a_literal_unsafe_dynamic_route_is_a_tool_error_not_an_internal_error() {
+        for route in ["a%2Fb:pol", "demo/../demo:pol", "demo/./demo:pol"] {
+            let host = permissive_host(&[route]).await;
+            let srv = server(&host.url, true, true);
+            let entry = CatalogEntry {
+                host: 0,
+                route: route.to_string(),
+                kind: VerbKind::Function,
+            };
+            let result = bounded(srv.call_dynamic_verb_impl(&entry, None, None)).await;
+            match result {
+                Ok(r) => {
+                    assert_eq!(r.is_error, Some(true), "{route}");
+                    assert!(
+                        text(&r).contains("not addressable"),
+                        "{route}: {}",
+                        text(&r)
+                    );
+                }
+                Err(e) => panic!("{route}: must be a tool error, got {e:?}"),
+            }
+            assert!(
+                non_discovery(&host).is_empty(),
+                "{route}: {:?}",
+                sent(&host)
+            );
+        }
+    }
 }

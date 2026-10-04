@@ -303,4 +303,4 @@ is the same). Closed by a host change in the next PR, not by this bridge.
 **Related (M9 task 2): create is not create-only.** `POST /v1/modules` has no create-only
 precondition, so the bridge's check ("the route is absent from discovery") and its POST are not
 atomic: a verb created by another caller in between is replaced, policy reset included. The bridge
-cannot close this. PR B adds `If-None-Match: *` on `POST /v1/modules`, and the bridge will send it.
+cannot close this. PR B adds `If-None-Match: *` on `POST /v1/modules`, and the bridge will send it on a create when the host advertises the token.

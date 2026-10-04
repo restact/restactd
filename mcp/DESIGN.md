@@ -1478,7 +1478,8 @@ create path, whose `POST /v1/modules` replaces the verb with its policy reset to
 create. `POST /v1/modules` has no create-only precondition, so a verb created by another caller in
 between is replaced (policy reset, declarations lost). No bridge-side fix exists. PR B adds
 `If-None-Match: *` on `POST /v1/modules` (a create-only precondition) and the bridge will send it
-on every create; the born-private upload path alone closes the exposure but not the overwrite.
+on a create when the host advertises the token (an unadvertised optional feature is never sent);
+the born-private upload path alone closes the exposure but not the overwrite.
 
 ### D24 — one safe route/URL builder, and the facet refusal
 
@@ -1489,7 +1490,12 @@ percent-encoded; `?` and `#` end the path). Live runs through the bridge overwro
 wrong verb. A verb name carrying `/`, `?` or `#` (`pol/policy`) addresses a facet, not a verb.
 
 **Rule: refuse, never encode.** The host's canonical form has none of these characters, so there
-is nothing legitimate to encode. `route.rs` is the one builder:
+is nothing a consumer needs to encode. (Corrected in fix round 1: the host does store and address
+verbs whose segments hold a space, `@`, `+`, `'`, `!`, `$`, `&`, non-ASCII or a literal `%`, each
+reachable by a per-segment percent-encoded URL. The refusal is a recorded NARROWING, kept because no
+consumer needs those characters and it is the smaller trusted surface; stackumi's own routes and the
+web UI's `ROUTE_RE` are inside the whitelist. Dot segments, and a verb containing `/`, `?` or `#`,
+must stay refused whatever is widened: no encoding reaches them.) `route.rs` is the one builder:
 
 - `check_route(route)`: the last `:` splits the verb (as the host does); each object segment is
   `[A-Za-z0-9._~{}-]` and never `.` or `..`; the verb is `[A-Za-z0-9_-]+`.
@@ -1511,7 +1517,7 @@ is nothing legitimate to encode. `route.rs` is the one builder:
 `:`, raw or percent-encoded (`%3A`, `%3F`, `%23`), naming the dedicated tools and `get_policy` for
 `?meta=policy`; and a path with `%`, `\`, a control character or a `.`/`..` segment. The host
 splits a `/v1/` path on its LAST `:` and everything after is a verb facet (a `:` in the object part
-is a 501), so no object id can contain one. The refusal covers the `prefix` although it is filtered
+is a 501), so no object with one is addressable over HTTP (a verb can still store one). The refusal covers the `prefix` although it is filtered
 bridge-side, so one rule holds on every path-shaped argument.
 
 **Admin tools.**
@@ -1545,6 +1551,18 @@ bridge-side, so one rule holds on every path-shaped argument.
   every schema.
 - `rollback_verb` and the other admin tools do not notify `tools/list_changed`: a rollback keeps
   the verb's route and kind.
+
+**`set_verb_policy` keys are closed (fix round 1).** The host reads exactly `read`, `execute`,
+`write` (and `owner`) and silently ignores any other key, answering 204, so a forwarded `exec`,
+`Execute` or `"execute "` would have reported success while the verb stayed as it was. The bridge
+refuses (`invalid_params`, nothing sent) any key but exactly those three, hints `execute` for
+`exec`, refuses an empty policy, and the schema carries `additionalProperties: false` and
+`minProperties: 1`. `owner` stays one case of the same refusal, with its no-transfer wording.
+
+**Data-plane last step.** The URL parser trims leading and trailing whitespace from the whole URL,
+so `ws/a ` reached `ws/a`. `data_path` refuses it and `host.rs` re-checks (`route::check_data_url`)
+on `read_object`, `put_object` and `delete_object`. A refused route at `verb_url` is a typed
+`UnsafeRoute` that `host_failure` turns into a tool error, never a JSON-RPC internal error.
 
 **Accepted narrowing.** The whitelist is stricter than the host for object segments: a segment
 with a character outside `[A-Za-z0-9._~{}-]` (a space, `@`, `+`, non-ASCII) is refused by the verb

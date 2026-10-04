@@ -236,6 +236,7 @@ impl HostClient {
         path_and_query: &str,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
+        crate::route::check_data_url(path_and_query)?;
         let url = format!("{}/v1/{path_and_query}", self.base_url);
         self.execute(self.client.get(&url), ctx).await
     }
@@ -293,6 +294,7 @@ impl HostClient {
         value: &Value,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
+        crate::route::check_data_url(path)?;
         let url = format!("{}/v1/{path}", self.base_url);
         let request = self.client.put(&url).json(value);
         self.execute(request, ctx).await
@@ -304,6 +306,7 @@ impl HostClient {
     /// built-in tool (M7) — see `put_object`'s doc comment for how this differs from
     /// `delete_code`, which removes a VERB's code, not an object's data.
     async fn delete_object(&self, path: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
+        crate::route::check_data_url(path)?;
         let url = format!("{}/v1/{path}", self.base_url);
         self.execute(self.client.delete(&url), ctx).await
     }
@@ -408,7 +411,8 @@ impl HostClient {
     /// wire with a route the safe builder refuses (DESIGN.md D24) even by skipping its own
     /// tool-level check. A refusal is an error, never an encoding.
     fn verb_url(&self, route: &str, facet: Option<&str>) -> anyhow::Result<String> {
-        crate::route::check_route(route).map_err(anyhow::Error::msg)?;
+        crate::route::check_route(route)
+            .map_err(|why| anyhow::Error::new(crate::route::UnsafeRoute(why)))?;
         Ok(match facet {
             Some(facet) => format!("{}/v1/{route}/{facet}", self.base_url),
             None => format!("{}/v1/{route}", self.base_url),
@@ -1680,5 +1684,43 @@ mod tests {
             idempotency_key: Some("k".to_string()),
         };
         assert!(idem.check_advertised(&[]).is_ok());
+    }
+    /// Review M2: `verb_url` is the last line of defence. A caller that skipped its own
+    /// check still cannot put an unsafe route on the wire, on any verb call.
+    #[tokio::test]
+    async fn every_verb_call_refuses_an_unsafe_route_before_sending_anything() {
+        let mock =
+            crate::host::mock::mock_router(|_| crate::host::mock::json_reply(200, &json!({})))
+                .await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let call = host.with_bearer(None);
+        for route in [
+            "a%2Fb:pol",
+            "demo/../demo:pol",
+            "demo/./demo:pol",
+            "a?b:pol",
+            "demo:pol/policy",
+        ] {
+            assert!(
+                call.put_code(route, "text/javascript", "x").await.is_err(),
+                "{route}"
+            );
+            assert!(call.delete_code(route).await.is_err(), "{route}");
+            assert!(call.verb_get(route, "meta").await.is_err(), "{route}");
+            assert!(call.verb_get_code(route, 100).await.is_err(), "{route}");
+            assert!(
+                call.verb_put(route, "policy", &json!({})).await.is_err(),
+                "{route}"
+            );
+            assert!(
+                call.verb_post(route, "rollback", &json!({})).await.is_err(),
+                "{route}"
+            );
+            assert!(
+                call.invoke(route, VerbKind::Function, None).await.is_err(),
+                "{route}"
+            );
+        }
+        assert!(mock.requests().is_empty(), "{:?}", mock.requests().len());
     }
 }

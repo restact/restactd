@@ -13,7 +13,9 @@ description: Read and write object data on a REST/ACT (restact) server — the n
 > the operator disabled them via `VERBSMITH_ALLOW_DATA_WRITES=0`), so reading
 > AND writing object data through `mcp__restact__*` needs no curl at all. The
 > HTTP workflow below is the fallback for Codex/Cursor, other MCP-less
-> environments, or a bridge with data writes disabled.
+> environments, or a bridge with data writes disabled. The object tools refuse
+> a path with `?`, `#` or `:` (a verb facet or `?meta=policy`); use
+> `get_policy` for an object's policy and `get_verb`/`invoke_verb` for verbs.
 
 > **Iron rule: discover first.** `GET <base>/.well-known/restact` — the data
 > plane needs feature `data-plane`; listing needs `object-listing`; `$policy`

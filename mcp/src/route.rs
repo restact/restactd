@@ -1,13 +1,18 @@
 //! The ONE safe route/URL builder (DESIGN.md D24).
 //!
 //! Every tool that puts an object path or a verb route into a URL goes through this module,
-//! and `host.rs` re-checks at the last step (`HostClient::verb_url`), so a path that skips a
-//! tool-level check still cannot reach the wire. Why: a route is text the model supplies, and
+//! and `host.rs` re-checks at the last step (`HostClient::verb_url` for verb routes,
+//! `check_data_url` for the data plane's whitespace trim), so a path that skips a tool-level
+//! check still cannot reach the wire. Why: a route is text the model supplies, and
 //! raw interpolation into `/v1/<route>/code` let a literal `a%2Fb`, `demo/../demo`, `a?b` or
 //! `a#b` address a DIFFERENT verb than the one named (the URL layer collapses dot segments,
 //! even percent-encoded ones, and `?`/`#` end the path): live runs overwrote and deleted the
-//! wrong verb. The rule is therefore a refusal, never an encoding: the host's canonical form
-//! has none of these characters, so there is nothing legitimate to encode.
+//! wrong verb. The rule is a refusal, never an encoding. The host does store and address verbs
+//! whose segments hold other characters (a space, `@`, `+`, non-ASCII, a literal `%`), each
+//! reachable through a per-segment percent-encoded URL, so this is a recorded NARROWING, not a
+//! claim about the host: no consumer needs those characters, a refusal is the smaller trusted
+//! surface, and widening is a change to `segment_ok` with a live test per character. Dot
+//! segments, and a verb holding `/`, `?` or `#`, must stay refused: no encoding reaches them.
 //!
 //! Two shapes:
 //! - a VERB route (`<object>:<verb>`), checked by [`check_route`] / [`verb_route`] /
@@ -112,6 +117,33 @@ pub(crate) fn invoke_route(route: &str) -> Result<String, McpError> {
     verb_route(object, verb)
 }
 
+/// A refused route, as a typed error so `tools::host_failure` can answer it with a tool
+/// error (the model can read it) instead of a JSON-RPC internal error.
+#[derive(Debug)]
+pub(crate) struct UnsafeRoute(pub String);
+
+impl std::fmt::Display for UnsafeRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsafeRoute {}
+
+/// The data plane's last-step check (`host.rs`): the URL parser trims leading and trailing
+/// whitespace from the whole URL, so an object path (the part before any `?`) that starts or
+/// ends with whitespace would address a different object than the one named.
+pub(crate) fn check_data_url(path_and_query: &str) -> Result<(), UnsafeRoute> {
+    let path = path_and_query.split('?').next().unwrap_or("");
+    if path.starts_with(char::is_whitespace) || path.ends_with(char::is_whitespace) {
+        return Err(UnsafeRoute(format!(
+            "the object path {path:?} starts or ends with whitespace, which the URL layer \
+             would trim to a different object; nothing was sent"
+        )));
+    }
+    Ok(())
+}
+
 /// The refusal for an object `path` (or `list_objects` `prefix`) the data plane must not
 /// carry. A `?`, `#` or `:` (raw or percent-encoded) begins a verb facet or a metadata
 /// channel, so the refusal names the tool that reaches it; `%`, `\`, control characters and
@@ -126,6 +158,16 @@ pub(crate) fn data_path(field: &str, path: &str) -> Result<(), McpError> {
                 "'{field}' ({path:?}) is not a plain object path: '?', '#' and ':' (even \
                  percent-encoded) begin a verb facet or a metadata channel, which the object \
                  tools never address. Use {DEDICATED_TOOLS}"
+            ),
+            None,
+        ));
+    }
+    if path.starts_with(char::is_whitespace) || path.ends_with(char::is_whitespace) {
+        return Err(McpError::invalid_params(
+            format!(
+                "'{field}' ({path:?}) starts or ends with whitespace, which the URL layer \
+                 trims, so it would address a different object than the one named; nothing \
+                 was sent"
             ),
             None,
         ));

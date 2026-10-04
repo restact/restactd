@@ -200,13 +200,39 @@ pub(crate) async fn call(
                     None,
                 ));
             };
-            if policy.keys().any(|k| k.eq_ignore_ascii_case("owner")) {
-                return Ok(tool_error(
-                    "owner is not settable",
-                    "set_verb_policy does not accept an 'owner' key: the bridge offers no \
-                     ownership transfer (the web UI has none either), so a verb's owner stays \
-                     whoever deployed it. Set only 'read', 'execute' and/or 'write'; nothing \
-                     was sent",
+            // The host reads exactly `read`, `execute`, `write` (and `owner`) and silently
+            // ignores every other key, so a forwarded typo would report success while the
+            // verb stayed as it was. The key set is closed, and an empty policy is refused.
+            if policy.is_empty() {
+                return Err(McpError::invalid_params(
+                    "'policy' is empty: name at least one of 'read', 'execute' or 'write'"
+                        .to_string(),
+                    None,
+                ));
+            }
+            for key in policy.keys() {
+                if matches!(key.as_str(), "read" | "execute" | "write") {
+                    continue;
+                }
+                let hint = match key.trim().to_ascii_lowercase().as_str() {
+                    "owner" => {
+                        "set_verb_policy does not set 'owner': the bridge offers no ownership \
+                         transfer (the web UI has none either), so a verb's owner stays whoever \
+                         deployed it"
+                            .to_string()
+                    }
+                    "exec" | "execute" | "executes" | "run" | "invoke" => {
+                        format!("'{key}' is not a policy key; did you mean 'execute'?")
+                    }
+                    _ => format!("'{key}' is not a policy key"),
+                };
+                return Err(McpError::invalid_params(
+                    format!(
+                        "{hint}. The host ignores any key but 'read', 'execute' and 'write' \
+                         (exact, lower case), so it would report success and change nothing; \
+                         nothing was sent"
+                    ),
+                    None,
                 ));
             }
             let route = match resolve_route(host, bearer, &args.object, &args.verb).await? {
