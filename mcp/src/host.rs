@@ -384,6 +384,25 @@ impl HostClient {
     }
 }
 
+/// M9 STUB (test-engineer): per-request header options. `if_match` -> `If-Match`,
+/// `idempotency_key` -> `Idempotency-Key`. Real emission is the implementer's job.
+#[allow(dead_code)] // M9 stub: remove when wired
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestOptions {
+    pub if_match: Option<String>,
+    pub idempotency_key: Option<String>,
+}
+
+impl RequestOptions {
+    /// M9 STUB: `Err(message)` naming the unadvertised feature when `if_match` is set
+    /// but `features` lacks `conditional-requests`; `Ok(())` otherwise (an
+    /// `idempotency_key` is never feature-gated).
+    #[allow(dead_code)]
+    pub fn check_advertised(&self, _features: &[String]) -> Result<(), String> {
+        todo!("M9: refuse an option whose feature is unadvertised")
+    }
+}
+
 /// A borrowed per-request view over a `HostClient` carrying a resolved bearer override
 /// (see `HostClient::with_bearer`). Exposes the same method surface as `HostClient`
 /// itself (so callers that only ever hold a `HostCall` — `bridge.rs`, `forge.rs` — read
@@ -392,6 +411,14 @@ impl HostClient {
 pub struct HostCall<'a> {
     host: &'a HostClient,
     bearer: Option<&'a str>,
+}
+
+impl<'a> HostCall<'a> {
+    /// M9 STUB: attach request options to every request this view sends.
+    #[allow(dead_code)]
+    pub fn with_options(self, _options: RequestOptions) -> HostCall<'a> {
+        todo!("M9: carry RequestOptions into execute()")
+    }
 }
 
 impl HostCall<'_> {
@@ -1223,5 +1250,79 @@ mod tests {
 
         let captured = handle.await.unwrap();
         assert_eq!(captured.header("authorization"), None);
+    }
+
+    // --- M9: request options (If-Match / Idempotency-Key) ------------------------------
+
+    #[tokio::test]
+    async fn if_match_option_is_sent_as_an_if_match_header_on_put_object() {
+        let (url, handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        host.with_bearer(None)
+            .with_options(RequestOptions {
+                if_match: Some("\"v1\"".to_string()),
+                idempotency_key: None,
+            })
+            .put_object("library/book/1", &json!({"title": "Dune"}))
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.header("if-match"), Some("\"v1\""));
+        assert_eq!(captured.header("idempotency-key"), None);
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_option_is_sent_as_an_idempotency_key_header_on_an_action() {
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
+        let host = HostClient::new(&url, None).unwrap();
+        host.with_bearer(None)
+            .with_options(RequestOptions {
+                if_match: None,
+                idempotency_key: Some("k-123".to_string()),
+            })
+            .invoke("docs:publish", VerbKind::Action, None)
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "POST");
+        assert_eq!(captured.header("idempotency-key"), Some("k-123"));
+        assert_eq!(captured.header("if-match"), None);
+    }
+
+    #[tokio::test]
+    async fn no_options_means_neither_header_is_sent() {
+        let (url, handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        host.with_bearer(None)
+            .with_options(RequestOptions::default())
+            .put_object("library/book/1", &json!({"title": "Dune"}))
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.header("if-match"), None);
+        assert_eq!(captured.header("idempotency-key"), None);
+    }
+
+    #[test]
+    fn if_match_without_conditional_requests_is_refused_naming_the_feature() {
+        let opts = RequestOptions {
+            if_match: Some("\"v1\"".to_string()),
+            idempotency_key: None,
+        };
+        let err = opts.check_advertised(&[]).unwrap_err();
+        assert!(err.contains("conditional-requests"), "{err}");
+        assert!(opts
+            .check_advertised(&["conditional-requests".to_string()])
+            .is_ok());
+    }
+
+    #[test]
+    fn options_that_need_no_feature_are_never_refused() {
+        assert!(RequestOptions::default().check_advertised(&[]).is_ok());
+        let idem = RequestOptions {
+            if_match: None,
+            idempotency_key: Some("k".to_string()),
+        };
+        assert!(idem.check_advertised(&[]).is_ok());
     }
 }

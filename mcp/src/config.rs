@@ -55,6 +55,13 @@ pub struct Config {
     // derived from `hosts.len() > 1`: a single `VERBSMITH_HOSTS` entry is deliberately
     // still "multi-host mode" per the M4 brief, even though there's only one host.
     pub multi_host: bool,
+    // M9 STUB (test-engineer): opt-in flags + request timeout. Real parsing is the
+    // implementer's job (default OFF when unset; `VERBSMITH_REQUEST_TIMEOUT_SECS`
+    // positive integer, garbage/0 a startup error). Always off/None until then.
+    pub allow_verb_admin: bool,
+    pub allow_registrations: bool,
+    pub file_root: Option<std::path::PathBuf>,
+    pub request_timeout_secs: Option<u64>,
 }
 
 /// Loopback means a parsed IP in 127.0.0.0/8 or `::1`. An IPv4-mapped IPv6 address
@@ -168,6 +175,10 @@ impl Config {
             page_size,
             listen,
             multi_host,
+            allow_verb_admin: false,
+            allow_registrations: false,
+            file_root: None,
+            request_timeout_secs: None,
         })
     }
 }
@@ -308,8 +319,7 @@ mod tests {
 
     #[test]
     fn allow_data_writes_false_disables() {
-        let config =
-            Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "false")])).unwrap();
+        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "false")])).unwrap();
         assert!(!config.allow_data_writes);
     }
 
@@ -327,15 +337,13 @@ mod tests {
 
     #[test]
     fn allow_data_writes_true_stays_true() {
-        let config =
-            Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "true")])).unwrap();
+        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "true")])).unwrap();
         assert!(config.allow_data_writes);
     }
 
     #[test]
     fn allow_data_writes_uppercase_true_stays_true() {
-        let config =
-            Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "TRUE")])).unwrap();
+        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_DATA_WRITES", "TRUE")])).unwrap();
         assert!(config.allow_data_writes);
     }
 
@@ -675,5 +683,102 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(config.hosts[0].openapi, None);
+    }
+
+    // --- M9: opt-in flags, file root, request timeout (DESIGN.md D22) ------------------
+    //
+    // Unlike `allow_deploy`/`allow_data_writes` (default ON), every M9 gate is OPT-IN:
+    // unset means closed. Only `1`/`true` (case-insensitive) open a boolean flag.
+
+    #[test]
+    fn m9_flags_are_closed_when_unset() {
+        let config = Config::from_vars(&vars(&[])).unwrap();
+        assert!(!config.allow_verb_admin);
+        assert!(!config.allow_registrations);
+        assert_eq!(config.file_root, None);
+        assert_eq!(config.request_timeout_secs, None);
+    }
+
+    #[test]
+    fn m9_flags_stay_closed_for_zero_false_and_empty() {
+        for raw in ["0", "false", "FALSE", ""] {
+            let config = Config::from_vars(&vars_owned(vec![
+                ("VERBSMITH_ALLOW_VERB_ADMIN".into(), raw.into()),
+                ("VERBSMITH_ALLOW_REGISTRATIONS".into(), raw.into()),
+            ]))
+            .unwrap();
+            assert!(
+                !config.allow_verb_admin,
+                "ALLOW_VERB_ADMIN={raw:?} must be closed"
+            );
+            assert!(
+                !config.allow_registrations,
+                "ALLOW_REGISTRATIONS={raw:?} must be closed"
+            );
+        }
+    }
+
+    #[test]
+    fn m9_flags_open_for_one_and_true_any_case() {
+        for raw in ["1", "true", "TRUE", "True"] {
+            let config = Config::from_vars(&vars_owned(vec![
+                ("VERBSMITH_ALLOW_VERB_ADMIN".into(), raw.into()),
+                ("VERBSMITH_ALLOW_REGISTRATIONS".into(), raw.into()),
+            ]))
+            .unwrap();
+            assert!(
+                config.allow_verb_admin,
+                "ALLOW_VERB_ADMIN={raw:?} must open"
+            );
+            assert!(
+                config.allow_registrations,
+                "ALLOW_REGISTRATIONS={raw:?} must open"
+            );
+        }
+    }
+
+    #[test]
+    fn m9_flags_are_independent_of_each_other_and_of_deploy() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_ALLOW_VERB_ADMIN", "1")])).unwrap();
+        assert!(config.allow_verb_admin);
+        assert!(!config.allow_registrations);
+        assert!(config.allow_deploy, "existing default must be untouched");
+
+        let config =
+            Config::from_vars(&vars(&[("VERBSMITH_ALLOW_REGISTRATIONS", "true")])).unwrap();
+        assert!(config.allow_registrations);
+        assert!(!config.allow_verb_admin);
+    }
+
+    #[test]
+    fn file_root_set_is_carried_and_empty_is_unset() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_FILE_ROOT", "/srv/blobs")])).unwrap();
+        assert_eq!(
+            config.file_root,
+            Some(std::path::PathBuf::from("/srv/blobs"))
+        );
+        let config = Config::from_vars(&vars(&[("VERBSMITH_FILE_ROOT", "")])).unwrap();
+        assert_eq!(config.file_root, None);
+    }
+
+    #[test]
+    fn request_timeout_secs_parses_a_positive_integer() {
+        let config = Config::from_vars(&vars(&[("VERBSMITH_REQUEST_TIMEOUT_SECS", "7")])).unwrap();
+        assert_eq!(config.request_timeout_secs, Some(7));
+    }
+
+    #[test]
+    fn request_timeout_secs_zero_or_garbage_is_a_startup_error_naming_the_var() {
+        for raw in ["0", "x", "-3", "1.5"] {
+            let err = Config::from_vars(&vars_owned(vec![(
+                "VERBSMITH_REQUEST_TIMEOUT_SECS".into(),
+                raw.into(),
+            )]))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("VERBSMITH_REQUEST_TIMEOUT_SECS"),
+                "{raw:?}: {err}"
+            );
+        }
     }
 }

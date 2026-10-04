@@ -564,6 +564,39 @@ pub fn build_catalog(
     Catalog { tools, by_name }
 }
 
+/// M9 STUB (test-engineer): every layer-one gate the catalog honors. `file_root` is
+/// "`VERBSMITH_FILE_ROOT` is set".
+#[allow(dead_code)] // M9 stub: remove when wired
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Gates {
+    pub allow_deploy: bool,
+    pub allow_data_writes: bool,
+    pub allow_verb_admin: bool,
+    pub allow_registrations: bool,
+    pub file_root: bool,
+}
+
+/// M9 STUB: the catalog under the full flag matrix (DESIGN.md D22).
+#[allow(dead_code)]
+pub fn build_catalog_with_gates(
+    _docs: &[HostDiscovery],
+    _multi_host: bool,
+    _gates: &Gates,
+) -> Catalog {
+    todo!("M9: flag matrix")
+}
+
+/// M9 STUB: `Err(message naming the feature)` when `filter`/`read_mask` is given
+/// but `object-query` is not in `features`.
+#[allow(dead_code)]
+pub fn check_list_options(
+    _filter: Option<&str>,
+    _read_mask: Option<&str>,
+    _features: &[String],
+) -> Result<(), String> {
+    todo!("M9: refuse filter/read_mask without object-query")
+}
+
 /// Assemble a bridge-owned tool's exact-shape input schema: `properties` plus
 /// `required`, with `additionalProperties: false` — shared by `deploy_verb_tool`/
 /// `delete_verb_tool` below, unlike a discovered verb's maximally permissive
@@ -2922,5 +2955,341 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(required, vec!["table", PATH_PARAM_ARG_NAME]);
+    }
+
+    // --- M9: flag matrix (DESIGN.md D22), compact output ----------------------------
+
+    fn doc_with_features(features: &[&str]) -> DiscoveryDoc {
+        serde_json::from_value(serde_json::json!({
+            "service": {"features": features},
+            "verbs": []
+        }))
+        .unwrap()
+    }
+
+    /// Everything the host advertises that an M9 tool could depend on, so the gate
+    /// under test is the FLAG, never a missing feature.
+    fn rich_doc() -> DiscoveryDoc {
+        doc_with_features(&[
+            "data-plane",
+            "code-management",
+            "conditional-requests",
+            "object-query",
+            "schedules",
+            "event-subscriptions",
+            "binary-values",
+            "async-operations",
+        ])
+    }
+
+    fn names(catalog: &Catalog) -> Vec<String> {
+        catalog.tools.iter().map(|t| t.name.to_string()).collect()
+    }
+
+    const READ_TOOLS: [&str; 6] = [
+        "get_verb",
+        "verb_history",
+        "get_policy",
+        "host_features",
+        "list_registrations",
+        "get_operation",
+    ];
+    const ADMIN_TOOLS: [&str; 2] = ["set_verb_policy", "set_verb_props"];
+    const REGISTRATION_TOOLS: [&str; 3] = [
+        "create_schedule",
+        "create_subscription",
+        "delete_registration",
+    ];
+    const GATED_ARGS: [&str; 3] = ["runs_as", "invoker", "exec"];
+
+    fn all_closed() -> Gates {
+        Gates {
+            allow_deploy: false,
+            allow_data_writes: false,
+            allow_verb_admin: false,
+            allow_registrations: false,
+            file_root: false,
+        }
+    }
+
+    #[test]
+    fn read_tools_are_present_with_every_gate_closed() {
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_closed());
+        let have = names(&catalog);
+        for t in READ_TOOLS {
+            assert!(
+                have.iter().any(|n| n == t),
+                "{t} is a read and must always be listed"
+            );
+        }
+    }
+
+    #[test]
+    fn every_gated_tool_is_absent_with_every_gate_closed() {
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_closed());
+        let have = names(&catalog);
+        for t in ADMIN_TOOLS
+            .iter()
+            .chain(REGISTRATION_TOOLS.iter())
+            .chain(["put_blob", "get_blob", "rollback_verb"].iter())
+        {
+            assert!(
+                !have.iter().any(|n| n == t),
+                "{t} must be absent when its gate is closed"
+            );
+        }
+    }
+
+    #[test]
+    fn verb_admin_flag_adds_exactly_the_admin_tools() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_verb_admin: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &gates,
+        ));
+        for t in ADMIN_TOOLS {
+            assert!(
+                have.iter().any(|n| n == t),
+                "{t} missing with ALLOW_VERB_ADMIN"
+            );
+        }
+        for t in REGISTRATION_TOOLS
+            .iter()
+            .chain(["put_blob", "get_blob"].iter())
+        {
+            assert!(
+                !have.iter().any(|n| n == t),
+                "{t} leaked through ALLOW_VERB_ADMIN"
+            );
+        }
+    }
+
+    #[test]
+    fn registrations_flag_adds_exactly_the_registration_tools() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_registrations: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &gates,
+        ));
+        for t in REGISTRATION_TOOLS {
+            assert!(
+                have.iter().any(|n| n == t),
+                "{t} missing with ALLOW_REGISTRATIONS"
+            );
+        }
+        for t in ADMIN_TOOLS.iter().chain(["put_blob", "get_blob"].iter()) {
+            assert!(
+                !have.iter().any(|n| n == t),
+                "{t} leaked through ALLOW_REGISTRATIONS"
+            );
+        }
+    }
+
+    #[test]
+    fn registration_tools_are_absent_when_the_host_does_not_advertise_the_feature() {
+        let doc = doc_with_features(&["data-plane"]);
+        let gates = Gates {
+            allow_registrations: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &gates,
+        ));
+        for t in ["create_schedule", "create_subscription"] {
+            assert!(
+                !have.iter().any(|n| n == t),
+                "{t} needs the host's own feature as well as the flag"
+            );
+        }
+    }
+
+    #[test]
+    fn blob_tools_follow_file_root_and_data_writes() {
+        let doc = rich_doc();
+        let root_only = Gates {
+            file_root: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &root_only,
+        ));
+        assert!(
+            have.iter().any(|n| n == "get_blob"),
+            "get_blob needs FILE_ROOT only"
+        );
+        assert!(
+            !have.iter().any(|n| n == "put_blob"),
+            "put_blob also needs ALLOW_DATA_WRITES"
+        );
+
+        let both = Gates {
+            file_root: true,
+            allow_data_writes: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &both,
+        ));
+        assert!(have.iter().any(|n| n == "put_blob"));
+        assert!(have.iter().any(|n| n == "get_blob"));
+
+        let writes_only = Gates {
+            allow_data_writes: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &writes_only,
+        ));
+        assert!(
+            !have.iter().any(|n| n == "put_blob"),
+            "no FILE_ROOT, no put_blob"
+        );
+        assert!(
+            !have.iter().any(|n| n == "get_blob"),
+            "no FILE_ROOT, no get_blob"
+        );
+    }
+
+    #[test]
+    fn rollback_verb_follows_allow_deploy() {
+        let doc = rich_doc();
+        let open = Gates {
+            allow_deploy: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &open,
+        ));
+        assert!(have.iter().any(|n| n == "rollback_verb"));
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &all_closed(),
+        ));
+        assert!(!have.iter().any(|n| n == "rollback_verb"));
+    }
+
+    fn deploy_properties(catalog: &Catalog) -> serde_json::Map<String, Value> {
+        find_tool(catalog, DEPLOY_VERB_TOOL_NAME)
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap()
+    }
+
+    #[test]
+    fn deploy_verb_schema_omits_gated_arguments_without_verb_admin() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = deploy_properties(&catalog);
+        for key in GATED_ARGS {
+            assert!(
+                !props.contains_key(key),
+                "'{key}' must not be in the schema without ALLOW_VERB_ADMIN"
+            );
+        }
+        // Base args and the M9 deploy_verb additions that ride ALLOW_DEPLOY stay.
+        for key in [
+            "object",
+            "verb",
+            "kind",
+            "source",
+            "description",
+            "if_match",
+        ] {
+            assert!(
+                props.contains_key(key),
+                "'{key}' belongs to ALLOW_DEPLOY and must stay"
+            );
+        }
+    }
+
+    #[test]
+    fn deploy_verb_schema_gains_gated_arguments_with_verb_admin() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            allow_verb_admin: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = deploy_properties(&catalog);
+        for key in GATED_ARGS {
+            assert!(
+                props.contains_key(key),
+                "'{key}' missing with ALLOW_VERB_ADMIN"
+            );
+        }
+        assert_eq!(
+            find_tool(&catalog, DEPLOY_VERB_TOOL_NAME)
+                .input_schema
+                .get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "schema must stay closed"
+        );
+    }
+
+    #[test]
+    fn list_options_are_refused_naming_object_query_when_unadvertised() {
+        let err = check_list_options(Some("kind=book"), None, &[]).unwrap_err();
+        assert!(err.contains("object-query"), "{err}");
+        let err = check_list_options(None, Some("title"), &[]).unwrap_err();
+        assert!(err.contains("object-query"), "{err}");
+        assert!(check_list_options(
+            Some("kind=book"),
+            Some("title"),
+            &["object-query".to_string()]
+        )
+        .is_ok());
+        assert!(check_list_options(None, None, &[]).is_ok());
+    }
+
+    #[test]
+    fn json_success_result_is_one_minified_text_block_plus_structured_content() {
+        let body = serde_json::json!({"a": 1, "nested": {"b": [1, 2, 3]}});
+        let result = json_success_result(body.clone());
+        assert_eq!(
+            result.content.len(),
+            1,
+            "exactly one content block, no summary copy"
+        );
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            text,
+            body.to_string(),
+            "text must be the minified body, byte for byte"
+        );
+        assert!(!text.contains('\n'));
+        assert_eq!(result.structured_content, Some(body));
     }
 }
