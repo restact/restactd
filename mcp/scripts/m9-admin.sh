@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # M9 — request plumbing: opt-in flag matrix (DESIGN.md D22), `host_features`, request options
 # (`if_match`, `filter`), `VERBSMITH_REQUEST_TIMEOUT_SECS`, and compact tool output. Written
-# BEFORE the implementation (TDD): every case below is expected to fail until M9 task 1 lands.
+# BEFORE the implementation (TDD): task 1's cases were red until it landed; the deploy_verb rounds
+# (run_deploy_round, run_deploy_auth_round) are red until M9 task 2 lands.
 #
 # Port/kill discipline: this suite runs its host on its OWN port and kills only by the PID lib.sh
 # recorded (`stop_host`) — it deliberately has no by-pattern kill (the older suites' `pkill -f`
@@ -78,6 +79,34 @@ run_default_round() {
     ok "deploy_verb naming runs_as without the flag is refused with invalid_params"
   else
     bad "deploy_verb runs_as without the flag should be invalid_params (-32602): $BODY"
+  fi
+
+  # Every gated deploy_verb argument is refused at call time, one by one (M9 task 2), with a
+  # benign value too: the argument being NAMED is what the gate refuses.
+  for kv in '"invoker":false' '"invoker":true' '"exec":"public"' '"exec":"owner"'; do
+    mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"x","kind":"function","source":"function invoke(){return 1}",'"$kv"'}}'
+    if printf '%s' "$BODY" | jq -e '.error.code == -32602' >/dev/null 2>&1; then
+      ok "deploy_verb naming $kv without the flag is refused with invalid_params"
+    else
+      bad "deploy_verb $kv without the flag should be invalid_params (-32602): $BODY"
+    fi
+  done
+  req GET "$BASE/.well-known/restact"
+  if printf '%s' "$BODY" | jq -e '[.verbs[].route] | index("demo:x") == null' >/dev/null 2>&1; then
+    ok "none of the refused deploy_verb calls created demo:x"
+  else
+    bad "a refused deploy_verb call still deployed demo:x: $BODY"
+  fi
+
+  mcp_req tools/list '{}'
+  if printf '%s' "$BODY" | jq -e '
+      (.result.tools[] | select(.name=="deploy_verb") | .inputSchema.properties) as $p
+      | ["fuel","mem_mb","wall_ms","description","compose","object","event","llm","if_match"]
+      | all(. as $k | $p | has($k))
+    ' >/dev/null 2>&1; then
+    ok "deploy_verb schema offers the ungated options (fuel, mem_mb, wall_ms, description, compose/object/event/llm)"
+  else
+    bad "deploy_verb schema lacks an ungated option: $BODY"
   fi
 
   mcp_stop
@@ -259,10 +288,157 @@ run_ifmatch_scope_round() {
   stop_host
 }
 
+# structuredContent of the last tools/call, as compact JSON.
+sc() { printf '%s' "$BODY" | jq -c '.result.structuredContent'; }
+# The verb descriptor and the policy of a route, read straight from the host (key-sorted).
+meta_of()   { curl -gs "$BASE/v1/$1/meta" | jq -S '.verb'; }
+policy_of() { curl -gs "$BASE/v1/$1/policy" | jq -S '.'; }
+
+run_deploy_round() {
+  say "M9 task 2 — deploy_verb options: create, declaration-preserving redeploy, policy, created, D12 echo"
+  start_host "$HOSTENV" || exit 1
+  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_VERB_ADMIN=1
+
+  # --- create with runs_as=owner and invoker, plus a description and a wildcard call edge ---
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"made","kind":"action","source":"function invoke(i){ return {ok:true}; }","runs_as":"owner","invoker":true,"description":"Owns it.","calls":["*:accept"]}}'
+  if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and .result.structuredContent.created == true' >/dev/null 2>&1; then
+    ok "create with runs_as=owner, invoker, description: succeeds and reports created:true"
+  else
+    bad "create with options should succeed with created:true: $BODY"
+  fi
+  if meta_of demo:made | jq -e '.runsAs == "owner" and .invoker == true and .description == "Owns it."' >/dev/null 2>&1; then
+    ok "the host's meta shows runsAs=owner, invoker=true and the description"
+  else
+    bad "meta does not show the created options: $(meta_of demo:made)"
+  fi
+  if meta_of demo:made | jq -e '[.callGraph[].verb] == ["*:accept"]' >/dev/null 2>&1; then
+    ok "the wildcard call edge *:accept is recorded"
+  else
+    bad "calls=*:accept was not recorded: $(meta_of demo:made | jq -c .callGraph)"
+  fi
+
+  # --- seed demo:pol straight through the host (not the bridge), so the redeploy assertions below
+  # do not depend on the create path working ---
+  RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
+    --data-binary 'function invoke(i){ return {ok:true}; }' \
+    "$BASE/v1/modules?verb=demo:pol&kind=action&lang=text/javascript&runs_as=owner&invoker=1&description=Owns+it.&calls=*:accept")
+  [ "$RC" = "201" ] || bad "seed of demo:pol failed (RC=$RC)"
+
+  # --- an options redeploy changing ONLY wall_ms: a meta diff shows only the duration ---
+  BEFORE=$(meta_of demo:pol)
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:2}; }","wall_ms":1500}}'
+  if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and .result.structuredContent.created == false' >/dev/null 2>&1; then
+    ok "options redeploy succeeds and reports created:false"
+  else
+    bad "options redeploy should succeed with created:false: $BODY"
+  fi
+  AFTER=$(meta_of demo:pol)
+  if [ "$(printf '%s' "$BEFORE" | jq -S '.capabilities.maxDurationSeconds = 1.5')" = "$AFTER" ]; then
+    ok "meta diff after redeploy(wall_ms=1500): only maxDurationSeconds changed (runsAs, invoker, description, calls, limits, grants survive)"
+  else
+    bad "the redeploy changed more than the duration: $(diff <(printf '%s' "$BEFORE") <(printf '%s' "$AFTER") | head -20)"
+  fi
+
+  # --- policy: widened before, unchanged after a redeploy that names no exec ---
+  req PUT "$BASE/v1/demo:pol/policy" '{"execute":["owner"]}'
+  is_2xx || bad "seed policy PUT failed ($RC): $BODY"
+  PBEFORE=$(policy_of demo:pol)
+  if printf '%s' "$PBEFORE" | jq -e '.execute == "owner"' >/dev/null 2>&1; then
+    ok "seed: policy narrowed to execute=owner (differs from the host's replacement default)"
+  else
+    bad "seed policy not as expected: $PBEFORE"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:3}; }","wall_ms":1600}}'
+  if [ "$(policy_of demo:pol)" = "$PBEFORE" ]; then
+    ok "a redeploy without exec leaves the policy unchanged"
+  else
+    bad "policy changed across a redeploy that named no exec: $(policy_of demo:pol)"
+  fi
+
+  # --- exec given: it is applied ---
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:4}; }","exec":"public"}}'
+  if policy_of demo:pol | jq -e '.execute == "public"' >/dev/null 2>&1; then
+    ok "a redeploy that names exec=public applies it (the policy is not restored over it)"
+  else
+    bad "exec=public was not applied: $(policy_of demo:pol)"
+  fi
+
+  # --- source-only redeploy: declarations and policy untouched, created:false ---
+  BEFORE=$(meta_of demo:pol)
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:5}; }"}}'
+  if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and .result.structuredContent.created == false' >/dev/null 2>&1 \
+     && [ "$(meta_of demo:pol)" = "$BEFORE" ]; then
+    ok "source-only redeploy: created:false and the descriptor is untouched"
+  else
+    bad "source-only redeploy changed something or reported wrongly: $BODY"
+  fi
+
+  # --- D12 echo ---
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"spender","kind":"action","source":"function invoke(i){ return llm.complete({prompt:\"hi\"}); }","runs_as":"owner"}}'
+  if printf '%s' "$BODY" | jq -e '
+      .result.isError != true
+      and (.result.structuredContent.warnings | length) == 1
+      and (.result.structuredContent.warnings[0] | test("spend"; "i") and test("llm"; "i") and test("connector"; "i"))
+    ' >/dev/null 2>&1; then
+    ok "D12: runs_as=owner with an llm source deploys WITH a spend-policy warning"
+  else
+    bad "D12 warning missing for runs_as=owner + llm: $BODY"
+  fi
+  req GET "$BASE/.well-known/restact"
+  printf '%s' "$BODY" | jq -e '[.verbs[].route] | index("demo:spender") != null' >/dev/null 2>&1 \
+    && ok "D12: the warning is non-blocking (demo:spender exists)" \
+    || bad "demo:spender was not deployed"
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"quiet","kind":"action","source":"function invoke(i){ return 1; }","runs_as":"owner"}}'
+  if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and ((.result.structuredContent.warnings // []) | length) == 0' >/dev/null 2>&1; then
+    ok "D12: runs_as=owner without llm carries no warning"
+  else
+    bad "unexpected warning for runs_as=owner without llm: $BODY"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"plainllm","kind":"action","source":"function invoke(i){ return llm.complete({prompt:\"hi\"}); }"}}'
+  if printf '%s' "$BODY" | jq -e '(.result | type) == "object" and .result.isError != true and ((.result.structuredContent.warnings // []) | length) == 0' >/dev/null 2>&1; then
+    ok "D12: llm without runs_as carries no warning"
+  else
+    bad "unexpected warning for llm without runs_as: $BODY"
+  fi
+
+  mcp_stop
+  stop_host
+}
+
+run_deploy_auth_round() {
+  say "M9 task 2 — a non-owner write-grantee passing exec on a replacement gets the host's 400"
+  local WIZ BOB
+  WIZ=$(mint '{"sub":"wiz","exp":9999999999}')
+  BOB=$(mint '{"sub":"bob","exp":9999999999}')
+  start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
+  deploy_js "demo:co" function "" "$WIZ" 'function invoke(i){ return {ok:true}; }'
+  [ "$RC" = 201 ] || bad "seed demo:co as wiz failed ($RC): $BODY"
+  req PUT "$BASE/v1/demo:co/policy" '{"write":["owner","sub:bob"]}' "$WIZ"
+  is_2xx || bad "grant bob write failed ($RC): $BODY"
+  PBEFORE=$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/v1/demo:co/policy" | jq -S '.')
+
+  mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$BOB" VERBSMITH_ALLOW_VERB_ADMIN=1
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"co","kind":"function","source":"function invoke(i){ return {ok:2}; }","exec":"public"}}'
+  if printf '%s' "$BODY" | jq -e '
+      .result.isError == true and (.result.structuredContent.status == 400)
+      and ([.result.content[].text] | join(" ") | test("exec"))
+    ' >/dev/null 2>&1; then
+    ok "a non-owner passing exec on a replacement: tool error carrying the host's 400 (ADR-0060 D2)"
+  else
+    bad "expected a 400 tool error for a non-owner exec: $BODY"
+  fi
+  PAFTER=$(curl -gs -H "authorization: Bearer $WIZ" "$BASE/v1/demo:co/policy" | jq -S '.')
+  [ "$PBEFORE" = "$PAFTER" ] && ok "the refused redeploy left demo:co's policy as it was" || bad "policy moved: $PAFTER"
+  mcp_stop
+  stop_host
+}
+
 run_default_round
 run_flags_round
 run_ifmatch_scope_round
 run_options_round
 run_timeout_round
+run_deploy_round
+run_deploy_auth_round
 
 summary

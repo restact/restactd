@@ -3377,7 +3377,7 @@ mod tests {
             "{}",
             error_text(&result)
         );
-        let captured = handle.await.unwrap();
+        let captured = crate::host::mock::bounded(handle).await.unwrap();
         assert!(
             captured.iter().all(|r| r.method == "GET"),
             "only discovery may be sent"
@@ -3402,7 +3402,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
-        let captured = handle.await.unwrap();
+        let captured = crate::host::mock::bounded(handle).await.unwrap();
         let put = captured.iter().find(|r| r.method == "PUT").unwrap();
         assert_eq!(put.header("if-match"), Some("\"e1\""));
     }
@@ -3536,5 +3536,196 @@ mod tests {
             error_text(&result)
         );
         hold.abort();
+    }
+
+    // --- M9 task 2: deploy_verb options through the bridge (DESIGN.md D23) --------------
+
+    /// A host that serves an empty discovery and accepts any module POST.
+    async fn deploy_host() -> crate::host::mock::MockHost {
+        crate::host::mock::mock_router(|req| {
+            if req.method == "GET" && req.path.starts_with("/.well-known") {
+                crate::host::mock::json_reply(
+                    200,
+                    &serde_json::json!({"service": {"features": []}, "verbs": []}),
+                )
+            } else if req.method == "POST" && req.path.starts_with("/v1/modules") {
+                crate::host::mock::json_reply(201, &serde_json::json!({}))
+            } else {
+                crate::host::mock::problem_reply(404, "unexpected")
+            }
+        })
+        .await
+    }
+
+    fn deploy_query(
+        host: &crate::host::mock::MockHost,
+    ) -> std::collections::BTreeMap<String, String> {
+        let posts: Vec<_> = host
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules"))
+            .collect();
+        assert_eq!(posts.len(), 1, "exactly one module POST");
+        reqwest::Url::parse(&format!("http://h{}", posts[0].path))
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    /// Every admin-only argument, even a benign value (`invoker:false`, `exec:"public"`), is
+    /// refused at CALL time when VERBSMITH_ALLOW_VERB_ADMIN is unset, naming the flag, and
+    /// NOTHING reaches the host (not even discovery): a client that never saw the schema
+    /// (a cached list, a guess) gets no way around the gate.
+    #[tokio::test]
+    async fn deploy_verb_admin_arguments_are_refused_at_call_time_and_nothing_is_sent() {
+        for (key, value) in [
+            ("runs_as", serde_json::json!("owner")),
+            ("invoker", serde_json::json!(false)),
+            ("invoker", serde_json::json!(true)),
+            ("exec", serde_json::json!("public")),
+            ("exec", serde_json::json!("owner")),
+        ] {
+            let mock = deploy_host().await;
+            let host = HostClient::new(&mock.url, None).unwrap();
+            let server = single_host_server(host, true, None);
+            let mut args = deploy_args_json(None).unwrap();
+            args.insert(key.to_string(), value.clone());
+            let err = crate::host::mock::bounded(server.call_builtin_tool_impl(
+                tools::DEPLOY_VERB_TOOL_NAME,
+                Some(args),
+                None,
+            ))
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{key}={value}");
+            assert!(err.message.contains(key), "{key}: {}", err.message);
+            assert!(
+                err.message.contains("VERBSMITH_ALLOW_VERB_ADMIN"),
+                "{key}: {}",
+                err.message
+            );
+            assert!(
+                mock.requests().is_empty(),
+                "{key}={value}: a refused call must send nothing, sent {:?}",
+                mock.requests()
+                    .iter()
+                    .map(|r| r.path.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// With the flag open the arguments are no longer "declared but not implemented": they
+    /// reach `POST /v1/modules`.
+    #[tokio::test]
+    async fn deploy_verb_admin_arguments_reach_the_host_when_the_flag_is_open() {
+        let mock = deploy_host().await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let server = single_host_server(host, true, None).with_opt_in(true, false, false);
+        let mut args = deploy_args_json(None).unwrap();
+        args.insert("runs_as".into(), serde_json::json!("owner"));
+        args.insert("invoker".into(), serde_json::json!(true));
+        args.insert("exec".into(), serde_json::json!("owner"));
+        let (result, changed) = crate::host::mock::bounded(server.call_builtin_tool_impl(
+            tools::DEPLOY_VERB_TOOL_NAME,
+            Some(args),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
+        assert!(changed);
+        let q = deploy_query(&mock);
+        assert_eq!(q.get("runs_as").map(String::as_str), Some("owner"), "{q:?}");
+        assert_eq!(q.get("invoker").map(String::as_str), Some("1"), "{q:?}");
+        assert_eq!(q.get("exec").map(String::as_str), Some("owner"), "{q:?}");
+        assert_eq!(
+            result
+                .structured_content
+                .as_ref()
+                .map(|s| s["created"].clone()),
+            Some(serde_json::json!(true))
+        );
+    }
+
+    /// The non-admin options are never gated: fuel/mem_mb/wall_ms/description and the four
+    /// grant withholds work with every M9 flag closed.
+    #[tokio::test]
+    async fn deploy_verb_ungated_options_reach_the_host_with_every_flag_closed() {
+        let mock = deploy_host().await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let mut args = deploy_args_json(None).unwrap();
+        for (k, v) in [
+            ("fuel", serde_json::json!(777)),
+            ("mem_mb", serde_json::json!(16)),
+            ("wall_ms", serde_json::json!(4000)),
+            ("description", serde_json::json!("Shouts.")),
+            ("compose", serde_json::json!("deny")),
+            ("object", serde_json::json!("deny")),
+            ("event", serde_json::json!("deny")),
+            ("llm", serde_json::json!("deny")),
+        ] {
+            args.insert(k.to_string(), v);
+        }
+        let (result, _) = crate::host::mock::bounded(server.call_builtin_tool_impl(
+            tools::DEPLOY_VERB_TOOL_NAME,
+            Some(args),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
+        let q = deploy_query(&mock);
+        for (k, v) in [
+            ("fuel", "777"),
+            ("mem_mb", "16"),
+            ("wall_ms", "4000"),
+            ("description", "Shouts."),
+            ("compose", "deny"),
+            ("object", "deny"),
+            ("event", "deny"),
+            ("llm", "deny"),
+        ] {
+            assert_eq!(q.get(k).map(String::as_str), Some(v), "{k}: {q:?}");
+        }
+    }
+
+    /// The D12 echo through the whole call path, with the admin flag open: the bridge's
+    /// own result (not just `deploy_impl`'s) carries the warning, and the deploy happened.
+    #[tokio::test]
+    async fn deploy_verb_echoes_the_d12_warning_through_the_bridge() {
+        let mock = deploy_host().await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let server = single_host_server(host, true, None).with_opt_in(true, false, false);
+        let mut args = deploy_args_json(None).unwrap();
+        args.insert("runs_as".into(), serde_json::json!("owner"));
+        args.insert(
+            "source".into(),
+            serde_json::json!("function invoke(i){ return llm.complete({}); }"),
+        );
+        let (result, changed) = crate::host::mock::bounded(server.call_builtin_tool_impl(
+            tools::DEPLOY_VERB_TOOL_NAME,
+            Some(args),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
+        let warnings = result
+            .structured_content
+            .as_ref()
+            .and_then(|s| s.get("warnings"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(warnings.len(), 1, "{:?}", result.structured_content);
+        assert!(
+            error_text(&result).to_lowercase().contains("spend"),
+            "{}",
+            error_text(&result)
+        );
     }
 }

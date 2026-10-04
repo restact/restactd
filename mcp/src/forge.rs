@@ -830,3 +830,811 @@ mod tests {
         );
     }
 }
+
+/// M9 task 2 (DESIGN.md D23): `deploy_verb` options, declaration-preserving redeploys,
+/// the `created` flag and the D12 echo. Written BEFORE the implementation; every test
+/// goes through `parse_deploy_args(json)`, never a `DeployArgs` literal, so the tests do
+/// not depend on how the implementer shapes the struct.
+///
+/// The host here is a ROUTE-aware mock (`mock_router`), not an ordered script, so the
+/// tests pin WHAT is sent, not how many discoveries precede it, and every await is
+/// bounded: a regressed bridge fails an assertion instead of hanging the suite.
+#[cfg(test)]
+mod m9_deploy_tests {
+    use super::*;
+    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
+    use crate::host::HostClient;
+    use rmcp::model::ErrorCode;
+    use std::collections::BTreeMap;
+
+    const ROUTE: &str = "demo:shout";
+
+    fn default_policy() -> Value {
+        // The real host renders a single matcher as a bare string, several as an array.
+        json!({"owner": "sub:wiz", "read": "public", "execute": "public", "write": "owner"})
+    }
+
+    fn widened_policy() -> Value {
+        json!({
+            "owner": "sub:wiz",
+            "read": ["public"],
+            "execute": ["sub:wiz", "sub:bob"],
+            "write": ["owner", "sub:bob"]
+        })
+    }
+
+    /// A deployed owner-run verb with every declaration the redeploy must preserve: a
+    /// wildcard `calls` edge, limits, a description, `produces`, `runsAs`, `invoker`, and
+    /// every grant.
+    fn full_descriptor() -> Value {
+        json!({
+            "name": "shout",
+            "kind": "function",
+            "binding": "none",
+            "capabilities": {
+                "world": "plugin-object-compose-event",
+                "interfaces": [
+                    "rest-act:plugin/host",
+                    "rest-act:plugin/compose",
+                    "rest-act:plugin/object",
+                    "rest-act:plugin/event",
+                    "rest-act:plugin/llm",
+                    "rest-act:plugin/identity"
+                ],
+                "networkAccess": "outbound",
+                "maxDurationSeconds": 2.0,
+                "maxComputeUnits": 5_000_000u64,
+                "maxMemoryBytes": 67_108_864u64
+            },
+            "callGraph": [
+                {"verb": "*:accept", "kind": "function"},
+                {"verb": "demo:greet", "kind": "function"}
+            ],
+            "sourceMediaType": "text/javascript",
+            "description": "Shouts.",
+            "produces": "text/plain",
+            "runsAs": "owner",
+            "invoker": true
+        })
+    }
+
+    /// Interfaces of a verb whose compose/event/llm grants were withheld at deploy time.
+    fn withheld_descriptor() -> Value {
+        let mut d = full_descriptor();
+        d["capabilities"]["interfaces"] = json!([
+            "rest-act:plugin/host",
+            "rest-act:plugin/object",
+            "rest-act:plugin/identity"
+        ]);
+        d["capabilities"]["networkAccess"] = json!("none");
+        d
+    }
+
+    /// A deliberately plain verb: caller-runs, no extras.
+    fn plain_descriptor() -> Value {
+        json!({
+            "name": "shout",
+            "kind": "function",
+            "binding": "none",
+            "capabilities": {
+                "world": "plugin-object-compose-event",
+                "interfaces": [
+                    "rest-act:plugin/host",
+                    "rest-act:plugin/compose",
+                    "rest-act:plugin/object",
+                    "rest-act:plugin/event",
+                    "rest-act:plugin/llm",
+                    "rest-act:plugin/identity"
+                ],
+                "networkAccess": "outbound",
+                "maxDurationSeconds": 2.0,
+                "maxComputeUnits": 5_000_000u64,
+                "maxMemoryBytes": 67_108_864u64
+            },
+            "callGraph": [],
+            "sourceMediaType": "text/javascript"
+        })
+    }
+
+    /// The fake host's state. `post_resets_policy` models a host that resets the policy on
+    /// an owner replacement; `false` models one that preserves it (ADR-0108 D3): verbsmith
+    /// must be correct against both.
+    struct World {
+        descriptor: Option<Value>,
+        policy: Value,
+        post_resets_policy: bool,
+        meta_status: u16,
+        put_policy_status: u16,
+        post_reply: Option<(u16, String)>,
+    }
+
+    impl World {
+        fn absent() -> World {
+            World {
+                descriptor: None,
+                policy: default_policy(),
+                post_resets_policy: false,
+                meta_status: 200,
+                put_policy_status: 204,
+                post_reply: None,
+            }
+        }
+        fn with(descriptor: Value) -> World {
+            World {
+                descriptor: Some(descriptor),
+                ..World::absent()
+            }
+        }
+    }
+
+    async fn host_for(mut world: World) -> MockHost {
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("").to_string();
+            let meta = format!("/v1/{ROUTE}/meta");
+            let policy = format!("/v1/{ROUTE}/policy");
+            let code = format!("/v1/{ROUTE}/code");
+            match (req.method.as_str(), path.as_str()) {
+                ("GET", "/.well-known/restact") => {
+                    let verbs: Vec<Value> = world
+                        .descriptor
+                        .iter()
+                        .map(|d| json!({"route": ROUTE, "verb": d}))
+                        .collect();
+                    json_reply(
+                        200,
+                        &json!({"service": {"features": ["conditional-requests"]}, "verbs": verbs}),
+                    )
+                }
+                ("GET", p) if p == meta => match (&world.descriptor, world.meta_status) {
+                    (Some(d), 200) => json_reply(200, &json!({"route": ROUTE, "verb": d})),
+                    (_, status) => problem_reply(if status == 200 { 404 } else { status }, "meta"),
+                },
+                ("GET", p) if p == policy => json_reply(200, &world.policy),
+                ("PUT", p) if p == policy => {
+                    if world.put_policy_status == 204 {
+                        if let Ok(body) = serde_json::from_slice::<Value>(&req.body) {
+                            for key in ["read", "execute", "write"] {
+                                if let Some(v) = body.get(key) {
+                                    world.policy[key] = v.clone();
+                                }
+                            }
+                        }
+                        (204, String::new(), Vec::new())
+                    } else {
+                        problem_reply(world.put_policy_status, "policy")
+                    }
+                }
+                ("PUT", p) if p == code => (204, String::new(), Vec::new()),
+                ("POST", "/v1/modules") => {
+                    if let Some((status, body)) = &world.post_reply {
+                        return (
+                            *status,
+                            "content-type: application/problem+json\r\n".to_string(),
+                            body.clone().into_bytes(),
+                        );
+                    }
+                    if world.post_resets_policy {
+                        world.policy = default_policy();
+                    }
+                    json_reply(201, &json!({}))
+                }
+                _ => problem_reply(404, "no such route in the mock"),
+            }
+        })
+        .await
+    }
+
+    fn dargs(extra: Value) -> DeployArgs {
+        let mut base = json!({
+            "object": "demo",
+            "verb": "shout",
+            "kind": "function",
+            "source": "return 1;"
+        });
+        if let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+        let map = match base {
+            Value::Object(m) => Some(m),
+            _ => None,
+        };
+        parse_deploy_args(map).expect("these arguments are valid")
+    }
+
+    async fn deploy(host: &MockHost, extra: Value) -> (CallToolResult, bool) {
+        let client = HostClient::new(&host.url, None).unwrap();
+        bounded(deploy_impl(
+            &client.with_bearer(None),
+            dargs(extra),
+            "default",
+            false,
+        ))
+        .await
+        .expect("deploy_impl returns a result, not a protocol error")
+    }
+
+    fn query(req: &crate::host::mock::CapturedRequest) -> BTreeMap<String, String> {
+        reqwest::Url::parse(&format!("http://h{}", req.path))
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    fn module_posts(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+        host.requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules"))
+            .collect()
+    }
+
+    fn one_post(host: &MockHost) -> crate::host::mock::CapturedRequest {
+        let mut posts = module_posts(host);
+        assert_eq!(
+            posts.len(),
+            1,
+            "exactly one POST /v1/modules, got: {:?}",
+            host.requests()
+                .iter()
+                .map(|r| format!("{} {}", r.method, r.path))
+                .collect::<Vec<_>>()
+        );
+        posts.remove(0)
+    }
+
+    fn policy_puts(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+        host.requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && r.path.ends_with("/policy"))
+            .collect()
+    }
+
+    fn all_text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|b| b.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn structured(result: &CallToolResult) -> Value {
+        result.structured_content.clone().unwrap_or(Value::Null)
+    }
+
+    fn pairs(items: &[(&str, &str)]) -> BTreeMap<String, String> {
+        items
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// The query a redeploy of `full_descriptor()` must send when nothing is overridden.
+    fn full_descriptor_query() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("verb", ROUTE),
+            ("kind", "function"),
+            ("lang", "text/javascript"),
+            ("calls", "*:accept,demo:greet"),
+            ("fuel", "5000000"),
+            ("mem_mb", "64"),
+            ("wall_ms", "2000"),
+            ("produces", "text/plain"),
+            ("description", "Shouts."),
+            ("runs_as", "owner"),
+            ("invoker", "1"),
+        ]
+    }
+
+    // --- create: new route --------------------------------------------------------------
+
+    #[tokio::test]
+    async fn create_with_runs_as_owner_and_invoker_posts_both_and_reports_created() {
+        let host = host_for(World::absent()).await;
+        let (result, changed) = deploy(&host, json!({"runs_as": "owner", "invoker": true})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        let post = one_post(&host);
+        let q = query(&post);
+        assert_eq!(q.get("runs_as").map(String::as_str), Some("owner"), "{q:?}");
+        assert_eq!(
+            q.get("invoker").map(String::as_str),
+            Some("1"),
+            "the host accepts only invoker=1 (never true), {q:?}"
+        );
+        assert_eq!(structured(&result)["created"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn create_sends_every_given_option_and_nothing_it_was_not_given() {
+        let host = host_for(World::absent()).await;
+        let (result, _) = deploy(
+            &host,
+            json!({
+                "fuel": 123456, "mem_mb": 32, "wall_ms": 9000,
+                "description": "Says it loud.",
+                "compose": "deny", "object": "deny", "event": "deny", "llm": "deny",
+                "exec": "owner", "runs_as": "owner", "invoker": true
+            }),
+        )
+        .await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        let want = pairs(&[
+            ("verb", ROUTE),
+            ("kind", "function"),
+            ("lang", "text/javascript"),
+            ("fuel", "123456"),
+            ("mem_mb", "32"),
+            ("wall_ms", "9000"),
+            ("description", "Says it loud."),
+            ("compose", "deny"),
+            ("object", "deny"),
+            ("event", "deny"),
+            ("llm", "deny"),
+            ("exec", "owner"),
+            ("runs_as", "owner"),
+            ("invoker", "1"),
+        ]);
+        assert_eq!(q, want);
+    }
+
+    #[tokio::test]
+    async fn create_without_options_sends_no_option_parameters() {
+        let host = host_for(World::absent()).await;
+        let (_, _) = deploy(&host, json!({"invoker": false})).await;
+        let q = query(&one_post(&host));
+        assert_eq!(
+            q,
+            pairs(&[
+                ("verb", ROUTE),
+                ("kind", "function"),
+                ("lang", "text/javascript")
+            ]),
+            "invoker:false must be omitted (the host rejects any value but 1), and nothing \
+             else may be defaulted in"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_reads_neither_meta_nor_policy_and_never_puts_a_policy() {
+        let host = host_for(World::absent()).await;
+        let (_, _) = deploy(&host, json!({"wall_ms": 5000})).await;
+        for r in host.requests() {
+            assert!(
+                !r.path.ends_with("/meta") && !r.path.ends_with("/policy"),
+                "a create has nothing to preserve: {} {}",
+                r.method,
+                r.path
+            );
+        }
+    }
+
+    // --- source-only redeploy -------------------------------------------------------------
+
+    #[tokio::test]
+    async fn source_only_redeploy_is_a_bare_put_and_created_is_false() {
+        let host = host_for(World::with(full_descriptor())).await;
+        let (result, changed) = deploy(&host, json!({})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        let non_discovery: Vec<String> = host
+            .requests()
+            .iter()
+            .filter(|r| !r.path.starts_with("/.well-known"))
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect();
+        assert_eq!(
+            non_discovery,
+            vec![format!("PUT /v1/{ROUTE}/code")],
+            "a source-only redeploy touches nothing but the code"
+        );
+        assert_eq!(structured(&result)["created"], json!(false));
+    }
+
+    // --- options redeploy (V2): declaration-preserving -------------------------------------
+
+    #[tokio::test]
+    async fn options_redeploy_changing_only_wall_ms_changes_only_the_duration() {
+        let host = host_for(World::with(full_descriptor())).await;
+        let (result, changed) = deploy(&host, json!({"wall_ms": 20000})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        let post = one_post(&host);
+        let mut want = pairs(&full_descriptor_query());
+        want.insert("wall_ms".into(), "20000".into());
+        assert_eq!(
+            query(&post),
+            want,
+            "everything but wall_ms must round-trip from the descriptor: calls (including the \
+             `*:accept` wildcard), the other limits, description, produces, runs_as, invoker; \
+             no `exec` (the caller gave none) and no grant is withheld (all were granted)"
+        );
+        assert_eq!(post.body, b"return 1;");
+        assert_eq!(structured(&result)["created"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn options_redeploy_changing_only_description_keeps_the_limits_exactly() {
+        let host = host_for(World::with(full_descriptor())).await;
+        let (_, _) = deploy(&host, json!({"description": "Louder."})).await;
+        let mut want = pairs(&full_descriptor_query());
+        want.insert("description".into(), "Louder.".into());
+        // maxDurationSeconds 2.0 must come back as wall_ms=2000 (seconds to milliseconds), not
+        // 2, 2.0 or dropped; maxMemoryBytes 67108864 as mem_mb=64.
+        assert_eq!(query(&one_post(&host)), want);
+    }
+
+    #[tokio::test]
+    async fn options_redeploy_round_trips_withheld_grants() {
+        let host = host_for(World::with(withheld_descriptor())).await;
+        let (_, _) = deploy(&host, json!({"wall_ms": 3000})).await;
+        let q = query(&one_post(&host));
+        for cap in ["compose", "event", "llm"] {
+            assert_eq!(
+                q.get(cap).map(String::as_str),
+                Some("deny"),
+                "a grant the verb never had must not be silently widened by a redeploy: {q:?}"
+            );
+        }
+        assert!(
+            !q.contains_key("object"),
+            "object WAS granted, so nothing is sent: {q:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn options_redeploy_invoker_false_drops_the_grant_and_runs_as_stays() {
+        let host = host_for(World::with(full_descriptor())).await;
+        let (_, _) = deploy(&host, json!({"invoker": false})).await;
+        let q = query(&one_post(&host));
+        assert!(!q.contains_key("invoker"), "{q:?}");
+        assert_eq!(q.get("runs_as").map(String::as_str), Some("owner"), "{q:?}");
+    }
+
+    #[tokio::test]
+    async fn options_redeploy_can_add_runs_as_to_a_plain_verb() {
+        let host = host_for(World::with(plain_descriptor())).await;
+        let (_, _) = deploy(&host, json!({"runs_as": "owner"})).await;
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("runs_as").map(String::as_str), Some("owner"), "{q:?}");
+        assert!(!q.contains_key("invoker"), "{q:?}");
+        assert!(!q.contains_key("description"), "{q:?}");
+    }
+
+    // --- policy: read before and after, restore unless exec was given ----------------------
+
+    #[tokio::test]
+    async fn options_redeploy_restores_a_policy_the_host_reset() {
+        let mut world = World::with(full_descriptor());
+        world.policy = widened_policy();
+        world.post_resets_policy = true;
+        let host = host_for(world).await;
+        let (result, _) = deploy(&host, json!({"wall_ms": 20000})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+
+        let puts = policy_puts(&host);
+        assert_eq!(puts.len(), 1, "the prior policy is put back exactly once");
+        let body: Value = serde_json::from_slice(&puts[0].body).unwrap();
+        for key in ["read", "execute", "write"] {
+            assert_eq!(body[key], widened_policy()[key], "{key}: {body}");
+        }
+        assert_eq!(structured(&result)["policyRestored"], json!(true));
+
+        // Order: the policy is read before the POST and again after it.
+        let order: Vec<String> = host
+            .requests()
+            .iter()
+            .filter(|r| r.path.ends_with("/policy") || r.path.starts_with("/v1/modules"))
+            .map(|r| format!("{} {}", r.method, r.path.split('?').next().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                format!("GET /v1/{ROUTE}/policy"),
+                "POST /v1/modules".to_string(),
+                format!("GET /v1/{ROUTE}/policy"),
+                format!("PUT /v1/{ROUTE}/policy"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn options_redeploy_leaves_a_policy_the_host_preserved_alone() {
+        let mut world = World::with(full_descriptor());
+        world.policy = widened_policy();
+        world.post_resets_policy = false;
+        let host = host_for(world).await;
+        let (result, _) = deploy(&host, json!({"wall_ms": 20000})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(
+            policy_puts(&host).is_empty(),
+            "nothing changed, so nothing is put back"
+        );
+        assert_ne!(structured(&result)["policyRestored"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn options_redeploy_with_exec_sends_it_and_does_not_restore_over_it() {
+        let mut world = World::with(full_descriptor());
+        world.policy = widened_policy();
+        world.post_resets_policy = true;
+        let host = host_for(world).await;
+        let (result, _) = deploy(&host, json!({"exec": "owner"})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        assert_eq!(q.get("exec").map(String::as_str), Some("owner"), "{q:?}");
+        assert!(
+            policy_puts(&host).is_empty(),
+            "the caller asked to change the policy; restoring the old one would undo that"
+        );
+        assert_ne!(structured(&result)["policyRestored"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn a_failed_policy_restore_is_never_reported_as_a_clean_success() {
+        let mut world = World::with(full_descriptor());
+        world.policy = widened_policy();
+        world.post_resets_policy = true;
+        world.put_policy_status = 403;
+        let host = host_for(world).await;
+        let (result, _) = deploy(&host, json!({"wall_ms": 20000})).await;
+        assert_ne!(structured(&result)["policyRestored"], json!(true));
+        let text = all_text(&result).to_lowercase();
+        assert!(
+            result.is_error == Some(true) || text.contains("policy"),
+            "the deploy succeeded but the policy was reset and could not be put back; the \
+             caller must be told, got: {text}"
+        );
+        assert!(
+            text.contains("policy"),
+            "the result must name the policy: {text}"
+        );
+    }
+
+    // --- refusals ---------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn unreadable_meta_refuses_the_options_redeploy_and_sends_no_post() {
+        let mut world = World::with(full_descriptor());
+        world.meta_status = 403;
+        let host = host_for(world).await;
+        let (result, changed) = deploy(&host, json!({"wall_ms": 20000})).await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert!(
+            all_text(&result).contains("an options redeploy needs read on the verb"),
+            "{}",
+            all_text(&result)
+        );
+        assert!(
+            module_posts(&host).is_empty() && host.requests().iter().all(|r| r.method == "GET"),
+            "a lossy redeploy must never be attempted: {:?}",
+            host.requests()
+                .iter()
+                .map(|r| format!("{} {}", r.method, r.path))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_owner_exec_on_a_replacement_surfaces_the_hosts_400() {
+        let mut world = World::with(full_descriptor());
+        world.post_reply = Some((
+            400,
+            r#"{"status":400,"restact_code":"invalid-input","detail":"exec is a policy shorthand; a non-owner redeploy may not change policy this way"}"#
+                .to_string(),
+        ));
+        let host = host_for(world).await;
+        let (result, changed) = deploy(&host, json!({"exec": "public"})).await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert_eq!(structured(&result)["status"], json!(400));
+        assert!(
+            all_text(&result).contains("policy shorthand"),
+            "the host's reason must reach the caller: {}",
+            all_text(&result)
+        );
+        assert!(
+            policy_puts(&host).is_empty(),
+            "a refused deploy must not trigger a policy restore"
+        );
+    }
+
+    /// `POST /v1/modules` ignores If-Match, so an options redeploy cannot honour it either
+    /// (SPEC-GAPS (k), the 2026-10-03 ruling): refused, never sent, never silently
+    /// unconditional.
+    #[tokio::test]
+    async fn options_redeploy_with_if_match_is_refused_and_nothing_is_written() {
+        let host = host_for(World::with(full_descriptor())).await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let options = crate::host::RequestOptions {
+            if_match: Some("\"e1\"".to_string()),
+            ..Default::default()
+        };
+        let (result, changed) = bounded(deploy_impl(
+            &client.with_bearer(None).with_options(options),
+            dargs(json!({"wall_ms": 20000})),
+            "default",
+            false,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert!(
+            all_text(&result).contains("does not enforce"),
+            "{}",
+            all_text(&result)
+        );
+        assert!(
+            host.requests().iter().all(|r| r.method == "GET"),
+            "nothing may be written"
+        );
+    }
+
+    #[test]
+    fn invalid_option_values_are_invalid_params_at_parse_time() {
+        for bad in [
+            json!({"runs_as": "root"}),
+            json!({"runs_as": "caller"}),
+            json!({"exec": "everyone"}),
+            json!({"invoker": "yes"}),
+            // Only "deny" exists: a "grant"/"allow" would be silently swallowed while a
+            // redeploy keeps the withheld grant, the confidently-false case.
+            json!({"compose": "allow"}),
+            json!({"object": "grant"}),
+            json!({"event": ""}),
+            json!({"llm": true}),
+            json!({"fuel": -1}),
+            json!({"mem_mb": "big"}),
+            json!({"wall_ms": 1.5}),
+            json!({"description": 7}),
+        ] {
+            let mut base = json!({"object":"demo","verb":"shout","kind":"function","source":"x"});
+            if let (Some(b), Some(e)) = (base.as_object_mut(), bad.as_object()) {
+                for (k, v) in e {
+                    b.insert(k.clone(), v.clone());
+                }
+            }
+            let map = base.as_object().cloned();
+            let err = parse_deploy_args(map)
+                .map(|_| ())
+                .expect_err(&format!("{bad} must be refused"));
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad}");
+        }
+    }
+
+    // --- D12: an elevated verb that uses llm ------------------------------------------------
+
+    const LLM_SOURCE: &str = "function invoke(i) { return llm.complete({prompt: String(i)}); }";
+
+    fn d12_warnings(result: &CallToolResult) -> Vec<String> {
+        structured(result)
+            .get("warnings")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|w| w.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The one sentence the model must read: it names `llm`, the spend consequence, the
+    /// `execute` policy and the connector.
+    fn assert_d12_warning(result: &CallToolResult) {
+        let warnings = d12_warnings(result);
+        assert_eq!(warnings.len(), 1, "exactly one D12 warning: {warnings:?}");
+        let w = warnings[0].to_lowercase();
+        for needle in ["llm", "execute", "spend", "connector"] {
+            assert!(w.contains(needle), "warning must mention {needle:?}: {w}");
+        }
+        assert!(
+            all_text(result).to_lowercase().contains("spend"),
+            "the warning must be in the model-visible text too, not only structuredContent: {}",
+            all_text(result)
+        );
+        assert_ne!(
+            result.is_error,
+            Some(true),
+            "the warning is non-blocking: {}",
+            all_text(result)
+        );
+    }
+
+    fn assert_no_warning(result: &CallToolResult) {
+        assert!(
+            d12_warnings(result).is_empty(),
+            "{:?}",
+            d12_warnings(result)
+        );
+        assert!(
+            !all_text(result).to_lowercase().contains("spend policy"),
+            "{}",
+            all_text(result)
+        );
+    }
+
+    #[tokio::test]
+    async fn d12_warns_when_a_new_owner_verb_uses_llm() {
+        let host = host_for(World::absent()).await;
+        let (result, changed) =
+            deploy(&host, json!({"runs_as": "owner", "source": LLM_SOURCE})).await;
+        assert!(changed, "the warning never blocks the deploy");
+        assert_eq!(module_posts(&host).len(), 1);
+        assert_d12_warning(&result);
+    }
+
+    #[tokio::test]
+    async fn d12_is_silent_for_runs_as_without_llm() {
+        let host = host_for(World::absent()).await;
+        let (result, _) = deploy(
+            &host,
+            json!({"runs_as": "owner", "source": "function invoke(i){ return 1; }"}),
+        )
+        .await;
+        assert_no_warning(&result);
+    }
+
+    #[tokio::test]
+    async fn d12_is_silent_for_llm_without_runs_as() {
+        let host = host_for(World::absent()).await;
+        let (result, _) = deploy(&host, json!({"source": LLM_SOURCE})).await;
+        assert_no_warning(&result);
+    }
+
+    #[tokio::test]
+    async fn d12_matches_the_llm_global_not_a_substring_of_another_word() {
+        for source in [
+            "function invoke(i){ return 'hellmouth' + allmighty(); }",
+            "function invoke(i){ var llmx = 1; return llmx; }",
+        ] {
+            let host = host_for(World::absent()).await;
+            let (result, _) = deploy(&host, json!({"runs_as": "owner", "source": source})).await;
+            assert_no_warning(&result);
+        }
+        for source in [
+            "function invoke(i){ const l = llm; return l.complete({}); }",
+            "function invoke(i){ return globalThis.llm.complete({}); }",
+        ] {
+            let host = host_for(World::absent()).await;
+            let (result, _) = deploy(&host, json!({"runs_as": "owner", "source": source})).await;
+            assert_d12_warning(&result);
+        }
+    }
+
+    /// The verb is ALREADY owner-run: a source-only redeploy (a bare PUT, no options) that
+    /// adds `llm` is the exact path a bridge that only looked at the arguments would miss.
+    /// The runs-as is known from discovery's descriptor.
+    #[tokio::test]
+    async fn d12_warns_on_a_source_only_redeploy_of_an_existing_owner_verb() {
+        let host = host_for(World::with(full_descriptor())).await;
+        let (result, _) = deploy(&host, json!({"source": LLM_SOURCE})).await;
+        assert!(module_posts(&host).is_empty(), "still a bare PUT");
+        assert_d12_warning(&result);
+    }
+
+    #[tokio::test]
+    async fn d12_is_silent_on_a_source_only_redeploy_of_a_caller_run_verb() {
+        let host = host_for(World::with(plain_descriptor())).await;
+        let (result, _) = deploy(&host, json!({"source": LLM_SOURCE})).await;
+        assert_no_warning(&result);
+    }
+
+    #[tokio::test]
+    async fn d12_warns_on_an_options_redeploy_of_an_existing_owner_verb() {
+        let host = host_for(World::with(full_descriptor())).await;
+        let (result, _) = deploy(&host, json!({"wall_ms": 20000, "source": LLM_SOURCE})).await;
+        assert_d12_warning(&result);
+    }
+
+    #[tokio::test]
+    async fn d12_warns_when_an_options_redeploy_makes_a_plain_verb_owner_run() {
+        let host = host_for(World::with(plain_descriptor())).await;
+        let (result, _) = deploy(&host, json!({"runs_as": "owner", "source": LLM_SOURCE})).await;
+        assert_d12_warning(&result);
+    }
+}

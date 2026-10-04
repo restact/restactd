@@ -609,6 +609,7 @@ pub(crate) mod mock {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
+    #[derive(Clone)]
     pub(crate) struct CapturedRequest {
         pub(crate) method: String,
         pub(crate) path: String,
@@ -668,6 +669,95 @@ pub(crate) mod mock {
             captured
         });
         (format!("http://{addr}"), handle)
+    }
+
+    /// A canned reply: status, extra header lines (each ending `\r\n`), body.
+    pub(crate) type Reply = (u16, String, Vec<u8>);
+
+    /// A JSON reply with `content-type: application/json`.
+    pub(crate) fn json_reply(status: u16, body: &serde_json::Value) -> Reply {
+        (
+            status,
+            "content-type: application/json\r\n".to_string(),
+            body.to_string().into_bytes(),
+        )
+    }
+
+    /// A `problem+json` reply.
+    pub(crate) fn problem_reply(status: u16, detail: &str) -> Reply {
+        (
+            status,
+            "content-type: application/problem+json\r\n".to_string(),
+            serde_json::json!({"status": status, "detail": detail})
+                .to_string()
+                .into_bytes(),
+        )
+    }
+
+    /// A mock host that answers by ROUTE (a handler sees every request and decides), not
+    /// by arrival order, and keeps serving until dropped. A regression that sends more,
+    /// fewer or different requests than expected therefore fails an assertion on
+    /// `requests()` instead of leaving a `JoinHandle` awaited forever.
+    pub(crate) struct MockHost {
+        pub(crate) url: String,
+        captured: std::sync::Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockHost {
+        pub(crate) fn requests(&self) -> Vec<CapturedRequest> {
+            self.captured
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for MockHost {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    pub(crate) async fn mock_router(
+        mut handler: impl FnMut(&CapturedRequest) -> Reply + Send + 'static,
+    ) -> MockHost {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let request = read_request(&mut socket).await;
+                let (status, extra_headers, body) = handler(&request);
+                if let Ok(mut guard) = sink.lock() {
+                    guard.push(request);
+                }
+                let head = format!(
+                    "HTTP/1.1 {status} status\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.flush().await;
+            }
+        });
+        MockHost {
+            url: format!("http://{addr}"),
+            captured,
+            task,
+        }
+    }
+
+    /// Await `fut`, failing the test (rather than hanging it) after 15 s. Every M9 test
+    /// that awaits a mock goes through this, so a regressed bridge is a crisp red.
+    pub(crate) async fn bounded<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(15), fut)
+            .await
+            .expect("test future did not finish within 15 s (a hang is a failure)")
     }
 
     /// Read a request head (method/path/headers) off `socket`, then the declared

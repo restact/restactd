@@ -3497,4 +3497,108 @@ mod tests {
             );
         }
     }
+
+    // --- M9 task 2: deploy_verb schema (DESIGN.md D23) ---------------------------------
+
+    #[test]
+    fn deploy_verb_schema_always_offers_the_ungated_options() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = deploy_properties(&catalog);
+        for key in ["fuel", "mem_mb", "wall_ms"] {
+            assert_eq!(
+                props.get(key).and_then(|p| p.get("type")),
+                Some(&Value::from("integer")),
+                "{key} is an integer option"
+            );
+            assert!(
+                props[key].get("minimum").is_some(),
+                "{key} must not allow negatives"
+            );
+        }
+        for key in ["compose", "object", "event", "llm"] {
+            assert_eq!(
+                props.get(key).and_then(|p| p.get("enum")),
+                Some(&serde_json::json!(["deny"])),
+                "{key} can only withhold: a grant is never offered"
+            );
+        }
+        assert!(props.contains_key("description"));
+        assert_eq!(
+            find_tool(&catalog, DEPLOY_VERB_TOOL_NAME)
+                .input_schema
+                .get("additionalProperties"),
+            Some(&Value::Bool(false))
+        );
+        for key in GATED_ARGS {
+            assert!(
+                !props.contains_key(key),
+                "'{key}' leaked with the gate closed"
+            );
+        }
+    }
+
+    #[test]
+    fn deploy_verb_gated_arguments_have_the_right_shapes_and_the_d12_hazard_in_runs_as() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            allow_verb_admin: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = deploy_properties(&catalog);
+        assert_eq!(props["runs_as"]["enum"], serde_json::json!(["owner"]));
+        assert_eq!(props["invoker"]["type"], "boolean");
+        assert_eq!(
+            props["exec"]["enum"],
+            serde_json::json!(["public", "owner"])
+        );
+        let runs_as = props["runs_as"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase();
+        assert!(
+            runs_as.contains("llm") && runs_as.contains("spend"),
+            "the model must be warned BEFORE it calls: an owner verb that uses llm makes its \
+             execute policy the spend policy of every connector it names: {runs_as}"
+        );
+    }
+
+    /// M9 review N1: the `if_match` description was a garbled fragment ("sent as If-Match:
+    /// the redeploy (PUT :code) of an EXISTING route. A new route is created ...").
+    #[test]
+    fn deploy_verb_if_match_description_is_a_readable_redeploy_only_sentence() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let text = deploy_properties(&catalog)["if_match"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let lower = text.to_lowercase();
+        assert!(
+            lower.contains("redeploy") && lower.contains("only"),
+            "must say it is for a redeploy only: {text}"
+        );
+        assert!(
+            lower.contains("new route") || lower.contains("new verb"),
+            "must say what happens on a new route: {text}"
+        );
+        assert!(
+            !text.contains("If-Match: the redeploy") && !lower.contains("if-match: the "),
+            "the fragment join is back: {text}"
+        );
+        assert!(
+            text.trim_start().starts_with(|c: char| c.is_uppercase()),
+            "starts a sentence: {text}"
+        );
+    }
 }
