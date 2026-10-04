@@ -813,7 +813,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             serde_json::json!({
                 "type": "string",
                 "enum": ["deny"],
-                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares; a grant is never offered here, and a redeploy keeps anything already withheld.")
+                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares; a grant is never offered here. Only a source-only redeploy keeps a verb's existing withholds.")
             }),
         );
     }

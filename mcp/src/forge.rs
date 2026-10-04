@@ -207,7 +207,15 @@ pub async fn deploy_impl(
             ));
         }
     };
-    let existing = doc.verbs.iter().find(|entry| entry.route == route);
+    // The host keys verbs by a normalized route, so compare canonical forms, and from here on
+    // address the verb by the route discovery names (never the caller's spelling): an alias
+    // of an existing route must not reach the create path, whose POST replaces the verb.
+    let wanted = canonical_route(&route);
+    let existing = doc
+        .verbs
+        .iter()
+        .find(|entry| canonical_route(&entry.route) == wanted);
+    let route = existing.map_or(route, |entry| entry.route.clone());
     let route_exists = existing.is_some();
     let options_redeploy = route_exists && has_option_arguments(&args);
     // `POST /v1/modules` (a new route, or an options redeploy) ignores If-Match; only
@@ -294,6 +302,31 @@ pub async fn deploy_impl(
             Ok((result, false))
         }
     }
+}
+
+/// The host's registry key for a route, so two spellings the host treats as one verb compare
+/// equal. Mirrors `host/src/registry.rs` and `host/src/wasm_exec/types.rs` (a copy: `mcp/`
+/// does not depend on `restact-host`): split on the LAST `:` (`split_route`), drop empty
+/// object-path segments (`split_segments`), and read every `{...}` segment as the one
+/// wildcard, rendered `{id}` (`parse_pattern`/`render_path`, which is how discovery
+/// prints it). A route with no `:` is a verb on the empty object path.
+pub(crate) fn canonical_route(route: &str) -> String {
+    let (path, verb) = match route.rsplit_once(':') {
+        Some((path, verb)) => (path, verb),
+        None => ("", route),
+    };
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('{') && s.ends_with('}') {
+                "{id}"
+            } else {
+                s
+            }
+        })
+        .collect();
+    format!("{}:{verb}", segments.join("/"))
 }
 
 /// D12 (upstream ADR-0095 B4), echoed to the model when an owner-run verb uses `llm`.
@@ -1061,8 +1094,8 @@ mod tests {
     }
 }
 
-/// M9 task 2 (DESIGN.md D23): `deploy_verb` options, declaration-preserving redeploys,
-/// the `created` flag and the D12 echo. Written BEFORE the implementation; every test
+/// M9 task 2 (DESIGN.md D23): `deploy_verb` options on new verbs, the refused options
+/// redeploy, the `created` flag and the D12 echo. Written BEFORE the implementation; every test
 /// goes through `parse_deploy_args(json)`, never a `DeployArgs` literal, so the tests do
 /// not depend on how the implementer shapes the struct.
 ///
@@ -1419,10 +1452,6 @@ mod m9_deploy_tests {
         assert_eq!(structured(&result)["created"], json!(false));
     }
 
-    // --- options redeploy (V2): declaration-preserving -------------------------------------
-
-    // --- policy: read before and after, restore unless exec was given ----------------------
-
     // --- options redeploy of an existing route is refused (review B1, orchestrator ruling) ---
 
     /// Every option, each alone, on an existing route: a tool error naming it, and nothing
@@ -1518,6 +1547,138 @@ mod m9_deploy_tests {
             query(&one_post(&host)).get("lang").map(String::as_str),
             Some("text/javascript")
         );
+    }
+
+    // --- alias spellings of an existing route (review R1) ----------------------------------
+
+    /// The host normalizes object paths (empty segments dropped, every `{...}` is one
+    /// wildcard), so `demo/`, `/demo` and `demo//` ARE `demo:shout`. An options call must be
+    /// refused (never a replacing POST) and a source-only call must PUT the canonical route.
+    #[test]
+    fn canonical_route_mirrors_the_hosts_normalization() {
+        // split on the LAST colon
+        assert_eq!(canonical_route("a:b:c"), "a:b:c");
+        assert_eq!(canonical_route(":bulk"), ":bulk");
+        assert_eq!(canonical_route("noColon"), ":noColon");
+        // empty segments are dropped
+        assert_eq!(canonical_route("//a//b/:v"), "a/b:v");
+        assert_eq!(canonical_route("demo/:shout"), "demo:shout");
+        // every {...} segment is the one wildcard, spelled {id}
+        assert_eq!(canonical_route("t/{wsid}/x/{y}:v"), "t/{id}/x/{id}:v");
+        // a brace that is not a whole segment is a literal
+        assert_eq!(canonical_route("t/a{b}:v"), "t/a{b}:v");
+        // distinct verbs / literals stay distinct
+        assert_ne!(canonical_route("a:v"), canonical_route("a:w"));
+        assert_ne!(canonical_route("a/b:v"), canonical_route("a/c:v"));
+    }
+
+    #[tokio::test]
+    async fn alias_spellings_of_an_existing_route_are_the_existing_route() {
+        for alias in ["demo/", "/demo", "demo//", "//demo//"] {
+            let host = host_for(World::with(full_descriptor())).await;
+            let (result, changed) = deploy(&host, json!({"object": alias, "wall_ms": 3000})).await;
+            assert_eq!(result.is_error, Some(true), "{alias}");
+            assert!(!changed, "{alias}");
+            assert!(module_posts(&host).is_empty(), "{alias}: no replacing POST");
+
+            let host = host_for(World::with(full_descriptor())).await;
+            let (result, changed) = deploy(&host, json!({"object": alias})).await;
+            assert_ne!(
+                result.is_error,
+                Some(true),
+                "{alias}: {}",
+                all_text(&result)
+            );
+            assert!(changed, "{alias}");
+            assert!(
+                module_posts(&host).is_empty(),
+                "{alias}: source-only must not POST"
+            );
+            assert!(
+                host.requests()
+                    .iter()
+                    .any(|r| r.method == "PUT" && r.path == format!("/v1/{ROUTE}/code")),
+                "{alias}: the PUT targets the discovery route, got {:?}",
+                host.requests()
+                    .iter()
+                    .map(|r| format!("{} {}", r.method, r.path))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(structured(&result)["created"], json!(false), "{alias}");
+        }
+    }
+
+    /// `things/{wsid}` is the registry key `things/{id}`; discovery renders `{id}`.
+    #[tokio::test]
+    async fn template_spellings_match_the_discovery_wildcard() {
+        for alias in [
+            "things/{wsid}",
+            "things/{id}/",
+            "/things/{id}",
+            "things//{x}",
+        ] {
+            let host = mock_router(move |req| {
+                let path = req.path.split('?').next().unwrap_or("").to_string();
+                match (req.method.as_str(), path.as_str()) {
+                    ("GET", "/.well-known/restact") => json_reply(
+                        200,
+                        &json!({"service": {}, "verbs": [{"route": "things/{id}:inc",
+                            "verb": {"name": "inc", "kind": "function", "runsAs": "owner",
+                                     "sourceMediaType": "text/javascript"}}]}),
+                    ),
+                    ("PUT", p) if p.ends_with("/code") => (204, String::new(), Vec::new()),
+                    ("POST", _) => json_reply(201, &json!({})),
+                    _ => problem_reply(404, "mock"),
+                }
+            })
+            .await;
+            let client = HostClient::new(&host.url, None).unwrap();
+            let args = |extra: Value| {
+                let mut m = json!({"object": alias, "verb": "inc", "kind": "function", "source": "return 1;"});
+                if let (Some(b), Some(e)) = (m.as_object_mut(), extra.as_object()) {
+                    b.extend(e.clone());
+                }
+                parse_deploy_args(m.as_object().cloned()).unwrap()
+            };
+            let (r, _) = bounded(deploy_impl(
+                &client.with_bearer(None),
+                args(json!({"wall_ms": 9})),
+                "default",
+                false,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(r.is_error, Some(true), "{alias}");
+            let (r, _) = bounded(deploy_impl(
+                &client.with_bearer(None),
+                args(json!({})),
+                "default",
+                false,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(r.is_error, Some(true), "{alias}");
+            assert!(module_posts(&host).is_empty(), "{alias}: never POST");
+            assert!(
+                host.requests().iter().any(|q| q.method == "PUT"
+                    && q.path.replace("%7B", "{").replace("%7D", "}")
+                        == "/v1/things/{id}:inc/code"),
+                "{alias}: PUT goes to the discovery route"
+            );
+        }
+    }
+
+    /// A non-default `language` on a create is the one sent.
+    #[tokio::test]
+    async fn create_with_a_non_default_language_sends_it() {
+        let host = host_for(World::absent()).await;
+        let (_, _) = deploy(&host, json!({"language": "text/x-custom"})).await;
+        let post = one_post(&host);
+        assert_eq!(
+            query(&post).get("lang").map(String::as_str),
+            Some("text/x-custom")
+        );
+        assert_eq!(post.header("content-type"), Some("text/x-custom"));
     }
 
     // --- refusals ---------------------------------------------------------------------------

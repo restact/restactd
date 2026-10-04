@@ -299,3 +299,8 @@ private-by-default upload and no atomic create-with-policy, so `deploy_verb` ref
 redeploy of an existing route (DESIGN.md D23); a new verb created with options, including
 `runs_as=owner`, is public between its create and its policy write (pre-existing; the web UI's path
 is the same). Closed by a host change in the next PR, not by this bridge.
+
+**Related (M9 task 2): create is not create-only.** `POST /v1/modules` has no create-only
+precondition, so the bridge's check ("the route is absent from discovery") and its POST are not
+atomic: a verb created by another caller in between is replaced, policy reset included. The bridge
+cannot close this. PR B adds `If-None-Match: *` on `POST /v1/modules`, and the bridge will send it.

@@ -341,6 +341,25 @@ run_deploy_round() {
     fi
   done
 
+  # --- an ALIAS spelling of the existing route ("demo/") is the existing route (review R1): an
+  # options call is refused, a source-only call is a PUT that keeps runsAs, and the policy holds ---
+  BEFORE=$(meta_of demo:pol)
+  PBEFORE=$(policy_of demo:pol)
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo/","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:2}; }","wall_ms":1500}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
+     && [ "$(meta_of demo:pol)" = "$BEFORE" ] && [ "$(policy_of demo:pol)" = "$PBEFORE" ]; then
+    ok "alias object 'demo/' with an option: refused, meta and policy untouched"
+  else
+    bad "alias options redeploy should be refused: $BODY"
+  fi
+  mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo/","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:3}; }"}}'
+  if printf '%s' "$BODY" | jq -e '.result.isError != true and .result.structuredContent.created == false' >/dev/null 2>&1 \
+     && [ "$(meta_of demo:pol)" = "$BEFORE" ] && [ "$(policy_of demo:pol)" = "$PBEFORE" ]; then
+    ok "alias object 'demo/' source-only: created:false, runsAs/limits/description and policy kept"
+  else
+    bad "alias source-only redeploy replaced or misreported: $BODY"
+  fi
+
   # --- source-only redeploy: declarations and policy untouched, created:false ---
   BEFORE=$(meta_of demo:pol)
   mcp_req tools/call '{"name":"deploy_verb","arguments":{"object":"demo","verb":"pol","kind":"action","source":"function invoke(i){ return {ok:true,v:5}; }"}}'

@@ -1381,7 +1381,7 @@ the catalog; the tasks that read files own the path confinement.
 
 **Request options.** `if_match` (sent as `If-Match`) is offered ONLY where the host enforces it:
 `put_object`, `delete_object`, and `deploy_verb` on a REDEPLOY of an existing route (`PUT :code`).
-The host ignores `If-Match` on `DELETE :code`, `POST /v1/modules` (a new route, or an options redeploy, D23), `PUT :policy`,
+The host ignores `If-Match` on `DELETE :code`, `POST /v1/modules` (a new route; D23 refuses an options redeploy rather than use it), `PUT :policy`,
 `PUT :props` and `POST :rollback`, and `conditional-requests` is a data-plane token that says nothing about those
 routes (`SPEC-GAPS.md` (k)). So `delete_verb`, `rollback_verb`, `set_verb_policy` and
 `set_verb_props` do not carry the argument in their schema, and every dispatcher refuses it at call
@@ -1466,3 +1466,16 @@ that uses `llm` makes its `execute` policy the spend policy of every connector i
 ADR-0095 B4). Non-blocking. The runs-as comes from the argument (create) or discovery's `runsAs`
 (source-only redeploy). Detection is textual (identifier `llm`, no identifier character either
 side), so a string or comment over-warns; obfuscated access is a documented residual.
+
+**Route aliases.** The host keys verbs by a normalized route (empty object segments dropped, every
+`{...}` segment one wildcard, discovery printing it `{id}`), so `demo/`, `/demo` and
+`things/{wsid}` name the verbs `demo:..` and `things/{id}:..`. The bridge compares canonical forms
+(`forge::canonical_route`, a copy of the host's rules: `mcp/` does not depend on `restact-host`)
+and addresses the verb by the route discovery names. A raw string compare let an alias reach the
+create path, whose `POST /v1/modules` replaces the verb with its policy reset to public.
+
+**Known residual: the check and the POST are not atomic.** The bridge reads discovery, then POSTs a
+create. `POST /v1/modules` has no create-only precondition, so a verb created by another caller in
+between is replaced (policy reset, declarations lost). No bridge-side fix exists. PR B adds
+`If-None-Match: *` on `POST /v1/modules` (a create-only precondition) and the bridge will send it
+on every create; the born-private upload path alone closes the exposure but not the overwrite.
