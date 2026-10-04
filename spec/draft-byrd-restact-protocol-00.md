@@ -395,7 +395,7 @@ GET    /obj:verb/code       read code (Accept picks the form)
 PUT    /obj:verb/code       replace code (Content-Type=language; see below for create)
 DELETE /obj:verb/code       remove the verb on this object
 GET    /obj:verb/policy     read the authorization policy
-PUT    /obj:verb/policy     replace the authorization policy
+PUT    /obj:verb/policy     set the authorization policy (omitted actions keep their value)
 GET    /obj:verb/meta       read metadata (owner, limits, caps, graph)
 GET    /obj:verb/history    read deployment history (OPTIONAL; {{verb-history}})
 POST   /obj:verb/rollback   roll code back to a prior deployment (OPTIONAL; {{verb-history}})
@@ -653,6 +653,18 @@ alongside the code body; a server MAY offer an
 equivalent manifest form, but MUST document a profile through which every declaration above is
 expressible, so a verb's deployment is portable rather than reference-only.
 
+**Discovering the reference profile (OPTIONAL).** A server MAY advertise the
+`verb-reference-deployment` feature token ({{discovery}}). A server that advertises it MUST accept
+verb creation and replacement through the reference profile above (`POST /v1/modules` with those
+query parameters and the code as the body). The token states only that the endpoint exists with
+this profile: it authorizes nobody, and every deployment through it remains subject to
+authentication, authorization ({{authz}}) and any object-binding gate ({{object-binding}}). Its
+absence does not mean the profile is absent (servers that predate the token offer it unadvertised),
+so a client that does not see the token MAY still attempt the reference profile; if the server
+refuses it as unsupported (for example `404`, `405` or `501`), the client MUST surface that
+refusal to its user plainly, as this server not accepting deployment through the reference profile,
+and MUST NOT treat it as a transient failure to retry.
+
 **Description (OPTIONAL).** A deployment MAY also declare a **description**: prose, for people and
 for models, stating what the verb does and what input it expects. It is documentation, not a
 declaration of behavior: it has no effect on invocation, authorization, or any other property, and a
@@ -667,11 +679,12 @@ that presents it to a model SHOULD attribute it to the verb's deployer and treat
 input, like any other deployer-authored data.
 
 **Born policy.** A verb created through a deployment profile is born with a policy ({{authz}})
-whose owner is the deployer. Which actions that born policy grants to principals other than the
-owner is server-defined and MUST be documented, except on a server that advertises the
-`verb-private-default` feature token ({{discovery}}): there, the born policy admits only the
-`owner` matcher for every action (`read`, `execute`, `write`), and the owner widens it through
-`PUT …:verb/policy`. The reference profile's `exec` parameter is a shorthand for the `execute`
+whose owner is the deployer. On a server that does not advertise the `verb-private-default`
+feature token ({{discovery}}), the born policy is the fixed default the simple profile states
+(`read: public`, `execute: public`, `write: owner`, {{simple-profile}}). On a server that
+advertises it, the born policy admits only the `owner` matcher for every action (`read`,
+`execute`, `write`), and the owner widens it through `PUT …:verb/policy`. A client can tell the two
+apart only through the token. The reference profile's `exec` parameter is a shorthand for the `execute`
 action alone. On such a server it MUST accept exactly `public` or `owner`, MUST refuse any other
 value, including an empty one, with `400` (`invalid-input`), and sets `execute` to that single
 matcher without touching any other action. The born policy governs who may invoke the verb and
@@ -753,7 +766,7 @@ a client MUST NOT rely on any verb-management precondition other than `If-Match`
 `PUT …:verb/code`; a server that does not advertise it MAY ignore the others.
 
 **Per-property validators.** A server supporting this profile MUST give each mutable verb property
-its own strong entity tag {{RFC7232}}: `code`, whose tag is the one `GET …:verb/code` returns for
+its own strong entity tag ({{RFC9110}}, Section 8.8.3): `code`, whose tag is the one `GET …:verb/code` returns for
 the verb's source representation (or its executable, for a verb with no source representation,
 {{languages}}); `policy`; and, where the server exposes it, `props` ({{data-properties}}). A `GET` of
 each MUST carry its tag in `ETag`, and a successful `PUT` of it, or a rollback ({{verb-history}})
@@ -774,19 +787,23 @@ precondition is compared against the property as a `GET` at the request's own pa
 **Create-only deployment.** A server supporting this profile MUST honour `If-None-Match: *` on its
 deployment profile (`POST /v1/modules` in the reference profile). If the request would otherwise be
 a replacement ({{deployment}}), because a definition exists on the same path pattern and verb name,
-the server MUST respond `412` and change nothing. Path patterns are compared as replacement compares
-them: empty segments are ignored, and any brace-delimited wildcard segment (for example `{x}`) is
-the same wildcard as `{id}`. The existence check and the creation MUST be one atomic step: of
+the server MUST respond `412` and change nothing, unless the deployer could not have replaced the
+existing verb, in which case that refusal (`401`/`403`) comes first (Evaluation, below). Path
+patterns are compared as for replacement ({{deployment}}); a server that accepts other spellings of
+a pattern MUST canonicalize them identically for both comparisons. The existence check and the creation MUST be one atomic step: of
 concurrent create-only requests for the same pattern and verb name, at most one succeeds, and every
 other receives `412`. `If-None-Match: *` is the only precondition the deployment profile accepts
 under this profile; a server MUST refuse any other `If-None-Match` value, and any `If-Match`, with
-`400` (`invalid-input`) rather than ignore it. A conditional replacement uses `If-Match` on
-`PUT …:verb/code`.
+`400` (`invalid-input`) rather than ignore it. This deliberately fails loud where an unsupported
+precondition is commonly ignored: a client that expected a conditional replacement must not
+silently replace. A conditional replacement uses `If-Match` on `PUT …:verb/code`.
 
-**Evaluation.** A server MUST evaluate these preconditions only when the same request without them
-would have succeeded ({{RFC7232}}, Section 5). Authentication, authorization ({{authz}}) and any
-object-binding refusal ({{object-binding}}) take precedence, so a caller without authority for the
-write learns nothing from the tag comparison. Apart from create-only, a precondition here carries
+**Evaluation.** Authentication, authorization ({{authz}}) and any object-binding refusal
+({{object-binding}}) MUST be decided before these preconditions are evaluated, so a caller without
+authority for the write receives that refusal and learns nothing from the tag comparison. Other
+failures are ordered as {{RFC9110}}, Section 13.2.1 allows: a server MAY answer `412` before it
+validates the request content, for example for a stale `If-Match` on a `PUT …:verb/code` whose body
+is also invalid, or a create-only deployment whose module it has not yet compiled. Apart from create-only, a precondition here carries
 at least the best-effort semantics of the `conditional` level ({{consistency-txn}}). A server SHOULD
 evaluate it in the same serialized step as the write, so that at most one of two concurrent
 conditional writers to the same property succeeds.
@@ -1129,21 +1146,25 @@ MUST reject it in verb policy with `400`. The comparison is an exact, single-val
 feature) and lets a verb's audience follow an object's: it admits exactly the principals that may
 `read` the object at `<path>`, so sharing that object shares the verb, and unsharing it unshares the
 verb. `<path>` is a concrete object path in the data-plane grammar ({{addressing}}), with no leading
-`/`, no wildcard segment, and no verb. A server supporting it:
+`/`, no wildcard segment, no `.` or `..` segment, and no verb; a server MUST reject any other path
+with `400` (`invalid-input`) and MUST NOT normalize it. A server supporting it:
 
 * MUST evaluate it per request, against current state, as the object-level `read` decision a
   data-plane `GET` of `<path>` by the same principal and the same credential would reach
   ({{object-policy-inheritance}}, {{path-scoped-tokens}}). A matcher admits the principal only if
   that `GET` would return the object.
 * MUST treat an absent object, or one the principal may not read, as a non-match. If the server
-  cannot complete the evaluation (for example, its store is unavailable), it MUST refuse the access
-  rather than evaluate the rule either way.
+  cannot complete the evaluation (for example, its store is unavailable), it MUST fail the request
+  with a server error (`5xx`) rather than treat the matcher as either a match or a non-match.
 * MUST accept it only in verb policy, and MUST reject it with `400` (`invalid-input`) in object
-  policy (`$policy`) and in per-property ACLs. This mirrors `prop:` being refused in verb policy, and
-  it rules out recursion: an object's `read` decision never consults a `readers:` matcher.
+  policy (`$policy`) and in per-property ACLs. This mirrors `prop:` being refused in verb policy.
+* MUST treat a `readers:` matcher found in object policy or in a per-property ACL, however it came
+  to be stored, as a non-match, and MUST NOT evaluate it. An object's `read` decision therefore never
+  consults a `readers:` matcher, which rules out recursion.
 
-Because admission depends on the caller, the response of a function gated by it is never
-caller-independent in the sense of the caching rule in {{taxonomy}}, whatever its bytes.
+As with every matcher other than `public`, admission depends on the caller, so a function gated by
+it is never caller-independent in the sense of the caching rule in {{taxonomy}}; unlike the others,
+a `readers:` admission can change with no change to the verb.
 
 **The anonymous principal.** A request without an authenticated identity carries the **anonymous**
 principal, which has no `sub` and is a single shared identity — every unauthenticated caller is the
@@ -1162,7 +1183,7 @@ Actions include `read` (with `read-data` / `read-code` refinements), `write`, `e
 granted only if at least one `allow` rule matches and no `deny` rule matches; with no matching rule,
 access is denied.
 
-## The simple (MOO-style) profile
+## The simple (MOO-style) profile {#simple-profile}
 
 A compact profile expresses the common case — an owner plus per-action public flags:
 
@@ -1177,9 +1198,14 @@ This profile is a **bidirectional projection** of the canonical policy. The expa
 profile field whose name is an action (`read`, `write`, `execute`, `delete`) maps to a single
 canonical **`allow`** rule for that action whose subject-matcher set is the field's value — a single
 matcher token or an array of them (an OR-list: the action is permitted if any matcher admits the
-caller). The `owner` field sets the resource's `$owner`; an omitted action field takes that action's
-default. For an object, that is `read: public`, `write: owner`, `delete: owner`. For a verb, it is the
-action's value in the server's born policy ({{deployment}}): `read: public`, `execute: public`,
+caller). The `owner` field sets the resource's `$owner`. In a **complete** policy document (one that
+states the policy as a whole, such as the policy a resource is created with or one rendered back
+from a canonical policy), an omitted action field takes that action's default. A **partial** update
+of an existing verb's policy (`PUT …:verb/policy`, {{verb-properties}}) is different: an action the
+body omits MUST keep its current value, and an omitted `owner` keeps the current owner, so a
+narrowing update such as `{"execute": "owner"}` never re-opens another action to its default. For
+an object, the defaults are `read: public`, `write: owner`, `delete: owner`. For a verb, they are
+the values of the server's born policy ({{deployment}}): `read: public`, `execute: public`,
 `write: owner` on a server that does not advertise `verb-private-default`, and `owner` for every
 action on one that does. The profile emits **no
 `deny` rules**, so its expansion is a deny-free policy on which deny-overrides reduces to "allow if

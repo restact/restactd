@@ -28,7 +28,9 @@ advertises.
 ```
 
 Unauthenticated requests get a redacted view (per-property `default`/`acl`
-stripped); an authenticated read of `…:<verb>/meta` serves the full descriptor.
+stripped); an authenticated read of `…:<verb>/meta` that the verb's `read`
+policy admits serves the full descriptor (a born-private verb's `meta` is
+owner-only, `403` for others).
 
 ## Service fields that change client behavior
 
@@ -46,7 +48,7 @@ stripped); an authenticated read of `…:<verb>/meta` serves the full descriptor
 | Token | Unlocks |
 |---|---|
 | `data-plane` | bare-object `GET`/`PUT`/`DELETE /v1/<obj>` |
-| `code-management` | `POST /v1/modules` + `:verb/code` management |
+| `code-management` | `:verb/code` and the verb-property plane (`POST /v1/modules` is `verb-reference-deployment`, though older hosts offer it unadvertised) |
 | `composition` | verbs calling verbs (`?calls=` declarations) |
 | `source-languages` | non-wasm source uploads (with `acceptedSourceLanguages`) |
 | `conditional-requests` | `ETag` / `If-Match` / `If-None-Match` |
@@ -65,6 +67,7 @@ stripped); an authenticated read of `…:<verb>/meta` serves the full descriptor
 | `compose-patterns` | wildcard `*:<verb>` entries in `?calls=` |
 | `runs-as-owner` | `?runs_as=owner` deploys (setuid-style verbs) |
 | `verb-private-default` | new verbs are born owner-only; `exec=public`\|`owner` is strict; an owner re-upload keeps the policy (ADR-0108) |
+| `verb-reference-deployment` | `POST /v1/modules` (the reference deployment profile) is offered; absent on older hosts that offer it anyway (ADR-0108) |
 | `verb-conditional-requests` | per-facet `ETag`s on `:verb/code`/`policy`/`props`, `If-Match` on every verb-management write, `If-None-Match: *` create-only `POST /v1/modules` (ADR-0108) |
 | `active-properties` / `bare-path-accessor-dispatch` / `set-list-accessors` | accessor-verb dispatch details |
 | `lifecycle-hooks` | `onCreate`/`onChange`/`onDelete` hook firing |

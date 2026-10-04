@@ -248,7 +248,9 @@ cannot invoke it or read its properties until the owner shares it with `PUT …/
 one-step shorthand for `execute` only: `exec=public` lets anyone invoke it (its `read` stays
 `owner`), and `exec=owner` keeps it owner-only. Any other `exec` value, empty included, is
 `400 invalid-input`. On an anonymous-open host (no auth configured) every caller is the owning
-anonymous principal, so nothing observable changes there.
+anonymous principal, so the born policy makes no observable difference there; strict `exec` and the
+keep-the-policy replacement rule below apply there too. Without the feature, a new verb is born
+`read`/`execute` = `public`, `write` = `owner`.
 
 **Replacing a verb.** A `POST` at a route that already holds a registration replaces it. A
 replacement by the owner **keeps the existing policy**; `exec`, when given, overrides `execute` and
@@ -256,11 +258,18 @@ nothing else. To change any other part of the policy, use `PUT …/policy`. A re
 non-owner holding `write` keeps the policy verbatim and refuses `exec` (`400`, ADR-0060).
 
 **Create-only (feature `verb-conditional-requests`).** Send `If-None-Match: *` to create the verb
-only if the route is free: when a registration already exists at that exact route (empty segments
-ignored, any `{name}` wildcard equal to `{id}`), the host answers `412 precondition-failed` and
-changes nothing, and of concurrent create-only requests for one route at most one succeeds. It is
+only if the route is free: when a registration already exists at that exact route (the reference
+host ignores empty segments and treats any `{name}` wildcard as `{id}`, exactly as for replacement),
+the host answers `412 precondition-failed` and changes nothing, or the replacement's `401`/`403` if
+you could not have replaced that verb. Of concurrent create-only requests for one route at most one
+succeeds. It is
 the only precondition this endpoint accepts: any other `If-None-Match` value, or an `If-Match`, is
 `400`.
+
+**Discovering the endpoint (feature `verb-reference-deployment`, ADR-0108).** A host that advertises
+it accepts `POST /v1/modules` as described here. A host without the token may still accept it (older
+hosts do not advertise it), so a client may try; if the host refuses it as unsupported (`404`,
+`405` or `501`), tell the user this host does not accept verb deployment this way, and do not retry.
 
 ```sh
 curl -X POST --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=docs:summarize&calls=docs:wordCount&exec=public'
@@ -298,7 +307,7 @@ methods. The conventional (RECOMMENDED, not required) names:
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
-| `…/policy` | read the authorization policy (with its own `ETag`†) | replace (fail-closed validation → `400`); owner-only (`manage`) | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
+| `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`) | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | owner, kind, limits, signature, declared caps + call graph | — | — | read-only |
 | `…/props` | declared data properties (with its own `ETag`†) | replace the declarations | — | the data-property profile |
 
@@ -308,15 +317,19 @@ same vocabulary as per-property ACLs and object `$policy`), plus, in verb policy
 `readers:<path>` (feature `readers-matchers`, ADR-0108): it admits whoever may currently `read` the
 object at `<path>`, checked on every request, so sharing or unsharing that object shares or unshares
 the verb. An absent or unreadable object admits no one; `readers:` in object `$policy` or a property
-ACL is `400`. A single matcher may be written as a bare string and reads back as one; a list reads
+ACL is `400`. **Careful:** an object with no `$policy` of its own and no governing anchor is
+publicly readable by default, so `readers:` pointing at it admits every caller, anonymous included.
+Point `readers:` at an object with its own `$policy` or under a governing anchor. A single matcher may be written as a bare string and reads back as one; a list reads
 back as an array. A verb created through `POST /v1/modules` starts owner-only for every action
-(feature `verb-private-default`); `exec=public` opens `execute`. An omitted action in a `PUT` keeps
-its current value. An unrecognized matcher or an empty list → `400`.
+(feature `verb-private-default`); `exec=public` opens `execute`. An action omitted from a
+`PUT …/policy` keeps its current value (ADR-0108 D14), so `{"execute":"owner"}` narrows `execute`
+and leaves `read` and `write` alone. An unrecognized matcher or an empty list → `400`.
 
 † **Conditional management (feature `verb-conditional-requests`, ADR-0108).** `code`, `policy` and
 `props` each carry their own `ETag`, and a policy change never invalidates a code tag (or the
 reverse). `If-Match` is honoured on `PUT`/`DELETE …/code`, `PUT …/policy`, `PUT …/props` and
-`POST …/rollback` (compared with the current code tag); a stale tag is `412 precondition-failed` and
+`POST …/rollback` (compared with the current code tag: use the `ETag` of the default, source
+representation of `GET …/code`, not of an `Accept: application/wasm` read); a stale tag is `412 precondition-failed` and
 nothing changes. Successful `PUT`s return the new tag. Preconditions are checked only after
 authorization: a caller without the right gets its `401`/`403`, never a `412`. Without the token,
 only `PUT …/code` honours `If-Match`.

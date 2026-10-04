@@ -50,11 +50,18 @@
   `If-None-Match: *`, all behind one optional, discovery-advertised feature token. Hosts that do
   not advertise it keep today's behaviour. It lands in the same restact change as born-private,
   because both edit the same handler.
+- **Two gaps the consumer's design review found the same day.** Discovery advertises no token for
+  the endpoint that creates a verb, so a create flow cannot tell whether to offer creation (ruling
+  14). And the draft says `PUT …/policy` replaces the policy and an omitted action takes its default,
+  while the reference host keeps omitted actions; under the draft's reading a narrowing partial
+  update fails open (ruling 15).
 
 ## Decision
 
 D1–D6 make verbs private by default. D7 adds an optional verb-policy matcher, `readers:<path>`, so
 that a verb's audience can follow an object's. D8–D12 add conditional requests to verb management.
+D13 (ruling 14) advertises the reference deployment profile itself, and D14 (ruling 15) fixes what
+a partial `PUT …/policy` means.
 
 ### D1 — A verb created through the deployment profile is born owner-only
 
@@ -62,7 +69,8 @@ A verb created through `POST /v1/modules` is born with every stored action owner
 `read: [owner]`, `execute: [owner]`, `write: [owner]`. `manage` is owner-only as always
 (ADR-0060 D3). The owner is the deployer, as today. Discovery is unchanged: the verb is listed, with
 its kind, capabilities, call graph and description, to every caller (draft §Discovery). What changes
-is who may invoke it and who may read its `code`, `policy`, `meta`, `props` and `history`.
+is who may invoke it and who may read its `code`, `policy`, `meta` and `props`. (`history` is
+`write`-gated, and `write` was already owner-only, so it does not change.)
 
 The reference host gains a second constructor beside `Policy::default_for` (the implementation
 names it; `Policy::owner_only` is suggested) and uses it on the upload path only (D4).
@@ -71,7 +79,7 @@ names it; `Policy::owner_only` is suggested) and uses it on the upload path only
 
 `exec` accepts exactly `public` or `owner`. Any other value, the empty value included, is
 `400 invalid-input`. It fails loud, like `runs_as` and `invoker`
-(`management.rs:449-476`).
+(`management.rs:449-475`).
 
 - `exec=public` sets `execute: [public]`. It is the explicit opt-in to today's public execution.
   `read` stays `[owner]`; widening `read` (or naming any other audience) is a `PUT …/policy`,
@@ -131,13 +139,16 @@ the policy.
 - Conformance gates its born-private checks on it.
 - The name follows the verb plane's `verb-` prefix (`verb-history`, `verb-object-query`).
 
-### D6 — Anonymous hosts are unchanged
+### D6 — The born policy is unobservable on anonymous hosts
 
 On a host with no authentication configured, every caller is the one anonymous principal. That
 principal owns every verb it deploys, and the `owner` matcher admits it for those verbs
 (draft §Authorization policy, the anonymous principal, point 1). A born-private verb is therefore
-invocable and readable by every caller, exactly as before. The observable behaviour of an
-anonymous-open host does not change, and the implementing change proves this with a test.
+invocable and readable by every caller, exactly as before: **the born policy (D1) is unobservable
+on an anonymous-open host**, and the implementing change proves this with a test. D2 and D3 apply
+there as everywhere and are observable: an `exec` value other than `public`/`owner` that used to be
+accepted (and silently meant public) is now a `400`, and an owner re-upload now keeps a policy the
+owner edited instead of resetting it.
 
 ### D7 — `readers:<path>`, an optional verb-policy matcher
 
@@ -154,14 +165,22 @@ shared or unshared. `readers:<path>` names the audience instead of copying it:
 - **Live.** It is evaluated per request against current state, never snapshotted at deploy or at
   policy write. Unsharing the object unshares the verb on the next request.
 - **The path.** A concrete object path in the data-plane grammar, with no leading `/`, no wildcard
-  segment and no verb. An empty, wildcard or verb-bearing path is a `400` at policy write.
+  segment, no `.` or `..` segment and no verb. Any other path is a `400` at policy write, and is
+  never normalized (a server that rewrote `a/../b` to `b` would consult an object nobody wrote).
 - **Fail closed.** An absent object, or one the principal may not read, is a non-match. If the
-  host cannot complete the evaluation (for example, its store is unavailable), it refuses the
-  access.
+  host cannot complete the evaluation (for example, its store is unavailable), the request fails
+  with a server error; the matcher is neither a match nor a non-match that another matcher in the
+  list could outvote.
 - **Verb policy only.** It is valid in a verb's `read`, `execute` and `write` lists. It is a
   `400 invalid-input` in object `$policy` and in per-property ACLs, the mirror of `prop:` being
-  refused in verb policy (ADR-0042). That also rules out recursion: an object's `read` decision
-  never consults a `readers:` matcher, so evaluating one is exactly one object-read check.
+  refused in verb policy (ADR-0042).
+- **Never evaluated outside verb policy.** A `readers:` matcher found in object `$policy` or a
+  per-property ACL, however it came to be stored, is a non-match and is never evaluated. This is
+  normative, not a consequence of the write-time `400`: the reference host's `PUT …/props` validates
+  no matcher today, so such tokens can already be stored, and they load as deny-all. If the shared
+  parser simply learned `readers:`, they would become live on upgrade, both recursing and widening.
+  So an object's `read` decision never consults a `readers:` matcher, and evaluating one is exactly
+  one object-read check.
 - **Feature token `readers-matchers`**, named after `prop-matchers`. The reference host advertises
   it unconditionally. A server without it rejects the token as an unknown matcher (`400`), as
   today.
@@ -201,7 +220,7 @@ Conditional `GET` (`If-None-Match` → `304`) on `policy` and `props` is permitt
 | `PUT …/props` | the `props` validator |
 | `PUT …/code` | unchanged: the representation being replaced (`management.rs:999-1018`) |
 
-The comparison is strong (RFC 7232): a listed tag matches only if it is byte-equal to the
+The comparison is strong (RFC 9110 §8.8.3.2): a listed tag matches only if it is byte-equal to the
 current one, and a weak tag never matches. `*` matches whenever the verb exists. On a mismatch the
 server responds `412` with `restact_code: precondition-failed` and changes nothing. Each comparison
 is against the facet at the request's own path, which is the same effective definition a `GET` at
@@ -214,30 +233,49 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
 - **When it refuses.** If the request would otherwise be a **replacement**, the server responds
   `412 precondition-failed` and changes nothing. A request is a replacement when a definition
   already exists at the same exact path pattern and verb name (ADR-0060 D1), a native default
-  included.
-- **How routes are matched.** The comparison is the one replacement uses, after canonicalization:
-  empty path segments are dropped, and any `{name}` segment is the single wildcard. So
-  `a//b/{x}:v` and `a/b/{id}:v` name the same key.
+  included. A deployer who could not have replaced that verb gets the replacement's `401`/`403`
+  first (D11).
+- **How routes are matched.** The draft says only: compared as for replacement, and a server that
+  accepts other spellings of a pattern MUST canonicalize them identically for both comparisons. The
+  draft's own grammar has no empty segments and one wildcard spelling, `{id}`. The **reference
+  host** is lenient: it drops empty path segments and treats any `{name}` segment as the wildcard
+  (`host/src/registry.rs:500-502`, `:529-540`), so for it `a//b/{x}:v` and `a/b/{id}:v` name the
+  same key, for create-only exactly as for replacement.
 - **It is atomic.** Of two or more concurrent create-only requests for the same key, at most one
   succeeds, and the others receive `412`. The server decides existence and creates the verb in
-  one step. This is the race a client cannot close with `GET` then `POST`.
+  one step. That closes the `GET`-then-`POST` race between create-only callers. A *plain* `POST`
+  racing a create-only one is the pre-existing ADR-0060 D1 window unless the server serializes every
+  deploy to the key, which the reference host does (D11).
 - **Nothing else is accepted.** Under the token, `If-None-Match: *` is the only precondition
   `POST /v1/modules` accepts. Any other `If-None-Match` value, or any `If-Match`, is
-  `400 invalid-input`, never silently ignored. A conditional *replacement* goes through
-  `PUT …/code` with `If-Match`.
+  `400 invalid-input`, never silently ignored. This is a deliberate fail-loud departure from the
+  host's practice of ignoring unsupported preconditions (the data plane ignores `If-None-Match` on a
+  `PUT`; the verb plane ignored `If-Match` beyond `PUT …/code`): a client expecting a conditional
+  replacement must not silently replace. RFC 9110 §13.1.1 would have a server evaluate `If-Match`
+  and answer `412` where there is no current representation; a `400` "not supported at this
+  endpoint" is chosen instead, because it can later become a feature without breaking anyone. A
+  conditional *replacement* goes through `PUT …/code` with `If-Match`.
 
 ### D11 — Evaluation order and atomicity
 
-- **Order.** A server evaluates these preconditions only when the same request without them would
-  have succeeded (RFC 7232 §5). Authentication, the anonymous-mutation refusal, authorization
-  (`write`, `manage`, the owner-only refusals of ADR-0060 D2 and ADR-0084) and the object-binding
-  gate (ADR-0030) all come first. A caller with no authority for the write gets their `401`, `403`
-  or `409` and learns nothing from a tag.
+- **Order.** Authentication, the anonymous-mutation refusal, authorization (`write`, `manage`, the
+  owner-only refusals of ADR-0060 D2 and ADR-0084) and the object-binding gate (ADR-0030) MUST all
+  be decided before a precondition is evaluated. A caller with no authority for the write gets their
+  `401`, `403` or `409` and learns nothing from a tag. Every other failure is ordered as RFC 9110
+  §13.2.1 allows ("failures that can be detected before significant processing occurs take
+  precedence"): a server MAY answer `412` before validating the request content. The literal RFC
+  7232 §5 reading ("only when the same request without them would have succeeded") is not adopted:
+  it would make today's `PUT …/code` non-conformant, since that handler answers a stale `If-Match`
+  with `412` before its quota check and body validation (`host/src/management.rs:1001-1034`), and it
+  would force a create-only deploy to compile a module before refusing it.
 - **Atomicity.** Create-only is atomic (D10). `If-Match` is at least best-effort, as at the
   `conditional` consistency level (draft §Consistency). A server SHOULD evaluate it in the same
   serialized step as the write, so that at most one of two racing conditional writers to one facet
-  succeeds. The reference host does: one per-registration critical section covers the check and
-  the write for every facet, and the create-only check and the deploy.
+  succeeds. The reference host does: one critical section keyed by the canonical (path pattern,
+  verb name), so it exists before any registration does, covers the check and the write for every
+  facet, and covers **every** `POST /v1/modules` to the key: the replacement gate
+  (`management.rs:580-581`), the create-only check and the deploy. Today there is no deploy lock
+  (`lock_for`, `host/src/wasm_exec.rs:246`, is the data plane's per-object lock).
 
 ### D12 — Feature token `verb-conditional-requests`
 
@@ -252,28 +290,81 @@ Its contract is D8–D11.
 - **Why this name.** It is the verb-plane counterpart of `conditional-requests`, which covers the
   data plane only. It takes the plane's `verb-` prefix (`verb-history`, `verb-private-default`).
 - **Why a new token.** `conditional-requests` cannot be widened: a registered token's contract is
-  permanent, and a feature whose contract changes takes a new token (feature-token registry rules).
+  permanent, and a feature whose contract changes incompatibly takes a new token (feature-token
+  registry rules). Widening would be incompatible on the server side: every server that advertises
+  `conditional-requests` today would become non-conforming.
   A server may also support one plane's preconditions without the other's.
 - **One token, not several.** D8–D11 are one capability: a client needs the validators and the
   preconditions together to do a lost-update-free read-modify-write on verb management.
 - **Its relation to `atomic-conditional`.** That token is about the data plane, and neither token
   implies the other.
 
+### D13 — Feature token `verb-reference-deployment` (ruling 14)
+
+The reference host advertises `verb-reference-deployment` in `service.features`, unconditionally.
+A server that advertises it accepts verb creation and replacement through the reference deployment
+profile: `POST /v1/modules` with the query parameters of draft §Verb declaration and the code as
+the body.
+
+- **Why.** Discovery advertised every verb-management capability except the one that creates a
+  verb. `code-management` covers `PUT …/code` and the verb-property plane, and the draft lets a
+  server offer a manifest form instead of the reference profile. A client building a create flow
+  (the consumer's Verbs panel and its agents' tools) could not tell whether `POST /v1/modules` was
+  there.
+- **It states existence, not permission.** The token authorizes nobody. Authentication,
+  authorization and the object-binding gate apply as before.
+- **Absence is not proof.** Servers predating the token offer the profile unadvertised. A client
+  that does not see the token MAY still attempt the create, and MUST surface an unsupported refusal
+  (`404`/`405`/`501`) to its user plainly, never as a transient failure to retry.
+- **Why this name.** It follows the verb plane's `verb-` prefix, like `verb-private-default` and
+  `verb-conditional-requests`. "Reference deployment" is the draft's own term for this profile
+  ("the reference deployment profile (`POST /v1/modules`)"), and it says that the token is about
+  that one profile, not any deployment interface a server may offer. `verb-create` was considered
+  and not chosen: the same endpoint also replaces, and a manifest form also creates.
+- **Independent of the other three tokens.** A server can offer the profile without born-private,
+  `readers:` or conditional management, and the reverse.
+
+### D14 — A partial `PUT …/policy` keeps omitted actions (ruling 15)
+
+On `PUT …:verb/policy`, an action the body omits **keeps its current value**, and an omitted
+`owner` keeps the current owner. "An omitted action takes its default" applies only to a
+**complete** policy document: the policy a verb is created with, or a canonical policy rendered
+back to the simple profile.
+
+- **The standard follows the host.** The reference host has always merged
+  (`parse_policy_body`, `host/src/management.rs:1460-1470`; `parse_action` keeps the current list
+  for an absent key, `:1411-1413`). The draft's simple profile said an omitted field takes its
+  default, and its verb-properties listing said `PUT` "replaces" the policy.
+- **Replace semantics fail open.** A narrowing partial update such as `{"execute": "owner"}` would
+  re-open `read` to `public` on every server without `verb-private-default`. Every in-repo client
+  sends partial bodies, and so do the docs' own examples.
+- **Spec change.** The simple profile distinguishes complete documents from partial verb-policy
+  updates, and the verb-properties listing reads "set the authorization policy (omitted actions keep
+  their value)". No token: this is how the reference host already behaves, and the change removes a
+  divergence rather than adding a capability.
+
 ## Spec changes (normative)
 
 - **Draft §Verb declaration (deployment profile).** `exec` joins the reference profile's parameter
-  list. A new **born policy** paragraph says that a server advertising `verb-private-default`
-  gives a verb created through its deployment profile an owner-only `read`/`execute`/`write`
-  policy, and that `exec` sets only `execute`. The **Replacement** paragraph gains the D3 rule for
+  list. A new **born policy** paragraph fixes the born policy at the simple profile's default
+  (`read: public`, `execute: public`, `write: owner`) on a server that does not advertise
+  `verb-private-default`, says that a server advertising it gives a verb created through its
+  deployment profile an owner-only `read`/`execute`/`write` policy, and that `exec` sets only
+  `execute`. The token is the only way to tell the two apart. The **Replacement** paragraph gains the D3 rule for
   owner replacements under that token, and points create-only deployment at the new section.
 - **Draft, new §Conditional verb management** (OPTIONAL, feature `verb-conditional-requests`),
   after §Deployment history and rollback: D8–D11.
 - **Draft §Authorization policy.** The matcher table gains `readers:<path>`, and a new
   **Object-reader matchers** paragraph beside the per-instance (`prop:`) one states D7.
-- **Draft §The simple (MOO-style) profile.** An omitted verb action takes the server's born verb
-  policy, not a fixed public default. Object defaults are unchanged.
-- **Registry** `spec/registries/feature-tokens.md`: `verb-private-default`, `readers-matchers` and
-  `verb-conditional-requests`, mirrored in the `featureToken` enum of
+- **Draft §The simple (MOO-style) profile.** In a complete policy document, an omitted verb action
+  takes the born verb policy: the fixed legacy default without `verb-private-default`, `owner` with
+  it. A partial `PUT …:verb/policy` keeps omitted actions (D14). Object defaults are unchanged. The
+  section gains the anchor `{#simple-profile}`.
+- **Draft §Verb properties.** The `PUT /obj:verb/policy` line reads "set the authorization policy
+  (omitted actions keep their value)" (D14).
+- **Draft §Verb declaration**, a new **Discovering the reference profile** paragraph: D13.
+- **Registry** `spec/registries/feature-tokens.md`: `verb-private-default`, `readers-matchers`,
+  `verb-conditional-requests` and `verb-reference-deployment`, mirrored in the `featureToken` enum of
   `openapi/x-restact-extension.schema.json`.
 - No WIT change (the world stays frozen), no new `restact_code` (`precondition-failed` and
   `invalid-input` exist), and no new verb property name.
@@ -313,6 +404,13 @@ Its contract is D8–D11.
   something the client asks for.
 - **D12: widen `conditional-requests` to the verb plane.** Rejected in D12: it redefines a
   permanent token.
+- **D13: no token; clients just try `POST /v1/modules`.** It is what a client must still do on an
+  older server, but a create flow then cannot decide whether to offer creation at all until a user
+  has already tried and failed.
+- **D14: the standard keeps "omitted takes the default" and the host changes.** It fails open on
+  every narrowing partial update (D14), and breaks every existing client. The data-plane precedent
+  (a server MAY do either and MUST document which) was the fallback; one rule is better for a
+  client.
 - **D9: one shared validator across all facets.** A policy edit would then fail every concurrent
   code publish, and the reverse. The consumer's owner ruled for per-facet validators so they never
   conflict.
@@ -339,7 +437,7 @@ Its contract is D8–D11.
   concurrent creator's, and can edit a policy, props, delete or roll back without losing a
   concurrent change. On a host without the token, nothing changes, and a client that needs these
   guarantees refuses rather than pretends.
-- **D7: every verb-policy enforcement site needs store access.** Today a verb policy is decided
+- **D7: every verb-policy enforcement site needs a store-backed resolver.** Today a verb policy is decided
   from the policy and the principal alone (`Policy::allows`, `host/src/policy.rs:115-120`, through
   `Subject::matches_ctx`, `:235`). A `readers:` matcher needs one object-read check, so each site
   below must be handed a store-backed resolver. The primitive is
@@ -352,7 +450,7 @@ Its contract is D8–D11.
   |---|---|
   | `host/src/wasm_exec.rs:2398` (`invoke_core`) | `execute`, at every hop. Every invocation reaches it: `run_tree` (`:3014`) for a root call, which covers HTTP, accessor dispatch, lifecycle hooks, schedule and subscription fires, and the MCP facet's `invoke_verb`, and `compose_invoke_inner` (`:1298`) for a composition hop. |
   | `host/src/wasm_exec.rs:2911` (`invoke`) | the root `execute` pre-check for the `restact.policy` span; it must reach the same answer as `:2398` |
-  | `host/src/process_exec.rs:850-856` (`invoke`) | the same pre-check under `RESTACT_ISOLATION=process`. The real check then runs at `wasm_exec.rs:2398` inside the worker, so the worker needs store access for it: the re-opened data dir, or the shared Postgres connection. |
+  | `host/src/process_exec.rs:850-856` (`invoke`) | the same pre-check under `RESTACT_ISOLATION=process`. The real check then runs at `wasm_exec.rs:2398` inside the worker. The worker already opens the same durable store (`host/src/process_exec.rs:3-9`) and its executor already has `object_directly_readable`, so the cost is wiring the resolver into the worker's `invoke_core`, not new store access. Its view of the object's policy is current as of the worker's spawn, which is per invocation. |
   | `host/src/registrations.rs:183-185` (`validate_target`) | the registrant's `execute` on a schedule or subscription target, at registration |
   | `host/src/management.rs:581` | a replacement's `write` gate (ADR-0060 D1), inside the deploy `spawn_blocking` |
   | `host/src/management.rs:1337-1338` (`deny`) | every verb-property read and write: `code`, `policy`, `meta`, `props`, `history`, `rollback` (`manage` stays owner-only and never consults a matcher) |
@@ -362,24 +460,29 @@ Its contract is D8–D11.
 
   | Site | Change |
   |---|---|
-  | `host/src/policy.rs:162-206` (`Subject::parse` / `try_parse`), `:208` (`as_token`) | the new matcher, with path validation; it renders back as written |
+  | `host/src/policy.rs:162-206` (`Subject::parse` / `try_parse`), `:208` (`as_token`) | the new matcher (or a separate verb-policy-only parser, below), with path validation; it renders back as written |
   | `host/src/management.rs:1441-1453` (`parse_action`) | accept `readers:` in verb policy, where `prop:` is refused |
   | `host/src/data_plane.rs:359`, through `host/src/store.rs:432` (`all_tokens_valid`) | refuse it in object `$policy` with `400` |
+  | `host/src/policy.rs:295-315` (`parse_admin_matchers`, used at `host/src/lib.rs:1293`, `:1305`) | its unsupported set is `Never \| Owner \| Prop(_)` (`:301`); `readers:` must join it, or `RESTACT_ADMIN_RESET=readers:x` would turn the feature on with a context-free matcher instead of staying off with the warning |
   | `host/src/management.rs:1474-1496` (`parse_props_body`) | refuse it in property ACLs with `400`; this path validates no matcher today |
   | `host/src/store.rs:347-351` (property ACLs), `:423-425` (object `$policy`) | lenient loads, through the shared `parse_subjects` (`host/src/policy.rs:279`): a `readers:` token that reaches one of these records out of band must load as the deny-all matcher, never as an evaluable one, so recursion stays impossible |
   | `host/src/wasm_exec/lifecycle.rs:385-390` (`index_record`) | the lenient load of a persisted verb policy: here `readers:` must load as the evaluable matcher, so a durable host keeps the audience across a restart |
 
-- **Implementation cost.** The reference host needs a per-registration critical section (D11), two
-  new validators, `ETag` on four more responses, and conformance checks on both executor backends
-  gated on each token, plus the D7 store-access plumbing above. `scripts/spike-smoke.sh` gains one
+  Suggested shape (makes deny-all the default rather than a remembered branch): leave
+  `Subject::parse` and `parse_subjects` ignorant of `readers:`, so it stays `Never` everywhere, and
+  add a verb-policy-only parser used by exactly `parse_action` and `index_record`. Then
+  `all_tokens_valid`, the ACL and `$policy` loads and `parse_admin_matchers` need no change, and only
+  `parse_props_body` needs an explicit refusal.
+
+- **Implementation cost.** The reference host needs a per-key critical section over every deploy
+  (D11), two new validators, `ETag` on four more responses, one more advertised token (D13), and
+  conformance checks on both executor backends gated on each token, plus the D7 resolver plumbing
+  above. D14 needs no host change. `scripts/spike-smoke.sh` gains one
   born-private, one `exec=public`, one `readers:` and one create-only assertion.
 - **Not decided here.**
   - `If-Match` on `POST /v1/modules` as a conditional replacement (refused under D10; use
     `PUT …/code`).
   - A validator for `meta`.
-  - The reference host's `PUT …/policy` treats an omitted action as "keep current"
-    (`management.rs:1461-1471`). The simple profile describes a complete document, where an
-    omitted field takes its default. This divergence is older than this ADR and unchanged by it.
 - **Relation to other records.**
   - Amends ADR-0060 D2: its owner branch's "policy is rebuilt as `default_for(owner)` + `exec`" is
     superseded by D3. D1, D3 and the non-owner branch of D2 stand.
@@ -414,7 +517,10 @@ Its contract is D8–D11.
     existing key (canonicalized), `201` on a fresh one, and exactly one `201` among concurrent
     creators; other preconditions on `POST /v1/modules` are `400`;
   - D11: an unauthorized caller with a stale tag gets `403`, not `412`.
-- Discovery advertises all three tokens. Conformance gates each check on its token.
+- D13: discovery advertises `verb-reference-deployment`, and `POST /v1/modules` works on that host.
+- D14: a `PUT …/policy` of `{"execute":"owner"}` keeps `read` and `write` (and `owner`) as they
+  were, on hosts with and without `verb-private-default`.
+- Discovery advertises all four tokens. Conformance gates each check on its token.
 
 ## Provenance
 
@@ -424,5 +530,7 @@ on 2026-10-03 that new verbs are private by default (ruling 7). On the same date
 standard change, conditional requests on verb-management routes (ruling 8). D3's direction (keep
 the policy, `exec` overrides `execute` only) is the consumer's ruling for this ADR, made on the
 measured exposure window. He approved the `readers:<path>` matcher (D7), also as a standard
-change, on the same date (ruling 9). The consumer records the standard changes in its `docs/spec-changes.md` and the host change
+change, on the same date (ruling 9), and, later that day, the `verb-reference-deployment` token
+(D13, ruling 14) and the partial-`PUT …/policy` semantics (D14, ruling 15), both as standard
+changes. The consumer records the standard changes in its `docs/spec-changes.md` and the host change
 in its `docs/host-changes.md`.

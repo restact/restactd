@@ -17,7 +17,7 @@ Content-Type: application/wasm | text/javascript | text/x-python
 | `fuel` | integer | requested per-invocation compute; **clamped** to the server ceiling |
 | `mem_mb` | integer MiB | requested memory; clamped; an overflowing value is `400` |
 | `wall_ms` | integer ms | requested wall-clock; clamped (this is the real CPU-time bound) |
-| `exec` | `public` \| `owner` | sets the verb's `execute` policy only. `public` = anyone may invoke it (`read` stays `owner`). On a host advertising `verb-private-default` (ADR-0108) a new verb is born owner-only for `read`/`execute`/`write`, so pass `exec=public` if anyone else must call it; any other value, empty included, is `400`. On older hosts anything but `owner` was silently public. A non-owner replacement carrying `exec` is `400` |
+| `exec` | `public` \| `owner` | sets the verb's `execute` policy only. `public` = anyone may invoke it (with `verb-private-default`, `read` stays `owner`). On a host advertising `verb-private-default` (ADR-0108) a new verb is born owner-only for `read`/`execute`/`write`, so pass `exec=public` if anyone else must call it; any other value, empty included, is `400`. On older hosts anything but `owner` was silently public. A non-owner replacement carrying `exec` is `400` |
 | `runs_as` | `caller` (default) \| `owner` | `owner` = setuid-style (feature `runs-as-owner`): executes with the owner's subject-only authority; execute policy still checked against the real caller; billing stays the caller's |
 | `object` / `compose` / `event` / `llm` | `deny` | withhold a gated capability the component declares — a grant can only withhold, never add. `llm` is the ADR-0095 typed-connector capability; deploy refuses a `function`-kind **wasm-component** verb that declares `llm` at all, and never grants `llm` to a `function`-kind **source-language** verb either — so `llm=deny` is moot for a function either way |
 
@@ -27,16 +27,22 @@ given, overrides `execute` only); change anything else with `PUT …/policy`. Ol
 policy on an owner re-upload, so re-apply it there.
 
 **Create-only** (feature `verb-conditional-requests`): add `-H 'If-None-Match: *'` to deploy only if
-the route is free. An existing verb at that route (empty segments ignored, `{x}` = `{id}`) gives
-`412 precondition-failed` and nothing changes; of concurrent create-only deploys at most one wins.
+the route is free. An existing verb at that route (empty segments ignored, `{x}` = `{id}`, as for
+replacement) gives `412 precondition-failed` and nothing changes, or the replacement's `401`/`403`
+if you could not have replaced it; of concurrent create-only deploys at most one wins.
 Any other `If-None-Match`, or an `If-Match`, on this endpoint is `400`. Without the feature the
 header is ignored, so check discovery first.
+
+**Is this endpoint there?** A host advertising `verb-reference-deployment` (ADR-0108) accepts
+`POST /v1/modules` as documented here. Older hosts accept it without advertising it, so you may
+still try; if the host refuses it as unsupported (`404`/`405`/`501`), tell the user this host does
+not accept deployment this way, and do not retry.
 
 ## Failure modes
 
 | Status | Cause |
 |---|---|
-| `400` | bad param (unknown `kind`/`runs_as`/`exec`, a precondition other than `If-None-Match: *`, `mem_mb` overflow, `description` over 1024 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
+| `400` | bad param (unknown `kind`/`runs_as`/`exec`, with `verb-conditional-requests`, a precondition other than `If-None-Match: *`, `mem_mb` overflow, `description` over 1024 bytes, a *function* declaring a call to an action — `invalid-call-graph`) |
 | `401` | anonymous mutation on an authed server — send a bearer token |
 | `403` | not the owner of the existing route/object; or a wasm import outside the allow-list (`disallowed-import` — no `wasi:filesystem`/`wasi:sockets` in any world) |
 | `412` | `precondition-failed` — `If-None-Match: *` and the route already holds a verb (feature `verb-conditional-requests`) |

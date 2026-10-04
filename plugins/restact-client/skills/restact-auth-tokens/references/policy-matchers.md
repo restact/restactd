@@ -31,9 +31,14 @@ grants); a single matcher may be written as a bare string.
 - `readers:<path>` shares a verb with whoever can see an object, live: sharing
   or unsharing the object changes the verb's audience on the next request with
   no policy write. `<path>` is a concrete object path (no leading `/`, no
-  `{…}`, no verb). An absent or unreadable object admits no one, so keep
-  `owner` in the list: `{"execute": ["owner", "readers:ws/1"]}`.
-- `PUT` replaces the actions you send (omitted ones keep their value) → `204`;
+  `{…}`, no `.`/`..`, no verb). An absent or unreadable object admits no one,
+  so keep `owner` in the list: `{"execute": ["owner", "readers:ws/1"]}`.
+  **Careful:** an object with no `$policy` of its own and no governing anchor is
+  publicly readable by default, so `readers:` pointing at it admits EVERY
+  caller, anonymous included. Point it at an object with its own `$policy` or
+  under a governing anchor.
+- `PUT` sets the actions you send; omitted ones keep their value (ADR-0108
+  D14), so `{"execute":"owner"}` leaves `read`/`write` alone → `204`;
   an unrecognized matcher or empty list →
   `400` (fail-closed validation).
 

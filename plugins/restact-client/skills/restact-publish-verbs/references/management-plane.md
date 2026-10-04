@@ -24,7 +24,9 @@ so you can restore.
 `code`, `policy` and `props` each carry their own `ETag` (a policy edit never
 invalidates the code tag, or the reverse). `If-Match` is honoured on
 `DELETE …/code`, `PUT …/policy`, `PUT …/props` and `POST …/rollback`
-(compared with the current code tag); a stale tag → `412 precondition-failed`,
+(compared with the current code tag — use the `ETag` of the default, source
+representation of `GET …/code`, not of an `Accept: application/wasm` read);
+a stale tag → `412 precondition-failed`,
 nothing changes. Without the feature only `PUT …/code` honours `If-Match` and
 the others ignore it, so never rely on it there. Preconditions are checked after
 authorization: no right → `401`/`403`, never `412`.

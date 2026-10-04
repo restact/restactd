@@ -101,6 +101,7 @@
         "verb-history",
         "verb-private-default",
         "verb-conditional-requests",
+        "verb-reference-deployment",
         "path-scoped-tokens",
         "mcp-facet",
         "mediated-egress",
