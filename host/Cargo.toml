@@ -167,7 +167,7 @@ reqwest = { version = "0.13", optional = true, default-features = false, feature
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
 
 # WebAssembly execution + capability-scoped host + resource limits.
-wasmtime = "48"
+wasmtime = "49"
 wasmtime-wasi = "48"
 anyhow = "1"
 
