@@ -272,11 +272,16 @@ With `If-None-Match: *`, `POST /v1/modules` creates the verb or does nothing:
 - **Atomicity.** Create-only is atomic (D10). `If-Match` is at least best-effort, as at the
   `conditional` consistency level (draft §Consistency). A server SHOULD evaluate it in the same
   serialized step as the write, so that at most one of two racing conditional writers to one facet
-  succeeds. The reference host does: one critical section keyed by the canonical (path pattern,
-  verb name), so it exists before any registration does, covers the check and the write for every
+  succeeds. The reference host does, within one host process: one critical section keyed by the
+  canonical (path pattern, verb name) of the request's own route (an instance path of a wildcard
+  verb is its own key, because that is the key a write lands on), so it exists before any registration does, covers the check and the write for every
   facet, and covers **every** `POST /v1/modules` to the key: the replacement gate
   (`management.rs:580-581`), the create-only check and the deploy. Today there is no deploy lock
   (`lock_for`, `host/src/wasm_exec.rs:246`, is the data plane's per-object lock).
+  The section is per process: on a multi-node PostgreSQL deployment, create-only and the section do
+  not span nodes (registrations propagate eventually, ADR-0050), so the draft's atomic create-only
+  requirement is not met across nodes. The token stays advertised; the gap is recorded in
+  `DEFERRED.md`.
 
 ### D12 — Feature token `verb-conditional-requests`
 

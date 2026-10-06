@@ -331,9 +331,12 @@ reverse). `If-Match` is honoured on `PUT`/`DELETE …/code`, `PUT …/policy`, `
 `POST …/rollback` (compared with the current code tag: use the `ETag` of the default, source
 representation of `GET …/code`, not of an `Accept: application/wasm` read); a stale tag is `412 precondition-failed` and
 nothing changes. Successful `PUT`s return the new tag. Preconditions are checked only after
-authorization: a caller without the right gets its `401`/`403`, never a `412`. The reference host runs every
-write to a verb, and every `POST /v1/modules` to the same path pattern and verb name, in one serialized step, so two
-conditional writers to one facet cannot both succeed and a policy write is never lost to a concurrent re-upload.
+authorization: a caller without the right gets its `401`/`403`, never a `412`. Within one host process, the reference host runs every
+write to a verb, and every `POST /v1/modules` to the same exact path pattern and verb name (a write to an instance
+path of a wildcard verb is keyed on that instance path), in one serialized step, so two conditional writers to one
+facet cannot both succeed and a policy write is never lost to a concurrent re-upload. That serialization is per node:
+on a multi-node PostgreSQL deployment it does not span nodes (see `DEFERRED.md`). An `If-Match` or `If-None-Match`
+value that is not visible ASCII is `400`, never ignored.
 Without the token,
 only `PUT …/code` honours `If-Match`.
 
