@@ -189,7 +189,7 @@ jobs:
       # verb-management tests (D8-D12). Python lib tests stay out: the Python runner is
       # built only after this point.
       - name: ADR-0108 born-private lib tests (demo + JS) — required
-        run: RESTACT_REQUIRE_DEMO=1 RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- born_private exec_public owner_replacement no_exposure_window anonymous_open_host other_registration_sites js_upload_without_exec compose_hop_checks r1_policy_put discovery_advertises_verb_conditional_requests policy_and_props_validators if_match_on partial_policy_put_with_if_match unauthorized_caller_with_stale concurrent_if_match create_only other_preconditions_on_post_modules
+        run: RESTACT_REQUIRE_DEMO=1 RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- born_private exec_public owner_replacement no_exposure_window anonymous_open_host other_registration_sites js_upload_without_exec compose_hop_checks r1_policy_put discovery_advertises_verb_conditional_requests policy_and_props_validators if_match_on partial_policy_put_with_if_match unauthorized_caller_with_stale concurrent_if_match create_only other_preconditions_on_post_modules instance_path_policy lock_key_is_canonical undecodable_precondition policy_and_props_put_204 bad_post_modules_precondition object_binding_gate_precedes
       # ADR-0100 stage A (guest-log limiter + access-log escaping): this
       # file's tests spawn the real binary and read its process-level
       # stderr, so like the llm conformance step above they need the built

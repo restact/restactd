@@ -344,6 +344,34 @@ fn if_match_admits(im: &str, current: &str) -> bool {
     im.trim() == "*" || im.split(',').any(|t| t.trim() == current)
 }
 
+/// An `If-Match` that is present but not visible ASCII can never match a tag, so
+/// it must fail closed (400), never read as absent and fall through to an
+/// unconditional write.
+fn parse_if_match(headers: &HeaderMap) -> Result<Option<&str>, ()> {
+    match headers.get(IF_MATCH) {
+        None => Ok(None),
+        Some(v) => v.to_str().map(Some).map_err(|_| ()),
+    }
+}
+
+fn bad_if_match(route: &str) -> Response {
+    problem(
+        StatusCode::BAD_REQUEST,
+        "invalid-input",
+        "If-Match is not a visible-ASCII entity-tag list".into(),
+        route,
+    )
+}
+
+/// A 204 carrying only the facet's new `ETag` (no `Content-Type`).
+fn no_content_with_etag(etag: &str) -> Response {
+    let mut resp = empty_response(StatusCode::NO_CONTENT);
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        resp.headers_mut().insert(axum::http::header::ETAG, v);
+    }
+    resp
+}
+
 fn precondition_failed(route: &str) -> Response {
     problem(
         StatusCode::PRECONDITION_FAILED,
@@ -610,9 +638,11 @@ async fn upload_module_inner(
     // caller with no authority over an existing verb gets their 403 first.
     let create_only;
     let mut bad_precondition: Option<&'static str> = None;
-    match (header_str(&headers, IF_NONE_MATCH), header_str(&headers, IF_MATCH)) {
+    // A header that is present but undecodable counts as present (and invalid),
+    // never as absent.
+    match (headers.get(IF_NONE_MATCH), headers.get(IF_MATCH)) {
         (None, None) => create_only = false,
-        (Some(inm), None) if inm.trim() == "*" => create_only = true,
+        (Some(inm), None) if inm.to_str().is_ok_and(|v| v.trim() == "*") => create_only = true,
         (Some(_), _) => {
             create_only = false;
             bad_precondition = Some("POST /v1/modules accepts only 'If-None-Match: *' (create-only)");
@@ -971,8 +1001,12 @@ pub(crate) fn property_op(
 }
 
 /// ADR-0108 D11: every verb-MUTATING property write runs inside the verb's
-/// critical section (keyed on the DEFINING route, so an inherited route and its
-/// definition share one lock with `POST /v1/modules`); reads take no lock.
+/// critical section; reads take no lock. The key is the request's OWN route,
+/// never the defining route: every write lands on the request's exact key (at an
+/// instance path of a wildcard definition `set_policy`/`replace_code` shadow-write
+/// a registration at the concrete key), which is the key a `POST /v1/modules` to
+/// that path locks, so only the exact key serializes the two. A write at an
+/// instance path only READS the definition, so it needs no lock on it.
 fn property_op_inner(
     state: &Arc<AppState>,
     route: &str,
@@ -993,8 +1027,7 @@ fn property_op_inner(
     if !mutates {
         return property_op_locked(state, route, prop, method, principal, headers, body);
     }
-    let key = state.exec.resolve_defining_route(route).unwrap_or_else(|| route.to_string());
-    with_verb_key(&key, || property_op_locked(state, route, prop, method, principal, headers, body))
+    with_verb_key(route, || property_op_locked(state, route, prop, method, principal, headers, body))
 }
 
 fn property_op_locked(
@@ -1172,14 +1205,17 @@ fn property_op_locked(
             let is_wasm = media.is_empty() || media == "application/wasm";
             // Optimistic concurrency (F-2): If-Match compares the representation
             // being replaced — the source hash for a source verb, else the wasm.
-            if let Some(im) = header_str(headers, IF_MATCH) {
+            if let Some(im) = match parse_if_match(headers) {
+                Ok(v) => v,
+                Err(()) => return bad_if_match(route),
+            } {
                 let cur = if is_wasm {
                     state.exec.verb_code(route).map(|(_, sha)| format!("\"{sha}\""))
                 } else {
                     state.exec.verb_source(route).map(|(_, sha, _)| format!("\"{sha}\""))
                 }
                 .unwrap_or_default();
-                if im != "*" && im.split(',').all(|t| t.trim() != cur) {
+                if !if_match_admits(im, &cur) {
                     return problem(
                         // MOD-E1: pair the 412 with `precondition-failed` (consistent
                         // with the data plane), not `conflict` — which maps to 409 and
@@ -1271,7 +1307,10 @@ fn property_op_locked(
             if let Some(r) = deny(&policy, policy::Action::Manage, principal, route) {
                 return r;
             }
-            if let Some(im) = header_str(headers, IF_MATCH) {
+            if let Some(im) = match parse_if_match(headers) {
+                Ok(v) => v,
+                Err(()) => return bad_if_match(route),
+            } {
                 if !current_code_etag(state, route).is_some_and(|c| if_match_admits(im, &c)) {
                     return precondition_failed(route);
                 }
@@ -1304,7 +1343,10 @@ fn property_op_locked(
             if let Some(r) = deny(&policy, policy::Action::Manage, principal, route) {
                 return r;
             }
-            if let Some(im) = header_str(headers, IF_MATCH) {
+            if let Some(im) = match parse_if_match(headers) {
+                Ok(v) => v,
+                Err(()) => return bad_if_match(route),
+            } {
                 if !if_match_admits(im, &json_facet_etag(&policy_json(&policy))) {
                     return precondition_failed(route);
                 }
@@ -1317,12 +1359,7 @@ fn property_op_locked(
                 Some(Ok(())) => {
                     // Read back, so the tag equals the next GET's.
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
-                    etag_response(
-                        StatusCode::NO_CONTENT,
-                        &json_facet_etag(&policy_json(&stored)),
-                        "",
-                        Vec::new(),
-                    )
+                    no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
                 }
                 Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
@@ -1364,7 +1401,10 @@ fn property_op_locked(
             if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
                 return r;
             }
-            if let Some(im) = header_str(headers, IF_MATCH) {
+            if let Some(im) = match parse_if_match(headers) {
+                Ok(v) => v,
+                Err(()) => return bad_if_match(route),
+            } {
                 let cur = state.exec.verb_props(route).map(|p| json_facet_etag(&props_json(&p)));
                 if !cur.is_some_and(|c| if_match_admits(im, &c)) {
                     return precondition_failed(route);
@@ -1383,7 +1423,7 @@ fn property_op_locked(
                         .verb_props(route)
                         .map(|p| json_facet_etag(&props_json(&p)))
                         .unwrap_or_default();
-                    etag_response(StatusCode::NO_CONTENT, &tag, "", Vec::new())
+                    no_content_with_etag(&tag)
                 }
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)
@@ -1438,7 +1478,10 @@ fn property_op_locked(
             }
             // ADR-0108 D9: `If-Match` is the CURRENT head's code validator (the version
             // this rollback supersedes), independent of the body's expected echo.
-            if let Some(im) = header_str(headers, IF_MATCH) {
+            if let Some(im) = match parse_if_match(headers) {
+                Ok(v) => v,
+                Err(()) => return bad_if_match(route),
+            } {
                 if !current_code_etag(state, route).is_some_and(|c| if_match_admits(im, &c)) {
                     return precondition_failed(route);
                 }

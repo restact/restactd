@@ -14546,3 +14546,196 @@ async fn r1_policy_put_survives_concurrent_grantee_reupload() {
     assert!(both_ok > 0, "the race never produced two successes; the probe is vacuous");
     assert_eq!(lost, 0, "{lost}/{R1_ITERATIONS} runs lost the narrowing or the grant");
 }
+
+// =========================================================================
+// Task 7c fix round 1 (review F1, M2, M3, M5)
+// =========================================================================
+
+/// A bearer request carrying raw header BYTES (so a non-visible-ASCII value can
+/// be sent). Returns (status, headers, body).
+async fn vreq_raw(
+    state: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    token: &str,
+    raw_headers: &[(&str, &[u8])],
+    ctype: &str,
+    body: &[u8],
+) -> (StatusCode, HeaderMap, String) {
+    let mut rb = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, ctype);
+    for (k, v) in raw_headers {
+        rb = rb.header(*k, axum::http::HeaderValue::from_bytes(v).unwrap());
+    }
+    let (s, h, b) = send(state, rb.body(Body::from(body.to_vec())).unwrap()).await;
+    (s, h, String::from_utf8_lossy(&b).to_string())
+}
+
+/// F1 — the property-write lock key is the request's OWN key. A `PUT …/policy`
+/// at a concrete instance of a wildcard definition (it shadow-writes a
+/// registration at the instance key) races a fresh `POST /v1/modules` to that
+/// same instance key by another principal. In any serial order exactly one is
+/// refused: PUT-then-POST is 204/403, POST-then-PUT is 201/403. A lost update
+/// shows as 201/204. `upload_spelling` names the instance key by a different
+/// spelling (empty segment) to pin that the lock key is canonical (M1e).
+async fn instance_path_put_vs_post(upload_spelling: fn(usize) -> String) {
+    let demo = require_demo_adr0108!();
+    let comp_a = component_with_no_imports();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    let mut pairs: std::collections::BTreeMap<(u16, u16), usize> = Default::default();
+    for i in 0..R1_ITERATIONS {
+        deploy_demo_as(&st, &format!("verb=pi{i}/{{id}}:act&exec=public"), &alice, &comp_a).await;
+        let up = {
+            let (st, demo, bob) = (st.clone(), demo.clone(), bob.clone());
+            let q = format!("verb={}", upload_spelling(i));
+            tokio::spawn(async move { upload_hdr_as(&st, &q, &bob, &[], &demo).await.0 })
+        };
+        let put = {
+            let (st, alice) = (st.clone(), alice.clone());
+            let stagger = (i % 20) as u64;
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(stagger)).await;
+                vreq(&st, "PUT", &format!("/v1/pi{i}/7:act/policy"), &alice, &[], br#"{"execute":"owner"}"#)
+                    .await
+                    .0
+            })
+        };
+        let (us, ps) = (up.await.unwrap(), put.await.unwrap());
+        *pairs.entry((us.as_u16(), ps.as_u16())).or_default() += 1;
+    }
+    eprintln!("instance PUT-vs-POST pairs: {pairs:?}");
+    for ((us, ps), n) in &pairs {
+        assert!(
+            matches!((*us, *ps), (201, 403) | (403, 204)),
+            "{n} runs ended upload={us} put={ps}: a write was acknowledged and lost (exactly one must be refused)"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn instance_path_policy_put_serializes_with_concurrent_post_to_the_same_key() {
+    instance_path_put_vs_post(|i| format!("pi{i}/7:act")).await;
+}
+
+/// M1e — the same race, the POST naming the key with an empty segment: the lock
+/// key must be canonical, or the two spellings take different locks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_key_is_canonical_across_spellings() {
+    instance_path_put_vs_post(|i| format!("pi{i}//7:act")).await;
+}
+
+/// M2 — an `If-Match`/`If-None-Match` that is not visible ASCII fails closed
+/// (400), never reads as absent and falls through to an unconditional write.
+#[tokio::test]
+async fn undecodable_precondition_headers_are_400_and_change_nothing() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    deploy_demo_as(&st, "verb=vc:obs", &alice, &comp).await;
+    let before_policy = policy_json_as(&st, "vc:obs", &alice).await;
+    let before_code = facet_etag(&st, "vc:obs", "code", &alice).await;
+    let bad: &[u8] = b"\"\xff\"";
+    for (m, uri, ctype, body) in [
+        ("PUT", "/v1/vc:obs/policy", "application/json", &br#"{"execute":"public"}"#[..]),
+        ("PUT", "/v1/vc:obs/props", "application/json", &br#"[]"#[..]),
+        ("DELETE", "/v1/vc:obs/code", "application/json", &b""[..]),
+        ("POST", "/v1/vc:obs/rollback", "application/json", &br#"{"sha256":"00"}"#[..]),
+        ("PUT", "/v1/vc:obs/code", "application/wasm", &comp[..]),
+    ] {
+        let (s, _, b) = vreq_raw(&st, m, uri, &alice, &[("if-match", bad)], ctype, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{m} {uri}: {b}");
+        assert!(b.contains("\"restact_code\":\"invalid-input\""), "{m} {uri}: {b}");
+    }
+    assert_eq!(policy_json_as(&st, "vc:obs", &alice).await, before_policy);
+    assert_eq!(facet_etag(&st, "vc:obs", "code", &alice).await, before_code, "verb must survive");
+    // POST /v1/modules: either header, over an existing verb, is 400 and replaces nothing.
+    for name in ["if-none-match", "if-match"] {
+        let (s, _, b) = vreq_raw(
+            &st,
+            "POST",
+            "/v1/modules?verb=vc:obs&exec=public",
+            &alice,
+            &[(name, bad)],
+            "application/wasm",
+            &comp,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{name}: {b}");
+        assert_eq!(policy_json_as(&st, "vc:obs", &alice).await, before_policy, "{name}");
+    }
+}
+
+/// M3 — the 204s of `PUT …/policy` and `PUT …/props` carry the new `ETag` and no
+/// `Content-Type` header at all (not an empty one).
+#[tokio::test]
+async fn policy_and_props_put_204_have_no_content_type() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    deploy_demo_as(&st, "verb=vc:ct", &alice, &comp).await;
+    for (facet, body) in [("policy", &br#"{"execute":"public"}"#[..]), ("props", &br#"[]"#[..])] {
+        let (s, h, b) = vreq(&st, "PUT", &format!("/v1/vc:ct/{facet}"), &alice, &[], body).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+        assert!(h.get(header::ETAG).is_some(), "{facet}: ETag");
+        assert!(h.get(header::CONTENT_TYPE).is_none(), "{facet}: {h:?}");
+    }
+}
+
+/// M5 / D11 — a bad precondition on `POST /v1/modules` is decided only AFTER
+/// authorization: a caller with no write authority over an existing verb gets
+/// 403, not 400, whichever bad header they send.
+#[tokio::test]
+async fn bad_post_modules_precondition_is_400_only_after_authorization() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    deploy_demo_as(&st, "verb=vc:late400", &alice, &comp).await;
+    for (k, v) in [("if-match", "\"x\""), ("if-none-match", "\"x\"")] {
+        let (s, _, b) = upload_hdr_as(&st, "verb=vc:late400", &bob, &[(k, v)], &comp).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{k}: {b}");
+    }
+}
+
+/// M5 / D11 — the object-binding gate is decided before a precondition: under
+/// `strict`, a write-granted caller who does not own the ancestor object is
+/// refused by the gate (not 412) on a create-only POST to an existing verb.
+#[tokio::test]
+async fn object_binding_gate_precedes_create_only_precondition() {
+    let comp = component_with_no_imports();
+    let st = auth_state_bound(crate::policy::ObjectBinding::Strict);
+    let (alice, bob) = alice_bob();
+    let put_obj = Request::builder()
+        .method("PUT")
+        .uri("/v1/sgate")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(&br#"{"k":"v"}"#[..]))
+        .unwrap();
+    assert_eq!(send(&st, put_obj).await.0, StatusCode::NO_CONTENT);
+    deploy_demo_as(&st, "verb=sgate:v", &alice, &comp).await;
+    let (s, _, b) = vreq(&st, "PUT", "/v1/sgate:v/policy", &alice, &[], br#"{"write":"public"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let (s, _, b) = upload_hdr_as(&st, "verb=sgate:v", &bob, &[("if-none-match", "*")], &comp).await;
+    assert!(
+        s == StatusCode::CONFLICT || s == StatusCode::FORBIDDEN,
+        "the binding gate (409/403) decides before the 412: got {s}: {b}"
+    );
+}
+
+/// M5 / D10 — create-only asks about the EXACT key: a fresh instance key of an
+/// existing wildcard definition is created (201), not refused by an ancestor walk.
+#[tokio::test]
+async fn create_only_checks_the_exact_key_not_an_ancestor() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    deploy_demo_as(&st, "verb=ca/{id}:go", &alice, &comp).await;
+    let (s, _, b) = upload_hdr_as(&st, "verb=ca/7:go", &alice, &[("if-none-match", "*")], &comp).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, _, b) = upload_hdr_as(&st, "verb=ca/7:go", &alice, &[("if-none-match", "*")], &comp).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
+}
