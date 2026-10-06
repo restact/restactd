@@ -1973,7 +1973,7 @@ async fn description_lifecycle_over_the_js_source_path() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let (_, meta) = get(&st, "/v1/desc:js/meta").await;
+    let (_, meta) = get_as(&st, "/v1/desc:js/meta", &alice).await;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
         "first",
@@ -1985,7 +1985,7 @@ async fn description_lifecycle_over_the_js_source_path() {
         put_json_as(&st, "/v1/desc:js/policy", &alice, br#"{"write":["owner"]}"#).await,
         StatusCode::NO_CONTENT
     );
-    let (_, meta) = get(&st, "/v1/desc:js/meta").await;
+    let (_, meta) = get_as(&st, "/v1/desc:js/meta", &alice).await;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
         "first",
@@ -1998,7 +1998,7 @@ async fn description_lifecycle_over_the_js_source_path() {
     let (s, b) =
         put_source_code_as(&st, "/v1/desc:js/code", &alice, "text/javascript", v2_src).await;
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
-    let (_, meta) = get(&st, "/v1/desc:js/meta").await;
+    let (_, meta) = get_as(&st, "/v1/desc:js/meta", &alice).await;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
         "first",
@@ -2047,7 +2047,7 @@ async fn description_lifecycle_over_the_js_source_path() {
     assert_eq!(s, StatusCode::NO_CONTENT, "{body}");
     let (_, b) = post_as(&st, "/v1/desc:js", &alice, b"x").await;
     assert_eq!(b, "v2", "rollback actually restored v2's behavior: {b}");
-    let (_, meta) = get(&st, "/v1/desc:js/meta").await;
+    let (_, meta) = get_as(&st, "/v1/desc:js/meta", &alice).await;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]["description"],
         "second",
@@ -2060,7 +2060,7 @@ async fn description_lifecycle_over_the_js_source_path() {
     let (s, b) =
         upload_src_as(&st, "verb=desc:js&kind=action&lang=text/javascript", &alice, "text/javascript", v1_src).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let (_, meta) = get(&st, "/v1/desc:js/meta").await;
+    let (_, meta) = get_as(&st, "/v1/desc:js/meta", &alice).await;
     assert!(
         serde_json::from_str::<serde_json::Value>(&meta).unwrap()["verb"]
             .get("description")
@@ -9852,7 +9852,7 @@ async fn js_caller_identity() {
         return 'x'; }";
     let (s, b) = upload_src_as(
         &st,
-        "verb=jid:who&kind=action&lang=text/javascript",
+        "verb=jid:who&kind=action&lang=text/javascript&exec=public",
         &alice,
         "text/javascript",
         src,
@@ -9917,7 +9917,7 @@ async fn wildcard_compose_and_runs_as_owner() {
     let accept = r#"function invoke(i){ obj.set("lastAccepted", String(i)); return caller.subject()||"anon"; }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=box:accept&kind=action&runs_as=owner&lang=text/javascript",
+        "verb=box:accept&kind=action&runs_as=owner&lang=text/javascript&exec=public",
         &alice,
         "text/javascript",
         accept,
@@ -9968,7 +9968,7 @@ async fn wildcard_compose_and_runs_as_owner() {
     // authority fails the owner-gated write and the invocation aborts.
     let (s, b) = upload_src_as(
         &st,
-        "verb=box:acceptAsCaller&kind=action&lang=text/javascript",
+        "verb=box:acceptAsCaller&kind=action&lang=text/javascript&exec=public",
         &alice,
         "text/javascript",
         accept,
@@ -9987,7 +9987,7 @@ async fn wildcard_compose_and_runs_as_owner() {
     let go = r#"function invoke(i){ return compose(String(i)+":accept", "viaGo"); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=hall:go&kind=action&calls=*:accept&lang=text/javascript",
+        "verb=hall:go&kind=action&calls=*:accept&lang=text/javascript&exec=public",
         &alice,
         "text/javascript",
         go,
@@ -10009,7 +10009,7 @@ async fn wildcard_compose_and_runs_as_owner() {
     let other = r#"function invoke(i){ return compose("box:acceptAsCaller", "x"); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=hall:goOther&kind=action&calls=*:accept&lang=text/javascript",
+        "verb=hall:goOther&kind=action&calls=*:accept&lang=text/javascript&exec=public",
         &alice,
         "text/javascript",
         other,
@@ -10024,7 +10024,7 @@ async fn wildcard_compose_and_runs_as_owner() {
     let f = r#"function invoke(i){ return "f"; }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=fx:probe&kind=function&calls=*:accept&lang=text/javascript",
+        "verb=fx:probe&kind=function&calls=*:accept&lang=text/javascript&exec=public",
         &alice,
         "text/javascript",
         f,
@@ -10038,7 +10038,7 @@ async fn wildcard_compose_and_runs_as_owner() {
     // Malformed pattern → 400 too.
     let (s, b) = upload_src_as(
         &st,
-        "verb=fx:probe2&kind=action&calls=rooms/*:accept&lang=text/javascript",
+        "verb=fx:probe2&kind=action&calls=rooms/*:accept&lang=text/javascript&exec=public",
         &alice,
         "text/javascript",
         f,
@@ -10052,7 +10052,7 @@ async fn wildcard_compose_and_runs_as_owner() {
     // An invalid runs_as token → 400.
     let (s, b) = upload_src_as(
         &st,
-        "verb=fx:probe3&kind=action&runs_as=root&lang=text/javascript",
+        "verb=fx:probe3&kind=action&runs_as=root&lang=text/javascript&exec=public",
         &alice,
         "text/javascript",
         f,
@@ -10088,7 +10088,7 @@ async fn invoker_equals_subject_in_an_unswitched_tree() {
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     let (s, b) = upload_src_as(
         &st,
-        "verb=plain/{id}:where&kind=function&lang=text/javascript&invoker=1",
+        "verb=plain/{id}:where&kind=function&lang=text/javascript&invoker=1&exec=public",
         &alice,
         "text/javascript",
         INVOKER_JS,
@@ -10112,7 +10112,7 @@ async fn invoker_is_none_for_an_anonymous_originator() {
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let (s, b) = upload_src_as(
         &st,
-        "verb=anon/{id}:where&kind=function&lang=text/javascript&invoker=1",
+        "verb=anon/{id}:where&kind=function&lang=text/javascript&invoker=1&exec=public",
         &alice,
         "text/javascript",
         INVOKER_JS,
@@ -10139,7 +10139,7 @@ async fn invoker_is_the_frame_originator_not_the_active_principal() {
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     let (s, b) = upload_src_as(
         &st,
-        "verb=rao/{id}:where&kind=function&lang=text/javascript&runs_as=owner&invoker=1",
+        "verb=rao/{id}:where&kind=function&lang=text/javascript&runs_as=owner&invoker=1&exec=public",
         &alice,
         "text/javascript",
         INVOKER_JS,
@@ -10183,7 +10183,7 @@ async fn invoker_is_none_when_the_verb_lacks_the_grant() {
     let (s, b) = upload_src_as(
         &st,
         // Deliberately NO `invoker=1` — otherwise identical to the granted case.
-        "verb=rao2/{id}:where&kind=function&lang=text/javascript&runs_as=owner",
+        "verb=rao2/{id}:where&kind=function&lang=text/javascript&runs_as=owner&exec=public",
         &alice,
         "text/javascript",
         INVOKER_JS,
@@ -10200,7 +10200,7 @@ async fn invoker_is_none_when_the_verb_lacks_the_grant() {
     // report bob — pinning that the null above is the grant, not a broken probe.
     let (s, b) = upload_src_as(
         &st,
-        "verb=rao2/{id}:granted&kind=function&lang=text/javascript&runs_as=owner&invoker=1",
+        "verb=rao2/{id}:granted&kind=function&lang=text/javascript&runs_as=owner&invoker=1&exec=public",
         &alice,
         "text/javascript",
         INVOKER_JS,
@@ -10227,7 +10227,7 @@ async fn invoker_does_not_re_anchor_on_a_nested_switch() {
     // The INNER frame: charlie's own setuid, granted verb.
     let (s, b) = upload_src_as(
         &st,
-        "verb=nest/{id}:inner&kind=function&lang=text/javascript&runs_as=owner&invoker=1",
+        "verb=nest/{id}:inner&kind=function&lang=text/javascript&runs_as=owner&invoker=1&exec=public",
         &charlie,
         "text/javascript",
         INVOKER_JS,
@@ -10238,7 +10238,7 @@ async fn invoker_does_not_re_anchor_on_a_nested_switch() {
     let outer = r#"function invoke(i){ return compose("nest/x9:inner", i); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=:outer&kind=function&lang=text/javascript&runs_as=owner&calls=nest/x9:inner",
+        "verb=:outer&kind=function&lang=text/javascript&runs_as=owner&calls=nest/x9:inner&exec=public",
         &alice,
         "text/javascript",
         outer,
@@ -10307,7 +10307,7 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     // the originator — the caller's own lack of a grant doesn't withhold it.
     let (s, b) = upload_src_as(
         &st,
-        "verb=frm/{id}:granted&kind=function&lang=text/javascript&runs_as=owner&invoker=1",
+        "verb=frm/{id}:granted&kind=function&lang=text/javascript&runs_as=owner&invoker=1&exec=public",
         &dave,
         "text/javascript",
         INVOKER_JS,
@@ -10317,7 +10317,7 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     let ungranted_caller = r#"function invoke(i){ return compose("frm/x1:granted", i); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=:ungrantedCaller&kind=function&lang=text/javascript&calls=frm/x1:granted",
+        "verb=:ungrantedCaller&kind=function&lang=text/javascript&calls=frm/x1:granted&exec=public",
         &alice,
         "text/javascript",
         ungranted_caller,
@@ -10335,7 +10335,7 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     // still reads none — a caller's own grant does not extend to its callee.
     let (s, b) = upload_src_as(
         &st,
-        "verb=frm/{id}:ungranted&kind=function&lang=text/javascript&runs_as=owner",
+        "verb=frm/{id}:ungranted&kind=function&lang=text/javascript&runs_as=owner&exec=public",
         &dave,
         "text/javascript",
         INVOKER_JS,
@@ -10345,7 +10345,7 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     let granted_caller = r#"function invoke(i){ return compose("frm/x2:ungranted", i); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=:grantedCaller&kind=function&lang=text/javascript&runs_as=owner&invoker=1&calls=frm/x2:ungranted",
+        "verb=:grantedCaller&kind=function&lang=text/javascript&runs_as=owner&invoker=1&calls=frm/x2:ungranted&exec=public",
         &alice,
         "text/javascript",
         granted_caller,
@@ -10371,7 +10371,7 @@ async fn invoker_resolves_through_accessor_dispatch() {
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     let (s, b) = upload_src_as(
         &st,
-        "verb=acc3/{id}:get&kind=function&lang=text/javascript&runs_as=owner&invoker=1",
+        "verb=acc3/{id}:get&kind=function&lang=text/javascript&runs_as=owner&invoker=1&exec=public",
         &alice,
         "text/javascript",
         INVOKER_JS,
@@ -10840,7 +10840,7 @@ async fn py_caller_identity() {
         \x20   return 'x'\n";
     let (s, b) = upload_src_as(
         &st,
-        "verb=pid:who&kind=action&lang=text/x-python",
+        "verb=pid:who&kind=action&lang=text/x-python&exec=public",
         &alice,
         "text/x-python",
         src,
@@ -12081,7 +12081,7 @@ async fn self_path_is_unchanged_by_runs_as_owner() {
     let src = r#"function invoke(i){ return JSON.stringify({p: obj.path(), as: caller.subject()}); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=rao/{id}:where&kind=function&lang=text/javascript&runs_as=owner",
+        "verb=rao/{id}:where&kind=function&lang=text/javascript&runs_as=owner&exec=public",
         &alice,
         "text/javascript",
         src,
