@@ -148,6 +148,12 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `identity-invoker` — the capability always ships with a host at this
         // version; the per-verb `write`/`manage` policy still gates access.
         "verb-history",
+        // ADR-0108 D5/D13: verbs are born owner-only, `exec` is strict, an owner
+        // replacement keeps the policy; and the reference `POST /v1/modules`
+        // profile exists. Unconditional. (`verb-conditional-requests` is not
+        // advertised until Task 7c.)
+        "verb-private-default",
+        "verb-reference-deployment",
     ];
     if !langs.is_empty() {
         features.push("source-languages");

@@ -178,7 +178,7 @@ if command -v openssl >/dev/null 2>&1; then
   A=(-H "Authorization: Bearer $(mint alice)")
   BOB=(-H "Authorization: Bearer $(mint bob)")
 
-  code "deploy q:one as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:one&kind=function&lang=text/javascript"
+  code "deploy q:one as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:one&exec=public&kind=function&lang=text/javascript"
   # Two owner-only objects and one public one, all under the same prefix.
   code "alice seeds vault/1"   204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/v1/vault/1"
   code "alice seeds vault/2"   204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s2","$policy":{"read":["owner"]}}' "$B/v1/vault/2"

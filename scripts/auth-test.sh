@@ -101,8 +101,8 @@ BOB="$(mint bob)"
 AH=(-H "Authorization: Bearer $ALICE")
 BH=(-H "Authorization: Bearer $BOB")
 
-say "Public verb (default policy: execute=public)"
-code "upload pub:op (alice)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=pub:op"
+say "Public verb (exec=public opt-in; born policy is owner-only, ADR-0108)"
+code "upload pub:op (alice)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=pub:op&exec=public"
 code "anonymous invokes public"     200 -X POST --data-binary 'echo hi' "$B/v1/pub:op"
 code "invalid token -> 401"         401 -H "Authorization: Bearer not.a.jwt" -X POST --data-binary 'echo hi' "$B/v1/pub:op"
 
@@ -160,7 +160,7 @@ code "PUT policy empty list -> 400"  400 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"execute":[]}' "$B/v1/rich:op/policy"
 
 say "Caller identity: a verb reads its runs-as-caller (ADR-0027, ambient)"
-code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me"
+code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public"
 body "alice sees her subject"       "alice"     "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
 body "anonymous sees 'anonymous'"   "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
 body "alice is not anonymous"       "false"     "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
@@ -170,7 +170,8 @@ body "group token sees its groups"  "platform"  "${GPH[@]}" -X POST --data-binar
 # Forwarded-identity precedence is covered in the trusted-header section below.
 
 say "Management plane: read public, write owner-gated (F-1)"
-code "anonymous GET code (read public) -> 200" 200 -X GET "$B/v1/secret:op/code"
+code "anonymous GET code (born read owner-only) -> 401" 401 -X GET "$B/v1/secret:op/code"
+code "alice GET code (owner) -> 200" 200 "${AH[@]}" -X GET "$B/v1/secret:op/code"
 code "anonymous PUT code -> 401"    401 -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
 code "bob PUT code -> 403"          403 "${BH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
 code "alice PUT code -> 204"        204 "${AH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
@@ -181,7 +182,7 @@ code "bob re-POST (no write grant) -> 403" 403 "${BH[@]}" -X POST --data-binary 
 code "alice opens write to sub:bob -> 204" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"write":["owner","sub:bob"]}' "$B/v1/redeploy:op/policy"
 code "bob re-POST (write-grantee) -> 201" 201 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op"
-body "policy GET still owner alice"  "\"owner\":\"alice\"" -X GET "$B/v1/redeploy:op/policy"
+body "policy GET still owner alice"  "\"owner\":\"alice\"" "${AH[@]}" -X GET "$B/v1/redeploy:op/policy"
 code "bob PUT :policy (manage, owner-only) -> 403" 403 "${BH[@]}" -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"execute":"public"}' "$B/v1/redeploy:op/policy"
 code "bob DELETE :code (manage, owner-only) -> 403" 403 "${BH[@]}" -X DELETE "$B/v1/redeploy:op/code"
@@ -207,7 +208,7 @@ code "stale echo (not a ring entry) -> 409" 409 "${AH[@]}" -X POST -H 'Content-T
   --data-binary "{\"sha256\":\"$STALE\"}" "$B/v1/hist:op/rollback"
 code "alice POST rollback (valid echo) -> 204" 204 "${AH[@]}" -X POST -H 'Content-Type: application/json' \
   --data-binary "{\"sha256\":\"$DEMO_SHA\"}" "$B/v1/hist:op/rollback"
-code "GET code after rollback -> 200"       200 -X GET "$B/v1/hist:op/code"
+code "GET code after rollback -> 200"       200 "${AH[@]}" -X GET "$B/v1/hist:op/code"
 
 # Black-box coverage for the new mint endpoint + enforcement gate, mirroring
 # the verb-history section's own precedent immediately above (real host

@@ -1561,7 +1561,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=dest:accept&kind=action&runs_as=owner&lang=text/javascript",
+                    "/v1/modules?verb=dest:accept&exec=public&kind=action&runs_as=owner&lang=text/javascript",
                     &ha,
                     Some(accept),
                 )?,
@@ -1572,7 +1572,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=hall:go&kind=action&calls=*:accept&lang=text/javascript",
+                    "/v1/modules?verb=hall:go&exec=public&kind=action&calls=*:accept&lang=text/javascript",
                     &ha,
                     Some(go),
                 )?,
@@ -1599,7 +1599,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=rao:who&kind=action&runs_as=owner&lang=text/javascript",
+                    "/v1/modules?verb=rao:who&exec=public&kind=action&runs_as=owner&lang=text/javascript",
                     &ha,
                     Some(probe),
                 )?,
@@ -1641,7 +1641,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
                 status(
                     &c.send(
                         "POST",
-                        "/v1/modules?verb=gid:groups&kind=action&lang=text/javascript",
+                        "/v1/modules?verb=gid:groups&exec=public&kind=action&lang=text/javascript",
                         &h,
                         Some(js),
                     )?,
@@ -1673,7 +1673,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=inv:who&kind=action&runs_as=owner&invoker=1&lang=text/javascript",
+                    "/v1/modules?verb=inv:who&exec=public&kind=action&runs_as=owner&invoker=1&lang=text/javascript",
                     &ha,
                     Some(probe),
                 )?,
@@ -1703,7 +1703,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=inv:whoUngranted&kind=action&runs_as=owner&lang=text/javascript",
+                    "/v1/modules?verb=inv:whoUngranted&exec=public&kind=action&runs_as=owner&lang=text/javascript",
                     &ha,
                     Some(probe),
                 )?,

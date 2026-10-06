@@ -422,10 +422,24 @@ async fn upload_module_inner(
         .map(String::from)
         .collect();
     let kind = parse_kind(p.kind.as_deref());
-    // Owner = uploader; execute visibility from the `exec` param (default public).
-    let mut policy = Policy::default_for(principal.label());
-    if p.exec.as_deref() == Some("owner") {
-        policy.execute = vec![Subject::Owner];
+    // ADR-0108 D1/D2: a fresh verb is born owner-only for every action. `exec`
+    // is strict (`public` | `owner`, anything else 400) and sets `execute` only.
+    let exec_override = match p.exec.as_deref() {
+        None => None,
+        Some("public") => Some(Subject::Public),
+        Some("owner") => Some(Subject::Owner),
+        Some(other) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                format!("exec must be 'public' or 'owner' (got '{other}')"),
+                &p.verb,
+            )
+        }
+    };
+    let mut policy = Policy::owner_only(principal.label());
+    if let Some(s) = &exec_override {
+        policy.execute = vec![s.clone()];
     }
     let grant_compose = p.compose.as_deref() != Some("deny");
     let grant_data = p.object.as_deref() != Some("deny");
@@ -653,6 +667,14 @@ async fn upload_module_inner(
                 // Preserve the existing registration's policy VERBATIM — write
                 // access is a code grant, not license to reassign owner/policy.
                 opts.policy = reg.policy.clone();
+            } else {
+                // ADR-0108 D3: an owner replacement KEEPS the registration's
+                // policy (a native default counts); `exec`, when given,
+                // replaces `execute` and nothing else.
+                opts.policy = reg.policy.clone();
+                if let Some(s) = &exec_override {
+                    opts.policy.execute = vec![s.clone()];
+                }
             }
         }
         let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {

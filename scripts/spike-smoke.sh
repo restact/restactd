@@ -222,7 +222,7 @@ check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/v
 check_body "unbound root verb"       "hey"  -X POST --data-binary 'echo hey' "$B/v1/:bulkPing"
 
 say "Verb-property management plane (code/policy/meta; anonymous owner)"
-check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function"
+check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function&exec=public"
 check_code "GET :verb/code -> 200"       200 -X GET "$B/v1/mgmt:op/code"
 check_code "conditional GET (If-None-Match *) -> 304" 304 -X GET -H 'If-None-Match: *' "$B/v1/mgmt:op/code"
 check_body "GET :verb/meta kind=function" "function" -X GET "$B/v1/mgmt:op/meta"

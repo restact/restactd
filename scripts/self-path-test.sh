@@ -162,7 +162,7 @@ else
   A=(-H "Authorization: Bearer $(mint alice)")
   BOB=(-H "Authorization: Bearer $(mint bob)")
   RAO='function invoke(i){ return JSON.stringify({p: obj.path(), as: caller.subject()}); }'
-  code "alice deploys rao/{id}:where runs_as=owner" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/v1/modules?verb=rao/%7Bid%7D:where&kind=function&lang=text/javascript&runs_as=owner"
+  code "alice deploys rao/{id}:where runs_as=owner" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/v1/modules?verb=rao/%7Bid%7D:where&kind=function&lang=text/javascript&runs_as=owner&exec=public"
   # bob invokes: the principal becomes alice (setuid), the bound object stays bob's URL.
   exact "bob's invoke runs as alice but reads rao/x1" '{"p":"rao/x1","as":"alice"}' "${BOB[@]}" "$B/v1/rao/x1:where"
   exact "alice's own invoke reads rao/x2"             '{"p":"rao/x2","as":"alice"}' "${A[@]}"  "$B/v1/rao/x2:where"

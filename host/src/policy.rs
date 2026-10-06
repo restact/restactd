@@ -97,6 +97,17 @@ impl Policy {
         }
     }
 
+    /// ADR-0108 D1: the profile a verb is born with through `POST /v1/modules`:
+    /// every stored action owner-only. `default_for` keeps its public profile.
+    pub fn owner_only(owner: &str) -> Self {
+        Self {
+            owner: owner.to_string(),
+            read: vec![Subject::Owner],
+            execute: vec![Subject::Owner],
+            write: vec![Subject::Owner],
+        }
+    }
+
     fn list(&self, action: Action) -> &[Subject] {
         match action {
             Action::Read => &self.read,

@@ -144,7 +144,7 @@ AH=(-H "Authorization: Bearer $VALID")
 BOBH=(-H "Authorization: Bearer $VALID_BOB")
 
 say "Valid OIDC token establishes the principal (subject/roles/scopes)"
-code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me"
+code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public"
 body "alice sees her subject"   "alice@corp.example" "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
 body "alice is not anonymous"   "false"  "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
 body "alice sees her roles"     "editor" "${AH[@]}" -X POST --data-binary 'roles'  "$B/v1/who:me"
