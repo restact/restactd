@@ -2,6 +2,11 @@
 
 - Status: accepted
 - Date: 2026-06-11
+- Amended by: [ADR-0110](0110-verb-subscriptions-read-gate.md) (2026-10-05, proposed) — a
+  subscription's topic is read-gated against the registrant: registration refuses a topic the
+  requester cannot read with `404 not-found` (`403 forbidden` when only the subject-only registrant
+  is refused), and every delivery is re-checked before the min gap and the claim, with a refused
+  delivery skipped and logged, never retried. Feature token `verb-subscriptions-read-gate`.
 
 ## Context
 
