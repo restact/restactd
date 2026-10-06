@@ -102,7 +102,8 @@ Cost: a registrant who can read a topic only through a `role:`/`group:`/`scope:`
 cannot subscribe to it, because the attenuated registrant carries only the subject (D2 stage 2).
 ADR-0045 already accepted this trade for the target's execute policy, and it is the price of
 deliveries running with no live credential. The alternative is to capture the token's roles and
-groups at registration, which this ADR rejects (alternative I).
+groups at registration, which this ADR rejects (alternative I). **Ruled an accepted limit (Chris,
+2026-10-05).** Capturing those grants at registration is recorded as a deferral row in `DEFERRED.md`.
 
 ### D2 — Registration: the topic must exist and be readable; `404` hides existence, `403` names attenuation
 
@@ -134,8 +135,9 @@ read as well.
 subscribing before the topic object exists in order to catch its first `onCreate`, and subscribing to
 an objectless topic that only a verb publishes to. The workaround in both cases is to create the
 topic object first, which the restact-builder seeding playbook already does by ordering registrations
-last. Open question 1 records the alternative that would keep subscribe-before-create, and what it
-costs.
+last. **Decided (Chris, 2026-10-05):** subscribe-before-create is refused, as SSE refuses it. Every
+existing fixture that subscribes before creating its topic is fixed by creating the topic first, never
+by weakening an assertion. Alternative E records what keeping the pattern would have cost.
 
 **Reserved host topics** (`@host/…`) have no backing object, so the gate is the authenticated-principal
 rule from draft §Publishing events. Registration already refuses an anonymous principal once auth is
@@ -248,7 +250,8 @@ behaves this way: a reader who subscribes now receives the topic's retained earl
 - **Why it is required.** The draft adds a MUST: a server that advertises `verb-subscriptions` MUST
   implement the gate and MUST advertise `verb-subscriptions-read-gate`. A client that sees
   `verb-subscriptions` alone is talking to a server older than this rule and MUST NOT assume the gate.
-  Leaving the gate optional (alternative J) would keep the disclosure defect conformant.
+  Leaving the gate optional (alternative J) would keep the disclosure defect conformant. **Decided
+  (Chris, 2026-10-05):** the gate is REQUIRED for every server that advertises `verb-subscriptions`.
 - **Reference host.** `discovery.rs` pushes the token right after `verb-subscriptions`, inside the
   same `RESTACT_DISABLE_EVENTS` block. There is no env flag and no builder switch to disable it, since
   a security gate that can be switched off is a gate that will be.
@@ -267,8 +270,8 @@ behaves this way: a reader who subscribes now receives the topic's retained earl
   registrant-visible trace, no rate or claim consumption, logging (SHOULD, with a MUST NOT on content),
   the path-not-identity note, coverage of subscriptions registered before the gate, host topics, and
   the token requirement. The **wire representation** of subscription and schedule resources stays
-  server-documented. This ADR does not make ADR-0045's `/v1/subscriptions` shape normative, because
-  that is a separate standard change (open question 4).
+  server-documented. This ADR does not make ADR-0045's `/v1/subscriptions` shape normative
+  (**decided, Chris, 2026-10-05**: it stays documented by the server).
 - **§Events, Subscriptions bullet:** now points at the gate.
 - **§Publishing events, reserved host topics:** the verb-subscription sentence now applies the
   authenticated-principal rule to the registrant at registration and at each delivery.
@@ -320,7 +323,8 @@ The full setup for each case is in the consumer's test plan
   ruling refuses**: an existing topic with its own `$policy` denying the registrant, under an anchor
   or default that admits it, is registered with `201` and then never delivers. That is the defect's
   own reproduction shape minus the deliveries. It also adds a second read predicate to the trusted
-  computing base. It is kept as open question 1 because it preserves a pattern tests use today.
+  computing base. It was put to the maintainer because it preserves a pattern tests use today, and
+  it was ruled out (Chris, 2026-10-05).
 - **F. Gate only at delivery.** Rejected. A registration that can never deliver would be accepted
   silently (ADR-0045 chose fail-fast for the same reason), and the registration count would still
   tell anyone who can enumerate it which topics are watched. The ruling requires both points.
@@ -385,7 +389,9 @@ The full setup for each case is in the consumer's test plan
    `onDelete` therefore fails closed with `no-pre-delete-snapshot`, logged once per node. This is
    **pre-existing for ADR-0083's subtree SSE** on PostgreSQL, which suppresses every descendant
    `onDelete` for the same reason. This ADR does not introduce that gap, but it widens its reach.
-   Fixing both needs the snapshot carried across the transport (open question 3).
+   Fixing both needs the snapshot carried across the transport. It fails closed, so it was ruled a
+   deferral (Chris, 2026-10-05): see the `DEFERRED.md` row "PostgreSQL: carry the pre-delete snapshot
+   across the event transport".
 2. **Log volume.** Each event writes one `warn` line per matching subscription that fails the gate,
    bounded by the per-owner cap times the number of owners matching that topic. A hostile pre-gate
    subscription on a busy topic is loud, which is the point. A stale one is loud until its owner
@@ -393,14 +399,14 @@ The full setup for each case is in the consumer's test plan
 3. **SSE exact-topic streams are gated only when they open** (no per-event check), bounded by
    `RESTACT_SSE_MAX_SECS` (default 1 h). On SSE, a revoked reader therefore keeps receiving a topic's
    events until the stream next reconnects. Verb subscriptions have no lifetime bound, which is why
-   their gate must run per delivery. Bringing SSE up to the same standard is out of scope (open
-   question 2).
+   their gate must run per delivery. Bringing SSE up to the same standard is out of scope; it is a
+   follow-up ADR candidate (see Follow-up ADR candidates).
 4. **Adjacent gap: lifecycle hooks resolved from an ancestor.** A hook verb defined on an ancestor
    fires, as its owner, on a descendant's mutation with the payload `{event, object, subject}`
    (`wasm_exec.rs` `fire_hook` resolves up the chain). If the descendant has its own `$policy` that
    denies the hook's owner, that owner still learns the path, the event and the actor. That is the
    same metadata class as this defect, reached by a different mechanism. It is not covered by the
-   ruling and is not changed here (open question 2).
+   ruling and is not changed here; it is a follow-up ADR candidate (see Follow-up ADR candidates).
 5. **Adjacent gap: `event.publish` needs no authority over its topic.** Any verb granted the `event`
    capability can publish any name and payload, including the lifecycle names, onto any addressable
    topic. That is an integrity gap (forged events), not a confidentiality one. Under D3 a forged
@@ -432,29 +438,36 @@ in the consumer's test plan:
 - **Both executor backends:** this repo's rule. `schedule-test.sh` already runs the subscription leg
   under `RESTACT_ISOLATION=process`.
 
-## Open questions for the upstream maintainer (all need the consumer's owner: this is a standard change)
+## Follow-up ADR candidates
 
-1. **Subscribe-before-create.** D2 refuses a topic that does not exist yet, literally following the
-   ruling and SSE. Alternative E would keep the pattern, at the cost of admitting some unreadable-topic
-   registrations that then never deliver. Accept D2's break?
-2. **Sibling read gates outside the ruling.** Two gaps belong to the same disclosure class: ancestor
-   lifecycle hooks (residual 4) and SSE exact-topic streams that are not re-gated per event
-   (residual 3). Open follow-up ADRs for them, or record them as accepted?
-3. **PostgreSQL snapshot transport.** Should a follow-up carry the pre-delete snapshot across the
-   PostgreSQL event transport (or an equivalent pre-delete authorization verdict), so that `onDelete`
-   reaches readers on a multi-node host for both subtree SSE and verb subscriptions? Until then, both
-   fail closed there.
-4. **Normative wire shape.** This ADR leaves the `/v1/subscriptions` resource shape server-documented.
-   Should a separate change make ADR-0045's shape normative?
-5. **A required token, not an optional one (D6).** The draft makes the gate a MUST for every server
-   that advertises `verb-subscriptions`, so a server that has not adopted it stops conforming to
-   `verb-subscriptions`. The ruling asked for "a discovery token" and did not say whether it is
-   optional. Confirm the required reading?
-6. **Role-only readers cannot subscribe (D1, D2 stage 2).** A principal that can read a topic only
-   through a `role:`, `group:`, `scope:` or `claim:` matcher gets `403`. Deliveries run as the
-   subject-only registrant, and ADR-0045 already applies that rule to targets. The consumer's apps
-   grant reads by `sub:` (share tiers) and by `owner`, so they are not affected today. Accept this, or
-   reopen alternative I (capture the matchers at registration)?
+Ruled follow-ups (Chris, 2026-10-05). Each is the same metadata-disclosure class as this ADR,
+reached by a different mechanism. Neither is changed here.
+
+1. **Lifecycle hooks resolved from an ancestor** (residual 4). An ancestor's hook fires, as the
+   hook's owner, on a descendant's mutation and receives `{event, object, subject}`, even when the
+   descendant's own `$policy` denies that owner read. A candidate fix is to read-gate the hook's
+   firing against the hook owner, using the same shared gate (current state, or the pre-delete
+   snapshot for `onDelete`).
+2. **Open SSE exact-topic streams are not re-checked on revocation** (residual 3). A stream is gated
+   only when it opens, so a revoked reader keeps receiving the topic's events until the stream
+   reconnects, at most `RESTACT_SSE_MAX_SECS` later. A candidate fix is a per-event gate on the exact
+   topic, which the subtree branch already has.
+
+## Open questions: resolved, Chris 2026-10-05
+
+1. **Subscribe-before-create.** Refused with `404`, as SSE refuses it (D2 as written). The fixtures
+   that subscribe before creating are fixed to create their topic first, never by weakening an
+   assertion.
+2. **Sibling read gates outside the ruling.** Both are recorded as follow-up ADR candidates (see
+   Follow-up ADR candidates).
+3. **PostgreSQL snapshot transport.** Deferred, failing closed in the meantime. See the `DEFERRED.md`
+   row.
+4. **Normative wire shape.** The `/v1/subscriptions` shape stays documented by the server. It is not
+   made normative in this change.
+5. **Required token.** The gate is REQUIRED, a MUST for every server that advertises
+   `verb-subscriptions` (D6 as written).
+6. **Role-, group-, scope- or claim-only readers get `403`.** An accepted limit. Capturing those
+   grants at registration (alternative I) is a `DEFERRED.md` row.
 
 ## Amendments this ADR proposes to earlier records
 
