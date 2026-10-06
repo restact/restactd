@@ -16250,6 +16250,10 @@ async fn readers_gate_registration_creation_and_every_firing_live() {
     let (s, b) = post_as(&st, "/v1/schedules", &bob, sched).await;
     assert_eq!(s, StatusCode::CREATED, "member registers a schedule: {b}");
     for topic in ["rdr/t1", "rdr/t2"] {
+        // ADR-0110: a subscription's topic must exist and be readable by the
+        // subscriber, so it is a real, publicly readable object (the `readers:`
+        // gate under test is on the TARGET verb, keyed to `rdr/ws`, not on the topic).
+        rd_put_object(&st, topic, &alice, &["public"]).await;
         let body = format!(r#"{{"topic":"{topic}","target":"rdnpc:tick","event":"say"}}"#);
         let (s, b) = post_as(&st, "/v1/subscriptions", &bob, body.as_bytes()).await;
         assert_eq!(s, StatusCode::CREATED, "member registers a subscription on {topic}: {b}");
