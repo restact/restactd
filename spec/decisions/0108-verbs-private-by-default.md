@@ -159,8 +159,9 @@ shared or unshared. `readers:<path>` names the audience instead of copying it:
 - **What it admits.** Any principal that may `read` the object at `<path>`. That is the
   object-level `read` decision a data-plane `GET /v1/<path>` by the same principal and the same
   credential would reach: the object's own `$policy`, or its governing anchor (ADR-0062), or the
-  default, with a path-scoped sub-token's confinement applied (ADR-0092). A principal is admitted
-  only if that `GET` would return the object. A publicly readable object therefore admits the
+  default, with a path-scoped sub-token's confinement applied (ADR-0092). This is the decision under the
+  baseline object policy (`$policy`, governing anchor, default); an accessor verb's `execute`
+  policy is not consulted. A principal is admitted only if that `GET` would return the object. A publicly readable object therefore admits the
   anonymous principal too.
 - **Live.** It is evaluated per request against current state, never snapshotted at deploy or at
   policy write. Unsharing the object unshares the verb on the next request.

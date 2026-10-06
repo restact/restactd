@@ -4,7 +4,8 @@ A *feature token* names an independently-advertised OPTIONAL feature. A conforma
 the tokens it supports in the `service.features` array of its discovery document (draft
 §Conformance, §Discovery; [ADR-0015](../decisions/0015-conformance-minimal-core.md)), and a client
 **MUST NOT assume a feature the server has not advertised** — a token is the only sanctioned way to
-learn that an optional behavior is present. This registry is the list of defined tokens; the
+learn that an optional behavior is present (`verb-reference-deployment` is the one registered
+exception: absence is not proof there, and a client may attempt the create). This registry is the list of defined tokens; the
 `featureToken` enum in [`../../openapi/x-restact-extension.schema.json`](../../openapi/x-restact-extension.schema.json)
 is its machine-readable mirror.
 

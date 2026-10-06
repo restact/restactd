@@ -685,7 +685,7 @@ feature token ({{discovery}}), the born policy is the fixed default the simple p
 advertises it, the born policy admits only the `owner` matcher for every action (`read`,
 `execute`, `write`), and the owner widens it through `PUT …:verb/policy`. A client can tell the two
 apart only through the token. The reference profile's `exec` parameter is a shorthand for the `execute`
-action alone. On such a server it MUST accept exactly `public` or `owner`, MUST refuse any other
+action alone. On a server that advertises `verb-private-default`, `exec` MUST accept exactly `public` or `owner`, MUST refuse any other
 value, including an empty one, with `400` (`invalid-input`), and sets `execute` to that single
 matcher without touching any other action. The born policy governs who may invoke the verb and
 read its properties ({{verb-properties}}); it does not by itself withdraw the verb from discovery.
@@ -762,8 +762,8 @@ A server MAY support conditional requests on the verb-property plane ({{verb-pro
 deployment profile ({{deployment}}), advertised via the `verb-conditional-requests` feature token
 ({{discovery}}). It lets a client change a verb without silently overwriting a concurrent change,
 and create a verb without silently replacing one a concurrent deployer created. Without the token,
-a client MUST NOT rely on any verb-management precondition other than `If-Match` on
-`PUT …:verb/code`; a server that does not advertise it MAY ignore the others.
+a server MAY ignore these preconditions, and a client therefore cannot rely on them. (Informative:
+the reference host honours `If-Match` on `PUT …:verb/code` whether or not it advertises the token.)
 
 **Per-property validators.** A server supporting this profile MUST give each mutable verb property
 its own strong entity tag ({{RFC9110}}, Section 8.8.3): `code`, whose tag is the one `GET …:verb/code` returns for
@@ -1159,8 +1159,10 @@ with `400` (`invalid-input`) and MUST NOT normalize it. A server supporting it:
 * MUST accept it only in verb policy, and MUST reject it with `400` (`invalid-input`) in object
   policy (`$policy`) and in per-property ACLs. This mirrors `prop:` being refused in verb policy.
 * MUST treat a `readers:` matcher found in object policy or in a per-property ACL, however it came
-  to be stored, as a non-match, and MUST NOT evaluate it. An object's `read` decision therefore never
-  consults a `readers:` matcher, which rules out recursion.
+  to be stored, as a non-match, and MUST NOT evaluate it. An object's `read` decision under the baseline
+  object policy (`$policy`, governing anchor, default) therefore never consults a `readers:`
+  matcher, which rules out recursion there. An accessor verb's `execute` policy is not consulted
+  by this matcher.
 
 As with every matcher other than `public`, admission depends on the caller, so a function gated by
 it is never caller-independent in the sense of the caching rule in {{taxonomy}}; unlike the others,
