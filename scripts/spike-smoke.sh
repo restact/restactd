@@ -187,6 +187,20 @@ check_body "discovery advertises verb-private-default" "verb-private-default" "$
 check_body "discovery advertises verb-reference-deployment" "verb-reference-deployment" "$B/.well-known/restact"
 check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub"
 check_code "other precondition on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub"
+# ADR-0108 D8-D12 (Task 7c): conditional verb management.
+check_body "discovery advertises verb-conditional-requests (ADR-0108 D12)" "verb-conditional-requests" "$B/.well-known/restact"
+check_header "GET policy carries ETag (ADR-0108 D8)" "etag" "$B/v1/bp:pub/policy"
+check_header "GET props carries ETag (ADR-0108 D8)" "etag" "$B/v1/bp:pub/props"
+POL_ETAG="$(curl -gs -o /dev/null -D - "$B/v1/bp:pub/policy" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"
+check_code "stale If-Match on PUT policy -> 412 (ADR-0108 D9)" 412 -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data '{"execute":"public"}' "$B/v1/bp:pub/policy"
+check_code "current If-Match on PUT policy -> 204 (ADR-0108 D9)" 204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $POL_ETAG" --data '{"execute":"public"}' "$B/v1/bp:pub/policy"
+check_code "stale If-Match on PUT props -> 412 (ADR-0108 D9)" 412 -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data '[]' "$B/v1/bp:pub/props"
+check_code "stale If-Match on rollback -> 412 (ADR-0108 D9)" 412 -X POST -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data '{"sha256":"00"}' "$B/v1/bp:pub/rollback"
+check_code "stale If-Match on DELETE code -> 412 (ADR-0108 D9)" 412 -X DELETE -H 'If-Match: "stale"' "$B/v1/bp:pub/code"
+check_code "verb survives a refused conditional DELETE" 200 "$B/v1/bp:pub/code"
+check_code "create-only on a fresh route -> 201 (ADR-0108 D10)" 201 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once"
+check_code "create-only again -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once"
+check_code "other If-None-Match on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-None-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once"
 check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1/modules?verb=evil:net"
 # ADR-0082: the accepted wasm proposal surface is PINNED — a component whose
 # core module uses the gc proposal (default-on in wasmtime 47+) is refused as

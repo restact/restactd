@@ -14028,7 +14028,6 @@ async fn discovery_advertises_private_default_and_reference_deployment() {
 /// 412 `precondition-failed` and leaves the verb byte-identical (code, ETag,
 /// policy), even when the refused body differs.
 #[tokio::test]
-#[ignore = "Task 7c: verb-conditional-requests"]
 async fn create_only_creates_then_refuses_existing_and_changes_nothing() {
     let comp_a = component_with_no_imports();
     let comp_b = desc_component_b();
@@ -14071,7 +14070,6 @@ async fn create_only_creates_then_refuses_existing_and_changes_nothing() {
 /// empty segments and treats any `{name}` as the wildcard), and a native
 /// default counts as existing.
 #[tokio::test]
-#[ignore = "Task 7c: verb-conditional-requests"]
 async fn create_only_matches_canonical_key_and_native_defaults() {
     let comp = component_with_no_imports();
     let store = Arc::new(MemStore::new());
@@ -14118,7 +14116,6 @@ async fn create_only_unauthorized_caller_gets_403_not_412() {
 /// D10 — atomic: of N concurrent create-only requests for one key, exactly one
 /// is 201 and the rest are 412.
 #[tokio::test]
-#[ignore = "Task 7c: verb-conditional-requests"]
 async fn create_only_is_atomic_among_concurrent_creators() {
     let comp = component_with_no_imports();
     let st = auth_state();
@@ -14151,7 +14148,6 @@ async fn create_only_is_atomic_among_concurrent_creators() {
 /// a fresh key (which must stay unregistered) and on an existing one (which
 /// must stay unchanged). A plain POST (no precondition) replaces as before.
 #[tokio::test]
-#[ignore = "Task 7c: verb-conditional-requests"]
 async fn other_preconditions_on_post_modules_are_400() {
     let comp = component_with_no_imports();
     let st = auth_state();
@@ -14178,4 +14174,375 @@ async fn other_preconditions_on_post_modules_are_400() {
     }
     let (s, _, b) = upload_hdr_as(&st, "verb=pc:exists", &alice, &[], &comp).await;
     assert_eq!(s, StatusCode::CREATED, "a plain replacement is unchanged: {b}");
+}
+
+// =========================================================================
+// ADR-0108 D8-D12 — conditional verb management (feature token
+// `verb-conditional-requests`, Task 7c)
+// =========================================================================
+
+/// Any request as a bearer principal with extra headers. Returns
+/// (status, headers, body).
+async fn vreq(
+    state: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    token: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (StatusCode, HeaderMap, String) {
+    let mut rb = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if !body.is_empty() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+        rb = rb.header(header::CONTENT_TYPE, "application/json");
+    }
+    for (k, v) in headers {
+        rb = rb.header(*k, *v);
+    }
+    let (s, h, b) = send(state, rb.body(Body::from(body.to_vec())).unwrap()).await;
+    (s, h, String::from_utf8_lossy(&b).to_string())
+}
+
+fn etag_of(h: &HeaderMap) -> String {
+    h.get(header::ETAG)
+        .unwrap_or_else(|| panic!("response carries no ETag: {h:?}"))
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn facet_etag(state: &Arc<AppState>, verb: &str, facet: &str, token: &str) -> String {
+    let (s, h, b) = vreq(state, "GET", &format!("/v1/{verb}/{facet}"), token, &[], b"").await;
+    assert_eq!(s, StatusCode::OK, "GET {verb}/{facet}: {b}");
+    etag_of(&h)
+}
+
+/// D12 — discovery advertises `verb-conditional-requests`, on anonymous-open
+/// and auth-on hosts alike.
+#[tokio::test]
+async fn discovery_advertises_verb_conditional_requests() {
+    for st in [fresh_state(), auth_state()] {
+        let (s, body) = get(&st, "/.well-known/restact").await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let feats = v["service"]["features"].as_array().unwrap();
+        assert!(
+            feats.iter().any(|f| f == "verb-conditional-requests"),
+            "missing feature verb-conditional-requests: {feats:?}"
+        );
+    }
+}
+
+/// D8 — GET policy and GET props return an `ETag`; a successful write returns
+/// the ETag of the new value, equal to the next GET's; the tag changes with the
+/// facet's value and with no other facet's.
+#[tokio::test]
+async fn policy_and_props_validators_follow_their_own_facet() {
+    let comp_a = component_with_no_imports();
+    let comp_b = desc_component_b();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    deploy_demo_as(&st, "verb=vc:facet", &alice, &comp_a).await;
+
+    let p0 = facet_etag(&st, "vc:facet", "policy", &alice).await;
+    let r0 = facet_etag(&st, "vc:facet", "props", &alice).await;
+    let c0 = facet_etag(&st, "vc:facet", "code", &alice).await;
+    assert_eq!(p0, facet_etag(&st, "vc:facet", "policy", &alice).await, "stable while unchanged");
+
+    // PUT policy: new tag returned, equals the next GET's; props and code tags untouched.
+    let (s, h, b) = vreq(&st, "PUT", "/v1/vc:facet/policy", &alice, &[], br#"{"execute":"public"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let p1 = etag_of(&h);
+    assert_ne!(p1, p0, "a policy change changes the policy tag");
+    assert_eq!(p1, facet_etag(&st, "vc:facet", "policy", &alice).await);
+    assert_eq!(r0, facet_etag(&st, "vc:facet", "props", &alice).await, "policy edit leaves props tag");
+    assert_eq!(c0, facet_etag(&st, "vc:facet", "code", &alice).await, "policy edit leaves code tag");
+
+    // PUT props: likewise.
+    let (s, h, b) = vreq(&st, "PUT", "/v1/vc:facet/props", &alice, &[], br#"[{"name":"count","scope":"shared"}]"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let r1 = etag_of(&h);
+    assert_ne!(r1, r0, "a props change changes the props tag");
+    assert_eq!(r1, facet_etag(&st, "vc:facet", "props", &alice).await);
+    assert_eq!(p1, facet_etag(&st, "vc:facet", "policy", &alice).await, "props edit leaves policy tag");
+    assert_eq!(c0, facet_etag(&st, "vc:facet", "code", &alice).await, "props edit leaves code tag");
+
+    // PUT code: a code publish never conflicts with a policy or props edit.
+    assert_eq!(put_code_as(&st, "/v1/vc:facet/code", &alice, &comp_b).await, StatusCode::NO_CONTENT);
+    assert_ne!(c0, facet_etag(&st, "vc:facet", "code", &alice).await);
+    assert_eq!(p1, facet_etag(&st, "vc:facet", "policy", &alice).await, "code publish leaves policy tag");
+    assert_eq!(r1, facet_etag(&st, "vc:facet", "props", &alice).await, "code publish leaves props tag");
+}
+
+/// D9 — `If-Match` on `PUT …/policy` and `PUT …/props`: a match writes, a stale
+/// tag (and a weak tag) is 412 `precondition-failed` and changes nothing, `*`
+/// matches an existing verb, and an absent header stays unconditional.
+#[tokio::test]
+async fn if_match_on_policy_and_props_puts() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    deploy_demo_as(&st, "verb=vc:im", &alice, &comp).await;
+    for (facet, body_a, body_b, body_c) in [
+        ("policy", &br#"{"execute":"public"}"#[..], &br#"{"execute":"owner"}"#[..], &br#"{"execute":"public"}"#[..]),
+        (
+            "props",
+            &br#"[{"name":"a","scope":"shared"}]"#[..],
+            &br#"[{"name":"b","scope":"shared"}]"#[..],
+            &br#"[{"name":"c","scope":"shared"}]"#[..],
+        ),
+    ] {
+        let uri = format!("/v1/vc:im/{facet}");
+        let e0 = facet_etag(&st, "vc:im", facet, &alice).await;
+        let before = get_as(&st, &uri, &alice).await.1;
+
+        // Stale and weak tags: 412, nothing changes, the validator is unchanged.
+        let weak = format!("W/{e0}");
+        for bad in ["\"deadbeef\"", weak.as_str()] {
+            let (s, _, b) = vreq(&st, "PUT", &uri, &alice, &[("if-match", bad)], body_a).await;
+            assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{facet} {bad}: {b}");
+            assert!(b.contains("\"restact_code\":\"precondition-failed\""), "{facet}: {b}");
+            assert_eq!(get_as(&st, &uri, &alice).await.1, before, "{facet}: refused PUT changed state");
+            assert_eq!(facet_etag(&st, "vc:im", facet, &alice).await, e0);
+        }
+        // The current tag writes; the response tag is the new validator.
+        let (s, h, b) = vreq(&st, "PUT", &uri, &alice, &[("if-match", &e0)], body_a).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{facet}: {b}");
+        let e1 = etag_of(&h);
+        assert_ne!(e1, e0, "{facet}");
+        // The old tag is now stale.
+        let (s, _, _) = vreq(&st, "PUT", &uri, &alice, &[("if-match", &e0)], body_b).await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{facet}: used tag must be stale");
+        // `*` matches an existing verb; a list containing the current tag matches.
+        let (s, _, b) = vreq(&st, "PUT", &uri, &alice, &[("if-match", "*")], body_b).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{facet} *: {b}");
+        let e2 = facet_etag(&st, "vc:im", facet, &alice).await;
+        let list_tags = format!("\"nope\", {e2}");
+        let (s, _, b) = vreq(&st, "PUT", &uri, &alice, &[("if-match", &list_tags)], body_c).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{facet} list: {b}");
+        // Absent If-Match is unconditional (backward compatible).
+        let (s, _, b) = vreq(&st, "PUT", &uri, &alice, &[], body_a).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{facet} absent: {b}");
+    }
+}
+
+/// Ruling 15 / D14 — a partial `PUT …/policy` under `If-Match` keeps the
+/// actions it omits (and the owner), exactly as without the header.
+#[tokio::test]
+async fn partial_policy_put_with_if_match_keeps_omitted_actions() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    deploy_demo_as(&st, "verb=vc:keep&exec=public", &alice, &comp).await;
+    let (s, _, b) = vreq(&st, "PUT", "/v1/vc:keep/policy", &alice, &[], br#"{"write":["owner","sub:bob"]}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let before = policy_json_as(&st, "vc:keep", &alice).await;
+    let e = facet_etag(&st, "vc:keep", "policy", &alice).await;
+    let (s, _, b) = vreq(&st, "PUT", "/v1/vc:keep/policy", &alice, &[("if-match", &e)], br#"{"execute":"owner"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let after = policy_json_as(&st, "vc:keep", &alice).await;
+    assert_eq!(list(&after, "execute"), ["owner"], "{after}");
+    for kept in ["read", "write"] {
+        assert_eq!(list(&after, kept), list(&before, kept), "{kept} must survive a partial PUT: {after}");
+    }
+    assert_eq!(after["owner"], before["owner"]);
+}
+
+/// D9 — `If-Match` on `DELETE …/code` compares the code validator: a stale tag
+/// is 412 and the verb survives; the current tag (and `*`) deletes; an absent
+/// header is unconditional.
+#[tokio::test]
+async fn if_match_on_delete_code() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    for v in ["vc:del1", "vc:del2", "vc:del3"] {
+        deploy_demo_as(&st, &format!("verb={v}"), &alice, &comp).await;
+    }
+    // Stale: 412, still there, same tag.
+    let e = facet_etag(&st, "vc:del1", "code", &alice).await;
+    let (s, _, b) = vreq(&st, "DELETE", "/v1/vc:del1/code", &alice, &[("if-match", "\"deadbeef\"")], b"").await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
+    assert!(b.contains("\"restact_code\":\"precondition-failed\""), "{b}");
+    assert_eq!(facet_etag(&st, "vc:del1", "code", &alice).await, e, "a refused DELETE must leave the verb");
+    // A policy-only change does not stale the code tag (facets are independent).
+    let (s, _, _) = vreq(&st, "PUT", "/v1/vc:del1/policy", &alice, &[], br#"{"execute":"public"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, b) = vreq(&st, "DELETE", "/v1/vc:del1/code", &alice, &[("if-match", &e)], b"").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    let (s, _) = get_as(&st, "/v1/vc:del1/code", &alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // `*` on an existing verb deletes.
+    let (s, _, b) = vreq(&st, "DELETE", "/v1/vc:del2/code", &alice, &[("if-match", "*")], b"").await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    // Absent: unconditional.
+    assert_eq!(delete_as(&st, "/v1/vc:del3/code", &alice).await, StatusCode::NO_CONTENT);
+}
+
+/// D9 — `If-Match` on `POST …/rollback` is compared against the code validator
+/// of the CURRENT head (the version being superseded), independent of the
+/// body's expected echo (which names the target).
+#[tokio::test]
+async fn if_match_on_rollback_compares_the_current_head() {
+    let comp_a = component_with_no_imports();
+    let comp_b = desc_component_b();
+    let sha_a = crate::store::sha256_hex(&comp_a);
+    let sha_b = crate::store::sha256_hex(&comp_b);
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    let body = serde_json::json!({ "sha256": sha_a }).to_string();
+    let setup = |v: &'static str| {
+        let st = st.clone();
+        let alice = alice.clone();
+        let (a, b) = (comp_a.clone(), comp_b.clone());
+        async move {
+            deploy_demo_as(&st, &format!("verb={v}"), &alice, &a).await;
+            assert_eq!(put_code_as(&st, &format!("/v1/{v}/code"), &alice, &b).await, StatusCode::NO_CONTENT);
+        }
+    };
+
+    setup("vc:rb1").await;
+    let head = facet_etag(&st, "vc:rb1", "code", &alice).await;
+    assert_eq!(head, format!("\"{sha_b}\""), "head is comp B");
+    // Stale tag, and the TARGET's tag (not the head's): both 412, head unchanged.
+    for bad in ["\"deadbeef\"".to_string(), format!("\"{sha_a}\"")] {
+        let (s, _, b) = vreq(&st, "POST", "/v1/vc:rb1/rollback", &alice, &[("if-match", &bad)], body.as_bytes()).await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{bad}: {b}");
+        assert!(b.contains("\"restact_code\":\"precondition-failed\""), "{b}");
+        assert_eq!(facet_etag(&st, "vc:rb1", "code", &alice).await, head, "refused rollback must not move head");
+    }
+    // The head's tag rolls back.
+    let (s, _, b) = vreq(&st, "POST", "/v1/vc:rb1/rollback", &alice, &[("if-match", &head)], body.as_bytes()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+    assert_eq!(facet_etag(&st, "vc:rb1", "code", &alice).await, format!("\"{sha_a}\""));
+
+    // Absent: unconditional.
+    setup("vc:rb2").await;
+    let (s, _, b) = vreq(&st, "POST", "/v1/vc:rb2/rollback", &alice, &[], body.as_bytes()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+}
+
+/// D11 — authentication/authorization are decided before the precondition: a
+/// caller with no authority gets 403 (not 412) with a stale tag, on every
+/// conditional write, and learns nothing from a matching one either.
+#[tokio::test]
+async fn unauthorized_caller_with_stale_tag_gets_403_not_412() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    deploy_demo_as(&st, "verb=vc:authz", &alice, &comp).await;
+    let stale = [("if-match", "\"deadbeef\"")];
+    for (m, uri, body) in [
+        ("PUT", "/v1/vc:authz/policy", &br#"{"execute":"public"}"#[..]),
+        ("PUT", "/v1/vc:authz/props", &br#"[]"#[..]),
+        ("DELETE", "/v1/vc:authz/code", &b""[..]),
+        ("POST", "/v1/vc:authz/rollback", &br#"{"sha256":"00"}"#[..]),
+    ] {
+        let (s, _, b) = vreq(&st, m, uri, &bob, &stale, body).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{m} {uri}: {b}");
+    }
+    let e = facet_etag(&st, "vc:authz", "policy", &alice).await;
+    let (s, _, b) = vreq(&st, "PUT", "/v1/vc:authz/policy", &bob, &[("if-match", &e)], br#"{"execute":"public"}"#).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a matching tag does not unlock authority: {b}");
+}
+
+/// D11 — conditional writers to one facet are serialized: of N concurrent
+/// `PUT …/policy` carrying the same tag, exactly one succeeds and the rest 412.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_if_match_policy_puts_admit_exactly_one() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    deploy_demo_as(&st, "verb=vc:cas", &alice, &comp).await;
+    let e = facet_etag(&st, "vc:cas", "policy", &alice).await;
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (st, alice, e) = (st.clone(), alice.clone(), e.clone());
+        set.spawn(async move {
+            vreq(&st, "PUT", "/v1/vc:cas/policy", &alice, &[("if-match", &e)], br#"{"execute":"public"}"#).await.0
+        });
+    }
+    let (mut ok, mut refused) = (0, 0);
+    while let Some(r) = set.join_next().await {
+        match r.unwrap() {
+            StatusCode::NO_CONTENT => ok += 1,
+            StatusCode::PRECONDITION_FAILED => refused += 1,
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert_eq!((ok, refused), (1, 7));
+}
+
+/// Iterations of the R1 probe per branch. Bounded; the reviewer's probe lost
+/// the narrowing in 9 of 40 on the pre-7c code.
+const R1_ITERATIONS: usize = 40;
+
+/// One R1 run set. `grantee` selects the writer racing the `PUT …/policy`:
+/// the owner (re-upload keeps the policy) or a write-grantee (ADR-0060 D2
+/// non-owner replacement keeps the policy verbatim). Returns the iterations in
+/// which BOTH calls succeeded yet the narrowing (`execute:[owner]`) or the
+/// grantee's write grant was lost.
+async fn r1_lost_narrowings(grantee: bool, comp: Vec<u8>) -> (usize, usize) {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    let (mut both_ok, mut lost) = (0usize, 0usize);
+    for i in 0..R1_ITERATIONS {
+        let verb = format!("r1:{}{i}", if grantee { "g" } else { "o" });
+        deploy_demo_as(&st, &format!("verb={verb}&exec=public"), &alice, &comp).await;
+        if grantee {
+            let (s, _, b) = vreq(&st, "PUT", &format!("/v1/{verb}/policy"), &alice, &[], br#"{"write":["owner","sub:bob"]}"#).await;
+            assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
+        }
+        let uploader = if grantee { bob.clone() } else { alice.clone() };
+        let up = {
+            let (st, comp, verb) = (st.clone(), comp.clone(), verb.clone());
+            tokio::spawn(async move {
+                upload_hdr_as(&st, &format!("verb={verb}"), &uploader, &[], &comp).await.0
+            })
+        };
+        let put = {
+            let (st, alice, verb) = (st.clone(), alice.clone(), verb.clone());
+            let stagger = (i % 20) as u64;
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(stagger)).await;
+                vreq(&st, "PUT", &format!("/v1/{verb}/policy"), &alice, &[], br#"{"execute":"owner"}"#).await.0
+            })
+        };
+        let (us, ps) = (up.await.unwrap(), put.await.unwrap());
+        if us == StatusCode::CREATED && ps == StatusCode::NO_CONTENT {
+            both_ok += 1;
+            let pol = policy_json_as(&st, &verb, &alice).await;
+            let narrowed = list(&pol, "execute") == ["owner"];
+            let grant_kept = !grantee || list(&pol, "write").contains(&"sub:bob".to_string());
+            if !(narrowed && grant_kept) {
+                lost += 1;
+            }
+        }
+    }
+    eprintln!("R1 grantee={grantee}: lost {lost}/{R1_ITERATIONS} (both succeeded in {both_ok})");
+    (both_ok, lost)
+}
+
+/// R1 (Task 7 review) — a concurrent `PUT …/policy` against an owner re-upload
+/// must never lose the narrowing: whenever both calls succeed, `execute` ends
+/// `["owner"]`, whichever order they serialized in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r1_policy_put_survives_concurrent_owner_reupload() {
+    let demo = require_demo_adr0108!();
+    let (both_ok, lost) = r1_lost_narrowings(false, demo).await;
+    assert!(both_ok > 0, "the race never produced two successes; the probe is vacuous");
+    assert_eq!(lost, 0, "{lost}/{R1_ITERATIONS} runs lost the narrowing");
+}
+
+/// R1 — the same invariant on the write-grantee branch (ADR-0060 D2 keeps the
+/// policy verbatim): neither the narrowing nor the grant may be overwritten by
+/// the replacement's stale copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r1_policy_put_survives_concurrent_grantee_reupload() {
+    let demo = require_demo_adr0108!();
+    let (both_ok, lost) = r1_lost_narrowings(true, demo).await;
+    assert!(both_ok > 0, "the race never produced two successes; the probe is vacuous");
+    assert_eq!(lost, 0, "{lost}/{R1_ITERATIONS} runs lost the narrowing or the grant");
 }

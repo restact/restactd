@@ -1375,6 +1375,80 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
         ];
         status(&c.send("POST", "/v1/modules?verb=conf:once2", &bad, Some(&demo))?, 400)
     });
+    // ADR-0108 D8-D12: conditional verb management, gated on the one token. A
+    // read-modify-write on a verb's policy/props/code is lost-update-free: the
+    // facet validators come back on GET and on a successful write, a stale
+    // `If-Match` is 412 and changes nothing, a fresh one succeeds.
+    let vcond = Level::Optional("verb-conditional-requests");
+    r.run("AUTHZ/COND-VERB-FACETS", "§Conditional verb management (ADR-0108 D8-D9)", vcond, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:cvf", &h, Some(&demo))?, 201)?;
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        for (facet, body) in [("policy", &br#"{"execute":["public"]}"#[..]), ("props", &br#"[{"name":"n","scope":"shared"}]"#[..])] {
+            let uri = format!("/v1/conf:cvf/{facet}");
+            let g = c.send("GET", &uri, &[("authorization", ah.as_str())], None)?;
+            status(&g, 200)?;
+            let e0 = g.etag.ok_or(format!("no ETag on GET {facet}"))?;
+            // A stale tag is 412 and changes nothing.
+            let stale = [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", "\"stale\"")];
+            status(&c.send("PUT", &uri, &stale, Some(body))?, 412)?;
+            let again = c.send("GET", &uri, &[("authorization", ah.as_str())], None)?;
+            if again.etag.as_deref() != Some(e0.as_str()) {
+                return Err(format!("{facet}: a refused write changed the validator"));
+            }
+            // A fresh tag succeeds and the response carries the new validator.
+            let fresh = [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", e0.as_str())];
+            let w = c.send("PUT", &uri, &fresh, Some(body))?;
+            status(&w, 204)?;
+            let e1 = w.etag.clone().ok_or(format!("no ETag on PUT {facet}"))?;
+            if e1 == e0 {
+                return Err(format!("{facet}: validator did not change with the value"));
+            }
+            let after = c.send("GET", &uri, &[("authorization", ah.as_str())], None)?;
+            if after.etag.as_deref() != Some(e1.as_str()) {
+                return Err(format!("{facet}: PUT ETag differs from the next GET's"));
+            }
+            // Absent If-Match stays unconditional.
+            status(&c.send("PUT", &uri, &hj, Some(body))?, 204)?;
+        }
+        Ok(())
+    });
+    r.run("AUTHZ/COND-VERB-CODE", "§Conditional verb management (ADR-0108 D9)", vcond, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let wc = fixture("RESTACT_FIX_WC");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:cvc", &h, Some(&demo))?, 201)?;
+        let a = [("authorization", ah.as_str())];
+        let first = c.send("GET", "/v1/conf:cvc/code", &a, None)?.etag.ok_or("no ETag on GET code")?;
+        let first_sha = first.trim_matches('"').to_string();
+        status(&c.send("PUT", "/v1/conf:cvc/code", &h, Some(&wc))?, 204)?;
+        let head = c.send("GET", "/v1/conf:cvc/code", &a, None)?.etag.ok_or("no ETag on GET code")?;
+        // Rollback is compared against the CURRENT head, not the target.
+        let body = format!("{{\"sha256\":\"{first_sha}\"}}");
+        let send_rb = |tag: &str| -> Result<Resp, String> {
+            let hr = [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", tag)];
+            c.send("POST", "/v1/conf:cvc/rollback", &hr, Some(body.as_bytes()))
+        };
+        status(&send_rb("\"stale\"")?, 412)?;
+        status(&send_rb(&first)?, 412)?; // the target's tag is not the head's
+        status(&send_rb(&head)?, 204)?;
+        // DELETE: stale refuses and keeps the verb; fresh deletes.
+        let cur = c.send("GET", "/v1/conf:cvc/code", &a, None)?.etag.ok_or("no ETag")?;
+        let del_stale = [("authorization", ah.as_str()), ("if-match", "\"stale\"")];
+        status(&c.send("DELETE", "/v1/conf:cvc/code", &del_stale, None)?, 412)?;
+        status(&c.send("GET", "/v1/conf:cvc/code", &a, None)?, 200)?;
+        let del = [("authorization", ah.as_str()), ("if-match", cur.as_str())];
+        status(&c.send("DELETE", "/v1/conf:cvc/code", &del, None)?, 204)
+    });
+    // D11: authorization is decided before the precondition.
+    r.run("AUTHZ/COND-VERB-AUTHZ-FIRST", "§Conditional verb management (ADR-0108 D11)", vcond, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:cva", &h, Some(&demo))?, 201)?;
+        let b = [("authorization", bh.as_str()), ("content-type", "application/json"), ("if-match", "\"stale\"")];
+        status(&c.send("PUT", "/v1/conf:cva/policy", &b, Some(br#"{"execute":["public"]}"#))?, 403)
+    });
     // D13: the create endpoint itself is advertised. The draft makes the
     // token a MAY ("A server MAY advertise ..."), so absence is a warning.
     r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery (ADR-0108 D13)", Level::Should, |c| {
