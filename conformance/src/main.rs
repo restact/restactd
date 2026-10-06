@@ -1309,6 +1309,77 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
     });
+    // ADR-0108 (Task 7): born-private verbs, strict `exec`, keep-on-replace.
+    // RED-BEFORE-GREEN: the host does not advertise `verb-private-default` yet, so
+    // these SKIP until the implementation lands; they then run on both backends.
+    let born = Level::Optional("verb-private-default");
+    r.run("AUTHZ/BORN-PRIVATE", "§Authorization (ADR-0108 D1)", born, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:born", &h, Some(&demo))?, 201)?;
+        let a = [("authorization", ah.as_str())];
+        let b = [("authorization", bh.as_str())];
+        status(&c.send("POST", "/v1/conf:born", &a, Some(b"echo ok"))?, 200)?;
+        status(&c.send("POST", "/v1/conf:born", &b, Some(b"echo ok"))?, 403)?;
+        status(&c.anonymous().send("POST", "/v1/conf:born", &[], Some(b"echo ok"))?, 401)?;
+        status(&c.send("GET", "/v1/conf:born/meta", &b, None)?, 403)?;
+        status(&c.send("GET", "/v1/conf:born/code", &b, None)?, 403)?;
+        // Discovery still lists it.
+        let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
+        contains(&d.body, "conf:born")
+    });
+    r.run("AUTHZ/EXEC-STRICT", "§Verb declaration (ADR-0108 D2)", born, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        for q in ["exec=bogus", "exec="] {
+            let r = c.send("POST", &format!("/v1/modules?verb=conf:strict&{q}"), &h, Some(&demo))?;
+            status(&r, 400)?;
+        }
+        Ok(())
+    });
+    r.run("AUTHZ/EXEC-PUBLIC", "§Verb declaration (ADR-0108 D2)", born, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:pubexec&exec=public", &h, Some(&demo))?, 201)?;
+        let b = [("authorization", bh.as_str())];
+        status(&c.send("POST", "/v1/conf:pubexec", &b, Some(b"echo ok"))?, 200)?;
+        // read stays owner-only
+        status(&c.send("GET", "/v1/conf:pubexec/meta", &b, None)?, 403)
+    });
+    r.run("AUTHZ/KEEP-ON-REPLACE", "§Verb declaration (ADR-0108 D3)", born, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let w = c.send("PUT", "/v1/conf:keep/policy", &hj, Some(br#"{"execute":["public"]}"#))?;
+        status(&w, 204)?;
+        status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
+        let b = [("authorization", bh.as_str())];
+        status(&c.send("POST", "/v1/conf:keep", &b, Some(b"echo ok"))?, 200)
+    });
+    // ADR-0108 D10 create-only. Gated on the conditional-requests token (D12,
+    // advertised by Task 7c); reported SKIP until then.
+    r.run("AUTHZ/CREATE-ONLY", "§Verb declaration (ADR-0108 D10)", Level::Optional("verb-conditional-requests"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [
+            ("authorization", ah.as_str()),
+            ("content-type", "application/wasm"),
+            ("if-none-match", "*"),
+        ];
+        status(&c.send("POST", "/v1/modules?verb=conf:once", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=conf:once", &h, Some(&demo))?, 412)?;
+        let bad = [
+            ("authorization", ah.as_str()),
+            ("content-type", "application/wasm"),
+            ("if-none-match", "\"x\""),
+        ];
+        status(&c.send("POST", "/v1/modules?verb=conf:once2", &bad, Some(&demo))?, 400)
+    });
+    // D13: the create endpoint itself is advertised.
+    r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery (ADR-0108 D13)", Must, |c| {
+        let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
+        contains(&d.body, "verb-reference-deployment")
+    });
     // Async operations are OWNER-SCOPED (ADR-0031 hardening): the sequential
     // operation id is not a cross-tenant handle. alice starts an async op; bob
     // gets 404 polling it (indistinguishable from absent), alice gets 200.

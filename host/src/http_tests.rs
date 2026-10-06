@@ -13555,3 +13555,520 @@ async fn ordinary_bearer_data_plane_round_trip_is_unaffected() {
     assert!(b.contains("\"k\":\"v\""), "{b}");
     assert_eq!(delete_as(&st, "/v1/plain/1", &alice).await, StatusCode::NO_CONTENT);
 }
+
+// =========================================================================
+// ADR-0108 (Task 7) — verbs born private, keep-on-replace, create-only
+// =========================================================================
+//
+// RED-BEFORE-GREEN: written before the implementation. Each test fails on
+// today's code because a verb created through `POST /v1/modules` is born with
+// `Policy::default_for` (public read + execute), `exec` is lenient, an owner
+// re-upload rebuilds the policy, and `If-None-Match` is ignored.
+
+/// Parse a verb's `GET …/policy` (as `token`) into the three action lists.
+async fn policy_json_as(state: &Arc<AppState>, verb: &str, token: &str) -> serde_json::Value {
+    let (s, b) = get_as(state, &format!("/v1/{verb}/policy"), token).await;
+    assert_eq!(s, StatusCode::OK, "GET policy of {verb}: {b}");
+    serde_json::from_str(&b).unwrap()
+}
+
+fn list(v: &serde_json::Value, action: &str) -> Vec<String> {
+    // The wire form collapses a one-matcher list to a bare string.
+    match &v[action] {
+        serde_json::Value::String(s) => vec![s.clone()],
+        serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().unwrap().to_string()).collect(),
+        other => panic!("{action} must be a matcher or list, got {other}: {v}"),
+    }
+}
+
+/// `POST /v1/modules?<query>` with a wasm body, as a bearer principal, with
+/// optional extra request headers. Returns (status, headers, body).
+async fn upload_hdr_as(
+    state: &Arc<AppState>,
+    query: &str,
+    token: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (StatusCode, HeaderMap, String) {
+    let mut rb = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/modules?{query}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/wasm");
+    for (k, v) in headers {
+        rb = rb.header(*k, *v);
+    }
+    let (s, h, b) = send(state, rb.body(Body::from(body.to_vec())).unwrap()).await;
+    (s, h, String::from_utf8_lossy(&b).to_string())
+}
+
+fn alice_bob() -> (String, String) {
+    (
+        mint(r#"{"sub":"alice","exp":9999999999}"#),
+        mint(r#"{"sub":"bob","exp":9999999999}"#),
+    )
+}
+
+/// D1 — a fresh upload without `exec` is born owner-only for read, execute and
+/// write; another principal and the anonymous caller are refused everywhere
+/// except discovery, which still lists the verb.
+#[tokio::test]
+async fn born_private_fresh_upload_is_owner_only() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    deploy_demo_as(&st, "verb=bp:fresh", &alice, &demo).await;
+
+    let pol = policy_json_as(&st, "bp:fresh", &alice).await;
+    assert_eq!(pol["owner"], "alice", "{pol}");
+    for action in ["read", "execute", "write"] {
+        assert_eq!(list(&pol, action), ["owner"], "{action} must be owner-only: {pol}");
+    }
+
+    let (s, b) = post_as(&st, "/v1/bp:fresh", &bob, b"echo hi").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob invoke: {b}");
+    let (s, b) = post(&st, "/v1/bp:fresh", b"echo hi").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous invoke on an auth host: {b}");
+    let (s, b) = get_as(&st, "/v1/bp:fresh/meta", &bob).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob meta: {b}");
+    let (s, b) = get_as(&st, "/v1/bp:fresh/code", &bob).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob code: {b}");
+    // The owner still invokes and reads.
+    let (s, b) = post_as(&st, "/v1/bp:fresh", &alice, b"echo hi").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, _) = get_as(&st, "/v1/bp:fresh/meta", &alice).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Discovery is unchanged: the verb is listed to every caller.
+    let (_, body) = get(&st, "/.well-known/restact").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        v["verbs"].as_array().unwrap().iter().any(|e| e["route"] == "bp:fresh"),
+        "a born-private verb is still listed in discovery"
+    );
+}
+
+/// D2 — `exec=public` is the explicit opt-in to public execution; read and
+/// write stay owner-only.
+#[tokio::test]
+async fn exec_public_opts_in_to_public_execute_only() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    deploy_demo_as(&st, "verb=bp:pub&exec=public", &alice, &demo).await;
+
+    let pol = policy_json_as(&st, "bp:pub", &alice).await;
+    assert_eq!(list(&pol, "execute"), ["public"], "{pol}");
+    assert_eq!(list(&pol, "read"), ["owner"], "{pol}");
+    assert_eq!(list(&pol, "write"), ["owner"], "{pol}");
+
+    let (s, b) = post_as(&st, "/v1/bp:pub", &bob, b"echo hi").await;
+    assert_eq!(s, StatusCode::OK, "bob may execute a public-exec verb: {b}");
+    let (s, _) = get_as(&st, "/v1/bp:pub/meta", &bob).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "read stays owner-only");
+}
+
+/// D2 — `exec=owner` sets execute owner-only.
+#[tokio::test]
+async fn exec_owner_is_accepted_and_owner_only() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    deploy_demo_as(&st, "verb=bp:own&exec=owner", &alice, &comp).await;
+    let pol = policy_json_as(&st, "bp:own", &alice).await;
+    assert_eq!(list(&pol, "execute"), ["owner"], "{pol}");
+}
+
+/// D2 — `exec` is strict: any value but `public`/`owner`, the empty value
+/// included, is 400 invalid-input, and nothing is registered.
+#[tokio::test]
+async fn exec_is_strict() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    for (i, q) in ["exec=bogus", "exec=", "exec=Public", "exec=PUBLIC", "exec=sub:bob"]
+        .iter()
+        .enumerate()
+    {
+        let verb = format!("bp:strict{i}");
+        let (s, h, body) = upload_hdr_as(&st, &format!("verb={verb}&{q}"), &alice, &[], &comp).await;
+        let _ = h;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {body}");
+        assert!(body.contains("\"restact_code\":\"invalid-input\""), "{q}: {body}");
+        let (s, _) = get_as(&st, &format!("/v1/{verb}/policy"), &alice).await;
+        assert_ne!(s, StatusCode::OK, "{q}: a refused upload must register nothing");
+    }
+}
+
+/// D3 — an owner who widened execute keeps it across a re-upload that carries
+/// no `exec`; widening `read` is kept too. Today the owner's policy is rebuilt
+/// from `default_for`, so the re-upload silently resets both.
+#[tokio::test]
+async fn owner_replacement_keeps_widened_policy() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    deploy_demo_as(&st, "verb=bp:keep", &alice, &demo).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/bp:keep/policy", &alice, br#"{"execute":["owner","sub:bob"],"read":["owner","sub:bob"]}"#)
+            .await,
+        StatusCode::NO_CONTENT
+    );
+    let before = policy_json_as(&st, "bp:keep", &alice).await;
+    assert_eq!(list(&before, "execute"), ["owner", "sub:bob"], "{before}");
+
+    let (s, b) = upload_as(&st, "verb=bp:keep&description=again", &alice, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let after = policy_json_as(&st, "bp:keep", &alice).await;
+    assert_eq!(after, before, "an owner re-upload must not change read, execute or write");
+    let (s, b) = post_as(&st, "/v1/bp:keep", &bob, b"echo hi").await;
+    assert_eq!(s, StatusCode::OK, "widening survived the replacement: {b}");
+}
+
+/// D3 — a re-upload with `exec=owner` narrows execute and nothing else; a
+/// re-upload with `exec=public` widens execute and nothing else.
+#[tokio::test]
+async fn owner_replacement_exec_sets_execute_only() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    deploy_demo_as(&st, "verb=bp:exo", &alice, &comp).await;
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/bp:exo/policy",
+            &alice,
+            br#"{"execute":["public"],"read":["public"],"write":["owner","sub:bob"]}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, b) = upload_as(&st, "verb=bp:exo&exec=owner", &alice, &comp).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let pol = policy_json_as(&st, "bp:exo", &alice).await;
+    assert_eq!(list(&pol, "execute"), ["owner"], "{pol}");
+    assert_eq!(list(&pol, "read"), ["public"], "read untouched: {pol}");
+    assert_eq!(list(&pol, "write"), ["owner", "sub:bob"], "write untouched: {pol}");
+
+    let (s, b) = upload_as(&st, "verb=bp:exo&exec=public", &alice, &comp).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let pol = policy_json_as(&st, "bp:exo", &alice).await;
+    assert_eq!(list(&pol, "execute"), ["public"], "{pol}");
+    assert_eq!(list(&pol, "read"), ["public"], "{pol}");
+    assert_eq!(list(&pol, "write"), ["owner", "sub:bob"], "{pol}");
+}
+
+/// D3 — a non-owner never executes or reads `meta` of an owner-only verb at
+/// any point of its owner's replacement (an options redeploy is one request
+/// with no window under any default). Probes interleave with five replacements.
+#[tokio::test]
+async fn no_exposure_window_during_owner_replacement() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    deploy_demo_as(&st, "verb=bp:win", &alice, &demo).await;
+
+    let prober = {
+        let st = st.clone();
+        let bob = bob.clone();
+        tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..30 {
+                let (a, _) = post_as(&st, "/v1/bp:win", &bob, b"echo hi").await;
+                let (m, _) = get_as(&st, "/v1/bp:win/meta", &bob).await;
+                seen.push((a, m));
+                tokio::task::yield_now().await;
+            }
+            seen
+        })
+    };
+    for i in 0..5 {
+        let (s, b) = upload_as(&st, &format!("verb=bp:win&description=d{i}"), &alice, &demo).await;
+        assert_eq!(s, StatusCode::CREATED, "{b}");
+        tokio::task::yield_now().await;
+    }
+    for (a, m) in prober.await.unwrap() {
+        assert_eq!(a, StatusCode::FORBIDDEN, "bob executed during a replacement");
+        assert_eq!(m, StatusCode::FORBIDDEN, "bob read meta during a replacement");
+    }
+    let pol = policy_json_as(&st, "bp:win", &alice).await;
+    assert_eq!(list(&pol, "execute"), ["owner"], "{pol}");
+}
+
+/// D3 — a native default counts as a registration: an owner upload that
+/// shadows it keeps the native's policy, not the born policy.
+#[tokio::test]
+async fn owner_shadow_of_native_keeps_native_policy() {
+    let comp = component_with_no_imports();
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    exec.register_native_verb(
+        "kn:native",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Function,
+            crate::policy::Policy {
+                owner: "alice".to_string(),
+                read: vec![crate::policy::Subject::Owner],
+                execute: vec![crate::policy::Subject::Owner],
+                write: vec![crate::policy::Subject::Owner],
+            },
+        ),
+        std::sync::Arc::new(|_ctx| Ok(Vec::new())),
+    );
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let (alice, _) = alice_bob();
+    let (s, b) = upload_as(&st, "verb=kn:native", &alice, &comp).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let pol = policy_json_as(&st, "kn:native", &alice).await;
+    assert_eq!(list(&pol, "read"), ["owner"], "native policy kept: {pol}");
+    assert_eq!(list(&pol, "execute"), ["owner"], "native policy kept: {pol}");
+    assert_eq!(list(&pol, "write"), ["owner"], "{pol}");
+}
+
+/// ADR-0060 D2 regression — a non-owner (write-grantee) replacement that
+/// carries `exec` is still 400, and without it the policy is preserved
+/// verbatim (on a born-private verb).
+#[tokio::test]
+async fn non_owner_replacement_still_refuses_exec_and_preserves_policy() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    deploy_demo_as(&st, "verb=bp:grant", &alice, &comp).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/bp:grant/policy", &alice, br#"{"write":["owner","sub:bob"]}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let before = policy_json_as(&st, "bp:grant", &alice).await;
+    assert_eq!(list(&before, "execute"), ["owner"], "born private: {before}");
+
+    for q in ["verb=bp:grant&exec=owner", "verb=bp:grant&exec=public"] {
+        let (s, b) = upload_as(&st, q, &bob, &comp).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {b}");
+        assert!(b.contains("\"restact_code\":\"invalid-input\""), "{q}: {b}");
+    }
+    let (s, b) = upload_as(&st, "verb=bp:grant", &bob, &comp).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(policy_json_as(&st, "bp:grant", &alice).await, before);
+}
+
+/// D6 — on an anonymous-open host the born policy is unobservable: upload then
+/// invoke and read both succeed, as before. `exec` strictness (D2) still applies.
+#[tokio::test]
+async fn anonymous_open_host_born_policy_is_unobservable() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state();
+    deploy_demo(&st, "verb=bp:anon", &demo).await;
+    let (s, b) = post(&st, "/v1/bp:anon", b"echo hi").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = get(&st, "/v1/bp:anon/meta").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // An owner re-upload on the anonymous host still works and still invokes.
+    deploy_demo(&st, "verb=bp:anon&description=x", &demo).await;
+    let (s, _) = post(&st, "/v1/bp:anon", b"echo hi").await;
+    assert_eq!(s, StatusCode::OK);
+    // D2 is observable even here: the lenient exec value is now refused.
+    let (s, b) = upload(&st, "verb=bp:anon2&exec=bogus", Some("application/wasm"), &demo).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+}
+
+/// D4 — other `default_for` sites keep the public profile. Representatives:
+/// the bootstrap demo verbs, and a native registered with `default_for`.
+#[tokio::test]
+async fn other_registration_sites_keep_default_for() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    // Bootstrap site (anonymous-owned, public).
+    let st = fresh_state();
+    crate::bootstrap::bootstrap_demo(&st, artifact(DEMO).to_str().unwrap()).expect("bootstrap");
+    let (s, b) = get(&st, "/v1/demo:run/policy").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let pol: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(list(&pol, "read"), ["public"], "{pol}");
+    assert_eq!(list(&pol, "execute"), ["public"], "{pol}");
+    assert_eq!(list(&pol, "write"), ["owner"], "{pol}");
+    let _ = demo;
+
+    // Native site.
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    exec.register_native_verb(
+        "dn:native",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Function,
+            crate::policy::Policy::default_for("anonymous"),
+        ),
+        std::sync::Arc::new(|_ctx| Ok(Vec::new())),
+    );
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    let (s, b) = get(&st, "/v1/dn:native/policy").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let pol: serde_json::Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(list(&pol, "read"), ["public"], "{pol}");
+    assert_eq!(list(&pol, "execute"), ["public"], "{pol}");
+}
+
+/// D5/D13 — discovery advertises both tokens.
+#[tokio::test]
+async fn discovery_advertises_private_default_and_reference_deployment() {
+    for st in [fresh_state(), auth_state()] {
+        let (s, body) = get(&st, "/.well-known/restact").await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let feats = v["service"]["features"].as_array().unwrap();
+        for want in ["verb-private-default", "verb-reference-deployment"] {
+            assert!(feats.iter().any(|f| f == want), "missing feature {want}: {feats:?}");
+        }
+    }
+}
+
+/// D10 — `If-None-Match: *` on a fresh key creates (201), on an existing key is
+/// 412 `precondition-failed` and leaves the verb byte-identical (code, ETag,
+/// policy), even when the refused body differs.
+#[tokio::test]
+async fn create_only_creates_then_refuses_existing_and_changes_nothing() {
+    let comp_a = component_with_no_imports();
+    let comp_b = desc_component_b();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    let (s, _, b) = upload_hdr_as(&st, "verb=co:one", &alice, &[("if-none-match", "*")], &comp_a).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let snapshot = |st: &Arc<AppState>| {
+        let st = st.clone();
+        let alice = alice.clone();
+        async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri("/v1/co:one/code")
+                .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+                .body(Body::empty())
+                .unwrap();
+            let (s, h, code) = send(&st, req).await;
+            assert_eq!(s, StatusCode::OK);
+            (h.get(header::ETAG).cloned(), code, policy_json_as(&st, "co:one", &alice).await)
+        }
+    };
+    let before = snapshot(&st).await;
+
+    let (s, _, b) = upload_hdr_as(
+        &st,
+        "verb=co:one&exec=public&description=changed",
+        &alice,
+        &[("if-none-match", "*")],
+        &comp_b,
+    )
+    .await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
+    assert!(b.contains("\"restact_code\":\"precondition-failed\""), "{b}");
+    assert_eq!(snapshot(&st).await, before, "a refused create-only must change nothing");
+}
+
+/// D10 — existence is decided on the canonical key (the reference host drops
+/// empty segments and treats any `{name}` as the wildcard), and a native
+/// default counts as existing.
+#[tokio::test]
+async fn create_only_matches_canonical_key_and_native_defaults() {
+    let comp = component_with_no_imports();
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build executor");
+    exec.register_native_verb(
+        "cn:native",
+        crate::wasm_exec::NativeVerbSpec::new(
+            crate::wasm_exec::VerbKind::Function,
+            crate::policy::Policy {
+                owner: "alice".to_string(),
+                read: vec![crate::policy::Subject::Public],
+                execute: vec![crate::policy::Subject::Public],
+                write: vec![crate::policy::Subject::Owner],
+            },
+        ),
+        std::sync::Arc::new(|_ctx| Ok(Vec::new())),
+    );
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    let (alice, _) = alice_bob();
+    let inm = [("if-none-match", "*")];
+    let (s, _, b) = upload_hdr_as(&st, "verb=cs/{id}:go", &alice, &inm, &comp).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    for spelling in ["verb=cs/{other}:go", "verb=cs//{x}:go"] {
+        let (s, _, b) = upload_hdr_as(&st, spelling, &alice, &inm, &comp).await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{spelling}: {b}");
+    }
+    let (s, _, b) = upload_hdr_as(&st, "verb=cn:native", &alice, &inm, &comp).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "native default exists: {b}");
+}
+
+/// D11 — authorization is decided before the precondition: a caller who could
+/// not have replaced the verb gets 403, not 412.
+#[tokio::test]
+async fn create_only_unauthorized_caller_gets_403_not_412() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    deploy_demo_as(&st, "verb=co:authz", &alice, &comp).await;
+    let (s, _, b) =
+        upload_hdr_as(&st, "verb=co:authz", &bob, &[("if-none-match", "*")], &comp).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+}
+
+/// D10 — atomic: of N concurrent create-only requests for one key, exactly one
+/// is 201 and the rest are 412.
+#[tokio::test]
+async fn create_only_is_atomic_among_concurrent_creators() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let st = st.clone();
+        let alice = alice.clone();
+        let comp = comp.clone();
+        set.spawn(async move {
+            upload_hdr_as(&st, "verb=co:race", &alice, &[("if-none-match", "*")], &comp)
+                .await
+                .0
+        });
+    }
+    let mut created = 0;
+    let mut refused = 0;
+    while let Some(r) = set.join_next().await {
+        match r.unwrap() {
+            StatusCode::CREATED => created += 1,
+            StatusCode::PRECONDITION_FAILED => refused += 1,
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert_eq!((created, refused), (1, 7));
+}
+
+/// D10 — no other precondition is accepted on `POST /v1/modules`: any other
+/// `If-None-Match`, or any `If-Match`, is 400 invalid-input, never ignored, on
+/// a fresh key (which must stay unregistered) and on an existing one (which
+/// must stay unchanged). A plain POST (no precondition) replaces as before.
+#[tokio::test]
+async fn other_preconditions_on_post_modules_are_400() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    deploy_demo_as(&st, "verb=pc:exists", &alice, &comp).await;
+    let before = policy_json_as(&st, "pc:exists", &alice).await;
+    let cases: [(&str, &str); 4] = [
+        ("if-none-match", "\"abc\""),
+        ("if-none-match", "abc"),
+        ("if-match", "\"abc\""),
+        ("if-match", "*"),
+    ];
+    for (i, (k, v)) in cases.iter().enumerate() {
+        let (s, _, b) = upload_hdr_as(&st, &format!("verb=pc:fresh{i}"), &alice, &[(*k, *v)], &comp).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{k}: {v} on fresh: {b}");
+        assert!(b.contains("\"restact_code\":\"invalid-input\""), "{k}: {v}: {b}");
+        let (s, _) = get_as(&st, &format!("/v1/pc:fresh{i}/policy"), &alice).await;
+        assert_ne!(s, StatusCode::OK, "{k}: {v}: a refused upload registers nothing");
+
+        let (s, _, b) =
+            upload_hdr_as(&st, "verb=pc:exists&exec=public", &alice, &[(*k, *v)], &comp).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{k}: {v} on existing: {b}");
+        assert_eq!(policy_json_as(&st, "pc:exists", &alice).await, before, "{k}: {v}");
+    }
+    let (s, _, b) = upload_hdr_as(&st, "verb=pc:exists", &alice, &[], &comp).await;
+    assert_eq!(s, StatusCode::CREATED, "a plain replacement is unchanged: {b}");
+}

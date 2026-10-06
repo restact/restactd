@@ -175,6 +175,18 @@ check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d 
 # is honored exactly as a fresh deploy.
 check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc&exec=owner"
 check_body "re-uploaded verb still runs (anon owner-execute)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
+# ADR-0108 (Task 7): D2 strict exec; D5/D13 tokens. The born policy itself is
+# unobservable on this anonymous-open host (D6), so only the observable parts.
+check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:bogus&exec=bogus"
+check_code "empty exec refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:empty&exec="
+check_code "exec=public upload (ADR-0108 D2)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub&exec=public"
+check_body "exec=public verb runs (anonymous-open)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/bp:pub"
+check_code "fresh upload without exec (ADR-0108 D1)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:fresh"
+check_body "born-private verb still runs on an anonymous-open host (D6)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/bp:fresh"
+check_body "discovery advertises verb-private-default" "verb-private-default" "$B/.well-known/restact"
+check_body "discovery advertises verb-reference-deployment" "verb-reference-deployment" "$B/.well-known/restact"
+check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub"
+check_code "other precondition on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub"
 check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1/modules?verb=evil:net"
 # ADR-0082: the accepted wasm proposal surface is PINNED — a component whose
 # core module uses the gc proposal (default-on in wasmtime 47+) is refused as
