@@ -465,6 +465,13 @@ pub fn object_policy_marked_inherit(raw: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Is a stored `$policy` value well-formed (parses as an [`ObjectPolicyRecord`])?
+/// The data plane treats an unparseable value as the default policy; the `readers:`
+/// resolver (ADR-0108 D7) instead fails closed on it.
+pub fn object_policy_parseable(raw: &str) -> bool {
+    serde_json::from_str::<ObjectPolicyRecord>(raw).is_ok()
+}
+
 /// The object's effective policy from its attribute map: parse the reserved
 /// `$policy` attribute, or [`ObjectPolicy::default`] when absent/unparseable
 /// (fail-safe to today's behavior). Defined here so both the data plane and the

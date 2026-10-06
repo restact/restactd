@@ -15153,6 +15153,117 @@ async fn readers_fails_closed_when_the_governing_anchor_record_is_unreadable() {
     assert_eq!(s, StatusCode::FORBIDDEN, "bob must not replace the verb's code: {b}");
 }
 
+/// N-1/N-6: every failure inside the `readers:` resolver is a non-match with ONE
+/// path-only `warn` (no principal, no record content): an error on the named
+/// object, on an intermediate ancestor, a mode-000 record, and a readable record
+/// whose `$policy` value is corrupt (own, or on an ancestor the walk visits).
+#[test]
+fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_fault() {
+    use crate::policy::ReadersResolver;
+    use crate::telemetry::test_capture::CaptureLayer;
+    use tracing_subscriber::layer::SubscriberExt;
+    use crate::auth::Principal;
+    use std::collections::BTreeMap;
+    const SENTINEL: &str = "SENTINEL-T10-RECORD";
+    let data = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_policy_inheritance(true);
+    let bob = Principal { subject: Some("bob".to_string()), ..Principal::default() };
+    let put = |path: &str, policy: &str| {
+        let mut a = BTreeMap::new();
+        a.insert("n".to_string(), "1".to_string());
+        a.insert("$owner".to_string(), "alice".to_string());
+        a.insert("$policy".to_string(), policy.to_string());
+        store.put_attrs(path, &a).unwrap();
+    };
+    let state_file = |path: &str| {
+        data.path().join("state").join(format!("{}.json", crate::store::sha256_hex(path.as_bytes())))
+    };
+    let anchor = r#"{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+    let reset = || {
+        put("rdn", anchor);
+        put("rdn/mid", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#);
+        // The object carries no `$policy` of its own (anchor-governed).
+        let mut a = BTreeMap::new();
+        a.insert("n".to_string(), "1".to_string());
+        store.put_attrs("rdn/mid/obj", &a).unwrap();
+        // A second, own-policy object.
+        put("rdn/own", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#);
+    };
+    let r = crate::executors::ExecutorReaders(&exec);
+    let layer = CaptureLayer::new();
+    let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    let warns = |layer: &CaptureLayer| -> Vec<String> {
+        layer
+            .events()
+            .into_iter()
+            .filter(|e| e.level == "WARN")
+            .filter_map(|e| e.fields.get("message").cloned())
+            .collect()
+    };
+
+    reset();
+    // Healthy controls: the anchor admits bob (through the policy-less object)
+    // and an own-policy object admits bob; no warn is written.
+    assert!(r.principal_can_read("rdn/mid/obj", &bob));
+    assert!(r.principal_can_read("rdn/own", &bob));
+    assert!(warns(&layer).is_empty(), "healthy resolution is silent: {:?}", warns(&layer));
+
+    // (path, what to break, how)
+    type Break<'a> = Box<dyn Fn() + 'a>;
+    let cases: Vec<(&str, &str, Break)> = vec![
+        ("rdn/mid/obj", "named object record unparseable", Box::new(|| {
+            std::fs::write(state_file("rdn/mid/obj"), format!("{{ {SENTINEL}")).unwrap()
+        })),
+        ("rdn/mid/obj", "intermediate ancestor record unparseable", Box::new(|| {
+            std::fs::write(state_file("rdn/mid"), format!("{{ {SENTINEL}")).unwrap()
+        })),
+        ("rdn/mid/obj", "anchor record unparseable", Box::new(|| {
+            std::fs::write(state_file("rdn"), format!("{{ {SENTINEL}")).unwrap()
+        })),
+        ("rdn/mid/obj", "intermediate record mode 000", Box::new(|| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(state_file("rdn/mid"), std::fs::Permissions::from_mode(0o000)).unwrap()
+        })),
+        ("rdn/own", "own $policy value unparseable", Box::new(|| {
+            put("rdn/own", &format!("{{ {SENTINEL}"))
+        })),
+        ("rdn/mid/obj", "ancestor $policy value unparseable", Box::new(|| {
+            put("rdn/mid", &format!("{{ {SENTINEL}"))
+        })),
+        ("rdn/mid/obj", "anchor $policy value unparseable", Box::new(|| {
+            put("rdn", &format!("{{ {SENTINEL}"))
+        })),
+    ];
+    for (path, what, brk) in cases {
+        reset();
+        // Restore perms from a previous mode-000 case.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(state_file("rdn/mid"), std::fs::Permissions::from_mode(0o644));
+        }
+        let before = warns(&layer).len();
+        brk();
+        // A mode-000 file is still readable by root; skip that case if so.
+        if what.contains("mode 000") && std::fs::read(state_file("rdn/mid")).is_ok() {
+            eprintln!("  (skip) running as a user that ignores file modes");
+            continue;
+        }
+        assert!(!r.principal_can_read(path, &bob), "{what}: must fail closed for bob");
+        let owner = Principal { subject: Some("alice".to_string()), ..Principal::default() };
+        assert!(!r.principal_can_read(path, &owner), "{what}: fails closed for everyone");
+        let w = warns(&layer);
+        let new: Vec<&String> = w.iter().skip(before).collect();
+        assert_eq!(new.len(), 2, "{what}: one warn per evaluation: {new:?}");
+        for line in new {
+            assert!(line.contains(path), "{what}: names the path: {line}");
+            assert!(!line.contains("bob") && !line.contains("alice"), "{what}: no principal: {line}");
+            assert!(!line.contains(SENTINEL), "{what}: no record content: {line}");
+        }
+    }
+}
+
 /// I-1: the resolver applies a path-scoped sub-token's confinement: an
 /// out-of-scope principal is refused even where its subject could read.
 #[tokio::test]

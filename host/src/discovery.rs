@@ -117,8 +117,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `$policy` (ADR-0042) — admits the subject named by the instance's own
         // property value (e.g. a letter readable only by its `for` addressee).
         "prop-matchers",
-        // `readers:<path>` verb-policy matcher (ADR-0108 D7): parse/validate only until
-        // Task 10 makes it live; a `readers:` entry grants nothing yet.
+        // `readers:<path>` verb-policy matcher (ADR-0108 D7): admits whoever may read
+        // the named object right now, evaluated live at every verb-policy site and
+        // failing closed when the object or its governing policy cannot be read.
         "readers-matchers",
         // `*:<verbName>` compose patterns in the declared call graph (ADR-0043):
         // an action may declare a dynamic edge to any object's verb of that name.

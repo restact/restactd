@@ -94,7 +94,12 @@ fn production_lines(text: &str) -> Vec<String> {
             if started && depth <= 0 {
                 break;
             }
-            if !started && item.trim_end().ends_with(';') {
+            // A `;`-terminated item, or a struct/enum FIELD or struct-literal field
+            // (`#[cfg(test)] read_calls: x,`), is one line and has no braces.
+            if !started && (item.trim_end().ends_with(';') || item.trim_end().ends_with(',')) {
+                break;
+            }
+            if depth < 0 {
                 break;
             }
         }
@@ -257,4 +262,14 @@ fn production_lines_skips_only_test_items_and_keeps_what_follows() {
                #[cfg(test)]\nmod tests {\n    fn t() {}\n}\nfn c() {}\n";
     let got = production_lines(src);
     assert_eq!(got, vec!["fn a() {}", "fn b() { policy.allows(x) }", "fn c() {}"]);
+
+    // N-2: a cfg(test) FIELD (and struct-literal field) is one line; what follows it,
+    // up to and including the next `{`, is production code and must stay scanned.
+    let field = "struct S {\n    a: u8,\n    #[cfg(test)]\n    t: u8,\n    b: u8,\n}\n\
+                 fn after() { policy.allows(x) }\n\
+                 let s = S {\n    #[cfg(test)]\n    t: 1,\n    a: 2,\n};\n";
+    let got = production_lines(field);
+    assert!(got.iter().any(|l| l.contains("fn after() { policy.allows(x) }")), "{got:?}");
+    assert!(got.iter().any(|l| l.contains("a: 2,")), "{got:?}");
+    assert!(!got.iter().any(|l| l.contains("t: u8") || l.contains("t: 1")), "{got:?}");
 }

@@ -2012,6 +2012,12 @@ impl ExecCtx {
         for anc in ancestor_paths(object_path) {
             let a_attrs = self.store.get_attrs(&anc).map_err(|e| e.to_string())?;
             if let Some(raw) = a_attrs.get("$policy") {
+                // A present but malformed `$policy` is "cannot complete the
+                // evaluation", never "not an anchor" (which would fall through
+                // to the default `read=[public]`). Fixed text: no record content.
+                if !crate::store::object_policy_parseable(raw) {
+                    return Err("an ancestor's stored $policy is malformed".to_string());
+                }
                 if crate::store::object_policy_marked_inherit(raw) {
                     return Ok(Some((anc, a_attrs)));
                 }
@@ -2148,7 +2154,10 @@ impl ExecCtx {
     /// failure is a non-match with one `warn` line carrying only `path` (the
     /// verb policy's own named object, no caller identity): an unreadable object
     /// record, an unreadable record anywhere on the governing-anchor walk, and a
-    /// path-scoped sub-token whose scope does not contain `path`. An error never
+    /// path-scoped sub-token whose scope does not contain `path`, and a stored
+    /// `$policy` that is present but malformed (on the object or an ancestor the
+    /// walk visits; the data plane reads such a value as the default policy). An
+    /// error never
     /// falls through to the default `read=[public]`.
     pub(crate) fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
         if !is_addressable_object_path(path) {
@@ -2175,7 +2184,11 @@ impl ExecCtx {
         if attrs.is_empty() {
             return false;
         }
-        let eff = if attrs.contains_key("$policy") {
+        let eff = if let Some(raw) = attrs.get("$policy") {
+            if !crate::store::object_policy_parseable(raw) {
+                warn("the object's stored $policy is malformed");
+                return false;
+            }
             self.effective_object_policy_from(&attrs, None)
         } else {
             match self.try_nearest_marked_anchor(path) {
