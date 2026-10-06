@@ -711,5 +711,33 @@ p2path=$(qB "{\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursorOrder
 [ "$p2path" = "b" ] && ok "PG query keyset cursor advances to 'b' (not OFFSET)" || bad "PG keyset page2 wrong ($p2path)"
 
 # ============================================================================
+# Phase M: ADR-0108 D7 (Task 10) — `readers:<path>` is evaluated LIVE against the SHARED
+# store across nodes. The verb is gated on an object; bob's read grant is changed on node A
+# and the very next invoke on node B must reflect it (no per-node cache), then the object is
+# deleted on A and B must fail closed. Needs RESTACT_DATABASE_URL (not runnable on a box
+# whose :8080/:8081 are taken; CI runs it).
+say "Phase M: readers:<path> evaluated live across nodes (ADR-0108 D7)"
+truncate_all
+start_two || exit 2
+rdput() { curl -s -m 10 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+  -d "{\"n\":\"1\",\"\$policy\":{\"read\":$1,\"write\":[\"owner\"],\"delete\":[\"owner\"]}}" "$A/v1/rdpg/ws"; }
+rdpost() { curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $2" --data-binary 'x' "$1/v1/rdpg:run"; }
+rdput '["owner"]' >/dev/null
+curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+  --data-binary 'function invoke(i){return "ok";}' "$A/v1/modules?verb=rdpg:run&kind=action&lang=text/javascript"
+curl -s -m 10 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+  -d '{"read":["owner"],"execute":["owner","readers:rdpg/ws"],"write":["owner"]}' "$A/v1/rdpg:run/policy"
+# Wait for the verb registry to propagate to B (NOTIFY/LISTEN reload, as Phase D polls).
+for _ in $(seq 1 50); do [ "$(rdpost "$B" "$ALICE")" = "200" ] && break; sleep 0.2; done
+c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: non-member refused on node B ($c)" || bad "readers: non-member on B got $c (want 403)"
+rdput '["owner","sub:bob"]' >/dev/null
+c=$(rdpost "$B" "$BOB"); [ "$c" = "200" ] && ok "readers: grant on A admits bob on B immediately ($c)" || bad "readers: grant on A, B got $c (want 200)"
+rdput '["owner"]' >/dev/null
+c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: revoke on A refuses bob on B immediately ($c)" || bad "readers: revoke on A, B got $c (want 403)"
+rdput '["owner","sub:bob"]' >/dev/null
+curl -s -m 10 -o /dev/null -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/rdpg/ws"
+c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: object deleted on A fails closed on B ($c)" || bad "readers: deleted object, B got $c (want 403)"
+
+# ============================================================================
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -135,6 +135,11 @@ impl WasmtimeExecutor {
         self.ctx.object_directly_readable(path, principal)
     }
 
+    /// The `readers:<path>` resolver entry (ADR-0108 D7); see `ExecCtx::readers_can_read`.
+    pub fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
+        self.ctx.readers_can_read(path, principal)
+    }
+
     /// ADR-0083 half 2's `onDelete` read-gate pin: the same "could read directly"
     /// question, but resolved against a PRE-DELETE attrs snapshot rather than a
     /// live store lookup — see the trait doc on
@@ -429,10 +434,14 @@ impl WasmtimeExecutor {
                 };
                 let _obj_delete_entered = _obj_delete_span.as_ref().map(|s| s.enter());
                 // Fail-closed precheck: every bound verb must be the caller's to delete.
+                let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
                 for route in &routes {
                     let (op, v) = split_route(route);
                     if let Some(dv) = self.ctx.registry.resolve(op, v) {
-                        if !dv.policy.allows(crate::policy::Action::Write, principal) {
+                        if !dv
+                            .policy
+                            .allows(crate::policy::Action::Write, principal, readers_resolver)
+                        {
                             return Err(InvokeError::Forbidden(format!(
                                 "object '{object_path}' carries a verb ('{route}') you may not remove; \
                                  delete or reassign it before deleting the object"
@@ -753,6 +762,17 @@ pub(crate) struct ObjShape {
 /// the `object` capability (`HostState`, which holds only an `ExecCtx`). This is
 /// where the per-property ACL / object-`$policy` / `final` / scope / size-cap
 /// authorization actually lives — never duplicated.
+/// ADR-0108 D7: `readers:<path>` resolves against the live store through the
+/// object read gate, for exactly the principal being checked.
+impl crate::policy::ReadersResolver for ExecCtx {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+        self.readers_can_read(path, principal)
+    }
+}
+
+/// A governing anchor: its path and stored attributes.
+type AnchorRecord = (String, BTreeMap<String, String>);
+
 impl ExecCtx {
     /// Ordered, prefix-scoped, ACL-filtered object query — the security layer over
     /// [`Store::query`](crate::store::Store::query). Fetch candidate rows in order,
@@ -1977,6 +1997,35 @@ impl ExecCtx {
         None
     }
 
+    /// Fallible twin of [`nearest_marked_anchor`](Self::nearest_marked_anchor) for the
+    /// `readers:` resolver (ADR-0108 D7): a store error reading ANY ancestor record
+    /// is surfaced, never skipped, because skipping would let the walk fall through
+    /// to the default `read=[public]` and admit everyone. The data-plane walk above
+    /// is deliberately unchanged.
+    fn try_nearest_marked_anchor(
+        &self,
+        object_path: &str,
+    ) -> std::result::Result<Option<AnchorRecord>, String> {
+        if !self.policy_inheritance {
+            return Ok(None);
+        }
+        for anc in ancestor_paths(object_path) {
+            let a_attrs = self.store.get_attrs(&anc).map_err(|e| e.to_string())?;
+            if let Some(raw) = a_attrs.get("$policy") {
+                // A present but malformed `$policy` is "cannot complete the
+                // evaluation", never "not an anchor" (which would fall through
+                // to the default `read=[public]`). Fixed text: no record content.
+                if !crate::store::object_policy_parseable(raw) {
+                    return Err("an ancestor's stored $policy is malformed".to_string());
+                }
+                if crate::store::object_policy_marked_inherit(raw) {
+                    return Ok(Some((anc, a_attrs)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Resolve the **effective** object policy governing `object_path`, whose own
     /// stored attrs are `own_attrs` (ADR-0062). The single resolution point every
     /// object-plane gate funnels through, so read/write/delete/list/subscribe all
@@ -2008,7 +2057,28 @@ impl ExecCtx {
                 source: PolicySource::SelfPolicy,
             };
         }
-        if let Some((anchor, a_attrs)) = self.nearest_marked_anchor(object_path) {
+        let anchor = self.nearest_marked_anchor(object_path);
+        self.effective_object_policy_from(own_attrs, anchor)
+    }
+
+    /// Steps 2-3 of [`effective_object_policy`](Self::effective_object_policy) (and
+    /// step 1 when `own_attrs` holds a `$policy`) over an anchor the caller already
+    /// resolved, so a fallible caller decides what an anchor-walk error means.
+    fn effective_object_policy_from<'a>(
+        &self,
+        own_attrs: &'a BTreeMap<String, String>,
+        anchor: Option<AnchorRecord>,
+    ) -> EffectivePolicy<'a> {
+        if own_attrs.contains_key("$policy") {
+            let owner = own_attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
+            return EffectivePolicy {
+                policy: crate::store::object_policy_from_attrs(own_attrs),
+                owner: std::borrow::Cow::Borrowed(owner),
+                ctx_attrs: std::borrow::Cow::Borrowed(own_attrs),
+                source: PolicySource::SelfPolicy,
+            };
+        }
+        if let Some((anchor, a_attrs)) = anchor {
             let owner = a_attrs.get("$owner").cloned().unwrap_or_else(|| "anonymous".to_string());
             return EffectivePolicy {
                 policy: crate::store::object_policy_from_attrs(&a_attrs),
@@ -2077,6 +2147,59 @@ impl ExecCtx {
             return false;
         }
         self.object_read_allowed(path, &attrs, principal)
+    }
+
+    /// The `readers:<path>` resolver (ADR-0108 D7): may exactly `principal` read
+    /// the object at `path` right now? Fresh store reads on every call, and every
+    /// failure is a non-match with one `warn` line carrying only `path` (the
+    /// verb policy's own named object, no caller identity): an unreadable object
+    /// record, an unreadable record anywhere on the governing-anchor walk, and a
+    /// path-scoped sub-token whose scope does not contain `path`, and a stored
+    /// `$policy` that is present but malformed (on the object or an ancestor the
+    /// walk visits; the data plane reads such a value as the default policy). An
+    /// error never
+    /// falls through to the default `read=[public]`.
+    pub(crate) fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
+        if !is_addressable_object_path(path) {
+            return false;
+        }
+        if let Some(scope) = principal.sub_scope.as_ref() {
+            if !crate::sub_tokens::in_scope(path, &scope.prefix) {
+                return false;
+            }
+        }
+        let warn = |e: &str| {
+            tracing::warn!(
+                "object store error while resolving a readers: matcher for '{}': {e}",
+                crate::egress::escape_field(path)
+            );
+        };
+        let attrs = match self.store.get_attrs(path) {
+            Ok(a) => a,
+            Err(e) => {
+                warn(&e.to_string());
+                return false;
+            }
+        };
+        if attrs.is_empty() {
+            return false;
+        }
+        let eff = if let Some(raw) = attrs.get("$policy") {
+            if !crate::store::object_policy_parseable(raw) {
+                warn("the object's stored $policy is malformed");
+                return false;
+            }
+            self.effective_object_policy_from(&attrs, None)
+        } else {
+            match self.try_nearest_marked_anchor(path) {
+                Ok(anchor) => self.effective_object_policy_from(&attrs, anchor),
+                Err(e) => {
+                    warn(&e);
+                    return false;
+                }
+            }
+        };
+        eff.allows_read(principal)
     }
 
     /// Creation-admission gate for a governed tree (ADR-0062 rule 5), extended by

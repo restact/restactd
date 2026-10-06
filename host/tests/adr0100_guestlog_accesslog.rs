@@ -817,7 +817,14 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
 
     // Site 3: accessor dispatch — deploy a `:get` accessor, then GET it (lib.rs:2748).
     assert_eq!(
-        host.deploy_js("acc/1:get", "function", ACCESSOR_GET, &[], Some(&alice)),
+        host.deploy_js(
+            "acc/1:get",
+            "function",
+            ACCESSOR_GET,
+            // born private (ADR-0108): the anonymous GET below must reach it
+            &[("exec", "public")],
+            Some(&alice)
+        ),
         201
     );
     let before2 = host.stderr_len();

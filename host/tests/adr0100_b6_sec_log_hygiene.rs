@@ -836,7 +836,13 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_scrubs_the_whole_error_li
         "alice creates the governing anchor"
     );
     assert_eq!(
-        host.deploy_js_with("things/{a}/{b}:touch", TOUCH_JS, &[], Some((ID_HEADER, "alice"))),
+        host.deploy_js_with(
+            "things/{a}/{b}:touch",
+            TOUCH_JS,
+            // born private (ADR-0108): bob must be able to execute it
+            &[("exec", "public")],
+            Some((ID_HEADER, "alice"))
+        ),
         201
     );
     // bob (not the anchor's owner, but admitted to READ it) triggers a

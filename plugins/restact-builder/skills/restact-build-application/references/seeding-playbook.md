@@ -47,7 +47,15 @@ object owns it (`$owner`) and only the owner may write its *undeclared* properti
 
 ### 3. Bind verbs
 
-`POST /v1/modules?verb=<obj>:<verb>&kind=function|action[&lang=...][&calls=...][&runs_as=owner]`.
+`POST /v1/modules?verb=<obj>:<verb>&kind=function|action[&lang=...][&calls=...][&runs_as=owner][&exec=public]`.
+
+**A new verb is born owner-only** (ADR-0108, discovery feature `verb-private-default`): `read`,
+`execute` and `write` all start as `owner`, the seeding principal. A seed that deploys with no
+`exec` leaves every non-admin user with `403` on an auth host. Pass `exec=public` on each verb the
+app's users must call (it sets `execute` only), and choose per verb — admin-only verbs omit it.
+Finer grants: `PUT /v1/<obj>:<verb>/policy`. An owner re-deploy keeps the verb's policy, so
+re-running the seed does not reset it. Older hosts (no token) were public-execute and ignore the
+choice.
 
 - A **generic base verb** on a collection (`app:view`) is inherited by every object beneath it
   via the ancestor walk; a **more-specific definition** (`app/widget:view`, `app/widget/1001:view`)

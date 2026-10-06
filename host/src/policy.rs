@@ -97,6 +97,17 @@ impl Policy {
         }
     }
 
+    /// ADR-0108 D1: the profile a verb is born with through `POST /v1/modules`:
+    /// every stored action owner-only. `default_for` keeps its public profile.
+    pub fn owner_only(owner: &str) -> Self {
+        Self {
+            owner: owner.to_string(),
+            read: vec![Subject::Owner],
+            execute: vec![Subject::Owner],
+            write: vec![Subject::Owner],
+        }
+    }
+
     fn list(&self, action: Action) -> &[Subject] {
         match action {
             Action::Read => &self.read,
@@ -112,10 +123,16 @@ impl Policy {
     /// `p`. An empty list admits no one. The `owner` matcher resolves against
     /// this policy's `owner`. `Manage` (ADR-0060 D3) is the implicit owner-only
     /// matcher — never stored, never parsed from a policy body.
-    pub fn allows(&self, action: Action, p: &Principal) -> bool {
+    ///
+    /// `readers` resolves the verb-only `readers:<path>` matcher (ADR-0108 D7)
+    /// against the live object store, fresh on every call (no cache).
+    pub fn allows(&self, action: Action, p: &Principal, readers: &dyn ReadersResolver) -> bool {
         match action {
             Action::Manage => Subject::Owner.matches(p, &self.owner),
-            _ => self.list(action).iter().any(|s| s.matches(p, &self.owner)),
+            _ => self
+                .list(action)
+                .iter()
+                .any(|s| s.matches_verb(p, &self.owner, readers)),
         }
     }
 }
@@ -151,8 +168,38 @@ pub enum Subject {
     /// — without one it admits no one (fail closed), and the verb-policy
     /// management path rejects it outright.
     Prop(String),
+    /// `readers:<path>` (ADR-0108 D7): admits whoever may `read` the concrete
+    /// object at `<path>`. VERB POLICY ONLY, and produced only by
+    /// [`Subject::parse_verb`] / [`Subject::try_parse_verb`] — the shared lenient
+    /// [`Subject::parse`] still returns `Never` for it, so object `$policy` and
+    /// property ACLs (which load through `parse_subjects`) stay deny-all.
+    /// Evaluated live, only via [`Subject::matches_verb`] at the verb-policy
+    /// enforcement sites; every other evaluation path treats it as a non-match.
+    Readers(String),
     /// A malformed/unknown matcher — admits no one (fail closed).
     Never,
+}
+
+/// Answers "can THIS principal read the object at `path` right now?" for the
+/// verb-only `readers:<path>` matcher (ADR-0108 D7). Implementations must read
+/// the live store on every call (no cache) and fail closed: an absent object,
+/// a store error or a read the principal does not hold all answer `false`.
+/// The principal is passed exactly as being checked (sub-token confinement and
+/// registrant attenuation included), never widened.
+pub trait ReadersResolver {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool;
+}
+
+/// A resolver with no store behind it: every `readers:` matcher is a non-match.
+/// For unit tests of list matching.
+#[cfg(test)]
+pub struct NoReadersResolver;
+
+#[cfg(test)]
+impl ReadersResolver for NoReadersResolver {
+    fn principal_can_read(&self, _path: &str, _principal: &Principal) -> bool {
+        false
+    }
 }
 
 impl Subject {
@@ -193,6 +240,32 @@ impl Subject {
         }
     }
 
+    /// Verb-policy parse (ADR-0108 D7): [`Subject::parse`] plus the verb-only
+    /// `readers:<path>` matcher. The prefix is case-sensitive and exact (no
+    /// surrounding whitespace); the path must be a concrete object path
+    /// ([`crate::egress::valid_object_path`]) with no wildcard (`*`) or `{…}`
+    /// segment. Anything malformed fails closed (`Never`).
+    pub fn parse_verb(s: &str) -> Subject {
+        match s.strip_prefix("readers:") {
+            Some(path) => {
+                if crate::egress::valid_object_path(path) && !path.contains(['*', '{', '}']) {
+                    Subject::Readers(path.to_string())
+                } else {
+                    Subject::Never
+                }
+            }
+            None => Subject::parse(s),
+        }
+    }
+
+    /// Strict verb-policy parse for the management path (`None` = 400).
+    pub fn try_parse_verb(s: &str) -> Option<Subject> {
+        match Subject::parse_verb(s) {
+            Subject::Never => None,
+            other => Some(other),
+        }
+    }
+
     /// Strict parse for the untrusted management path: a token that would fail
     /// closed to `Never` (unknown prefix, `claim:` without `=`, a bare unknown
     /// word) is rejected as `None` so the caller can return a 400 rather than
@@ -215,7 +288,19 @@ impl Subject {
             Subject::Scope(s) => format!("scope:{s}"),
             Subject::Claim(k, v) => format!("claim:{k}={v}"),
             Subject::Prop(n) => format!("prop:{n}"),
+            Subject::Readers(path) => format!("readers:{path}"),
             Subject::Never => "never".to_string(),
+        }
+    }
+
+    /// Verb-policy matching (ADR-0108 D7): [`Subject::matches`] plus the live
+    /// `readers:<path>` matcher, which admits `p` exactly when `readers` says
+    /// `p` can read that object right now. The ONLY evaluation path for
+    /// `Subject::Readers`; object `$policy` and property ACLs never reach it.
+    pub fn matches_verb(&self, p: &Principal, owner: &str, readers: &dyn ReadersResolver) -> bool {
+        match self {
+            Subject::Readers(path) => readers.principal_can_read(path, p),
+            other => other.matches(p, owner),
         }
     }
 
@@ -253,7 +338,9 @@ impl Subject {
                 (Some(s), Some(v)) => s == v,
                 _ => false,
             },
-            Subject::Never => false,
+            // `readers:` is evaluated only by `matches_verb` (verb policy,
+            // ADR-0108 D7); object `$policy`/ACL evaluation never resolves it.
+            Subject::Readers(_) | Subject::Never => false,
         }
     }
 }
@@ -278,6 +365,12 @@ fn is_valid_prop_matcher_name(name: &str) -> bool {
 /// that rule themselves — this preserves an explicit empty list verbatim.
 pub fn parse_subjects(tokens: &[String]) -> Vec<Subject> {
     tokens.iter().map(|s| Subject::parse(s)).collect()
+}
+
+/// [`parse_subjects`] for a persisted VERB policy: additionally recognizes the
+/// verb-only `readers:<path>` matcher (ADR-0108 D7) so it survives a restart.
+pub fn parse_verb_subjects(tokens: &[String]) -> Vec<Subject> {
+    tokens.iter().map(|s| Subject::parse_verb(s)).collect()
 }
 
 /// Render matchers back to wire tokens, dropping [`Subject::Never`] (which has no
@@ -454,6 +547,23 @@ impl ObjectPolicy {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn readers_matches_nobody_without_a_resolver() {
+        let s = Subject::Readers("ws/a".to_string());
+        let alice = principal(Some("alice"), &[], &[], &[]);
+        assert!(!s.matches(&alice, "alice"), "even the owner: no resolver, no match");
+        assert!(!s.matches_ctx(&alice, "alice", None));
+        assert!(!s.matches(&anon(), "alice"));
+        assert!(!s.matches_verb(&alice, "alice", &NoReadersResolver));
+        let pol = Policy {
+            owner: "alice".into(),
+            read: vec![s.clone()],
+            execute: vec![s.clone()],
+            write: vec![s],
+        };
+        assert!(!pol.allows(Action::Execute, &alice, &NoReadersResolver));
+    }
+
     use super::*;
 
     fn principal(sub: Option<&str>, roles: &[&str], scopes: &[&str], claims: &[(&str, &str)]) -> Principal {
@@ -498,12 +608,12 @@ mod tests {
     #[test]
     fn policy_owner_action_is_owner_only() {
         let pol = Policy::default_for("alice"); // write = [owner]
-        assert!(pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[])));
-        assert!(!pol.allows(Action::Write, &principal(Some("bob"), &[], &[], &[])));
-        assert!(!pol.allows(Action::Write, &anon()));
+        assert!(pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
+        assert!(!pol.allows(Action::Write, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
+        assert!(!pol.allows(Action::Write, &anon(), &NoReadersResolver));
         // read/execute are public
-        assert!(pol.allows(Action::Read, &anon()));
-        assert!(pol.allows(Action::Execute, &principal(Some("bob"), &[], &[], &[])));
+        assert!(pol.allows(Action::Read, &anon(), &NoReadersResolver));
+        assert!(pol.allows(Action::Execute, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
     }
 
     #[test]
@@ -515,13 +625,13 @@ mod tests {
             execute: vec![Subject::parse("role:editor"), Subject::parse("role:admin")],
             write: vec![Subject::parse("group:platform")],
         };
-        assert!(pol.allows(Action::Execute, &principal(Some("bob"), &["editor"], &[], &[])));
-        assert!(pol.allows(Action::Execute, &principal(Some("carol"), &["admin"], &[], &[])));
+        assert!(pol.allows(Action::Execute, &principal(Some("bob"), &["editor"], &[], &[]), &NoReadersResolver));
+        assert!(pol.allows(Action::Execute, &principal(Some("carol"), &["admin"], &[], &[]), &NoReadersResolver));
         // owner without the role is NOT admitted (the policy chose role-based execute)
-        assert!(!pol.allows(Action::Execute, &principal(Some("alice"), &[], &[], &[])));
+        assert!(!pol.allows(Action::Execute, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
         // write:group:platform admits a caller carrying the group
-        assert!(pol.allows(Action::Write, &principal_with_groups(Some("dave"), &["platform"])));
-        assert!(!pol.allows(Action::Write, &principal_with_groups(Some("dave"), &["other"])));
+        assert!(pol.allows(Action::Write, &principal_with_groups(Some("dave"), &["platform"]), &NoReadersResolver));
+        assert!(!pol.allows(Action::Write, &principal_with_groups(Some("dave"), &["other"]), &NoReadersResolver));
         // an empty list admits no one (default-deny)
         let denied = Policy {
             owner: "alice".to_string(),
@@ -529,7 +639,7 @@ mod tests {
             execute: vec![],
             write: vec![],
         };
-        assert!(!denied.allows(Action::Read, &principal(Some("alice"), &[], &[], &[])));
+        assert!(!denied.allows(Action::Read, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
     }
 
     #[test]
@@ -543,13 +653,13 @@ mod tests {
             execute: vec![Subject::Public],
             write: vec![Subject::Public],
         };
-        assert!(pol.allows(Action::Manage, &principal(Some("alice"), &[], &[], &[])));
-        assert!(!pol.allows(Action::Manage, &principal(Some("bob"), &[], &[], &[])));
-        assert!(!pol.allows(Action::Manage, &anon()));
+        assert!(pol.allows(Action::Manage, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
+        assert!(!pol.allows(Action::Manage, &principal(Some("bob"), &[], &[], &[]), &NoReadersResolver));
+        assert!(!pol.allows(Action::Manage, &anon(), &NoReadersResolver));
         // An anonymous-owned verb still admits an anonymous caller to Manage
         // (mirrors the `Owner` matcher's anonymous-owner special case).
         let anon_owned = Policy::default_for("anonymous");
-        assert!(anon_owned.allows(Action::Manage, &anon()));
+        assert!(anon_owned.allows(Action::Manage, &anon(), &NoReadersResolver));
     }
 
     #[test]
@@ -557,9 +667,9 @@ mod tests {
         // The open default: an "anonymous"-owned verb treats anonymous callers
         // as the owner (documented SEC-L4 behavior).
         let pol = Policy::default_for("anonymous");
-        assert!(pol.allows(Action::Write, &anon()));
+        assert!(pol.allows(Action::Write, &anon(), &NoReadersResolver));
         // a NAMED caller is not the "anonymous" owner
-        assert!(!pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[])));
+        assert!(!pol.allows(Action::Write, &principal(Some("alice"), &[], &[], &[]), &NoReadersResolver));
     }
 
     // ---- Subject matchers (canonical, ADR-0007) ---------------------------
@@ -757,5 +867,35 @@ mod tests {
         };
         assert!(acl.allows_write_ctx(&principal(Some("bob"), &["editor"], &[], &[]), "alice", None));
         assert!(!acl.allows_write_ctx(&principal(Some("bob"), &["viewer"], &[], &[]), "alice", None));
+    }
+
+    // ---- readers: verb-policy matcher (ADR-0108 D7, Task 9) ----------------
+
+    /// D7 "never evaluated outside verb policy": the shared lenient parser stays
+    /// ignorant of `readers:`, so a token that reaches an object `$policy` or a
+    /// property ACL out of band loads deny-all, never as an evaluable matcher.
+    /// Green today and must stay green: the guard against the shared parser
+    /// learning `readers:` (recursion + widening on upgrade).
+    #[test]
+    fn readers_token_is_deny_all_in_the_shared_lenient_parser() {
+        assert_eq!(Subject::parse("readers:ws/a"), Subject::Never);
+        assert_eq!(Subject::try_parse("readers:ws/a"), None);
+        let subs = parse_subjects(&["readers:ws/a".to_string(), "owner".to_string()]);
+        assert_eq!(subs[0], Subject::Never);
+        assert!(!subs[0].matches(&principal(Some("alice"), &[], &[], &[]), "alice"));
+        assert!(!subs[0].matches(&anon(), "alice"));
+    }
+
+    /// D7: `RESTACT_ADMIN_RESET=readers:x` must stay OFF with the warning, not
+    /// enable the admin gate with a context-free matcher. Green today; pins it.
+    #[test]
+    fn readers_token_in_admin_env_keeps_the_feature_off() {
+        // crate is edition 2021, so `set_var`/`remove_var` are safe.
+        const VAR: &str = "RESTACT_T9_READERS_ADMIN";
+        std::env::set_var(VAR, "readers:x");
+        assert!(parse_admin_matchers(VAR).is_none());
+        std::env::set_var(VAR, "sub:alice,readers:x");
+        assert!(parse_admin_matchers(VAR).is_none());
+        std::env::remove_var(VAR);
     }
 }

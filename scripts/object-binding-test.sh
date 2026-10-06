@@ -144,7 +144,7 @@ fresh_key_gate() {
   # --- wildcard-rooted engine verbs: gated on the CONCRETE ancestor ---------
   code "[$L] wildcard before its root exists -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action"
   code "[$L] alice creates+owns the root ws"     204 -H "$AH" -X PUT -H "$JA" -d '{"kind":"root"}' "$B/v1/ws"
-  code "[$L] root owner deploys ws/{id}:pageView -> 201" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action"
+  code "[$L] root owner deploys ws/{id}:pageView -> 201" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action&exec=public"
   code "[$L] bob's wildcard on the same root -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:evilView&kind=action"
   code "[$L] bob's DEEP wildcard, same ancestor -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}/pages/{id}/blocks/{id}:evilCell&kind=action"
   code "[$L] LEADING wildcard owns nothing -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:evil&kind=action"

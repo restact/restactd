@@ -151,6 +151,21 @@ fn if_match_property(what: &str) -> Value {
     })
 }
 
+/// The `if_match` property of a verb-management write, offered ONLY when a host advertises
+/// `verb-conditional-requests` (ADR-0108 D12). `facet` says which validator the write is
+/// compared against (D8/D9), so a model sends the right one.
+pub(crate) fn verb_if_match_property(what: &str, facet: &str, key: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": format!(
+            "An ETag, sent as If-Match: {what} is refused with 412 and nothing is changed unless \
+             {facet} still has this ETag. Pass the matching value from get_verb's `etags` \
+             (`etags.{key}`). Needs the host's `verb-conditional-requests` feature; a host \
+             without it gets a tool error, never a silently unconditional write."
+        )
+    })
+}
+
 /// The reserved argument name a wildcard-templated route's own dynamic tool uses to
 /// carry the concrete object path a call binds to (restact#78). A single full-path
 /// string, not one property per `{param}` segment: a template can repeat a param name
@@ -573,12 +588,20 @@ pub fn build_catalog_with_gates(
     // discovered-verb-shaped `CatalogEntry` (host/route/kind) doesn't apply to a built-in
     // that decides its own host call per-request.
     if allow_deploy {
+        // ADR-0108 D12: the conditional-management parameters are listed when any host
+        // advertises the token; the per-call check against the CHOSEN host is the bridge's.
+        let verb_conditional = docs.iter().any(|hd| {
+            hd.doc
+                .service
+                .has_feature(crate::host::VERB_CONDITIONAL_REQUESTS)
+        });
         tools.push(deploy_verb_tool(
             multi_host,
             &host_names,
             gates.allow_verb_admin,
+            verb_conditional,
         ));
-        tools.push(delete_verb_tool(multi_host, &host_names));
+        tools.push(delete_verb_tool(multi_host, &host_names, verb_conditional));
     }
 
     // M8: the static generic invoker — ALWAYS present, gated by NEITHER `allow_deploy`
@@ -739,7 +762,12 @@ fn forge_tool_annotations() -> ToolAnnotations {
 /// `exact_schema`'s doc comment for why this isn't the permissive schema every
 /// discovered verb gets. `multi_host`/`host_names` control the optional `host`
 /// property (see `insert_host_property`); `host_names` is otherwise unused.
-fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: bool) -> Tool {
+fn deploy_verb_tool(
+    multi_host: bool,
+    host_names: &[&str],
+    allow_verb_admin: bool,
+    verb_conditional: bool,
+) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "object".to_string(),
@@ -800,7 +828,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
         "description".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "A one-line description recorded on the verb. Options (this and everything below, plus calls/produces) apply to a NEW verb only; naming one on an existing verb is refused until the host creates verbs private. A redeploy with only `source` keeps the verb's declarations and policy."
+            "description": "A one-line description recorded on the verb. Options (this and everything below, plus calls/produces) apply to a NEW verb. On an EXISTING verb they are accepted only when the host advertises `verb-private-default` (a replacement then keeps the verb's policy); elsewhere naming one is refused and nothing is changed. Such a redeploy re-declares the verb in one request: every declaration you did not name (calls, produces, limits, description, runs_as, invoker) and every withhold the verb already has is carried over, so only what you name changes (`calls: []` clears the calls; `exec` sets who may execute and nothing else). A redeploy with only `source` keeps the verb's declarations and policy on any host."
         }),
     );
     for (key, what) in [
@@ -815,7 +843,10 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
     }
     for (key, what) in [
         ("compose", "compose (calling other verbs)"),
-        ("object_data", "object data (reading and writing objects); the host's own `object=deny` parameter, renamed here because `object` is the route's object"),
+        (
+            "object_data",
+            "object data (reading and writing objects); the host's own `object=deny` parameter, renamed here because `object` is the route's object",
+        ),
         ("event", "event publishing"),
         ("llm", "the llm connector capability"),
     ] {
@@ -824,7 +855,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             serde_json::json!({
                 "type": "string",
                 "enum": ["deny"],
-                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares; a grant is never offered here. Only a source-only redeploy keeps a verb's existing withholds.")
+                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares; a grant is never offered here. A redeploy of an existing verb keeps its existing withholds, so this can only add one.")
             }),
         );
     }
@@ -832,9 +863,19 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
         "if_match".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "An ETag, sent as If-Match on a plain code redeploy (PUT :code) of an existing route only. A new route and a redeploy that names any option go through POST /v1/modules, which ignores If-Match, so the call is refused there and nothing is written (a conditional write that ran unconditionally would be worse than none). Needs the host's `conditional-requests` feature."
+            "description": "An ETag, sent as If-Match on a plain code redeploy (PUT :code) of an existing route only: the redeploy is refused with 412 unless the verb's code still has this ETag. A new route and a redeploy that names any option go through POST /v1/modules, which refuses If-Match, so the call is refused there and nothing is written (a conditional write that ran unconditionally would be worse than none). Pass the verb's current code ETag: `etags.code` from get_verb. Needs the host's `conditional-requests` or `verb-conditional-requests` feature."
         }),
     );
+    if verb_conditional {
+        properties.insert(
+            "if_none_match".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["*"],
+                "description": "Set to \"*\" to make this a create-only deploy (If-None-Match: * on POST /v1/modules): the host creates the verb or refuses with 412 and changes nothing if the route already exists, however the existing verb is spelled or whoever owns it. Without it a deploy to an existing route replaces it. Cannot be combined with if_match. Needs the host's `verb-conditional-requests` feature; a host without it gets a tool error, never a silently unconditional create."
+            }),
+        );
+    }
     // D22: the arguments that change who a verb runs as or who may run it exist ONLY
     // under VERBSMITH_ALLOW_VERB_ADMIN, absent from the schema otherwise (and refused at
     // call time, `admin_tools::check_deploy_args`).
@@ -844,7 +885,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
             serde_json::json!({
                 "type": "string",
                 "enum": ["owner"],
-                "description": "Run the verb as its owner instead of the caller. Hazard: an owner-run verb that uses the llm global makes its execute policy the spend policy of every connector it names; the result warns when you do that."
+                "description": "Run the verb as its owner instead of the caller. Hazard: an owner-run verb that is granted llm (every action is, unless you pass llm: \"deny\") makes its execute policy the spend policy of every connector it names; the result warns whenever the verb runs as its owner and is granted llm, whatever its source says."
             }),
         );
         properties.insert(
@@ -892,7 +933,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: boo
 /// `delete_verb`'s input schema — see `exact_schema`'s doc comment for why this is a
 /// real (not permissive) schema, and `deploy_verb_tool`'s doc comment for
 /// `multi_host`/`host_names`.
-fn delete_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: bool) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "object".to_string(),
@@ -908,6 +949,12 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "The verb name to delete, e.g. \"shout\" in \"demo:shout\"."
         }),
     );
+    if verb_conditional {
+        properties.insert(
+            "if_match".to_string(),
+            verb_if_match_property("the delete (DELETE :code)", "the verb's code", "code"),
+        );
+    }
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -4012,19 +4059,152 @@ mod tests {
         assert_eq!(props["raw"]["type"], "boolean");
     }
 
-    /// No admin tool offers `if_match`: the host ignores it on every one of these routes.
+    /// The read tools never offer `if_match`: the host ignores it on them.
     #[test]
-    fn no_verb_admin_tool_offers_if_match() {
+    fn no_verb_read_tool_offers_if_match() {
+        for tool in ["get_verb", "verb_history", "get_policy"] {
+            let (keys, _, _) = schema_of(tool);
+            assert!(!keys.iter().any(|k| k == "if_match"), "{tool}");
+        }
+    }
+
+    // --- ADR-0108 (Task 8b): conditional verb management, offered only under the token -------
+
+    const VERB_COND: &str = "verb-conditional-requests";
+
+    fn conditional_doc() -> DiscoveryDoc {
+        doc_with_features(&[
+            "data-plane",
+            "code-management",
+            "conditional-requests",
+            VERB_COND,
+            "object-query",
+        ])
+    }
+
+    fn props_of(doc: &DiscoveryDoc, tool: &str) -> serde_json::Map<String, Value> {
+        let catalog = build_catalog_with_gates(&[hd(0, "default", doc)], false, &all_open());
+        find_tool(&catalog, tool)
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_four_management_writes_offer_if_match_only_when_the_token_is_advertised() {
+        let with = conditional_doc();
+        let without = rich_doc();
         for tool in [
-            "get_verb",
-            "verb_history",
-            "get_policy",
+            "delete_verb",
             "rollback_verb",
             "set_verb_policy",
             "set_verb_props",
         ] {
-            let (keys, _, _) = schema_of(tool);
-            assert!(!keys.iter().any(|k| k == "if_match"), "{tool}");
+            let p = props_of(&with, tool);
+            let d = p
+                .get("if_match")
+                .and_then(|v| v["description"].as_str())
+                .unwrap_or_else(|| panic!("{tool}: if_match must be offered under the token"));
+            assert!(d.contains(VERB_COND), "{tool}: names its token: {d}");
+            assert!(
+                !props_of(&without, tool).contains_key("if_match"),
+                "{tool}: absent without the token"
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_if_match_is_described_against_the_current_head() {
+        let p = props_of(&conditional_doc(), "rollback_verb");
+        let d = p["if_match"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase();
+        assert!(d.contains("head") || d.contains("current"), "{d}");
+    }
+
+    #[test]
+    fn deploy_verb_offers_if_none_match_create_only_only_under_the_token() {
+        let p = props_of(&conditional_doc(), "deploy_verb");
+        let prop = p.get("if_none_match").expect("offered under the token");
+        assert_eq!(prop["enum"], serde_json::json!(["*"]));
+        let d = prop["description"].as_str().unwrap_or_default();
+        assert!(
+            d.contains(VERB_COND) && d.to_lowercase().contains("create"),
+            "{d}"
+        );
+        assert!(!props_of(&rich_doc(), "deploy_verb").contains_key("if_none_match"));
+    }
+
+    #[test]
+    fn the_deploy_if_match_description_no_longer_says_a_redeploy_with_options_is_refused_forever() {
+        let p = props_of(&conditional_doc(), "deploy_verb");
+        let d = p["if_match"]["description"].as_str().unwrap_or_default();
+        assert!(d.contains("PUT"), "{d}");
+        assert!(d.contains(VERB_COND), "names the verb-plane token: {d}");
+        assert!(d.contains("refuses If-Match"), "says POST refuses it: {d}");
+        assert!(!d.contains("ignores"), "no pre-8b wording: {d}");
+        assert!(d.contains("get_verb") && d.contains("etags.code"), "{d}");
+    }
+
+    #[test]
+    fn get_verb_description_says_it_returns_etags_under_the_token() {
+        let catalog =
+            build_catalog_with_gates(&[hd(0, "default", &conditional_doc())], false, &all_open());
+        let d = find_tool(&catalog, "get_verb")
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            d.contains("etags") && d.contains(VERB_COND) && d.contains("if_match"),
+            "{d}"
+        );
+    }
+
+    /// B1: the value an agent must send is reachable, and the descriptions say where.
+    #[test]
+    fn every_verb_if_match_description_points_at_get_verb_etags() {
+        let with = conditional_doc();
+        for (tool, facet) in [
+            ("delete_verb", "code"),
+            ("rollback_verb", "code"),
+            ("set_verb_policy", "policy"),
+            ("set_verb_props", "props"),
+        ] {
+            let d = props_of(&with, tool)["if_match"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                d.contains("get_verb") && d.contains(&format!("etags.{facet}")),
+                "{tool}: must say to pass get_verb's etags.{facet}: {d}"
+            );
+        }
+    }
+
+    /// Multi-host: one host advertising the token is enough to list the parameter; the
+    /// per-call check against the CHOSEN host is the bridge's.
+    #[test]
+    fn if_match_on_management_writes_is_listed_when_any_host_advertises_the_token() {
+        let a = rich_doc();
+        let b = conditional_doc();
+        let catalog =
+            build_catalog_with_gates(&[hd(0, "a", &a), hd(1, "b", &b)], true, &all_open());
+        for tool in [
+            "delete_verb",
+            "rollback_verb",
+            "set_verb_policy",
+            "set_verb_props",
+        ] {
+            let has = find_tool(&catalog, tool)
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.contains_key("if_match"));
+            assert!(has, "{tool}");
         }
     }
 }

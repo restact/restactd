@@ -273,34 +273,36 @@ caller may need several `pageToken`-driven round-trips to exhaust one prefix's m
 filter only ever sees one host page at a time and can't ask the host to skip non-matching entries
 before they're even paginated.
 
-## (k) Verb-management routes ignore `If-Match`, and no token says so — OPEN
+## (k) Verb-management routes ignore `If-Match`, and no token says so — SHIPPED (restact ADR-0108)
 
 **Wanted:** M9's `if_match` option (DESIGN.md D22) on the management writes an agent makes: `DELETE
 :verb/code`, `POST /v1/modules`, `PUT :verb/policy`, `PUT :verb/props`, `POST :verb/rollback`. A lost-update guard on a
 verb delete or policy change is the same need as on a data-plane write.
 
-**Found:** the reference host honours `If-Match` only on the data plane and on `PUT :verb/code`
-(`host/src/management.rs`); the five routes above read no `If-Match`. The `conditional-requests`
-feature token (`spec/registries/feature-tokens.md`) is scoped to the data plane, so discovery gives a
-client no way to learn which management routes are conditional.
+**Found:** the reference host honoured `If-Match` only on the data plane and on `PUT :verb/code`; the other routes
+read no `If-Match`, and `conditional-requests` is scoped to the data plane, so discovery gave a client no way to
+learn which management routes were conditional.
 
-**Recommended:** if conditional management writes are wanted, honour `If-Match` on those routes
-(412 on mismatch) and advertise it by a token. That is a host/standard change and goes through the
-orchestrator and Chris, not this bridge.
+**Shipped:** ADR-0108 D8-D12 gives each verb facet its own validator, honours `If-Match` on `DELETE :code`,
+`POST :rollback` (against the current head), `PUT :policy` and `PUT :props`, makes `If-None-Match: *` on
+`POST /v1/modules` create-only, and advertises all of it as `verb-conditional-requests`. A host that does not
+advertise the token ignores those headers.
 
-**Interim:** verbsmith offers `if_match` only on `put_object`, `delete_object` and `deploy_verb`'s
-plain code redeploy (`PUT :code`), and refuses it everywhere else, including a `deploy_verb` that creates a route or redeploys with options (both go through `POST /v1/modules`) (absent from the schema, tool error at call time, never
-sent), so a guard that the host would silently skip is never reported as applied.
+**Bridge (Task 8b):** `delete_verb`, `rollback_verb`, `set_verb_policy` and `set_verb_props` offer `if_match`, and
+`deploy_verb` offers `if_none_match: "*"` (create-only), each in the tool schema only when a host advertises
+`verb-conditional-requests` and refused at call time, naming the token, against a host that does not (never sent,
+never silently unconditional). `if_match` on a `deploy_verb` that creates a route or redeploys with options stays
+refused: `POST /v1/modules` answers 400 to it (D10), and a conditional replacement is a source-only redeploy
+(`PUT :code`). `put_object`/`delete_object` keep needing `conditional-requests`.
 
-**Related (M9 task 2): a replacement is born public.** An owner replacement through
-`POST /v1/modules` resets the verb's policy to the default (read and execute public) before a
-client can restore it, and a new verb is created public the same way. The standard offers no
-private-by-default upload and no atomic create-with-policy, so `deploy_verb` refuses an options
-redeploy of an existing route (DESIGN.md D23); a new verb created with options, including
-`runs_as=owner`, is public between its create and its policy write (pre-existing; the web UI's path
-is the same). Closed by a host change in the next PR, not by this bridge.
+**Closed with it: a replacement was born public.** An options redeploy of an existing route is offered when the host
+advertises `verb-private-default` (an owner replacement keeps the verb's policy and `exec` sets `execute` alone, D2/D3,
+so the bridge sends one request and reads or restores no policy); without the token the PR A refusal stands
+(DESIGN.md D23). A new verb is born owner-only on such a host.
 
-**Related (M9 task 2): create is not create-only.** `POST /v1/modules` has no create-only
-precondition, so the bridge's check ("the route is absent from discovery") and its POST are not
-atomic: a verb created by another caller in between is replaced, policy reset included. The bridge
-cannot close this. PR B adds `If-None-Match: *` on `POST /v1/modules`, and the bridge will send it on a create when the host advertises the token.
+**Closed with it: create was not create-only.** With `verb-conditional-requests` the bridge sends
+`If-None-Match: *` on every create, so a verb another caller made after the discovery check is never replaced (the host
+answers 412). Without the token the race remains, and the bridge does not claim otherwise.
+
+**The values to send:** `get_verb` returns `etags: {code, policy, props}` (only when the host advertises the
+token; a facet whose read carried no ETag is omitted), and every `if_match` description points at it.

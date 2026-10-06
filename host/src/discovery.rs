@@ -117,6 +117,10 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `$policy` (ADR-0042) — admits the subject named by the instance's own
         // property value (e.g. a letter readable only by its `for` addressee).
         "prop-matchers",
+        // `readers:<path>` verb-policy matcher (ADR-0108 D7): admits whoever may read
+        // the named object right now, evaluated live at every verb-policy site and
+        // failing closed when the object or its governing policy cannot be read.
+        "readers-matchers",
         // `*:<verbName>` compose patterns in the declared call graph (ADR-0043):
         // an action may declare a dynamic edge to any object's verb of that name.
         "compose-patterns",
@@ -148,6 +152,15 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // `identity-invoker` — the capability always ships with a host at this
         // version; the per-verb `write`/`manage` policy still gates access.
         "verb-history",
+        // ADR-0108 D5/D13: verbs are born owner-only, `exec` is strict, an owner
+        // replacement keeps the policy; and the reference `POST /v1/modules`
+        // profile exists. Unconditional.
+        "verb-private-default",
+        "verb-reference-deployment",
+        // ADR-0108 D8-D12: per-facet policy/props validators, `If-Match` on
+        // every verb-management write, `If-None-Match: *` create-only on
+        // `POST /v1/modules`. Unconditional.
+        "verb-conditional-requests",
     ];
     if !langs.is_empty() {
         features.push("source-languages");

@@ -179,10 +179,14 @@ fn validate_target(
             noun,
         ))),
         Some(VerbKind::Action) => {
+            // `readers:` is evaluated for the registrant's subject-only
+            // attenuated principal (ADR-0110): a read only a role/group/scope/
+            // claim grants does not carry, and the registration is refused.
+            let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
             let allowed = state
                 .exec
                 .verb_policy(target)
-                .map(|p| p.allows(crate::policy::Action::Execute, registrant))
+                .map(|p| p.allows(crate::policy::Action::Execute, registrant, &readers_resolver))
                 .unwrap_or(false);
             if allowed {
                 Ok(())

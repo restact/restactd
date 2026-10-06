@@ -17,7 +17,11 @@ description: Publish, update, and manage verbs on a REST/ACT (restact) server. U
 > `sourceMediaType` from the history entry for a source verb),
 > `set_verb_policy` (`read`/`execute`/`write` only; an absent action keeps its
 > value) and `set_verb_props` (an array); the last two need the operator's
-> `VERBSMITH_ALLOW_VERB_ADMIN`. A route with `%`, `\`, `?`, `#` or a `.`/`..`
+> `VERBSMITH_ALLOW_VERB_ADMIN`. On a host advertising
+> `verb-conditional-requests`, `delete_verb`, `rollback_verb`, `set_verb_policy`
+> and `set_verb_props` take `if_match`, and `deploy_verb` takes
+> `if_none_match: "*"` (create-only). `get_verb` then also returns
+> `etags` (`code`, `policy`, `props`): pass the matching one as `if_match`. A route with `%`, `\`, `?`, `#` or a `.`/`..`
 > segment is refused, never encoded. The HTTP workflow below is the
 > fallback for Codex/Cursor and other MCP-less environments.
 
@@ -48,6 +52,8 @@ description: Publish, update, and manage verbs on a REST/ACT (restact) server. U
 
    ```sh
    scripts/deploy-verb.sh <base-url> docs:wordCount ./wc.js --kind function
+   scripts/deploy-verb.sh <base-url> docs:wordCount ./wc.js --kind function \
+       --exec public      # a new verb is born owner-only; --exec public lets other callers run it
    scripts/deploy-verb.sh <base-url> rooms/{id}:look ./look.js --kind function \
        --lib ./_lib.js --token "$TOKEN"
    scripts/deploy-verb.sh <base-url> docs:summarize ./sum.js \
@@ -56,13 +62,15 @@ description: Publish, update, and manage verbs on a REST/ACT (restact) server. U
    ```
 
    Raw form and every query param (`kind`, `calls`, `produces`, `lang`, `fuel`,
-   `mem_mb`, `wall_ms`, `runs_as`, `object/compose/event=deny`):
+   `mem_mb`, `wall_ms`, `runs_as`, `exec`, `object/compose/event=deny`):
    `references/publish-options.md`.
 4. **Test immediately** — invoke it (`restact-http-basics` skill,
    `../restact-http-basics/scripts/invoke.sh`). A `422` at deploy names the
    syntax error; a runtime exception surfaces as `script-error` with the
    message in the problem `detail` (your debugging channel).
-5. **Set policy if needed** — default is public-read/public-execute/owner-write:
+5. **Set policy if needed** — a new verb is owner-only on hosts advertising
+   `verb-private-default` (older hosts: public-read/public-execute/owner-write);
+   `exec=public` at deploy opens execution, `PUT …/policy` sets anything else:
 
    ```sh
    curl -gsS -X PUT -H 'Content-Type: application/json' \

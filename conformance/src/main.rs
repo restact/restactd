@@ -1330,6 +1330,324 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
     });
+    // ADR-0108 (Task 7): born-private verbs, strict `exec`, keep-on-replace.
+    // RED-BEFORE-GREEN: the host does not advertise `verb-private-default` yet, so
+    // these SKIP until the implementation lands; they then run on both backends.
+    let born = Level::Optional("verb-private-default");
+    r.run("AUTHZ/BORN-PRIVATE", "§Authorization (ADR-0108 D1)", born, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:born", &h, Some(&demo))?, 201)?;
+        let a = [("authorization", ah.as_str())];
+        let b = [("authorization", bh.as_str())];
+        status(&c.send("POST", "/v1/conf:born", &a, Some(b"echo ok"))?, 200)?;
+        status(&c.send("POST", "/v1/conf:born", &b, Some(b"echo ok"))?, 403)?;
+        status(&c.anonymous().send("POST", "/v1/conf:born", &[], Some(b"echo ok"))?, 401)?;
+        status(&c.send("GET", "/v1/conf:born/meta", &b, None)?, 403)?;
+        status(&c.send("GET", "/v1/conf:born/code", &b, None)?, 403)?;
+        // Discovery still lists it.
+        let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
+        contains(&d.body, "conf:born")
+    });
+    r.run("AUTHZ/EXEC-STRICT", "§Verb declaration (ADR-0108 D2)", born, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        for q in ["exec=bogus", "exec="] {
+            let r = c.send("POST", &format!("/v1/modules?verb=conf:strict&{q}"), &h, Some(&demo))?;
+            status(&r, 400)?;
+        }
+        Ok(())
+    });
+    r.run("AUTHZ/EXEC-PUBLIC", "§Verb declaration (ADR-0108 D2)", born, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:pubexec&exec=public", &h, Some(&demo))?, 201)?;
+        let b = [("authorization", bh.as_str())];
+        status(&c.send("POST", "/v1/conf:pubexec", &b, Some(b"echo ok"))?, 200)?;
+        // read stays owner-only
+        status(&c.send("GET", "/v1/conf:pubexec/meta", &b, None)?, 403)
+    });
+    r.run("AUTHZ/KEEP-ON-REPLACE", "§Verb declaration (ADR-0108 D3)", born, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let w = c.send("PUT", "/v1/conf:keep/policy", &hj, Some(br#"{"execute":["public"]}"#))?;
+        status(&w, 204)?;
+        status(&c.send("POST", "/v1/modules?verb=conf:keep", &h, Some(&demo))?, 201)?;
+        let b = [("authorization", bh.as_str())];
+        status(&c.send("POST", "/v1/conf:keep", &b, Some(b"echo ok"))?, 200)
+    });
+    // ADR-0108 D10 create-only. Gated on the conditional-requests token (D12,
+    // advertised by Task 7c); reported SKIP until then.
+    r.run("AUTHZ/CREATE-ONLY", "§Verb declaration (ADR-0108 D10)", Level::Optional("verb-conditional-requests"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [
+            ("authorization", ah.as_str()),
+            ("content-type", "application/wasm"),
+            ("if-none-match", "*"),
+        ];
+        status(&c.send("POST", "/v1/modules?verb=conf:once", &h, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=conf:once", &h, Some(&demo))?, 412)?;
+        let bad = [
+            ("authorization", ah.as_str()),
+            ("content-type", "application/wasm"),
+            ("if-none-match", "\"x\""),
+        ];
+        status(&c.send("POST", "/v1/modules?verb=conf:once2", &bad, Some(&demo))?, 400)
+    });
+    // ADR-0108 D8-D12: conditional verb management, gated on the one token. A
+    // read-modify-write on a verb's policy/props/code is lost-update-free: the
+    // facet validators come back on GET and on a successful write, a stale
+    // `If-Match` is 412 and changes nothing, a fresh one succeeds.
+    let vcond = Level::Optional("verb-conditional-requests");
+    r.run("AUTHZ/COND-VERB-FACETS", "§Conditional verb management (ADR-0108 D8-D9)", vcond, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:cvf", &h, Some(&demo))?, 201)?;
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        for (facet, body) in [("policy", &br#"{"execute":["public"]}"#[..]), ("props", &br#"[{"name":"n","scope":"shared"}]"#[..])] {
+            let uri = format!("/v1/conf:cvf/{facet}");
+            let g = c.send("GET", &uri, &[("authorization", ah.as_str())], None)?;
+            status(&g, 200)?;
+            let e0 = g.etag.ok_or(format!("no ETag on GET {facet}"))?;
+            // A stale tag is 412 and changes nothing.
+            let stale = [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", "\"stale\"")];
+            status(&c.send("PUT", &uri, &stale, Some(body))?, 412)?;
+            let again = c.send("GET", &uri, &[("authorization", ah.as_str())], None)?;
+            if again.etag.as_deref() != Some(e0.as_str()) {
+                return Err(format!("{facet}: a refused write changed the validator"));
+            }
+            // A fresh tag succeeds and the response carries the new validator.
+            let fresh = [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", e0.as_str())];
+            let w = c.send("PUT", &uri, &fresh, Some(body))?;
+            status(&w, 204)?;
+            let e1 = w.etag.clone().ok_or(format!("no ETag on PUT {facet}"))?;
+            if e1 == e0 {
+                return Err(format!("{facet}: validator did not change with the value"));
+            }
+            let after = c.send("GET", &uri, &[("authorization", ah.as_str())], None)?;
+            if after.etag.as_deref() != Some(e1.as_str()) {
+                return Err(format!("{facet}: PUT ETag differs from the next GET's"));
+            }
+            // Absent If-Match stays unconditional.
+            status(&c.send("PUT", &uri, &hj, Some(body))?, 204)?;
+        }
+        Ok(())
+    });
+    r.run("AUTHZ/COND-VERB-CODE", "§Conditional verb management (ADR-0108 D9)", vcond, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let wc = fixture("RESTACT_FIX_WC");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:cvc", &h, Some(&demo))?, 201)?;
+        let a = [("authorization", ah.as_str())];
+        let first = c.send("GET", "/v1/conf:cvc/code", &a, None)?.etag.ok_or("no ETag on GET code")?;
+        let first_sha = first.trim_matches('"').to_string();
+        status(&c.send("PUT", "/v1/conf:cvc/code", &h, Some(&wc))?, 204)?;
+        let head = c.send("GET", "/v1/conf:cvc/code", &a, None)?.etag.ok_or("no ETag on GET code")?;
+        // Rollback is compared against the CURRENT head, not the target.
+        let body = format!("{{\"sha256\":\"{first_sha}\"}}");
+        let send_rb = |tag: &str| -> Result<Resp, String> {
+            let hr = [("authorization", ah.as_str()), ("content-type", "application/json"), ("if-match", tag)];
+            c.send("POST", "/v1/conf:cvc/rollback", &hr, Some(body.as_bytes()))
+        };
+        status(&send_rb("\"stale\"")?, 412)?;
+        status(&send_rb(&first)?, 412)?; // the target's tag is not the head's
+        status(&send_rb(&head)?, 204)?;
+        // DELETE: stale refuses and keeps the verb; fresh deletes.
+        let cur = c.send("GET", "/v1/conf:cvc/code", &a, None)?.etag.ok_or("no ETag")?;
+        let del_stale = [("authorization", ah.as_str()), ("if-match", "\"stale\"")];
+        status(&c.send("DELETE", "/v1/conf:cvc/code", &del_stale, None)?, 412)?;
+        status(&c.send("GET", "/v1/conf:cvc/code", &a, None)?, 200)?;
+        let del = [("authorization", ah.as_str()), ("if-match", cur.as_str())];
+        status(&c.send("DELETE", "/v1/conf:cvc/code", &del, None)?, 204)
+    });
+    // D11: authorization is decided before the precondition.
+    r.run("AUTHZ/COND-VERB-AUTHZ-FIRST", "§Conditional verb management (ADR-0108 D11)", vcond, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:cva", &h, Some(&demo))?, 201)?;
+        let b = [("authorization", bh.as_str()), ("content-type", "application/json"), ("if-match", "\"stale\"")];
+        status(&c.send("PUT", "/v1/conf:cva/policy", &b, Some(br#"{"execute":["public"]}"#))?, 403)
+    });
+    // ADR-0108 D7: `readers:<path>`, an optional verb-policy matcher (feature
+    // `readers-matchers`). Parse and validation only; evaluation is Task 10. Accepted
+    // in a verb's policy (bare string and list, every action, round-tripped as
+    // written), 400 for a malformed path, and 400 in object `$policy` and in a
+    // per-property ACL.
+    let rdm = Level::Optional("readers-matchers");
+    r.run("AUTHZ/READERS-MATCHER-VERB-POLICY", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:rdm", &h, Some(&demo))?, 201)?;
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let a = [("authorization", ah.as_str())];
+        for action in ["read", "execute", "write"] {
+            let body = format!(r#"{{"{action}":["owner","readers:confws/a"]}}"#);
+            status(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(body.as_bytes()))?, 204)?;
+            let g = c.send("GET", "/v1/conf:rdm/policy", &a, None)?;
+            status(&g, 200).and_then(|_| contains(&g.body, "readers:confws/a"))?;
+        }
+        // A single matcher is accepted as a bare string.
+        status(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:confws/a"}"#))?, 204)?;
+        // Malformed paths are 400 and never normalized.
+        for tok in [
+            "readers:", "readers:/abs", "readers:a/../b", "readers:./a", "readers:a?x",
+            "readers:a:v", "readers:a/*",
+        ] {
+            let body = format!(r#"{{"execute":["{tok}"]}}"#);
+            let resp = c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(body.as_bytes()))?;
+            status(&resp, 400).map_err(|e| format!("`{tok}`: {e}"))?;
+        }
+        Ok(())
+    });
+    r.run("AUTHZ/READERS-MATCHER-REFUSED-ELSEWHERE", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:rdn", &h, Some(&demo))?, 201)?;
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        // Object `$policy`: 400.
+        status(
+            &c.send("PUT", "/v1/confrdobj/1", &hj, Some(br#"{"n":1,"$policy":{"read":["owner","readers:confws/a"]}}"#))?,
+            400,
+        )?;
+        // Per-property ACL: 400.
+        status(
+            &c.send(
+                "PUT",
+                "/v1/conf:rdn/props",
+                &hj,
+                Some(br#"[{"name":"body","acl":{"read":["readers:confws/a"]}}]"#),
+            )?,
+            400,
+        )
+    });
+    // ADR-0108 D7 (Task 10): `readers:<path>` is EVALUATED, live, at every enforcement
+    // site. RED against a host that parses it but treats it as deny-all. These run on
+    // both executor backends (the process backend enforces inside the worker).
+    let rdput = |c: &Client, path: &str, who: &str, read: &str| -> Result<(), String> {
+        let hj = [("authorization", who), ("content-type", "application/json")];
+        let body = format!(r#"{{"n":"1","$policy":{{"read":{read},"write":["owner"],"delete":["owner"]}}}}"#);
+        status(&c.send("PUT", &format!("/v1/{path}"), &hj, Some(body.as_bytes()))?, 204)
+    };
+    r.run("AUTHZ/READERS-EXECUTE-LIVE", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let a = [("authorization", ah.as_str())];
+        let b = [("authorization", bh.as_str())];
+        rdput(c, "confrdx/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("POST", "/v1/modules?verb=conf:rdx", &h, Some(&demo))?, 201)?;
+        status(
+            &c.send(
+                "PUT",
+                "/v1/conf:rdx/policy",
+                &hj,
+                Some(br#"{"read":["owner"],"execute":["owner","readers:confrdx/ws"],"write":["owner"]}"#),
+            )?,
+            204,
+        )?;
+        // Not a reader yet: 403. The verb owner passes via `owner`.
+        status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 403)?;
+        status(&c.send("POST", "/v1/conf:rdx", &a, Some(b"echo ok"))?, 200)?;
+        // Grant bob read on the object: admitted on the very next request.
+        rdput(c, "confrdx/ws", &ah, r#"["owner","sub:bob"]"#)?;
+        status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 200)?;
+        // Revoke: the next request is 403 (no cache).
+        rdput(c, "confrdx/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 403)?;
+        // Re-grant, then delete the object: fails closed (everyone but `owner`).
+        rdput(c, "confrdx/ws", &ah, r#"["owner","sub:bob"]"#)?;
+        status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 200)?;
+        status(&c.send("DELETE", "/v1/confrdx/ws", &a, None)?, 204)?;
+        status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 403)?;
+        status(&c.send("POST", "/v1/conf:rdx", &a, Some(b"echo ok"))?, 200)
+    });
+    r.run("AUTHZ/READERS-MGMT-READ", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let b = [("authorization", bh.as_str())];
+        rdput(c, "confrdm/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("POST", "/v1/modules?verb=conf:rdmr", &h, Some(&demo))?, 201)?;
+        status(
+            &c.send(
+                "PUT",
+                "/v1/conf:rdmr/policy",
+                &hj,
+                Some(br#"{"read":["owner","readers:confrdm/ws"],"execute":["owner"],"write":["owner"]}"#),
+            )?,
+            204,
+        )?;
+        status(&c.send("GET", "/v1/conf:rdmr/meta", &b, None)?, 403)?;
+        rdput(c, "confrdm/ws", &ah, r#"["owner","sub:bob"]"#)?;
+        status(&c.send("GET", "/v1/conf:rdmr/meta", &b, None)?, 200)?;
+        status(&c.send("GET", "/v1/conf:rdmr/code", &b, None)?, 200)?;
+        rdput(c, "confrdm/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("GET", "/v1/conf:rdmr/meta", &b, None)?, 403)
+    });
+    r.run("AUTHZ/READERS-REGISTRATION", "§Server-initiated invocation (ADR-0108 D7)", Level::Optional("schedules"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        rdput(c, "confrdr/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("POST", "/v1/modules?verb=conf:rdr&kind=action", &h, Some(&demo))?, 201)?;
+        status(
+            &c.send(
+                "PUT",
+                "/v1/conf:rdr/policy",
+                &hj,
+                Some(br#"{"read":["owner"],"execute":["owner","readers:confrdr/ws"],"write":["owner"]}"#),
+            )?,
+            204,
+        )?;
+        let reg = br#"{"target":"conf:rdr","intervalSeconds":3600}"#;
+        // A registration runs with the registrant's authority: refused while bob cannot read.
+        status(&c.send("POST", "/v1/schedules", &bj, Some(reg))?, 403)?;
+        rdput(c, "confrdr/ws", &ah, r#"["owner","sub:bob"]"#)?;
+        let ok = c.send("POST", "/v1/schedules", &bj, Some(reg))?;
+        status(&ok, 201)?;
+        let id = ok.body.split("\"id\":\"").nth(1).and_then(|t| t.split('"').next()).ok_or("no schedule id")?.to_string();
+        status(&c.send("DELETE", &format!("/v1/schedules/{id}"), &[("authorization", bh.as_str())], None)?, 204)?;
+        rdput(c, "confrdr/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("POST", "/v1/schedules", &bj, Some(reg))?, 403)
+    });
+    r.run(
+        "AUTHZ/READERS-COMPOSE",
+        "§Execution identity (ADR-0108 D7)",
+        Level::Optional("source-languages"),
+        |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let b = [("authorization", bh.as_str())];
+            rdput(c, "confrdc/ws", &ah, r#"["owner"]"#)?;
+            let callee = br#"function invoke(i){ return "inner"; }"#;
+            let caller = br#"function invoke(i){ return compose("rdchain:inner", i); }"#;
+            status(&c.send("POST", "/v1/modules?verb=rdchain:inner&kind=action&lang=text/javascript", &ha, Some(callee))?, 201)?;
+            status(
+                &c.send(
+                    "PUT",
+                    "/v1/rdchain:inner/policy",
+                    &hj,
+                    Some(br#"{"read":["owner"],"execute":["owner","readers:confrdc/ws"],"write":["owner"]}"#),
+                )?,
+                204,
+            )?;
+            status(&c.send("POST", "/v1/modules?verb=rdchain:outer&kind=action&exec=public&calls=rdchain:inner&lang=text/javascript", &ha, Some(caller))?, 201)?;
+            status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 403)?;
+            rdput(c, "confrdc/ws", &ah, r#"["owner","sub:bob"]"#)?;
+            status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 200)?;
+            rdput(c, "confrdc/ws", &ah, r#"["owner"]"#)?;
+            status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 403)
+        },
+    );
+    // D13: the create endpoint itself is advertised. The draft makes the
+    // token a MAY ("A server MAY advertise ..."), so absence is a warning.
+    r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery (ADR-0108 D13)", Level::Should, |c| {
+        let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
+        contains(&d.body, "verb-reference-deployment")
+    });
     // Async operations are OWNER-SCOPED (ADR-0031 hardening): the sequential
     // operation id is not a cross-tenant handle. alice starts an async op; bob
     // gets 404 polling it (indistinguishable from absent), alice gets 200.
@@ -1429,9 +1747,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
         let callee = br#"function invoke(i){ return "inner"; }"#;
         let caller = br#"function invoke(i){ return compose("jschain:inner", i); }"#;
         let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
-        // Inner: owned by alice, owner-only. Outer: public, declares the call.
+        // Inner: owned by alice, owner-only. Outer: exec=public (born private otherwise,
+        // and bob would be refused at the OUTER hop), declares the call.
         status(&c.send("POST", "/v1/modules?verb=jschain:inner&kind=action&exec=owner&lang=text/javascript", &ha, Some(callee))?, 201)?;
-        status(&c.send("POST", "/v1/modules?verb=jschain:outer&kind=action&calls=jschain:inner&lang=text/javascript", &ha, Some(caller))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=jschain:outer&kind=action&exec=public&calls=jschain:inner&lang=text/javascript", &ha, Some(caller))?, 201)?;
         status(&c.send("POST", "/v1/jschain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
         status(&c.send("POST", "/v1/jschain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
     });
@@ -1452,7 +1771,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             let caller = b"def invoke(i): return compose(\"pychain:inner\", i)";
             let ha = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
             status(&c.send("POST", "/v1/modules?verb=pychain:inner&kind=action&exec=owner&lang=text/x-python", &ha, Some(callee))?, 201)?;
-            status(&c.send("POST", "/v1/modules?verb=pychain:outer&kind=action&calls=pychain:inner&lang=text/x-python", &ha, Some(caller))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=pychain:outer&kind=action&exec=public&calls=pychain:inner&lang=text/x-python", &ha, Some(caller))?, 201)?;
             status(&c.send("POST", "/v1/pychain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
             status(&c.send("POST", "/v1/pychain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
         });
@@ -1511,7 +1830,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=dest:accept&kind=action&runs_as=owner&lang=text/javascript",
+                    "/v1/modules?verb=dest:accept&exec=public&kind=action&runs_as=owner&lang=text/javascript",
                     &ha,
                     Some(accept),
                 )?,
@@ -1522,7 +1841,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=hall:go&kind=action&calls=*:accept&lang=text/javascript",
+                    "/v1/modules?verb=hall:go&exec=public&kind=action&calls=*:accept&lang=text/javascript",
                     &ha,
                     Some(go),
                 )?,
@@ -1549,7 +1868,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=rao:who&kind=action&runs_as=owner&lang=text/javascript",
+                    "/v1/modules?verb=rao:who&exec=public&kind=action&runs_as=owner&lang=text/javascript",
                     &ha,
                     Some(probe),
                 )?,
@@ -1591,7 +1910,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
                 status(
                     &c.send(
                         "POST",
-                        "/v1/modules?verb=gid:groups&kind=action&lang=text/javascript",
+                        "/v1/modules?verb=gid:groups&exec=public&kind=action&lang=text/javascript",
                         &h,
                         Some(js),
                     )?,
@@ -1623,7 +1942,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=inv:who&kind=action&runs_as=owner&invoker=1&lang=text/javascript",
+                    "/v1/modules?verb=inv:who&exec=public&kind=action&runs_as=owner&invoker=1&lang=text/javascript",
                     &ha,
                     Some(probe),
                 )?,
@@ -1653,7 +1972,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=inv:whoUngranted&kind=action&runs_as=owner&lang=text/javascript",
+                    "/v1/modules?verb=inv:whoUngranted&exec=public&kind=action&runs_as=owner&lang=text/javascript",
                     &ha,
                     Some(probe),
                 )?,
@@ -1776,7 +2095,7 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         status(
             &c.send(
                 "POST",
-                "/v1/modules?verb=confrga:fwd&kind=action&runs_as=owner&lang=text/javascript",
+                "/v1/modules?verb=confrga:fwd&kind=action&runs_as=owner&exec=public&lang=text/javascript",
                 &h,
                 Some(SUB_GATE_COUNTER_SRC),
             )?,

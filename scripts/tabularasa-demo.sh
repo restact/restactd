@@ -63,7 +63,7 @@ deploy_verb() {  # route file kind produces-encoded
   route="$1"; file="$2"; kind="$3"; produces="$4"
   code="$(curl -gsS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: text/javascript' \
           --data-binary @"$file" \
-          "$B/v1/modules?verb=${route}&kind=${kind}&lang=text/javascript&produces=${produces}")"
+          "$B/v1/modules?verb=${route}&kind=${kind}&lang=text/javascript&produces=${produces}&exec=public")"
   if [ "$code" = 409 ]; then
     curl -gfsS -X PUT -H 'Content-Type: text/javascript' --data-binary @"$file" "$B/v1/${route}/code" >/dev/null
   elif [ "$code" != 201 ] && [ "$code" != 200 ]; then

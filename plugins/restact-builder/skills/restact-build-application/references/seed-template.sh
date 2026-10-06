@@ -74,6 +74,11 @@ put_obj() {
 # enc_route <route> — URL-encode { } so curl does not glob-expand {id}.
 enc_route() { r="$1"; r="${r//\{/%7B}"; r="${r//\}/%7D}"; printf '%s' "$r"; }
 
+# VERBS ARE BORN PRIVATE (ADR-0108, feature `verb-private-default`): a verb POSTed to /v1/modules gets
+# read/execute/write = owner (here: $ADMIN). On an auth host every other user then gets 403. So each
+# deploy below states its choice in extra-query: `exec=public` for a verb the app's users must call
+# (sets execute only; read and write stay owner), no `exec` for an admin-only verb. Finer grants:
+# PUT /v1/<route>/policy. An owner re-deploy keeps the policy, so a re-seed does not reset it.
 # deploy_js <route> <kind> <base> [extra-query] — source = _lib.js + verbs/<base>.js.
 deploy_js() {
 	route="$1"; kind="$2"; base="$3"; extra="${4:-}"
@@ -88,11 +93,12 @@ deploy_js() {
 	case "$code" in 200 | 201) : ;; *) printf 'deploy %s failed (%s)\n' "$route" "$code" >&2; return 1 ;; esac
 }
 
-# deploy_py <route> <kind> <base> — a Python source verb (no _lib concat shown; add if needed).
+# deploy_py <route> <kind> <base> [extra-query] — a Python source verb (no _lib concat shown; add if needed).
 deploy_py() {
-	route="$1"; kind="$2"; base="$3"
+	route="$1"; kind="$2"; base="$3"; extra="${4:-}"
 	enc="$(enc_route "$route")"
 	q="verb=${enc}&kind=${kind}&lang=text/x-python"
+	[ -n "$extra" ] && q="${q}&${extra}"
 	code="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
 		-H 'Content-Type: text/x-python' -H "Authorization: Bearer $ADMIN" \
 		--data-binary "@$VERBS/${base}.py" "$B/v1/modules?${q}")"
@@ -136,13 +142,15 @@ put_obj "$ADMIN" app/widget/1001 '{"name":"first widget"}'
 # 2. BIND VERBS (generic base on the collection is inherited; specific overrides by depth)
 # ============================================================================================
 printf '==> deploying verbs (POST /v1/modules)\n'
-deploy_js  'app:view'            function view                     # generic: every object under app
-deploy_js  'app/widget:view'     function view-widget             # override for widgets
-deploy_js  'app/widget:bump'     action   bump 'calls=system:log' # an action that composes
-deploy_wasm 'app/{id}:render'    function "$VERBS/render.wasm"     # a compiled function verb
-deploy_py  'system:report'       function report                  # a Python function verb
+# Each line states its ADR-0108 choice: exec=public = every user of the app may call it.
+deploy_js  'app:view'            function view                     'exec=public'  # generic: every object under app
+deploy_js  'app/widget:view'     function view-widget             'exec=public'  # override for widgets
+deploy_js  'app/widget:bump'     action   bump 'calls=system:log&exec=public'    # an action that composes
+deploy_wasm 'app/{id}:render'    function "$VERBS/render.wasm"     'exec=public'  # a compiled function verb
+deploy_py  'system:report'       function report                                  # admin-only: stays owner-only (no exec)
 # runs_as=owner (setuid-style): the verb executes with its OWNER's authority (ADR-0044).
-deploy_js  'system:allocate'     action   allocate 'runs_as=owner'
+# exec=public here lets any caller trigger it; the owner's authority still does the work.
+deploy_js  'system:allocate'     action   allocate 'runs_as=owner&exec=public'
 
 # ============================================================================================
 # 3. SET PROPERTY ACLS + OBJECT $policy (AFTER the carrier verbs exist)

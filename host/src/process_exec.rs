@@ -766,6 +766,9 @@ impl Executor for ProcessExecutor {
         // execution — safe to answer in-process, exactly like `object_get_blob`.
         self.inner.object_directly_readable(object_path, principal)
     }
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
+        self.inner.readers_can_read(object_path, principal)
+    }
     fn object_readable_from_snapshot(
         &self,
         object_path: &str,
@@ -853,7 +856,8 @@ impl Executor for ProcessExecutor {
             .map(|_| crate::telemetry::facade::policy_span());
         let _policy_entered = policy_span.as_ref().map(tracing::Span::enter);
         if let (Some(policy), Some(policy_span)) = (&policy, &policy_span) {
-            if policy.allows(Action::Execute, principal) {
+            let readers_resolver = crate::executors::ExecutorReaders(&self.inner);
+            if policy.allows(Action::Execute, principal, &readers_resolver) {
                 crate::telemetry::facade::record_policy_allow(policy_span);
             } else {
                 crate::telemetry::facade::record_policy_deny(
@@ -1382,6 +1386,69 @@ mod tests {
             .invoke("no:such", None, &anon, Vec::new())
             .expect_err("unknown route");
         assert!(matches!(err, InvokeError::Remote { status: 404, .. }), "got {err:?}");
+    }
+
+    /// ADR-0108 D7 (Task 10), process backend: the `readers:<path>` execute gate
+    /// is enforced INSIDE the worker subprocess, against the shared durable store,
+    /// and is live across invocations (each invoke is a fresh worker that reads
+    /// the CURRENT object state). Mirrors the wasmtime-backend http tests; the
+    /// black-box twin is the conformance suite's `AUTHZ/READERS-*` cases.
+    #[test]
+    fn readers_execute_gate_is_enforced_in_the_worker_live_and_fails_closed() {
+        let demo = match demo_bytes() {
+            Some(b) => b,
+            None => {
+                eprintln!("  (skip) demo.wasm unavailable");
+                return;
+            }
+        };
+        let (pe, _dir) = match process_executor_with_host() {
+            Some(x) => x,
+            None => {
+                eprintln!("  (skip) restact-host binary not built");
+                return;
+            }
+        };
+        let who = |s: &str| Principal { subject: Some(s.to_string()), ..Principal::default() };
+        let (alice, bob, carol) = (who("alice"), who("bob"), who("carol"));
+        let put_ws = |read: &str| {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("n".to_string(), "1".to_string());
+            attrs.insert(
+                "$policy".to_string(),
+                format!(r#"{{"read":{read},"write":["owner"],"delete":["owner"]}}"#),
+            );
+            pe.object_put("prw/ws", &alice, attrs, None).expect("object_put prw/ws");
+        };
+        put_ws(r#"["owner","sub:bob"]"#);
+        let mut o = opts();
+        o.policy = Policy {
+            owner: "alice".to_string(),
+            read: vec![crate::policy::Subject::Owner],
+            execute: vec![
+                crate::policy::Subject::Owner,
+                crate::policy::Subject::Readers("prw/ws".to_string()),
+            ],
+            write: vec![crate::policy::Subject::Owner],
+        };
+        pe.deploy("pr:op", &demo, o).expect("deploy");
+        let run = |p: &Principal| pe.invoke("pr:op", Some(VerbKind::Action), p, b"echo hi".to_vec());
+        let is_403 = |e: &InvokeError| {
+            matches!(e, InvokeError::Forbidden(_) | InvokeError::Remote { status: 403, .. })
+        };
+
+        assert!(run(&bob).is_ok(), "member admitted in the worker");
+        let err = run(&carol).expect_err("non-member");
+        assert!(is_403(&err), "non-member must be 403, got {err:?}");
+        put_ws(r#"["owner"]"#);
+        let err = run(&bob).expect_err("revoked");
+        assert!(is_403(&err), "revoked member must be 403 on the next invoke, got {err:?}");
+        put_ws(r#"["owner","sub:bob"]"#);
+        assert!(run(&bob).is_ok(), "re-granted member admitted again");
+        pe.object_delete("prw/ws", &alice, false, None).expect("delete prw/ws");
+        let err = run(&bob).expect_err("object absent");
+        assert!(is_403(&err), "absent object fails closed in the worker, got {err:?}");
+        assert!(run(&alice).is_ok(), "the `owner` matcher still admits the verb owner");
     }
 
     /// [`http_tests.rs`'s `require_js_or_skip`], duplicated here rather than

@@ -29,7 +29,7 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 
 use crate::auth::Principal;
 use crate::coordinator::Coordinator;
-use crate::policy::{parse_subjects, render_subjects, Action, Policy, PropScope, PropertyDef};
+use crate::policy::{parse_verb_subjects, render_subjects, Action, Policy, PropScope, PropertyDef};
 use crate::quota::Quotas;
 use crate::registry::{DeployedVerb, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
@@ -2395,7 +2395,8 @@ fn invoke_core(
 
     // Authorization: execute is checked against the request's caller at EVERY
     // hop (runs-as-caller; ADR-0017). Anonymous denial → 401, otherwise 403.
-    if !dv.policy.allows(Action::Execute, principal) {
+    let readers_resolver: &dyn crate::policy::ReadersResolver = ctx;
+    if !dv.policy.allows(Action::Execute, principal, readers_resolver) {
         return Err(if principal.is_anonymous() {
             InvokeError::Unauthorized
         } else {
@@ -2908,7 +2909,8 @@ impl WasmtimeExecutor {
         let policy_span = crate::telemetry::facade::policy_span();
         let span = {
             let _policy_entered = policy_span.enter();
-            if dv.policy.allows(Action::Execute, principal) {
+            let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
+            if dv.policy.allows(Action::Execute, principal, readers_resolver) {
                 crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {
                 crate::telemetry::facade::record_policy_deny(

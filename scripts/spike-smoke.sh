@@ -175,6 +175,35 @@ check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d 
 # is honored exactly as a fresh deploy.
 check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc&exec=owner"
 check_body "re-uploaded verb still runs (anon owner-execute)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
+# ADR-0108 (Task 7): D2 strict exec; D5/D13 tokens. The born policy itself is
+# unobservable on this anonymous-open host (D6), so only the observable parts.
+check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:bogus&exec=bogus"
+check_code "empty exec refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:empty&exec="
+check_code "exec=public upload (ADR-0108 D2)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub&exec=public"
+check_body "exec=public verb runs (anonymous-open)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/bp:pub"
+check_code "fresh upload without exec (ADR-0108 D1)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:fresh"
+check_body "born-private verb still runs on an anonymous-open host (D6)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/bp:fresh"
+check_body "discovery advertises verb-private-default" "verb-private-default" "$B/.well-known/restact"
+check_body "discovery advertises verb-reference-deployment" "verb-reference-deployment" "$B/.well-known/restact"
+check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub"
+check_code "other precondition on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub"
+# ADR-0108 D8-D12 (Task 7c): conditional verb management.
+check_body "discovery advertises verb-conditional-requests (ADR-0108 D12)" "verb-conditional-requests" "$B/.well-known/restact"
+check_header "GET policy carries ETag (ADR-0108 D8)" "etag" "$B/v1/bp:pub/policy"
+check_header "GET props carries ETag (ADR-0108 D8)" "etag" "$B/v1/bp:pub/props"
+POL_ETAG="$(curl -gs -o /dev/null -D - "$B/v1/bp:pub/policy" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r')"
+check_code "stale If-Match on PUT policy -> 412 (ADR-0108 D9)" 412 -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data '{"execute":"public"}' "$B/v1/bp:pub/policy"
+check_code "current If-Match on PUT policy -> 204 (ADR-0108 D9)" 204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $POL_ETAG" --data '{"execute":"public"}' "$B/v1/bp:pub/policy"
+check_code "stale If-Match on PUT props -> 412 (ADR-0108 D9)" 412 -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data '[]' "$B/v1/bp:pub/props"
+# A well-formed rollback body (the head's own sha256), so this checks the precondition,
+# not the order in which a host evaluates it against body validation.
+HEAD_SHA="$(curl -gs -o /dev/null -D - "$B/v1/bp:pub/code" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r"')"
+check_code "stale If-Match on rollback -> 412 (ADR-0108 D9)" 412 -X POST -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data "{\"sha256\":\"$HEAD_SHA\"}" "$B/v1/bp:pub/rollback"
+check_code "stale If-Match on DELETE code -> 412 (ADR-0108 D9)" 412 -X DELETE -H 'If-Match: "stale"' "$B/v1/bp:pub/code"
+check_code "verb survives a refused conditional DELETE" 200 "$B/v1/bp:pub/code"
+check_code "create-only on a fresh route -> 201 (ADR-0108 D10)" 201 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once"
+check_code "create-only again -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once"
+check_code "other If-None-Match on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-None-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once"
 check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1/modules?verb=evil:net"
 # ADR-0082: the accepted wasm proposal surface is PINNED — a component whose
 # core module uses the gc proposal (default-on in wasmtime 47+) is refused as
@@ -209,8 +238,19 @@ check_body "ancestor resolution"     "ok"   -X GET  --data-binary 'echo ok' "$B/
 check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=:bulkPing"
 check_body "unbound root verb"       "hey"  -X POST --data-binary 'echo hey' "$B/v1/:bulkPing"
 
+say "ADR-0108 D7: readers:<path> verb-policy matcher (live, fails closed)"
+# This host is anonymous-open, so the principal is anonymous: a reader is admitted
+# (200); once the object's read policy no longer admits it the SAME verb refuses
+# (401 for an anonymous caller, 403 for an authenticated one), with no redeploy.
+check_code "PUT readers object (public read)" 204 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/rdr/ws"
+check_code "upload rdr:run" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=rdr:run&exec=owner"
+check_code "PUT policy execute readers:rdr/ws" 204 -X PUT -H "$JA" --data-binary '{"execute":["readers:rdr/ws"]}' "$B/v1/rdr:run/policy"
+check_code "granted reader invokes readers: verb" 200 -X POST --data-binary 'echo hi' "$B/v1/rdr:run"
+check_code "PUT readers object (read revoked)" 204 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["sub:nobody"],"write":["owner"],"delete":["owner"]}}' "$B/v1/rdr/ws"
+check_code "non-reader refused on the next call (live)" 401 -X POST --data-binary 'echo hi' "$B/v1/rdr:run"
+
 say "Verb-property management plane (code/policy/meta; anonymous owner)"
-check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function"
+check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function&exec=public"
 check_code "GET :verb/code -> 200"       200 -X GET "$B/v1/mgmt:op/code"
 check_code "conditional GET (If-None-Match *) -> 304" 304 -X GET -H 'If-None-Match: *' "$B/v1/mgmt:op/code"
 check_body "GET :verb/meta kind=function" "function" -X GET "$B/v1/mgmt:op/meta"

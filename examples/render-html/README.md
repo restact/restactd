@@ -23,7 +23,7 @@ this automatically, and `scripts/seed-docs.sh` does it over REST):
 
 ```sh
 curl -X POST --data-binary @target/wasm32-wasip1/release/render_html.wasm \
-  'localhost:8080/v1/modules?verb=docs:renderHTML&kind=function&produces=text/html'
+  'localhost:8080/v1/modules?verb=docs:renderHTML&kind=function&produces=text/html&exec=public'
 curl -X PUT  -H 'Content-Type: application/json' \
   --data-binary '{"document":"# Hi\n\n**bold**"}' localhost:8080/v1/docs/page
 curl localhost:8080/v1/docs/page:renderHTML        # -> text/html

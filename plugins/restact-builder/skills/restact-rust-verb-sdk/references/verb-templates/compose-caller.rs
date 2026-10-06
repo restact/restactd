@@ -25,7 +25,7 @@
 // Build + deploy WITH the call-graph declaration:
 //   cargo build --release --target wasm32-wasip2
 //   curl -X POST --data-binary @target/wasm32-wasip2/release/summarize.wasm \
-//     'localhost:8080/v1/modules?verb=docs:summarize&kind=action&calls=docs:wordCount'  # -> 201
+//     'localhost:8080/v1/modules?verb=docs:summarize&kind=action&calls=docs:wordCount&exec=public'  # -> 201 (exec=public: born owner-only otherwise, ADR-0108)
 
 use restact_sdk::{compose, export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
 

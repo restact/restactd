@@ -289,6 +289,118 @@ enum GateOrDeploy {
     Deploy(DeployError),
 }
 
+/// ADR-0108 D11: the per-verb critical section. One lock per canonical
+/// (path pattern, verb name) key, taken by every `POST /v1/modules` to the key
+/// (from the `reg.policy` read through the deploy) and by every verb-management
+/// write (policy, props, code, delete, rollback: the precondition check through
+/// the write), so a policy write and a replacement's keep-policy step serialize
+/// (R1) and `If-Match` / create-only are decided in the same step as the write.
+///
+/// A process-wide `std::sync::Mutex` per key, held only inside
+/// `spawn_blocking` closures (both call sites are synchronous bodies): no
+/// `.await` is ever reached while the guard is live, one key's guard is never
+/// held while taking another, and nothing else in the host takes these locks,
+/// so there is no cycle to deadlock on. A tokio mutex would add nothing (the
+/// critical section is blocking work) and would need to be held across the
+/// blocking join. Keyed by process, not by host instance, so two hosts in one
+/// test process contend only on a route string they both use; harmless.
+fn verb_key_locks() -> &'static std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    LOCKS.get_or_init(Default::default)
+}
+
+/// The canonical key of a verb route: empty path segments dropped, every `{name}`
+/// segment the wildcard `{}` (mirrors `registry::parse_pattern`).
+fn canonical_verb_key(route: &str) -> String {
+    let (path, verb) = crate::wasm_exec::split_route(route);
+    let segs: Vec<&str> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| if s.starts_with('{') && s.ends_with('}') { "{}" } else { s })
+        .collect();
+    format!("{}:{verb}", segs.join("/"))
+}
+
+/// Run `f` inside the verb's critical section. Blocks the calling (blocking-pool) thread.
+pub(crate) fn with_verb_key<R>(route: &str, f: impl FnOnce() -> R) -> R {
+    let key = canonical_verb_key(route);
+    let lock = {
+        let mut map = verb_key_locks().lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 4096 {
+            // Drop idle entries (no holder or waiter) so the map stays bounded.
+            map.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        map.entry(key).or_default().clone()
+    };
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+/// A strong comparison of an `If-Match` value against the current validator
+/// (RFC 9110 §13.1.1): `*` matches an existing representation, a comma list
+/// matches when any member is byte-equal, a weak tag never matches.
+fn if_match_admits(im: &str, current: &str) -> bool {
+    im.trim() == "*" || im.split(',').any(|t| t.trim() == current)
+}
+
+/// An `If-Match` that is present but not visible ASCII can never match a tag, so
+/// it must fail closed (400), never read as absent and fall through to an
+/// unconditional write.
+fn parse_if_match(headers: &HeaderMap) -> Result<Option<&str>, ()> {
+    match headers.get(IF_MATCH) {
+        None => Ok(None),
+        Some(v) => v.to_str().map(Some).map_err(|_| ()),
+    }
+}
+
+fn bad_if_match(route: &str) -> Response {
+    problem(
+        StatusCode::BAD_REQUEST,
+        "invalid-input",
+        "If-Match is not a visible-ASCII entity-tag list".into(),
+        route,
+    )
+}
+
+/// A 204 carrying only the facet's new `ETag` (no `Content-Type`).
+fn no_content_with_etag(etag: &str) -> Response {
+    let mut resp = empty_response(StatusCode::NO_CONTENT);
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        resp.headers_mut().insert(axum::http::header::ETAG, v);
+    }
+    resp
+}
+
+fn precondition_failed(route: &str) -> Response {
+    problem(
+        StatusCode::PRECONDITION_FAILED,
+        "precondition-failed",
+        "If-Match precondition failed".into(),
+        route,
+    )
+}
+
+/// ADR-0108 D8: a quoted sha256 over the exact JSON body the matching `GET` serves.
+fn json_facet_etag(v: &serde_json::Value) -> String {
+    format!("\"{}\"", store::sha256_hex(&serde_json::to_vec(v).unwrap_or_default()))
+}
+
+fn props_json(props: &[store::PropertyDefRecord]) -> serde_json::Value {
+    serde_json::json!({ "dataProperties": props })
+}
+
+/// The code validator `GET …/code` returns by default (source hash for a
+/// source-language verb, else the component's).
+fn current_code_etag(state: &Arc<AppState>, route: &str) -> Option<String> {
+    state
+        .exec
+        .verb_source(route)
+        .map(|(_, sha, _)| sha)
+        .or_else(|| state.exec.verb_code(route).map(|(_, sha)| sha))
+        .map(|sha| format!("\"{sha}\""))
+}
+
 /// Management plane: upload + register a verb component.
 ///
 /// ADR-0100 B3: `POST /v1/modules` is a standalone route (not
@@ -338,7 +450,7 @@ pub(crate) async fn upload_module(
         // `UNRESOLVED_ROUTE` sentinel instead.
         let route_pattern = p.verb.clone();
         let caller_kind = crate::telemetry::facade::caller_kind(&principal);
-        let resp = upload_module_inner(state, p, raw_query, body, principal)
+        let resp = upload_module_inner(state, p, raw_query, headers, body, principal)
             .instrument(deploy_span)
             .await;
         let success = resp.status().is_success();
@@ -360,6 +472,7 @@ async fn upload_module_inner(
     State(state): State<Arc<AppState>>,
     Query(p): Query<UploadParams>,
     RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
     body: Bytes,
     principal: Principal,
 ) -> Response {
@@ -422,10 +535,24 @@ async fn upload_module_inner(
         .map(String::from)
         .collect();
     let kind = parse_kind(p.kind.as_deref());
-    // Owner = uploader; execute visibility from the `exec` param (default public).
-    let mut policy = Policy::default_for(principal.label());
-    if p.exec.as_deref() == Some("owner") {
-        policy.execute = vec![Subject::Owner];
+    // ADR-0108 D1/D2: a fresh verb is born owner-only for every action. `exec`
+    // is strict (`public` | `owner`, anything else 400) and sets `execute` only.
+    let exec_override = match p.exec.as_deref() {
+        None => None,
+        Some("public") => Some(Subject::Public),
+        Some("owner") => Some(Subject::Owner),
+        Some(other) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                format!("exec must be 'public' or 'owner' (got '{other}')"),
+                &p.verb,
+            )
+        }
+    };
+    let mut policy = Policy::owner_only(principal.label());
+    if let Some(s) = &exec_override {
+        policy.execute = vec![s.clone()];
     }
     let grant_compose = p.compose.as_deref() != Some("deny");
     let grant_data = p.object.as_deref() != Some("deny");
@@ -505,6 +632,28 @@ async fn upload_module_inner(
         }
     };
 
+    // ADR-0108 D10: the only precondition `POST /v1/modules` accepts is
+    // `If-None-Match: *` (create-only). Any other `If-None-Match`, or any
+    // `If-Match`, is a 400 -- but decided only AFTER authorization (D11), so a
+    // caller with no authority over an existing verb gets their 403 first.
+    let create_only;
+    let mut bad_precondition: Option<&'static str> = None;
+    // A header that is present but undecodable counts as present (and invalid),
+    // never as absent.
+    match (headers.get(IF_NONE_MATCH), headers.get(IF_MATCH)) {
+        (None, None) => create_only = false,
+        (Some(inm), None) if inm.to_str().is_ok_and(|v| v.trim() == "*") => create_only = true,
+        (Some(_), _) => {
+            create_only = false;
+            bad_precondition = Some("POST /v1/modules accepts only 'If-None-Match: *' (create-only)");
+        }
+        (None, Some(_)) => {
+            create_only = false;
+            bad_precondition = Some(
+                "POST /v1/modules does not accept If-Match; use PUT :verb/code for a conditional replacement",
+            );
+        }
+    }
     // ADR-0089: the deployer of record is the authenticated uploader (absent
     // for an anonymous deploy, never fabricated).
     let deployed_by = if principal.is_anonymous() { None } else { Some(principal.label().to_string()) };
@@ -566,6 +715,9 @@ async fn upload_module_inner(
     let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
+        // ADR-0108 D11 / R1: every step from the `reg.policy` read to the deploy runs
+        // inside the verb's critical section, in both the owner and non-owner branches.
+        with_verb_key(&verb, || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves
         // the existing policy verbatim rather than the fresh default this closure
         // was built with).
@@ -578,7 +730,8 @@ async fn upload_module_inner(
         // EXACT-key lookup (not the ancestor walk `verb_policy` performs) — see
         // registry::resolve_exact's doc comment for why.
         if let Some(reg) = exec.verb_registration_at(&verb) {
-            if !reg.policy.allows(policy::Action::Write, &who) {
+            let readers_resolver = crate::executors::ExecutorReaders(&*exec);
+            if !reg.policy.allows(policy::Action::Write, &who, &readers_resolver) {
                 return Err(GateOrDeploy::Gate {
                     status: if who.is_anonymous() {
                         StatusCode::UNAUTHORIZED
@@ -653,6 +806,14 @@ async fn upload_module_inner(
                 // Preserve the existing registration's policy VERBATIM — write
                 // access is a code grant, not license to reassign owner/policy.
                 opts.policy = reg.policy.clone();
+            } else {
+                // ADR-0108 D3: an owner replacement KEEPS the registration's
+                // policy (a native default counts); `exec`, when given,
+                // replaces `execute` and nothing else.
+                opts.policy = reg.policy.clone();
+                if let Some(s) = &exec_override {
+                    opts.policy.execute = vec![s.clone()];
+                }
             }
         }
         let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
@@ -662,6 +823,22 @@ async fn upload_module_inner(
             GateDecision::AutoCreate(obj) => Some(obj),
             GateDecision::Proceed => None,
         };
+        // ADR-0108 D10/D11: preconditions are evaluated after authorization and the
+        // object-binding gate, inside the critical section, before any write.
+        if let Some(detail) = bad_precondition {
+            return Err(GateOrDeploy::Gate {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid-input",
+                detail: detail.to_string(),
+            });
+        }
+        if create_only && exec.verb_registration_at(&verb).is_some() {
+            return Err(GateOrDeploy::Gate {
+                status: StatusCode::PRECONDITION_FAILED,
+                code: "precondition-failed",
+                detail: format!("a verb already exists at '{verb}' (If-None-Match: *)"),
+            });
+        }
         // Minting a NEW backing object (auto-create) must respect quota too, so an
         // object can't be squatted unbounded even via valid components (review
         // SEC-3/R-1). This is a defensive re-check inside the blocking task; the mint
@@ -703,6 +880,7 @@ async fn upload_module_inner(
             }
         }
         Ok(info)
+        })
         })
     })
     .await
@@ -823,7 +1001,37 @@ pub(crate) fn property_op(
     resp
 }
 
+/// ADR-0108 D11: every verb-MUTATING property write runs inside the verb's
+/// critical section; reads take no lock. The key is the request's OWN route,
+/// never the defining route: every write lands on the request's exact key (at an
+/// instance path of a wildcard definition `set_policy`/`replace_code` shadow-write
+/// a registration at the concrete key), which is the key a `POST /v1/modules` to
+/// that path locks, so only the exact key serializes the two. A write at an
+/// instance path only READS the definition, so it needs no lock on it.
 fn property_op_inner(
+    state: &Arc<AppState>,
+    route: &str,
+    prop: &str,
+    method: &Method,
+    principal: &Principal,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mutates = matches!(
+        (prop, method),
+        ("code", &Method::PUT)
+            | ("code", &Method::DELETE)
+            | ("policy", &Method::PUT)
+            | ("props", &Method::PUT)
+            | ("rollback", &Method::POST)
+    );
+    if !mutates {
+        return property_op_locked(state, route, prop, method, principal, headers, body);
+    }
+    with_verb_key(route, || property_op_locked(state, route, prop, method, principal, headers, body))
+}
+
+fn property_op_locked(
     state: &Arc<AppState>,
     route: &str,
     prop: &str,
@@ -914,7 +1122,7 @@ fn property_op_inner(
 
     match (prop, method) {
         ("code", &Method::GET) => {
-            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;
             }
             // Content negotiation (ADR-0010): a source-language verb returns its
@@ -954,7 +1162,7 @@ fn property_op_inner(
             resp
         }
         ("code", &Method::PUT) => {
-            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
             }
             // ADR-0060 D3: replacing the code of a verb deployed runs-as-owner is
@@ -998,14 +1206,17 @@ fn property_op_inner(
             let is_wasm = media.is_empty() || media == "application/wasm";
             // Optimistic concurrency (F-2): If-Match compares the representation
             // being replaced — the source hash for a source verb, else the wasm.
-            if let Some(im) = header_str(headers, IF_MATCH) {
+            if let Some(im) = match parse_if_match(headers) {
+                Ok(v) => v,
+                Err(()) => return bad_if_match(route),
+            } {
                 let cur = if is_wasm {
                     state.exec.verb_code(route).map(|(_, sha)| format!("\"{sha}\""))
                 } else {
                     state.exec.verb_source(route).map(|(_, sha, _)| format!("\"{sha}\""))
                 }
                 .unwrap_or_default();
-                if im != "*" && im.split(',').all(|t| t.trim() != cur) {
+                if !if_match_admits(im, &cur) {
                     return problem(
                         // MOD-E1: pair the 412 with `precondition-failed` (consistent
                         // with the data plane), not `conflict` — which maps to 409 and
@@ -1094,8 +1305,16 @@ fn property_op_inner(
             // seizure open (a grantee deletes, then re-`POST`s as a fresh key and
             // becomes the new owner), making D1 pointless against a patient
             // attacker. Owner-only (`manage`).
-            if let Some(r) = deny(&policy, policy::Action::Manage, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
                 return r;
+            }
+            if let Some(im) = match parse_if_match(headers) {
+                Ok(v) => v,
+                Err(()) => return bad_if_match(route),
+            } {
+                if !current_code_etag(state, route).is_some_and(|c| if_match_admits(im, &c)) {
+                    return precondition_failed(route);
+                }
             }
             match state.exec.remove(route) {
                 Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
@@ -1104,10 +1323,17 @@ fn property_op_inner(
             }
         }
         ("policy", &Method::GET) => {
-            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;
             }
-            json_response(StatusCode::OK, policy_json(&policy))
+            let v = policy_json(&policy);
+            let etag = json_facet_etag(&v);
+            etag_response(
+                StatusCode::OK,
+                &etag,
+                "application/json",
+                serde_json::to_vec(&v).unwrap_or_default(),
+            )
         }
         ("policy", &Method::PUT) => {
             // ADR-0060 D3: policy replacement is `manage` (owner-only) — aligns
@@ -1115,21 +1341,33 @@ fn property_op_inner(
             // reads `read, manage`) and closes the owner-reassignment /
             // owner-lockout hole a `write`-grantee would otherwise have via the
             // body's `owner` field (`parse_policy_body` below).
-            if let Some(r) = deny(&policy, policy::Action::Manage, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
                 return r;
+            }
+            if let Some(im) = match parse_if_match(headers) {
+                Ok(v) => v,
+                Err(()) => return bad_if_match(route),
+            } {
+                if !if_match_admits(im, &json_facet_etag(&policy_json(&policy))) {
+                    return precondition_failed(route);
+                }
             }
             let np = match parse_policy_body(&body, &policy) {
                 Ok(p) => p,
                 Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
             };
-            match state.exec.set_policy(route, np, deployed_by.clone()) {
-                Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
+            match state.exec.set_policy(route, np.clone(), deployed_by.clone()) {
+                Some(Ok(())) => {
+                    // Read back, so the tag equals the next GET's.
+                    let stored = state.exec.verb_policy(route).unwrap_or(np);
+                    no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
+                }
                 Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
         ("meta", &Method::GET) => {
-            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;
             }
             match state.exec.verb_info(route) {
@@ -1143,26 +1381,65 @@ fn property_op_inner(
         // Declared data properties (ADR-0020). GET returns the declarations; PUT
         // replaces them with a JSON array (or { "dataProperties": [...] }).
         ("props", &Method::GET) => {
-            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;
             }
             match state.exec.verb_props(route) {
                 Some(props) => {
-                    json_response(StatusCode::OK, serde_json::json!({ "dataProperties": props }))
+                    let v = props_json(&props);
+                    let etag = json_facet_etag(&v);
+                    etag_response(
+                        StatusCode::OK,
+                        &etag,
+                        "application/json",
+                        serde_json::to_vec(&v).unwrap_or_default(),
+                    )
                 }
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
         ("props", &Method::PUT) => {
-            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
+            }
+            if let Some(im) = match parse_if_match(headers) {
+                Ok(v) => v,
+                Err(()) => return bad_if_match(route),
+            } {
+                let cur = state.exec.verb_props(route).map(|p| json_facet_etag(&props_json(&p)));
+                if !cur.is_some_and(|c| if_match_admits(im, &c)) {
+                    return precondition_failed(route);
+                }
             }
             let props = match parse_props_body(&body) {
                 Ok(p) => p,
                 Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
             };
+            // ADR-0108 D7: `readers:` is verb-policy only; a property ACL refuses it.
+            if let Some(p) = props.iter().find(|p| {
+                p.acl.read.iter().chain(&p.acl.write).any(|t| t.trim().starts_with("readers:"))
+            }) {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    format!(
+                        "property '{}': readers: matchers apply only to verb policy, not property ACLs",
+                        p.name
+                    ),
+                    route,
+                );
+            }
             match state.exec.set_properties(route, props) {
-                Some(Ok(())) => empty_response(StatusCode::NO_CONTENT),
+                Some(Ok(())) => {
+                    // The new validator is read back from the store, so it equals the
+                    // next GET's even if the host normalizes the declarations.
+                    let tag = state
+                        .exec
+                        .verb_props(route)
+                        .map(|p| json_facet_etag(&props_json(&p)))
+                        .unwrap_or_default();
+                    no_content_with_etag(&tag)
+                }
                 Some(Err(DeployError::Conflict(m))) => {
                     problem(StatusCode::CONFLICT, "conflict", m, route)
                 }
@@ -1177,7 +1454,7 @@ fn property_op_inner(
         // (deployment-plane facts): anyone entitled to replace the code may
         // see its lineage, execute-only principals may not.
         ("history", &Method::GET) => {
-            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
             }
             match state.exec.verb_history(route) {
@@ -1191,7 +1468,7 @@ fn property_op_inner(
         // (D5 mirrors ADR-0060 D1+D2 in full) — never changes owner or policy,
         // accepts no policy-shaping parameters, rebinds code and nothing else.
         ("rollback", &Method::POST) => {
-            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
             }
             let resolved_info = state.exec.verb_info(route);
@@ -1213,6 +1490,16 @@ fn property_op_inner(
                     format!("'{route}' is granted invoker; only the owner may roll back its code"),
                     route,
                 );
+            }
+            // ADR-0108 D9: `If-Match` is the CURRENT head's code validator (the version
+            // this rollback supersedes), independent of the body's expected echo.
+            if let Some(im) = match parse_if_match(headers) {
+                Ok(v) => v,
+                Err(()) => return bad_if_match(route),
+            } {
+                if !current_code_etag(state, route).is_some_and(|c| if_match_admits(im, &c)) {
+                    return precondition_failed(route);
+                }
             }
             let target = match parse_rollback_body(&body) {
                 Ok(t) => t,
@@ -1334,8 +1621,15 @@ pub(crate) fn store_error_problem(context: &str, detail: &str, route: &str) -> R
 
 /// Policy gate: None to proceed, or a ready 401/403 response.
 #[allow(clippy::result_large_err)]
-fn deny(policy: &Policy, action: policy::Action, p: &Principal, route: &str) -> Option<Response> {
-    if policy.allows(action, p) {
+fn deny(
+    state: &Arc<AppState>,
+    policy: &Policy,
+    action: policy::Action,
+    p: &Principal,
+    route: &str,
+) -> Option<Response> {
+    let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
+    if policy.allows(action, p, &readers_resolver) {
         return None;
     }
     Some(if p.is_anonymous() {
@@ -1440,7 +1734,7 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
     tokens
         .iter()
         .map(|t| {
-            match Subject::try_parse(t) {
+            match Subject::try_parse_verb(t) {
                 // A per-instance `prop:` matcher needs a concrete object's
                 // attribute map to resolve; verb policy has none (a verb may be
                 // unbound or pattern-bound), so it is rejected here rather than
@@ -1450,7 +1744,7 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
                 )),
                 Some(s) => Ok(s),
                 None => Err(format!(
-                    "invalid matcher '{t}' for '{key}' (expected public|owner|sub:|role:|group:|scope:|claim:k=v)"
+                    "invalid matcher '{t}' for '{key}' (expected public|owner|sub:|role:|group:|scope:|claim:k=v|readers:<path>)"
                 )),
             }
         })
