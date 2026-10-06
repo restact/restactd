@@ -473,13 +473,16 @@ subdel=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorizatio
 # the re-grant write then delivers exactly ONCE cluster-wide -- one node's skip never
 # consumed the cross-node claim or the min gap.
 say "Phase H2 (ADR-0110): the read gate skips per node and never consumes the claim"
+# The subscription filters on `onChange`: bell/2's own `onCreate` reaches each node through the
+# asynchronous PostgreSQL LISTEN fan-out and can arrive AFTER the registration below, so an
+# unfiltered subscription races it (a delivery that is correct, but not the probe under test).
 BH="Authorization: Bearer $BOB"; AH="Authorization: Bearer $ALICE"
 curl -s -m 10 -o /dev/null -X POST -H "$BH" -H 'Content-Type: text/javascript' \
   --data-binary "$BUMP" "$A/v1/modules?verb=subbob:bump&kind=action&lang=text/javascript"
 curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/2" -o /dev/null
 bsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
-  -d '{"target":"subbob:bump","topic":"bell/2"}' "$A/v1/subscriptions")
+  -d '{"target":"subbob:bump","topic":"bell/2","event":"onChange"}' "$A/v1/subscriptions")
 [ "$bsub" = "201" ] && ok "bob registers on a topic alice lets him read (201)" || bad "bob's readable registration: $bsub (want 201)"
 bunread=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
   -d '{"target":"subbob:bump","topic":"bell/never"}' "$A/v1/subscriptions")
@@ -541,13 +544,17 @@ fi
 # The object is created WITH its policy in ONE PUT: creating it first and setting the policy
 # later would let a pre-subscription onChange fire at the restart drain and turn step 5 red for
 # the wrong reason.
+# The subscription filters on `onChange`: the object's own `onCreate` (seq below the registration)
+# was never ATTEMPTED by this subscription, so the restart drain legitimately delivers it once
+# bob can read (ADR-0110 D5's pre-existing start-up-drain residue). Only pairs the subscription
+# DID decide (E, the skipped onChange) must stay final.
 say "Phase H3 (ADR-0110): subscription skip is final across a node restart"
 curl -s -m 10 -o /dev/null -X POST -H "$BH" -H 'Content-Type: text/javascript' \
   --data-binary "$BUMP" "$A/v1/modules?verb=subbob5:bump&kind=action&lang=text/javascript"
 curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/5" -o /dev/null
 h3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
-  -d '{"target":"subbob5:bump","topic":"bell/5"}' "$A/v1/subscriptions")
+  -d '{"target":"subbob5:bump","topic":"bell/5","event":"onChange"}' "$A/v1/subscriptions")
 [ "$h3" = "201" ] && ok "H3: bob registers on bell/5 (201)" || bad "H3 registration: $h3 (want 201)"
 ready=""
 for _ in $(seq 1 50); do

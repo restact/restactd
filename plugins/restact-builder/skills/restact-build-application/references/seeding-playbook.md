@@ -69,6 +69,8 @@ dimension write REPLACES that dimension's list**, so include every matcher you s
 
 `POST /v1/schedules` (interval → target action) and `POST /v1/subscriptions` (topic+event →
 target action). Both are owner-scoped and capped per tenant.
+A subscription's topic object must already exist and be readable by the registering principal
+(else `404`; ADR-0110), so create the topic objects first.
 
 ## Idempotency — the re-seed must converge
 

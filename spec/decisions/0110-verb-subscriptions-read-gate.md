@@ -1,6 +1,6 @@
 # ADR-0110 — Verb subscriptions are read-gated, at registration and at every delivery (feature `verb-subscriptions-read-gate`)
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-10-05
 - Amends: [ADR-0045](0045-schedules-and-subscriptions.md) (registration validation and delivery);
   draft §Events (the "future profile" deferral of the subscription section is replaced)

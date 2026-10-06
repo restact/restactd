@@ -67,7 +67,9 @@ curl -gsS -X POST -H 'Content-Type: application/json' -H "Authorization: Bearer 
 
 Fires your action with the event as input whenever `rooms/lobby` publishes
 (optionally filtered by `"event"`). Anti-loop: a minimum gap between firings of
-one subscription. Details: `references/schedules-subscriptions.md`.
+one subscription. The topic object must already exist and be readable by you (else `404`; a
+topic readable only through a role/group matcher is `403`), and every delivery re-checks your
+read access (feature `verb-subscriptions-read-gate`). Details: `references/schedules-subscriptions.md`.
 
 ## Picking the right reactive mechanism
 
