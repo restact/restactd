@@ -186,7 +186,7 @@ pub(crate) fn tools_for(
     let mut out = vec![
         read_tool(
             GET_VERB,
-            "Reads a verb: its descriptor (GET <object>:<verb>/meta) and its policy (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error). With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to VERBSMITH_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document.",
+            "Reads a verb: its descriptor (GET <object>:<verb>/meta) and its policy (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error). With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to VERBSMITH_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document. When the host advertises `verb-conditional-requests` it also returns `etags` {code, policy, props} (a facet whose read carried no ETag is omitted): pass the matching value as `if_match` to delete_verb / rollback_verb (code), set_verb_policy (policy) or set_verb_props (props).",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),

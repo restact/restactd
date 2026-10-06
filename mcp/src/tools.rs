@@ -863,7 +863,7 @@ fn deploy_verb_tool(
         "if_match".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "An ETag, sent as If-Match on a plain code redeploy (PUT :code) of an existing route only: the redeploy is refused with 412 unless the verb's code still has this ETag. A new route and a redeploy that names any option go through POST /v1/modules, which refuses If-Match, so the call is refused there and nothing is written (a conditional write that ran unconditionally would be worse than none). Needs the host's `conditional-requests` or `verb-conditional-requests` feature."
+            "description": "An ETag, sent as If-Match on a plain code redeploy (PUT :code) of an existing route only: the redeploy is refused with 412 unless the verb's code still has this ETag. A new route and a redeploy that names any option go through POST /v1/modules, which refuses If-Match, so the call is refused there and nothing is written (a conditional write that ran unconditionally would be worse than none). Pass the verb's current code ETag: `etags.code` from get_verb. Needs the host's `conditional-requests` or `verb-conditional-requests` feature."
         }),
     );
     if verb_conditional {
@@ -885,7 +885,7 @@ fn deploy_verb_tool(
             serde_json::json!({
                 "type": "string",
                 "enum": ["owner"],
-                "description": "Run the verb as its owner instead of the caller. Hazard: an owner-run verb that uses the llm global makes its execute policy the spend policy of every connector it names; the result warns when you do that."
+                "description": "Run the verb as its owner instead of the caller. Hazard: an owner-run verb that is granted llm (every action is, unless you pass llm: \"deny\") makes its execute policy the spend policy of every connector it names; the result warns whenever the verb runs as its owner and is granted llm, whatever its source says."
             }),
         );
         properties.insert(
@@ -4146,6 +4146,22 @@ mod tests {
         assert!(d.contains(VERB_COND), "names the verb-plane token: {d}");
         assert!(d.contains("refuses If-Match"), "says POST refuses it: {d}");
         assert!(!d.contains("ignores"), "no pre-8b wording: {d}");
+        assert!(d.contains("get_verb") && d.contains("etags.code"), "{d}");
+    }
+
+    #[test]
+    fn get_verb_description_says_it_returns_etags_under_the_token() {
+        let catalog =
+            build_catalog_with_gates(&[hd(0, "default", &conditional_doc())], false, &all_open());
+        let d = find_tool(&catalog, "get_verb")
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            d.contains("etags") && d.contains(VERB_COND) && d.contains("if_match"),
+            "{d}"
+        );
     }
 
     /// B1: the value an agent must send is reachable, and the descriptions say where.

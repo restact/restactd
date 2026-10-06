@@ -7420,4 +7420,21 @@ mod verb_conditional_tests {
             "source is not read unless asked"
         );
     }
+
+    /// The `source: true` path returns the code ETag from the source read itself.
+    #[tokio::test]
+    async fn get_verb_with_source_true_returns_etags_code() {
+        let host = etag_host(&[TOKEN], Some("\"props-1\"")).await;
+        let srv = server(&host.url);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout", "source": true})),
+            None,
+        ))
+        .await
+        .unwrap();
+        let sc = result.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(sc["etags"]["code"], json!("\"code-1\""), "{sc}");
+        assert_eq!(sc["source"], json!("function invoke(i){return 1}"), "{sc}");
+    }
 }
