@@ -162,6 +162,15 @@ pub enum Subject {
     /// — without one it admits no one (fail closed), and the verb-policy
     /// management path rejects it outright.
     Prop(String),
+    /// `readers:<path>` (ADR-0108 D7): admits whoever may `read` the concrete
+    /// object at `<path>`. VERB POLICY ONLY, and produced only by
+    /// [`Subject::parse_verb`] / [`Subject::try_parse_verb`] — the shared lenient
+    /// [`Subject::parse`] still returns `Never` for it, so object `$policy` and
+    /// property ACLs (which load through `parse_subjects`) stay deny-all.
+    /// Task 9 parses, validates and round-trips it; it grants NOTHING yet
+    /// (deny-all in every evaluation path). Task 10 makes it live at the verb
+    /// enforcement sites.
+    Readers(String),
     /// A malformed/unknown matcher — admits no one (fail closed).
     Never,
 }
@@ -204,6 +213,32 @@ impl Subject {
         }
     }
 
+    /// Verb-policy parse (ADR-0108 D7): [`Subject::parse`] plus the verb-only
+    /// `readers:<path>` matcher. The prefix is case-sensitive and exact (no
+    /// surrounding whitespace); the path must be a concrete object path
+    /// ([`crate::egress::valid_object_path`]) with no wildcard (`*`) or `{…}`
+    /// segment. Anything malformed fails closed (`Never`).
+    pub fn parse_verb(s: &str) -> Subject {
+        match s.strip_prefix("readers:") {
+            Some(path) => {
+                if crate::egress::valid_object_path(path) && !path.contains(['*', '{', '}']) {
+                    Subject::Readers(path.to_string())
+                } else {
+                    Subject::Never
+                }
+            }
+            None => Subject::parse(s),
+        }
+    }
+
+    /// Strict verb-policy parse for the management path (`None` = 400).
+    pub fn try_parse_verb(s: &str) -> Option<Subject> {
+        match Subject::parse_verb(s) {
+            Subject::Never => None,
+            other => Some(other),
+        }
+    }
+
     /// Strict parse for the untrusted management path: a token that would fail
     /// closed to `Never` (unknown prefix, `claim:` without `=`, a bare unknown
     /// word) is rejected as `None` so the caller can return a 400 rather than
@@ -226,6 +261,7 @@ impl Subject {
             Subject::Scope(s) => format!("scope:{s}"),
             Subject::Claim(k, v) => format!("claim:{k}={v}"),
             Subject::Prop(n) => format!("prop:{n}"),
+            Subject::Readers(path) => format!("readers:{path}"),
             Subject::Never => "never".to_string(),
         }
     }
@@ -264,6 +300,9 @@ impl Subject {
                 (Some(s), Some(v)) => s == v,
                 _ => false,
             },
+            // Deny-all until Task 10 makes `readers:` live at the verb
+            // enforcement sites (ADR-0108 D7); it must not be evaluated here.
+            Subject::Readers(_) => false,
             Subject::Never => false,
         }
     }
@@ -289,6 +328,12 @@ fn is_valid_prop_matcher_name(name: &str) -> bool {
 /// that rule themselves — this preserves an explicit empty list verbatim.
 pub fn parse_subjects(tokens: &[String]) -> Vec<Subject> {
     tokens.iter().map(|s| Subject::parse(s)).collect()
+}
+
+/// [`parse_subjects`] for a persisted VERB policy: additionally recognizes the
+/// verb-only `readers:<path>` matcher (ADR-0108 D7) so it survives a restart.
+pub fn parse_verb_subjects(tokens: &[String]) -> Vec<Subject> {
+    tokens.iter().map(|s| Subject::parse_verb(s)).collect()
 }
 
 /// Render matchers back to wire tokens, dropping [`Subject::Never`] (which has no

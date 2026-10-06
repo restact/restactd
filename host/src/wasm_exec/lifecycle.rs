@@ -384,9 +384,9 @@ impl WasmtimeExecutor {
         // its own list (defaulting to `[owner]`).
         let policy = Policy {
             owner: rec.owner.clone(),
-            read: parse_subjects(&rec.read),
-            execute: parse_subjects(&rec.execute),
-            write: parse_subjects(&rec.write),
+            read: parse_verb_subjects(&rec.read),
+            execute: parse_verb_subjects(&rec.execute),
+            write: parse_verb_subjects(&rec.write),
         };
         let granted_compose = rec.granted_compose && declares_compose(&imports);
         let granted_data = rec.granted_data && declares_data(&imports);

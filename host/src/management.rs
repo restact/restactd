@@ -1414,6 +1414,20 @@ fn property_op_locked(
                 Ok(p) => p,
                 Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
             };
+            // ADR-0108 D7: `readers:` is verb-policy only; a property ACL refuses it.
+            if let Some(p) = props.iter().find(|p| {
+                p.acl.read.iter().chain(&p.acl.write).any(|t| t.trim().starts_with("readers:"))
+            }) {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    format!(
+                        "property '{}': readers: matchers apply only to verb policy, not property ACLs",
+                        p.name
+                    ),
+                    route,
+                );
+            }
             match state.exec.set_properties(route, props) {
                 Some(Ok(())) => {
                     // The new validator is read back from the store, so it equals the
@@ -1712,7 +1726,7 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
     tokens
         .iter()
         .map(|t| {
-            match Subject::try_parse(t) {
+            match Subject::try_parse_verb(t) {
                 // A per-instance `prop:` matcher needs a concrete object's
                 // attribute map to resolve; verb policy has none (a verb may be
                 // unbound or pattern-bound), so it is rejected here rather than
@@ -1722,7 +1736,7 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
                 )),
                 Some(s) => Ok(s),
                 None => Err(format!(
-                    "invalid matcher '{t}' for '{key}' (expected public|owner|sub:|role:|group:|scope:|claim:k=v)"
+                    "invalid matcher '{t}' for '{key}' (expected public|owner|sub:|role:|group:|scope:|claim:k=v|readers:<path>)"
                 )),
             }
         })
