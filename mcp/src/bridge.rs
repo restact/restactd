@@ -923,6 +923,16 @@ impl VerbsmithServer {
         if name == admin_tools::PUT_BLOB || name == admin_tools::GET_BLOB {
             return crate::blobs::call(self, name, arguments, host, bearer).await;
         }
+        if matches!(
+            name,
+            admin_tools::CREATE_SCHEDULE
+                | admin_tools::CREATE_SUBSCRIPTION
+                | admin_tools::LIST_REGISTRATIONS
+                | admin_tools::DELETE_REGISTRATION
+                | admin_tools::GET_OPERATION
+        ) {
+            return crate::registrations::call(name, arguments, host, bearer).await;
+        }
         crate::verb_admin::call(self, name, arguments, host, bearer).await
     }
 
@@ -3506,14 +3516,16 @@ mod tests {
         // each flag alone opens exactly its own tools
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None).with_opt_in(false, true, false);
-        let result = server
+        // The gate is open, so the call reaches the tool body (which, given no arguments,
+        // answers invalid_params about the arguments, never about the gate).
+        let err = server
             .call_admin_tool_impl(admin_tools::CREATE_SCHEDULE, None, None)
             .await
-            .unwrap();
-        assert_eq!(
-            result.is_error,
-            Some(true),
-            "gate open: reaches the stub body"
+            .unwrap_err();
+        assert!(
+            !err.message.contains("is disabled"),
+            "gate open: reaches the body, not the gate: {}",
+            err.message
         );
     }
 
@@ -5891,6 +5903,7 @@ mod m9_blob_tests {
             "TEXT/JSON",
             "application/ld+json",
             "application/vnd.api+JSON ; v=1",
+            " application/json",
         ] {
             let r = call(
                 &srv,
@@ -5904,6 +5917,9 @@ mod m9_blob_tests {
                 Err(e) => e.message.to_string(),
             };
             assert!(msg.contains("application/octet-stream"), "{ct}: {msg}");
+            // the message reads as prose: no run of spaces left by a lost line continuation
+            assert!(!msg.contains("  "), "{ct}: doubled spaces in {msg:?}");
+            assert!(msg.contains("body into the object's"), "{ct}: {msg}");
         }
         let empty = call(
             &srv,
@@ -6676,13 +6692,13 @@ mod m9_registration_tests {
 
     // --- delete_registration --------------------------------------------------------
 
+    // The spec documents no id format for schedules or subscriptions, so the collection is
+    // NAMED by `kind` and never inferred from an id's prefix (orchestrator ruling, T5).
     #[tokio::test]
-    async fn delete_registration_picks_the_collection_from_kind_or_the_id_prefix() {
+    async fn delete_registration_picks_the_collection_from_kind_and_refuses_without_it() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
         for (args, want) in [
-            (json!({"id": "sch-1-abc"}), "/v1/schedules/sch-1-abc"),
-            (json!({"id": "sub-2-def"}), "/v1/subscriptions/sub-2-def"),
             (
                 json!({"id": "x-1-abc", "kind": "schedule"}),
                 "/v1/schedules/x-1-abc",
@@ -6700,27 +6716,50 @@ mod m9_registration_tests {
             let last = sent.last().unwrap();
             assert_eq!((last.method.as_str(), last.path.as_str()), ("DELETE", want));
         }
+        // No kind: refused as invalid_params, even for an id that LOOKS like the host's
+        // format, and nothing is sent.
+        let before = data_requests(&host).len();
+        for id in ["sch-1-abc", "sub-2-def", "zzz-1-abc"] {
+            let r = call(&srv, "delete_registration", json!({"id": id})).await;
+            match &r {
+                Err(e) => {
+                    assert_eq!(
+                        e.code,
+                        rmcp::model::ErrorCode::INVALID_PARAMS,
+                        "{id}: {e:?}"
+                    );
+                    assert!(e.message.contains("kind"), "{id}: {}", e.message);
+                }
+                Ok(res) => panic!("{id} without kind must be invalid_params, got {res:?}"),
+            }
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
     }
 
     #[tokio::test]
     async fn delete_registration_refuses_unsafe_or_unclassifiable_ids_and_sends_nothing() {
         let host = host_with(ALL).await;
         let srv = server(&host, true);
-        let control = call(&srv, "delete_registration", json!({"id": "sch-1-abc"})).await;
+        let control = call(
+            &srv,
+            "delete_registration",
+            json!({"id": "sch-1-abc", "kind": "schedule"}),
+        )
+        .await;
         assert!(succeeded(&control), "control: {control:?}");
         let before = data_requests(&host).len();
         for args in [
-            json!({"id": ""}),
-            json!({"id": "."}),
-            json!({"id": ".."}),
-            json!({"id": "sch-1/../../x"}),
-            json!({"id": "sch-1-abc/extra"}),
-            json!({"id": "sch-1-abc?all=1"}),
-            json!({"id": "sch-1-abc#f"}),
-            json!({"id": "sch-%2e%2e"}),
-            json!({"id": "sch-1 abc"}),
+            json!({"id": "", "kind": "schedule"}),
+            json!({"id": ".", "kind": "schedule"}),
             json!({"id": "..", "kind": "schedule"}),
-            // no kind and no recognised prefix: the collection cannot be chosen
+            json!({"id": "sch-1/../../x", "kind": "schedule"}),
+            json!({"id": "sch-1-abc/extra", "kind": "schedule"}),
+            json!({"id": "sch-1-abc?all=1", "kind": "schedule"}),
+            json!({"id": "sch-1-abc#f", "kind": "schedule"}),
+            json!({"id": "sch-%2e%2e", "kind": "schedule"}),
+            json!({"id": "sch-1 abc", "kind": "schedule"}),
+            json!({"id": "..", "kind": "schedule"}),
+            // no kind: the collection cannot be chosen
             json!({"id": "zzz-1-abc"}),
             json!({"id": "sch-1-abc", "kind": "operation"}),
         ] {
@@ -6745,7 +6784,7 @@ mod m9_registration_tests {
         let r = call(
             &server(&host, true),
             "delete_registration",
-            json!({"id": "sch-7-nope"}),
+            json!({"id": "sch-7-nope", "kind": "schedule"}),
         )
         .await;
         match &r {
@@ -6855,7 +6894,10 @@ mod m9_registration_tests {
                 "create_subscription",
                 json!({"topic": "rooms/lobby", "target": "npc:react"}),
             ),
-            ("delete_registration", json!({"id": "sch-1-abc"})),
+            (
+                "delete_registration",
+                json!({"id": "sch-1-abc", "kind": "schedule"}),
+            ),
         ] {
             let r = call(&open, name, args).await;
             assert!(succeeded(&r), "control {name}: {r:?}");
@@ -6871,7 +6913,10 @@ mod m9_registration_tests {
                 "create_subscription",
                 json!({"topic": "rooms/lobby", "target": "npc:react"}),
             ),
-            ("delete_registration", json!({"id": "sch-1-abc"})),
+            (
+                "delete_registration",
+                json!({"id": "sch-1-abc", "kind": "schedule"}),
+            ),
         ] {
             let r = call(&closed, name, args).await;
             match &r {
@@ -6945,7 +6990,7 @@ mod m9_registration_tests {
         let r = call(
             &server(&none, true),
             "delete_registration",
-            json!({"id": "sch-1-abc"}),
+            json!({"id": "sch-1-abc", "kind": "schedule"}),
         )
         .await;
         assert!(refused(&r), "{r:?}");

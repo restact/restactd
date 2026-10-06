@@ -96,7 +96,7 @@ run_schedule_round() {
     bad "the schedule never fired within 20 s (demo.ticks=$(ticks))"
   fi
 
-  call delete_registration "$(jq -nc --arg id "$SCHED_ID" '{id:$id}')"
+  call delete_registration "$(jq -nc --arg id "$SCHED_ID" '{id:$id,kind:"schedule"}')"
   tool_ok && ok "delete_registration removes the schedule" || bad "delete_registration failed: $BODY"
   call list_registrations '{}'
   if tool_ok && printf '%s' "$BODY" | jq -e --arg id "$SCHED_ID" '[.result.structuredContent.schedules[]?.id] | index($id) == null' >/dev/null 2>&1; then
@@ -113,13 +113,13 @@ run_schedule_round() {
     || bad "the schedule kept firing after delete: $BEFORE -> $AFTER"
 
   # a second delete is the host's 404 as a tool error, never a crash
-  call delete_registration "$(jq -nc --arg id "$SCHED_ID" '{id:$id}')"
+  call delete_registration "$(jq -nc --arg id "$SCHED_ID" '{id:$id,kind:"schedule"}')"
   printf '%s' "$BODY" | jq -e '.result.isError == true and .result.structuredContent.status == 404' >/dev/null 2>&1 \
     && ok "deleting it again is the host's 404 as a tool error" || bad "second delete should be a 404 tool error: $BODY"
 
   # unsafe ids never reach the host
   for id in '../v1/schedules' 'sch-1/../../x' 'sch-1?all=1' '' '..'; do
-    call delete_registration "$(jq -nc --arg id "$id" '{id:$id}')"
+    call delete_registration "$(jq -nc --arg id "$id" '{id:$id,kind:"schedule"}')"
     refused_call && ok "delete_registration refuses id '$id'" || bad "delete_registration accepted id '$id': $BODY"
   done
   call create_schedule '{"target":"demo:tick","intervalSeconds":0}'
@@ -164,8 +164,8 @@ run_subscription_round() {
     bad "the subscription never fired within 20 s"
   fi
 
-  call delete_registration "$(jq -nc --arg id "$SUB_ID" '{id:$id}')"
-  tool_ok && ok "delete_registration removes the subscription (collection chosen from the id)" || bad "delete failed: $BODY"
+  call delete_registration "$(jq -nc --arg id "$SUB_ID" '{id:$id,kind:"subscription"}')"
+  tool_ok && ok "delete_registration removes the subscription (collection named by kind)" || bad "delete failed: $BODY"
   [ "$(curl -gs "$BASE/v1/subscriptions" | jq '.subscriptions | length')" = "0" ] \
     && ok "the host lists no subscriptions afterwards" || bad "the subscription is still on the host"
 

@@ -18,6 +18,7 @@ mod guide;
 mod host;
 mod openapi;
 mod problem;
+mod registrations;
 mod resources;
 mod route;
 mod tools;

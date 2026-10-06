@@ -305,6 +305,23 @@ impl HostClient {
     /// verbs/shared state, entirely a host-side decision). Bridges the `delete_object`
     /// built-in tool (M7) — see `put_object`'s doc comment for how this differs from
     /// `delete_code`, which removes a VERB's code, not an object's data.
+    /// One request to a fixed host path (`/v1/schedules`, `/operations/<id>`, ...). The
+    /// caller builds `path` from validated segments only; a JSON `body` is sent as such.
+    async fn registry_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        ctx: &CallCtx<'_>,
+    ) -> anyhow::Result<Invocation> {
+        let url = format!("{}{path}", self.base_url);
+        let mut request = self.client.request(method, &url);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        self.execute(request, ctx).await
+    }
+
     async fn delete_object(&self, path: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
         crate::route::check_data_url(path)?;
         let url = format!("{}/v1/{path}", self.base_url);
@@ -754,6 +771,19 @@ impl HostCall<'_> {
 
     pub async fn delete_object(&self, path: &str) -> anyhow::Result<Invocation> {
         self.host.delete_object(path, &self.ctx()).await
+    }
+
+    /// A request to a registrations/operations path (M9 task 5, D27); see
+    /// `HostClient::registry_request`.
+    pub async fn registry_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> anyhow::Result<Invocation> {
+        self.host
+            .registry_request(method, path, body, &self.ctx())
+            .await
     }
 
     /// `PUT {base}/v1/<path>` with the RAW `bytes` and `Content-Type: content_type`

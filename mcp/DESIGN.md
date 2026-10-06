@@ -1627,3 +1627,36 @@ wire. This is a recorded narrowing like D24's.
 **Black box.** The reference host advertises `binary-values` unconditionally (ADR-0053), so the
 "not advertised" direction is unit-tested against a mock host only; `scripts/m9-blobs.sh` covers the
 rest against the real host.
+
+### D27 — registrations and operations: named collections, the registration token
+
+Five tools: `create_schedule {target, intervalSeconds}` (`POST /v1/schedules`),
+`create_subscription {topic, target, event?}` (`POST /v1/subscriptions`), `list_registrations`
+(`GET /v1/schedules` and/or `/v1/subscriptions`, returning `{schedules?, subscriptions?}`),
+`delete_registration {id, kind}` (`DELETE /v1/{schedules|subscriptions}/<id>`) and
+`get_operation {id}` (`GET /operations/<id>`). The three writes need
+`VERBSMITH_ALLOW_REGISTRATIONS` (an `invalid_params` at call time without it); the two reads need
+only the host feature. Bodies live in `registrations.rs`; `host.rs`'s `registry_request` is the one
+transport call, and every path is a fixed prefix plus a checked piece, so a refusal sends nothing
+(at most the discovery fetch).
+
+**Gates are the host's registration tokens, not the SSE token.** `create_schedule` needs
+`schedules`; `create_subscription` needs `verb-subscriptions`. `event-subscriptions` is the SSE
+stream token and does not stand in for it (a host can serve the stream and refuse registrations).
+`delete_registration` and `list_registrations` need either token; `list_registrations` asks for
+exactly the kinds advertised and leaves the other key out; `get_operation` needs
+`async-operations`. The feature gate is re-checked at call time against a fresh discovery.
+
+**`delete_registration` takes `kind`, and refuses a call without it.** The collection is chosen by
+`kind` (`"schedule"` or `"subscription"`), never inferred from the id. The spec documents no id
+format for either registration, so reading the host's current `sch-`/`sub-` spelling would rely on
+a host quirk. The schema lists only `id` as required (the field is `kind`-optional in shape) but the
+description says required and the call is `invalid_params` naming `kind` without it; the 404 for a
+wrong collection is the host's own tool error. The token that gates the call follows `kind`.
+
+**Checks.** `target` is a plain action route (`<object>:<verb>`, no facet, no climb, no query)
+through the same checker `invoke_verb` uses; `topic` is a plain object path through `data_path`
+(`@host/checkpoint` is allowed); `intervalSeconds` is a positive whole number (the host enforces its
+own floor); `event` is omitted when absent and refused when present but empty or not a string. An
+`id` is one segment of letters, digits and `-_.~`. A host 4xx/5xx is a tool error carrying the
+problem (`status` included), never a protocol error.

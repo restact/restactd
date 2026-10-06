@@ -280,7 +280,10 @@ fn check_content_type(content_type: &str) -> Result<(), String> {
     if ok && (essence == "application/json" || essence == "text/json" || essence.ends_with("+json"))
     {
         return Err(format!(
-            "'content_type' ({content_type:?}) is a JSON type: the host would merge the body              into the object's properties instead of storing a blob. Use put_object for              properties, or a non-JSON type such as application/octet-stream to store the              bytes; nothing was sent"
+            "'content_type' ({content_type:?}) is a JSON type: the host would merge the body \
+             into the object's properties instead of storing a blob. Use put_object for \
+             properties, or a non-JSON type such as application/octet-stream to store the \
+             bytes; nothing was sent"
         ));
     }
     if ok {

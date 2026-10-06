@@ -196,23 +196,32 @@ pub(crate) fn tools_for(
             multi_host,
             host_names,
         ),
-        read_tool(
-            LIST_REGISTRATIONS,
-            "Lists the host's schedules and event subscriptions. Declared; its body arrives with the registrations task.",
-            props(&[]),
-            &[],
-            multi_host,
-            host_names,
-        ),
-        read_tool(
-            GET_OPERATION,
-            "Reads an async operation's status. Declared; its body arrives with the registrations task.",
-            props(&[("id", string("The operation id."))]),
-            &["id"],
-            multi_host,
-            host_names,
-        ),
     ];
+
+    if any_host("schedules") || any_host("verb-subscriptions") {
+        out.push(
+            read_tool(
+                LIST_REGISTRATIONS,
+                "Lists the host's schedules and event subscriptions (GET /v1/schedules, GET /v1/subscriptions), one list per kind the host advertises: `{schedules?, subscriptions?}`. Each entry carries its id, which delete_registration takes with its kind.",
+                props(&[]),
+                &[],
+                multi_host,
+                host_names,
+            ),
+        );
+    }
+    if any_host("async-operations") {
+        out.push(
+            read_tool(
+                GET_OPERATION,
+                "Reads an async operation's status (GET /operations/<id>), e.g. one started with a Prefer: respond-async invocation: `{done, result | error, ...}`. Needs the host's `async-operations` feature.",
+                props(&[("id", string("The operation id."))]),
+                &["id"],
+                multi_host,
+                host_names,
+            ),
+        );
+    }
 
     if gates.allow_deploy {
         out.push(write_tool(
@@ -294,28 +303,44 @@ pub(crate) fn tools_for(
         if any_host("schedules") {
             out.push(write_tool(
                 CREATE_SCHEDULE,
-                "Creates a schedule. Declared; its body arrives with the registrations task.",
-                props(&[]),
-                &[],
+                "Creates a schedule (POST /v1/schedules): the host invokes the `target` action route every `intervalSeconds` seconds (the host enforces its own minimum). Returns the schedule with its id.",
+                props(&[
+                    ("target", string("The action route to run, like \"npc:tick\" (<object>:<verb>).")),
+                    (
+                        "intervalSeconds",
+                        json!({"type": "integer", "minimum": 1, "description": "Seconds between runs."}),
+                    ),
+                ]),
+                &["target", "intervalSeconds"],
                 multi_host,
                 host_names,
             ));
         }
-        if any_host("event-subscriptions") {
+        if any_host("verb-subscriptions") {
             out.push(write_tool(
                 CREATE_SUBSCRIPTION,
-                "Creates an event subscription. Declared; its body arrives with the registrations task.",
-                props(&[]),
-                &[],
+                "Creates a subscription (POST /v1/subscriptions): when `topic` changes the host invokes the `target` action route. Returns the subscription with its id.",
+                props(&[
+                    ("topic", string("An object path, or a reserved host topic like \"@host/checkpoint\".")),
+                    ("target", string("The action route to run, like \"npc:react\" (<object>:<verb>).")),
+                    ("event", string("Only this event name; omit it for every event.")),
+                ]),
+                &["topic", "target"],
                 multi_host,
                 host_names,
             ));
         }
-        if any_host("schedules") || any_host("event-subscriptions") {
+        if any_host("schedules") || any_host("verb-subscriptions") {
             out.push(write_tool(
                 DELETE_REGISTRATION,
-                "Deletes a schedule or subscription. Declared; its body arrives with the registrations task.",
-                props(&[("id", string("The registration id."))]),
+                "Deletes a schedule or a subscription (DELETE /v1/schedules/<id> or /v1/subscriptions/<id>). `kind` is REQUIRED (\"schedule\" or \"subscription\"): the collection is never guessed from the id. list_registrations shows which collection holds each id.",
+                props(&[
+                    ("id", string("The registration id.")),
+                    (
+                        "kind",
+                        json!({"type": "string", "enum": ["schedule", "subscription"], "description": "Which collection the id is in (required; a call without it is refused)."}),
+                    ),
+                ]),
                 &["id"],
                 multi_host,
                 host_names,
@@ -330,7 +355,7 @@ pub(crate) fn tools_for(
                 props(&[
                     ("path", string("The object's path.")),
                     ("file", string("A file path under VERBSMITH_FILE_ROOT.")),
-                    ("content_type", string("The media type to store.")),
+                    ("content_type", string("The media type to store, like image/png. A JSON type (application/json, text/json, +json) is refused: the host would merge it into the properties; use put_object.")),
                 ]),
                 &["path", "file", "content_type"],
                 multi_host,
