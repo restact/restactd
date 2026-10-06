@@ -1146,7 +1146,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 let js = br#"function invoke(i){ obj.set("fired", "yes"); return "ok"; }"#;
                 let h = [("content-type", "text/javascript")];
                 status(
-                    &c.send("POST", "/v1/modules?verb=confsub:onev&kind=action&lang=text/javascript&exec=public", &h, Some(js))?,
+                    &c.send("POST", "/v1/modules?verb=confsub:onev&kind=action&lang=text/javascript", &h, Some(js))?,
                     201,
                 )?;
                 let hj = [("content-type", "application/json")];
