@@ -289,6 +289,13 @@ pub trait Executor: Send + Sync {
     /// exactly like `object_get_blob` above.
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool;
 
+    /// ADR-0108 D7: the `readers:<path>` resolver — may exactly `principal` read
+    /// `object_path` right now? Live, fail closed on any store error (with a
+    /// `warn`), and confined by the principal's path-scoped sub-token if it has
+    /// one. Not the same as [`object_directly_readable`](Self::object_directly_readable):
+    /// that one is a disclosure filter whose anchor walk skips store errors.
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool;
+
     /// ADR-0083 half 2's `onDelete` read-gate pin (M16 acceptance amendment): would
     /// `principal` have been able to read `object_path` DIRECTLY, evaluated against
     /// `attrs` — a PRE-DELETE snapshot of the object's own attrs — rather than the
@@ -439,13 +446,13 @@ pub trait Executor: Send + Sync {
 }
 
 /// ADR-0108 D7: the `readers:<path>` resolver over any [`Executor`]. Delegates
-/// to [`Executor::object_directly_readable`], which reads the live store on
+/// to [`Executor::readers_can_read`], which reads the live store on
 /// every call (no cache) and answers `false` for an absent object or a store
 /// error, for exactly the principal passed.
 pub struct ExecutorReaders<'a>(pub &'a dyn Executor);
 
 impl crate::policy::ReadersResolver for ExecutorReaders<'_> {
     fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
-        self.0.object_directly_readable(path, principal)
+        self.0.readers_can_read(path, principal)
     }
 }

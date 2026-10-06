@@ -172,6 +172,8 @@ shared or unshared. `readers:<path>` names the audience instead of copying it:
   host cannot complete the evaluation (for example, its store is unavailable), the matcher is a
   non-match and the host writes a `warn` log line naming only the subject's own path (no caller
   identity); other matchers in the list are still evaluated, so the denial is never a widening.
+  This covers every store read the decision makes, including each record on the governing-anchor
+  walk: an unreadable anchor never falls through to the default `read=[public]`.
 - **Registration firing.** A registration (a schedule or subscription) fires with its registrant's
   subject-only attenuated authority (ADR-0110), so the matcher is evaluated for that principal: a
   read that only a role, group, scope or claim grants does not carry to the firing, and the

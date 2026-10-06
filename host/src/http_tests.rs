@@ -15100,6 +15100,80 @@ async fn readers_verb_policy_survives_a_restart_and_stays_live() {
     assert_eq!(list(&pol, "execute"), ["readers:rds/ws"], "{pol}");
 }
 
+/// B-1: a store error while resolving the governing ANCHOR is a non-match, never a
+/// fall-through to the default `read=[public]`. FsStore, inheritance on, only the
+/// anchor's state file corrupted.
+#[tokio::test]
+async fn readers_fails_closed_when_the_governing_anchor_record_is_unreadable() {
+    let demo = require_demo_adr0108!();
+    let data = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_policy_inheritance(true);
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").policy_inheritance = true;
+    let (alice, bob) = alice_bob();
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/rdf",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_json_as(&st, "/v1/rdf/p1", &alice, br#"{"body":"hi"}"#).await, StatusCode::NO_CONTENT);
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdf:run",
+        "rdf:run",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["readers:rdf/p1"],"write":["owner","readers:rdf/p1"]}),
+    )
+    .await;
+    // Healthy: the anchor (owner-only read) refuses bob and the anonymous caller.
+    assert_eq!(rd_invoke(&st, "rdf:run", &bob).await, StatusCode::FORBIDDEN);
+    assert_eq!(post(&st, "/v1/rdf:run", b"echo hi").await.0, StatusCode::UNAUTHORIZED);
+    // Corrupt ONLY the anchor's state file.
+    let anchor_file = data
+        .path()
+        .join("state")
+        .join(format!("{}.json", crate::store::sha256_hex(b"rdf")));
+    assert!(anchor_file.exists());
+    std::fs::write(&anchor_file, b"{ not json").unwrap();
+    assert_eq!(rd_invoke(&st, "rdf:run", &bob).await, StatusCode::FORBIDDEN, "bob must stay refused");
+    assert_eq!(
+        post(&st, "/v1/rdf:run", b"echo hi").await.0,
+        StatusCode::UNAUTHORIZED,
+        "anonymous must stay refused"
+    );
+    let (s, b) = upload_as(&st, "verb=rdf:run", &bob, &demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob must not replace the verb's code: {b}");
+}
+
+/// I-1: the resolver applies a path-scoped sub-token's confinement: an
+/// out-of-scope principal is refused even where its subject could read.
+#[tokio::test]
+async fn readers_resolver_applies_sub_token_confinement() {
+    use crate::auth::{Principal, SubScope};
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    rd_put_object(&st, "rdz/ws", &alice, &["public"]).await;
+    let scoped = |prefix: &str| Principal {
+        subject: Some("bob".to_string()),
+        sub_scope: Some(SubScope { prefix: prefix.to_string(), read_only: true }),
+        ..Principal::default()
+    };
+    let r = crate::executors::ExecutorReaders(st.exec.as_ref());
+    use crate::policy::ReadersResolver;
+    assert!(r.principal_can_read("rdz/ws", &Principal { subject: Some("bob".into()), ..Principal::default() }));
+    assert!(r.principal_can_read("rdz/ws", &scoped("rdz")), "in scope");
+    assert!(!r.principal_can_read("rdz/ws", &scoped("elsewhere")), "out of scope");
+    assert!(!r.principal_can_read("rdz/ws", &scoped("rd")), "byte prefix is not a segment prefix");
+}
+
 /// D7 compose: runs-as-caller means the callee's `readers:` gate is evaluated
 /// at the inner hop for the ORIGINAL caller, live.
 #[tokio::test]
@@ -15199,7 +15273,7 @@ async fn readers_in_write_policy_gates_verb_replacement_live() {
         async move { upload_as(&st, "verb=rdw:v", &who, &demo).await.0 }
     };
     assert_eq!(replace(&carol).await, StatusCode::FORBIDDEN, "non-member");
-    assert_ne!(replace(&bob).await, StatusCode::FORBIDDEN, "member passes the write gate");
+    assert_eq!(replace(&bob).await, StatusCode::CREATED, "member passes the write gate");
     rd_put_object(&st, "rdw/ws", &alice, &["owner"]).await;
     assert_eq!(replace(&bob).await, StatusCode::FORBIDDEN, "revoked, live");
 }

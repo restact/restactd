@@ -60,15 +60,44 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Production lines of a file: drop everything from a column-0 `#[cfg(test)]`
-/// onward, and every pure comment line (a comment mentioning `allows(` is not a site).
+/// Production lines of a file: drop every `#[cfg(test)]` item (a `mod tests { .. }`
+/// block, a `mod x;` declaration, or a single test-only fn/impl/struct), by brace
+/// counting, and KEEP everything after it. (An earlier version truncated at the
+/// first `#[cfg(test)]`, which hid the ~3,800 production lines after `lib.rs`'s
+/// `mod http_tests;` and the code after `policy.rs`'s test-only resolver.)
 fn production_lines(text: &str) -> Vec<String> {
     let mut v = Vec::new();
-    for l in text.lines() {
-        if l == "#[cfg(test)]" {
-            break;
+    let mut lines = text.lines();
+    while let Some(l) = lines.next() {
+        if l.trim() != "#[cfg(test)]" {
+            v.push(l.to_string());
+            continue;
         }
-        v.push(l.to_string());
+        // Skip further attributes, then the item itself.
+        let mut depth: i64 = 0;
+        let mut started = false;
+        for item in lines.by_ref() {
+            let t = item.trim_start();
+            if !started && (t.starts_with("#[") || t.starts_with("///") || t.starts_with("//")) {
+                continue;
+            }
+            for c in item.chars() {
+                match c {
+                    '{' => {
+                        depth += 1;
+                        started = true;
+                    }
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if started && depth <= 0 {
+                break;
+            }
+            if !started && item.trim_end().ends_with(';') {
+                break;
+            }
+        }
     }
     v
 }
@@ -220,4 +249,12 @@ fn scanner_flags_an_unwired_site_and_accepts_a_wired_one() {
 
     assert!(!is_site("    // policy.allows(Action::Read, p) is documented here"));
     assert!(!is_site("let n = x.allows_write(principal);"), "object-policy family is not a verb site");
+}
+
+#[test]
+fn production_lines_skips_only_test_items_and_keeps_what_follows() {
+    let src = "fn a() {}\n#[cfg(test)]\nmod http_tests;\nfn b() { policy.allows(x) }\n\
+               #[cfg(test)]\nmod tests {\n    fn t() {}\n}\nfn c() {}\n";
+    let got = production_lines(src);
+    assert_eq!(got, vec!["fn a() {}", "fn b() { policy.allows(x) }", "fn c() {}"]);
 }

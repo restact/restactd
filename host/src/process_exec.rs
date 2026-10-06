@@ -766,6 +766,9 @@ impl Executor for ProcessExecutor {
         // execution — safe to answer in-process, exactly like `object_get_blob`.
         self.inner.object_directly_readable(object_path, principal)
     }
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
+        self.inner.readers_can_read(object_path, principal)
+    }
     fn object_readable_from_snapshot(
         &self,
         object_path: &str,
