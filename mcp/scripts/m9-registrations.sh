@@ -140,6 +140,9 @@ run_subscription_round() {
   is_2xx && ok "seed demo:react (action that sets demo.reacted)" || bad "seed demo:react ($RC): $BODY"
   mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_ALLOW_REGISTRATIONS=true
 
+  # ADR-0110: a subscription's topic must already exist and be readable, so create it first
+  call put_object '{"path":"rooms/lobby","value":{"title":"Lobby"}}'
+  tool_ok && ok "put_object creates rooms/lobby before subscribing" || bad "put_object (create) failed: $BODY"
   call create_subscription '{"topic":"rooms/lobby","target":"demo:react"}'
   SUB_ID=$(printf '%s' "$BODY" | jq -r '.result.structuredContent.id // empty')
   if tool_ok && [ -n "$SUB_ID" ]; then
@@ -156,8 +159,8 @@ run_subscription_round() {
   reacted && bad "demo.reacted was already set before any write" || ok "control: demo.reacted is unset before the write"
 
   # the data-plane write, through the bridge's own tool
-  call put_object '{"path":"rooms/lobby","value":{"title":"Lobby"}}'
-  tool_ok && ok "put_object writes rooms/lobby" || bad "put_object failed: $BODY"
+  call put_object '{"path":"rooms/lobby","value":{"title":"Lobby, renamed"}}'
+  tool_ok && ok "put_object updates rooms/lobby" || bad "put_object failed: $BODY"
   if wait_until 20 reacted; then
     ok "the write fired the subscription: demo.reacted is set"
   else

@@ -88,6 +88,7 @@
         "runs-as-owner",
         "schedules",
         "verb-subscriptions",
+        "verb-subscriptions-read-gate",
         "query-input",
         "source-languages",
         "admin-reset",

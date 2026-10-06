@@ -377,6 +377,35 @@ async fn create_registration(
             }
         };
         let event = v.get("event").and_then(|e| e.as_str()).map(String::from);
+        // ADR-0110 D2: the topic must exist and be readable. Host topics
+        // (`@host/…`) have no backing object; the anonymous refusal above is
+        // their registration-side gate.
+        if !is_host_topic(&topic) {
+            // Stage 1, against the REQUESTER: the answer SSE subscribe and `GET`
+            // already give, identical for absent and unreadable (no new oracle).
+            if !state.exec.object_directly_readable(&topic, &principal) {
+                return problem(
+                    StatusCode::NOT_FOUND,
+                    "not-found",
+                    format!("no readable topic at '{topic}'"),
+                    noun,
+                );
+            }
+            // Stage 2, against the attenuated REGISTRANT (subject only): the
+            // authority every delivery will be checked with. Runs only for a
+            // requester who passed stage 1, so it discloses nothing.
+            if !state.exec.object_directly_readable(&topic, &registrant) {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!(
+                        "the registrant's subject-only authority cannot read '{topic}'; every delivery \
+                         is checked against that authority, so this subscription would never deliver"
+                    ),
+                    noun,
+                );
+            }
+        }
         (None, Some(topic), event)
     };
 
@@ -730,6 +759,56 @@ pub(crate) async fn fire_due_schedules(state: &Arc<AppState>, now: u64) -> usize
     fired
 }
 
+/// ADR-0110 D3: the ONE read gate for an event delivered to a principal, shared
+/// by `deliver_event` (the verb-subscription gate) and the subtree SSE branch so
+/// the two cannot drift. `Ok(())` admits. `Err(reason)` is the closed skip-reason
+/// set `not-readable` | `no-pre-delete-snapshot`. Object topics only — host
+/// topics (`@host/…`) have no backing object and are decided by the caller.
+///
+/// An `onDelete` is gated against the host's PRE-DELETE snapshot (the object is
+/// already gone), failing closed when none is carried (a guest-published
+/// `onDelete`, or a PostgreSQL-transported one) and when the snapshot is empty.
+pub(crate) fn event_read_gate(
+    exec: &dyn crate::executors::Executor,
+    ev: &crate::events::Event,
+    principal: &crate::auth::Principal,
+) -> Result<(), &'static str> {
+    if ev.name == "onDelete" {
+        return match ev.delete_pre_attrs.as_deref() {
+            None => Err("no-pre-delete-snapshot"),
+            Some(attrs) if attrs.is_empty() => Err("not-readable"),
+            Some(attrs) => {
+                if exec.object_readable_from_snapshot(&ev.topic, attrs, principal) {
+                    Ok(())
+                } else {
+                    Err("not-readable")
+                }
+            }
+        };
+    }
+    if exec.object_directly_readable(&ev.topic, principal) {
+        Ok(())
+    } else {
+        Err("not-readable")
+    }
+}
+
+/// `Some(reason)` when the registrant may not receive `ev` (ADR-0110 D3 table).
+fn delivery_gate_refusal(
+    state: &Arc<AppState>,
+    rec: &RegistrationRecord,
+    ev: &crate::events::Event,
+) -> Option<&'static str> {
+    let registrant = registrant_principal(&rec.owner);
+    if is_host_topic(&ev.topic) {
+        if state.auth_configured() && registrant.is_anonymous() {
+            return Some("not-readable");
+        }
+        return None;
+    }
+    event_read_gate(&*state.exec, ev, &registrant).err()
+}
+
 /// Deliver one published event to its matching subscriptions: exact topic match
 /// (+ the optional event-name filter), bounded per subscription by the min-gap
 /// rate limit — the publish→fire→publish loop bound (a self-triggering
@@ -751,7 +830,27 @@ pub(crate) async fn deliver_event(state: &Arc<AppState>, ev: &crate::events::Eve
     let mut fired = 0;
     let gap = std::time::Duration::from_millis(state.regs.sub_min_gap_ms);
     for rec in matches {
-        // The node-local min-gap gate runs FIRST, before the cross-node claim
+        // ADR-0110 D3: the read gate runs FIRST of all — before the min gap, the
+        // cross-node claim, the quota and the payload — against the registrant
+        // (attenuated, subject-only) and current store state. A refusal is a
+        // final skip: no invocation, no quota, no min-gap trace, no retry.
+        if let Some(reason) = delivery_gate_refusal(state, &rec, ev) {
+            // The skip takes the same per-event claim a delivery takes, so a
+            // PostgreSQL restart drain never re-evaluates (and so never delivers
+            // later) a pair already decided. Only the claim winner logs.
+            if state.coordinator.claim_subscription_fire(&rec.id, ev.seq) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                    "[subscription {}] delivery skipped by the read gate: registrant '{}', reason={}, seq={}",
+                    rec.id,
+                    crate::egress::escape_field(&rec.owner),
+                    reason,
+                    ev.seq
+                );
+            }
+            continue;
+        }
+        // The node-local min-gap gate runs next, before the cross-node claim
         // (ADR-0050): a node inside its own min-gap window must NOT consume the
         // (subscription, event) claim — otherwise it would win the claim, then drop
         // the firing, and every peer (which already lost the `ON CONFLICT` claim)

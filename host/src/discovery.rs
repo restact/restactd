@@ -190,6 +190,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         // SSE `event-subscriptions` token above; killed by the same switch (no
         // publishes → nothing to deliver).
         features.push("verb-subscriptions");
+        // ADR-0110: verb subscriptions are read-gated at registration and at
+        // every delivery. REQUIRED alongside `verb-subscriptions`, no opt-out.
+        features.push("verb-subscriptions-read-gate");
         // Targeted live-view invalidation (ADR-0083), both halves: the
         // `Restact-Read-Set`(`-Coarse`) response headers on ui+json invocations
         // (half 1) and `?scope=subtree` SSE delivery with the `object`-field

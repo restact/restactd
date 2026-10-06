@@ -1531,7 +1531,9 @@ reusing existing constructs:
   on the data plane and not on accessor-mediated or capability-mediated writes.
 * **Subscriptions** bind a topic to a target verb. A subscription is an ordinary resource, created
   and removed with the standard methods; a server that supports eventing invokes the target verb
-  when a matching event is published.
+  when a matching event is published. A subscription is **read-gated** like an SSE stream
+  ({{event-sse}}), against the registering principal, both when it is created and at every delivery
+  ({{verb-subscriptions}}).
 * **Schedules** bind a time or recurrence to a target verb in the same way, providing timer and
   heartbeat behavior.
 
@@ -1570,10 +1572,12 @@ that could be misconfigured. The reference host reserves paths whose first segme
 Because a reserved host topic has no backing object, the read gate of {{event-sse}} — the same
 authorization as reading the object — has nothing to evaluate. A server MUST NOT treat that as
 open: it MUST require an authenticated principal to subscribe to a reserved host topic, on any
-deployment where authentication is configured at all. Verb subscriptions ({{events}}) MAY bind a
-target verb to a reserved host topic and fire under registrant authority exactly as for any other
-topic. Both are read-side carve-ins only; neither creates a way to publish into the namespace. A
-server that reserves such a namespace MUST document the reserved form and the topics it publishes.
+deployment where authentication is configured at all. Verb subscriptions ({{verb-subscriptions}})
+MAY bind a target verb to a reserved host topic and fire under registrant authority exactly as for
+any other topic; the same rule is their read gate, applied to the registering principal at
+registration and again at every delivery. Both are read-side carve-ins only; neither creates a way
+to publish into the namespace. A server that reserves such a namespace MUST document the reserved
+form and the topics it publishes.
 
 A server that advertises the **`targeted-invalidation`** feature ({{discovery}}) MUST auto-publish
 the lifecycle event on every committed object mutation — a data-plane `PUT`/`DELETE` AND a verb's
@@ -1680,9 +1684,79 @@ governing context, precisely as a `GET` issued an instant earlier would have bee
 refusing outright merely because the object no longer exists — the event describes a past state, and
 the gate must describe the authority over that past state, not the object's absence.
 
-The wire representations of **subscription and schedule** resources (binding a topic or a time to a
-target verb) remain reserved for a future profile; a server that advertises them MUST document their
-schemas.
+## Verb subscriptions (OPTIONAL, feature `verb-subscriptions`) {#verb-subscriptions}
+
+A **verb subscription** binds a topic to a target verb ({{events}}): when an event is published on
+the topic, the server invokes the target as a server-initiated invocation under the authority of the
+principal that registered the subscription (the **registrant**), attenuated as {{events}} requires
+and billed to that principal. A server that supports verb subscriptions advertises the
+`verb-subscriptions` feature token ({{discovery}}). Delivering an event to a verb discloses it exactly
+as delivering it to a client does, so a verb subscription is read-gated by the same authorization as
+an SSE stream ({{event-sse}}), evaluated at two points.
+
+**The registrant is the principal checked.** The read gate is evaluated against the registrant's
+authority as it is attenuated for server-initiated execution (when that attenuation keeps only the
+subject, a grant the registrant holds only through a role, group, scope, or claim does not admit
+it). It is NOT evaluated against the execution identity the target verb runs under: a target that
+runs as its owner ({{exec-identity}}) does not widen what the registrant may subscribe to, and the
+server MUST NOT admit a registration or a delivery because the target's owner could read the topic.
+The registrant chooses where the topic's events go, so the registrant's authority is what bounds
+them; a target's execution identity can also change after registration (a redeploy, or a more
+specific definition that later shadows a wildcard one, {{resolution}}).
+
+**Attenuation never escapes a `deny` rule.** On a server that accepts `deny` rules ({{authz}}),
+removing the registrant's roles, groups, scopes, or claims could otherwise widen what it may read: a
+`deny` rule keyed on a matcher the attenuated registrant no longer carries would stop matching. Such a
+server MUST treat every `deny` rule whose matcher depends on a role, group, scope, or claim as
+**matching** the attenuated registrant, both at registration and at every delivery, so that
+attenuation only narrows and never widens ({{path-scoped-tokens}}). A server that implements only the
+deny-free simple profile is unaffected.
+
+**At registration.** A server MUST refuse to create a subscription whose topic object the requesting
+principal is not authorized to read ({{authz}}), and MUST give an absent topic and an unreadable
+topic the same refusal: `404` `not-found`, the refusal an SSE subscribe to the topic gives the same
+principal. A subscription to a topic that does not exist yet is therefore refused; the topic object
+is created first. When the requester is authorized to read the topic but the attenuated registrant
+authority is not, the server MUST refuse the registration, and SHOULD do so with `403` `forbidden`,
+since that refusal discloses nothing the requester could not already learn by reading the topic. A reserved host topic
+({{event-publish}}) has no backing object; it is subscribable only by an authenticated principal on
+a deployment where authentication is configured, as for SSE.
+
+**At every delivery.** Before it invokes the target for an event, a server MUST evaluate the read
+gate again, against the registrant and the authorization in force when the delivery is made — not
+the authorization in force when the subscription was registered. A policy change, the revocation or
+granting of a read, a change to the topic's governing context ({{object-policy-inheritance}}), and
+the topic's deletion therefore take effect at the next delivery, in both directions. For a deletion
+event on the topic, the gate is evaluated against the authorization the topic had immediately before
+its removal, exactly as for a subtree deletion over SSE ({{event-sse}}); if the server cannot
+establish that authorization, it MUST NOT deliver. A subscription binds a path, not an object
+identity: events for an object later re-created at the same path are gated by that object's own
+authorization.
+
+**A refused delivery is skipped.** It is not delivered, not retried, and not deferred. The target is
+not invoked, no quota or cost is charged to the registrant, and the skip MUST NOT consume any
+per-subscription rate allowance the server applies (such as a minimum interval between deliveries),
+so that it never suppresses a permitted delivery of a later event. A skip is final: a server MUST
+NOT deliver a skipped (subscription, event) pair later — including through a replay, a catch-up, or
+a restart's drain of retained events — even if the registrant has since become authorized to read
+the topic. A server that deduplicates deliveries across nodes can meet this by recording a skipped
+pair exactly as it records a delivered one. A skip MUST NOT be observable to the registrant
+through the subscription resource or any other surface (a skip count or timestamp would itself
+disclose that the unreadable topic changed). A server SHOULD record each skip in an operator-facing
+log identifying the subscription and the registrant; any such record MUST NOT carry the event's
+payload, its name, or the principal that caused it.
+
+A subscription registered before a server enforced this gate remains registered and is subject to
+the delivery gate from then on; a server is not required to delete or re-validate it.
+
+A server that advertises `verb-subscriptions` MUST implement both gates and MUST also advertise the
+**`verb-subscriptions-read-gate`** feature token. A client that sees `verb-subscriptions` without
+`verb-subscriptions-read-gate` is talking to a server that predates this rule and MUST NOT assume
+that subscriptions are read-gated.
+
+The wire representations of subscription and schedule resources (the request and response bodies
+binding a topic or a time to a target verb) are server-defined; a server that advertises
+`verb-subscriptions` or `schedules` MUST document their schemas.
 
 # Errors {#errors}
 
@@ -1801,6 +1875,13 @@ part of the trusted computing base and adopt defense in depth.
 * **Cross-principal interaction.** When a verb runs in response to another principal's action, the
   platform MUST NOT expose that principal's credentials or private data to the verb beyond what its
   policy and the verb's declared capabilities permit.
+* **Disclosure through subscriptions.** An event carries metadata (that an object exists, when it
+  changed, and who changed it) and may carry content a verb published. A verb subscription is a
+  standing delivery channel with no lifetime bound, so a server MUST read-gate it against its
+  registrant at registration and at every delivery ({{verb-subscriptions}}); a gate at registration
+  alone would let a revoked reader keep receiving a topic's events indefinitely, and a gate keyed to
+  the target verb's execution identity would let any principal route a topic into a runs-as-owner
+  verb whose owner can read it.
 * **Memory-unsafe source languages.** Compiling C/C++ to WebAssembly does not confer memory safety
   within the verb's own linear memory; servers handling security-sensitive verbs SHOULD prefer
   memory-safe languages or additional analysis.

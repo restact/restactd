@@ -480,6 +480,19 @@ owner-filtered (feature token `operations-listing`).
 | `GET /` and the site pages | The static website + in-browser playground — opt-in, `RESTACT_BUILTIN_SITE=1` ([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)); off by default. |
 | In-repo docs | The host serves curated documentation directories (`spec/`, `openapi/`, `examples/`, `conformance/`, `wit/`, `docs/`) read-only, restricted to documentation file types — the same opt-in switch as the site above (ADR-0106); off by default. |
 
+### Verb subscriptions are read-gated (`verb-subscriptions-read-gate`)
+
+`POST /v1/subscriptions {"topic","target"}` requires `read` on the topic object at registration
+**and at every delivery** (ADR-0110). Registration on a topic the caller cannot read, or that does
+not exist, is `404 not-found` (the same refusal SSE gives; create the topic object first). A topic
+the caller can read but the subscription's subject-only registrant cannot (readable only through a
+role, group, scope or claim matcher) is `403 forbidden`. Each delivery is re-checked against the
+registrant's current read authority, before the min gap and the quota; a refused delivery is
+skipped, never retried, invisible to the registrant, and logged as one content-free `warn` line.
+An `onDelete` is checked against the pre-delete snapshot and skipped without one (on PostgreSQL
+every `onDelete` delivery is skipped for now). Advertised as `verb-subscriptions-read-gate`
+alongside `verb-subscriptions`; it cannot be turned off.
+
 ### Operator clean-reset (`POST /admin/reset`)
 
 Returns a running host to its **post-bootstrap state** — equivalent to stopping the process,

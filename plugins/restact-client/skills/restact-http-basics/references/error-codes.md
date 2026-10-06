@@ -11,8 +11,8 @@ exact cause (a JS/Python deploy `422` carries the engine's parse error and line)
 |---|---|---|---|
 | `400` | `invalid-policy`, `invalid-call-graph`, … | bad input: malformed route, unknown policy matcher, reserved `$`/`@` field, function declaring an action call, oversize `mem_mb` | fix the request; don't retry as-is |
 | `401` | — | unauthenticated. Once ANY auth is configured, anonymous callers may not MUTATE (deploy, `:verb` writes, data-plane PUT/PATCH/DELETE) | obtain/pass a bearer token (restact-auth-tokens skill) |
-| `403` | `forbidden`, `disallowed-import`, `forbidden-side-effect` | authenticated but denied: policy mismatch, not the owner, a wasm upload importing outside the allow-list, an undeclared compose edge, or a *function* attempting a write | check `:verb/policy` and ownership; declare `?calls=`; make it an action |
-| `404` | — | no such verb/object/operation — or a resource you may not see (operations are owner-scoped) | verify the route via `discover.sh`; check whose token you're using |
+| `403` | `forbidden`, `disallowed-import`, `forbidden-side-effect` | authenticated but denied: policy mismatch (or a subscription topic only a role/group matcher lets you read), not the owner, a wasm upload importing outside the allow-list, an undeclared compose edge, or a *function* attempting a write | check `:verb/policy` and ownership; declare `?calls=`; make it an action |
+| `404` | — | no such verb/object/operation — or a resource you may not see (operations are owner-scoped); `POST /v1/subscriptions` on a topic that is absent or unreadable | verify the route via `discover.sh`; check whose token you're using |
 | `405` | — | method/taxonomy mismatch: GET on an action, POST on a function, or POST/DELETE on a plain data object | switch method; functions=GET, actions=POST |
 | `408` | — | wall-clock limit hit mid-invocation | optimize the verb or raise `?wall_ms=` (server-clamped) |
 | `409` | — | idempotency-key conflict, or strict object-binding: deploying a verb on a missing/foreign object | new key; or create/own the object first (`PUT /v1/<obj>`) |

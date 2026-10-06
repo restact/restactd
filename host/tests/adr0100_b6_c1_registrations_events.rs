@@ -326,6 +326,65 @@ impl HostProc {
         status_of(req.send_string(src))
     }
 
+    /// `PUT` a JSON object body to a data-plane path; returns the status.
+    fn put_json(&self, path: &str, body: &str) -> u16 {
+        let url = format!("{}{path}", self.base);
+        status_of(
+            ureq::put(&url)
+                .set("Content-Type", "application/json")
+                .send_string(body),
+        )
+    }
+
+    fn deploy_js_as(&self, tok: &str, route: &str, kind: &str, src: &str) -> u16 {
+        let url = format!("{}/v1/modules", self.base);
+        let req = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {tok}"))
+            .set("Content-Type", "text/javascript")
+            .query("verb", route)
+            .query("kind", kind)
+            .query("lang", "text/javascript");
+        status_of(req.send_string(src))
+    }
+
+    fn put_json_as(&self, tok: &str, path: &str, body: &str) -> u16 {
+        let url = format!("{}{path}", self.base);
+        status_of(
+            ureq::put(&url)
+                .set("Authorization", &format!("Bearer {tok}"))
+                .set("Content-Type", "application/json")
+                .send_string(body),
+        )
+    }
+
+    fn post_route_as(&self, tok: &str, route: &str, body: &str) -> u16 {
+        let url = format!("{}/v1/{route}", self.base);
+        status_of(
+            ureq::post(&url)
+                .set("Authorization", &format!("Bearer {tok}"))
+                .send_string(body),
+        )
+    }
+
+    fn post_json_as(&self, tok: &str, path: &str, body: &str) -> (u16, Option<String>) {
+        let url = format!("{}{path}", self.base);
+        let r = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {tok}"))
+            .set("Content-Type", "application/json")
+            .send_string(body);
+        match r {
+            Ok(resp) => (
+                resp.status(),
+                resp.header("Location").and_then(|l| l.rsplit('/').next()).map(str::to_string),
+            ),
+            Err(ureq::Error::Status(code, resp)) => (
+                code,
+                resp.header("Location").and_then(|l| l.rsplit('/').next()).map(str::to_string),
+            ),
+            Err(e) => panic!("request failed to even get a status: {e}"),
+        }
+    }
+
     fn post_route(&self, route: &str, body: &str) -> u16 {
         let url = format!("{}/v1/{route}", self.base);
         status_of(ureq::post(&url).send_string(body))
@@ -504,6 +563,8 @@ fn b6c1_min_gap_drop_stderr_byte_identical() {
         ),
         201
     );
+    // ADR-0110: a subscription binds an EXISTING, readable topic object.
+    assert_eq!(host.put_json("/v1/b6c1/gaptopic", r#"{}"#), 204);
     let (status, id) = host.post_json(
         "/v1/subscriptions",
         r#"{"target":"b6c1g:tgt","topic":"b6c1/gaptopic","event":"ev1"}"#,
@@ -724,6 +785,8 @@ fn b6c1_json_format_min_gap_drop_is_a_warn_event_on_restact_registrations() {
         ),
         201
     );
+    // ADR-0110: a subscription binds an EXISTING, readable topic object.
+    assert_eq!(host.put_json("/v1/b6c1/gaptopicj", r#"{}"#), 204);
     let (status, id) = host.post_json(
         "/v1/subscriptions",
         r#"{"target":"b6c1gj:tgt","topic":"b6c1/gaptopicj","event":"ev1"}"#,
@@ -1155,6 +1218,15 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
         target: "TARGET_REGISTRATIONS",
         args: "rec.id, state.regs.sub_min_gap_ms",
     },
+    // ADR-0110 D3: the read gate's one content-free skip line. Never carries
+    // the event's data/name, the publisher, or the topic path.
+    site_pin::SitePin {
+        file: "src/registrations.rs",
+        fragment: "[subscription {}] delivery skipped by the read gate: registrant '{}', reason={}, seq={}",
+        level: "warn",
+        target: "TARGET_REGISTRATIONS",
+        args: "rec.id, crate::egress::escape_field(&rec.owner), reason, ev.seq",
+    },
     site_pin::SitePin {
         file: "src/registrations.rs",
         fragment: "subscription delivery lagged; {n} events skipped",
@@ -1173,11 +1245,185 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 
 #[test]
 fn b6c1_every_converted_site_has_pinned_level_target_and_args() {
-    assert_eq!(SITE_TABLE.len(), 8, "the brief names 8 sites for cluster 1");
+    assert_eq!(SITE_TABLE.len(), 9, "the brief names 8 sites for cluster 1, plus ADR-0110's read-gate skip");
     let failures = site_pin::check_sites(SITE_TABLE);
     assert!(
         failures.is_empty(),
         "ADR-0100 B.6 rule 9 (review-B6-c1.md I-1): every converted site's level, target and \
          args must match — mismatches:\n{failures:#?}"
     );
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0110 D3: the read-gate skip line.
+// ═════════════════════════════════════════════════════════════════════════
+
+/// Drive one read-gate skip on a real host and return `(subscription id, stderr)`.
+/// Anonymous host: the owner is `"anonymous"` and the `owner` matcher admits
+/// the anonymous principal, so the topic is readable until its policy is
+/// rewritten to a matcher nobody holds.
+fn drive_read_gate_skip(host: &HostProc) -> (String, String) {
+    assert_eq!(
+        host.deploy_js("b6c1r:tgt", "action", r#"function invoke(i){ return "ok"; }"#),
+        201
+    );
+    assert_eq!(
+        host.deploy_js(
+            "b6c1r:pub",
+            "action",
+            r#"function invoke(i){ publish("b6c1r/topic","rgev","{\"m\":\"B6C1R-CONTENT-MARKER\"}"); return "ok"; }"#
+        ),
+        201
+    );
+    assert_eq!(host.put_json("/v1/b6c1r/topic", r#"{"x":"1"}"#), 204);
+    let (status, id) = host.post_json(
+        "/v1/subscriptions",
+        r#"{"topic":"b6c1r/topic","target":"b6c1r:tgt","event":"rgev"}"#,
+    );
+    assert_eq!(status, 201);
+    let id = id.expect("Location header must carry the subscription id");
+    // Revoke: the anonymous owner can still write; nobody can read.
+    assert_eq!(
+        host.put_json(
+            "/v1/b6c1r/topic",
+            r#"{"x":"2","$policy":{"read":["sub:nobody"]}}"#
+        ),
+        204
+    );
+    assert_eq!(host.post_route("b6c1r:pub", ""), 200);
+    let prefix = format!(
+        "[subscription {id}] delivery skipped by the read gate: registrant 'anonymous', reason=not-readable, seq="
+    );
+    let stderr = host.wait_for(Duration::from_secs(5), |t| t.contains(&prefix));
+    (id, stderr)
+}
+
+fn assert_content_free(line: &str) {
+    for leaked in ["B6C1R-CONTENT-MARKER", "rgev", "b6c1r/topic", "onChange"] {
+        assert!(!line.contains(leaked), "the skip line leaks {leaked:?}: {line}");
+    }
+}
+
+#[test]
+fn b6c1_read_gate_skip_is_one_content_free_warn_line() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(&runner, &[("RESTACT_SUB_MIN_GAP_MS", "1")]);
+    let (id, stderr) = drive_read_gate_skip(&host);
+    let prefix = format!(
+        "[subscription {id}] delivery skipped by the read gate: registrant 'anonymous', reason=not-readable, seq="
+    );
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("delivery skipped by the read gate"))
+        .collect();
+    assert_eq!(lines.len(), 1, "exactly one skip line; full stderr:\n{stderr}");
+    let line = lines[0];
+    let seq = line.strip_prefix(prefix.as_str()).unwrap_or_else(|| {
+        panic!("expected a line starting {prefix:?}; got {line:?}")
+    });
+    assert!(!seq.is_empty() && seq.chars().all(|c| c.is_ascii_digit()), "seq is digits: {line:?}");
+    assert_content_free(line);
+    assert!(
+        !stderr.contains(&format!("[subscription {id}] dropped a firing inside")),
+        "the skip came BEFORE the min-gap check; full stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn b6c1_json_format_read_gate_skip_is_warn_on_restact_registrations() {
+    let runner = require_js_runner!();
+    let host = HostProc::start(
+        &runner,
+        &[
+            ("RESTACT_SUB_MIN_GAP_MS", "1"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+    );
+    let (id, stderr) = drive_read_gate_skip(&host);
+    // The seq is host-assigned; recover the message from the first matching line.
+    let prefix = format!(
+        "[subscription {id}] delivery skipped by the read gate: registrant 'anonymous', reason=not-readable, seq="
+    );
+    let msg = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| v.get("message").and_then(|m| m.as_str()).map(String::from))
+        .find(|m| m.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no JSON skip line; full stderr:\n{stderr}"));
+    assert_content_free(&msg);
+    assert_json_line(&stderr, &msg, "restact.registrations", "WARN");
+}
+
+/// HS256 bearer for `sub` signed with `secret` (the host's `RESTACT_JWT_SECRET`).
+fn mint_hs256(secret: &str, sub: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+    let p = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{sub}","exp":9999999999}}"#));
+    let mut mac = <Hmac<Sha256>>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("{h}.{p}").as_bytes());
+    format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+}
+
+/// L3: the skip line names the REGISTRANT (bob), never the principal whose
+/// write caused the event (alice) -- told apart only on an auth host, where
+/// publisher and registrant differ.
+#[test]
+fn b6c1_read_gate_skip_line_omits_the_causing_principal() {
+    let runner = require_js_runner!();
+    let secret = "b6c1-l3-secret";
+    let host = HostProc::start(
+        &runner,
+        &[("RESTACT_SUB_MIN_GAP_MS", "1"), ("RESTACT_JWT_SECRET", secret)],
+    );
+    let alice = mint_hs256(secret, "alice");
+    let bob = mint_hs256(secret, "bob");
+    assert_eq!(
+        host.put_json_as(
+            &alice,
+            "/v1/alicetopic/x",
+            r#"{"x":"1","$policy":{"read":["owner","sub:bob"]}}"#
+        ),
+        204
+    );
+    assert_eq!(
+        host.deploy_js_as(
+            &alice,
+            "alicepub:go",
+            "action",
+            r#"function invoke(i){ publish("alicetopic/x","rgev","{\"m\":\"L3-MARKER\"}"); return "ok"; }"#
+        ),
+        201
+    );
+    assert_eq!(
+        host.deploy_js_as(&bob, "bobt:tgt", "action", r#"function invoke(i){ return "ok"; }"#),
+        201
+    );
+    let (status, id) = host.post_json_as(
+        &bob,
+        "/v1/subscriptions",
+        r#"{"topic":"alicetopic/x","target":"bobt:tgt","event":"rgev"}"#,
+    );
+    assert_eq!(status, 201, "control: bob can read the topic, so registration succeeds");
+    let id = id.expect("Location carries the subscription id");
+    assert_eq!(
+        host.put_json_as(&alice, "/v1/alicetopic/x", r#"{"x":"2","$policy":{"read":["owner"]}}"#),
+        204
+    );
+    assert_eq!(host.post_route_as(&alice, "alicepub:go", ""), 200);
+    let prefix = format!(
+        "[subscription {id}] delivery skipped by the read gate: registrant 'bob', reason=not-readable, seq="
+    );
+    let stderr = host.wait_for(Duration::from_secs(8), |t| t.contains(&prefix));
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("delivery skipped by the read gate"))
+        .collect();
+    assert_eq!(lines.len(), 1, "exactly one skip line; full stderr:\n{stderr}");
+    assert!(lines[0].starts_with(&prefix), "unexpected line: {:?}", lines[0]);
+    for leaked in ["alice", "L3-MARKER", "rgev", "alicetopic"] {
+        assert!(!lines[0].contains(leaked), "the skip line leaks {leaked:?}: {}", lines[0]);
+    }
 }
