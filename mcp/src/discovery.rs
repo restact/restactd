@@ -13,7 +13,7 @@
 //! advertised optional features" model: a client must not choke on advertisement of a
 //! feature it doesn't understand.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -35,13 +35,18 @@ pub struct DiscoveryDoc {
 // schema anyway (see module doc) so a later milestone that DOES need them doesn't
 // have to touch the parser again.
 #[allow(dead_code)]
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub consistency: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub object_binding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub accessor_dispatch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle_hooks: Option<bool>,
     // ADR-0054: a server MAY advertise the location of its live, generated OpenAPI
     // document here — a URI reference resolved against the discovery document's OWN
@@ -49,6 +54,7 @@ pub struct ServiceInfo {
     // `openapi::resolve`/`resolve_from_discovery` (the M3 bridge resolution chain's
     // step 2, "discovery-advertised") — absent when the host doesn't publish one, in
     // which case the chain falls through to conventional probing.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub openapi: Option<String>,
     #[serde(default)]
     pub features: Vec<String>,
@@ -58,7 +64,13 @@ pub struct ServiceInfo {
     // the draft's prose calls the equivalent concept `limits` — a spec-gap tracked in
     // SPEC-GAPS.md (b). The bridge only ever summarizes this in a tool description,
     // never interprets it, so it stays opaque JSON rather than a typed struct.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub default_capabilities: Option<Value>,
+    // Everything else the host put in `service` (M9, `host_features`): kept so the
+    // `serviceConfig` that tool echoes is the host's own object, not just the slice this
+    // parser happens to model. Flattened, so an unknown key round-trips under its own name.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 impl ServiceInfo {

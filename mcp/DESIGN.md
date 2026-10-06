@@ -1347,3 +1347,316 @@ bridge: CallToolResult { content: [text], structuredContent: {"id":"3"} }   -- s
   so one route cannot be both kinds — recorded only because `SchemaIndex` (M5) chose a
   `(route, kind)` composite key for the analogous lookup, and the asymmetry is intentional, not
   an oversight.
+
+## M9 — admin plumbing: opt-in flags, request options, `host_features`, compact output (tasks 1-3 landed)
+
+M9 gives the Claude Code plugin and the in-app agent admin actions as tools, so neither reaches for
+a bearer in Bash. Task 1 lands the plumbing every later M9 tool hangs on; D23-D27 add the tools'
+bodies. Until then every declared tool except `host_features` answers a call with a "declared but
+not implemented" tool error, never a silent no-op, and `deploy_verb`'s options were refused the same
+way until D23 gave them a body.
+
+### D22 — a flag matrix, enforced at listing AND at call time, and request options that never drop silently
+
+**Decision.** Three new opt-in gates, all **default closed** (only `1`/`true`, case-insensitive,
+opens a flag) — the opposite of `VERBSMITH_ALLOW_DEPLOY`/`VERBSMITH_ALLOW_DATA_WRITES`, which stay
+default open with their M2/M7 meaning:
+
+| Tool or argument | Gate |
+|---|---|
+| `get_verb`, `verb_history`, `get_policy`, `host_features`, `list_registrations`, `get_operation` | none (reads) |
+| `deploy_verb` (base args, limits, description, withholds, `if_match`), `delete_verb`, `rollback_verb` | `ALLOW_DEPLOY` |
+| `deploy_verb` `runs_as`/`invoker`/`exec`, `set_verb_policy`, `set_verb_props` | `ALLOW_VERB_ADMIN` |
+| `create_schedule`, `create_subscription`, `delete_registration` | `ALLOW_REGISTRATIONS` + the host's feature |
+| `put_blob` | `ALLOW_DATA_WRITES` + `FILE_ROOT` |
+| `get_blob` | `FILE_ROOT` |
+
+With a gate closed the tool is absent from `tools/list`, a gated argument is absent from the schema,
+and a call that names either anyway is `invalid_params`. The refusal is checked at call time too
+(`admin_tools::refusal`, `admin_tools::check_deploy_args`): a client that cached an older list, or
+guessed a name, gets the same answer. The registration tools additionally need the host's own
+feature (`schedules`, `event-subscriptions`) in discovery, so a flag cannot list a tool the host
+cannot serve. `VERBSMITH_FILE_ROOT` is carried as a path in `Config` but only its presence reaches
+the catalog; the tasks that read files own the path confinement.
+
+**Request options.** `if_match` (sent as `If-Match`) is offered ONLY where the host enforces it:
+`put_object`, `delete_object`, and `deploy_verb` on a REDEPLOY of an existing route (`PUT :code`).
+The host ignores `If-Match` on `DELETE :code`, `POST /v1/modules` (a new route; D23 refuses an options redeploy rather than use it), `PUT :policy`,
+`PUT :props` and `POST :rollback`, and `conditional-requests` is a data-plane token that says nothing about those
+routes (`SPEC-GAPS.md` (k)). So `delete_verb`, `rollback_verb`, `set_verb_policy` and
+`set_verb_props` do not carry the argument in their schema, and every dispatcher refuses it at call
+time with a tool error saying the host does not enforce it on that route; `deploy_verb` learns after
+its discovery fetch whether the route exists and refuses `if_match` on a new route the same way. The
+option is never accepted and then sent unenforced. `idempotency_key`
+(sent as `Idempotency-Key`) on `invoke_verb`, for an action only; `filter`/`read_mask` on
+`list_objects`. Each is checked against a FRESH discovery fetch, made only when the option is given:
+`if_match` needs `conditional-requests`, `filter`/`read_mask` need `object-query`. An option whose
+feature the host does not advertise is a **tool error naming the feature and the request is not
+sent** — a conditional write that silently became unconditional would be worse than no option.
+`Idempotency-Key` has no discovery token in the host, so it is never refused. Options ride every
+request a call issues except discovery, so a task that makes several requests per call (D23's
+redeploy) applies them to each. A discovered verb's own tool takes no `idempotency_key`: its
+arguments ARE the verb's input body, and a reserved key would collide with a verb's field; use
+`invoke_verb`.
+
+**Timeout.** `VERBSMITH_REQUEST_TIMEOUT_SECS` (positive integer; `0` or garbage is a startup error)
+replaces the 30 s whole-request deadline for host requests only; the OpenAPI fetch keeps its fixed
+bound. An overrun is a **tool** error that says it timed out (`host::RequestTimedOut`, lifted from
+`reqwest`'s `is_timeout`), not an opaque protocol error, because the host may still be working and
+an agent must tell "slow" from "broken".
+
+**Compact output.** `tools::json_success_result` emits exactly one `TextContent` holding the minified
+body, plus `structuredContent` (MCP's backwards-compatibility SHOULD for structured output). The
+pretty-printed copy was deleted: an agent paid for every duplicated byte. M0-M8's suites assert on
+`structuredContent`, so none needed a text-shape edit.
+
+**`host_features`.** Always listed (a read). Returns `{features, serviceConfig}` from a fresh
+discovery fetch; `serviceConfig` is the host's own `service` object (unknown keys preserved through
+`ServiceInfo`'s flattened `extra`). This replaces the plugin's "cannot read the discovery document"
+limit.
+
+**Why not.** A single `ALLOW_ADMIN` switch was rejected: setting a verb's `runs_as` or policy is a
+different hazard from registering a schedule or reading files, and an operator should open one
+without the others. Default-open for the new flags was rejected: these tools change who a verb runs
+as and what the host does on its own clock, so an upgrade must never grant them.
+
+### D23 — `deploy_verb` options on a new verb, a refused options redeploy, `created`, the D12 echo
+
+**Decision.** `deploy_verb` takes every option the web UI's deploy panel does, **for a new verb**.
+Ungated (under `ALLOW_DEPLOY`): `fuel`, `mem_mb`, `wall_ms`, `description`, and the four withholds
+`compose`, `object_data`, `event`, `llm`, each a closed enum of `"deny"` only. Under
+`ALLOW_VERB_ADMIN`: `runs_as` (`"owner"` only), `invoker` (bool; `false` is omitted, the host takes
+only `invoker=1`), `exec` (`"public"|"owner"`). A value outside its set is `invalid_params` at parse
+time, because the host reads an unknown value as unset and a swallowed "grant" would be
+confidently false.
+
+**The withhold for object data is `object_data`, not `object`.** The host's query parameter is
+`object=deny`, but `object` is already this tool's route-object argument; one JSON key cannot be
+both. The bridge maps `object_data` to the host's `object`.
+
+**Two paths, told apart by discovery.**
+1. New route: `POST /v1/modules` with exactly the given parameters; `created: true`. Nothing is
+   read first.
+2. Existing route, no declaration named: a bare `PUT :code`; `created: false`; policy and
+   declarations untouched. `language` defaults to the verb's own `sourceMediaType` from discovery
+   (`text/javascript` only when none is recorded); a create defaults to `text/javascript`. The
+   schema carries no `language` default, so an explicit choice is detectable.
+
+**Refused: an options redeploy of an existing route.** Naming any of `calls`, `produces`,
+`runs_as`, `invoker`, `exec`, a limit, `description` or a withhold on a verb that already exists is a
+tool error that names them and sends nothing. Reason: replacing a verb goes through
+`POST /v1/modules`, which on today's host builds a fresh default policy (read and execute public)
+and applies it before any caller could put the prior policy back; the bridge cannot make that atomic.
+A first implementation (declaration-preserving, restoring the policy afterwards) was proven by
+execution to expose an owner-only elevated verb to other principals during the window, and to
+leave it exposed when the restore failed. Re-enabling it waits for a host whose upload path
+creates and replaces verbs private (the next PR). A source-only redeploy still works.
+
+**Known exposure on a NEW verb (pre-existing, not introduced here).** On today's host a verb
+created with options, including `runs_as=owner`, is public between its create and any policy write.
+The web UI's deploy path has the same window. It is closed by the born-private upload path, not by
+this bridge.
+
+**`if_match`.** Only on a plain code redeploy. It is refused on a new route and on an options
+redeploy, both of which go through `POST /v1/modules`, which ignores it (D22, `SPEC-GAPS.md` (k)).
+
+**D12 echo.** When the resulting verb runs as its owner and its source references the `llm`
+global, the result carries `warnings: ["..."]` (also a model-visible text block): an elevated verb
+that uses `llm` makes its `execute` policy the spend policy of every connector it names (upstream
+ADR-0095 B4). Non-blocking. The runs-as comes from the argument (create) or discovery's `runsAs`
+(source-only redeploy). Detection is textual (identifier `llm`, no identifier character either
+side), so a string or comment over-warns; obfuscated access is a documented residual.
+
+**Route aliases.** The host keys verbs by a normalized route (empty object segments dropped, every
+`{...}` segment one wildcard, discovery printing it `{id}`), so `demo/`, `/demo` and
+`things/{wsid}` name the verbs `demo:..` and `things/{id}:..`. The bridge compares canonical forms
+(`forge::canonical_route`, a copy of the host's rules: `mcp/` does not depend on `restact-host`)
+and addresses the verb by the route discovery names. A raw string compare let an alias reach the
+create path, whose `POST /v1/modules` replaces the verb with its policy reset to public.
+
+**Known residual: the check and the POST are not atomic.** The bridge reads discovery, then POSTs a
+create. `POST /v1/modules` has no create-only precondition, so a verb created by another caller in
+between is replaced (policy reset, declarations lost). No bridge-side fix exists. PR B adds
+`If-None-Match: *` on `POST /v1/modules` (a create-only precondition) and the bridge will send it
+on a create when the host advertises the token (an unadvertised optional feature is never sent);
+the born-private upload path alone closes the exposure but not the overwrite.
+
+### D24 — one safe route/URL builder, and the facet refusal
+
+**Defect class.** A route or object path is text the model supplies, and raw interpolation into
+`/v1/<route>/code` let a literal route address a DIFFERENT verb: `a%2Fb`, `a\b`, `a?b`, `a#b`
+and `demo/../demo` all collapse to another path in the URL layer (dot segments collapse even when
+percent-encoded; `?` and `#` end the path). Live runs through the bridge overwrote and deleted the
+wrong verb. A verb name carrying `/`, `?` or `#` (`pol/policy`) addresses a facet, not a verb.
+
+**Rule: refuse, never encode.** The host's canonical form has none of these characters, so there
+is nothing a consumer needs to encode. (Corrected in fix round 1: the host does store and address
+verbs whose segments hold a space, `@`, `+`, `'`, `!`, `$`, `&`, non-ASCII or a literal `%`, each
+reachable by a per-segment percent-encoded URL. The refusal is a recorded NARROWING, kept because no
+consumer needs those characters and it is the smaller trusted surface; stackumi's own routes and the
+web UI's `ROUTE_RE` are inside the whitelist. Dot segments, and a verb containing `/`, `?` or `#`,
+must stay refused whatever is widened: no encoding reaches them.) `route.rs` is the one builder:
+
+- `check_route(route)`: the last `:` splits the verb (as the host does); each object segment is
+  `[A-Za-z0-9._~{}-]` and never `.` or `..`; the verb is `[A-Za-z0-9_-]+`.
+- `verb_route(object, verb)` (every `object` + `verb` tool) validates and drops empty object
+  segments; `invoke_route(route)` (`invoke_verb`) does the same and refuses a `/code`, `/policy`,
+  `/props`, `/meta`, `/history` or `/rollback` suffix naming the dedicated tools.
+- `HostClient::verb_url` in `host.rs` is the only function that turns a verb route into a URL
+  and re-runs `check_route`, so a call site that forgot its own check still cannot reach the wire.
+- Who uses it: `deploy_verb` (a CREATE as much as a redeploy: the route rides in the POST query but
+  a route that cannot be addressed afterwards is never created), `delete_verb`, `invoke_verb`,
+  `get_verb`, `verb_history`, `rollback_verb`, `set_verb_policy`, `set_verb_props`, and a
+  templated dynamic verb's substituted `__path`.
+- Existing routes resolve through `forge::canonical_route` to the route discovery names, so
+  `demo/`, `/demo` and `things/{wsid}` are the verbs `demo:..` and `things/{id}:..`. A route
+  discovery does not list is `invalid_params` and only the discovery fetch is sent.
+
+**Facet refusal (F2.6).** `get_object`, `put_object`, `delete_object`, `get_policy` and
+`list_objects`'s `prefix` refuse (`invalid_params`, nothing sent) a path containing `?`, `#` or
+`:`, raw or percent-encoded (`%3A`, `%3F`, `%23`), naming the dedicated tools and `get_policy` for
+`?meta=policy`; and a path with `%`, `\`, a control character or a `.`/`..` segment. The host
+splits a `/v1/` path on its LAST `:` and everything after is a verb facet (a `:` in the object part
+is a 501), so no object with one is addressable over HTTP (a verb can still store one). The refusal covers the `prefix` although it is filtered
+bridge-side, so one rule holds on every path-shaped argument.
+
+**Admin tools.**
+
+| Tool | Host call | Gate |
+|---|---|---|
+| `get_verb {object, verb, source?}` | `GET :meta`, `GET :policy`, with `source: true` `GET :code` | read |
+| `verb_history {object, verb}` | `GET :history` (newest first, unreordered) | read |
+| `rollback_verb {object, verb, sha256, sourceSha256?, sourceMediaType?}` | `POST :rollback` | `ALLOW_DEPLOY` |
+| `set_verb_policy {object, verb, policy}` | `PUT :policy` | `ALLOW_VERB_ADMIN` |
+| `set_verb_props {object, verb, dataProperties[]}` | `PUT :props` | `ALLOW_VERB_ADMIN` |
+| `get_policy {path, raw?}` | `GET /v1/<path>?meta=policy[&raw=1]` | read, needs `object-policy-read` |
+
+- **`get_verb` source is TEXT**, read from the raw reply (a source that parses as JSON is still a
+  string) and bounded by `VERBSMITH_MAX_SOURCE_BYTES` (positive integer, default 262144, inclusive,
+  counts bytes). Over the bound is a tool error naming the knob, never a truncation, and the read is
+  abandoned at the bound so a huge source is not held whole. A non-UTF-8 body is a tool error.
+- **`get_verb` also returns the policy** (`:meta` carries none). On 401/403 the answer keeps the
+  meta (and source) and says the policy was "not readable"; any other policy failure is a tool
+  error.
+- **`rollback_verb`** sends `sourceSha256`/`sourceMediaType` when given and omits them otherwise.
+  For a source verb the history `sha256` is the shared runner hash, so the full triple from
+  `verb_history` is needed to name one source version.
+- **`set_verb_policy` merges per action**: only the actions named are sent, an absent action keeps
+  its value on the host. A non-object policy is `invalid_params`. An `owner` key (any case) is
+  refused with a tool error: the host would reassign ownership, the bridge offers no ownership
+  transfer and the web UI has none, so channel parity holds by omission.
+- **`set_verb_props`** takes an ARRAY (the host's body; an object is a 400 there), sent bare.
+- **No `if_match`** on `set_verb_policy`, `set_verb_props`, `rollback_verb`, `delete_verb`: the host
+  ignores it on those routes until its PR B, so it is refused at call time (D22) and absent from
+  every schema.
+- `rollback_verb` and the other admin tools do not notify `tools/list_changed`: a rollback keeps
+  the verb's route and kind.
+
+**`set_verb_policy` keys are closed (fix round 1).** The host reads exactly `read`, `execute`,
+`write` (and `owner`) and silently ignores any other key, answering 204, so a forwarded `exec`,
+`Execute` or `"execute "` would have reported success while the verb stayed as it was. The bridge
+refuses (`invalid_params`, nothing sent) any key but exactly those three, hints `execute` for
+`exec`, refuses an empty policy, and the schema carries `additionalProperties: false` and
+`minProperties: 1`. `owner` stays one case of the same refusal, with its no-transfer wording.
+
+**Data-plane last step.** The URL parser trims leading and trailing whitespace from the whole URL,
+so `ws/a ` reached `ws/a`. `data_path` refuses it and `host.rs` re-checks (`route::check_data_url`)
+on `read_object`, `put_object` and `delete_object`. A refused route at `verb_url` is a typed
+`UnsafeRoute` that `host_failure` turns into a tool error, never a JSON-RPC internal error.
+
+**Accepted narrowing.** The whitelist is stricter than the host for object segments: a segment
+with a character outside `[A-Za-z0-9._~{}-]` (a space, `@`, `+`, non-ASCII) is refused by the verb
+tools even where the host could store it. Widening it is a one-line change to `route::segment_ok`
+once an operator needs a character, with a test that the URL layer addresses it unchanged.
+
+### D26 — blobs: a file root that is checked on the whole path
+
+`put_blob {path, file, content_type}` uploads a file as an object's binary value
+(`PUT /v1/<path>`, raw bytes, exact `Content-Type`); `get_blob {path, file, overwrite?, inline?}`
+saves one (`GET /v1/<path>`) and returns `{bytes, contentType, etag}`. Both need
+`VERBSMITH_FILE_ROOT` and the host's `binary-values` (listed only then, and checked against a
+discovery fetch at call time); `put_blob` also needs `VERBSMITH_ALLOW_DATA_WRITES`. Neither takes
+`if_match`.
+
+**The resolver (`blobs.rs`) answers on the whole path, never a prefix** (validators that checked
+only the prefix shipped twice before). The shape is refused first: an absolute path (even one
+inside the root), ANY `..` (so `a/../../x` and `../root/a` alike), a NUL, a trailing `/`, no named
+component (`""`, `.`). Then the disk is consulted:
+
+- **Read.** Canonicalise the whole path; the real path must sit inside the canonical root and be a
+  regular file. A symlink that stays inside the root is accepted, one that leaves is not. The file
+  is opened `O_NOFOLLOW` (`libc::O_NOFOLLOW`, the per-target value) and its length is taken from
+  the open handle, so a final component swapped for a link after the check is an error. A
+  swapped *directory* is not: if a directory component becomes a symlink between the check and the
+  open, the source read of `put_blob` can be redirected outside the root (the window is
+  `canonicalize` to `open`), so those bytes could be uploaded. Same residual and same deferred fix
+  as the write path below.
+- **Write.** Stricter: no directory in the parent chain may be a symlink, the parent must exist
+  (never created), and the target may never be a symlink (live, dangling, or pointing inside the
+  root: a write never travels through a link), a directory or any non-regular file. An existing
+  file needs `overwrite: true`.
+- **Landing.** The bytes go to a temp file in the target's directory (`O_EXCL|O_NOFOLLOW`, mode
+  0600), the parent is re-verified, then the temp file is renamed into place (`overwrite`) or
+  hard-linked (no `overwrite`, so a file that appeared since the check is never replaced). An
+  interrupted download leaves no partial file under the real name. A 404/413 writes nothing.
+- **Residual, stated.** std has no `openat`, so a parent directory swapped for a symlink between
+  the check and the temp-file create is not excluded by the open itself; the re-verification
+  before the rename narrows it to two syscalls. Closing it needs a directory-fd walk (a dependency)
+  and the root is the operator's own directory, so this is recorded rather than built.
+
+**Content types.** `put_blob` refuses, before any request, a JSON-family `content_type`
+(`application/json`, `text/json`, any `+json`; case-insensitive, parameters ignored) and an empty
+file: the host stores a body as a binary value only when it is non-empty and not JSON-family
+(`host/src/data_plane.rs`), and otherwise merges it into the object's properties (or answers a
+misleading 400). The refusal names `application/octet-stream` and `put_object`.
+
+**Bounds.** `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB) caps what `put_blob` sends (the length is
+checked on the open handle BEFORE the bytes are allocated, and `take` guards a file that grows) and
+what `get_blob` saves (a declared `Content-Length` over the cap is refused before the body is read,
+and the read is abandoned the moment it passes the cap; `host.rs`'s `BlobTooLarge`). `inline: true`
+returns `base64` (standard alphabet, padded) and writes nothing, for at most 64 KiB; `file` stays
+required by the schema and is ignored. The host's own 413 on an upload is a tool error carrying
+the problem.
+
+**Object path.** Every blob path goes through `route::check_blob_path`: all of `data_path`'s rules
+(facet characters, `%`, `\`, control characters, dot segments, edge whitespace) plus interior
+whitespace and any non-ASCII character, because the URL layer would percent-encode them into a
+spelling the caller never checked. `host.rs` re-runs it, so a call site that forgot cannot reach the
+wire. This is a recorded narrowing like D24's.
+
+**Black box.** The reference host advertises `binary-values` unconditionally (ADR-0053), so the
+"not advertised" direction is unit-tested against a mock host only; `scripts/m9-blobs.sh` covers the
+rest against the real host.
+
+### D27 — registrations and operations: named collections, the registration token
+
+Five tools: `create_schedule {target, intervalSeconds}` (`POST /v1/schedules`),
+`create_subscription {topic, target, event?}` (`POST /v1/subscriptions`), `list_registrations`
+(`GET /v1/schedules` and/or `/v1/subscriptions`, returning `{schedules?, subscriptions?}`),
+`delete_registration {id, kind}` (`DELETE /v1/{schedules|subscriptions}/<id>`) and
+`get_operation {id}` (`GET /operations/<id>`). The three writes need
+`VERBSMITH_ALLOW_REGISTRATIONS` (an `invalid_params` at call time without it); the two reads need
+only the host feature. Bodies live in `registrations.rs`; `host.rs`'s `registry_request` is the one
+transport call, and every path is a fixed prefix plus a checked piece, so a refusal sends nothing
+(at most the discovery fetch).
+
+**Gates are the host's registration tokens, not the SSE token.** `create_schedule` needs
+`schedules`; `create_subscription` needs `verb-subscriptions`. `event-subscriptions` is the SSE
+stream token and does not stand in for it (a host can serve the stream and refuse registrations).
+`delete_registration` and `list_registrations` need either token; `list_registrations` asks for
+exactly the kinds advertised and leaves the other key out; `get_operation` needs
+`async-operations`. The feature gate is re-checked at call time against a fresh discovery.
+
+**`delete_registration` takes `kind`, and refuses a call without it.** The collection is chosen by
+`kind` (`"schedule"` or `"subscription"`), never inferred from the id. The spec documents no id
+format for either registration, so reading the host's current `sch-`/`sub-` spelling would rely on
+a host quirk. The schema lists both `id` and `kind` as required (and `kind` is an enum), and the call is
+`invalid_params` naming `kind` without it; the 404 for a
+wrong collection is the host's own tool error. The token that gates the call follows `kind`.
+
+**Checks.** `target` is a plain action route (`<object>:<verb>`, no facet, no climb, no query)
+through the same checker `invoke_verb` uses; `topic` is a plain object path through `data_path`
+(`@host/checkpoint` is allowed); `intervalSeconds` is a positive whole number (the host enforces its
+own floor); `event` is omitted when absent and refused when present but empty or not a string. An
+`id` is one segment of letters, digits and `-_.~`. A host 4xx/5xx is a tool error carrying the
+problem (`status` included), never a protocol error.

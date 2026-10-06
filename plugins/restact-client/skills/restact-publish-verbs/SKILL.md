@@ -11,7 +11,14 @@ description: Publish, update, and manage verbs on a REST/ACT (restact) server. U
 > `mcp__restact__delete_verb`) that wrap the code-management PUT/DELETE below
 > and fire `notifications/tools/list_changed` so a newly deployed verb shows
 > up in `tools/list` immediately — the "write it, deploy it, call it" forge
-> loop, without leaving the MCP session. The HTTP workflow below is the
+> loop, without leaving the MCP session. The same server also has `get_verb`
+> (descriptor, policy, and with `source: true` the source text),
+> `verb_history`, `rollback_verb` (`sha256`, plus `sourceSha256` and
+> `sourceMediaType` from the history entry for a source verb),
+> `set_verb_policy` (`read`/`execute`/`write` only; an absent action keeps its
+> value) and `set_verb_props` (an array); the last two need the operator's
+> `VERBSMITH_ALLOW_VERB_ADMIN`. A route with `%`, `\`, `?`, `#` or a `.`/`..`
+> segment is refused, never encoded. The HTTP workflow below is the
 > fallback for Codex/Cursor and other MCP-less environments.
 
 > **Iron rule: discover first.** `GET <base>/.well-known/restact` →

@@ -26,7 +26,7 @@ use crate::openapi::LoadedDoc;
 /// resolves on a listener/serve failure). `hosts`/`host_names`/`multi_host`/
 /// `allow_deploy`/`allow_data_writes`/`page_size`/`docs`/`openapi_env_configured` are
 /// exactly `VerbsmithServer::new`'s own parameters, captured by the session factory
-/// below.
+/// below; `opt_in` is `with_opt_in`'s `(verb admin, registrations, file root set)`.
 ///
 /// One fresh `VerbsmithServer` per MCP session (the factory closure), NOT a single
 /// shared instance reused across sessions: `VerbsmithServer` itself already documents
@@ -55,10 +55,14 @@ pub async fn serve(
     page_size: Option<u32>,
     docs: Vec<Option<LoadedDoc>>,
     openapi_env_configured: Vec<bool>,
+    opt_in: (bool, bool, bool),
+    max_source_bytes: usize,
+    max_blob_bytes: usize,
+    file_root: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     let service = StreamableHttpService::new(
         move || {
-            Ok(VerbsmithServer::new(
+            let server = VerbsmithServer::new(
                 hosts.clone(),
                 host_names.clone(),
                 multi_host,
@@ -67,7 +71,14 @@ pub async fn serve(
                 page_size,
                 docs.clone(),
                 openapi_env_configured.clone(),
-            ))
+            )
+            .with_opt_in(opt_in.0, opt_in.1, opt_in.2)
+            .with_max_source_bytes(max_source_bytes)
+            .with_max_blob_bytes(max_blob_bytes);
+            Ok(match file_root.clone() {
+                Some(root) => server.with_file_root(root),
+                None => server,
+            })
         },
         Arc::new(LocalSessionManager::default()),
         // Defaults include `allowed_hosts: ["localhost", "127.0.0.1", "::1"]` (DNS

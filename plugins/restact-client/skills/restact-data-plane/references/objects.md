@@ -58,6 +58,19 @@ curl -gsS "$BASE/v1/users/alice/avatar" -o got.png    # bytes + stored type + ET
 ```
 
 - Over the server's blob cap → `413`.
+- **Through the MCP bridge** (when the operator set `VERBSMITH_FILE_ROOT`; needs
+  `binary-values`): `put_blob {path, file, content_type}` uploads a file and
+  `get_blob {path, file, overwrite?, inline?}` saves one, returning
+  `{bytes, contentType, etag}`. `file` is relative to the root — an absolute
+  path, a `..` segment or a symlink out of it is refused; `get_blob` never
+  overwrites unless `overwrite: true` and never creates directories;
+  `inline: true` returns base64 (at most 64 KiB) instead of writing a file;
+  `put_blob` needs `VERBSMITH_ALLOW_DATA_WRITES` and refuses a file over
+  `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB) before sending. It also refuses a
+  JSON-family `content_type` (`application/json`, `text/json`, any `+json`): the
+  host would merge that body into the object's properties, not store a blob, so
+  use `put_object` for properties. The object `path`
+  must be plain ASCII with no `?`, `#`, `:`, `%`, whitespace or dot segment.
 - Responses are **privately cacheable**: `Cache-Control: private, max-age=3600` +
   `Vary: Authorization` (per-bearer browser caching; the content-hash ETag
   revalidates via `304`, which refreshes both headers).

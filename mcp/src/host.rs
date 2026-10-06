@@ -40,12 +40,41 @@ const MAX_REDIRECTS: usize = 5;
 /// matching body-size cap, which this helper can't enforce since that's a per-response,
 /// not per-client, concern).
 pub(crate) fn http_client() -> reqwest::Result<reqwest::Client> {
+    http_client_with_timeout(REQUEST_TIMEOUT)
+}
+
+/// `http_client` with an operator-chosen whole-request deadline
+/// (`VERBSMITH_REQUEST_TIMEOUT_SECS`, M9/D22). Only the host client uses this; the
+/// OpenAPI fetch keeps the fixed default, since its body cap and tarpit bound are a
+/// separate concern from how long an operator lets a verb run.
+pub(crate) fn http_client_with_timeout(timeout: Duration) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
         .build()
 }
+
+/// A host request that outlived the bridge's whole-request deadline. A distinct error
+/// type (not just a `reqwest::Error` string) so the tool layer can answer with a TOOL
+/// error that says it was a timeout, instead of an opaque protocol error.
+#[derive(Debug)]
+pub struct RequestTimedOut {
+    pub after: Duration,
+}
+
+impl std::fmt::Display for RequestTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the host request timed out after {}s (VERBSMITH_REQUEST_TIMEOUT_SECS); the \
+             host may still be working on it",
+            self.after.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for RequestTimedOut {}
 
 /// Extract the caller's own bearer from a Streamable HTTP MCP request, if this request
 /// arrived that way at all: rmcp's `StreamableHttpService` injects the raw
@@ -86,6 +115,7 @@ pub struct HostClient {
     base_url: String,
     bearer: Option<String>,
     client: reqwest::Client,
+    timeout: Duration,
 }
 
 /// The outcome of invoking a verb: either a (possibly non-2xx-but-still-JSON... no,
@@ -111,13 +141,33 @@ pub enum Invocation {
     Problem(Problem),
 }
 
+/// The outcome of a bounded source read (`HostClient::verb_get_code`).
+pub enum CodeReply {
+    Text(String),
+    /// More than the caller's byte bound.
+    TooLarge,
+    /// The reply was not valid UTF-8 (a compiled component, say): not text to return.
+    NotText,
+    Problem(Problem),
+}
+
 impl HostClient {
     pub fn new(url: &str, bearer: Option<String>) -> anyhow::Result<HostClient> {
-        let client = http_client()?;
+        Self::with_timeout(url, bearer, REQUEST_TIMEOUT)
+    }
+
+    /// `new` with an explicit whole-request deadline (`VERBSMITH_REQUEST_TIMEOUT_SECS`).
+    pub fn with_timeout(
+        url: &str,
+        bearer: Option<String>,
+        timeout: Duration,
+    ) -> anyhow::Result<HostClient> {
+        let client = http_client_with_timeout(timeout)?;
         Ok(HostClient {
             base_url: url.trim_end_matches('/').to_string(),
             bearer,
             client,
+            timeout,
         })
     }
 
@@ -134,9 +184,9 @@ impl HostClient {
         if let Some(token) = bearer {
             request = request.bearer_auth(token);
         }
-        let response = request.send().await?;
+        let response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
-        let bytes = response.bytes().await?;
+        let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
         if !status.is_success() {
             // Truncated to the same limit `problem::Problem::synthesize` uses for a
             // non-problem+json error body — a misbehaving/non-conformant host
@@ -162,9 +212,9 @@ impl HostClient {
         route: &str,
         kind: VerbKind,
         input: Option<&Value>,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/{route}", self.base_url);
+        let url = self.verb_url(route, None)?;
         let mut request = match kind {
             VerbKind::Function => self.client.get(&url),
             VerbKind::Action => self.client.post(&url),
@@ -172,7 +222,7 @@ impl HostClient {
         if let Some(body) = input {
             request = request.json(body);
         }
-        self.execute(request, bearer).await
+        self.execute(request, ctx).await
     }
 
     /// `GET {base}/v1/<path_and_query>` — the object data-plane read (draft
@@ -184,10 +234,11 @@ impl HostClient {
     async fn read_object(
         &self,
         path_and_query: &str,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
+        crate::route::check_data_url(path_and_query)?;
         let url = format!("{}/v1/{path_and_query}", self.base_url);
-        self.execute(self.client.get(&url), bearer).await
+        self.execute(self.client.get(&url), ctx).await
     }
 
     /// `GET {base}/v1?pageSize=N&pageToken=T` — the object collection listing (draft
@@ -200,7 +251,9 @@ impl HostClient {
         &self,
         page_size: Option<u32>,
         page_token: Option<&str>,
-        bearer: Option<&str>,
+        filter: Option<&str>,
+        read_mask: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
         let url = format!("{}/v1", self.base_url);
         let mut params: Vec<(&str, String)> = Vec::new();
@@ -210,8 +263,16 @@ impl HostClient {
         if let Some(token) = page_token {
             params.push(("pageToken", token.to_string()));
         }
+        // M9: the host's AIP-160/161 query parameters (`object-query`), percent-encoded
+        // by `.query()` like `pageToken`.
+        if let Some(filter) = filter {
+            params.push(("filter", filter.to_string()));
+        }
+        if let Some(mask) = read_mask {
+            params.push(("read_mask", mask.to_string()));
+        }
         let request = self.client.get(&url).query(&params);
-        self.execute(request, bearer).await
+        self.execute(request, ctx).await
     }
 
     /// The host's base URL, no trailing slash — used to build/parse MCP resource URIs,
@@ -231,11 +292,29 @@ impl HostClient {
         &self,
         path: &str,
         value: &Value,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
+        crate::route::check_data_url(path)?;
         let url = format!("{}/v1/{path}", self.base_url);
         let request = self.client.put(&url).json(value);
-        self.execute(request, bearer).await
+        self.execute(request, ctx).await
+    }
+
+    /// One request to a fixed host path (`/v1/schedules`, `/operations/<id>`, ...). The
+    /// caller builds `path` from validated segments only; a JSON `body` is sent as such.
+    async fn registry_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        ctx: &CallCtx<'_>,
+    ) -> anyhow::Result<Invocation> {
+        let url = format!("{}{path}", self.base_url);
+        let mut request = self.client.request(method, &url);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        self.execute(request, ctx).await
     }
 
     /// `DELETE {base}/v1/<path>` — remove an object's stored data (draft §Addressing;
@@ -243,9 +322,10 @@ impl HostClient {
     /// verbs/shared state, entirely a host-side decision). Bridges the `delete_object`
     /// built-in tool (M7) — see `put_object`'s doc comment for how this differs from
     /// `delete_code`, which removes a VERB's code, not an object's data.
-    async fn delete_object(&self, path: &str, bearer: Option<&str>) -> anyhow::Result<Invocation> {
+    async fn delete_object(&self, path: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
+        crate::route::check_data_url(path)?;
         let url = format!("{}/v1/{path}", self.base_url);
-        self.execute(self.client.delete(&url), bearer).await
+        self.execute(self.client.delete(&url), ctx).await
     }
 
     /// `PUT {base}/v1/<route>/code` — redeploy an EXISTING route's source (management
@@ -263,15 +343,15 @@ impl HostClient {
         route: &str,
         language: &str,
         source: &str,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/{route}/code", self.base_url);
+        let url = self.verb_url(route, Some("code"))?;
         let request = self
             .client
             .put(&url)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
-        self.execute(request, bearer).await
+        self.execute(request, ctx).await
     }
 
     /// `POST {base}/v1/modules?verb=<route>&kind=<kind>&lang=<language>[&calls=<csv>]
@@ -284,6 +364,7 @@ impl HostClient {
     /// `Content-Type` header carries `language` too (matching `put_code` and
     /// `scripts/lib.sh deploy_js`'s existing convention) even though the host reads the
     /// media type from `lang=`, so the request stays truthful about its own body.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn post_module(
         &self,
@@ -293,7 +374,7 @@ impl HostClient {
         source: &str,
         calls: Option<&str>,
         produces: Option<&str>,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
         let url = format!("{}/v1/modules", self.base_url);
         let mut params: Vec<(&str, &str)> =
@@ -310,16 +391,118 @@ impl HostClient {
             .query(&params)
             .header(reqwest::header::CONTENT_TYPE, language)
             .body(source.to_string());
-        self.execute(request, bearer).await
+        self.execute(request, ctx).await
+    }
+
+    /// `POST {base}/v1/modules?<params>` with an explicit query — the D23 deploy, which
+    /// carries every declaration the caller (or a redeploy's rebuilt descriptor) names.
+    /// `params` must include `verb`, `kind` and `lang`.
+    async fn post_module_params(
+        &self,
+        params: &[(String, String)],
+        language: &str,
+        source: &str,
+        ctx: &CallCtx<'_>,
+    ) -> anyhow::Result<Invocation> {
+        let url = format!("{}/v1/modules", self.base_url);
+        let request = self
+            .client
+            .post(&url)
+            .query(params)
+            .header(reqwest::header::CONTENT_TYPE, language)
+            .body(source.to_string());
+        self.execute(request, ctx).await
     }
 
     /// `DELETE {base}/v1/<route>/code` — remove a route's code (management surface
     /// bridging `delete_verb`; draft §Addressing). 204 on success, folded into
     /// `Invocation::Ok` by `execute` the same way any other empty 2xx body is (the
     /// `$raw` fallback with `is_json = false`).
-    async fn delete_code(&self, route: &str, bearer: Option<&str>) -> anyhow::Result<Invocation> {
-        let url = format!("{}/v1/{route}/code", self.base_url);
-        self.execute(self.client.delete(&url), bearer).await
+    async fn delete_code(&self, route: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
+        let url = self.verb_url(route, Some("code"))?;
+        self.execute(self.client.delete(&url), ctx).await
+    }
+
+    /// THE one place a verb route becomes a URL: `{base}/v1/<route>[/<facet>]`. The route is
+    /// checked by `route::check_route` here, at the last step, so no caller can reach the
+    /// wire with a route the safe builder refuses (DESIGN.md D24) even by skipping its own
+    /// tool-level check. A refusal is an error, never an encoding.
+    fn verb_url(&self, route: &str, facet: Option<&str>) -> anyhow::Result<String> {
+        crate::route::check_route(route)
+            .map_err(|why| anyhow::Error::new(crate::route::UnsafeRoute(why)))?;
+        Ok(match facet {
+            Some(facet) => format!("{}/v1/{route}/{facet}", self.base_url),
+            None => format!("{}/v1/{route}", self.base_url),
+        })
+    }
+
+    /// `GET {base}/v1/<route>/<facet>` for a readable verb facet (`meta`, `history`,
+    /// `policy`), JSON-parsed like every other host read.
+    async fn verb_get(
+        &self,
+        route: &str,
+        facet: &str,
+        ctx: &CallCtx<'_>,
+    ) -> anyhow::Result<Invocation> {
+        let url = self.verb_url(route, Some(facet))?;
+        self.execute(self.client.get(&url), ctx).await
+    }
+
+    /// `GET {base}/v1/<route>/code` as TEXT, bounded: the reply is read chunk by chunk and
+    /// abandoned the moment it passes `max_bytes`, so a huge source is never held whole and
+    /// is never truncated into a success. The body is NOT JSON-parsed first (a source that
+    /// happens to be valid JSON is still text).
+    async fn verb_get_code(
+        &self,
+        route: &str,
+        max_bytes: usize,
+        ctx: &CallCtx<'_>,
+    ) -> anyhow::Result<CodeReply> {
+        let url = self.verb_url(route, Some("code"))?;
+        let mut request = self.client.get(&url);
+        if let Some(token) = ctx.bearer {
+            request = request.bearer_auth(token);
+        }
+        let mut response = request.send().await.map_err(|err| self.classify(err))?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| self.classify(err))? {
+            bytes.extend_from_slice(&chunk);
+            if status.is_success() && bytes.len() > max_bytes {
+                return Ok(CodeReply::TooLarge);
+            }
+        }
+        if !status.is_success() {
+            return Ok(CodeReply::Problem(Problem::from_http(
+                status.as_u16(),
+                content_type.as_deref(),
+                &bytes,
+            )));
+        }
+        Ok(match String::from_utf8(bytes) {
+            Ok(text) => CodeReply::Text(text),
+            Err(_) => CodeReply::NotText,
+        })
+    }
+
+    /// `PUT`/`POST {base}/v1/<route>/<facet>` with a JSON body (`policy`, `props`,
+    /// `rollback`).
+    async fn verb_write(
+        &self,
+        method: reqwest::Method,
+        route: &str,
+        facet: &str,
+        body: &Value,
+        ctx: &CallCtx<'_>,
+    ) -> anyhow::Result<Invocation> {
+        let url = self.verb_url(route, Some(facet))?;
+        let request = self.client.request(method, &url).json(body);
+        self.execute(request, ctx).await
     }
 
     /// A borrowed, per-request view over this client carrying a bearer override — see
@@ -333,6 +516,19 @@ impl HostClient {
         HostCall {
             host: self,
             bearer: bearer.or(self.bearer.as_deref()),
+            options: RequestOptions::default(),
+        }
+    }
+
+    /// A transport error, with a deadline overrun lifted into the typed
+    /// `RequestTimedOut` so the tool layer can report it as a timeout.
+    fn classify(&self, err: reqwest::Error) -> anyhow::Error {
+        if err.is_timeout() {
+            anyhow::Error::new(RequestTimedOut {
+                after: self.timeout,
+            })
+        } else {
+            anyhow::Error::new(err)
         }
     }
 
@@ -344,20 +540,26 @@ impl HostClient {
     async fn execute(
         &self,
         mut request: reqwest::RequestBuilder,
-        bearer: Option<&str>,
+        ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
-        if let Some(token) = bearer {
+        if let Some(token) = ctx.bearer {
             request = request.bearer_auth(token);
         }
+        if let Some(etag) = ctx.options.if_match.as_deref() {
+            request = request.header(reqwest::header::IF_MATCH, etag);
+        }
+        if let Some(key) = ctx.options.idempotency_key.as_deref() {
+            request = request.header("Idempotency-Key", key);
+        }
 
-        let response = request.send().await?;
+        let response = request.send().await.map_err(|err| self.classify(err))?;
         let status = response.status();
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let bytes = response.bytes().await?;
+        let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
 
         if status.is_success() {
             // A 2xx body that isn't JSON is tolerated, not an error (draft doesn't
@@ -384,6 +586,36 @@ impl HostClient {
     }
 }
 
+/// Per-request header options (M9, DESIGN.md D22): `if_match` -> `If-Match`,
+/// `idempotency_key` -> `Idempotency-Key`. Sent on every request a `HostCall` issues
+/// except discovery (a conditional or idempotent discovery GET means nothing).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestOptions {
+    pub if_match: Option<String>,
+    pub idempotency_key: Option<String>,
+}
+
+impl RequestOptions {
+    /// `Err(message)` naming the unadvertised feature when `if_match` is set but
+    /// `features` lacks `conditional-requests`; an option is never silently dropped.
+    /// `Idempotency-Key` carries no feature token: the host's discovery advertises
+    /// none for it, and a host that ignores the header simply does not dedupe.
+    pub fn check_advertised(&self, features: &[String]) -> Result<(), String> {
+        if self.if_match.is_some() && !features.iter().any(|f| f == "conditional-requests") {
+            return Err(
+                "'if_match' needs the host's `conditional-requests` feature, which this host \
+                 does not advertise; the write was not sent"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.if_match.is_none() && self.idempotency_key.is_none()
+    }
+}
+
 /// A borrowed per-request view over a `HostClient` carrying a resolved bearer override
 /// (see `HostClient::with_bearer`). Exposes the same method surface as `HostClient`
 /// itself (so callers that only ever hold a `HostCall` — `bridge.rs`, `forge.rs` — read
@@ -392,6 +624,34 @@ impl HostClient {
 pub struct HostCall<'a> {
     host: &'a HostClient,
     bearer: Option<&'a str>,
+    options: RequestOptions,
+}
+
+/// What a private `HostClient` method needs per request: the resolved bearer plus the
+/// caller's request options. Borrowed from the `HostCall` that issued it.
+struct CallCtx<'a> {
+    bearer: Option<&'a str>,
+    options: &'a RequestOptions,
+}
+
+impl<'a> HostCall<'a> {
+    /// Attach request options to every request this view sends (except discovery).
+    pub fn with_options(mut self, options: RequestOptions) -> HostCall<'a> {
+        self.options = options;
+        self
+    }
+
+    /// Whether the caller asked for a conditional request (`If-Match`).
+    pub fn if_match_set(&self) -> bool {
+        self.options.if_match.is_some()
+    }
+
+    fn ctx(&self) -> CallCtx<'_> {
+        CallCtx {
+            bearer: self.bearer,
+            options: &self.options,
+        }
+    }
 }
 
 impl HostCall<'_> {
@@ -405,11 +665,11 @@ impl HostCall<'_> {
         kind: VerbKind,
         input: Option<&Value>,
     ) -> anyhow::Result<Invocation> {
-        self.host.invoke(route, kind, input, self.bearer).await
+        self.host.invoke(route, kind, input, &self.ctx()).await
     }
 
     pub async fn read_object(&self, path_and_query: &str) -> anyhow::Result<Invocation> {
-        self.host.read_object(path_and_query, self.bearer).await
+        self.host.read_object(path_and_query, &self.ctx()).await
     }
 
     pub async fn list_objects(
@@ -417,8 +677,20 @@ impl HostCall<'_> {
         page_size: Option<u32>,
         page_token: Option<&str>,
     ) -> anyhow::Result<Invocation> {
+        self.list_objects_query(page_size, page_token, None, None)
+            .await
+    }
+
+    /// `list_objects` with the M9 `filter`/`read_mask` query parameters.
+    pub async fn list_objects_query(
+        &self,
+        page_size: Option<u32>,
+        page_token: Option<&str>,
+        filter: Option<&str>,
+        read_mask: Option<&str>,
+    ) -> anyhow::Result<Invocation> {
         self.host
-            .list_objects(page_size, page_token, self.bearer)
+            .list_objects(page_size, page_token, filter, read_mask, &self.ctx())
             .await
     }
 
@@ -429,10 +701,11 @@ impl HostCall<'_> {
         source: &str,
     ) -> anyhow::Result<Invocation> {
         self.host
-            .put_code(route, language, source, self.bearer)
+            .put_code(route, language, source, &self.ctx())
             .await
     }
 
+    #[cfg(test)]
     pub async fn post_module(
         &self,
         route: &str,
@@ -443,21 +716,194 @@ impl HostCall<'_> {
         produces: Option<&str>,
     ) -> anyhow::Result<Invocation> {
         self.host
-            .post_module(route, kind, language, source, calls, produces, self.bearer)
+            .post_module(route, kind, language, source, calls, produces, &self.ctx())
+            .await
+    }
+
+    pub async fn post_module_params(
+        &self,
+        params: &[(String, String)],
+        language: &str,
+        source: &str,
+    ) -> anyhow::Result<Invocation> {
+        self.host
+            .post_module_params(params, language, source, &self.ctx())
             .await
     }
 
     pub async fn delete_code(&self, route: &str) -> anyhow::Result<Invocation> {
-        self.host.delete_code(route, self.bearer).await
+        self.host.delete_code(route, &self.ctx()).await
+    }
+
+    pub async fn verb_get(&self, route: &str, facet: &str) -> anyhow::Result<Invocation> {
+        self.host.verb_get(route, facet, &self.ctx()).await
+    }
+
+    pub async fn verb_get_code(&self, route: &str, max_bytes: usize) -> anyhow::Result<CodeReply> {
+        self.host.verb_get_code(route, max_bytes, &self.ctx()).await
+    }
+
+    pub async fn verb_put(
+        &self,
+        route: &str,
+        facet: &str,
+        body: &Value,
+    ) -> anyhow::Result<Invocation> {
+        self.host
+            .verb_write(reqwest::Method::PUT, route, facet, body, &self.ctx())
+            .await
+    }
+
+    pub async fn verb_post(
+        &self,
+        route: &str,
+        facet: &str,
+        body: &Value,
+    ) -> anyhow::Result<Invocation> {
+        self.host
+            .verb_write(reqwest::Method::POST, route, facet, body, &self.ctx())
+            .await
     }
 
     pub async fn put_object(&self, path: &str, value: &Value) -> anyhow::Result<Invocation> {
-        self.host.put_object(path, value, self.bearer).await
+        self.host.put_object(path, value, &self.ctx()).await
     }
 
     pub async fn delete_object(&self, path: &str) -> anyhow::Result<Invocation> {
-        self.host.delete_object(path, self.bearer).await
+        self.host.delete_object(path, &self.ctx()).await
     }
+
+    /// A request to a registrations/operations path (M9 task 5, D27); see
+    /// `HostClient::registry_request`.
+    pub async fn registry_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> anyhow::Result<Invocation> {
+        self.host
+            .registry_request(method, path, body, &self.ctx())
+            .await
+    }
+
+    /// `PUT {base}/v1/<path>` with the RAW `bytes` and `Content-Type: content_type`
+    /// (the host stores a non-JSON body as a content-addressed blob; M9 task 4). `path` goes
+    /// through `check_blob_path` before anything is sent; a non-2xx reply is
+    /// `Invocation::Problem` (the host's own 413 included).
+    pub async fn put_blob(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> anyhow::Result<Invocation> {
+        crate::route::check_blob_path(path)?;
+        let url = format!("{}/v1/{path}", self.host.base_url);
+        let request = self
+            .host
+            .client
+            .put(&url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes);
+        self.host.execute(request, &self.ctx()).await
+    }
+
+    /// `GET {base}/v1/<path>` returning the body BYTES verbatim (never lossy-decoded as
+    /// text), the stored `Content-Type` and the `ETag`. Same path rules as `put_blob`.
+    /// Unbounded; the tools use `get_blob_bounded`.
+    #[allow(dead_code)]
+    pub async fn get_blob(&self, path: &str) -> anyhow::Result<BlobFetch> {
+        self.get_blob_bounded(path, usize::MAX).await
+    }
+
+    /// `get_blob` that stops reading the moment the body passes `max_bytes` (a declared
+    /// `Content-Length` over the cap is refused before the body is read), failing with
+    /// `BlobTooLarge` rather than truncating.
+    pub async fn get_blob_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> anyhow::Result<BlobFetch> {
+        crate::route::check_blob_path(path)?;
+        let url = format!("{}/v1/{path}", self.host.base_url);
+        let mut request = self.host.client.get(&url);
+        if let Some(token) = self.bearer {
+            request = request.bearer_auth(token);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|err| self.host.classify(err))?;
+        let status = response.status();
+        let header = |name: reqwest::header::HeaderName| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let content_type = header(reqwest::header::CONTENT_TYPE);
+        let etag = header(reqwest::header::ETAG);
+        if status.is_success()
+            && response
+                .content_length()
+                .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| self.host.classify(err))?
+        {
+            // A problem body is small by contract; the cap guards the success body.
+            if status.is_success() && bytes.len() + chunk.len() > max_bytes {
+                return Err(anyhow::Error::new(BlobTooLarge { max_bytes }));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            return Ok(BlobFetch::Problem(Problem::from_http(
+                status.as_u16(),
+                content_type.as_deref(),
+                &bytes,
+            )));
+        }
+        Ok(BlobFetch::Ok(BlobReply {
+            bytes,
+            content_type,
+            etag,
+        }))
+    }
+}
+
+/// A blob body longer than the cap the caller set.
+#[derive(Debug)]
+pub struct BlobTooLarge {
+    pub max_bytes: usize,
+}
+
+impl std::fmt::Display for BlobTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the blob is larger than {} bytes", self.max_bytes)
+    }
+}
+
+impl std::error::Error for BlobTooLarge {}
+
+/// A fetched blob: the exact bytes plus the headers `get_blob` reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobReply {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+    pub etag: Option<String>,
+}
+
+/// `HostCall::get_blob`'s outcome: the blob, or the host's problem reply (404, 403, ...).
+#[derive(Debug)]
+pub enum BlobFetch {
+    Ok(BlobReply),
+    Problem(Problem),
 }
 
 // Hand-rolled mock HTTP server (per M0-A brief: no wiremock), factored into its own
@@ -470,6 +916,7 @@ pub(crate) mod mock {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
+    #[derive(Clone)]
     pub(crate) struct CapturedRequest {
         pub(crate) method: String,
         pub(crate) path: String,
@@ -531,6 +978,95 @@ pub(crate) mod mock {
         (format!("http://{addr}"), handle)
     }
 
+    /// A canned reply: status, extra header lines (each ending `\r\n`), body.
+    pub(crate) type Reply = (u16, String, Vec<u8>);
+
+    /// A JSON reply with `content-type: application/json`.
+    pub(crate) fn json_reply(status: u16, body: &serde_json::Value) -> Reply {
+        (
+            status,
+            "content-type: application/json\r\n".to_string(),
+            body.to_string().into_bytes(),
+        )
+    }
+
+    /// A `problem+json` reply.
+    pub(crate) fn problem_reply(status: u16, detail: &str) -> Reply {
+        (
+            status,
+            "content-type: application/problem+json\r\n".to_string(),
+            serde_json::json!({"status": status, "detail": detail})
+                .to_string()
+                .into_bytes(),
+        )
+    }
+
+    /// A mock host that answers by ROUTE (a handler sees every request and decides), not
+    /// by arrival order, and keeps serving until dropped. A regression that sends more,
+    /// fewer or different requests than expected therefore fails an assertion on
+    /// `requests()` instead of leaving a `JoinHandle` awaited forever.
+    pub(crate) struct MockHost {
+        pub(crate) url: String,
+        captured: std::sync::Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockHost {
+        pub(crate) fn requests(&self) -> Vec<CapturedRequest> {
+            self.captured
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for MockHost {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    pub(crate) async fn mock_router(
+        mut handler: impl FnMut(&CapturedRequest) -> Reply + Send + 'static,
+    ) -> MockHost {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let request = read_request(&mut socket).await;
+                let (status, extra_headers, body) = handler(&request);
+                if let Ok(mut guard) = sink.lock() {
+                    guard.push(request);
+                }
+                let head = format!(
+                    "HTTP/1.1 {status} status\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+                let _ = socket.flush().await;
+            }
+        });
+        MockHost {
+            url: format!("http://{addr}"),
+            captured,
+            task,
+        }
+    }
+
+    /// Await `fut`, failing the test (rather than hanging it) after 15 s. Every M9 test
+    /// that awaits a mock goes through this, so a regressed bridge is a crisp red.
+    pub(crate) async fn bounded<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(15), fut)
+            .await
+            .expect("test future did not finish within 15 s (a hang is a failure)")
+    }
+
     /// Read a request head (method/path/headers) off `socket`, then the declared
     /// `Content-Length` bytes of body, if any.
     async fn read_request(socket: &mut TcpStream) -> CapturedRequest {
@@ -585,7 +1121,7 @@ pub(crate) mod mock {
 
 #[cfg(test)]
 mod tests {
-    use super::mock::mock_once;
+    use super::mock::{mock_once, mock_router, problem_reply};
     use super::*;
 
     #[tokio::test]
@@ -996,6 +1532,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_and_delete_object_refuse_a_whitespace_padded_path_before_any_request() {
+        let (url, _handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let h = host.with_bearer(None);
+        assert!(h.delete_object(" library/book/1").await.is_err());
+        assert!(h.delete_object("library/book/1 ").await.is_err());
+        assert!(h.put_object(" library/book/1", &json!({})).await.is_err());
+    }
+
+    #[tokio::test]
     async fn delete_object_404_problem() {
         let body: &'static [u8] = br#"{"status": 404, "detail": "no object data"}"#;
         let (url, _handle) =
@@ -1223,5 +1769,250 @@ mod tests {
 
         let captured = handle.await.unwrap();
         assert_eq!(captured.header("authorization"), None);
+    }
+
+    // --- M9: request options (If-Match / Idempotency-Key) ------------------------------
+
+    #[tokio::test]
+    async fn if_match_option_is_sent_as_an_if_match_header_on_put_object() {
+        let (url, handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        host.with_bearer(None)
+            .with_options(RequestOptions {
+                if_match: Some("\"v1\"".to_string()),
+                idempotency_key: None,
+            })
+            .put_object("library/book/1", &json!({"title": "Dune"}))
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.header("if-match"), Some("\"v1\""));
+        assert_eq!(captured.header("idempotency-key"), None);
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_option_is_sent_as_an_idempotency_key_header_on_an_action() {
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", b"{}").await;
+        let host = HostClient::new(&url, None).unwrap();
+        host.with_bearer(None)
+            .with_options(RequestOptions {
+                if_match: None,
+                idempotency_key: Some("k-123".to_string()),
+            })
+            .invoke("docs:publish", VerbKind::Action, None)
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "POST");
+        assert_eq!(captured.header("idempotency-key"), Some("k-123"));
+        assert_eq!(captured.header("if-match"), None);
+    }
+
+    #[tokio::test]
+    async fn no_options_means_neither_header_is_sent() {
+        let (url, handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        host.with_bearer(None)
+            .with_options(RequestOptions::default())
+            .put_object("library/book/1", &json!({"title": "Dune"}))
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.header("if-match"), None);
+        assert_eq!(captured.header("idempotency-key"), None);
+    }
+
+    #[test]
+    fn if_match_without_conditional_requests_is_refused_naming_the_feature() {
+        let opts = RequestOptions {
+            if_match: Some("\"v1\"".to_string()),
+            idempotency_key: None,
+        };
+        let err = opts.check_advertised(&[]).unwrap_err();
+        assert!(err.contains("conditional-requests"), "{err}");
+        assert!(opts
+            .check_advertised(&["conditional-requests".to_string()])
+            .is_ok());
+    }
+
+    #[test]
+    fn options_that_need_no_feature_are_never_refused() {
+        assert!(RequestOptions::default().check_advertised(&[]).is_ok());
+        let idem = RequestOptions {
+            if_match: None,
+            idempotency_key: Some("k".to_string()),
+        };
+        assert!(idem.check_advertised(&[]).is_ok());
+    }
+    /// Review M2: `verb_url` is the last line of defence. A caller that skipped its own
+    /// check still cannot put an unsafe route on the wire, on any verb call.
+    #[tokio::test]
+    async fn every_verb_call_refuses_an_unsafe_route_before_sending_anything() {
+        let mock =
+            crate::host::mock::mock_router(|_| crate::host::mock::json_reply(200, &json!({})))
+                .await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let call = host.with_bearer(None);
+        for route in [
+            "a%2Fb:pol",
+            "demo/../demo:pol",
+            "demo/./demo:pol",
+            "a?b:pol",
+            "demo:pol/policy",
+        ] {
+            assert!(
+                call.put_code(route, "text/javascript", "x").await.is_err(),
+                "{route}"
+            );
+            assert!(call.delete_code(route).await.is_err(), "{route}");
+            assert!(call.verb_get(route, "meta").await.is_err(), "{route}");
+            assert!(call.verb_get_code(route, 100).await.is_err(), "{route}");
+            assert!(
+                call.verb_put(route, "policy", &json!({})).await.is_err(),
+                "{route}"
+            );
+            assert!(
+                call.verb_post(route, "rollback", &json!({})).await.is_err(),
+                "{route}"
+            );
+            assert!(
+                call.invoke(route, VerbKind::Function, None).await.is_err(),
+                "{route}"
+            );
+        }
+        assert!(mock.requests().is_empty(), "{:?}", mock.requests().len());
+    }
+
+    // --- M9 task 4: put_blob / get_blob host calls (D26) ------------------------------
+
+    /// Not valid UTF-8 and holding a NUL, so a text round-trip corrupts it.
+    const PNGISH: [u8; 12] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80,
+    ];
+
+    #[tokio::test]
+    async fn put_blob_sends_the_raw_bytes_with_the_given_content_type() {
+        let mock = mock_router(|_| (201, String::new(), Vec::new())).await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let result = host
+            .with_bearer(Some("tok"))
+            .put_blob("art/logo", PNGISH.to_vec(), "image/png")
+            .await
+            .unwrap();
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1, "exactly one request, no preamble");
+        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(reqs[0].path, "/v1/art/logo");
+        assert_eq!(reqs[0].header("content-type"), Some("image/png"));
+        assert_eq!(reqs[0].header("authorization"), Some("Bearer tok"));
+        assert_eq!(reqs[0].body, PNGISH.to_vec(), "bytes verbatim");
+        assert!(matches!(result, Invocation::Ok { status: 201, .. }));
+    }
+
+    #[tokio::test]
+    async fn put_blob_surfaces_the_hosts_413_as_a_problem() {
+        let mock = mock_router(|_| problem_reply(413, "blob exceeds the cap")).await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        match host
+            .with_bearer(None)
+            .put_blob("art/logo", PNGISH.to_vec(), "image/png")
+            .await
+            .unwrap()
+        {
+            Invocation::Problem(p) => assert_eq!(p.status, Some(413)),
+            Invocation::Ok { .. } => panic!("a 413 must be a problem"),
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_calls_refuse_a_facet_or_unsafe_path_before_anything_is_sent() {
+        let mock = mock_router(|_| (204, String::new(), Vec::new())).await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        // control: a plain path is sent, so an empty request log below means "refused"
+        host.with_bearer(None)
+            .put_blob("art/ok", vec![1], "image/png")
+            .await
+            .unwrap();
+        let sent_before = mock.requests().len();
+        assert_eq!(sent_before, 1);
+        for p in [
+            " art/x",
+            "art/x ",
+            "art/x?meta=policy",
+            "art/x#frag",
+            "art/x:verb",
+            "art/x/policy?raw=1",
+            "art/%2e%2e/x",
+            "art/../x",
+            "art/./x",
+            "art/a%2Fb",
+            "art\\x",
+            "art/\nx",
+        ] {
+            let call = host.with_bearer(None);
+            assert!(
+                call.put_blob(p, vec![1], "image/png").await.is_err(),
+                "put_blob {p:?} must be refused"
+            );
+            assert!(
+                call.get_blob(p).await.is_err(),
+                "get_blob {p:?} must be refused"
+            );
+        }
+        assert_eq!(
+            mock.requests().len(),
+            sent_before,
+            "a refused path must send nothing: {:?}",
+            mock.requests()
+                .iter()
+                .map(|r| r.path.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_blob_returns_the_exact_bytes_content_type_and_etag() {
+        let mock = mock_router(|_| {
+            (
+                200,
+                "content-type: image/png\r\netag: \"abc123\"\r\n".to_string(),
+                PNGISH.to_vec(),
+            )
+        })
+        .await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let fetched = host
+            .with_bearer(Some("tok"))
+            .get_blob("art/logo")
+            .await
+            .unwrap();
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(reqs[0].path, "/v1/art/logo");
+        assert_eq!(reqs[0].header("authorization"), Some("Bearer tok"));
+        match fetched {
+            BlobFetch::Ok(reply) => {
+                assert_eq!(reply.bytes, PNGISH.to_vec(), "bytes are not text-decoded");
+                assert_eq!(reply.content_type.as_deref(), Some("image/png"));
+                assert_eq!(reply.etag.as_deref(), Some("\"abc123\""));
+            }
+            BlobFetch::Problem(p) => panic!("expected the blob, got {p:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn get_blob_surfaces_a_404_as_a_problem() {
+        let mock = mock_router(|_| problem_reply(404, "no such object")).await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        match host
+            .with_bearer(None)
+            .get_blob("art/missing")
+            .await
+            .unwrap()
+        {
+            BlobFetch::Problem(p) => assert_eq!(p.status, Some(404)),
+            BlobFetch::Ok(_) => panic!("a 404 must be a problem"),
+        }
     }
 }

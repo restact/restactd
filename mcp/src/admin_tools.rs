@@ -1,0 +1,483 @@
+//! M9 bridge tools beyond M2/M7/M8 (DESIGN.md D22): the flag matrix, the tool
+//! declarations that hang off it, and the call-time refusal that backs the listing.
+//!
+//! Which tool is listed under which gate, and that a gated call is refused at call time,
+//! never by the listing alone. The bodies live beside their tool family (`verb_admin`,
+//! `blobs`, `registrations`, D23-D27); a tool declared here with no body yet answers with
+//! a loud `not_implemented` tool error, never a silent no-op.
+
+use std::sync::Arc;
+
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
+use rmcp::ErrorData as McpError;
+use serde_json::{json, Value};
+
+use crate::discovery::DiscoveryDoc;
+use crate::tools::Gates;
+
+pub(crate) const GET_VERB: &str = "get_verb";
+pub(crate) const VERB_HISTORY: &str = "verb_history";
+pub(crate) const GET_POLICY: &str = "get_policy";
+pub(crate) const HOST_FEATURES: &str = "host_features";
+pub(crate) const LIST_REGISTRATIONS: &str = "list_registrations";
+pub(crate) const GET_OPERATION: &str = "get_operation";
+pub(crate) const ROLLBACK_VERB: &str = "rollback_verb";
+pub(crate) const SET_VERB_POLICY: &str = "set_verb_policy";
+pub(crate) const SET_VERB_PROPS: &str = "set_verb_props";
+pub(crate) const CREATE_SCHEDULE: &str = "create_schedule";
+pub(crate) const CREATE_SUBSCRIPTION: &str = "create_subscription";
+pub(crate) const DELETE_REGISTRATION: &str = "delete_registration";
+pub(crate) const PUT_BLOB: &str = "put_blob";
+pub(crate) const GET_BLOB: &str = "get_blob";
+
+/// Every tool name this module owns, so `tools::RESERVED_NAMES` (which keeps a
+/// discovered verb from shadowing a built-in) and `bridge::call_tool`'s reserved-name
+/// dispatch both read ONE list.
+pub(crate) const ALL: [&str; 14] = [
+    GET_VERB,
+    VERB_HISTORY,
+    GET_POLICY,
+    HOST_FEATURES,
+    LIST_REGISTRATIONS,
+    GET_OPERATION,
+    ROLLBACK_VERB,
+    SET_VERB_POLICY,
+    SET_VERB_PROPS,
+    CREATE_SCHEDULE,
+    CREATE_SUBSCRIPTION,
+    DELETE_REGISTRATION,
+    PUT_BLOB,
+    GET_BLOB,
+];
+
+/// The tools that accept `if_match`: exactly where the host enforces `If-Match`
+/// (the data plane, and `PUT :verb/code` — which is `deploy_verb` on a REDEPLOY; a new
+/// route goes through `POST /v1/modules`, which ignores it, so `deploy_impl` refuses it
+/// there). Every other built-in refuses the option rather than send it unenforced.
+const IF_MATCH_TOOLS: [&str; 3] = [
+    crate::tools::PUT_OBJECT_TOOL_NAME,
+    crate::tools::DELETE_OBJECT_TOOL_NAME,
+    crate::tools::DEPLOY_VERB_TOOL_NAME,
+];
+
+/// The tool error for an `if_match` on a route the host does not enforce it on.
+pub(crate) fn if_match_unenforced(what: &str) -> CallToolResult {
+    let message = format!(
+        "'if_match' is not supported on {what}: the host does not enforce If-Match on that \
+         route, so the request was not sent (a conditional write that ran unconditionally \
+         would be worse than none)"
+    );
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "if_match not enforced",
+        "detail": message,
+    }));
+    result.content = vec![ContentBlock::text(message)];
+    result
+}
+
+/// `Some(tool error)` when `arguments` carry `if_match` and `name` is not one of the
+/// host-enforced tools. Checked at call time by every built-in dispatcher.
+pub(crate) fn if_match_refusal(
+    name: &str,
+    arguments: Option<&JsonObject>,
+) -> Option<CallToolResult> {
+    let given = arguments
+        .and_then(|args| args.get("if_match"))
+        .is_some_and(|v| !v.is_null());
+    (given && !IF_MATCH_TOOLS.contains(&name)).then(|| if_match_unenforced(&format!("'{name}'")))
+}
+
+/// `deploy_verb` arguments that need `VERBSMITH_ALLOW_VERB_ADMIN`.
+pub(crate) const VERB_ADMIN_DEPLOY_ARGS: [&str; 3] = ["runs_as", "invoker", "exec"];
+
+pub(crate) fn is_admin_tool(name: &str) -> bool {
+    ALL.contains(&name)
+}
+
+/// The call-time refusal for a gated tool: `Some(reason)` when `gates` do not open
+/// `name`. The listing in `tools/list` uses the same predicate through
+/// `tools::build_catalog_with_gates`, but a client can name a tool it never saw listed
+/// (a cached list, a guess), so `bridge::call_tool` asks this again.
+pub(crate) fn refusal(name: &str, gates: &Gates) -> Option<String> {
+    let (open, needs) = match name {
+        ROLLBACK_VERB => (gates.allow_deploy, "VERBSMITH_ALLOW_DEPLOY"),
+        SET_VERB_POLICY | SET_VERB_PROPS => (gates.allow_verb_admin, "VERBSMITH_ALLOW_VERB_ADMIN"),
+        CREATE_SCHEDULE | CREATE_SUBSCRIPTION | DELETE_REGISTRATION => {
+            (gates.allow_registrations, "VERBSMITH_ALLOW_REGISTRATIONS")
+        }
+        PUT_BLOB => {
+            if !gates.allow_data_writes {
+                return Some(format!(
+                    "'{name}' is disabled: VERBSMITH_ALLOW_DATA_WRITES=false"
+                ));
+            }
+            (gates.file_root, "VERBSMITH_FILE_ROOT")
+        }
+        GET_BLOB => (gates.file_root, "VERBSMITH_FILE_ROOT"),
+        _ => return None,
+    };
+    (!open).then(|| format!("'{name}' is disabled: {needs} is not set"))
+}
+
+/// The call-time refusal for `deploy_verb`'s admin-only arguments: naming one without
+/// `VERBSMITH_ALLOW_VERB_ADMIN` is `invalid_params`, whatever `tools/list` showed.
+pub(crate) fn check_deploy_args(
+    arguments: Option<&JsonObject>,
+    gates: &Gates,
+) -> Result<(), McpError> {
+    let Some(arguments) = arguments else {
+        return Ok(());
+    };
+    for key in VERB_ADMIN_DEPLOY_ARGS {
+        if arguments.contains_key(key) && !gates.allow_verb_admin {
+            return Err(McpError::invalid_params(
+                format!(
+                    "deploy_verb argument '{key}' is disabled: VERBSMITH_ALLOW_VERB_ADMIN is not set"
+                ),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Which gated tools the catalog lists. `any_host` answers "does at least one host
+/// advertise this feature token" (the registration tools need the host's own feature as
+/// well as the flag).
+pub(crate) fn tools_for(
+    gates: &Gates,
+    docs: &[&DiscoveryDoc],
+    multi_host: bool,
+    host_names: &[&str],
+) -> Vec<Tool> {
+    let any_host = |token: &str| docs.iter().any(|d| d.service.has_feature(token));
+    let mut out = vec![
+        read_tool(
+            GET_VERB,
+            "Reads a verb: its descriptor (GET <object>:<verb>/meta) and its policy (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error). With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to VERBSMITH_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document.",
+            props(&[
+                ("object", string("The object part of the route.")),
+                ("verb", string("The verb name.")),
+                ("source", boolean("Also return the verb's source text.")),
+            ]),
+            &["object", "verb"],
+            multi_host,
+            host_names,
+        ),
+        read_tool(
+            VERB_HISTORY,
+            "Lists a verb's deploy history, newest first, with the current hash (GET <object>:<verb>/history). Each entry's sha256, sourceSha256 and sourceMediaType are what rollback_verb takes.",
+            props(&[
+                ("object", string("The object part of the route.")),
+                ("verb", string("The verb name.")),
+            ]),
+            &["object", "verb"],
+            multi_host,
+            host_names,
+        ),
+        read_tool(
+            GET_POLICY,
+            "Reads an object's access policy (GET /v1/<path>?meta=policy); needs the host's `object-policy-read` feature. Use this, not get_object, for an object's policy.",
+            props(&[
+                ("path", string("The object's path.")),
+                ("raw", boolean("Return the stored policy rather than the effective one (adds raw=1).")),
+            ]),
+            &["path"],
+            multi_host,
+            host_names,
+        ),
+        read_tool(
+            HOST_FEATURES,
+            "Returns the host's advertised optional features and service configuration, from a fresh discovery fetch: `{features, serviceConfig}`.",
+            props(&[]),
+            &[],
+            multi_host,
+            host_names,
+        ),
+    ];
+
+    if any_host("schedules") || any_host("verb-subscriptions") {
+        out.push(
+            read_tool(
+                LIST_REGISTRATIONS,
+                "Lists the host's schedules and event subscriptions (GET /v1/schedules, GET /v1/subscriptions), one list per kind the host advertises: `{schedules?, subscriptions?}`. Each entry carries its id, which delete_registration takes with its kind.",
+                props(&[]),
+                &[],
+                multi_host,
+                host_names,
+            ),
+        );
+    }
+    if any_host("async-operations") {
+        out.push(
+            read_tool(
+                GET_OPERATION,
+                "Reads an async operation's status (GET /operations/<id>), e.g. the `callId` (or the last segment of `statusUrl`) from a 202 response: `{done, result | error, ...}`. Needs the host's `async-operations` feature.",
+                props(&[("id", string("The operation id."))]),
+                &["id"],
+                multi_host,
+                host_names,
+            ),
+        );
+    }
+
+    if gates.allow_deploy {
+        out.push(write_tool(
+            ROLLBACK_VERB,
+            "Restores a prior version of a verb from its history (POST <object>:<verb>/rollback). Take the hashes from verb_history; for a source verb pass the entry's sourceSha256 and sourceMediaType too (its sha256 is the shared runner hash, so sha256 alone cannot name a source version).",
+            props(&[
+                ("object", string("The object part of the route.")),
+                ("verb", string("The verb name.")),
+                ("sha256", string("The history entry's hash to restore.")),
+                ("sourceSha256", string("The history entry's sourceSha256, when it has one.")),
+                (
+                    "sourceMediaType",
+                    string("The history entry's sourceMediaType, when it has one."),
+                ),
+            ]),
+            &["object", "verb", "sha256"],
+            multi_host,
+            host_names,
+        ));
+    }
+    if gates.allow_verb_admin {
+        out.push(write_tool(
+            SET_VERB_POLICY,
+            "Sets a verb's read/execute/write policy (PUT <object>:<verb>/policy). The merge is per action: an action you leave out keeps its current value, so {\"execute\": [\"owner\"]} changes only execute. There is no ownership transfer: an `owner` key is refused.",
+            props(&[
+                ("object", string("The object part of the route.")),
+                ("verb", string("The verb name.")),
+                (
+                    "policy",
+                    json!({
+                        "type": "object",
+                        "description": "The actions to set; each is a matcher string or an array of matcher strings (e.g. \"public\", \"owner\", \"sub:alice\"). Name only what should change.",
+                        "additionalProperties": false,
+                        "minProperties": 1,
+                        "properties": {
+                            "read": policy_action("Who may read the verb's descriptor, source and history."),
+                            "execute": policy_action("Who may invoke the verb."),
+                            "write": policy_action("Who may redeploy, roll back and edit the verb."),
+                        },
+                    }),
+                ),
+            ]),
+            &["object", "verb", "policy"],
+            multi_host,
+            host_names,
+        ));
+        out.push(write_tool(
+            SET_VERB_PROPS,
+            "Replaces a verb's declared data properties (PUT <object>:<verb>/props) with the array you give; send the whole list.",
+            props(&[
+                ("object", string("The object part of the route.")),
+                ("verb", string("The verb name.")),
+                (
+                    "dataProperties",
+                    json!({
+                        "type": "array",
+                        "description": "The complete list of declarations; an empty array removes them all.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "scope": {"type": "string", "enum": ["instance", "shared"]},
+                                "final": {"type": "boolean"},
+                                "type": {"type": "string"},
+                                "default": {"type": "string"},
+                                "inherit": {"type": "boolean"},
+                            },
+                            "required": ["name"],
+                        },
+                    }),
+                ),
+            ]),
+            &["object", "verb", "dataProperties"],
+            multi_host,
+            host_names,
+        ));
+    }
+    if gates.allow_registrations {
+        if any_host("schedules") {
+            out.push(write_tool(
+                CREATE_SCHEDULE,
+                "Creates a schedule (POST /v1/schedules): the host invokes the `target` action route every `intervalSeconds` seconds (the host enforces its own minimum). Returns the schedule with its id.",
+                props(&[
+                    ("target", string("The action route to run, like \"npc:tick\" (<object>:<verb>).")),
+                    (
+                        "intervalSeconds",
+                        json!({"type": "integer", "minimum": 1, "description": "Seconds between runs."}),
+                    ),
+                ]),
+                &["target", "intervalSeconds"],
+                multi_host,
+                host_names,
+            ));
+        }
+        if any_host("verb-subscriptions") {
+            out.push(write_tool(
+                CREATE_SUBSCRIPTION,
+                "Creates a subscription (POST /v1/subscriptions): when `topic` changes the host invokes the `target` action route. Returns the subscription with its id.",
+                props(&[
+                    ("topic", string("An object path, or a reserved host topic like \"@host/checkpoint\".")),
+                    ("target", string("The action route to run, like \"npc:react\" (<object>:<verb>).")),
+                    ("event", string("Only this event name; omit it for every event. A data-plane write publishes \"onCreate\" or \"onChange\", a delete \"onDelete\"; any other name fires only if a verb publishes it.")),
+                ]),
+                &["topic", "target"],
+                multi_host,
+                host_names,
+            ));
+        }
+        if any_host("schedules") || any_host("verb-subscriptions") {
+            out.push(write_tool(
+                DELETE_REGISTRATION,
+                "Deletes a schedule or a subscription (DELETE /v1/schedules/<id> or /v1/subscriptions/<id>). `kind` is REQUIRED (\"schedule\" or \"subscription\"): the collection is never guessed from the id. list_registrations shows which collection holds each id.",
+                props(&[
+                    ("id", string("The registration id.")),
+                    (
+                        "kind",
+                        json!({"type": "string", "enum": ["schedule", "subscription"], "description": "Which collection the id is in."}),
+                    ),
+                ]),
+                &["id", "kind"],
+                multi_host,
+                host_names,
+            ));
+        }
+    }
+    if gates.file_root && any_host("binary-values") {
+        if gates.allow_data_writes {
+            out.push(write_tool(
+                PUT_BLOB,
+                "Uploads a file under VERBSMITH_FILE_ROOT as an object's binary value (PUT /v1/<path> with the raw bytes). The file path is relative to the root and may not climb out of it or follow a symlink out; files over VERBSMITH_MAX_BLOB_BYTES are refused before anything is sent.",
+                props(&[
+                    ("path", string("The object's path.")),
+                    ("file", string("A file path under VERBSMITH_FILE_ROOT.")),
+                    ("content_type", string("The media type to store, like image/png. A JSON type (application/json, text/json, +json) is refused: the host would merge it into the properties; use put_object.")),
+                ]),
+                &["path", "file", "content_type"],
+                multi_host,
+                host_names,
+            ));
+        }
+        out.push(write_tool(
+            GET_BLOB,
+            "Downloads an object's binary value to a file under VERBSMITH_FILE_ROOT (never overwrites unless overwrite is true, never creates directories). Returns {bytes, contentType, etag}; with inline: true returns base64 instead (at most 64 KiB) and writes no file.",
+            props(&[
+                ("path", string("The object's path.")),
+                ("file", string("A file path under VERBSMITH_FILE_ROOT.")),
+                ("overwrite", boolean("Replace an existing file.")),
+                (
+                    "inline",
+                    boolean("Return the bytes as base64 (at most 64 KiB) instead of writing the file."),
+                ),
+            ]),
+            &["path", "file"],
+            multi_host,
+            host_names,
+        ));
+    }
+    out
+}
+
+/// The error a declared-but-unbuilt tool answers a call with.
+pub(crate) fn not_implemented(name: &str) -> CallToolResult {
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "not implemented",
+        "detail": format!("'{name}' is declared but not implemented in this build yet"),
+    }));
+    result.content = vec![ContentBlock::text(format!(
+        "'{name}' is declared but not implemented in this build yet"
+    ))];
+    result
+}
+
+/// `host_features`'s body: `{features, serviceConfig}` from a discovery fetch.
+pub(crate) fn host_features_result(doc: &DiscoveryDoc) -> CallToolResult {
+    let service_config = serde_json::to_value(&doc.service).unwrap_or(Value::Null);
+    crate::tools::json_success_result(json!({
+        "features": doc.service.features,
+        "serviceConfig": service_config,
+    }))
+}
+
+type Props = serde_json::Map<String, Value>;
+
+fn props(entries: &[(&str, Value)]) -> Props {
+    entries
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect()
+}
+
+fn string(description: &str) -> Value {
+    json!({"type": "string", "description": description})
+}
+
+fn policy_action(description: &str) -> Value {
+    json!({
+        "description": description,
+        "anyOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"type": "string"}},
+        ],
+    })
+}
+
+fn boolean(description: &str) -> Value {
+    json!({"type": "boolean", "description": description})
+}
+
+fn tool(
+    name: &'static str,
+    description: &str,
+    mut properties: Props,
+    required: &[&str],
+    multi_host: bool,
+    host_names: &[&str],
+    annotations: ToolAnnotations,
+) -> Tool {
+    if multi_host {
+        crate::tools::insert_host_property(&mut properties, host_names);
+    }
+    let schema: Arc<JsonObject> = crate::tools::exact_schema(properties, required);
+    Tool::new(name, description.to_string(), schema).annotate(annotations)
+}
+
+fn read_tool(
+    name: &'static str,
+    description: &str,
+    properties: Props,
+    required: &[&str],
+    multi_host: bool,
+    host_names: &[&str],
+) -> Tool {
+    tool(
+        name,
+        description,
+        properties,
+        required,
+        multi_host,
+        host_names,
+        ToolAnnotations::new().read_only(true).idempotent(true),
+    )
+}
+
+fn write_tool(
+    name: &'static str,
+    description: &str,
+    properties: Props,
+    required: &[&str],
+    multi_host: bool,
+    host_names: &[&str],
+) -> Tool {
+    tool(
+        name,
+        description,
+        properties,
+        required,
+        multi_host,
+        host_names,
+        ToolAnnotations::new().open_world(false),
+    )
+}

@@ -13,13 +13,14 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 
+use crate::admin_tools;
 use crate::discovery::VerbKind;
 use crate::forge;
 use crate::guide;
-use crate::host::{self, HostClient, Invocation};
+use crate::host::{self, HostClient, Invocation, RequestOptions};
 use crate::openapi::LoadedDoc;
 use crate::resources;
-use crate::tools::{self, Catalog, CatalogEntry, HostDiscovery};
+use crate::tools::{self, Catalog, CatalogEntry, Gates, HostDiscovery};
 
 /// The `verbsmith:spec/openapi[/name]` resource URI base (M5-R2 field-fix, broadened by
 /// M3/ADR-0054): whatever OpenAPI document `openapi::resolve`'s chain landed on for a
@@ -126,6 +127,20 @@ pub struct VerbsmithServer {
     // doc comment); a host WITHOUT one keeps getting another chance on every
     // `tools/list` until something resolves.
     openapi_env_configured: Vec<bool>,
+    // M9 (D22): the opt-in gates beyond `allow_deploy`/`allow_data_writes`. All default
+    // closed; `with_opt_in` opens them. Consulted in layer one (`refresh_catalog`'s
+    // listing) and layer two (`call_tool`'s call-time refusal), never one alone.
+    allow_verb_admin: bool,
+    allow_registrations: bool,
+    // `VERBSMITH_FILE_ROOT` is set (the gate), and the directory itself (what `blobs.rs`
+    // confines every read and write to). `file_root` without a path cannot happen from
+    // `main`; a test that opens only the gate gets a call-time refusal from `blobs::call`.
+    file_root: bool,
+    file_root_path: Option<std::path::PathBuf>,
+    // `VERBSMITH_MAX_BLOB_BYTES` (D26): the largest file `put_blob` sends or `get_blob` saves.
+    max_blob_bytes: usize,
+    // `VERBSMITH_MAX_SOURCE_BYTES` (D24): the largest source `get_verb` returns.
+    max_source_bytes: usize,
 }
 
 impl VerbsmithServer {
@@ -150,7 +165,132 @@ impl VerbsmithServer {
             page_size,
             docs: tokio::sync::RwLock::new(docs),
             openapi_env_configured,
+            allow_verb_admin: false,
+            allow_registrations: false,
+            file_root: false,
+            file_root_path: None,
+            max_blob_bytes: crate::blobs::DEFAULT_MAX_BLOB_BYTES,
+            max_source_bytes: crate::verb_admin::DEFAULT_MAX_SOURCE_BYTES,
         }
+    }
+
+    /// Set `VERBSMITH_MAX_SOURCE_BYTES` (the default is 256 KiB).
+    pub fn with_max_source_bytes(mut self, max_source_bytes: usize) -> VerbsmithServer {
+        self.max_source_bytes = max_source_bytes;
+        self
+    }
+
+    pub(crate) fn max_source_bytes(&self) -> usize {
+        self.max_source_bytes
+    }
+
+    /// Open the M9 opt-in gates (`VERBSMITH_ALLOW_VERB_ADMIN`,
+    /// `VERBSMITH_ALLOW_REGISTRATIONS`, `VERBSMITH_FILE_ROOT`). A builder rather than three
+    /// more positional booleans on `new`, so every existing caller keeps every gate closed.
+    pub fn with_opt_in(
+        mut self,
+        allow_verb_admin: bool,
+        allow_registrations: bool,
+        file_root: bool,
+    ) -> VerbsmithServer {
+        self.allow_verb_admin = allow_verb_admin;
+        self.allow_registrations = allow_registrations;
+        self.file_root = file_root;
+        self
+    }
+
+    /// Confine `put_blob`/`get_blob` to `root` (`VERBSMITH_FILE_ROOT`) and open their gate.
+    pub fn with_file_root(mut self, root: std::path::PathBuf) -> VerbsmithServer {
+        self.file_root = true;
+        self.file_root_path = Some(root);
+        self
+    }
+
+    /// Set `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB).
+    pub fn with_max_blob_bytes(mut self, max_blob_bytes: usize) -> VerbsmithServer {
+        self.max_blob_bytes = max_blob_bytes;
+        self
+    }
+
+    pub(crate) fn file_root(&self) -> Option<&std::path::Path> {
+        self.file_root_path.as_deref()
+    }
+
+    pub(crate) fn max_blob_bytes(&self) -> usize {
+        self.max_blob_bytes
+    }
+
+    /// Every gate, as the catalog and the call-time refusal read them.
+    fn gates(&self) -> Gates {
+        Gates {
+            allow_deploy: self.allow_deploy,
+            allow_data_writes: self.allow_data_writes,
+            allow_verb_admin: self.allow_verb_admin,
+            allow_registrations: self.allow_registrations,
+            file_root: self.file_root,
+        }
+    }
+
+    /// The caller's `if_match` / `idempotency_key` arguments as request options. A
+    /// non-string value is `invalid_params`, never silently ignored.
+    fn request_options(
+        arguments: Option<&rmcp::model::JsonObject>,
+    ) -> Result<RequestOptions, McpError> {
+        let read = |key: &str| -> Result<Option<String>, McpError> {
+            match arguments.and_then(|args| args.get(key)) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+                Some(_) => Err(McpError::invalid_params(
+                    format!("'{key}' must be a string"),
+                    None,
+                )),
+            }
+        };
+        Ok(RequestOptions {
+            if_match: read("if_match")?,
+            idempotency_key: read("idempotency_key")?,
+        })
+    }
+
+    /// `discover_or_error` for a TOOL call: a deadline overrun comes back as `Ok(Err(tool
+    /// error))` that says it timed out, anything else stays the protocol error.
+    pub(crate) async fn discover_for_tool(
+        host: &HostClient,
+        bearer: Option<&str>,
+    ) -> Result<Result<crate::discovery::DiscoveryDoc, CallToolResult>, McpError> {
+        match host.with_bearer(bearer).discover().await {
+            Ok(doc) => Ok(Ok(doc)),
+            Err(err) if err.downcast_ref::<host::RequestTimedOut>().is_some() => {
+                match tools::host_failure(err) {
+                    Ok(result) => Ok(Err(result)),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(err) => Err(McpError::internal_error(
+                format!("discovery failed: {err}"),
+                None,
+            )),
+        }
+    }
+
+    /// `Some(tool error)` when `options` name a feature this host does not advertise —
+    /// the one fresh discovery fetch happens only when an option was actually given.
+    async fn refuse_unadvertised(
+        host: &HostClient,
+        bearer: Option<&str>,
+        options: &RequestOptions,
+    ) -> Result<Option<CallToolResult>, McpError> {
+        if options.is_empty() {
+            return Ok(None);
+        }
+        let doc = match Self::discover_for_tool(host, bearer).await? {
+            Ok(doc) => doc,
+            Err(timed_out) => return Ok(Some(timed_out)),
+        };
+        Ok(options
+            .check_advertised(&doc.service.features)
+            .err()
+            .map(|message| tools::option_refusal(&message)))
     }
 
     /// Every `verbsmith:spec/openapi[/name]` resource this server currently has a doc
@@ -283,12 +423,8 @@ impl VerbsmithServer {
                 schemas: docs[*idx].as_ref().map(|d| &d.schemas),
             })
             .collect();
-        let catalog = tools::build_catalog(
-            &host_discoveries,
-            self.multi_host(),
-            self.allow_deploy,
-            self.allow_data_writes,
-        );
+        let catalog =
+            tools::build_catalog_with_gates(&host_discoveries, self.multi_host(), &self.gates());
         *self.catalog.write().await = Some(catalog);
         Ok(())
     }
@@ -647,6 +783,12 @@ impl VerbsmithServer {
             ));
         }
 
+        if let Some(refused) = admin_tools::if_match_refusal(name, arguments.as_ref()) {
+            return Ok((refused, false));
+        }
+        if name == tools::DEPLOY_VERB_TOOL_NAME {
+            admin_tools::check_deploy_args(arguments.as_ref(), &self.gates())?;
+        }
         let requested_host = arguments
             .as_ref()
             .and_then(|args| args.get("host"))
@@ -656,7 +798,11 @@ impl VerbsmithServer {
             .hosts
             .get(host_idx)
             .ok_or_else(|| McpError::internal_error("no host configured", None))?;
-        let call = host.with_bearer(bearer);
+        let options = Self::request_options(arguments.as_ref())?;
+        if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options).await? {
+            return Ok((refused, false));
+        }
+        let call = host.with_bearer(bearer).with_options(options);
         let host_name = self.host_names[host_idx].as_str();
 
         if name == tools::DEPLOY_VERB_TOOL_NAME {
@@ -695,6 +841,9 @@ impl VerbsmithServer {
                 None,
             ));
         }
+        if let Some(refused) = admin_tools::if_match_refusal(name, arguments.as_ref()) {
+            return Ok(refused);
+        }
 
         let requested_host = arguments
             .as_ref()
@@ -705,10 +854,27 @@ impl VerbsmithServer {
             .hosts
             .get(host_idx)
             .ok_or_else(|| McpError::internal_error("no host configured", None))?;
-        let call = host.with_bearer(bearer);
+        let options = Self::request_options(arguments.as_ref())?;
+        if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options).await? {
+            return Ok(refused);
+        }
+        let call = host.with_bearer(bearer).with_options(options);
 
         if name == tools::LIST_OBJECTS_TOOL_NAME {
             let args = tools::parse_list_objects_args(arguments)?;
+            if args.filter.is_some() || args.read_mask.is_some() {
+                let doc = match Self::discover_for_tool(host, bearer).await? {
+                    Ok(doc) => doc,
+                    Err(timed_out) => return Ok(timed_out),
+                };
+                if let Err(message) = tools::check_list_options(
+                    args.filter.as_deref(),
+                    args.read_mask.as_deref(),
+                    &doc.service.features,
+                ) {
+                    return Ok(tools::option_refusal(&message));
+                }
+            }
             tools::list_objects_impl(&call, args).await
         } else if name == tools::GET_OBJECT_TOOL_NAME {
             let args = tools::parse_object_path_args(arguments, name)?;
@@ -720,6 +886,53 @@ impl VerbsmithServer {
             let args = tools::parse_object_path_args(arguments, name)?;
             tools::delete_object_impl(&call, args).await
         }
+    }
+
+    /// Dispatch for the M9 tools in `admin_tools` (D22), called by `call_tool` before the
+    /// discovered-verb catalog. Layer two of the gate: a tool whose gate is closed is
+    /// `invalid_params` here whatever `tools/list` showed. Bodies live in `verb_admin`, `blobs` and
+    /// `registrations` (see the `admin_tools` module doc).
+    async fn call_admin_tool_impl(
+        &self,
+        name: &str,
+        arguments: Option<rmcp::model::JsonObject>,
+        bearer: Option<&str>,
+    ) -> Result<CallToolResult, McpError> {
+        if let Some(reason) = admin_tools::refusal(name, &self.gates()) {
+            return Err(McpError::invalid_params(reason, None));
+        }
+        if let Some(refused) = admin_tools::if_match_refusal(name, arguments.as_ref()) {
+            return Ok(refused);
+        }
+        let requested_host = arguments
+            .as_ref()
+            .and_then(|args| args.get("host"))
+            .and_then(serde_json::Value::as_str);
+        let host_idx = self.resolve_host(requested_host)?;
+        let host = self
+            .hosts
+            .get(host_idx)
+            .ok_or_else(|| McpError::internal_error("no host configured", None))?;
+        if name == admin_tools::HOST_FEATURES {
+            return Ok(match Self::discover_for_tool(host, bearer).await? {
+                Ok(doc) => admin_tools::host_features_result(&doc),
+                Err(timed_out) => timed_out,
+            });
+        }
+        if name == admin_tools::PUT_BLOB || name == admin_tools::GET_BLOB {
+            return crate::blobs::call(self, name, arguments, host, bearer).await;
+        }
+        if matches!(
+            name,
+            admin_tools::CREATE_SCHEDULE
+                | admin_tools::CREATE_SUBSCRIPTION
+                | admin_tools::LIST_REGISTRATIONS
+                | admin_tools::DELETE_REGISTRATION
+                | admin_tools::GET_OPERATION
+        ) {
+            return crate::registrations::call(name, arguments, host, bearer).await;
+        }
+        crate::verb_admin::call(self, name, arguments, host, bearer).await
     }
 
     /// The route's kind on `host_idx` per the CURRENT catalog snapshot, if it's there
@@ -760,6 +973,12 @@ impl VerbsmithServer {
             .and_then(|args| args.get("host"))
             .and_then(serde_json::Value::as_str);
         let host_idx = self.resolve_host(requested_host)?;
+        if let Some(refused) =
+            admin_tools::if_match_refusal(tools::INVOKE_VERB_TOOL_NAME, arguments.as_ref())
+        {
+            return Ok(refused);
+        }
+        let raw_arguments = arguments.clone();
         let args = tools::parse_invoke_verb_args(arguments)?;
         let host = self
             .hosts
@@ -794,8 +1013,15 @@ impl VerbsmithServer {
         };
 
         let input = args.input.map(serde_json::Value::Object);
+        // `idempotency_key` rides an action only: a function is a GET and has nothing to
+        // dedupe.
+        let options = match kind {
+            VerbKind::Action => Self::request_options(raw_arguments.as_ref())?,
+            VerbKind::Function => RequestOptions::default(),
+        };
         match host
             .with_bearer(bearer)
+            .with_options(options)
             .invoke(&args.route, kind, input.as_ref())
             .await
         {
@@ -805,10 +1031,7 @@ impl VerbsmithServer {
             // surfaces sees byte-identical result shapes.
             Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
             Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
-            Err(err) => Err(McpError::internal_error(
-                format!("host call failed: {err}"),
-                None,
-            )),
+            Err(err) => tools::host_failure(err),
         }
     }
 
@@ -841,7 +1064,11 @@ impl VerbsmithServer {
         })?;
 
         let (route, arguments) = if tools::route_is_templated(&entry.route) {
-            tools::resolve_templated_route(&entry.route, arguments)?
+            let (route, arguments) = tools::resolve_templated_route(&entry.route, arguments)?;
+            // The substituted `__path` is caller text going into a URL: the same builder
+            // refuses it (an exact route comes from discovery and is re-checked by host.rs).
+            crate::route::check_route(&route).map_err(|why| McpError::invalid_params(why, None))?;
+            (route, arguments)
         } else {
             (entry.route.clone(), arguments)
         };
@@ -860,10 +1087,7 @@ impl VerbsmithServer {
             // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
             // The bridge itself stays healthy; only this one call is reported failed.
             Ok(Invocation::Problem(problem)) => Ok(problem.into_tool_error()),
-            Err(err) => Err(McpError::internal_error(
-                format!("host call failed: {err}"),
-                None,
-            )),
+            Err(err) => tools::host_failure(err),
         }
     }
 }
@@ -1006,6 +1230,13 @@ impl ServerHandler for VerbsmithServer {
                 }
             }
             return Ok(result.into());
+        }
+
+        if admin_tools::is_admin_tool(name) {
+            return self
+                .call_admin_tool_impl(name, params.arguments, bearer)
+                .await
+                .map(Into::into);
         }
 
         // The four M7 data-plane built-ins — same "reserved name, dispatched before the
@@ -3094,5 +3325,3700 @@ mod tests {
 
         let captured = handle.await.unwrap();
         assert_eq!(captured.path, "/v1/ws/m11fixture:rowCreate");
+    }
+
+    // --- M9 fix round 1: if_match scope, call-time refusal arms, option wiring --------
+
+    fn obj(value: serde_json::Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    fn error_text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    const DISCOVERY_CONDITIONAL: &[u8] =
+        br#"{"service":{"features":["conditional-requests","object-query"]},"verbs":[]}"#;
+    const DISCOVERY_BARE: &[u8] = br#"{"service":{"features":["data-plane"]},"verbs":[]}"#;
+    const DISCOVERY_WITH_ROUTE: &[u8] = br#"{"service":{"features":["conditional-requests"]},"verbs":[{"route":"demo:shout","verb":{"name":"shout","kind":"function"}}]}"#;
+    const JSON_CT: &str = "content-type: application/json\r\n";
+
+    /// The host ignores If-Match on `DELETE :code`, so the bridge must refuse the option
+    /// there and never send the request (an unreachable host proves nothing was sent).
+    #[tokio::test]
+    async fn delete_verb_with_if_match_is_refused_and_never_sent() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None);
+        let (result, changed) = server
+            .call_builtin_tool_impl(
+                tools::DELETE_VERB_TOOL_NAME,
+                obj(serde_json::json!({"object": "demo", "verb": "x", "if_match": "\"e\""})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert!(
+            error_text(&result).contains("does not enforce"),
+            "{}",
+            error_text(&result)
+        );
+    }
+
+    #[tokio::test]
+    async fn if_match_is_refused_on_every_tool_whose_route_the_host_does_not_enforce() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None).with_opt_in(true, true, true);
+        for name in [
+            admin_tools::ROLLBACK_VERB,
+            admin_tools::SET_VERB_POLICY,
+            admin_tools::SET_VERB_PROPS,
+        ] {
+            let result = server
+                .call_admin_tool_impl(name, obj(serde_json::json!({"if_match": "\"e\""})), None)
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true), "{name}");
+            assert!(error_text(&result).contains("does not enforce"), "{name}");
+        }
+        let result = server
+            .call_invoke_verb_impl(
+                obj(serde_json::json!({"route": "a:b", "if_match": "\"e\""})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(error_text(&result).contains("does not enforce"));
+        let result = server
+            .call_builtin_data_tool_impl(
+                tools::GET_OBJECT_TOOL_NAME,
+                obj(serde_json::json!({"path": "a", "if_match": "\"e\""})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(error_text(&result).contains("does not enforce"));
+    }
+
+    /// A new route deploys through `POST /v1/modules`, which ignores If-Match: refused
+    /// after the (header-free) discovery, with no second request.
+    #[tokio::test]
+    async fn deploy_verb_on_a_new_route_with_if_match_is_refused() {
+        let (url, handle) = mock_sequence(vec![
+            (200, JSON_CT.to_string(), DISCOVERY_CONDITIONAL),
+            (200, JSON_CT.to_string(), DISCOVERY_CONDITIONAL),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let mut args = deploy_args_json(None).unwrap();
+        args.insert("if_match".to_string(), serde_json::json!("\"e\""));
+        let (result, changed) = server
+            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None)
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert!(
+            error_text(&result).contains("does not enforce"),
+            "{}",
+            error_text(&result)
+        );
+        let captured = crate::host::mock::bounded(handle).await.unwrap();
+        assert!(
+            captured.iter().all(|r| r.method == "GET"),
+            "only discovery may be sent"
+        );
+    }
+
+    /// A redeploy goes through `PUT :code`, which the host guards: the header is sent.
+    #[tokio::test]
+    async fn deploy_verb_redeploy_with_if_match_sends_the_header_on_the_put() {
+        let (url, handle) = mock_sequence(vec![
+            (200, JSON_CT.to_string(), DISCOVERY_WITH_ROUTE),
+            (200, JSON_CT.to_string(), DISCOVERY_WITH_ROUTE),
+            (204, String::new(), b""),
+        ])
+        .await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let mut args = deploy_args_json(None).unwrap();
+        args.insert("if_match".to_string(), serde_json::json!("\"e1\""));
+        let (result, _) = server
+            .call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(args), None)
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
+        let captured = crate::host::mock::bounded(handle).await.unwrap();
+        let put = captured.iter().find(|r| r.method == "PUT").unwrap();
+        assert_eq!(put.header("if-match"), Some("\"e1\""));
+    }
+
+    /// Layer two for every M9 gated tool, one arm each, before tasks 3-5 give them bodies.
+    #[tokio::test]
+    async fn gated_tools_are_refused_at_call_time_with_every_gate_closed() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server_full(host, false, true, None);
+        for name in [
+            admin_tools::ROLLBACK_VERB,
+            admin_tools::SET_VERB_POLICY,
+            admin_tools::SET_VERB_PROPS,
+            admin_tools::CREATE_SCHEDULE,
+            admin_tools::CREATE_SUBSCRIPTION,
+            admin_tools::DELETE_REGISTRATION,
+            admin_tools::PUT_BLOB,
+            admin_tools::GET_BLOB,
+        ] {
+            let err = server
+                .call_admin_tool_impl(name, None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn put_blob_needs_both_data_writes_and_file_root_at_call_time() {
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        // file root set, data writes off -> refused naming the data-writes flag
+        let server = single_host_server_full(host.clone(), true, false, None)
+            .with_opt_in(false, false, true);
+        let err = server
+            .call_admin_tool_impl(admin_tools::PUT_BLOB, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("VERBSMITH_ALLOW_DATA_WRITES"),
+            "{}",
+            err.message
+        );
+        // data writes on, no file root -> refused naming the root
+        let server = single_host_server_full(host, true, true, None);
+        let err = server
+            .call_admin_tool_impl(admin_tools::PUT_BLOB, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("VERBSMITH_FILE_ROOT"),
+            "{}",
+            err.message
+        );
+        // each flag alone opens exactly its own tools
+        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
+        let server = single_host_server(host, true, None).with_opt_in(false, true, false);
+        // The gate is open, so the call reaches the tool body (which, given no arguments,
+        // answers invalid_params about the arguments, never about the gate).
+        let err = server
+            .call_admin_tool_impl(admin_tools::CREATE_SCHEDULE, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            !err.message.contains("is disabled"),
+            "gate open: reaches the body, not the gate: {}",
+            err.message
+        );
+    }
+
+    /// The bridge, not just `check_advertised`, refuses an option whose feature the host
+    /// does not advertise, and sends nothing after the discovery.
+    #[tokio::test]
+    async fn if_match_against_a_host_without_conditional_requests_is_refused_by_the_bridge() {
+        let (url, handle) = mock_sequence(vec![(200, JSON_CT.to_string(), DISCOVERY_BARE)]).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let result = server
+            .call_builtin_data_tool_impl(
+                tools::PUT_OBJECT_TOOL_NAME,
+                obj(serde_json::json!({"path": "a/b", "value": {"k": "v"}, "if_match": "\"e\""})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(error_text(&result).contains("conditional-requests"));
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn list_filter_against_a_host_without_object_query_is_refused_by_the_bridge() {
+        let (url, handle) = mock_sequence(vec![(200, JSON_CT.to_string(), DISCOVERY_BARE)]).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let result = server
+            .call_builtin_data_tool_impl(
+                tools::LIST_OBJECTS_TOOL_NAME,
+                obj(serde_json::json!({"filter": "kind=book"})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(error_text(&result).contains("object-query"));
+        assert_eq!(handle.await.unwrap().len(), 1);
+    }
+
+    /// A discovery fetch that outlives the request timeout is a TOOL error that says it
+    /// timed out, not a -32603 protocol error.
+    #[tokio::test]
+    async fn discovery_timeout_in_a_tool_is_a_tool_error_that_says_timed_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let host =
+            HostClient::with_timeout(&url, None, std::time::Duration::from_millis(300)).unwrap();
+        let server = single_host_server(host, true, None);
+        let result = server
+            .call_admin_tool_impl(admin_tools::HOST_FEATURES, None, None)
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            error_text(&result).contains("timed out"),
+            "{}",
+            error_text(&result)
+        );
+        hold.abort();
+    }
+
+    // --- M9 task 2: deploy_verb options through the bridge (DESIGN.md D23) --------------
+
+    /// A host that serves an empty discovery and accepts any module POST.
+    async fn deploy_host() -> crate::host::mock::MockHost {
+        crate::host::mock::mock_router(|req| {
+            if req.method == "GET" && req.path.starts_with("/.well-known") {
+                crate::host::mock::json_reply(
+                    200,
+                    &serde_json::json!({"service": {"features": []}, "verbs": []}),
+                )
+            } else if req.method == "POST" && req.path.starts_with("/v1/modules") {
+                crate::host::mock::json_reply(201, &serde_json::json!({}))
+            } else {
+                crate::host::mock::problem_reply(404, "unexpected")
+            }
+        })
+        .await
+    }
+
+    fn deploy_query(
+        host: &crate::host::mock::MockHost,
+    ) -> std::collections::BTreeMap<String, String> {
+        let posts: Vec<_> = host
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules"))
+            .collect();
+        assert_eq!(posts.len(), 1, "exactly one module POST");
+        reqwest::Url::parse(&format!("http://h{}", posts[0].path))
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    /// Every admin-only argument, even a benign value (`invoker:false`, `exec:"public"`), is
+    /// refused at CALL time when VERBSMITH_ALLOW_VERB_ADMIN is unset, naming the flag, and
+    /// NOTHING reaches the host (not even discovery): a client that never saw the schema
+    /// (a cached list, a guess) gets no way around the gate.
+    #[tokio::test]
+    async fn deploy_verb_admin_arguments_are_refused_at_call_time_and_nothing_is_sent() {
+        for (key, value) in [
+            ("runs_as", serde_json::json!("owner")),
+            ("invoker", serde_json::json!(false)),
+            ("invoker", serde_json::json!(true)),
+            ("exec", serde_json::json!("public")),
+            ("exec", serde_json::json!("owner")),
+        ] {
+            let mock = deploy_host().await;
+            let host = HostClient::new(&mock.url, None).unwrap();
+            let server = single_host_server(host, true, None);
+            let mut args = deploy_args_json(None).unwrap();
+            args.insert(key.to_string(), value.clone());
+            let err = crate::host::mock::bounded(server.call_builtin_tool_impl(
+                tools::DEPLOY_VERB_TOOL_NAME,
+                Some(args),
+                None,
+            ))
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{key}={value}");
+            assert!(err.message.contains(key), "{key}: {}", err.message);
+            assert!(
+                err.message.contains("VERBSMITH_ALLOW_VERB_ADMIN"),
+                "{key}: {}",
+                err.message
+            );
+            assert!(
+                mock.requests().is_empty(),
+                "{key}={value}: a refused call must send nothing, sent {:?}",
+                mock.requests()
+                    .iter()
+                    .map(|r| r.path.clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// With the flag open the arguments are no longer "declared but not implemented": they
+    /// reach `POST /v1/modules`.
+    #[tokio::test]
+    async fn deploy_verb_admin_arguments_reach_the_host_when_the_flag_is_open() {
+        let mock = deploy_host().await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let server = single_host_server(host, true, None).with_opt_in(true, false, false);
+        let mut args = deploy_args_json(None).unwrap();
+        args.insert("runs_as".into(), serde_json::json!("owner"));
+        args.insert("invoker".into(), serde_json::json!(true));
+        args.insert("exec".into(), serde_json::json!("owner"));
+        let (result, changed) = crate::host::mock::bounded(server.call_builtin_tool_impl(
+            tools::DEPLOY_VERB_TOOL_NAME,
+            Some(args),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
+        assert!(changed);
+        let q = deploy_query(&mock);
+        assert_eq!(q.get("runs_as").map(String::as_str), Some("owner"), "{q:?}");
+        assert_eq!(q.get("invoker").map(String::as_str), Some("1"), "{q:?}");
+        assert_eq!(q.get("exec").map(String::as_str), Some("owner"), "{q:?}");
+        assert_eq!(
+            result
+                .structured_content
+                .as_ref()
+                .map(|s| s["created"].clone()),
+            Some(serde_json::json!(true))
+        );
+    }
+
+    /// The non-admin options are never gated: fuel/mem_mb/wall_ms/description and the four
+    /// grant withholds work with every M9 flag closed.
+    #[tokio::test]
+    async fn deploy_verb_ungated_options_reach_the_host_with_every_flag_closed() {
+        let mock = deploy_host().await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let server = single_host_server(host, true, None);
+        let mut args = deploy_args_json(None).unwrap();
+        for (k, v) in [
+            ("fuel", serde_json::json!(777)),
+            ("mem_mb", serde_json::json!(16)),
+            ("wall_ms", serde_json::json!(4000)),
+            ("description", serde_json::json!("Shouts.")),
+            ("compose", serde_json::json!("deny")),
+            ("object_data", serde_json::json!("deny")),
+            ("event", serde_json::json!("deny")),
+            ("llm", serde_json::json!("deny")),
+        ] {
+            args.insert(k.to_string(), v);
+        }
+        let (result, _) = crate::host::mock::bounded(server.call_builtin_tool_impl(
+            tools::DEPLOY_VERB_TOOL_NAME,
+            Some(args),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
+        let q = deploy_query(&mock);
+        for (k, v) in [
+            ("fuel", "777"),
+            ("mem_mb", "16"),
+            ("wall_ms", "4000"),
+            ("description", "Shouts."),
+            ("compose", "deny"),
+            ("object", "deny"),
+            ("event", "deny"),
+            ("llm", "deny"),
+        ] {
+            assert_eq!(q.get(k).map(String::as_str), Some(v), "{k}: {q:?}");
+        }
+    }
+
+    /// The D12 echo through the whole call path, with the admin flag open: the bridge's
+    /// own result (not just `deploy_impl`'s) carries the warning, and the deploy happened.
+    #[tokio::test]
+    async fn deploy_verb_echoes_the_d12_warning_through_the_bridge() {
+        let mock = deploy_host().await;
+        let host = HostClient::new(&mock.url, None).unwrap();
+        let server = single_host_server(host, true, None).with_opt_in(true, false, false);
+        let mut args = deploy_args_json(None).unwrap();
+        args.insert("runs_as".into(), serde_json::json!("owner"));
+        args.insert(
+            "source".into(),
+            serde_json::json!("function invoke(i){ return llm.complete({}); }"),
+        );
+        let (result, changed) = crate::host::mock::bounded(server.call_builtin_tool_impl(
+            tools::DEPLOY_VERB_TOOL_NAME,
+            Some(args),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert!(changed);
+        assert_ne!(result.is_error, Some(true), "{}", error_text(&result));
+        let warnings = result
+            .structured_content
+            .as_ref()
+            .and_then(|s| s.get("warnings"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(warnings.len(), 1, "{:?}", result.structured_content);
+        assert!(
+            error_text(&result).to_lowercase().contains("spend"),
+            "{}",
+            error_text(&result)
+        );
+    }
+}
+
+// --- M9 task 3: verb admin tools, get_policy, facet refusal, route addressing ------------
+//
+// Written BEFORE the implementation (TDD). Every test drives the real dispatchers
+// (`call_admin_tool_impl`, `call_builtin_tool_impl`, `call_builtin_data_tool_impl`,
+// `call_invoke_verb_impl`) against a request-capturing mock host, and asserts on what the
+// host SAW, never on internal structure. The stateful `AdminWorld` models the verb
+// management plane (`:meta`, `:code`, `:history`, `:rollback`, `:policy`, `:props`) and the
+// object policy facet closely enough to round-trip; its semantics mirror
+// `host/src/management.rs` (per-action policy merge, 204 on writes, newest-first history,
+// rollback by sha with a 409 for an unknown one).
+#[cfg(test)]
+mod m9_verb_admin_tests {
+    use super::*;
+    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
+    use rmcp::model::ErrorCode;
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    const ROUTE: &str = "demo:shout";
+    const DISCOVERY: &str = "/.well-known/restact";
+    const ALL_FEATURES: [&str; 3] = ["conditional-requests", "object-policy-read", "object-query"];
+
+    struct VerbRec {
+        descriptor: Value,
+        source: String,
+        sha: String,
+        policy: Value,
+        props: Value,
+        history: Vec<Value>,
+    }
+
+    struct AdminWorld {
+        verbs: BTreeMap<String, VerbRec>,
+        features: Vec<&'static str>,
+        object_policy: Value,
+        /// status of `GET :verb/policy` (403 models a caller without read)
+        policy_get_status: u16,
+    }
+
+    fn shout() -> VerbRec {
+        VerbRec {
+            descriptor: json!({
+                "name": "shout", "kind": "function", "binding": "none",
+                "sourceMediaType": "text/javascript", "callGraph": []
+            }),
+            source: "function invoke(i){ return {v:2}; }".to_string(),
+            sha: "sha-v2".to_string(),
+            policy: json!({"owner": "sub:wiz", "read": "public", "execute": "public",
+                           "write": ["owner", "sub:bob"]}),
+            props: json!([]),
+            // newest first, exactly as the host orders `history[]`
+            history: vec![
+                json!({"sha256": "sha-v1", "kind": "function", "supersededAtUnix": 200,
+                       "sourceSha256": "src-v1", "sourceMediaType": "text/javascript"}),
+                json!({"sha256": "sha-v0", "kind": "function", "supersededAtUnix": 100,
+                       "sourceSha256": "src-v0", "sourceMediaType": "text/javascript"}),
+            ],
+        }
+    }
+
+    impl AdminWorld {
+        fn new() -> AdminWorld {
+            let mut verbs = BTreeMap::new();
+            verbs.insert(ROUTE.to_string(), shout());
+            AdminWorld {
+                verbs,
+                features: ALL_FEATURES.to_vec(),
+                policy_get_status: 200,
+                object_policy: json!({"owner": "sub:wiz", "read": ["public"],
+                                      "write": ["owner"], "delete": ["owner"]}),
+            }
+        }
+    }
+
+    /// `%3A`/`%7B`/`%7D` are how a correct URL builder may spell `:`/`{`/`}`; the route the
+    /// host keys on is the decoded one. NOT `%2F`: a literal `%2F` must never become `/`.
+    fn unescape_route_chars(path: &str) -> String {
+        path.replace("%3A", ":")
+            .replace("%3a", ":")
+            .replace("%7B", "{")
+            .replace("%7D", "}")
+    }
+
+    /// The facet suffix of a verb-plane path, if any: `("demo:shout", "policy")`.
+    fn split_facet(rest: &str) -> Option<(&str, &str)> {
+        ["meta", "code", "history", "policy", "props", "rollback"]
+            .iter()
+            .find_map(|f| rest.strip_suffix(&format!("/{f}")).map(|r| (r, *f)))
+    }
+
+    async fn admin_host(world: AdminWorld) -> (MockHost, Arc<Mutex<AdminWorld>>) {
+        let shared = Arc::new(Mutex::new(world));
+        let state = shared.clone();
+        let host = mock_router(move |req| {
+            let Ok(mut w) = state.lock() else {
+                return problem_reply(500, "poisoned");
+            };
+            let policy_get_status = w.policy_get_status;
+            let mut parts = req.path.splitn(2, '?');
+            let path = unescape_route_chars(parts.next().unwrap_or(""));
+            let query = parts.next().unwrap_or("").to_string();
+            if req.method == "GET" && path == DISCOVERY {
+                let verbs: Vec<Value> = w
+                    .verbs
+                    .iter()
+                    .map(|(r, v)| json!({"route": r, "verb": v.descriptor}))
+                    .collect();
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": w.features}, "verbs": verbs}),
+                );
+            }
+            let Some(rest) = path.strip_prefix("/v1/") else {
+                return problem_reply(404, "outside /v1");
+            };
+            if let Some((route, facet)) = split_facet(rest) {
+                if !w.verbs.contains_key(route) {
+                    return problem_reply(404, "verb not found");
+                }
+                let rec = w.verbs.get_mut(route);
+                let Some(rec) = rec else {
+                    return problem_reply(404, "verb not found");
+                };
+                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                return match (req.method.as_str(), facet) {
+                    ("GET", "meta") => {
+                        json_reply(200, &json!({"route": route, "verb": rec.descriptor}))
+                    }
+                    ("GET", "code") => (
+                        200,
+                        "content-type: text/javascript\r\n".to_string(),
+                        rec.source.clone().into_bytes(),
+                    ),
+                    ("GET", "history") => json_reply(
+                        200,
+                        &json!({"route": route, "kind": "function", "sha256": rec.sha,
+                                "owner": "sub:wiz", "history": rec.history}),
+                    ),
+                    ("POST", "rollback") => {
+                        let want = body.get("sha256").and_then(Value::as_str).unwrap_or("");
+                        let Some(i) = rec
+                            .history
+                            .iter()
+                            .position(|e| e["sha256"].as_str() == Some(want))
+                        else {
+                            return problem_reply(409, "no such history entry");
+                        };
+                        let target = rec.history.remove(i);
+                        let now = json!({"sha256": rec.sha, "kind": "function",
+                                         "supersededAtUnix": 300});
+                        rec.history.insert(0, now);
+                        rec.sha = want.to_string();
+                        rec.source = format!("restored {want}");
+                        let _ = target;
+                        (204, String::new(), Vec::new())
+                    }
+                    ("GET", "policy") => {
+                        if policy_get_status != 200 {
+                            return problem_reply(policy_get_status, "may not read the policy");
+                        }
+                        json_reply(200, &rec.policy)
+                    }
+                    ("PUT", "policy") => {
+                        for key in ["read", "execute", "write"] {
+                            if let Some(v) = body.get(key) {
+                                rec.policy[key] = v.clone();
+                            }
+                        }
+                        (204, String::new(), Vec::new())
+                    }
+                    ("PUT", "props") => {
+                        let arr = body.get("dataProperties").cloned().unwrap_or(body);
+                        rec.props = arr;
+                        (204, String::new(), Vec::new())
+                    }
+                    _ => problem_reply(405, "method not allowed on property"),
+                };
+            }
+            if req.method == "GET" && query.split('&').any(|p| p == "meta=policy") {
+                return json_reply(200, &w.object_policy);
+            }
+            problem_reply(404, "no such object in the mock")
+        })
+        .await;
+        (host, shared)
+    }
+
+    /// Discovery lists exactly `routes`; every other request is answered 2xx and recorded.
+    async fn permissive_host(routes: &[&str]) -> MockHost {
+        let listed: Vec<Value> = routes
+            .iter()
+            .map(|r| {
+                let name = r.rsplit(':').next().unwrap_or("x");
+                json!({"route": r, "verb": {"name": name, "kind": "function",
+                                            "sourceMediaType": "text/javascript"}})
+            })
+            .collect();
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path) {
+                ("GET", p) if p == DISCOVERY => json_reply(
+                    200,
+                    &json!({"service": {"features": ALL_FEATURES}, "verbs": listed}),
+                ),
+                ("PUT" | "DELETE", _) => (204, String::new(), Vec::new()),
+                ("POST", "/v1/modules") => json_reply(201, &json!({})),
+                _ => json_reply(200, &json!({})),
+            }
+        })
+        .await
+    }
+
+    fn server(url: &str, allow_deploy: bool, verb_admin: bool) -> VerbsmithServer {
+        let host = HostClient::new(url, None).unwrap();
+        VerbsmithServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            allow_deploy,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_opt_in(verb_admin, false, false)
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn sc(result: &CallToolResult) -> Value {
+        result.structured_content.clone().unwrap_or(Value::Null)
+    }
+
+    fn sent(host: &MockHost) -> Vec<String> {
+        host.requests()
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect()
+    }
+
+    /// Every request except the discovery fetch.
+    fn non_discovery(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+        host.requests()
+            .into_iter()
+            .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
+            .collect()
+    }
+
+    fn request_to(
+        host: &MockHost,
+        method: &str,
+        path: &str,
+    ) -> Option<crate::host::mock::CapturedRequest> {
+        host.requests().into_iter().find(|r| {
+            r.method == method
+                && unescape_route_chars(r.path.split('?').next().unwrap_or("")) == path
+        })
+    }
+
+    fn refused(result: &Result<CallToolResult, McpError>) -> bool {
+        match result {
+            Err(_) => true,
+            Ok(r) => r.is_error == Some(true),
+        }
+    }
+
+    fn pct_decode(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// True when `req` addresses exactly `/v1/<route>[/<facet>]`: the path (before any `?`),
+    /// percent-decoded ONCE, is the literal route. A raw interpolation of a route holding
+    /// `%2F`, `\`, `?`, `#` or dot segments fails this (the URL layer turns them into a
+    /// different path); a correct encoding or a refusal passes.
+    fn addresses_literally(req: &crate::host::mock::CapturedRequest, route: &str) -> bool {
+        let path = pct_decode(req.path.split('?').next().unwrap_or(""));
+        let base = format!("/v1/{route}");
+        path == base
+            || path
+                .strip_prefix(&base)
+                .is_some_and(|rest| split_facet(&format!("x{rest}")).is_some())
+    }
+
+    // =====================================================================================
+    // get_verb
+    // =====================================================================================
+
+    #[tokio::test]
+    async fn get_verb_returns_the_descriptor_and_never_reads_code_without_source() {
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let body = sc(&result);
+        assert_eq!(body["verb"]["name"], json!("shout"), "{body}");
+        assert_eq!(body["route"], json!(ROUTE), "{body}");
+        assert!(
+            body.get("source").is_none(),
+            "no source unless asked: {body}"
+        );
+        assert!(
+            request_to(&host, "GET", "/v1/demo:shout/meta").is_some(),
+            "{:?}",
+            sent(&host)
+        );
+        assert!(
+            request_to(&host, "GET", "/v1/demo:shout/code").is_none(),
+            "code must not be fetched without source:true: {:?}",
+            sent(&host)
+        );
+        // compact output (D22): ONE text block, the minified structured body
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&text(&result)).ok(),
+            Some(body)
+        );
+    }
+
+    /// Orchestrator ruling 2026-10-03: `get_verb` also returns the policy (owner plus the
+    /// read/execute/write lists) so an agent can read the audience it can write. `:meta`
+    /// carries neither.
+    #[tokio::test]
+    async fn get_verb_also_returns_the_verbs_policy() {
+        let (host, world) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let body = sc(&result);
+        let want = world.lock().unwrap().verbs[ROUTE].policy.clone();
+        assert_eq!(body["policy"], want, "owner, read, execute, write: {body}");
+        assert_eq!(body["verb"]["name"], json!("shout"));
+        assert!(
+            request_to(&host, "GET", "/v1/demo:shout/policy").is_some(),
+            "{:?}",
+            sent(&host)
+        );
+        assert_eq!(result.content.len(), 1, "still one compact text block");
+    }
+
+    /// A refused policy read must not hide the meta and is not a tool error: the result
+    /// says the policy was not readable.
+    #[tokio::test]
+    async fn get_verb_with_an_unreadable_policy_still_returns_meta_and_says_so() {
+        for status in [403u16, 401] {
+            let mut world = AdminWorld::new();
+            world.policy_get_status = status;
+            let (host, _) = admin_host(world).await;
+            let srv = server(&host.url, true, false);
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::GET_VERB,
+                args(json!({"object": "demo", "verb": "shout", "source": true})),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(result.is_error, Some(true), "{status}: {}", text(&result));
+            let body = sc(&result);
+            assert_eq!(
+                body["verb"]["name"],
+                json!("shout"),
+                "{status}: meta kept: {body}"
+            );
+            assert!(
+                body.get("policy").is_none_or(|p| p.is_null()),
+                "{status}: no policy to show: {body}"
+            );
+            assert!(
+                text(&result).to_lowercase().contains("not readable"),
+                "{status}: must state the policy was not readable: {}",
+                text(&result)
+            );
+            assert!(
+                body.get("source").is_some(),
+                "{status}: source still returned"
+            );
+        }
+    }
+
+    /// Other failures of the policy read are not swallowed as "not readable".
+    #[tokio::test]
+    async fn get_verb_policy_read_failure_other_than_a_refusal_is_a_tool_error() {
+        let mut world = AdminWorld::new();
+        world.policy_get_status = 500;
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true), "{}", text(&result));
+    }
+
+    #[tokio::test]
+    async fn get_verb_source_false_is_the_same_as_absent() {
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout", "source": false})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert!(request_to(&host, "GET", "/v1/demo:shout/code").is_none());
+    }
+
+    #[tokio::test]
+    async fn get_verb_with_source_returns_the_source_text_verbatim() {
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout", "source": true})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let body = sc(&result);
+        assert_eq!(
+            body["source"],
+            json!("function invoke(i){ return {v:2}; }"),
+            "{body}"
+        );
+        assert_eq!(
+            body["verb"]["name"],
+            json!("shout"),
+            "the descriptor is still there"
+        );
+    }
+
+    /// A source that is itself valid JSON must come back as the TEXT it is, never as the
+    /// parsed value (the host's reply body goes through a JSON-first parse).
+    #[tokio::test]
+    async fn get_verb_source_that_parses_as_json_is_still_returned_as_text() {
+        for src in ["42", "{\"a\": 1}", "null", "[1, 2]", "\"quoted\""] {
+            let mut world = AdminWorld::new();
+            if let Some(rec) = world.verbs.get_mut(ROUTE) {
+                rec.source = src.to_string();
+            }
+            let (host, _) = admin_host(world).await;
+            let srv = server(&host.url, true, false);
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::GET_VERB,
+                args(json!({"object": "demo", "verb": "shout", "source": true})),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(result.is_error, Some(true), "{src}: {}", text(&result));
+            assert_eq!(sc(&result)["source"], json!(src), "{src}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_verb_source_over_the_default_bound_is_a_tool_error_never_a_truncation() {
+        let mut world = AdminWorld::new();
+        if let Some(rec) = world.verbs.get_mut(ROUTE) {
+            rec.source = "a".repeat(256 * 1024 + 1);
+        }
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout", "source": true})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true), "over the bound is an error");
+        assert!(
+            text(&result).contains("VERBSMITH_MAX_SOURCE_BYTES"),
+            "name the knob so the operator can raise it: {}",
+            text(&result)
+        );
+        assert!(
+            sc(&result).get("source").is_none() && !text(&result).contains("aaaaaaaaaaaaaaaa"),
+            "no part of the source may ride along in the error"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_verb_source_exactly_at_the_default_bound_is_returned_whole() {
+        let mut world = AdminWorld::new();
+        let exact = "a".repeat(256 * 1024);
+        if let Some(rec) = world.verbs.get_mut(ROUTE) {
+            rec.source = exact.clone();
+        }
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout", "source": true})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "the bound is inclusive");
+        assert_eq!(
+            sc(&result)["source"].as_str().map(str::len),
+            Some(exact.len())
+        );
+    }
+
+    /// The bound counts BYTES, not characters: 100k three-byte characters is 300k bytes.
+    #[tokio::test]
+    async fn get_verb_source_bound_counts_bytes_not_characters() {
+        let mut world = AdminWorld::new();
+        if let Some(rec) = world.verbs.get_mut(ROUTE) {
+            rec.source = "\u{20ac}".repeat(100_000);
+        }
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout", "source": true})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true), "300,000 bytes exceed 262,144");
+    }
+
+    // =====================================================================================
+    // verb_history
+    // =====================================================================================
+
+    #[tokio::test]
+    async fn verb_history_passes_the_hosts_newest_first_order_through() {
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::VERB_HISTORY,
+            args(json!({"object": "demo", "verb": "shout"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let body = sc(&result);
+        assert_eq!(
+            body["sha256"],
+            json!("sha-v2"),
+            "the current hash rides along: {body}"
+        );
+        let shas: Vec<&str> = body["history"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|e| e["sha256"].as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            shas,
+            vec!["sha-v1", "sha-v0"],
+            "newest first, unreordered: {body}"
+        );
+        assert_eq!(
+            body["history"][0]["sourceSha256"],
+            json!("src-v1"),
+            "rollback needs the triple"
+        );
+        assert_eq!(result.content.len(), 1, "compact: one text block");
+    }
+
+    // =====================================================================================
+    // rollback_verb
+    // =====================================================================================
+
+    #[tokio::test]
+    async fn rollback_verb_posts_the_full_triple_and_restores_the_prior_hash() {
+        let (host, world) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::ROLLBACK_VERB,
+            args(
+                json!({"object": "demo", "verb": "shout", "sha256": "sha-v1",
+                        "sourceSha256": "src-v1", "sourceMediaType": "text/javascript"}),
+            ),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        assert!(
+            text(&result).contains(ROUTE),
+            "names the route: {}",
+            text(&result)
+        );
+        let post = request_to(&host, "POST", "/v1/demo:shout/rollback")
+            .unwrap_or_else(|| panic!("no rollback POST: {:?}", sent(&host)));
+        let body: Value = serde_json::from_slice(&post.body).unwrap_or(Value::Null);
+        assert_eq!(
+            body,
+            json!({"sha256": "sha-v1", "sourceSha256": "src-v1", "sourceMediaType": "text/javascript"})
+        );
+        let w = world.lock().unwrap();
+        assert_eq!(
+            w.verbs[ROUTE].sha, "sha-v1",
+            "the host now serves the prior hash"
+        );
+    }
+
+    /// Only what the caller named is sent: an absent optional is OMITTED, never `null`.
+    #[tokio::test]
+    async fn rollback_verb_sends_only_the_fields_it_was_given() {
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, false);
+        let _ = bounded(srv.call_admin_tool_impl(
+            admin_tools::ROLLBACK_VERB,
+            args(json!({"object": "demo", "verb": "shout", "sha256": "sha-v1"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        let post = request_to(&host, "POST", "/v1/demo:shout/rollback")
+            .unwrap_or_else(|| panic!("no rollback POST: {:?}", sent(&host)));
+        let body: Value = serde_json::from_slice(&post.body).unwrap_or(Value::Null);
+        assert_eq!(body, json!({"sha256": "sha-v1"}));
+    }
+
+    #[tokio::test]
+    async fn rollback_verb_host_refusal_is_a_tool_error_carrying_the_problem() {
+        let (host, world) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::ROLLBACK_VERB,
+            args(json!({"object": "demo", "verb": "shout", "sha256": "no-such-sha"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            sc(&result)["status"],
+            json!(409),
+            "the host's problem rides through"
+        );
+        assert_eq!(
+            world.lock().unwrap().verbs[ROUTE].sha,
+            "sha-v2",
+            "nothing changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_verb_requires_sha256() {
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::ROLLBACK_VERB,
+            args(json!({"object": "demo", "verb": "shout"})),
+            None,
+        ))
+        .await;
+        match result {
+            Err(e) => assert_eq!(e.code, ErrorCode::INVALID_PARAMS),
+            Ok(r) => panic!("a rollback without sha256 must be invalid_params, got {r:?}"),
+        }
+        assert!(non_discovery(&host).is_empty(), "{:?}", sent(&host));
+    }
+
+    // =====================================================================================
+    // set_verb_policy: per-action merge
+    // =====================================================================================
+
+    #[tokio::test]
+    async fn set_verb_policy_sends_only_the_actions_named_and_the_others_survive() {
+        let (host, world) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, true);
+        let before = world.lock().unwrap().verbs[ROUTE].policy.clone();
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(json!({"object": "demo", "verb": "shout", "policy": {"execute": ["owner"]}})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        assert!(text(&result).contains(ROUTE), "{}", text(&result));
+        let put = request_to(&host, "PUT", "/v1/demo:shout/policy")
+            .unwrap_or_else(|| panic!("no policy PUT: {:?}", sent(&host)));
+        let body: Value = serde_json::from_slice(&put.body).unwrap_or(Value::Null);
+        assert_eq!(
+            body,
+            json!({"execute": ["owner"]}),
+            "an absent action is OMITTED from the body (the host keeps it), never defaulted"
+        );
+        let after = world.lock().unwrap().verbs[ROUTE].policy.clone();
+        assert_eq!(after["execute"], json!(["owner"]));
+        assert_eq!(after["read"], before["read"], "read unchanged");
+        assert_eq!(
+            after["write"], before["write"],
+            "write unchanged, grants included"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_verb_policy_non_object_policy_is_invalid_params_and_sends_nothing() {
+        for bad in [json!("owner"), json!(["owner"]), json!(null), json!(7)] {
+            let (host, _) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, true, true);
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::SET_VERB_POLICY,
+                args(json!({"object": "demo", "verb": "shout", "policy": bad})),
+                None,
+            ))
+            .await;
+            match result {
+                Err(e) => assert_eq!(e.code, ErrorCode::INVALID_PARAMS, "{bad}"),
+                Ok(r) => panic!("{bad}: expected invalid_params, got {r:?}"),
+            }
+            assert!(non_discovery(&host).is_empty(), "{bad}: {:?}", sent(&host));
+        }
+    }
+
+    // =====================================================================================
+    // set_verb_props
+    // =====================================================================================
+
+    #[tokio::test]
+    async fn set_verb_props_puts_the_declarations_array() {
+        let (host, world) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, true);
+        let props = json!([{"name": "note", "scope": "shared", "default": "hi"}]);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_PROPS,
+            args(json!({"object": "demo", "verb": "shout", "dataProperties": props})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        assert!(text(&result).contains(ROUTE), "{}", text(&result));
+        let put = request_to(&host, "PUT", "/v1/demo:shout/props")
+            .unwrap_or_else(|| panic!("no props PUT: {:?}", sent(&host)));
+        let body: Value = serde_json::from_slice(&put.body).unwrap_or(Value::Null);
+        // the host reads either a bare array or {"dataProperties": [...]}
+        assert!(
+            body == props || body["dataProperties"] == props,
+            "the declarations must reach the host as an array: {body}"
+        );
+        assert_eq!(world.lock().unwrap().verbs[ROUTE].props, props);
+    }
+
+    /// The host's props body is an ARRAY of declarations; an object is a 400 there, so the
+    /// bridge refuses it up front instead of forwarding a body that can only fail.
+    #[tokio::test]
+    async fn set_verb_props_rejects_a_non_array_and_sends_nothing() {
+        for bad in [json!({"note": "x"}), json!("note"), json!(null), json!(3)] {
+            let (host, _) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, true, true);
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::SET_VERB_PROPS,
+                args(json!({"object": "demo", "verb": "shout", "dataProperties": bad})),
+                None,
+            ))
+            .await;
+            match result {
+                Err(e) => assert_eq!(e.code, ErrorCode::INVALID_PARAMS, "{bad}"),
+                Ok(r) => panic!("{bad}: expected invalid_params, got {r:?}"),
+            }
+            assert!(non_discovery(&host).is_empty(), "{bad}: {:?}", sent(&host));
+        }
+    }
+
+    // =====================================================================================
+    // get_policy
+    // =====================================================================================
+
+    #[tokio::test]
+    async fn get_policy_reads_the_meta_policy_facet() {
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_POLICY,
+            args(json!({"path": "ws/a/b"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        assert_eq!(sc(&result)["owner"], json!("sub:wiz"), "{}", text(&result));
+        let req = host
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "GET" && r.path.starts_with("/v1/ws/a/b?"))
+            .unwrap_or_else(|| panic!("no policy GET: {:?}", sent(&host)));
+        assert!(req.path.contains("meta=policy"), "{}", req.path);
+        assert!(
+            !req.path.contains("raw"),
+            "raw only when asked: {}",
+            req.path
+        );
+    }
+
+    #[tokio::test]
+    async fn get_policy_raw_true_adds_raw_1_and_false_adds_nothing() {
+        for (raw, want) in [(true, true), (false, false)] {
+            let (host, _) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, true, false);
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::GET_POLICY,
+                args(json!({"path": "ws/a/b", "raw": raw})),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(result.is_error, Some(true), "raw={raw}: {}", text(&result));
+            let req = host
+                .requests()
+                .into_iter()
+                .find(|r| r.path.starts_with("/v1/ws/a/b?"))
+                .unwrap_or_else(|| panic!("raw={raw}: {:?}", sent(&host)));
+            let pairs: Vec<&str> = req
+                .path
+                .split_once('?')
+                .map(|(_, q)| q.split('&').collect())
+                .unwrap_or_default();
+            assert!(pairs.contains(&"meta=policy"), "{pairs:?}");
+            assert_eq!(pairs.contains(&"raw=1"), want, "raw={raw}: {pairs:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_policy_on_a_host_without_object_policy_read_is_a_tool_error_naming_it() {
+        let mut world = AdminWorld::new();
+        world.features = vec!["conditional-requests"];
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_POLICY,
+            args(json!({"path": "ws/a/b"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true), "{}", text(&result));
+        assert!(
+            text(&result).contains("object-policy-read"),
+            "{}",
+            text(&result)
+        );
+        assert!(
+            non_discovery(&host).is_empty(),
+            "nothing but discovery: {:?}",
+            sent(&host)
+        );
+    }
+
+    // =====================================================================================
+    // Route addressing through discovery: aliases, templates, unknown routes
+    // =====================================================================================
+
+    /// An alias spelling of a route is that route: the request goes to the route discovery
+    /// names, and the tool reports it.
+    #[tokio::test]
+    async fn admin_tools_resolve_alias_spellings_to_the_discovery_route() {
+        let cases: [(&str, Value); 4] = [
+            (
+                admin_tools::SET_VERB_POLICY,
+                json!({"verb": "shout", "policy": {"execute": ["owner"]}}),
+            ),
+            (
+                admin_tools::ROLLBACK_VERB,
+                json!({"verb": "shout", "sha256": "sha-v1"}),
+            ),
+            (
+                admin_tools::SET_VERB_PROPS,
+                json!({"verb": "shout", "dataProperties": []}),
+            ),
+            (admin_tools::GET_VERB, json!({"verb": "shout"})),
+        ];
+        for (tool, extra) in cases {
+            for alias in ["demo/", "/demo", "demo//", "//demo//"] {
+                let (host, _) = admin_host(AdminWorld::new()).await;
+                let srv = server(&host.url, true, true);
+                let mut a = extra.clone();
+                a["object"] = json!(alias);
+                let result = bounded(srv.call_admin_tool_impl(tool, args(a), None))
+                    .await
+                    .unwrap();
+                assert_ne!(
+                    result.is_error,
+                    Some(true),
+                    "{tool} {alias}: {}",
+                    text(&result)
+                );
+                let writes: Vec<String> = non_discovery(&host)
+                    .iter()
+                    .map(|r| format!("{} {}", r.method, unescape_route_chars(&r.path)))
+                    .collect();
+                assert!(!writes.is_empty(), "{tool} {alias}: nothing sent");
+                assert!(
+                    writes.iter().all(|w| w.contains("/v1/demo:shout/")),
+                    "{tool} {alias}: every request addresses the discovery route, got {writes:?}"
+                );
+            }
+        }
+    }
+
+    /// `things/{wsid}` is `things/{id}`, the route discovery prints.
+    #[tokio::test]
+    async fn admin_tools_resolve_a_template_spelling_to_the_discovery_wildcard() {
+        let mut world = AdminWorld::new();
+        world.verbs.clear();
+        world.verbs.insert("things/{id}:inc".to_string(), shout());
+        let (host, _) = admin_host(world).await;
+        let srv = server(&host.url, true, true);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(
+                json!({"object": "things/{wsid}", "verb": "inc", "policy": {"execute": ["owner"]}}),
+            ),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        assert!(
+            request_to(&host, "PUT", "/v1/things/{id}:inc/policy").is_some(),
+            "{:?}",
+            sent(&host)
+        );
+    }
+
+    /// A route discovery does not list is an error, and nothing but the discovery fetch is
+    /// sent (so a spelling that merely LOOKS like an existing route cannot write to it).
+    #[tokio::test]
+    async fn admin_tools_refuse_a_route_discovery_does_not_list_and_send_nothing() {
+        let cases: [(&str, Value); 6] = [
+            (admin_tools::GET_VERB, json!({})),
+            (admin_tools::VERB_HISTORY, json!({})),
+            (admin_tools::ROLLBACK_VERB, json!({"sha256": "sha-v1"})),
+            (
+                admin_tools::SET_VERB_POLICY,
+                json!({"policy": {"execute": ["owner"]}}),
+            ),
+            (admin_tools::SET_VERB_PROPS, json!({"dataProperties": []})),
+            (admin_tools::GET_VERB, json!({"source": true})),
+        ];
+        for (tool, extra) in cases {
+            for (object, verb) in [
+                ("demo", "ghost"),
+                ("nope", "shout"),
+                ("demo", "Shout"),
+                ("DEMO", "shout"),
+                ("demo", "shout "),
+            ] {
+                let (host, world) = admin_host(AdminWorld::new()).await;
+                let srv = server(&host.url, true, true);
+                let mut a = extra.clone();
+                a["object"] = json!(object);
+                a["verb"] = json!(verb);
+                let result = bounded(srv.call_admin_tool_impl(tool, args(a), None)).await;
+                assert!(refused(&result), "{tool} {object}:{verb}: {result:?}");
+                assert!(
+                    non_discovery(&host).is_empty(),
+                    "{tool} {object}:{verb}: only discovery may be sent, got {:?}",
+                    sent(&host)
+                );
+                assert_eq!(world.lock().unwrap().verbs[ROUTE].sha, "sha-v2");
+            }
+        }
+    }
+
+    /// A verb name carrying a facet or query ("shout/policy") must not be addressed.
+    #[tokio::test]
+    async fn admin_tools_refuse_a_verb_name_that_smuggles_a_facet() {
+        for verb in [
+            "shout/policy",
+            "shout/code",
+            "shout?meta=policy",
+            "shout#x",
+            "shout:policy",
+        ] {
+            let (host, _) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, true, true);
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::SET_VERB_POLICY,
+                args(json!({"object": "demo", "verb": verb, "policy": {"execute": ["owner"]}})),
+                None,
+            ))
+            .await;
+            assert!(refused(&result), "{verb}: {result:?}");
+            assert!(non_discovery(&host).is_empty(), "{verb}: {:?}", sent(&host));
+        }
+    }
+
+    // =====================================================================================
+    // ONE shared URL builder: literal routes that would address a DIFFERENT verb
+    // =====================================================================================
+
+    /// Routes whose literal text a raw URL interpolation turns into another verb's address,
+    /// but that a correct builder COULD still address by percent-encoding (a refusal is
+    /// preferred: the host's canonical form has none of these characters). (object, verb)
+    const ENCODABLE_LITERAL_ROUTES: [(&str, &str); 5] = [
+        ("a%2Fb", "pol"),
+        ("a%2fb", "pol"),
+        ("a\\b", "pol"),
+        ("a?b", "pol"),
+        ("a#b", "pol"),
+    ];
+
+    /// Routes NO encoding can address safely, so the builder must REFUSE them: the URL layer
+    /// collapses dot segments even when percent-encoded (`%2e%2e`), and a verb name never
+    /// contains `/`, `?` or `#` (the host's `validate_verb_name` is `[a-z][a-zA-Z0-9]*`),
+    /// so `demo:pol/policy` would address the verb's facet, not a verb.
+    const MUST_REFUSE_ROUTES: [(&str, &str); 9] = [
+        ("demo/./demo", "pol"),
+        ("demo/../demo", "pol"),
+        ("..", "pol"),
+        (".", "pol"),
+        ("demo", "pol?x"),
+        ("demo", "pol#x"),
+        ("demo", "pol/policy"),
+        ("demo", "pol/.."),
+        ("demo", "pol/code"),
+    ];
+
+    /// The verb tools that take `object` + `verb`, each with its minimal valid arguments.
+    fn object_verb_calls(object: &str, verb: &str) -> Vec<(&'static str, Value)> {
+        let base = |extra: Value| {
+            let mut a = json!({"object": object, "verb": verb});
+            if let (Some(b), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+                b.extend(e.clone());
+            }
+            a
+        };
+        vec![
+            (admin_tools::GET_VERB, base(json!({"source": true}))),
+            (admin_tools::VERB_HISTORY, base(json!({}))),
+            (
+                admin_tools::ROLLBACK_VERB,
+                base(json!({"sha256": "sha-v1"})),
+            ),
+            (
+                admin_tools::SET_VERB_POLICY,
+                base(json!({"policy": {"execute": ["owner"]}})),
+            ),
+            (
+                admin_tools::SET_VERB_PROPS,
+                base(json!({"dataProperties": []})),
+            ),
+            (tools::DELETE_VERB_TOOL_NAME, base(json!({}))),
+            (
+                tools::DEPLOY_VERB_TOOL_NAME,
+                base(json!({"kind": "function", "source": "return 1;"})),
+            ),
+        ]
+    }
+
+    async fn run_object_verb_tool(
+        srv: &VerbsmithServer,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<CallToolResult, McpError> {
+        if tool == tools::DELETE_VERB_TOOL_NAME || tool == tools::DEPLOY_VERB_TOOL_NAME {
+            bounded(srv.call_builtin_tool_impl(tool, args(arguments), None))
+                .await
+                .map(|(r, _)| r)
+        } else {
+            bounded(srv.call_admin_tool_impl(tool, args(arguments), None)).await
+        }
+    }
+
+    #[tokio::test]
+    async fn every_verb_tool_refuses_or_correctly_encodes_a_literal_route_never_misaddresses_it() {
+        for (object, verb) in ENCODABLE_LITERAL_ROUTES {
+            let literal = format!("{object}:{verb}");
+            for (tool, arguments) in object_verb_calls(object, verb) {
+                // discovery LISTS the literal route, so matching it cannot save the call
+                let host = permissive_host(&[&literal, "demo:pol"]).await;
+                let srv = server(&host.url, true, true);
+                let outcome = run_object_verb_tool(&srv, tool, arguments).await;
+                for req in non_discovery(&host) {
+                    assert!(
+                        addresses_literally(&req, &literal),
+                        "{tool} {literal:?}: sent {} {} which is not the literal route \
+                         (and the tool said: {:?})",
+                        req.method,
+                        req.path,
+                        outcome.as_ref().map(text)
+                    );
+                }
+                // a success naming the literal route while the host saw nothing is false
+                if let Ok(r) = &outcome {
+                    if r.is_error != Some(true) {
+                        assert!(
+                            !non_discovery(&host).is_empty(),
+                            "{tool} {literal:?}: reported success but sent nothing"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn every_verb_tool_refuses_a_route_no_encoding_can_address_and_sends_nothing() {
+        for (object, verb) in MUST_REFUSE_ROUTES {
+            let literal = format!("{object}:{verb}");
+            for (tool, arguments) in object_verb_calls(object, verb) {
+                let host = permissive_host(&[&literal, "demo:pol"]).await;
+                let srv = server(&host.url, true, true);
+                let outcome = run_object_verb_tool(&srv, tool, arguments).await;
+                assert!(
+                    refused(&outcome),
+                    "{tool} {literal:?}: must be refused, got {:?}",
+                    outcome.as_ref().map(text)
+                );
+                assert!(
+                    non_discovery(&host).is_empty(),
+                    "{tool} {literal:?}: a refused route sends nothing, sent {:?}",
+                    sent(&host)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_refuses_or_correctly_encodes_a_literal_route() {
+        for (object, verb) in ENCODABLE_LITERAL_ROUTES {
+            let literal = format!("{object}:{verb}");
+            let host = permissive_host(&[&literal, "demo:pol"]).await;
+            let srv = server(&host.url, true, true);
+            let outcome =
+                bounded(srv.call_invoke_verb_impl(args(json!({"route": literal})), None)).await;
+            for req in non_discovery(&host) {
+                assert!(
+                    addresses_literally(&req, &literal),
+                    "invoke_verb {literal:?}: sent {} {} ({:?})",
+                    req.method,
+                    req.path,
+                    outcome.as_ref().map(text)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_refuses_a_route_no_encoding_can_address_and_sends_nothing() {
+        for (object, verb) in MUST_REFUSE_ROUTES {
+            let literal = format!("{object}:{verb}");
+            let host = permissive_host(&[&literal, "demo:pol"]).await;
+            let srv = server(&host.url, true, true);
+            let outcome =
+                bounded(srv.call_invoke_verb_impl(args(json!({"route": literal})), None)).await;
+            assert!(
+                refused(&outcome),
+                "invoke_verb {literal:?}: {:?}",
+                outcome.as_ref().map(text)
+            );
+            assert!(
+                non_discovery(&host).is_empty(),
+                "invoke_verb {literal:?}: sent {:?}",
+                sent(&host)
+            );
+        }
+    }
+
+    /// Ordinary routes must keep working: a dot INSIDE a segment, a hyphen, an underscore.
+    #[tokio::test]
+    async fn the_url_builder_does_not_over_refuse_ordinary_routes() {
+        for (object, verb) in [
+            ("ws/a.b", "rowCreate"),
+            ("my-app/x_y", "doIt"),
+            ("a/b/c", "v1"),
+        ] {
+            let literal = format!("{object}:{verb}");
+            let host = permissive_host(&[&literal]).await;
+            let srv = server(&host.url, true, true);
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::SET_VERB_POLICY,
+                args(json!({"object": object, "verb": verb, "policy": {"execute": ["owner"]}})),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(result.is_error, Some(true), "{literal}: {}", text(&result));
+            assert!(
+                non_discovery(&host)
+                    .iter()
+                    .all(|r| addresses_literally(r, &literal)),
+                "{literal}: {:?}",
+                sent(&host)
+            );
+            assert!(!non_discovery(&host).is_empty(), "{literal}: nothing sent");
+        }
+    }
+
+    // =====================================================================================
+    // Gates: schema absence is Task 1's; here the call-time refusal with REAL arguments
+    // =====================================================================================
+
+    fn valid_args(tool: &str) -> Option<rmcp::model::JsonObject> {
+        let mut a = json!({"object": "demo", "verb": "shout"});
+        let extra = match tool {
+            admin_tools::ROLLBACK_VERB => json!({"sha256": "sha-v1"}),
+            admin_tools::SET_VERB_POLICY => json!({"policy": {"execute": ["owner"]}}),
+            admin_tools::SET_VERB_PROPS => json!({"dataProperties": []}),
+            _ => json!({}),
+        };
+        if let (Some(b), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+            b.extend(e.clone());
+        }
+        args(a)
+    }
+
+    #[tokio::test]
+    async fn gated_verb_tools_are_refused_at_call_time_with_valid_arguments_and_nothing_is_sent() {
+        for (tool, flag) in [
+            (admin_tools::ROLLBACK_VERB, "VERBSMITH_ALLOW_DEPLOY"),
+            (admin_tools::SET_VERB_POLICY, "VERBSMITH_ALLOW_VERB_ADMIN"),
+            (admin_tools::SET_VERB_PROPS, "VERBSMITH_ALLOW_VERB_ADMIN"),
+        ] {
+            let (host, world) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, false, false);
+            let err = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{tool}");
+            assert!(err.message.contains(flag), "{tool}: {}", err.message);
+            assert!(host.requests().is_empty(), "{tool}: {:?}", sent(&host));
+            assert_eq!(world.lock().unwrap().verbs[ROUTE].sha, "sha-v2");
+        }
+    }
+
+    /// Each flag opens exactly its own tools, in both directions.
+    #[tokio::test]
+    async fn rollback_follows_allow_deploy_alone_and_policy_props_follow_verb_admin_alone() {
+        // deploy on, verb-admin off: rollback works, the two admin tools do not
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, false);
+        let ok = bounded(srv.call_admin_tool_impl(
+            admin_tools::ROLLBACK_VERB,
+            valid_args(admin_tools::ROLLBACK_VERB),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(ok.is_error, Some(true), "{}", text(&ok));
+        for tool in [admin_tools::SET_VERB_POLICY, admin_tools::SET_VERB_PROPS] {
+            let err = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None))
+                .await
+                .unwrap_err();
+            assert!(
+                err.message.contains("VERBSMITH_ALLOW_VERB_ADMIN"),
+                "{tool}: {}",
+                err.message
+            );
+        }
+        // deploy off, verb-admin on: the admin tools work, rollback does not
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, false, true);
+        for tool in [admin_tools::SET_VERB_POLICY, admin_tools::SET_VERB_PROPS] {
+            let ok = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None))
+                .await
+                .unwrap();
+            assert_ne!(ok.is_error, Some(true), "{tool}: {}", text(&ok));
+        }
+        let err = bounded(srv.call_admin_tool_impl(
+            admin_tools::ROLLBACK_VERB,
+            valid_args(admin_tools::ROLLBACK_VERB),
+            None,
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains("VERBSMITH_ALLOW_DEPLOY"),
+            "{}",
+            err.message
+        );
+        assert!(
+            request_to(&host, "POST", "/v1/demo:shout/rollback").is_none(),
+            "the refused rollback sent nothing: {:?}",
+            sent(&host)
+        );
+    }
+
+    #[tokio::test]
+    async fn read_tools_work_with_every_gate_closed() {
+        for tool in [admin_tools::GET_VERB, admin_tools::VERB_HISTORY] {
+            let (host, _) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, false, false);
+            let result = bounded(srv.call_admin_tool_impl(tool, valid_args(tool), None))
+                .await
+                .unwrap();
+            assert_ne!(result.is_error, Some(true), "{tool}: {}", text(&result));
+        }
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, false, false);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_POLICY,
+            args(json!({"path": "ws/a"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    }
+
+    // =====================================================================================
+    // if_match: the host ignores it on these routes until PR B, so it is refused at call time
+    // =====================================================================================
+
+    #[tokio::test]
+    async fn if_match_is_refused_at_call_time_on_every_route_the_host_does_not_enforce() {
+        for tool in [
+            admin_tools::SET_VERB_POLICY,
+            admin_tools::SET_VERB_PROPS,
+            admin_tools::ROLLBACK_VERB,
+            admin_tools::GET_VERB,
+            admin_tools::VERB_HISTORY,
+            tools::DELETE_VERB_TOOL_NAME,
+        ] {
+            let (host, world) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, true, true);
+            let mut a = valid_args(tool).unwrap_or_default();
+            a.insert("if_match".to_string(), json!("\"sha-v2\""));
+            let result = if tool == tools::DELETE_VERB_TOOL_NAME {
+                bounded(srv.call_builtin_tool_impl(tool, Some(a), None))
+                    .await
+                    .map(|(r, _)| r)
+            } else {
+                bounded(srv.call_admin_tool_impl(tool, Some(a), None)).await
+            }
+            .unwrap();
+            assert_eq!(result.is_error, Some(true), "{tool}");
+            assert!(
+                text(&result).contains("does not enforce"),
+                "{tool}: {}",
+                text(&result)
+            );
+            assert!(
+                host.requests().is_empty(),
+                "{tool}: nothing may be sent: {:?}",
+                sent(&host)
+            );
+            assert!(world.lock().unwrap().verbs.contains_key(ROUTE));
+        }
+    }
+
+    // =====================================================================================
+    // F2.6 facet refusal: the data tools never address a verb facet or a metadata channel
+    // =====================================================================================
+
+    const FACET_TOOLS: [&str; 9] = [
+        "get_verb",
+        "verb_history",
+        "get_policy",
+        "set_verb_policy",
+        "set_verb_props",
+        "rollback_verb",
+        "deploy_verb",
+        "delete_verb",
+        "invoke_verb",
+    ];
+
+    /// Paths a data tool must refuse: a `?`/`#`, or ANY `:` (raw or percent-encoded), because
+    /// the host splits a `/v1/` path on its LAST `:` and everything after it is a verb
+    /// facet (`host/src/lib.rs`: `path.rsplit_once(':')`; a `:` in the object part is a 501),
+    /// so no object id can contain one.
+    const FACET_PATHS: [&str; 17] = [
+        "ws/a:v/policy",
+        "ws/a:v/code",
+        "ws/a:v/props",
+        "ws/a:v",
+        "ws/a:",
+        ":v",
+        "ws/a?meta=policy",
+        "ws/a?",
+        "ws/a#x",
+        "ws/a#",
+        "ws/a%3Av",
+        "ws/a%3av",
+        "ws/a%3Fmeta=policy",
+        "ws/a%3fmeta=policy",
+        "ws/a%23x",
+        "ws/a%23",
+        "ws/a/b:c/d",
+    ];
+
+    fn names_a_dedicated_tool(message: &str) -> bool {
+        FACET_TOOLS.iter().any(|t| message.contains(t))
+    }
+
+    #[tokio::test]
+    async fn get_put_delete_object_refuse_a_facet_path_naming_the_dedicated_tool_and_send_nothing()
+    {
+        for path in FACET_PATHS {
+            for tool in [
+                tools::GET_OBJECT_TOOL_NAME,
+                tools::PUT_OBJECT_TOOL_NAME,
+                tools::DELETE_OBJECT_TOOL_NAME,
+            ] {
+                let host = permissive_host(&[ROUTE]).await;
+                let srv = server(&host.url, true, true);
+                let a = if tool == tools::PUT_OBJECT_TOOL_NAME {
+                    json!({"path": path, "value": {"k": "v"}})
+                } else {
+                    json!({"path": path})
+                };
+                let result = bounded(srv.call_builtin_data_tool_impl(tool, args(a), None)).await;
+                match result {
+                    Err(e) => {
+                        assert_eq!(e.code, ErrorCode::INVALID_PARAMS, "{tool} {path}");
+                        assert!(
+                            names_a_dedicated_tool(&e.message),
+                            "{tool} {path}: the refusal must name the tool to use: {}",
+                            e.message
+                        );
+                    }
+                    Ok(r) => panic!("{tool} {path}: expected invalid_params, got {r:?}"),
+                }
+                assert!(
+                    host.requests().is_empty(),
+                    "{tool} {path}: sent {:?}",
+                    sent(&host)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_metadata_facet_path_is_pointed_at_get_policy() {
+        for path in ["ws/a?meta=policy", "ws/a%3Fmeta=policy"] {
+            let host = permissive_host(&[]).await;
+            let srv = server(&host.url, true, true);
+            let err = bounded(srv.call_builtin_data_tool_impl(
+                tools::GET_OBJECT_TOOL_NAME,
+                args(json!({"path": path})),
+                None,
+            ))
+            .await
+            .unwrap_err();
+            assert!(
+                err.message.contains("get_policy"),
+                "{path}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_policy_refuses_a_facet_path_too() {
+        for path in FACET_PATHS {
+            let (host, _) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, true, false);
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::GET_POLICY,
+                args(json!({"path": path})),
+                None,
+            ))
+            .await;
+            assert!(refused(&result), "get_policy {path}: {result:?}");
+            assert!(
+                non_discovery(&host).is_empty(),
+                "get_policy {path}: {:?}",
+                sent(&host)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_object_path_is_still_accepted() {
+        for path in ["ws/a/b", "ws/a.b/c-d_e", "library/book/1", "a"] {
+            let host = permissive_host(&[]).await;
+            let srv = server(&host.url, true, true);
+            let r = bounded(srv.call_builtin_data_tool_impl(
+                tools::GET_OBJECT_TOOL_NAME,
+                args(json!({"path": path})),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(r.is_error, Some(true), "{path}: {}", text(&r));
+            assert!(
+                request_to(&host, "GET", &format!("/v1/{path}")).is_some(),
+                "{path}: {:?}",
+                sent(&host)
+            );
+
+            let r = bounded(srv.call_builtin_data_tool_impl(
+                tools::PUT_OBJECT_TOOL_NAME,
+                args(json!({"path": path, "value": {"k": "v"}})),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(r.is_error, Some(true), "{path}: {}", text(&r));
+            assert!(
+                request_to(&host, "PUT", &format!("/v1/{path}")).is_some(),
+                "{path}: {:?}",
+                sent(&host)
+            );
+
+            let r = bounded(srv.call_builtin_data_tool_impl(
+                tools::DELETE_OBJECT_TOOL_NAME,
+                args(json!({"path": path})),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(r.is_error, Some(true), "{path}: {}", text(&r));
+            assert!(
+                request_to(&host, "DELETE", &format!("/v1/{path}")).is_some(),
+                "{path}: {:?}",
+                sent(&host)
+            );
+        }
+    }
+
+    /// `invoke_verb` is for invoking: a route that ends in a verb-property facet is refused,
+    /// and the refusal names the tool that reaches the facet.
+    #[tokio::test]
+    async fn invoke_verb_refuses_a_facet_suffixed_route_naming_the_dedicated_tool() {
+        for facet in ["code", "policy", "props", "meta", "history", "rollback"] {
+            let route = format!("demo:shout/{facet}");
+            let host = permissive_host(&[ROUTE]).await;
+            let srv = server(&host.url, true, true);
+            let result =
+                bounded(srv.call_invoke_verb_impl(args(json!({"route": route})), None)).await;
+            match result {
+                Err(e) => {
+                    assert_eq!(e.code, ErrorCode::INVALID_PARAMS, "{route}");
+                    assert!(
+                        names_a_dedicated_tool(&e.message),
+                        "{route}: the refusal must name the tool to use, got: {}",
+                        e.message
+                    );
+                    assert!(
+                        !e.message.contains("unknown route"),
+                        "{route}: this is a facet refusal, not a route-lookup miss: {}",
+                        e.message
+                    );
+                }
+                Ok(r) => panic!("{route}: expected invalid_params, got {r:?}"),
+            }
+            assert!(
+                non_discovery(&host).is_empty(),
+                "{route}: {:?}",
+                sent(&host)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invoke_verb_still_invokes_a_plain_route() {
+        let host = permissive_host(&[ROUTE]).await;
+        let srv = server(&host.url, true, true);
+        let r = bounded(srv.call_invoke_verb_impl(args(json!({"route": ROUTE})), None))
+            .await
+            .unwrap();
+        assert_ne!(r.is_error, Some(true), "{}", text(&r));
+        assert!(
+            request_to(&host, "GET", "/v1/demo:shout").is_some(),
+            "{:?}",
+            sent(&host)
+        );
+    }
+    // =====================================================================================
+    // Orchestrator rulings 2026-10-03 the first test round did not pin
+    // =====================================================================================
+
+    /// A CREATE names its route in the POST query, not the path, but the same validator
+    /// applies: a route the builder cannot address safely is never created either (it would
+    /// be an unaddressable verb, and for `..` segments a different verb's neighbour).
+    #[tokio::test]
+    async fn deploy_verb_create_of_a_literal_unsafe_route_is_refused_and_sends_nothing() {
+        let unsafe_routes = ENCODABLE_LITERAL_ROUTES
+            .iter()
+            .chain(MUST_REFUSE_ROUTES.iter());
+        for (object, verb) in unsafe_routes {
+            let host = permissive_host(&[]).await;
+            let srv = server(&host.url, true, true);
+            let outcome = run_object_verb_tool(
+                &srv,
+                tools::DEPLOY_VERB_TOOL_NAME,
+                json!({"object": object, "verb": verb, "kind": "function", "source": "return 1;"}),
+            )
+            .await;
+            assert!(
+                refused(&outcome),
+                "{object}:{verb}: {:?}",
+                outcome.as_ref().map(text)
+            );
+            assert!(
+                host.requests()
+                    .iter()
+                    .all(|r| r.method == "GET" && r.path == DISCOVERY),
+                "{object}:{verb}: nothing may be created, sent {:?}",
+                sent(&host)
+            );
+        }
+    }
+
+    /// `list_objects`'s `prefix` is narrowed bridge-side, but it is the same kind of path
+    /// text: a facet or unsafe character is refused exactly as on `get_object`'s `path`.
+    #[tokio::test]
+    async fn list_objects_prefix_gets_the_same_facet_and_unsafe_character_refusal() {
+        let mut bad: Vec<&str> = FACET_PATHS.to_vec();
+        bad.extend(["ws/a\\b", "ws/%2e%2e/b", "ws/../b", "ws/./b", "a%2Fb"]);
+        for prefix in bad {
+            let host = permissive_host(&[]).await;
+            let srv = server(&host.url, true, true);
+            let result = bounded(srv.call_builtin_data_tool_impl(
+                tools::LIST_OBJECTS_TOOL_NAME,
+                args(json!({"prefix": prefix})),
+                None,
+            ))
+            .await;
+            assert!(refused(&result), "prefix {prefix:?}: {result:?}");
+            assert!(
+                host.requests().is_empty(),
+                "prefix {prefix:?}: {:?}",
+                sent(&host)
+            );
+        }
+        for ok in ["ws/a", "ws/", "library/book/1", "ws/a.b"] {
+            let host = permissive_host(&[]).await;
+            let srv = server(&host.url, true, true);
+            let result = bounded(srv.call_builtin_data_tool_impl(
+                tools::LIST_OBJECTS_TOOL_NAME,
+                args(json!({"prefix": ok})),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(
+                result.is_error,
+                Some(true),
+                "prefix {ok:?}: {}",
+                text(&result)
+            );
+        }
+    }
+
+    /// The bridge offers no ownership transfer (the web UI has none either): an `owner` key
+    /// in the policy body is a clear tool error and nothing is sent.
+    #[tokio::test]
+    async fn set_verb_policy_refuses_an_owner_key_and_sends_nothing() {
+        for key in ["owner", "Owner"] {
+            let (host, world) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, true, true);
+            let before = world.lock().unwrap().verbs[ROUTE].policy.clone();
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::SET_VERB_POLICY,
+                args(json!({"object": "demo", "verb": "shout",
+                            "policy": {"execute": ["owner"], key: "sub:mallory"}})),
+                None,
+            ))
+            .await;
+            assert!(refused(&result), "{key}: {result:?}");
+            let message = match &result {
+                Ok(r) => text(r),
+                Err(e) => e.message.to_string(),
+            };
+            assert!(
+                message.contains("owner") && message.to_lowercase().contains("transfer"),
+                "{key}: say why: {message}"
+            );
+            assert!(non_discovery(&host).is_empty(), "{key}: {:?}", sent(&host));
+            assert_eq!(world.lock().unwrap().verbs[ROUTE].policy, before);
+        }
+        // an `owner` VALUE inside an action list is the normal role name, not the key
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, true);
+        let ok = bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(json!({"object": "demo", "verb": "shout", "policy": {"write": ["owner"]}})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(ok.is_error, Some(true), "{}", text(&ok));
+    }
+    // =====================================================================================
+    // Fix round 1 (review B1, M1, M2, M4)
+    // =====================================================================================
+
+    /// B1: the host reads exactly `read`, `execute`, `write` (and `owner`) and silently ignores
+    /// every other key, so a forwarded typo would report success while nothing changed. Every
+    /// key outside the closed set is refused, nothing is sent, and `exec` gets a hint.
+    #[tokio::test]
+    async fn set_verb_policy_refuses_any_key_but_read_execute_write_and_an_empty_policy() {
+        let cases = [
+            json!({"exec": "owner"}),
+            json!({"executes": ["owner"]}),
+            json!({"Execute": "owner"}),
+            json!({"execute ": "owner"}),
+            json!({" owner": "sub:mallory"}),
+            json!({"delete": ["owner"]}),
+            json!({"manage": ["owner"]}),
+            json!({"execute": ["owner"], "exec": "owner"}),
+            json!({}),
+        ];
+        for bad in cases {
+            let (host, world) = admin_host(AdminWorld::new()).await;
+            let srv = server(&host.url, true, true);
+            let before = world.lock().unwrap().verbs[ROUTE].policy.clone();
+            let result = bounded(srv.call_admin_tool_impl(
+                admin_tools::SET_VERB_POLICY,
+                args(json!({"object": "demo", "verb": "shout", "policy": bad})),
+                None,
+            ))
+            .await;
+            assert!(refused(&result), "{bad}: {result:?}");
+            let message = match &result {
+                Ok(r) => text(r),
+                Err(e) => e.message.to_string(),
+            };
+            assert!(
+                message.contains("read")
+                    && message.contains("execute")
+                    && message.contains("write"),
+                "{bad}: name the three keys: {message}"
+            );
+            assert!(non_discovery(&host).is_empty(), "{bad}: {:?}", sent(&host));
+            assert_eq!(world.lock().unwrap().verbs[ROUTE].policy, before, "{bad}");
+        }
+        let (host, _) = admin_host(AdminWorld::new()).await;
+        let srv = server(&host.url, true, true);
+        let err = bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(json!({"object": "demo", "verb": "shout", "policy": {"exec": "owner"}})),
+            None,
+        ))
+        .await;
+        let message = match &err {
+            Ok(r) => text(r),
+            Err(e) => e.message.to_string(),
+        };
+        assert!(
+            message.contains("did you mean 'execute'"),
+            "exec hint: {message}"
+        );
+        // all three real keys together are fine
+        let ok = bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(json!({"object": "demo", "verb": "shout",
+                        "policy": {"read": "public", "execute": ["owner"], "write": ["owner"]}})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(ok.is_error, Some(true), "{}", text(&ok));
+    }
+
+    /// M1: the URL layer trims leading and trailing whitespace from the whole URL, so a path
+    /// ending in a space reached the object without it. Refused on every object tool.
+    #[tokio::test]
+    async fn object_tools_refuse_a_path_with_leading_or_trailing_whitespace() {
+        for path in ["ws/a ", " ws/a", "ws/a\t", "ws/a  "] {
+            for tool in [
+                tools::GET_OBJECT_TOOL_NAME,
+                tools::PUT_OBJECT_TOOL_NAME,
+                tools::DELETE_OBJECT_TOOL_NAME,
+            ] {
+                let host = permissive_host(&[]).await;
+                let srv = server(&host.url, true, true);
+                let a = if tool == tools::PUT_OBJECT_TOOL_NAME {
+                    json!({"path": path, "value": {"k": "v"}})
+                } else {
+                    json!({"path": path})
+                };
+                let result = bounded(srv.call_builtin_data_tool_impl(tool, args(a), None)).await;
+                assert!(refused(&result), "{tool} {path:?}: {result:?}");
+                assert!(
+                    host.requests().is_empty(),
+                    "{tool} {path:?}: {:?}",
+                    sent(&host)
+                );
+            }
+        }
+        // an interior space is addressable and stays allowed
+        let host = permissive_host(&[]).await;
+        let srv = server(&host.url, true, true);
+        let r = bounded(srv.call_builtin_data_tool_impl(
+            tools::GET_OBJECT_TOOL_NAME,
+            args(json!({"path": "ws/a b"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    }
+
+    /// M2: a templated dynamic tool refuses a hostile `__path` and sends nothing.
+    #[tokio::test]
+    async fn templated_dynamic_tool_refuses_a_hostile_path_and_sends_nothing() {
+        for path in [
+            "things/..",
+            "things/%2e%2e",
+            "things/a%2Fb",
+            "things/a?x",
+            "things/a#x",
+            "things/a\\b",
+        ] {
+            let host = permissive_host(&[]).await;
+            let srv = server(&host.url, true, true);
+            let entry = CatalogEntry {
+                host: 0,
+                route: "things/{id}:inc".to_string(),
+                kind: VerbKind::Action,
+            };
+            let result =
+                bounded(srv.call_dynamic_verb_impl(&entry, args(json!({"__path": path})), None))
+                    .await;
+            assert!(refused(&result), "{path}: {result:?}");
+            assert!(host.requests().is_empty(), "{path}: {:?}", sent(&host));
+        }
+    }
+
+    /// M4: a discovered literal-unsafe route's dynamic tool is a TOOL error (the model can
+    /// read it), never a JSON-RPC internal error.
+    #[tokio::test]
+    async fn a_literal_unsafe_dynamic_route_is_a_tool_error_not_an_internal_error() {
+        for route in ["a%2Fb:pol", "demo/../demo:pol", "demo/./demo:pol"] {
+            let host = permissive_host(&[route]).await;
+            let srv = server(&host.url, true, true);
+            let entry = CatalogEntry {
+                host: 0,
+                route: route.to_string(),
+                kind: VerbKind::Function,
+            };
+            let result = bounded(srv.call_dynamic_verb_impl(&entry, None, None)).await;
+            match result {
+                Ok(r) => {
+                    assert_eq!(r.is_error, Some(true), "{route}");
+                    assert!(
+                        text(&r).contains("not addressable"),
+                        "{route}: {}",
+                        text(&r)
+                    );
+                }
+                Err(e) => panic!("{route}: must be a tool error, got {e:?}"),
+            }
+            assert!(
+                non_discovery(&host).is_empty(),
+                "{route}: {:?}",
+                sent(&host)
+            );
+        }
+    }
+}
+
+// --- M9 task 4: put_blob / get_blob tools (D26) ------------------------------------------
+//
+// Written BEFORE the implementation (TDD). Drives `call_admin_tool_impl` against a
+// request-capturing mock host and a real scratch directory. Every refusal test runs a
+// CONTROL call first (a valid call that must succeed), so it cannot pass against a
+// stub that answers every call with an error.
+#[cfg(test)]
+mod m9_blob_tests {
+    use super::*;
+    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
+    use serde_json::{json, Value};
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    const PNGISH: [u8; 12] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80,
+    ];
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    struct Scratch {
+        base: PathBuf,
+        root: PathBuf,
+        outside: PathBuf,
+    }
+
+    impl Scratch {
+        fn new() -> Scratch {
+            let base = std::env::temp_dir().join(format!(
+                "verbsmith-blobtool-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::SeqCst)
+            ));
+            let root = base.join("root");
+            let outside = base.join("outside");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            Scratch {
+                base,
+                root,
+                outside,
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn obj(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn sc(result: &CallToolResult) -> Value {
+        result.structured_content.clone().unwrap_or(Value::Null)
+    }
+
+    fn refused(result: &Result<CallToolResult, McpError>) -> bool {
+        match result {
+            Err(_) => true,
+            Ok(r) => r.is_error == Some(true),
+        }
+    }
+
+    fn succeeded(result: &Result<CallToolResult, McpError>) -> bool {
+        matches!(result, Ok(r) if r.is_error != Some(true))
+    }
+
+    /// Requests other than the discovery fetch.
+    fn data_requests(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+        host.requests()
+            .into_iter()
+            .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
+            .collect()
+    }
+
+    /// A host advertising `features`: stores PUTs to `/v1/art/*` (201), serves
+    /// `/v1/art/logo` (PNGISH), `/v1/art/big` (70000 bytes) and 404s the rest.
+    async fn host_with(features: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| {
+            if req.method == "GET" && req.path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": features}, "verbs": []}),
+                );
+            }
+            match (req.method.as_str(), req.path.as_str()) {
+                ("PUT", p) if p.starts_with("/v1/art/") => (201, String::new(), Vec::new()),
+                ("GET", "/v1/art/logo") => (
+                    200,
+                    "content-type: image/png\r\netag: \"e1\"\r\n".to_string(),
+                    PNGISH.to_vec(),
+                ),
+                ("GET", "/v1/art/big") => (
+                    200,
+                    "content-type: application/octet-stream\r\netag: \"e2\"\r\n".to_string(),
+                    vec![7u8; 70_000],
+                ),
+                _ => problem_reply(404, "no such object"),
+            }
+        })
+        .await
+    }
+
+    const BLOB_FEATURES: &[&str] = &["data-plane", "binary-values"];
+
+    fn server(host: &MockHost, root: &Path) -> VerbsmithServer {
+        let client = HostClient::new(&host.url, None).unwrap();
+        VerbsmithServer::new(
+            vec![client],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_file_root(root.to_path_buf())
+    }
+
+    async fn call(
+        srv: &VerbsmithServer,
+        name: &str,
+        args: Value,
+    ) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_admin_tool_impl(name, obj(args), None)).await
+    }
+
+    // --- put_blob -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn put_blob_uploads_the_file_bytes_with_the_content_type() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let result = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/logo", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(succeeded(&result), "{result:?}");
+        let sent = data_requests(&host);
+        assert_eq!(
+            sent.len(),
+            1,
+            "one PUT: {:?}",
+            sent.iter().map(|r| &r.path).collect::<Vec<_>>()
+        );
+        assert_eq!(sent[0].method, "PUT");
+        assert_eq!(sent[0].path, "/v1/art/logo");
+        assert_eq!(sent[0].header("content-type"), Some("image/png"));
+        assert_eq!(sent[0].body, PNGISH.to_vec());
+    }
+
+    #[tokio::test]
+    async fn put_blob_refuses_a_file_over_the_local_cap_and_sends_nothing() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("small.bin"), vec![1u8; 100]).unwrap();
+        std::fs::write(fs.root.join("big.bin"), vec![2u8; 101]).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root).with_max_blob_bytes(100);
+        let ok = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/small", "file": "small.bin", "content_type": "application/octet-stream"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "a file AT the cap is allowed: {ok:?}");
+        let before = data_requests(&host).len();
+        let over = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/big", "file": "big.bin", "content_type": "application/octet-stream"}),
+        )
+        .await;
+        assert!(refused(&over), "{over:?}");
+        let msg = match &over {
+            Ok(r) => text(r),
+            Err(e) => e.message.to_string(),
+        };
+        assert!(
+            msg.contains("VERBSMITH_MAX_BLOB_BYTES"),
+            "names the knob: {msg}"
+        );
+        assert_eq!(
+            data_requests(&host).len(),
+            before,
+            "nothing sent for the oversize file"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_blob_refuses_json_family_types_and_empty_files_and_sends_nothing() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("settings.json"), b"{\"title\":\"x\"}").unwrap();
+        std::fs::write(fs.root.join("empty.bin"), b"").unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let before = data_requests(&host).len();
+        for ct in [
+            "application/json",
+            "Application/JSON; charset=utf-8",
+            "text/json",
+            "TEXT/JSON",
+            "application/ld+json",
+            "application/vnd.api+JSON ; v=1",
+            " application/json",
+        ] {
+            let r = call(
+                &srv,
+                "put_blob",
+                json!({"path": "art/page", "file": "settings.json", "content_type": ct}),
+            )
+            .await;
+            assert!(refused(&r), "{ct}: {r:?}");
+            let msg = match &r {
+                Ok(r) => text(r),
+                Err(e) => e.message.to_string(),
+            };
+            assert!(msg.contains("application/octet-stream"), "{ct}: {msg}");
+            // the message reads as prose: no run of spaces left by a lost line continuation
+            assert!(!msg.contains("  "), "{ct}: doubled spaces in {msg:?}");
+            assert!(msg.contains("body into the object's"), "{ct}: {msg}");
+        }
+        let empty = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/e", "file": "empty.bin", "content_type": "application/octet-stream"}),
+        )
+        .await;
+        assert!(refused(&empty), "{empty:?}");
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+        // A non-JSON type that merely mentions json is still a blob.
+        let ok = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/ok", "file": "settings.json", "content_type": "application/jsonl"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "{ok:?}");
+    }
+
+    #[tokio::test]
+    async fn put_blob_surfaces_the_hosts_413() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
+        let host = mock_router(|req| {
+            if req.method == "GET" && req.path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": ["data-plane", "binary-values"]}, "verbs": []}),
+                );
+            }
+            if req.path == "/v1/art/ok" {
+                return (201, String::new(), Vec::new());
+            }
+            problem_reply(413, "blob exceeds RESTACT_MAX_BLOB_BYTES")
+        })
+        .await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "{ok:?}");
+        let r = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/toobig", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await
+        .expect("a host 413 is a tool error, not a protocol error");
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(sc(&r)["status"], 413, "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn put_blob_refuses_a_facet_or_unsafe_object_path_before_anything_is_sent() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let before = data_requests(&host).len();
+        for p in [
+            "art/x?meta=policy",
+            "art/x#f",
+            "art/x:verb",
+            "art/x%3Fmeta=policy",
+            "art/x/../y",
+            "art/a%2Fb",
+            "art/x policy",
+            "art/x\u{0}",
+            "art/x\\y",
+            "art/\u{e9}",
+        ] {
+            let r = call(
+                &srv,
+                "put_blob",
+                json!({"path": p, "file": "logo.png", "content_type": "image/png"}),
+            )
+            .await;
+            assert!(refused(&r), "{p:?} must be refused: {r:?}");
+        }
+        assert_eq!(
+            data_requests(&host).len(),
+            before,
+            "no refused path reached the host"
+        );
+    }
+
+    #[tokio::test]
+    async fn put_blob_refuses_files_outside_the_root_and_sends_nothing() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
+        std::fs::write(fs.outside.join("secret.txt"), b"secret").unwrap();
+        std::fs::create_dir_all(fs.root.join("sub")).unwrap();
+        symlink(fs.outside.join("secret.txt"), fs.root.join("leak.txt")).unwrap();
+        symlink(&fs.outside, fs.root.join("portal")).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let before = data_requests(&host).len();
+        let abs = fs.outside.join("secret.txt");
+        for f in [
+            "../outside/secret.txt",
+            "sub/../../outside/secret.txt",
+            abs.to_str().unwrap(),
+            "leak.txt",
+            "portal/secret.txt",
+            "sub",
+            "",
+            ".",
+            "logo.png/",
+            "logo.png\u{0}",
+            "missing.png",
+        ] {
+            let r = call(
+                &srv,
+                "put_blob",
+                json!({"path": "art/x", "file": f, "content_type": "text/plain"}),
+            )
+            .await;
+            assert!(refused(&r), "{f:?} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn put_blob_against_a_host_without_binary_values_sends_no_put() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();
+        let with = host_with(BLOB_FEATURES).await;
+        let ok = call(
+            &server(&with, &fs.root),
+            "put_blob",
+            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let without = host_with(&["data-plane"]).await;
+        let r = call(
+            &server(&without, &fs.root),
+            "put_blob",
+            json!({"path": "art/ok", "file": "logo.png", "content_type": "image/png"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert!(
+            data_requests(&without).is_empty(),
+            "no PUT without the feature"
+        );
+    }
+
+    // --- get_blob -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn get_blob_writes_the_exact_bytes_and_reports_bytes_content_type_and_etag() {
+        let fs = Scratch::new();
+        std::fs::create_dir_all(fs.root.join("dl")).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "dl/logo.png"}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.is_error, Some(true), "{}", text(&r));
+        assert_eq!(
+            std::fs::read(fs.root.join("dl/logo.png")).unwrap(),
+            PNGISH.to_vec()
+        );
+        let out = sc(&r);
+        assert_eq!(out["bytes"], PNGISH.len());
+        assert_eq!(out["contentType"], "image/png");
+        assert_eq!(out["etag"], "\"e1\"");
+    }
+
+    #[tokio::test]
+    async fn get_blob_never_overwrites_without_the_flag() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("keep.png"), b"precious").unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "fresh.png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        for args in [
+            json!({"path": "art/logo", "file": "keep.png"}),
+            json!({"path": "art/logo", "file": "keep.png", "overwrite": false}),
+        ] {
+            let r = call(&srv, "get_blob", args).await;
+            assert!(refused(&r), "{r:?}");
+            assert_eq!(
+                std::fs::read(fs.root.join("keep.png")).unwrap(),
+                b"precious",
+                "the existing file stays byte-identical"
+            );
+        }
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "keep.png", "overwrite": true}),
+        )
+        .await;
+        assert!(succeeded(&r), "{r:?}");
+        assert_eq!(
+            std::fs::read(fs.root.join("keep.png")).unwrap(),
+            PNGISH.to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn get_blob_never_creates_directories_or_escapes_the_root() {
+        let fs = Scratch::new();
+        std::fs::write(fs.outside.join("secret.txt"), b"secret").unwrap();
+        symlink(&fs.outside, fs.root.join("portal")).unwrap();
+        symlink(fs.outside.join("secret.txt"), fs.root.join("to-secret")).unwrap();
+        symlink(fs.outside.join("not-yet.txt"), fs.root.join("to-dangling")).unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "fresh.png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let abs = fs.outside.join("abs.png");
+        for (f, overwrite) in [
+            ("nope/deeper/x.png", true),
+            ("../outside/x.png", true),
+            ("portal/x.png", true),
+            ("to-secret", true),
+            ("to-dangling", true),
+            (abs.to_str().unwrap(), true),
+            ("", true),
+            ("x.png/", true),
+            ("x\u{0}.png", true),
+        ] {
+            let r = call(
+                &srv,
+                "get_blob",
+                json!({"path": "art/logo", "file": f, "overwrite": overwrite}),
+            )
+            .await;
+            assert!(refused(&r), "{f:?} must be refused: {r:?}");
+        }
+        assert!(!fs.root.join("nope").exists(), "no directory was created");
+        assert_eq!(
+            std::fs::read(fs.outside.join("secret.txt")).unwrap(),
+            b"secret"
+        );
+        for leaked in ["x.png", "not-yet.txt", "abs.png"] {
+            assert!(
+                !fs.outside.join(leaked).exists(),
+                "{leaked} written outside the root"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_blob_refuses_a_facet_object_path_before_anything_is_sent() {
+        let fs = Scratch::new();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "fresh.png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let before = data_requests(&host).len();
+        for p in [
+            "art/logo?meta=policy",
+            "art/logo#f",
+            "art/logo:x",
+            "art/../logo",
+            "art/a%2Fb",
+        ] {
+            let r = call(&srv, "get_blob", json!({"path": p, "file": "other.png"})).await;
+            assert!(refused(&r), "{p:?} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before);
+        assert!(!fs.root.join("other.png").exists());
+    }
+
+    #[tokio::test]
+    async fn get_blob_writes_nothing_when_the_host_answers_404() {
+        let fs = Scratch::new();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let ok = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "fresh.png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/missing", "file": "gone.png"}),
+        )
+        .await
+        .expect("a host 404 is a tool error");
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(sc(&r)["status"], 404);
+        assert!(
+            !fs.root.join("gone.png").exists(),
+            "no empty file left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_blob_against_a_host_without_binary_values_is_refused() {
+        let fs = Scratch::new();
+        let with = host_with(BLOB_FEATURES).await;
+        let ok = call(
+            &server(&with, &fs.root),
+            "get_blob",
+            json!({"path": "art/logo", "file": "fresh.png"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let without = host_with(&["data-plane"]).await;
+        let r = call(
+            &server(&without, &fs.root),
+            "get_blob",
+            json!({"path": "art/logo", "file": "second.png"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert!(data_requests(&without).is_empty());
+        assert!(!fs.root.join("second.png").exists());
+    }
+
+    #[tokio::test]
+    async fn get_blob_inline_returns_base64_and_is_capped_at_64_kib() {
+        let fs = Scratch::new();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        // PNGISH is 12 bytes; its standard base64 (with padding):
+        let r = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/logo", "file": "inline.png", "inline": true}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.is_error, Some(true), "{}", text(&r));
+        let out = sc(&r);
+        assert_eq!(out["base64"], "iVBORw0KGgoA//6A", "{out}");
+        assert_eq!(out["bytes"], PNGISH.len());
+        assert_eq!(out["contentType"], "image/png");
+        assert_eq!(out["etag"], "\"e1\"");
+        // 70000 bytes is over 64 KiB (65536): refused, naming the cap, nothing written
+        let big = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/big", "file": "big.bin", "inline": true}),
+        )
+        .await;
+        assert!(refused(&big), "{big:?}");
+        let msg = match &big {
+            Ok(r) => text(r),
+            Err(e) => e.message.to_string(),
+        };
+        assert!(
+            msg.contains("65536") || msg.contains("64 KiB"),
+            "names the cap: {msg}"
+        );
+        assert!(!fs.root.join("big.bin").exists());
+        // the same blob is fine when written to a file instead
+        let to_file = call(
+            &srv,
+            "get_blob",
+            json!({"path": "art/big", "file": "big.bin"}),
+        )
+        .await;
+        assert!(succeeded(&to_file), "{to_file:?}");
+        assert_eq!(
+            std::fs::read(fs.root.join("big.bin")).unwrap().len(),
+            70_000
+        );
+    }
+}
+
+// --- M9 task 5: registrations and operations tools (D27) ---------------------------------
+//
+// Written BEFORE the implementation (TDD). Drives `call_admin_tool_impl` against a
+// request-capturing mock host. Every refusal test runs a CONTROL call first (a valid call that
+// must succeed), so it cannot pass against a stub that answers every call with an error.
+//
+// Pinned interface (the implementer follows this; change it only with the report's author):
+//   create_schedule     {target, intervalSeconds}        -> POST /v1/schedules {"target","intervalSeconds"}
+//   create_subscription {topic, target, event?}          -> POST /v1/subscriptions {"topic","target"[,"event"]}
+//   list_registrations  {}                               -> GET /v1/schedules and/or /v1/subscriptions, one per
+//                                                           ADVERTISED kind; structuredContent {schedules?, subscriptions?}
+//   delete_registration {id, kind}                       -> DELETE /v1/{schedules|subscriptions}/<id>; the collection
+//                                                           is `kind` ("schedule"|"subscription"), REQUIRED (never
+//                                                           inferred from the id); absent/other -> refused, nothing sent
+//   get_operation       {id}                             -> GET /operations/<id>; structuredContent is the host's body
+// Gates: create_*/delete_* need ALLOW_REGISTRATIONS; create_schedule needs `schedules`,
+// create_subscription needs `verb-subscriptions` (the host's registration token; the SSE token
+// `event-subscriptions` is NOT enough), delete_registration needs `schedules` or
+// `verb-subscriptions`, list_registrations the same pair, get_operation `async-operations`.
+// Ids and targets go through the shared safe route checks; a refusal sends nothing.
+#[cfg(test)]
+mod m9_registration_tests {
+    use super::*;
+    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
+    use serde_json::{json, Value};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    const ALL: &[&str] = &[
+        "data-plane",
+        "schedules",
+        "event-subscriptions",
+        "verb-subscriptions",
+        "async-operations",
+        "operations-listing",
+    ];
+
+    fn obj(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn sc(result: &CallToolResult) -> Value {
+        result.structured_content.clone().unwrap_or(Value::Null)
+    }
+
+    fn refused(result: &Result<CallToolResult, McpError>) -> bool {
+        match result {
+            Err(_) => true,
+            Ok(r) => r.is_error == Some(true),
+        }
+    }
+
+    fn succeeded(result: &Result<CallToolResult, McpError>) -> bool {
+        matches!(result, Ok(r) if r.is_error != Some(true))
+    }
+
+    fn data_requests(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+        host.requests()
+            .into_iter()
+            .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
+            .collect()
+    }
+
+    /// A host advertising `features` with a tiny registrations + operations API.
+    async fn host_with(features: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| {
+            if req.method == "GET" && req.path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": features}, "verbs": []}),
+                );
+            }
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/v1/schedules") => json_reply(
+                    201,
+                    &json!({"id": "sch-1-abc", "kind": "schedule", "target": "npc:tick", "intervalSeconds": 60}),
+                ),
+                ("POST", "/v1/subscriptions") => json_reply(
+                    201,
+                    &json!({"id": "sub-2-def", "kind": "subscription", "topic": "rooms/lobby", "target": "npc:react"}),
+                ),
+                ("GET", "/v1/schedules") => json_reply(
+                    200,
+                    &json!({"schedules": [{"id": "sch-1-abc", "kind": "schedule", "target": "npc:tick", "intervalSeconds": 60}]}),
+                ),
+                ("GET", "/v1/subscriptions") => json_reply(
+                    200,
+                    &json!({"subscriptions": [{"id": "sub-2-def", "kind": "subscription", "topic": "rooms/lobby", "target": "npc:react"}]}),
+                ),
+                ("DELETE", p) if p.starts_with("/v1/schedules/") || p.starts_with("/v1/subscriptions/") => {
+                    (204, String::new(), Vec::new())
+                }
+                ("GET", "/operations/op-9-xyz") => json_reply(
+                    200,
+                    &json!({"name": "operations/op-9-xyz", "done": true, "result": {"ok": 1}}),
+                ),
+                _ => problem_reply(404, "no such thing"),
+            }
+        })
+        .await
+    }
+
+    fn server(host: &MockHost, allow_registrations: bool) -> VerbsmithServer {
+        let client = HostClient::new(&host.url, None).unwrap();
+        VerbsmithServer::new(
+            vec![client],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_opt_in(false, allow_registrations, false)
+    }
+
+    async fn call(
+        srv: &VerbsmithServer,
+        name: &str,
+        args: Value,
+    ) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_admin_tool_impl(name, obj(args), None)).await
+    }
+
+    fn body_of(req: &crate::host::mock::CapturedRequest) -> Value {
+        serde_json::from_slice(&req.body).unwrap_or(Value::Null)
+    }
+
+    // --- create_schedule ------------------------------------------------------------
+
+    #[tokio::test]
+    async fn create_schedule_posts_target_and_interval_and_returns_the_id() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        let result = call(
+            &srv,
+            "create_schedule",
+            json!({"target": "npc:tick", "intervalSeconds": 60}),
+        )
+        .await;
+        assert!(succeeded(&result), "{result:?}");
+        let sent = data_requests(&host);
+        assert_eq!(
+            sent.len(),
+            1,
+            "exactly one request after discovery: {:?}",
+            sent.len()
+        );
+        assert_eq!(sent[0].method, "POST");
+        assert_eq!(sent[0].path, "/v1/schedules");
+        assert_eq!(
+            body_of(&sent[0]),
+            json!({"target": "npc:tick", "intervalSeconds": 60})
+        );
+        assert!(
+            sent[0]
+                .header("content-type")
+                .is_some_and(|c| c.starts_with("application/json")),
+            "{:?}",
+            sent[0].header("content-type")
+        );
+        let r = result.unwrap();
+        assert_eq!(
+            sc(&r)["id"],
+            json!("sch-1-abc"),
+            "the id is in structuredContent"
+        );
+        assert!(
+            text(&r).contains("sch-1-abc"),
+            "the id is in the text: {}",
+            text(&r)
+        );
+    }
+
+    #[tokio::test]
+    async fn create_schedule_refuses_a_bad_interval_or_target_and_sends_nothing() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        let control = call(
+            &srv,
+            "create_schedule",
+            json!({"target": "npc:tick", "intervalSeconds": 60}),
+        )
+        .await;
+        assert!(succeeded(&control), "control: {control:?}");
+        let before = data_requests(&host).len();
+        for args in [
+            json!({"target": "npc:tick", "intervalSeconds": 0}),
+            json!({"target": "npc:tick", "intervalSeconds": -5}),
+            json!({"target": "npc:tick", "intervalSeconds": 1.5}),
+            json!({"target": "npc:tick", "intervalSeconds": "60"}),
+            json!({"target": "npc:tick"}),
+            json!({"intervalSeconds": 60}),
+            json!({"target": "", "intervalSeconds": 60}),
+            // not a plain action route: facets, climbs and query/fragment smuggling
+            json!({"target": "npc:tick/policy", "intervalSeconds": 60}),
+            json!({"target": "../npc:tick", "intervalSeconds": 60}),
+            json!({"target": "npc:tick?x=1", "intervalSeconds": 60}),
+            json!({"target": "npc:ti ck", "intervalSeconds": 60}),
+            json!({"target": "npc", "intervalSeconds": 60}),
+        ] {
+            let r = call(&srv, "create_schedule", args.clone()).await;
+            assert!(refused(&r), "{args} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn create_schedule_surfaces_the_hosts_problem_as_a_tool_error() {
+        let host = mock_router(|req| {
+            if req.path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": ["schedules"]}, "verbs": []}),
+                );
+            }
+            problem_reply(400, "intervalSeconds below the floor")
+        })
+        .await;
+        let srv = server(&host, true);
+        let r = call(
+            &srv,
+            "create_schedule",
+            json!({"target": "npc:tick", "intervalSeconds": 1}),
+        )
+        .await;
+        match &r {
+            Ok(res) => {
+                assert_eq!(res.is_error, Some(true), "{res:?}");
+                assert_eq!(sc(res)["status"], json!(400), "{res:?}");
+                assert!(text(res).contains("floor"), "{}", text(res));
+            }
+            Err(e) => panic!("a host problem is a tool error, not a protocol error: {e:?}"),
+        }
+    }
+
+    // --- create_subscription --------------------------------------------------------
+
+    #[tokio::test]
+    async fn create_subscription_posts_topic_target_and_optional_event() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        let with_event = call(
+            &srv,
+            "create_subscription",
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": "change"}),
+        )
+        .await;
+        assert!(succeeded(&with_event), "{with_event:?}");
+        let without = call(
+            &srv,
+            "create_subscription",
+            json!({"topic": "@host/checkpoint", "target": "npc:react"}),
+        )
+        .await;
+        assert!(
+            succeeded(&without),
+            "a reserved host topic is allowed: {without:?}"
+        );
+        let sent = data_requests(&host);
+        assert_eq!(sent.len(), 2);
+        assert!(sent
+            .iter()
+            .all(|r| r.method == "POST" && r.path == "/v1/subscriptions"));
+        assert_eq!(
+            body_of(&sent[0]),
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": "change"})
+        );
+        // an absent event is OMITTED, never sent as null or ""
+        assert_eq!(
+            body_of(&sent[1]),
+            json!({"topic": "@host/checkpoint", "target": "npc:react"})
+        );
+        assert_eq!(sc(&with_event.unwrap())["id"], json!("sub-2-def"));
+    }
+
+    #[tokio::test]
+    async fn create_subscription_refuses_unsafe_topics_targets_and_events_and_sends_nothing() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        let control = call(
+            &srv,
+            "create_subscription",
+            json!({"topic": "rooms/lobby", "target": "npc:react"}),
+        )
+        .await;
+        assert!(succeeded(&control), "control: {control:?}");
+        let before = data_requests(&host).len();
+        for args in [
+            json!({"topic": "rooms/../etc", "target": "npc:react"}),
+            json!({"topic": "rooms/lobby?x=1", "target": "npc:react"}),
+            json!({"topic": "rooms/%2e%2e/x", "target": "npc:react"}),
+            json!({"topic": "", "target": "npc:react"}),
+            json!({"target": "npc:react"}),
+            json!({"topic": "rooms/lobby"}),
+            json!({"topic": "rooms/lobby", "target": "npc:react/code"}),
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": ""}),
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": " onChange"}),
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": "onChange "}),
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": 5}),
+        ] {
+            let r = call(&srv, "create_subscription", args.clone()).await;
+            assert!(refused(&r), "{args} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+    }
+
+    // --- list_registrations ---------------------------------------------------------
+
+    #[tokio::test]
+    async fn list_registrations_returns_both_kinds_when_both_are_advertised() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, false); // a read: needs no gate
+        let r = call(&srv, "list_registrations", json!({})).await;
+        assert!(succeeded(&r), "{r:?}");
+        let sent = data_requests(&host);
+        let mut paths: Vec<_> = sent
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![("GET", "/v1/schedules"), ("GET", "/v1/subscriptions")]
+        );
+        let v = sc(&r.unwrap());
+        assert_eq!(v["schedules"][0]["id"], json!("sch-1-abc"), "{v}");
+        assert_eq!(v["subscriptions"][0]["id"], json!("sub-2-def"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn list_registrations_asks_only_for_the_advertised_kind() {
+        let sched_only = host_with(&["schedules"]).await;
+        let r = call(&server(&sched_only, false), "list_registrations", json!({})).await;
+        assert!(succeeded(&r), "{r:?}");
+        let sent = data_requests(&sched_only);
+        assert_eq!(sent.len(), 1, "only schedules asked for");
+        assert_eq!(sent[0].path, "/v1/schedules");
+        assert!(sc(&r.unwrap()).get("subscriptions").is_none());
+
+        let sub_only = host_with(&["verb-subscriptions"]).await;
+        let r = call(&server(&sub_only, false), "list_registrations", json!({})).await;
+        assert!(succeeded(&r), "{r:?}");
+        let sent = data_requests(&sub_only);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].path, "/v1/subscriptions");
+
+        // neither advertised: refused, nothing but discovery sent
+        let neither = host_with(&["data-plane"]).await;
+        let r = call(&server(&neither, false), "list_registrations", json!({})).await;
+        assert!(refused(&r), "{r:?}");
+        assert!(data_requests(&neither).is_empty());
+    }
+
+    // --- delete_registration --------------------------------------------------------
+
+    // The spec documents no id format for schedules or subscriptions, so the collection is
+    // NAMED by `kind` and never inferred from an id's prefix (orchestrator ruling, T5).
+    #[tokio::test]
+    async fn delete_registration_picks_the_collection_from_kind_and_refuses_without_it() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        for (args, want) in [
+            (
+                json!({"id": "x-1-abc", "kind": "schedule"}),
+                "/v1/schedules/x-1-abc",
+            ),
+            (
+                json!({"id": "x-2-abc", "kind": "subscription"}),
+                "/v1/subscriptions/x-2-abc",
+            ),
+        ] {
+            let before = data_requests(&host).len();
+            let r = call(&srv, "delete_registration", args.clone()).await;
+            assert!(succeeded(&r), "{args}: {r:?}");
+            let sent = data_requests(&host);
+            assert_eq!(sent.len(), before + 1, "{args}");
+            let last = sent.last().unwrap();
+            assert_eq!((last.method.as_str(), last.path.as_str()), ("DELETE", want));
+        }
+        // No kind: refused as invalid_params, even for an id that LOOKS like the host's
+        // format, and nothing is sent.
+        let before = data_requests(&host).len();
+        for id in ["sch-1-abc", "sub-2-def", "zzz-1-abc"] {
+            let r = call(&srv, "delete_registration", json!({"id": id})).await;
+            match &r {
+                Err(e) => {
+                    assert_eq!(
+                        e.code,
+                        rmcp::model::ErrorCode::INVALID_PARAMS,
+                        "{id}: {e:?}"
+                    );
+                    assert!(e.message.contains("kind"), "{id}: {}", e.message);
+                }
+                Ok(res) => panic!("{id} without kind must be invalid_params, got {res:?}"),
+            }
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn delete_registration_refuses_unsafe_or_unclassifiable_ids_and_sends_nothing() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        let control = call(
+            &srv,
+            "delete_registration",
+            json!({"id": "sch-1-abc", "kind": "schedule"}),
+        )
+        .await;
+        assert!(succeeded(&control), "control: {control:?}");
+        let before = data_requests(&host).len();
+        for args in [
+            json!({"id": "", "kind": "schedule"}),
+            json!({"id": ".", "kind": "schedule"}),
+            json!({"id": "..", "kind": "schedule"}),
+            json!({"id": "sch-1/../../x", "kind": "schedule"}),
+            json!({"id": "sch-1-abc/extra", "kind": "schedule"}),
+            json!({"id": "sch-1-abc?all=1", "kind": "schedule"}),
+            json!({"id": "sch-1-abc#f", "kind": "schedule"}),
+            json!({"id": "sch-%2e%2e", "kind": "schedule"}),
+            json!({"id": "sch-1 abc", "kind": "schedule"}),
+            json!({"id": "..", "kind": "schedule"}),
+            // no kind: the collection cannot be chosen
+            json!({"id": "zzz-1-abc"}),
+            json!({"id": "sch-1-abc", "kind": "operation"}),
+        ] {
+            let r = call(&srv, "delete_registration", args.clone()).await;
+            assert!(refused(&r), "{args} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn delete_registration_surfaces_a_404_as_a_tool_error() {
+        let host = mock_router(|req| {
+            if req.path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": ["schedules"]}, "verbs": []}),
+                );
+            }
+            problem_reply(404, "no such registration")
+        })
+        .await;
+        let r = call(
+            &server(&host, true),
+            "delete_registration",
+            json!({"id": "sch-7-nope", "kind": "schedule"}),
+        )
+        .await;
+        match &r {
+            Ok(res) => {
+                assert_eq!(res.is_error, Some(true), "{res:?}");
+                assert_eq!(
+                    sc(res)["status"],
+                    json!(404),
+                    "the host's status surfaces: {res:?}"
+                );
+            }
+            Err(e) => panic!("a host 404 is a tool error: {e:?}"),
+        }
+    }
+
+    // --- get_operation --------------------------------------------------------------
+
+    #[tokio::test]
+    async fn get_operation_returns_the_hosts_operation_body() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, false);
+        let r = call(&srv, "get_operation", json!({"id": "op-9-xyz"})).await;
+        assert!(succeeded(&r), "{r:?}");
+        let sent = data_requests(&host);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].method.as_str(), sent[0].path.as_str()),
+            ("GET", "/operations/op-9-xyz")
+        );
+        let v = sc(&r.unwrap());
+        assert_eq!(v["done"], json!(true), "{v}");
+        assert_eq!(v["result"], json!({"ok": 1}), "{v}");
+    }
+
+    #[tokio::test]
+    async fn get_operation_refuses_unsafe_ids_and_a_host_without_the_feature() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, false);
+        let control = call(&srv, "get_operation", json!({"id": "op-9-xyz"})).await;
+        assert!(succeeded(&control), "control: {control:?}");
+        let before = data_requests(&host).len();
+        for id in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "../v1/schedules",
+            "op-9-xyz?x=1",
+            "op-9#x",
+            "%2e%2e",
+            "op 9",
+        ] {
+            let r = call(&srv, "get_operation", json!({"id": id})).await;
+            assert!(refused(&r), "id {id:?} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+
+        let without = host_with(&["data-plane", "schedules"]).await;
+        let r = call(
+            &server(&without, false),
+            "get_operation",
+            json!({"id": "op-9-xyz"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert!(
+            data_requests(&without).is_empty(),
+            "no GET /operations without the feature"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_operation_surfaces_a_404_as_a_tool_error() {
+        let host = host_with(ALL).await;
+        let r = call(
+            &server(&host, false),
+            "get_operation",
+            json!({"id": "op-1-gone"}),
+        )
+        .await;
+        match &r {
+            Ok(res) => {
+                assert_eq!(res.is_error, Some(true), "{res:?}");
+                assert_eq!(
+                    sc(res)["status"],
+                    json!(404),
+                    "the host's status surfaces: {res:?}"
+                );
+            }
+            Err(e) => panic!("a host 404 is a tool error: {e:?}"),
+        }
+    }
+
+    // --- gates ----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn writes_are_refused_at_call_time_without_allow_registrations() {
+        let host = host_with(ALL).await;
+        // control: the same calls succeed with the gate open
+        let open = server(&host, true);
+        for (name, args) in [
+            (
+                "create_schedule",
+                json!({"target": "npc:tick", "intervalSeconds": 60}),
+            ),
+            (
+                "create_subscription",
+                json!({"topic": "rooms/lobby", "target": "npc:react"}),
+            ),
+            (
+                "delete_registration",
+                json!({"id": "sch-1-abc", "kind": "schedule"}),
+            ),
+        ] {
+            let r = call(&open, name, args).await;
+            assert!(succeeded(&r), "control {name}: {r:?}");
+        }
+        let before = data_requests(&host).len();
+        let closed = server(&host, false);
+        for (name, args) in [
+            (
+                "create_schedule",
+                json!({"target": "npc:tick", "intervalSeconds": 60}),
+            ),
+            (
+                "create_subscription",
+                json!({"topic": "rooms/lobby", "target": "npc:react"}),
+            ),
+            (
+                "delete_registration",
+                json!({"id": "sch-1-abc", "kind": "schedule"}),
+            ),
+        ] {
+            let r = call(&closed, name, args).await;
+            match &r {
+                Err(e) => assert_eq!(
+                    e.code,
+                    rmcp::model::ErrorCode::INVALID_PARAMS,
+                    "{name}: {e:?}"
+                ),
+                Ok(res) => panic!("{name} must be invalid_params without the gate, got {res:?}"),
+            }
+            let msg = r.unwrap_err().message.to_string();
+            assert!(
+                msg.contains("VERBSMITH_ALLOW_REGISTRATIONS"),
+                "{name}: {msg}"
+            );
+        }
+        assert_eq!(
+            data_requests(&host).len(),
+            before,
+            "no write reached the host"
+        );
+    }
+
+    #[tokio::test]
+    async fn each_write_tool_needs_its_own_host_feature_at_call_time() {
+        // schedules only: a subscription cannot be created, and the SSE token does not stand in
+        let sched = host_with(&["schedules", "event-subscriptions"]).await;
+        let srv = server(&sched, true);
+        let ok = call(
+            &srv,
+            "create_schedule",
+            json!({"target": "npc:tick", "intervalSeconds": 60}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let before = data_requests(&sched).len();
+        let r = call(
+            &srv,
+            "create_subscription",
+            json!({"topic": "rooms/lobby", "target": "npc:react"}),
+        )
+        .await;
+        assert!(
+            refused(&r),
+            "event-subscriptions is the SSE token, not registrations: {r:?}"
+        );
+        assert_eq!(data_requests(&sched).len(), before);
+
+        // verb-subscriptions only: a schedule cannot be created
+        let subs = host_with(&["verb-subscriptions"]).await;
+        let srv = server(&subs, true);
+        let ok = call(
+            &srv,
+            "create_subscription",
+            json!({"topic": "rooms/lobby", "target": "npc:react"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let before = data_requests(&subs).len();
+        let r = call(
+            &srv,
+            "create_schedule",
+            json!({"target": "npc:tick", "intervalSeconds": 60}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert_eq!(data_requests(&subs).len(), before);
+
+        // delete's gate follows `kind`: the other kind's token does not stand in
+        let sched_only = host_with(&["schedules"]).await;
+        let srv = server(&sched_only, true);
+        let before = data_requests(&sched_only).len();
+        let r = call(
+            &srv,
+            "delete_registration",
+            json!({"id": "sub-1-abc", "kind": "subscription"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert_eq!(data_requests(&sched_only).len(), before, "nothing sent");
+        let subs_only = host_with(&["verb-subscriptions"]).await;
+        let srv = server(&subs_only, true);
+        let before = data_requests(&subs_only).len();
+        let r = call(
+            &srv,
+            "delete_registration",
+            json!({"id": "sch-1-abc", "kind": "schedule"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert_eq!(data_requests(&subs_only).len(), before, "nothing sent");
+
+        // neither: delete is refused too
+        let none = host_with(&["data-plane"]).await;
+        let r = call(
+            &server(&none, true),
+            "delete_registration",
+            json!({"id": "sch-1-abc", "kind": "schedule"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert!(data_requests(&none).is_empty());
     }
 }

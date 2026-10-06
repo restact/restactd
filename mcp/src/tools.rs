@@ -138,6 +138,19 @@ const RESERVED_NAMES: [&str; 7] = [
     INVOKE_VERB_TOOL_NAME,
 ];
 
+/// The `if_match` property, offered ONLY where the host enforces If-Match (`put_object`,
+/// `delete_object`, `deploy_verb`'s redeploy; M9 fix round 1, DESIGN.md D22).
+fn if_match_property(what: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": format!(
+            "An ETag, sent as If-Match: {what} is refused with 412 unless the resource still \
+             has this ETag. Needs the host's `conditional-requests` feature; a host without \
+             it gets a tool error, never a silently unconditional write."
+        )
+    })
+}
+
 /// The reserved argument name a wildcard-templated route's own dynamic tool uses to
 /// carry the concrete object path a call binds to (restact#78). A single full-path
 /// string, not one property per `{param}` segment: a template can repeat a param name
@@ -431,12 +444,33 @@ pub struct HostDiscovery<'a> {
 /// from before deploy was disabled. `allow_data_writes` (M7) is the analogous layer-one
 /// gate for `put_object`/`delete_object` — `list_objects`/`get_object` are unconditional,
 /// since they're reads (see the data-plane built-ins section below).
+#[cfg(test)]
 pub fn build_catalog(
     docs: &[HostDiscovery],
     multi_host: bool,
     allow_deploy: bool,
     allow_data_writes: bool,
 ) -> Catalog {
+    build_catalog_with_gates(
+        docs,
+        multi_host,
+        &Gates {
+            allow_deploy,
+            allow_data_writes,
+            ..Gates::default()
+        },
+    )
+}
+
+/// `build_catalog` under the full M9 flag matrix (DESIGN.md D22): layer one of every
+/// gate. `gates.allow_deploy`/`allow_data_writes` keep their M2/M7 meaning; the rest
+/// are the opt-in flags.
+pub fn build_catalog_with_gates(
+    docs: &[HostDiscovery],
+    multi_host: bool,
+    gates: &Gates,
+) -> Catalog {
+    let (allow_deploy, allow_data_writes) = (gates.allow_deploy, gates.allow_data_writes);
     // One flattened, sortable entry per discovered route across every host — a named
     // struct rather than a positional tuple (clippy::type_complexity's floor for "too
     // many fields to keep straight positionally" is lower than this, and a 6-tuple
@@ -468,8 +502,11 @@ pub fn build_catalog(
     }
     entries.sort_by(|a, b| a.route.cmp(b.route));
 
-    let mut used_names: std::collections::HashSet<String> =
-        RESERVED_NAMES.iter().map(|s| s.to_string()).collect();
+    let mut used_names: std::collections::HashSet<String> = RESERVED_NAMES
+        .iter()
+        .chain(crate::admin_tools::ALL.iter())
+        .map(|s| s.to_string())
+        .collect();
     let mut tools = Vec::with_capacity(entries.len());
     let mut by_name = HashMap::with_capacity(entries.len());
 
@@ -536,7 +573,11 @@ pub fn build_catalog(
     // discovered-verb-shaped `CatalogEntry` (host/route/kind) doesn't apply to a built-in
     // that decides its own host call per-request.
     if allow_deploy {
-        tools.push(deploy_verb_tool(multi_host, &host_names));
+        tools.push(deploy_verb_tool(
+            multi_host,
+            &host_names,
+            gates.allow_verb_admin,
+        ));
         tools.push(delete_verb_tool(multi_host, &host_names));
     }
 
@@ -561,14 +602,97 @@ pub fn build_catalog(
         tools.push(delete_object_tool(multi_host, &host_names));
     }
 
+    // M9: the read tools and whichever opt-in tools their flags open.
+    let doc_refs: Vec<&DiscoveryDoc> = docs.iter().map(|hd| hd.doc).collect();
+    tools.extend(crate::admin_tools::tools_for(
+        gates,
+        &doc_refs,
+        multi_host,
+        &host_names,
+    ));
+
     Catalog { tools, by_name }
+}
+
+/// Every layer-one gate the catalog honors (DESIGN.md D22). `file_root` is
+/// "`VERBSMITH_FILE_ROOT` is set"; the path itself never reaches the catalog.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Gates {
+    pub allow_deploy: bool,
+    pub allow_data_writes: bool,
+    pub allow_verb_admin: bool,
+    pub allow_registrations: bool,
+    pub file_root: bool,
+}
+
+/// `Err(message naming the feature)` when `filter`/`read_mask` is given but the host
+/// does not advertise `object-query` — refused, never silently dropped.
+pub fn check_list_options(
+    filter: Option<&str>,
+    read_mask: Option<&str>,
+    features: &[String],
+) -> Result<(), String> {
+    if (filter.is_some() || read_mask.is_some()) && !features.iter().any(|f| f == "object-query") {
+        return Err(
+            "'filter' and 'read_mask' need the host's `object-query` feature, which this \
+             host does not advertise; the listing was not sent"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The tool error for a request option the host does not advertise the feature for.
+pub(crate) fn option_refusal(message: &str) -> CallToolResult {
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "feature not advertised",
+        "detail": message,
+    }));
+    result.content = vec![ContentBlock::text(message.to_string())];
+    result
+}
+
+/// A host call that failed before an HTTP answer. A deadline overrun
+/// (`VERBSMITH_REQUEST_TIMEOUT_SECS`) is a TOOL error that says it timed out, so an
+/// agent can tell "the host is slow" from "the bridge broke"; anything else stays the
+/// protocol-level `host call failed`.
+pub(crate) fn host_failure(err: anyhow::Error) -> Result<CallToolResult, McpError> {
+    if err.downcast_ref::<crate::host::RequestTimedOut>().is_some() {
+        let detail = err.to_string();
+        let mut result = CallToolResult::structured_error(json!({
+            "title": "request timed out",
+            "detail": detail,
+        }));
+        result.content = vec![ContentBlock::text(format!(
+            "Host request timed out: {detail}"
+        ))];
+        return Ok(result);
+    }
+    // A route the safe builder refused is the caller's input, not a server fault: a tool
+    // error the model can read.
+    if let Some(refusal) = err.downcast_ref::<crate::route::UnsafeRoute>() {
+        let detail = refusal.to_string();
+        let mut result = CallToolResult::structured_error(json!({
+            "title": "route not addressable",
+            "detail": detail,
+        }));
+        result.content = vec![ContentBlock::text(detail)];
+        return Ok(result);
+    }
+    Err(McpError::internal_error(
+        format!("host call failed: {err}"),
+        None,
+    ))
 }
 
 /// Assemble a bridge-owned tool's exact-shape input schema: `properties` plus
 /// `required`, with `additionalProperties: false` — shared by `deploy_verb_tool`/
 /// `delete_verb_tool` below, unlike a discovered verb's maximally permissive
 /// `permissive_schema`, since we know these two tools' shapes precisely.
-fn exact_schema(properties: serde_json::Map<String, Value>, required: &[&str]) -> Arc<JsonObject> {
+pub(crate) fn exact_schema(
+    properties: serde_json::Map<String, Value>,
+    required: &[&str],
+) -> Arc<JsonObject> {
     let mut schema = serde_json::Map::new();
     schema.insert("type".to_string(), Value::String("object".to_string()));
     schema.insert("properties".to_string(), Value::Object(properties));
@@ -582,7 +706,10 @@ fn exact_schema(properties: serde_json::Map<String, Value>, required: &[&str]) -
 /// names, defaulting to the first one in `VERBSMITH_HOSTS` declaration order. Never
 /// added in single-host mode — that keeps the M2 schema shape byte-identical there
 /// (no client that only ever ran against one host should see a new property appear).
-fn insert_host_property(properties: &mut serde_json::Map<String, Value>, host_names: &[&str]) {
+pub(crate) fn insert_host_property(
+    properties: &mut serde_json::Map<String, Value>,
+    host_names: &[&str],
+) {
     let default_host = host_names.first().copied().unwrap_or_default();
     properties.insert(
         "host".to_string(),
@@ -612,7 +739,7 @@ fn forge_tool_annotations() -> ToolAnnotations {
 /// `exact_schema`'s doc comment for why this isn't the permissive schema every
 /// discovered verb gets. `multi_host`/`host_names` control the optional `host`
 /// property (see `insert_host_property`); `host_names` is otherwise unused.
-fn deploy_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
+fn deploy_verb_tool(multi_host: bool, host_names: &[&str], allow_verb_admin: bool) -> Tool {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "object".to_string(),
@@ -644,7 +771,7 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         "language".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "Source media type, e.g. \"text/javascript\". Defaults to \"text/javascript\" if omitted.",
+            "description": "Source media type, e.g. \"text/javascript\". On a new verb it defaults to \"text/javascript\"; on a redeploy it defaults to the verb's own media type.",
         }),
     );
     properties.insert(
@@ -669,6 +796,73 @@ fn deploy_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "The media type this verb's output is produced as, e.g. \"text/plain\". Omit to use the host's default."
         }),
     );
+    properties.insert(
+        "description".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "A one-line description recorded on the verb. Options (this and everything below, plus calls/produces) apply to a NEW verb only; naming one on an existing verb is refused until the host creates verbs private. A redeploy with only `source` keeps the verb's declarations and policy."
+        }),
+    );
+    for (key, what) in [
+        ("fuel", "Compute-unit (fuel) limit for one run."),
+        ("mem_mb", "Memory limit for one run, in MiB."),
+        ("wall_ms", "Wall-clock limit for one run, in milliseconds."),
+    ] {
+        properties.insert(
+            key.to_string(),
+            serde_json::json!({"type": "integer", "minimum": 0, "description": what}),
+        );
+    }
+    for (key, what) in [
+        ("compose", "compose (calling other verbs)"),
+        ("object_data", "object data (reading and writing objects); the host's own `object=deny` parameter, renamed here because `object` is the route's object"),
+        ("event", "event publishing"),
+        ("llm", "the llm connector capability"),
+    ] {
+        properties.insert(
+            key.to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["deny"],
+                "description": format!("Set to \"deny\" to withhold {what} from the verb. Omit to grant what the source declares; a grant is never offered here. Only a source-only redeploy keeps a verb's existing withholds.")
+            }),
+        );
+    }
+    properties.insert(
+        "if_match".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "An ETag, sent as If-Match on a plain code redeploy (PUT :code) of an existing route only. A new route and a redeploy that names any option go through POST /v1/modules, which ignores If-Match, so the call is refused there and nothing is written (a conditional write that ran unconditionally would be worse than none). Needs the host's `conditional-requests` feature."
+        }),
+    );
+    // D22: the arguments that change who a verb runs as or who may run it exist ONLY
+    // under VERBSMITH_ALLOW_VERB_ADMIN, absent from the schema otherwise (and refused at
+    // call time, `admin_tools::check_deploy_args`).
+    if allow_verb_admin {
+        properties.insert(
+            "runs_as".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["owner"],
+                "description": "Run the verb as its owner instead of the caller. Hazard: an owner-run verb that uses the llm global makes its execute policy the spend policy of every connector it names; the result warns when you do that."
+            }),
+        );
+        properties.insert(
+            "invoker".to_string(),
+            serde_json::json!({
+                "type": "boolean",
+                "description": "Let the verb see the invoking principal."
+            }),
+        );
+        properties.insert(
+            "exec".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["public", "owner"],
+                "description": "Who may execute the verb."
+            }),
+        );
+    }
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -762,6 +956,14 @@ fn invoke_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
                 send. Omit for no input."
         }),
     );
+    properties.insert(
+        "idempotency_key".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "Sent as Idempotency-Key on an action (POST) invocation, so a \
+                retried call is applied once on a host that honors it. Ignored for a function."
+        }),
+    );
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -825,6 +1027,23 @@ fn list_objects_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         serde_json::json!({
             "type": "string",
             "description": "An opaque continuation token from a previous call's nextPageToken, to fetch the next page."
+        }),
+    );
+    properties.insert(
+        "filter".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "A server-side filter expression over object fields, e.g. \
+                \"kind=book\". Needs the host's `object-query` feature; refused with a tool \
+                error where it is not advertised."
+        }),
+    );
+    properties.insert(
+        "read_mask".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "A comma-separated list of fields to project into each listed \
+                object. Needs the host's `object-query` feature."
         }),
     );
     if multi_host {
@@ -893,6 +1112,7 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "String-valued properties to write."
         }),
     );
+    properties.insert("if_match".to_string(), if_match_property("the write"));
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -925,6 +1145,7 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
             "description": "The object's path, e.g. \"library/book/1\" (no leading slash, no /v1 prefix)."
         }),
     );
+    properties.insert("if_match".to_string(), if_match_property("the write"));
     if multi_host {
         insert_host_property(&mut properties, host_names);
     }
@@ -959,6 +1180,9 @@ pub struct ListObjectsArgs {
     pub page_size: Option<u32>,
     #[serde(rename = "pageToken")]
     pub page_token: Option<String>,
+    // M9: the host's `filter=` / `read_mask=` (`object-query` feature).
+    pub filter: Option<String>,
+    pub read_mask: Option<String>,
 }
 
 /// `get_object`'s/`delete_object`'s shared shape — just the object path.
@@ -990,7 +1214,11 @@ pub struct InvokeVerbArgs {
 /// Every field is optional, so a missing/empty `arguments` object is valid (lists the
 /// first page of everything).
 pub fn parse_list_objects_args(arguments: Option<JsonObject>) -> Result<ListObjectsArgs, McpError> {
-    deserialize_args(arguments, LIST_OBJECTS_TOOL_NAME)
+    let args: ListObjectsArgs = deserialize_args(arguments, LIST_OBJECTS_TOOL_NAME)?;
+    if let Some(prefix) = args.prefix.as_deref() {
+        crate::route::data_path("prefix", prefix)?;
+    }
+    Ok(args)
 }
 
 /// Parse a `get_object`/`delete_object` `tools/call` argument object — both share the
@@ -1001,6 +1229,7 @@ pub fn parse_object_path_args(
 ) -> Result<ObjectPathArgs, McpError> {
     let args: ObjectPathArgs = deserialize_args(arguments, tool_name)?;
     require_non_empty("path", &args.path)?;
+    crate::route::data_path("path", &args.path)?;
     Ok(args)
 }
 
@@ -1008,6 +1237,7 @@ pub fn parse_object_path_args(
 pub fn parse_put_object_args(arguments: Option<JsonObject>) -> Result<PutObjectArgs, McpError> {
     let args: PutObjectArgs = deserialize_args(arguments, PUT_OBJECT_TOOL_NAME)?;
     require_non_empty("path", &args.path)?;
+    crate::route::data_path("path", &args.path)?;
     Ok(args)
 }
 
@@ -1016,8 +1246,11 @@ pub fn parse_put_object_args(arguments: Option<JsonObject>) -> Result<PutObjectA
 /// against the host's discovery document in `bridge::call_invoke_verb_impl`, the
 /// authoritative source, not by any bridge-side route-grammar shadow check.
 pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVerbArgs, McpError> {
-    let args: InvokeVerbArgs = deserialize_args(arguments, INVOKE_VERB_TOOL_NAME)?;
+    let mut args: InvokeVerbArgs = deserialize_args(arguments, INVOKE_VERB_TOOL_NAME)?;
     require_non_empty("route", &args.route)?;
+    // The one safe route builder (D24): a facet suffix is refused naming the dedicated
+    // tools, an unaddressable route is refused, and empty object segments are dropped.
+    args.route = crate::route::invoke_route(&args.route)?;
     Ok(args)
 }
 
@@ -1030,8 +1263,11 @@ pub fn parse_invoke_verb_args(arguments: Option<JsonObject>) -> Result<InvokeVer
 /// `delete_object_success_result` below), so their own success result instead names
 /// the object path that was written/deleted.
 pub(crate) fn json_success_result(body: Value) -> CallToolResult {
-    let pretty = serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string());
-    let mut result = CallToolResult::success(vec![ContentBlock::text(pretty)]);
+    // M9 (D22): exactly ONE text block holding the minified body, plus
+    // `structuredContent` — MCP's backwards-compatibility SHOULD for a tool with
+    // structured output, and no pretty-printed or summary copy of the same bytes (an
+    // agent paid for every duplicate).
+    let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
     result.structured_content = Some(body);
     result
 }
@@ -1046,10 +1282,18 @@ pub async fn list_objects_impl(
     host: &HostCall<'_>,
     args: ListObjectsArgs,
 ) -> Result<CallToolResult, McpError> {
-    let invocation = host
-        .list_objects(args.page_size, args.page_token.as_deref())
+    let invocation = match host
+        .list_objects_query(
+            args.page_size,
+            args.page_token.as_deref(),
+            args.filter.as_deref(),
+            args.read_mask.as_deref(),
+        )
         .await
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    {
+        Ok(invocation) => invocation,
+        Err(err) => return host_failure(err),
+    };
     match invocation {
         Invocation::Ok { mut body, .. } => {
             if let Some(prefix) = args.prefix.as_deref() {
@@ -1089,10 +1333,10 @@ pub async fn get_object_impl(
     host: &HostCall<'_>,
     args: ObjectPathArgs,
 ) -> Result<CallToolResult, McpError> {
-    let invocation = host
-        .read_object(&args.path)
-        .await
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    let invocation = match host.read_object(&args.path).await {
+        Ok(invocation) => invocation,
+        Err(err) => return host_failure(err),
+    };
     match invocation {
         Invocation::Ok { body, .. } => Ok(json_success_result(body)),
         Invocation::Problem(problem) => Ok(problem.into_tool_error()),
@@ -1106,10 +1350,10 @@ pub async fn put_object_impl(
     host: &HostCall<'_>,
     args: PutObjectArgs,
 ) -> Result<CallToolResult, McpError> {
-    let invocation = host
-        .put_object(&args.path, &args.value)
-        .await
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    let invocation = match host.put_object(&args.path, &args.value).await {
+        Ok(invocation) => invocation,
+        Err(err) => return host_failure(err),
+    };
     match invocation {
         Invocation::Ok { .. } => Ok(put_object_success_result(&args.path)),
         Invocation::Problem(problem) => Ok(problem.into_tool_error()),
@@ -1130,10 +1374,10 @@ pub async fn delete_object_impl(
     host: &HostCall<'_>,
     args: ObjectPathArgs,
 ) -> Result<CallToolResult, McpError> {
-    let invocation = host
-        .delete_object(&args.path)
-        .await
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    let invocation = match host.delete_object(&args.path).await {
+        Ok(invocation) => invocation,
+        Err(err) => return host_failure(err),
+    };
     match invocation {
         Invocation::Ok { .. } => Ok(delete_object_success_result(&args.path)),
         Invocation::Problem(problem) => Ok(problem.into_tool_error()),
@@ -2372,6 +2616,7 @@ mod tests {
                 prefix: None,
                 page_size: Some(5),
                 page_token: Some("tok".to_string()),
+                ..Default::default()
             },
         )
         .await
@@ -2401,6 +2646,7 @@ mod tests {
                 prefix: Some("library/book".to_string()),
                 page_size: None,
                 page_token: None,
+                ..Default::default()
             },
         )
         .await
@@ -2922,5 +3168,863 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(required, vec!["table", PATH_PARAM_ARG_NAME]);
+    }
+
+    // --- M9: flag matrix (DESIGN.md D22), compact output ----------------------------
+
+    fn doc_with_features(features: &[&str]) -> DiscoveryDoc {
+        serde_json::from_value(serde_json::json!({
+            "service": {"features": features},
+            "verbs": []
+        }))
+        .unwrap()
+    }
+
+    /// Everything the host advertises that an M9 tool could depend on, so the gate
+    /// under test is the FLAG, never a missing feature.
+    fn rich_doc() -> DiscoveryDoc {
+        doc_with_features(&[
+            "data-plane",
+            "code-management",
+            "conditional-requests",
+            "object-query",
+            "schedules",
+            "event-subscriptions",
+            "verb-subscriptions",
+            "binary-values",
+            "async-operations",
+            "operations-listing",
+        ])
+    }
+
+    fn names(catalog: &Catalog) -> Vec<String> {
+        catalog.tools.iter().map(|t| t.name.to_string()).collect()
+    }
+
+    const READ_TOOLS: [&str; 6] = [
+        "get_verb",
+        "verb_history",
+        "get_policy",
+        "host_features",
+        "list_registrations",
+        "get_operation",
+    ];
+    const ADMIN_TOOLS: [&str; 2] = ["set_verb_policy", "set_verb_props"];
+    const REGISTRATION_TOOLS: [&str; 3] = [
+        "create_schedule",
+        "create_subscription",
+        "delete_registration",
+    ];
+    const GATED_ARGS: [&str; 3] = ["runs_as", "invoker", "exec"];
+
+    fn all_closed() -> Gates {
+        Gates {
+            allow_deploy: false,
+            allow_data_writes: false,
+            allow_verb_admin: false,
+            allow_registrations: false,
+            file_root: false,
+        }
+    }
+
+    #[test]
+    fn read_tools_are_present_with_every_gate_closed() {
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_closed());
+        let have = names(&catalog);
+        for t in READ_TOOLS {
+            assert!(
+                have.iter().any(|n| n == t),
+                "{t} is a read and must always be listed"
+            );
+        }
+    }
+
+    #[test]
+    fn every_gated_tool_is_absent_with_every_gate_closed() {
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_closed());
+        let have = names(&catalog);
+        for t in ADMIN_TOOLS
+            .iter()
+            .chain(REGISTRATION_TOOLS.iter())
+            .chain(["put_blob", "get_blob", "rollback_verb"].iter())
+        {
+            assert!(
+                !have.iter().any(|n| n == t),
+                "{t} must be absent when its gate is closed"
+            );
+        }
+    }
+
+    #[test]
+    fn verb_admin_flag_adds_exactly_the_admin_tools() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_verb_admin: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &gates,
+        ));
+        for t in ADMIN_TOOLS {
+            assert!(
+                have.iter().any(|n| n == t),
+                "{t} missing with ALLOW_VERB_ADMIN"
+            );
+        }
+        for t in REGISTRATION_TOOLS
+            .iter()
+            .chain(["put_blob", "get_blob"].iter())
+        {
+            assert!(
+                !have.iter().any(|n| n == t),
+                "{t} leaked through ALLOW_VERB_ADMIN"
+            );
+        }
+    }
+
+    #[test]
+    fn registrations_flag_adds_exactly_the_registration_tools() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_registrations: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &gates,
+        ));
+        for t in REGISTRATION_TOOLS {
+            assert!(
+                have.iter().any(|n| n == t),
+                "{t} missing with ALLOW_REGISTRATIONS"
+            );
+        }
+        for t in ADMIN_TOOLS.iter().chain(["put_blob", "get_blob"].iter()) {
+            assert!(
+                !have.iter().any(|n| n == t),
+                "{t} leaked through ALLOW_REGISTRATIONS"
+            );
+        }
+    }
+
+    #[test]
+    fn registration_tools_are_absent_when_the_host_does_not_advertise_the_feature() {
+        let doc = doc_with_features(&["data-plane"]);
+        let gates = Gates {
+            allow_registrations: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &gates,
+        ));
+        for t in ["create_schedule", "create_subscription"] {
+            assert!(
+                !have.iter().any(|n| n == t),
+                "{t} needs the host's own feature as well as the flag"
+            );
+        }
+    }
+
+    // --- M9 task 5: registration/operation tools are discovery-gated (D27) ----------
+
+    fn names_for(features: &[&str], gates: &Gates) -> Vec<String> {
+        let doc = doc_with_features(features);
+        names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            gates,
+        ))
+    }
+
+    fn registrations_open() -> Gates {
+        Gates {
+            allow_registrations: true,
+            ..all_closed()
+        }
+    }
+
+    #[test]
+    fn each_registration_tool_is_listed_exactly_when_its_feature_and_flag_pass() {
+        // control: everything advertised + flag open lists all five
+        let all = names_for(
+            &["schedules", "verb-subscriptions", "async-operations"],
+            &registrations_open(),
+        );
+        for t in [
+            "create_schedule",
+            "create_subscription",
+            "delete_registration",
+            "list_registrations",
+            "get_operation",
+        ] {
+            assert!(all.iter().any(|n| n == t), "{t} missing: {all:?}");
+        }
+        // schedules alone: no subscription tool; delete and list still serve schedules
+        let sched = names_for(&["schedules"], &registrations_open());
+        assert!(sched.iter().any(|n| n == "create_schedule"));
+        assert!(
+            !sched.iter().any(|n| n == "create_subscription"),
+            "{sched:?}"
+        );
+        assert!(sched.iter().any(|n| n == "delete_registration"));
+        assert!(sched.iter().any(|n| n == "list_registrations"));
+        // verb-subscriptions alone: no schedule tool
+        let subs = names_for(&["verb-subscriptions"], &registrations_open());
+        assert!(subs.iter().any(|n| n == "create_subscription"));
+        assert!(!subs.iter().any(|n| n == "create_schedule"), "{subs:?}");
+        // the SSE token is not the registration token
+        let sse = names_for(&["event-subscriptions"], &registrations_open());
+        assert!(
+            !sse.iter().any(|n| n == "create_subscription"),
+            "event-subscriptions (SSE) must not list create_subscription: {sse:?}"
+        );
+    }
+
+    #[test]
+    fn read_registration_tools_follow_the_host_feature_not_the_flag() {
+        // flag closed, features present: the reads are listed
+        let have = names_for(&["schedules", "async-operations"], &all_closed());
+        assert!(have.iter().any(|n| n == "list_registrations"), "{have:?}");
+        assert!(have.iter().any(|n| n == "get_operation"), "{have:?}");
+        // features absent: the reads are absent, flag open or not
+        for gates in [all_closed(), registrations_open()] {
+            let bare = names_for(&["data-plane"], &gates);
+            assert!(!bare.iter().any(|n| n == "list_registrations"), "{bare:?}");
+            assert!(!bare.iter().any(|n| n == "get_operation"), "{bare:?}");
+            assert!(!bare.iter().any(|n| n == "delete_registration"), "{bare:?}");
+        }
+        // get_operation needs async-operations specifically
+        let sched = names_for(&["schedules"], &all_closed());
+        assert!(!sched.iter().any(|n| n == "get_operation"), "{sched:?}");
+    }
+
+    #[test]
+    fn registration_tools_declare_their_real_input_schemas() {
+        let doc = rich_doc();
+        let catalog =
+            build_catalog_with_gates(&[hd(0, "default", &doc)], false, &registrations_open());
+        let schema = |name: &str| {
+            let tool = catalog
+                .tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name} not listed"));
+            let props: Vec<String> = tool
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.as_object())
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let required: Vec<String> = tool
+                .input_schema
+                .get("required")
+                .and_then(|r| r.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (props, required)
+        };
+        let has = |v: &[String], k: &str| v.iter().any(|x| x == k);
+        let (props, required) = schema("create_schedule");
+        assert!(
+            has(&props, "target") && has(&props, "intervalSeconds"),
+            "{props:?}"
+        );
+        assert!(
+            has(&required, "target") && has(&required, "intervalSeconds"),
+            "{required:?}"
+        );
+        let (props, required) = schema("create_subscription");
+        for k in ["topic", "target", "event"] {
+            assert!(has(&props, k), "{k} in {props:?}");
+        }
+        assert!(
+            has(&required, "topic") && has(&required, "target"),
+            "{required:?}"
+        );
+        assert!(!has(&required, "event"), "event is optional");
+        let (props, required) = schema("delete_registration");
+        assert!(has(&props, "id") && has(&props, "kind"), "{props:?}");
+        assert_eq!(required, vec!["id".to_string(), "kind".to_string()]);
+        let (_, required) = schema("get_operation");
+        assert_eq!(required, vec!["id".to_string()]);
+    }
+
+    #[test]
+    fn blob_tools_need_the_binary_values_feature_as_well_as_the_flags() {
+        let both = Gates {
+            file_root: true,
+            allow_data_writes: true,
+            ..all_closed()
+        };
+        // control: with the feature advertised both tools are listed
+        let rich = rich_doc();
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &rich)],
+            false,
+            &both,
+        ));
+        assert!(have.iter().any(|n| n == "put_blob"));
+        assert!(have.iter().any(|n| n == "get_blob"));
+        // the same flags against a host that does not advertise binary-values
+        let bare = doc_with_features(&["data-plane", "code-management", "object-query"]);
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &bare)],
+            false,
+            &both,
+        ));
+        for t in ["put_blob", "get_blob"] {
+            assert!(
+                !have.iter().any(|n| n == t),
+                "{t} must be absent when binary-values is not advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn blob_tools_in_a_multi_host_catalog_follow_each_hosts_features() {
+        let both = Gates {
+            file_root: true,
+            allow_data_writes: true,
+            ..all_closed()
+        };
+        let rich = rich_doc();
+        let bare = doc_with_features(&["data-plane"]);
+        // one host advertising the feature is enough to list the tool (like the
+        // registration tools), and neither advertising it is not
+        let one = names(&build_catalog_with_gates(
+            &[hd(0, "alpha", &bare), hd(1, "beta", &rich)],
+            true,
+            &both,
+        ));
+        assert!(one.iter().any(|n| n == "put_blob"));
+        let none = names(&build_catalog_with_gates(
+            &[hd(0, "alpha", &bare), hd(1, "beta", &bare)],
+            true,
+            &both,
+        ));
+        assert!(!none.iter().any(|n| n == "put_blob" || n == "get_blob"));
+    }
+
+    #[test]
+    fn blob_tool_schemas_declare_the_documented_arguments() {
+        let both = Gates {
+            file_root: true,
+            allow_data_writes: true,
+            ..all_closed()
+        };
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &both);
+        let props_of = |name: &str| -> (Vec<String>, Vec<String>) {
+            let tool = catalog.tools.iter().find(|t| t.name == name).unwrap();
+            let props = tool
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let required = tool
+                .input_schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            (props, required)
+        };
+        let (props, required) = props_of("put_blob");
+        for k in ["path", "file", "content_type"] {
+            assert!(props.iter().any(|p| p == k), "put_blob lacks {k}");
+            assert!(required.iter().any(|p| p == k), "put_blob must require {k}");
+        }
+        let (props, required) = props_of("get_blob");
+        for k in ["path", "file", "overwrite", "inline"] {
+            assert!(props.iter().any(|p| p == k), "get_blob lacks {k}");
+        }
+        for k in ["path", "file"] {
+            assert!(required.iter().any(|p| p == k), "get_blob must require {k}");
+        }
+        assert!(!required.iter().any(|p| p == "inline" || p == "overwrite"));
+    }
+
+    #[test]
+    fn blob_tools_follow_file_root_and_data_writes() {
+        let doc = rich_doc();
+        let root_only = Gates {
+            file_root: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &root_only,
+        ));
+        assert!(
+            have.iter().any(|n| n == "get_blob"),
+            "get_blob needs FILE_ROOT only"
+        );
+        assert!(
+            !have.iter().any(|n| n == "put_blob"),
+            "put_blob also needs ALLOW_DATA_WRITES"
+        );
+
+        let both = Gates {
+            file_root: true,
+            allow_data_writes: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &both,
+        ));
+        assert!(have.iter().any(|n| n == "put_blob"));
+        assert!(have.iter().any(|n| n == "get_blob"));
+
+        let writes_only = Gates {
+            allow_data_writes: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &writes_only,
+        ));
+        assert!(
+            !have.iter().any(|n| n == "put_blob"),
+            "no FILE_ROOT, no put_blob"
+        );
+        assert!(
+            !have.iter().any(|n| n == "get_blob"),
+            "no FILE_ROOT, no get_blob"
+        );
+    }
+
+    #[test]
+    fn rollback_verb_follows_allow_deploy() {
+        let doc = rich_doc();
+        let open = Gates {
+            allow_deploy: true,
+            ..all_closed()
+        };
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &open,
+        ));
+        assert!(have.iter().any(|n| n == "rollback_verb"));
+        let have = names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            &all_closed(),
+        ));
+        assert!(!have.iter().any(|n| n == "rollback_verb"));
+    }
+
+    fn deploy_properties(catalog: &Catalog) -> serde_json::Map<String, Value> {
+        find_tool(catalog, DEPLOY_VERB_TOOL_NAME)
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap()
+    }
+
+    #[test]
+    fn deploy_verb_schema_omits_gated_arguments_without_verb_admin() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = deploy_properties(&catalog);
+        for key in GATED_ARGS {
+            assert!(
+                !props.contains_key(key),
+                "'{key}' must not be in the schema without ALLOW_VERB_ADMIN"
+            );
+        }
+        // Base args and the M9 deploy_verb additions that ride ALLOW_DEPLOY stay.
+        for key in [
+            "object",
+            "verb",
+            "kind",
+            "source",
+            "description",
+            "if_match",
+        ] {
+            assert!(
+                props.contains_key(key),
+                "'{key}' belongs to ALLOW_DEPLOY and must stay"
+            );
+        }
+    }
+
+    #[test]
+    fn deploy_verb_schema_gains_gated_arguments_with_verb_admin() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            allow_verb_admin: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = deploy_properties(&catalog);
+        for key in GATED_ARGS {
+            assert!(
+                props.contains_key(key),
+                "'{key}' missing with ALLOW_VERB_ADMIN"
+            );
+        }
+        assert_eq!(
+            find_tool(&catalog, DEPLOY_VERB_TOOL_NAME)
+                .input_schema
+                .get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "schema must stay closed"
+        );
+    }
+
+    #[test]
+    fn list_options_are_refused_naming_object_query_when_unadvertised() {
+        let err = check_list_options(Some("kind=book"), None, &[]).unwrap_err();
+        assert!(err.contains("object-query"), "{err}");
+        let err = check_list_options(None, Some("title"), &[]).unwrap_err();
+        assert!(err.contains("object-query"), "{err}");
+        assert!(check_list_options(
+            Some("kind=book"),
+            Some("title"),
+            &["object-query".to_string()]
+        )
+        .is_ok());
+        assert!(check_list_options(None, None, &[]).is_ok());
+    }
+
+    #[test]
+    fn json_success_result_is_one_minified_text_block_plus_structured_content() {
+        let body = serde_json::json!({"a": 1, "nested": {"b": [1, 2, 3]}});
+        let result = json_success_result(body.clone());
+        assert_eq!(
+            result.content.len(),
+            1,
+            "exactly one content block, no summary copy"
+        );
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            text,
+            body.to_string(),
+            "text must be the minified body, byte for byte"
+        );
+        assert!(!text.contains('\n'));
+        assert_eq!(result.structured_content, Some(body));
+    }
+
+    #[test]
+    fn if_match_is_offered_only_where_the_host_enforces_it() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            allow_data_writes: true,
+            allow_verb_admin: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let has = |name: &str| {
+            find_tool(&catalog, name)
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.contains_key("if_match"))
+        };
+        for name in ["put_object", "delete_object", "deploy_verb"] {
+            assert!(has(name), "{name} is host-enforced: if_match belongs");
+        }
+        for name in [
+            "delete_verb",
+            "rollback_verb",
+            "set_verb_policy",
+            "set_verb_props",
+            "get_object",
+            "list_objects",
+            "invoke_verb",
+        ] {
+            assert!(
+                !has(name),
+                "{name}: the host ignores If-Match, the schema must not offer it"
+            );
+        }
+    }
+
+    // --- M9 task 2: deploy_verb schema (DESIGN.md D23) ---------------------------------
+
+    #[test]
+    fn deploy_verb_schema_always_offers_the_ungated_options() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = deploy_properties(&catalog);
+        for key in ["fuel", "mem_mb", "wall_ms"] {
+            assert_eq!(
+                props.get(key).and_then(|p| p.get("type")),
+                Some(&Value::from("integer")),
+                "{key} is an integer option"
+            );
+            assert!(
+                props[key].get("minimum").is_some(),
+                "{key} must not allow negatives"
+            );
+        }
+        for key in ["compose", "object_data", "event", "llm"] {
+            assert_eq!(
+                props.get(key).and_then(|p| p.get("enum")),
+                Some(&serde_json::json!(["deny"])),
+                "{key} can only withhold: a grant is never offered"
+            );
+        }
+        assert!(props.contains_key("description"));
+        assert_eq!(
+            find_tool(&catalog, DEPLOY_VERB_TOOL_NAME)
+                .input_schema
+                .get("additionalProperties"),
+            Some(&Value::Bool(false))
+        );
+        for key in GATED_ARGS {
+            assert!(
+                !props.contains_key(key),
+                "'{key}' leaked with the gate closed"
+            );
+        }
+    }
+
+    #[test]
+    fn deploy_verb_gated_arguments_have_the_right_shapes_and_the_d12_hazard_in_runs_as() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            allow_verb_admin: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let props = deploy_properties(&catalog);
+        assert_eq!(props["runs_as"]["enum"], serde_json::json!(["owner"]));
+        assert_eq!(props["invoker"]["type"], "boolean");
+        assert_eq!(
+            props["exec"]["enum"],
+            serde_json::json!(["public", "owner"])
+        );
+        let runs_as = props["runs_as"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase();
+        assert!(
+            runs_as.contains("llm") && runs_as.contains("spend"),
+            "the model must be warned BEFORE it calls: an owner verb that uses llm makes its \
+             execute policy the spend policy of every connector it names: {runs_as}"
+        );
+    }
+
+    /// M9 review N1: the `if_match` description was a garbled fragment ("sent as If-Match:
+    /// the redeploy (PUT :code) of an EXISTING route. A new route is created ...").
+    #[test]
+    fn deploy_verb_if_match_description_is_a_readable_redeploy_only_sentence() {
+        let doc = rich_doc();
+        let gates = Gates {
+            allow_deploy: true,
+            ..all_closed()
+        };
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &gates);
+        let text = deploy_properties(&catalog)["if_match"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let lower = text.to_lowercase();
+        assert!(
+            lower.contains("redeploy") && lower.contains("only"),
+            "must say it is for a redeploy only: {text}"
+        );
+        assert!(
+            lower.contains("new route") || lower.contains("new verb"),
+            "must say what happens on a new route: {text}"
+        );
+        assert!(
+            !text.contains("If-Match: the redeploy") && !lower.contains("if-match: the "),
+            "the fragment join is back: {text}"
+        );
+        assert!(
+            text.trim_start().starts_with(|c: char| c.is_uppercase()),
+            "starts a sentence: {text}"
+        );
+    }
+
+    // --- M9 task 3: verb admin tool schemas (DESIGN.md D24) -------------------------
+
+    fn all_open() -> Gates {
+        Gates {
+            allow_deploy: true,
+            allow_data_writes: true,
+            allow_verb_admin: true,
+            allow_registrations: false,
+            file_root: false,
+        }
+    }
+
+    fn schema_of(tool: &str) -> (Vec<String>, Vec<String>, serde_json::Map<String, Value>) {
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_open());
+        let t = find_tool(&catalog, tool);
+        assert_eq!(
+            t.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "{tool}: an exact schema"
+        );
+        let props = t
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut keys: Vec<String> = props.keys().cloned().collect();
+        keys.sort();
+        let mut required: Vec<String> = t
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        required.sort();
+        (keys, required, props)
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn get_verb_and_verb_history_schemas() {
+        let (keys, required, props) = schema_of("get_verb");
+        assert_eq!(keys, strings(&["object", "source", "verb"]));
+        assert_eq!(required, strings(&["object", "verb"]));
+        assert_eq!(props["source"]["type"], "boolean");
+        let (keys, required, _) = schema_of("verb_history");
+        assert_eq!(keys, strings(&["object", "verb"]));
+        assert_eq!(required, strings(&["object", "verb"]));
+    }
+
+    #[test]
+    fn rollback_verb_schema_takes_the_hash_triple_and_no_if_match() {
+        let (keys, required, props) = schema_of("rollback_verb");
+        assert_eq!(
+            keys,
+            strings(&[
+                "object",
+                "sha256",
+                "sourceMediaType",
+                "sourceSha256",
+                "verb"
+            ]),
+            "exactly the host's rollback body plus the route"
+        );
+        assert_eq!(required, strings(&["object", "sha256", "verb"]));
+        for k in ["sha256", "sourceSha256", "sourceMediaType"] {
+            assert_eq!(props[k]["type"], "string", "{k}");
+        }
+    }
+
+    #[test]
+    fn set_verb_policy_schema_states_the_per_action_merge() {
+        let (keys, required, props) = schema_of("set_verb_policy");
+        assert_eq!(
+            keys,
+            strings(&["object", "policy", "verb"]),
+            "no if_match until PR B"
+        );
+        assert_eq!(required, strings(&["object", "policy", "verb"]));
+        assert_eq!(props["policy"]["type"], "object");
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_open());
+        let description = find_tool(&catalog, "set_verb_policy")
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .to_lowercase();
+        assert!(
+            description.contains("keeps its current value"),
+            "the merge rule must be in the description the model reads: {description}"
+        );
+        let policy_props = props["policy"]
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for action in ["read", "execute", "write"] {
+            assert!(
+                policy_props.contains_key(action),
+                "the policy schema must name '{action}' so the model knows it is settable"
+            );
+        }
+    }
+
+    /// The host's props body is an ARRAY of declarations (`parse_props_body`); a schema
+    /// that says `object` makes the tool unusable.
+    #[test]
+    fn set_verb_props_schema_declares_an_array() {
+        let (keys, required, props) = schema_of("set_verb_props");
+        assert_eq!(keys, strings(&["dataProperties", "object", "verb"]));
+        assert_eq!(required, strings(&["dataProperties", "object", "verb"]));
+        assert_eq!(props["dataProperties"]["type"], "array");
+        assert!(
+            props["dataProperties"].get("items").is_some(),
+            "describe the declaration shape: {}",
+            props["dataProperties"]
+        );
+    }
+
+    #[test]
+    fn get_policy_schema() {
+        let (keys, required, props) = schema_of("get_policy");
+        assert_eq!(keys, strings(&["path", "raw"]));
+        assert_eq!(required, strings(&["path"]));
+        assert_eq!(props["raw"]["type"], "boolean");
+    }
+
+    /// No admin tool offers `if_match`: the host ignores it on every one of these routes.
+    #[test]
+    fn no_verb_admin_tool_offers_if_match() {
+        for tool in [
+            "get_verb",
+            "verb_history",
+            "get_policy",
+            "rollback_verb",
+            "set_verb_policy",
+            "set_verb_props",
+        ] {
+            let (keys, _, _) = schema_of(tool);
+            assert!(!keys.iter().any(|k| k == "if_match"), "{tool}");
+        }
     }
 }

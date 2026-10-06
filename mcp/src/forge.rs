@@ -30,12 +30,62 @@ pub struct DeployArgs {
     pub object: String,
     pub verb: String,
     pub kind: VerbKind,
-    #[serde(default = "default_language")]
-    pub language: String,
+    /// Absent means "the verb's own media type" on a redeploy and `text/javascript` on a
+    /// create (`DeployArgs::language_or_default`): a schema default would make an
+    /// explicit choice undetectable.
+    pub language: Option<String>,
     pub source: String,
     #[serde(default)]
     pub calls: Option<Vec<String>>,
     pub produces: Option<String>,
+    /// D23 options. `runs_as`/`invoker`/`exec` are admin-gated (`check_deploy_args`).
+    /// Values are closed at parse time (`parse_deploy_args`): a value the host would
+    /// treat as "unset" must not be accepted and silently dropped.
+    pub runs_as: Option<String>,
+    pub invoker: Option<bool>,
+    pub exec: Option<String>,
+    pub fuel: Option<u64>,
+    pub mem_mb: Option<u64>,
+    pub wall_ms: Option<u64>,
+    pub description: Option<String>,
+    pub compose: Option<String>,
+    /// The tool argument for the host's `object=deny` grant. The host's query parameter
+    /// is `object`, but that is already this tool's route-object argument.
+    pub object_data: Option<String>,
+    pub event: Option<String>,
+    pub llm: Option<String>,
+}
+
+impl DeployArgs {
+    /// The language for a create, or for a redeploy of a verb with no recorded media type.
+    pub fn language_or_default(&self) -> String {
+        self.language.clone().unwrap_or_else(default_language)
+    }
+}
+
+impl Default for DeployArgs {
+    fn default() -> DeployArgs {
+        DeployArgs {
+            object: String::new(),
+            verb: String::new(),
+            kind: VerbKind::Function,
+            language: None,
+            source: String::new(),
+            calls: None,
+            produces: None,
+            runs_as: None,
+            invoker: None,
+            exec: None,
+            fuel: None,
+            mem_mb: None,
+            wall_ms: None,
+            description: None,
+            compose: None,
+            object_data: None,
+            event: None,
+            llm: None,
+        }
+    }
 }
 
 /// `delete_verb`'s arguments — just the two route components.
@@ -69,7 +119,29 @@ pub fn parse_deploy_args(arguments: Option<JsonObject>) -> Result<DeployArgs, Mc
     let args: DeployArgs = deserialize_args(arguments, "deploy_verb")?;
     require_non_empty("object", &args.object)?;
     require_non_empty("verb", &args.verb)?;
+    require_closed("runs_as", args.runs_as.as_deref(), &["owner"])?;
+    require_closed("exec", args.exec.as_deref(), &["public", "owner"])?;
+    for (name, value) in [
+        ("compose", &args.compose),
+        ("object_data", &args.object_data),
+        ("event", &args.event),
+        ("llm", &args.llm),
+    ] {
+        require_closed(name, value.as_deref(), &["deny"])?;
+    }
     Ok(args)
+}
+
+/// An option whose value set is closed: anything outside `allowed` is `invalid_params`,
+/// never passed on (the host reads an unknown value as "unset").
+fn require_closed(field: &str, value: Option<&str>, allowed: &[&str]) -> Result<(), McpError> {
+    match value {
+        Some(v) if !allowed.contains(&v) => Err(McpError::invalid_params(
+            format!("'{field}' must be one of {allowed:?}, got {v:?}"),
+            None,
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Parse a `delete_verb` `tools/call` argument object — see `parse_deploy_args`.
@@ -121,38 +193,97 @@ pub async fn deploy_impl(
     host_name: &str,
     multi_host: bool,
 ) -> Result<(CallToolResult, bool), McpError> {
-    let route = format!("{}:{}", args.object, args.verb);
+    // The one safe route builder (D24): refuses a route no URL can address faithfully, for a
+    // create (whose route rides in the POST query) as much as a redeploy, before anything is
+    // sent, and drops empty object segments.
+    let route = crate::route::verb_route(&args.object, &args.verb)?;
 
-    let doc = host.discover().await.map_err(|err| {
-        McpError::internal_error(format!("discovery failed before deploy: {err}"), None)
-    })?;
-    let route_exists = doc.verbs.iter().any(|entry| entry.route == route);
-
-    let invocation = if route_exists {
-        host.put_code(&route, &args.language, &args.source).await
-    } else {
-        let kind = match args.kind {
-            VerbKind::Function => "function",
-            VerbKind::Action => "action",
-        };
-        let calls = calls_csv(&args.calls);
-        host.post_module(
-            &route,
-            kind,
-            &args.language,
-            &args.source,
-            calls.as_deref(),
-            args.produces.as_deref(),
-        )
-        .await
+    let doc = match host.discover().await {
+        Ok(doc) => doc,
+        Err(err) if err.downcast_ref::<crate::host::RequestTimedOut>().is_some() => {
+            return tools::host_failure(err).map(|result| (result, false));
+        }
+        Err(err) => {
+            return Err(McpError::internal_error(
+                format!("discovery failed before deploy: {err}"),
+                None,
+            ));
+        }
     };
-    let invocation = invocation
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    // The host keys verbs by a normalized route, so compare canonical forms, and from here on
+    // address the verb by the route discovery names (never the caller's spelling): an alias
+    // of an existing route must not reach the create path, whose POST replaces the verb.
+    let wanted = canonical_route(&route);
+    let existing = doc
+        .verbs
+        .iter()
+        .find(|entry| canonical_route(&entry.route) == wanted);
+    let route = existing.map_or(route, |entry| entry.route.clone());
+    let route_exists = existing.is_some();
+    let options_redeploy = route_exists && has_option_arguments(&args);
+    // `POST /v1/modules` (a new route, or an options redeploy) ignores If-Match; only
+    // `PUT :code` enforces it. Never send an option the host will not honour (D22).
+    if host.if_match_set() {
+        if !route_exists {
+            return Ok((
+                crate::admin_tools::if_match_unenforced("deploy_verb creating a NEW route"),
+                false,
+            ));
+        }
+        if options_redeploy {
+            return Ok((
+                crate::admin_tools::if_match_unenforced(
+                    "deploy_verb redeploying an existing route with options (it goes through \
+                     POST /v1/modules)",
+                ),
+                false,
+            ));
+        }
+    }
 
     let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
+    let kind = match args.kind {
+        VerbKind::Function => "function",
+        VerbKind::Action => "action",
+    };
+
+    let (invocation, created, runs_as_owner) = if !route_exists {
+        let params = module_params(&route, kind, &args);
+        let owner = args.runs_as.as_deref() == Some("owner");
+        let invocation = host
+            .post_module_params(&params, &args.language_or_default(), &args.source)
+            .await;
+        (invocation, true, owner)
+    } else if options_redeploy {
+        // `POST /v1/modules` on an existing route replaces the verb and, on today's host,
+        // resets its policy to public until the bridge could put it back: not atomic, so
+        // not offered (DESIGN D23). Nothing is sent.
+        return Ok((options_redeploy_refused(&args), false));
+    } else {
+        // A plain code redeploy keeps the verb's own media type unless the caller named one.
+        let owner = existing.and_then(|e| e.verb.runs_as.as_deref()) == Some("owner");
+        let language = args.language.clone().unwrap_or_else(|| {
+            existing
+                .and_then(|e| e.verb.source_media_type.clone())
+                .unwrap_or_else(default_language)
+        });
+        let invocation = host.put_code(&route, &language, &args.source).await;
+        (invocation, false, owner)
+    };
+    let invocation = match invocation {
+        Ok(invocation) => invocation,
+        Err(err) => return tools::host_failure(err).map(|result| (result, false)),
+    };
 
     match invocation {
-        Invocation::Ok { body, .. } => Ok((deploy_success_result(&route, &tool_name, body), true)),
+        Invocation::Ok { body, .. } => {
+            let mut warnings = Vec::new();
+            if runs_as_owner && uses_llm_global(&args.source) {
+                warnings.push(D12_WARNING.to_string());
+            }
+            let result = deploy_success_result(&route, &tool_name, body, created, &warnings);
+            Ok((result, true))
+        }
         // A REST/ACT problem is the deploy attempt having run and failed at the host
         // (unregistered language, invalid source, ...) — a tool-level error the caller
         // should see, same posture as a regular verb call's `Invocation::Problem` in
@@ -176,6 +307,141 @@ pub async fn deploy_impl(
     }
 }
 
+/// The host's registry key for a route, so two spellings the host treats as one verb compare
+/// equal. Mirrors `host/src/registry.rs` and `host/src/wasm_exec/types.rs` (a copy: `mcp/`
+/// does not depend on `restact-host`): split on the LAST `:` (`split_route`), drop empty
+/// object-path segments (`split_segments`), and read every `{...}` segment as the one
+/// wildcard, rendered `{id}` (`parse_pattern`/`render_path`, which is how discovery
+/// prints it). A route with no `:` is a verb on the empty object path.
+pub(crate) fn canonical_route(route: &str) -> String {
+    let (path, verb) = match route.rsplit_once(':') {
+        Some((path, verb)) => (path, verb),
+        None => ("", route),
+    };
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('{') && s.ends_with('}') {
+                "{id}"
+            } else {
+                s
+            }
+        })
+        .collect();
+    format!("{}:{verb}", segments.join("/"))
+}
+
+/// D12 (upstream ADR-0095 B4), echoed to the model when an owner-run verb uses `llm`.
+const D12_WARNING: &str = "Warning: this verb runs as its owner and its source uses the `llm` \
+    global. An elevated verb that uses llm makes its execute policy the spend policy of every \
+    connector it names (upstream ADR-0095 B4), so keep its execute list narrower than the \
+    connector's read grant and never let an agent subject execute it.";
+
+/// Whether `source` references the `llm` global: the identifier `llm` with no identifier
+/// character on either side. Textual on purpose (strings and comments over-warn);
+/// obfuscated access (`globalThis["l"+"lm"]`) is a documented residual.
+fn uses_llm_global(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    bytes.windows(3).enumerate().any(|(i, w)| {
+        w == b"llm"
+            && (i == 0 || !ident(bytes[i - 1]))
+            && bytes.get(i + 3).is_none_or(|b| !ident(*b))
+    })
+}
+
+/// Whether the caller named any declaration: such a redeploy must go through
+/// `POST /v1/modules` (a bare `PUT :code` carries none of them). `calls` and `produces`
+/// count — a declaration given for an existing route must never be silently ignored.
+fn has_option_arguments(args: &DeployArgs) -> bool {
+    args.calls.is_some()
+        || args.produces.is_some()
+        || args.runs_as.is_some()
+        || args.invoker.is_some()
+        || args.exec.is_some()
+        || args.fuel.is_some()
+        || args.mem_mb.is_some()
+        || args.wall_ms.is_some()
+        || args.description.is_some()
+        || args.compose.is_some()
+        || args.object_data.is_some()
+        || args.event.is_some()
+        || args.llm.is_some()
+}
+
+/// The `POST /v1/modules` query for a NEW route: exactly the given arguments, nothing
+/// defaulted in. `exec` is sent only when given; `invoker:false` is omitted (the host
+/// accepts only `invoker=1`).
+fn module_params(route: &str, kind: &str, args: &DeployArgs) -> Vec<(String, String)> {
+    let mut out = vec![
+        ("verb".to_string(), route.to_string()),
+        ("kind".to_string(), kind.to_string()),
+        ("lang".to_string(), args.language_or_default()),
+    ];
+    if let Some(csv) = calls_csv(&args.calls) {
+        out.push(("calls".to_string(), csv));
+    }
+    for (key, value) in [
+        ("produces", args.produces.clone()),
+        ("description", args.description.clone()),
+        ("runs_as", args.runs_as.clone()),
+        ("exec", args.exec.clone()),
+        ("fuel", args.fuel.map(|v| v.to_string())),
+        ("mem_mb", args.mem_mb.map(|v| v.to_string())),
+        ("wall_ms", args.wall_ms.map(|v| v.to_string())),
+        ("compose", args.compose.clone()),
+        ("object", args.object_data.clone()),
+        ("event", args.event.clone()),
+        ("llm", args.llm.clone()),
+    ] {
+        if let Some(v) = value {
+            out.push((key.to_string(), v));
+        }
+    }
+    if args.invoker == Some(true) {
+        out.push(("invoker".to_string(), "1".to_string()));
+    }
+    out
+}
+
+/// The tool error for an options redeploy of an existing route, naming what was asked for.
+fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
+    let named: Vec<&str> = [
+        ("calls", args.calls.is_some()),
+        ("produces", args.produces.is_some()),
+        ("runs_as", args.runs_as.is_some()),
+        ("invoker", args.invoker.is_some()),
+        ("exec", args.exec.is_some()),
+        ("fuel", args.fuel.is_some()),
+        ("mem_mb", args.mem_mb.is_some()),
+        ("wall_ms", args.wall_ms.is_some()),
+        ("description", args.description.is_some()),
+        ("compose", args.compose.is_some()),
+        ("object_data", args.object_data.is_some()),
+        ("event", args.event.is_some()),
+        ("llm", args.llm.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(k, given)| given.then_some(k))
+    .collect();
+    let message = format!(
+        "deploy_verb cannot change {} on an existing verb yet: that replaces the verb through \
+         POST /v1/modules, and a host that creates verbs public would expose it until its \
+         policy is put back. It needs a host that creates verbs private (coming next). Nothing \
+         was changed. A redeploy with only `source` (and optionally `language`) still works \
+         and keeps the verb's declarations and policy.",
+        named.join(", ")
+    );
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "options redeploy not supported",
+        "detail": message,
+        "options": named,
+    }));
+    result.content = vec![ContentBlock::text(message)];
+    result
+}
+
 /// Append a hint line naming the authoring guide to a tool error's text content — see
 /// `deploy_impl`'s 422/`invalid-source` branch above. `crate::guide::GUIDE_URI` is the
 /// pinned literal the black-box suite greps for verbatim.
@@ -197,12 +463,13 @@ pub async fn delete_impl(
     host_name: &str,
     multi_host: bool,
 ) -> Result<(CallToolResult, bool), McpError> {
-    let route = format!("{}:{}", args.object, args.verb);
+    // Same builder as deploy: a route it refuses is never sent (D24).
+    let route = crate::route::verb_route(&args.object, &args.verb)?;
 
-    let invocation = host
-        .delete_code(&route)
-        .await
-        .map_err(|err| McpError::internal_error(format!("host call failed: {err}"), None))?;
+    let invocation = match host.delete_code(&route).await {
+        Ok(invocation) => invocation,
+        Err(err) => return tools::host_failure(err).map(|result| (result, false)),
+    };
 
     let tool_name = tools::build_tool_name(&route, multi_host.then_some(host_name));
 
@@ -233,7 +500,13 @@ fn meaningful_host_body(body: &Value) -> Option<Value> {
     }
 }
 
-fn deploy_success_result(route: &str, tool_name: &str, host_body: Value) -> CallToolResult {
+fn deploy_success_result(
+    route: &str,
+    tool_name: &str,
+    host_body: Value,
+    created: bool,
+    warnings: &[String],
+) -> CallToolResult {
     // M8: the success text hands the agent BOTH call paths — the dynamic tool name
     // (for clients that honor tools/list_changed and re-list) and an immediate
     // invoke_verb recipe (for clients whose tool list was cached at connect time and
@@ -246,12 +519,17 @@ fn deploy_success_result(route: &str, tool_name: &str, host_body: Value) -> Call
          via the invoke_verb tool with route '{route}' (no tools/list round-trip \
          needed; use that if '{tool_name}' does not appear in your tool list)."
     );
-    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    let mut content = vec![ContentBlock::text(text)];
+    content.extend(warnings.iter().map(|w| ContentBlock::text(w.clone())));
+    let mut result = CallToolResult::success(content);
     // D9: `route`/`tool` are ALWAYS present; `host` only when the host's response body
     // is actually meaningful (see `meaningful_host_body`) — an empty-204 PUT redeploy
     // (or a bare `{}` POST-create response) shouldn't clutter every deploy's
     // structured content with a key that never carries anything.
-    let mut structured = json!({"route": route, "tool": tool_name});
+    let mut structured = json!({"route": route, "tool": tool_name, "created": created});
+    if !warnings.is_empty() {
+        structured["warnings"] = json!(warnings);
+    }
     if let Some(host) = meaningful_host_body(&host_body) {
         structured["host"] = host;
     }
@@ -297,7 +575,7 @@ mod tests {
             "source": "return 1;"
         })))
         .unwrap();
-        assert_eq!(args.language, "text/javascript");
+        assert_eq!(args.language_or_default(), "text/javascript");
     }
 
     #[test]
@@ -373,10 +651,11 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (_result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -406,10 +685,11 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Action,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: Some(vec!["demo:greet".to_string(), "demo:wave".to_string()]),
             produces: Some("text/plain".to_string()),
+            ..Default::default()
         };
 
         let (_result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -447,10 +727,11 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -496,10 +777,11 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "not valid js".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -569,10 +851,11 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "not valid js".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         }
     }
 
@@ -714,10 +997,11 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -754,10 +1038,11 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (result, changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -791,10 +1076,11 @@ mod tests {
             object: "demo".to_string(),
             verb: "shout".to_string(),
             kind: VerbKind::Function,
-            language: "text/javascript".to_string(),
+            language: Some("text/javascript".to_string()),
             source: "return 1;".to_string(),
             calls: None,
             produces: None,
+            ..Default::default()
         };
 
         let (result, _changed) = deploy_impl(&host.with_bearer(None), args, "default", false)
@@ -809,5 +1095,804 @@ mod tests {
             text.contains("demo:shout"),
             "success text should still name the route: {text}"
         );
+    }
+}
+
+/// M9 task 2 (DESIGN.md D23): `deploy_verb` options on new verbs, the refused options
+/// redeploy, the `created` flag and the D12 echo. Written BEFORE the implementation; every test
+/// goes through `parse_deploy_args(json)`, never a `DeployArgs` literal, so the tests do
+/// not depend on how the implementer shapes the struct.
+///
+/// The host here is a ROUTE-aware mock (`mock_router`), not an ordered script, so the
+/// tests pin WHAT is sent, not how many discoveries precede it, and every await is
+/// bounded: a regressed bridge fails an assertion instead of hanging the suite.
+#[cfg(test)]
+mod m9_deploy_tests {
+    use super::*;
+    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
+    use crate::host::HostClient;
+    use rmcp::model::ErrorCode;
+    use std::collections::BTreeMap;
+
+    const ROUTE: &str = "demo:shout";
+
+    fn default_policy() -> Value {
+        // The real host renders a single matcher as a bare string, several as an array.
+        json!({"owner": "sub:wiz", "read": "public", "execute": "public", "write": "owner"})
+    }
+
+    /// A deployed owner-run verb with every declaration the redeploy must preserve: a
+    /// wildcard `calls` edge, limits, a description, `produces`, `runsAs`, `invoker`, and
+    /// every grant.
+    fn full_descriptor() -> Value {
+        json!({
+            "name": "shout",
+            "kind": "function",
+            "binding": "none",
+            "capabilities": {
+                "world": "plugin-object-compose-event",
+                "interfaces": [
+                    "rest-act:plugin/host",
+                    "rest-act:plugin/compose",
+                    "rest-act:plugin/object",
+                    "rest-act:plugin/event",
+                    "rest-act:plugin/llm",
+                    "rest-act:plugin/identity"
+                ],
+                "networkAccess": "outbound",
+                "maxDurationSeconds": 2.0,
+                "maxComputeUnits": 5_000_000u64,
+                "maxMemoryBytes": 67_108_864u64
+            },
+            "callGraph": [
+                {"verb": "*:accept", "kind": "function"},
+                {"verb": "demo:greet", "kind": "function"}
+            ],
+            "sourceMediaType": "text/javascript",
+            "description": "Shouts.",
+            "produces": "text/plain",
+            "runsAs": "owner",
+            "invoker": true
+        })
+    }
+
+    /// A deliberately plain verb: caller-runs, no extras.
+    fn plain_descriptor() -> Value {
+        json!({
+            "name": "shout",
+            "kind": "function",
+            "binding": "none",
+            "capabilities": {
+                "world": "plugin-object-compose-event",
+                "interfaces": [
+                    "rest-act:plugin/host",
+                    "rest-act:plugin/compose",
+                    "rest-act:plugin/object",
+                    "rest-act:plugin/event",
+                    "rest-act:plugin/llm",
+                    "rest-act:plugin/identity"
+                ],
+                "networkAccess": "outbound",
+                "maxDurationSeconds": 2.0,
+                "maxComputeUnits": 5_000_000u64,
+                "maxMemoryBytes": 67_108_864u64
+            },
+            "callGraph": [],
+            "sourceMediaType": "text/javascript"
+        })
+    }
+
+    /// The fake host's state. `post_resets_policy` models a host that resets the policy on
+    /// an owner replacement; `false` models one that preserves it (ADR-0108 D3): verbsmith
+    /// must be correct against both.
+    struct World {
+        descriptor: Option<Value>,
+        policy: Value,
+        post_resets_policy: bool,
+        meta_status: u16,
+        put_policy_status: u16,
+        post_reply: Option<(u16, String)>,
+    }
+
+    impl World {
+        fn absent() -> World {
+            World {
+                descriptor: None,
+                policy: default_policy(),
+                post_resets_policy: false,
+                meta_status: 200,
+                put_policy_status: 204,
+                post_reply: None,
+            }
+        }
+        fn with(descriptor: Value) -> World {
+            World {
+                descriptor: Some(descriptor),
+                ..World::absent()
+            }
+        }
+    }
+
+    async fn host_for(mut world: World) -> MockHost {
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("").to_string();
+            let meta = format!("/v1/{ROUTE}/meta");
+            let policy = format!("/v1/{ROUTE}/policy");
+            let code = format!("/v1/{ROUTE}/code");
+            match (req.method.as_str(), path.as_str()) {
+                ("GET", "/.well-known/restact") => {
+                    let verbs: Vec<Value> = world
+                        .descriptor
+                        .iter()
+                        .map(|d| json!({"route": ROUTE, "verb": d}))
+                        .collect();
+                    json_reply(
+                        200,
+                        &json!({"service": {"features": ["conditional-requests"]}, "verbs": verbs}),
+                    )
+                }
+                ("GET", p) if p == meta => match (&world.descriptor, world.meta_status) {
+                    (Some(d), 200) => json_reply(200, &json!({"route": ROUTE, "verb": d})),
+                    (_, status) => problem_reply(if status == 200 { 404 } else { status }, "meta"),
+                },
+                ("GET", p) if p == policy => json_reply(200, &world.policy),
+                ("PUT", p) if p == policy => {
+                    if world.put_policy_status == 204 {
+                        if let Ok(body) = serde_json::from_slice::<Value>(&req.body) {
+                            for key in ["read", "execute", "write"] {
+                                if let Some(v) = body.get(key) {
+                                    world.policy[key] = v.clone();
+                                }
+                            }
+                        }
+                        (204, String::new(), Vec::new())
+                    } else {
+                        problem_reply(world.put_policy_status, "policy")
+                    }
+                }
+                ("PUT", p) if p == code => (204, String::new(), Vec::new()),
+                ("POST", "/v1/modules") => {
+                    if let Some((status, body)) = &world.post_reply {
+                        return (
+                            *status,
+                            "content-type: application/problem+json\r\n".to_string(),
+                            body.clone().into_bytes(),
+                        );
+                    }
+                    if world.post_resets_policy {
+                        world.policy = default_policy();
+                    }
+                    json_reply(201, &json!({}))
+                }
+                _ => problem_reply(404, "no such route in the mock"),
+            }
+        })
+        .await
+    }
+
+    fn dargs(extra: Value) -> DeployArgs {
+        let mut base = json!({
+            "object": "demo",
+            "verb": "shout",
+            "kind": "function",
+            "source": "return 1;"
+        });
+        if let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+        let map = match base {
+            Value::Object(m) => Some(m),
+            _ => None,
+        };
+        parse_deploy_args(map).expect("these arguments are valid")
+    }
+
+    async fn deploy(host: &MockHost, extra: Value) -> (CallToolResult, bool) {
+        let client = HostClient::new(&host.url, None).unwrap();
+        bounded(deploy_impl(
+            &client.with_bearer(None),
+            dargs(extra),
+            "default",
+            false,
+        ))
+        .await
+        .expect("deploy_impl returns a result, not a protocol error")
+    }
+
+    fn query(req: &crate::host::mock::CapturedRequest) -> BTreeMap<String, String> {
+        reqwest::Url::parse(&format!("http://h{}", req.path))
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    fn module_posts(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+        host.requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path.starts_with("/v1/modules"))
+            .collect()
+    }
+
+    fn one_post(host: &MockHost) -> crate::host::mock::CapturedRequest {
+        let mut posts = module_posts(host);
+        assert_eq!(
+            posts.len(),
+            1,
+            "exactly one POST /v1/modules, got: {:?}",
+            host.requests()
+                .iter()
+                .map(|r| format!("{} {}", r.method, r.path))
+                .collect::<Vec<_>>()
+        );
+        posts.remove(0)
+    }
+
+    fn all_text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|b| b.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn structured(result: &CallToolResult) -> Value {
+        result.structured_content.clone().unwrap_or(Value::Null)
+    }
+
+    fn pairs(items: &[(&str, &str)]) -> BTreeMap<String, String> {
+        items
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    // --- create: new route --------------------------------------------------------------
+
+    #[tokio::test]
+    async fn create_with_runs_as_owner_and_invoker_posts_both_and_reports_created() {
+        let host = host_for(World::absent()).await;
+        let (result, changed) = deploy(&host, json!({"runs_as": "owner", "invoker": true})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        let post = one_post(&host);
+        let q = query(&post);
+        assert_eq!(q.get("runs_as").map(String::as_str), Some("owner"), "{q:?}");
+        assert_eq!(
+            q.get("invoker").map(String::as_str),
+            Some("1"),
+            "the host accepts only invoker=1 (never true), {q:?}"
+        );
+        assert_eq!(structured(&result)["created"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn create_sends_every_given_option_and_nothing_it_was_not_given() {
+        let host = host_for(World::absent()).await;
+        let (result, _) = deploy(
+            &host,
+            json!({
+                "fuel": 123456, "mem_mb": 32, "wall_ms": 9000,
+                "description": "Says it loud.",
+                "compose": "deny", "object_data": "deny", "event": "deny", "llm": "deny",
+                "exec": "owner", "runs_as": "owner", "invoker": true
+            }),
+        )
+        .await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let q = query(&one_post(&host));
+        let want = pairs(&[
+            ("verb", ROUTE),
+            ("kind", "function"),
+            ("lang", "text/javascript"),
+            ("fuel", "123456"),
+            ("mem_mb", "32"),
+            ("wall_ms", "9000"),
+            ("description", "Says it loud."),
+            ("compose", "deny"),
+            ("object", "deny"),
+            ("event", "deny"),
+            ("llm", "deny"),
+            ("exec", "owner"),
+            ("runs_as", "owner"),
+            ("invoker", "1"),
+        ]);
+        assert_eq!(q, want);
+    }
+
+    #[tokio::test]
+    async fn create_without_options_sends_no_option_parameters() {
+        let host = host_for(World::absent()).await;
+        let (_, _) = deploy(&host, json!({"invoker": false})).await;
+        let q = query(&one_post(&host));
+        assert_eq!(
+            q,
+            pairs(&[
+                ("verb", ROUTE),
+                ("kind", "function"),
+                ("lang", "text/javascript")
+            ]),
+            "invoker:false must be omitted (the host rejects any value but 1), and nothing \
+             else may be defaulted in"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_reads_neither_meta_nor_policy_and_never_puts_a_policy() {
+        let host = host_for(World::absent()).await;
+        let (_, _) = deploy(&host, json!({"wall_ms": 5000})).await;
+        for r in host.requests() {
+            assert!(
+                !r.path.ends_with("/meta") && !r.path.ends_with("/policy"),
+                "a create has nothing to preserve: {} {}",
+                r.method,
+                r.path
+            );
+        }
+    }
+
+    // --- source-only redeploy -------------------------------------------------------------
+
+    #[tokio::test]
+    async fn source_only_redeploy_is_a_bare_put_and_created_is_false() {
+        let host = host_for(World::with(full_descriptor())).await;
+        let (result, changed) = deploy(&host, json!({})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert!(changed);
+        let non_discovery: Vec<String> = host
+            .requests()
+            .iter()
+            .filter(|r| !r.path.starts_with("/.well-known"))
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect();
+        assert_eq!(
+            non_discovery,
+            vec![format!("PUT /v1/{ROUTE}/code")],
+            "a source-only redeploy touches nothing but the code"
+        );
+        assert_eq!(structured(&result)["created"], json!(false));
+    }
+
+    // --- options redeploy of an existing route is refused (review B1, orchestrator ruling) ---
+
+    /// Every option, each alone, on an existing route: a tool error naming it, and nothing
+    /// but discovery reaches the host. (Includes `calls`/`produces`, which ride the same
+    /// replacing path and must never be silently dropped.)
+    #[tokio::test]
+    async fn every_option_on_an_existing_route_is_refused_and_nothing_is_sent() {
+        for extra in [
+            json!({"runs_as": "owner"}),
+            json!({"invoker": true}),
+            json!({"invoker": false}),
+            json!({"exec": "owner"}),
+            json!({"exec": "public"}),
+            json!({"fuel": 1000}),
+            json!({"mem_mb": 16}),
+            json!({"wall_ms": 20000}),
+            json!({"description": "Louder."}),
+            json!({"compose": "deny"}),
+            json!({"object_data": "deny"}),
+            json!({"event": "deny"}),
+            json!({"llm": "deny"}),
+            json!({"calls": ["demo:wave"]}),
+            json!({"calls": []}),
+            json!({"produces": "text/html"}),
+        ] {
+            let host = host_for(World::with(full_descriptor())).await;
+            let (result, changed) = deploy(&host, extra.clone()).await;
+            assert_eq!(result.is_error, Some(true), "{extra}");
+            assert!(!changed, "{extra}");
+            let key = extra
+                .as_object()
+                .and_then(|m| m.keys().next().cloned())
+                .unwrap_or_default();
+            assert!(
+                all_text(&result).contains(&key),
+                "{extra}: {}",
+                all_text(&result)
+            );
+            assert!(
+                all_text(&result).contains("source"),
+                "must say a source-only redeploy still works: {}",
+                all_text(&result)
+            );
+            let sent: Vec<String> = host
+                .requests()
+                .iter()
+                .filter(|r| !r.path.starts_with("/.well-known"))
+                .map(|r| format!("{} {}", r.method, r.path))
+                .collect();
+            assert!(
+                sent.is_empty(),
+                "{extra}: nothing may be sent, got {sent:?}"
+            );
+        }
+    }
+
+    /// A source-only redeploy still works, never touches the policy, and keeps the verb's
+    /// own source media type unless the caller names one (review spec gap).
+    #[tokio::test]
+    async fn source_only_redeploy_keeps_the_descriptors_media_type_unless_language_is_given() {
+        let mut descriptor = full_descriptor();
+        descriptor["sourceMediaType"] = json!("text/x-custom");
+        let host = host_for(World::with(descriptor.clone())).await;
+        let (result, _) = deploy(&host, json!({})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        let put = host
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "PUT")
+            .expect("a PUT :code");
+        assert_eq!(put.header("content-type"), Some("text/x-custom"));
+        assert!(host
+            .requests()
+            .iter()
+            .all(|r| !r.path.contains("policy") && r.method != "POST"));
+
+        let host = host_for(World::with(descriptor)).await;
+        let (_, _) = deploy(&host, json!({"language": "text/javascript"})).await;
+        let put = host
+            .requests()
+            .into_iter()
+            .find(|r| r.method == "PUT")
+            .unwrap();
+        assert_eq!(put.header("content-type"), Some("text/javascript"));
+    }
+
+    /// A create with no `language` is `text/javascript`.
+    #[tokio::test]
+    async fn create_without_language_uses_text_javascript() {
+        let host = host_for(World::absent()).await;
+        let (_, _) = deploy(&host, json!({})).await;
+        assert_eq!(
+            query(&one_post(&host)).get("lang").map(String::as_str),
+            Some("text/javascript")
+        );
+    }
+
+    // --- alias spellings of an existing route (review R1) ----------------------------------
+
+    /// The host normalizes object paths (empty segments dropped, every `{...}` is one
+    /// wildcard), so `demo/`, `/demo` and `demo//` ARE `demo:shout`. An options call must be
+    /// refused (never a replacing POST) and a source-only call must PUT the canonical route.
+    #[test]
+    fn canonical_route_mirrors_the_hosts_normalization() {
+        // split on the LAST colon
+        assert_eq!(canonical_route("a:b:c"), "a:b:c");
+        assert_eq!(canonical_route(":bulk"), ":bulk");
+        assert_eq!(canonical_route("noColon"), ":noColon");
+        // empty segments are dropped
+        assert_eq!(canonical_route("//a//b/:v"), "a/b:v");
+        assert_eq!(canonical_route("demo/:shout"), "demo:shout");
+        // every {...} segment is the one wildcard, spelled {id}
+        assert_eq!(canonical_route("t/{wsid}/x/{y}:v"), "t/{id}/x/{id}:v");
+        // a brace that is not a whole segment is a literal
+        assert_eq!(canonical_route("t/a{b}:v"), "t/a{b}:v");
+        // distinct verbs / literals stay distinct
+        assert_ne!(canonical_route("a:v"), canonical_route("a:w"));
+        assert_ne!(canonical_route("a/b:v"), canonical_route("a/c:v"));
+    }
+
+    /// Task 2 re-review M1: the pins that kill the four mutations the first table let
+    /// survive (first-`:` split, leading-`{`-only wildcard, trimmed verb, lowercased segments).
+    #[test]
+    fn canonical_route_pins_the_rules_the_first_table_left_open() {
+        // the LAST colon splits the verb; an empty segment inside the object part is dropped
+        assert_eq!(canonical_route("a:x//y:v"), "a:x/y:v");
+        assert_eq!(canonical_route("/c:d//e/:v"), "c:d/e:v");
+        // a first-colon split would make these two differ from their spelling above
+        assert_eq!(canonical_route("c:d//e:v"), canonical_route("c:d/e:v"));
+        assert_ne!(canonical_route("c:d/e:v"), canonical_route("c/d/e:v"));
+        // a wildcard needs BOTH braces (host `parse_pattern`): one brace is a literal
+        assert_eq!(canonical_route("t/{b:v"), "t/{b:v");
+        assert_eq!(canonical_route("t/b}:v"), "t/b}:v");
+        assert_ne!(canonical_route("t/{b:v"), canonical_route("t/{id}:v"));
+        // the verb is kept exactly: no trimming, no case folding
+        assert_eq!(canonical_route("a:v "), "a:v ");
+        assert_ne!(canonical_route("a:v "), canonical_route("a:v"));
+        assert_eq!(canonical_route("a:Shout"), "a:Shout");
+        assert_ne!(canonical_route("a:Shout"), canonical_route("a:shout"));
+        // segments are kept exactly: no case folding, no trimming
+        assert_eq!(canonical_route("A/b:v"), "A/b:v");
+        assert_ne!(canonical_route("A/b:v"), canonical_route("a/b:v"));
+        assert_ne!(canonical_route("a /b:v"), canonical_route("a/b:v"));
+        // dot segments are literals to the host's registry, never collapsed
+        assert_eq!(canonical_route("demo/../demo:v"), "demo/../demo:v");
+        assert_eq!(canonical_route("demo/./demo:v"), "demo/./demo:v");
+    }
+
+    #[tokio::test]
+    async fn alias_spellings_of_an_existing_route_are_the_existing_route() {
+        for alias in ["demo/", "/demo", "demo//", "//demo//"] {
+            let host = host_for(World::with(full_descriptor())).await;
+            let (result, changed) = deploy(&host, json!({"object": alias, "wall_ms": 3000})).await;
+            assert_eq!(result.is_error, Some(true), "{alias}");
+            assert!(!changed, "{alias}");
+            assert!(module_posts(&host).is_empty(), "{alias}: no replacing POST");
+
+            let host = host_for(World::with(full_descriptor())).await;
+            let (result, changed) = deploy(&host, json!({"object": alias})).await;
+            assert_ne!(
+                result.is_error,
+                Some(true),
+                "{alias}: {}",
+                all_text(&result)
+            );
+            assert!(changed, "{alias}");
+            assert!(
+                module_posts(&host).is_empty(),
+                "{alias}: source-only must not POST"
+            );
+            assert!(
+                host.requests()
+                    .iter()
+                    .any(|r| r.method == "PUT" && r.path == format!("/v1/{ROUTE}/code")),
+                "{alias}: the PUT targets the discovery route, got {:?}",
+                host.requests()
+                    .iter()
+                    .map(|r| format!("{} {}", r.method, r.path))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(structured(&result)["created"], json!(false), "{alias}");
+        }
+    }
+
+    /// `things/{wsid}` is the registry key `things/{id}`; discovery renders `{id}`.
+    #[tokio::test]
+    async fn template_spellings_match_the_discovery_wildcard() {
+        for alias in [
+            "things/{wsid}",
+            "things/{id}/",
+            "/things/{id}",
+            "things//{x}",
+        ] {
+            let host = mock_router(move |req| {
+                let path = req.path.split('?').next().unwrap_or("").to_string();
+                match (req.method.as_str(), path.as_str()) {
+                    ("GET", "/.well-known/restact") => json_reply(
+                        200,
+                        &json!({"service": {}, "verbs": [{"route": "things/{id}:inc",
+                            "verb": {"name": "inc", "kind": "function", "runsAs": "owner",
+                                     "sourceMediaType": "text/javascript"}}]}),
+                    ),
+                    ("PUT", p) if p.ends_with("/code") => (204, String::new(), Vec::new()),
+                    ("POST", _) => json_reply(201, &json!({})),
+                    _ => problem_reply(404, "mock"),
+                }
+            })
+            .await;
+            let client = HostClient::new(&host.url, None).unwrap();
+            let args = |extra: Value| {
+                let mut m = json!({"object": alias, "verb": "inc", "kind": "function", "source": "return 1;"});
+                if let (Some(b), Some(e)) = (m.as_object_mut(), extra.as_object()) {
+                    b.extend(e.clone());
+                }
+                parse_deploy_args(m.as_object().cloned()).unwrap()
+            };
+            let (r, _) = bounded(deploy_impl(
+                &client.with_bearer(None),
+                args(json!({"wall_ms": 9})),
+                "default",
+                false,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(r.is_error, Some(true), "{alias}");
+            let (r, _) = bounded(deploy_impl(
+                &client.with_bearer(None),
+                args(json!({})),
+                "default",
+                false,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(r.is_error, Some(true), "{alias}");
+            assert!(module_posts(&host).is_empty(), "{alias}: never POST");
+            assert!(
+                host.requests().iter().any(|q| q.method == "PUT"
+                    && q.path.replace("%7B", "{").replace("%7D", "}")
+                        == "/v1/things/{id}:inc/code"),
+                "{alias}: PUT goes to the discovery route"
+            );
+        }
+    }
+
+    /// A non-default `language` on a create is the one sent.
+    #[tokio::test]
+    async fn create_with_a_non_default_language_sends_it() {
+        let host = host_for(World::absent()).await;
+        let (_, _) = deploy(&host, json!({"language": "text/x-custom"})).await;
+        let post = one_post(&host);
+        assert_eq!(
+            query(&post).get("lang").map(String::as_str),
+            Some("text/x-custom")
+        );
+        assert_eq!(post.header("content-type"), Some("text/x-custom"));
+    }
+
+    // --- refusals ---------------------------------------------------------------------------
+
+    /// `POST /v1/modules` ignores If-Match, so an options redeploy cannot honour it either
+    /// (SPEC-GAPS (k), the 2026-10-03 ruling): refused, never sent, never silently
+    /// unconditional.
+    #[tokio::test]
+    async fn options_redeploy_with_if_match_is_refused_and_nothing_is_written() {
+        let host = host_for(World::with(full_descriptor())).await;
+        let client = HostClient::new(&host.url, None).unwrap();
+        let options = crate::host::RequestOptions {
+            if_match: Some("\"e1\"".to_string()),
+            ..Default::default()
+        };
+        let (result, changed) = bounded(deploy_impl(
+            &client.with_bearer(None).with_options(options),
+            dargs(json!({"wall_ms": 20000})),
+            "default",
+            false,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert!(
+            all_text(&result).contains("does not enforce"),
+            "{}",
+            all_text(&result)
+        );
+        assert!(
+            host.requests().iter().all(|r| r.method == "GET"),
+            "nothing may be written"
+        );
+    }
+
+    #[test]
+    fn invalid_option_values_are_invalid_params_at_parse_time() {
+        for bad in [
+            json!({"runs_as": "root"}),
+            json!({"runs_as": "caller"}),
+            json!({"exec": "everyone"}),
+            json!({"invoker": "yes"}),
+            // Only "deny" exists: a "grant"/"allow" would be silently swallowed while a
+            // redeploy keeps the withheld grant, the confidently-false case.
+            json!({"compose": "allow"}),
+            json!({"object_data": "grant"}),
+            json!({"event": ""}),
+            json!({"llm": true}),
+            json!({"fuel": -1}),
+            json!({"mem_mb": "big"}),
+            json!({"wall_ms": 1.5}),
+            json!({"description": 7}),
+        ] {
+            let mut base = json!({"object":"demo","verb":"shout","kind":"function","source":"x"});
+            if let (Some(b), Some(e)) = (base.as_object_mut(), bad.as_object()) {
+                for (k, v) in e {
+                    b.insert(k.clone(), v.clone());
+                }
+            }
+            let map = base.as_object().cloned();
+            let err = parse_deploy_args(map)
+                .map(|_| ())
+                .expect_err(&format!("{bad} must be refused"));
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad}");
+        }
+    }
+
+    // --- D12: an elevated verb that uses llm ------------------------------------------------
+
+    const LLM_SOURCE: &str = "function invoke(i) { return llm.complete({prompt: String(i)}); }";
+
+    fn d12_warnings(result: &CallToolResult) -> Vec<String> {
+        structured(result)
+            .get("warnings")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|w| w.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The one sentence the model must read: it names `llm`, the spend consequence, the
+    /// `execute` policy and the connector.
+    fn assert_d12_warning(result: &CallToolResult) {
+        let warnings = d12_warnings(result);
+        assert_eq!(warnings.len(), 1, "exactly one D12 warning: {warnings:?}");
+        let w = warnings[0].to_lowercase();
+        for needle in ["llm", "execute", "spend", "connector"] {
+            assert!(w.contains(needle), "warning must mention {needle:?}: {w}");
+        }
+        assert!(
+            all_text(result).to_lowercase().contains("spend"),
+            "the warning must be in the model-visible text too, not only structuredContent: {}",
+            all_text(result)
+        );
+        assert_ne!(
+            result.is_error,
+            Some(true),
+            "the warning is non-blocking: {}",
+            all_text(result)
+        );
+    }
+
+    fn assert_no_warning(result: &CallToolResult) {
+        assert!(
+            d12_warnings(result).is_empty(),
+            "{:?}",
+            d12_warnings(result)
+        );
+        assert!(
+            !all_text(result).to_lowercase().contains("spend policy"),
+            "{}",
+            all_text(result)
+        );
+    }
+
+    #[tokio::test]
+    async fn d12_warns_when_a_new_owner_verb_uses_llm() {
+        let host = host_for(World::absent()).await;
+        let (result, changed) =
+            deploy(&host, json!({"runs_as": "owner", "source": LLM_SOURCE})).await;
+        assert!(changed, "the warning never blocks the deploy");
+        assert_eq!(module_posts(&host).len(), 1);
+        assert_d12_warning(&result);
+    }
+
+    #[tokio::test]
+    async fn d12_is_silent_for_runs_as_without_llm() {
+        let host = host_for(World::absent()).await;
+        let (result, _) = deploy(
+            &host,
+            json!({"runs_as": "owner", "source": "function invoke(i){ return 1; }"}),
+        )
+        .await;
+        assert_no_warning(&result);
+    }
+
+    #[tokio::test]
+    async fn d12_is_silent_for_llm_without_runs_as() {
+        let host = host_for(World::absent()).await;
+        let (result, _) = deploy(&host, json!({"source": LLM_SOURCE})).await;
+        assert_no_warning(&result);
+    }
+
+    #[tokio::test]
+    async fn d12_matches_the_llm_global_not_a_substring_of_another_word() {
+        for source in [
+            "function invoke(i){ return 'hellmouth' + allmighty(); }",
+            "function invoke(i){ var llmx = 1; return llmx; }",
+        ] {
+            let host = host_for(World::absent()).await;
+            let (result, _) = deploy(&host, json!({"runs_as": "owner", "source": source})).await;
+            assert_no_warning(&result);
+        }
+        for source in [
+            "function invoke(i){ const l = llm; return l.complete({}); }",
+            "function invoke(i){ return globalThis.llm.complete({}); }",
+        ] {
+            let host = host_for(World::absent()).await;
+            let (result, _) = deploy(&host, json!({"runs_as": "owner", "source": source})).await;
+            assert_d12_warning(&result);
+        }
+    }
+
+    /// The verb is ALREADY owner-run: a source-only redeploy (a bare PUT, no options) that
+    /// adds `llm` is the exact path a bridge that only looked at the arguments would miss.
+    /// The runs-as is known from discovery's descriptor.
+    #[tokio::test]
+    async fn d12_warns_on_a_source_only_redeploy_of_an_existing_owner_verb() {
+        let host = host_for(World::with(full_descriptor())).await;
+        let (result, _) = deploy(&host, json!({"source": LLM_SOURCE})).await;
+        assert!(module_posts(&host).is_empty(), "still a bare PUT");
+        assert_d12_warning(&result);
+    }
+
+    #[tokio::test]
+    async fn d12_is_silent_on_a_source_only_redeploy_of_a_caller_run_verb() {
+        let host = host_for(World::with(plain_descriptor())).await;
+        let (result, _) = deploy(&host, json!({"source": LLM_SOURCE})).await;
+        assert_no_warning(&result);
     }
 }

@@ -12,7 +12,11 @@ description: Authenticate to a REST/ACT (restact) server. Use when a restact req
 > Streamable HTTP transport), so `mcp__restact__*` tool calls run as whatever
 > subject you configure without hand-minting curl headers. The HTTP workflow
 > below (mint, then `Authorization: Bearer`) is the fallback for Codex/Cursor
-> and other MCP-less environments.
+> and other MCP-less environments. To inspect who may do what without curl,
+> use `mcp__restact__get_verb` (a verb's owner and read/execute/write) and
+> `mcp__restact__get_policy` (an object's policy, `raw: true` for the stored
+> one; needs the host's `object-policy-read` feature); `set_verb_policy`
+> changes a verb's policy (never its owner).
 
 > **Iron rule: discover first.** Fetch `GET <base>/.well-known/restact` and gate
 > on `service.features` (e.g. `caller-groups`, `prop-matchers`). Auth *mode* is

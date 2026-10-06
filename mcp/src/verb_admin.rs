@@ -1,0 +1,383 @@
+//! M9 task 3 (DESIGN.md D24): the bodies of the verb admin tools (`get_verb`,
+//! `verb_history`, `rollback_verb`, `set_verb_policy`, `set_verb_props`) and `get_policy`.
+//!
+//! Every verb tool here goes through `route::verb_route` (validate, drop empty segments) and
+//! then `resolve_route` (the route discovery names, matched by `forge::canonical_route`), so
+//! an alias spelling of an existing route is that route and an unlisted route is refused with
+//! only the discovery fetch sent. The URL itself is built, and re-checked, by `host.rs`.
+//!
+//! Gates and `if_match` are decided by the caller (`bridge::call_admin_tool_impl`) before
+//! anything here runs. No tool here offers `if_match`: the host ignores it on `:verb/policy`,
+//! `:verb/props` and `:verb/rollback` until a later host change, so sending it would be a
+//! conditional write that ran unconditionally.
+
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
+use rmcp::ErrorData as McpError;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::bridge::VerbsmithServer;
+use crate::discovery::DiscoveryDoc;
+use crate::forge::{canonical_route, deserialize_args};
+use crate::host::{CodeReply, HostClient, Invocation};
+use crate::problem::Problem;
+use crate::tools::{self, json_success_result};
+
+/// The default `VERBSMITH_MAX_SOURCE_BYTES`: the largest source `get_verb` returns.
+pub(crate) const DEFAULT_MAX_SOURCE_BYTES: usize = 256 * 1024;
+
+/// The feature token `get_policy` needs.
+const OBJECT_POLICY_READ: &str = "object-policy-read";
+
+#[derive(Debug, Deserialize)]
+struct VerbArgs {
+    object: String,
+    verb: String,
+    #[serde(default)]
+    source: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RollbackArgs {
+    object: String,
+    verb: String,
+    sha256: String,
+    #[serde(default, rename = "sourceSha256")]
+    source_sha256: Option<String>,
+    #[serde(default, rename = "sourceMediaType")]
+    source_media_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PolicyArgs {
+    object: String,
+    verb: String,
+    policy: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct PropsArgs {
+    object: String,
+    verb: String,
+    #[serde(rename = "dataProperties")]
+    data_properties: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct GetPolicyArgs {
+    path: String,
+    #[serde(default)]
+    raw: Option<bool>,
+}
+
+fn tool_error(title: &str, detail: &str) -> CallToolResult {
+    let mut result = CallToolResult::structured_error(json!({"title": title, "detail": detail}));
+    result.content = vec![ContentBlock::text(detail.to_string())];
+    result
+}
+
+fn success(text: String, structured: Value) -> CallToolResult {
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    result.structured_content = Some(structured);
+    result
+}
+
+/// Validate `object` + `verb` and resolve them to the route discovery names. An alias
+/// spelling resolves to the discovery route; a route discovery does not list is
+/// `invalid_params` (the discovery fetch is the only request made).
+async fn resolve_route(
+    host: &HostClient,
+    bearer: Option<&str>,
+    object: &str,
+    verb: &str,
+) -> Result<Result<String, CallToolResult>, McpError> {
+    let route = crate::route::verb_route(object, verb)?;
+    let doc = match VerbsmithServer::discover_for_tool(host, bearer).await? {
+        Ok(doc) => doc,
+        Err(timed_out) => return Ok(Err(timed_out)),
+    };
+    resolve_in(&doc, &route).map(Ok)
+}
+
+fn resolve_in(doc: &DiscoveryDoc, route: &str) -> Result<String, McpError> {
+    let wanted = canonical_route(route);
+    let entry = doc
+        .verbs
+        .iter()
+        .find(|entry| canonical_route(&entry.route) == wanted)
+        .ok_or_else(|| {
+            McpError::invalid_params(
+                format!(
+                    "unknown route '{route}': not in the host's discovery document \
+                     (/.well-known/restact), so nothing was sent. Check the spelling \
+                     (\"<object>:<verb>\", matching discovery's segment shape; a wildcard \
+                     route is addressed by its template, e.g. \"ws/{{id}}:rowCreate\")"
+                ),
+                None,
+            )
+        })?;
+    // Defence in depth: discovery text is the host's, but the builder never trusts a string
+    // it has not checked.
+    crate::route::check_route(&entry.route).map_err(|why| McpError::invalid_params(why, None))?;
+    Ok(entry.route.clone())
+}
+
+/// A host problem or transport failure as the tool result.
+fn problem_result(problem: Problem) -> CallToolResult {
+    problem.into_tool_error()
+}
+
+/// Dispatch one verb-admin tool. The caller has already refused a closed gate and an
+/// `if_match`.
+pub(crate) async fn call(
+    server: &VerbsmithServer,
+    name: &str,
+    arguments: Option<JsonObject>,
+    host: &HostClient,
+    bearer: Option<&str>,
+) -> Result<CallToolResult, McpError> {
+    let call = host.with_bearer(bearer);
+    match name {
+        crate::admin_tools::GET_VERB => {
+            let args: VerbArgs = deserialize_args(arguments, name)?;
+            let route = match resolve_route(host, bearer, &args.object, &args.verb).await? {
+                Ok(route) => route,
+                Err(result) => return Ok(result),
+            };
+            get_verb(
+                &call,
+                &route,
+                args.source == Some(true),
+                server.max_source_bytes(),
+            )
+            .await
+        }
+        crate::admin_tools::VERB_HISTORY => {
+            let args: VerbArgs = deserialize_args(arguments, name)?;
+            let route = match resolve_route(host, bearer, &args.object, &args.verb).await? {
+                Ok(route) => route,
+                Err(result) => return Ok(result),
+            };
+            match call.verb_get(&route, "history").await {
+                Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
+                Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
+                Err(err) => tools::host_failure(err),
+            }
+        }
+        crate::admin_tools::ROLLBACK_VERB => {
+            let args: RollbackArgs = deserialize_args(arguments, name)?;
+            crate::forge::require_non_empty("sha256", &args.sha256)?;
+            let route = match resolve_route(host, bearer, &args.object, &args.verb).await? {
+                Ok(route) => route,
+                Err(result) => return Ok(result),
+            };
+            // Only what the caller named is sent; an absent optional is omitted.
+            let mut body = serde_json::Map::new();
+            body.insert("sha256".to_string(), json!(args.sha256));
+            if let Some(v) = &args.source_sha256 {
+                body.insert("sourceSha256".to_string(), json!(v));
+            }
+            if let Some(v) = &args.source_media_type {
+                body.insert("sourceMediaType".to_string(), json!(v));
+            }
+            match call
+                .verb_post(&route, "rollback", &Value::Object(body))
+                .await
+            {
+                Ok(Invocation::Ok { .. }) => Ok(success(
+                    format!("Rolled '{route}' back to {}.", args.sha256),
+                    json!({"route": route, "sha256": args.sha256}),
+                )),
+                Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
+                Err(err) => tools::host_failure(err),
+            }
+        }
+        crate::admin_tools::SET_VERB_POLICY => {
+            let args: PolicyArgs = deserialize_args(arguments, name)?;
+            let Value::Object(policy) = &args.policy else {
+                return Err(McpError::invalid_params(
+                    "'policy' must be an object like {\"execute\": [\"owner\"]}".to_string(),
+                    None,
+                ));
+            };
+            // The host reads exactly `read`, `execute`, `write` (and `owner`) and silently
+            // ignores every other key, so a forwarded typo would report success while the
+            // verb stayed as it was. The key set is closed, and an empty policy is refused.
+            if policy.is_empty() {
+                return Err(McpError::invalid_params(
+                    "'policy' is empty: name at least one of 'read', 'execute' or 'write'"
+                        .to_string(),
+                    None,
+                ));
+            }
+            for key in policy.keys() {
+                if matches!(key.as_str(), "read" | "execute" | "write") {
+                    continue;
+                }
+                let hint = match key.trim().to_ascii_lowercase().as_str() {
+                    "owner" => {
+                        "set_verb_policy does not set 'owner': the bridge offers no ownership \
+                         transfer (the web UI has none either), so a verb's owner stays whoever \
+                         deployed it"
+                            .to_string()
+                    }
+                    "exec" | "execute" | "executes" | "run" | "invoke" => {
+                        format!("'{key}' is not a policy key; did you mean 'execute'?")
+                    }
+                    _ => format!("'{key}' is not a policy key"),
+                };
+                return Err(McpError::invalid_params(
+                    format!(
+                        "{hint}. The host ignores any key but 'read', 'execute' and 'write' \
+                         (exact, lower case), so it would report success and change nothing; \
+                         nothing was sent"
+                    ),
+                    None,
+                ));
+            }
+            let route = match resolve_route(host, bearer, &args.object, &args.verb).await? {
+                Ok(route) => route,
+                Err(result) => return Ok(result),
+            };
+            match call.verb_put(&route, "policy", &args.policy).await {
+                Ok(Invocation::Ok { .. }) => {
+                    let mut set: Vec<&str> = policy.keys().map(String::as_str).collect();
+                    set.sort_unstable();
+                    Ok(success(
+                        format!(
+                            "Updated the policy of '{route}' (set: {}; any action not named \
+                             keeps its current value).",
+                            set.join(", ")
+                        ),
+                        json!({"route": route, "set": set}),
+                    ))
+                }
+                Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
+                Err(err) => tools::host_failure(err),
+            }
+        }
+        crate::admin_tools::SET_VERB_PROPS => {
+            let args: PropsArgs = deserialize_args(arguments, name)?;
+            if !args.data_properties.is_array() {
+                return Err(McpError::invalid_params(
+                    "'dataProperties' must be an array of declarations like \
+                     [{\"name\": \"note\", \"scope\": \"shared\"}]"
+                        .to_string(),
+                    None,
+                ));
+            }
+            let route = match resolve_route(host, bearer, &args.object, &args.verb).await? {
+                Ok(route) => route,
+                Err(result) => return Ok(result),
+            };
+            // The host reads a bare array or `{"dataProperties": [...]}`; send the bare one.
+            match call.verb_put(&route, "props", &args.data_properties).await {
+                Ok(Invocation::Ok { .. }) => Ok(success(
+                    format!("Replaced the data properties of '{route}'."),
+                    json!({"route": route}),
+                )),
+                Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
+                Err(err) => tools::host_failure(err),
+            }
+        }
+        crate::admin_tools::GET_POLICY => {
+            let args: GetPolicyArgs = deserialize_args(arguments, name)?;
+            crate::forge::require_non_empty("path", &args.path)?;
+            crate::route::data_path("path", &args.path)?;
+            let doc = match VerbsmithServer::discover_for_tool(host, bearer).await? {
+                Ok(doc) => doc,
+                Err(timed_out) => return Ok(timed_out),
+            };
+            if !doc.service.has_feature(OBJECT_POLICY_READ) {
+                return Ok(tool_error(
+                    "get_policy unavailable",
+                    &format!(
+                        "get_policy needs the host's `{OBJECT_POLICY_READ}` feature, which \
+                         this host does not advertise; nothing was sent"
+                    ),
+                ));
+            }
+            let query = if args.raw == Some(true) {
+                "meta=policy&raw=1"
+            } else {
+                "meta=policy"
+            };
+            match call.read_object(&format!("{}?{query}", args.path)).await {
+                Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
+                Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
+                Err(err) => tools::host_failure(err),
+            }
+        }
+        _ => Ok(crate::admin_tools::not_implemented(name)),
+    }
+}
+
+/// `get_verb`: the descriptor (`GET :meta`), the verb's policy (`GET :policy`, which `:meta`
+/// does not carry) and, only on request, the source (`GET :code`) as TEXT within the byte
+/// bound. A policy the caller may not read (401/403) leaves the rest of the answer intact
+/// and says so; any other policy failure is a tool error.
+async fn get_verb(
+    call: &crate::host::HostCall<'_>,
+    route: &str,
+    want_source: bool,
+    max_source_bytes: usize,
+) -> Result<CallToolResult, McpError> {
+    let meta = match call.verb_get(route, "meta").await {
+        Ok(Invocation::Ok { body, .. }) => body,
+        Ok(Invocation::Problem(problem)) => return Ok(problem_result(problem)),
+        Err(err) => return tools::host_failure(err),
+    };
+    let mut out = match meta {
+        Value::Object(map) => map,
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert("verb".to_string(), other);
+            map
+        }
+    };
+    out.entry("route").or_insert_with(|| json!(route));
+
+    match call.verb_get(route, "policy").await {
+        Ok(Invocation::Ok { body, .. }) => {
+            out.insert("policy".to_string(), body);
+        }
+        Ok(Invocation::Problem(problem)) if matches!(problem.status, Some(401 | 403)) => {
+            out.insert(
+                "policyUnreadable".to_string(),
+                json!(format!(
+                    "the verb's policy was not readable by this caller (HTTP {})",
+                    problem.status.unwrap_or_default()
+                )),
+            );
+        }
+        Ok(Invocation::Problem(problem)) => return Ok(problem_result(problem)),
+        Err(err) => return tools::host_failure(err),
+    }
+
+    if want_source {
+        match call.verb_get_code(route, max_source_bytes).await {
+            Ok(CodeReply::Text(text)) => {
+                out.insert("source".to_string(), Value::String(text));
+            }
+            Ok(CodeReply::TooLarge) => {
+                return Ok(tool_error(
+                    "source too large",
+                    &format!(
+                        "the source of '{route}' is larger than {max_source_bytes} bytes \
+                         (VERBSMITH_MAX_SOURCE_BYTES), so it was not returned; raise \
+                         VERBSMITH_MAX_SOURCE_BYTES to read it"
+                    ),
+                ));
+            }
+            Ok(CodeReply::NotText) => {
+                return Ok(tool_error(
+                    "source is not text",
+                    &format!("the code of '{route}' is not UTF-8 text (a compiled component?)"),
+                ));
+            }
+            Ok(CodeReply::Problem(problem)) => return Ok(problem_result(problem)),
+            Err(err) => return tools::host_failure(err),
+        }
+    }
+    Ok(json_success_result(Value::Object(out)))
+}

@@ -264,11 +264,14 @@ mcp_wait_notification() {
 }
 
 mcp_stop() {
-  if [ -n "${MCP_PID:-}" ]; then
+  # Capture the pid first: closing the coproc's stdin lets the bridge exit and bash reaps it,
+  # unsetting MCP_PID between the check and the kill (a `set -u` abort under load).
+  local pid="${MCP_PID:-}"
+  if [ -n "$pid" ]; then
     eval "exec ${MCP[1]}>&-" 2>/dev/null || true
     eval "exec ${MCP[0]}<&-" 2>/dev/null || true
-    kill "$MCP_PID" 2>/dev/null
-    wait "$MCP_PID" 2>/dev/null
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
   fi
   MCP_PID=""
   [ -n "$MCP_STDERR_LOG" ] && rm -f "$MCP_STDERR_LOG"
