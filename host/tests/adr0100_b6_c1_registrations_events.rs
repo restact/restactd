@@ -336,6 +336,55 @@ impl HostProc {
         )
     }
 
+    fn deploy_js_as(&self, tok: &str, route: &str, kind: &str, src: &str) -> u16 {
+        let url = format!("{}/v1/modules", self.base);
+        let req = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {tok}"))
+            .set("Content-Type", "text/javascript")
+            .query("verb", route)
+            .query("kind", kind)
+            .query("lang", "text/javascript");
+        status_of(req.send_string(src))
+    }
+
+    fn put_json_as(&self, tok: &str, path: &str, body: &str) -> u16 {
+        let url = format!("{}{path}", self.base);
+        status_of(
+            ureq::put(&url)
+                .set("Authorization", &format!("Bearer {tok}"))
+                .set("Content-Type", "application/json")
+                .send_string(body),
+        )
+    }
+
+    fn post_route_as(&self, tok: &str, route: &str, body: &str) -> u16 {
+        let url = format!("{}/v1/{route}", self.base);
+        status_of(
+            ureq::post(&url)
+                .set("Authorization", &format!("Bearer {tok}"))
+                .send_string(body),
+        )
+    }
+
+    fn post_json_as(&self, tok: &str, path: &str, body: &str) -> (u16, Option<String>) {
+        let url = format!("{}{path}", self.base);
+        let r = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {tok}"))
+            .set("Content-Type", "application/json")
+            .send_string(body);
+        match r {
+            Ok(resp) => (
+                resp.status(),
+                resp.header("Location").and_then(|l| l.rsplit('/').next()).map(str::to_string),
+            ),
+            Err(ureq::Error::Status(code, resp)) => (
+                code,
+                resp.header("Location").and_then(|l| l.rsplit('/').next()).map(str::to_string),
+            ),
+            Err(e) => panic!("request failed to even get a status: {e}"),
+        }
+    }
+
     fn post_route(&self, route: &str, body: &str) -> u16 {
         let url = format!("{}/v1/{route}", self.base);
         status_of(ureq::post(&url).send_string(body))
@@ -1303,4 +1352,78 @@ fn b6c1_json_format_read_gate_skip_is_warn_on_restact_registrations() {
         .unwrap_or_else(|| panic!("no JSON skip line; full stderr:\n{stderr}"));
     assert_content_free(&msg);
     assert_json_line(&stderr, &msg, "restact.registrations", "WARN");
+}
+
+/// HS256 bearer for `sub` signed with `secret` (the host's `RESTACT_JWT_SECRET`).
+fn mint_hs256(secret: &str, sub: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+    let p = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{sub}","exp":9999999999}}"#));
+    let mut mac = <Hmac<Sha256>>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("{h}.{p}").as_bytes());
+    format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+}
+
+/// L3: the skip line names the REGISTRANT (bob), never the principal whose
+/// write caused the event (alice) -- told apart only on an auth host, where
+/// publisher and registrant differ.
+#[test]
+fn b6c1_read_gate_skip_line_omits_the_causing_principal() {
+    let runner = require_js_runner!();
+    let secret = "b6c1-l3-secret";
+    let host = HostProc::start(
+        &runner,
+        &[("RESTACT_SUB_MIN_GAP_MS", "1"), ("RESTACT_JWT_SECRET", secret)],
+    );
+    let alice = mint_hs256(secret, "alice");
+    let bob = mint_hs256(secret, "bob");
+    assert_eq!(
+        host.put_json_as(
+            &alice,
+            "/v1/alicetopic/x",
+            r#"{"x":"1","$policy":{"read":["owner","sub:bob"]}}"#
+        ),
+        204
+    );
+    assert_eq!(
+        host.deploy_js_as(
+            &alice,
+            "alicepub:go",
+            "action",
+            r#"function invoke(i){ publish("alicetopic/x","rgev","{\"m\":\"L3-MARKER\"}"); return "ok"; }"#
+        ),
+        201
+    );
+    assert_eq!(
+        host.deploy_js_as(&bob, "bobt:tgt", "action", r#"function invoke(i){ return "ok"; }"#),
+        201
+    );
+    let (status, id) = host.post_json_as(
+        &bob,
+        "/v1/subscriptions",
+        r#"{"topic":"alicetopic/x","target":"bobt:tgt","event":"rgev"}"#,
+    );
+    assert_eq!(status, 201, "control: bob can read the topic, so registration succeeds");
+    let id = id.expect("Location carries the subscription id");
+    assert_eq!(
+        host.put_json_as(&alice, "/v1/alicetopic/x", r#"{"x":"2","$policy":{"read":["owner"]}}"#),
+        204
+    );
+    assert_eq!(host.post_route_as(&alice, "alicepub:go", ""), 200);
+    let prefix = format!(
+        "[subscription {id}] delivery skipped by the read gate: registrant 'bob', reason=not-readable, seq="
+    );
+    let stderr = host.wait_for(Duration::from_secs(8), |t| t.contains(&prefix));
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("delivery skipped by the read gate"))
+        .collect();
+    assert_eq!(lines.len(), 1, "exactly one skip line; full stderr:\n{stderr}");
+    assert!(lines[0].starts_with(&prefix), "unexpected line: {:?}", lines[0]);
+    for leaked in ["alice", "L3-MARKER", "rgev", "alicetopic"] {
+        assert!(!lines[0].contains(leaked), "the skip line leaks {leaked:?}: {}", lines[0]);
+    }
 }

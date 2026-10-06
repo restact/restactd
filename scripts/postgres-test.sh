@@ -504,6 +504,10 @@ sleep 2; n=$(bcnt)
 [ "$n" = "1" ] && ok "re-granted: delivered exactly once cluster-wide (count=$n; the skip consumed no claim)" \
   || bad "re-granted: count=$n (want 1; 0 = a skip consumed the claim/gap, 2 = dedup broke)"
 
+skiplines=$(cat "$LOGA" "$LOGB" 2>/dev/null | grep -c "delivery skipped by the read gate: registrant 'bob', reason=not-readable")
+[ "$skiplines" = "1" ] && ok "the skip is logged exactly once across both nodes (only the claim winner logs)" \
+  || bad "skip log lines across both nodes: $skiplines (want exactly 1)"
+
 # ADR-0110 residual 1 (known behaviour, pinned on purpose): the pre-delete snapshot does not
 # cross the PostgreSQL event transport, so EVERY node fails closed on an onDelete delivery.
 # A future snapshot-transport fix flips this assertion deliberately.
@@ -530,34 +534,53 @@ else
   bad "no 'reason=no-pre-delete-snapshot' line in either node's log"
 fi
 
-# ADR-0110: a delivery SKIPPED by the read gate takes the same per-event (sub_id, seq) claim
-# as a delivery, so it is never redelivered. A restarted node replays the event log from
-# seq 0 (pg/events.rs `last_seen = 0`); without the skip claim, the event that was skipped
-# while bob was revoked would be DELIVERED on replay once he is re-granted.
-say "Phase H3 (ADR-0110): a skipped delivery is never redelivered after a node restart"
+# ADR-0110 (added after review): a delivery SKIPPED by the read gate takes the same per-event
+# (sub_id, seq) claim as a delivery, so it is FINAL. A restarted node's listener starts at
+# `last_seen = 0` (pg/events.rs) and drains the retained event_log; without the skip claim the
+# event skipped while bob was revoked would be DELIVERED on that replay once he is re-granted.
+# The object is created WITH its policy in ONE PUT: creating it first and setting the policy
+# later would let a pre-subscription onChange fire at the restart drain and turn step 5 red for
+# the wrong reason.
+say "Phase H3 (ADR-0110): subscription skip is final across a node restart"
 curl -s -m 10 -o /dev/null -X POST -H "$BH" -H 'Content-Type: text/javascript' \
-  --data-binary "$BUMP" "$A/v1/modules?verb=subbob4:bump&kind=action&lang=text/javascript"
+  --data-binary "$BUMP" "$A/v1/modules?verb=subbob5:bump&kind=action&lang=text/javascript"
 curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
-  -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/4" -o /dev/null
+  -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/5" -o /dev/null
 h3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
-  -d '{"target":"subbob4:bump","topic":"bell/4","event":"onChange"}' "$A/v1/subscriptions")
-[ "$h3" = "201" ] && ok "H3: bob registers on bell/4 for onChange (201)" || bad "H3 registration: $h3 (want 201)"
-sleep 1
+  -d '{"target":"subbob5:bump","topic":"bell/5"}' "$A/v1/subscriptions")
+[ "$h3" = "201" ] && ok "H3: bob registers on bell/5 (201)" || bad "H3 registration: $h3 (want 201)"
+ready=""
+for _ in $(seq 1 50); do
+  sc=$(curl -sf -m 10 -H "$BH" "$B/v1/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subbob5:bump'))" 2>/dev/null || echo 0)
+  vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "$BH" "$B/v1/subbob5:bump/code")
+  { [ "$sc" -ge 1 ] && [ "$vc" = "200" ]; } && { ready=1; break; }; sleep 0.2
+done
+[ -n "$ready" ] || bad "H3 setup: bob's subscription/verb did not propagate to B"
+h3n() { curl -sf -m 10 -H "$BH" "$1/v1/subbob5" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
 curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
-  -d '{"v":"1","$policy":{"read":["owner"]}}' "$A/v1/bell/4" -o /dev/null   # E1: revoked -> skipped
-sleep 2
-h3n() { curl -sf -m 10 -H "$BH" "$A/v1/subbob4" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
-[ "$(h3n)" = "0" ] && ok "H3: the revoked write was skipped (count=0)" || bad "H3: the revoked write was delivered ($(h3n); want 0)"
+  -d '{"v":"1","$policy":{"read":["owner"]}}' "$B/v1/bell/5" -o /dev/null   # revoke; this write is event E
+sleep 3
+c=$(h3n "$A")
+[ "$c" = "0" ] && ok "H3: E was skipped and claimed (count=$c)" || bad "H3: E was delivered while revoked (count=$c; want 0)"
 curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
-  -d '{"v":"2","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/4" -o /dev/null   # E2: re-granted -> delivered
-n=0; for _ in $(seq 1 50); do n=$(h3n); [ "$n" -ge 1 ] && break; sleep 0.2; done
-[ "$n" = "1" ] && ok "H3: the re-grant write was delivered once (count=$n)" || bad "H3: re-grant delivery count=$n (want 1)"
-# Restart BOTH nodes over the same database: every node replays the whole event log from 0.
+  -d '{"v":"2","$policy":{"read":["owner","sub:bob"]}}' "$B/v1/bell/5" -o /dev/null   # re-grant; itself an event
+sleep 3
+c0=$(h3n "$A")
+# Restart BOTH nodes over the same database: each listener replays the whole event_log from 0
+# (restarting only A would need a per-node handle this script does not keep; both is stricter).
 start_two RESTACT_SUB_MIN_GAP_MS=1 || exit 2
-sleep 6   # the replay + any (wrong) redelivery of E1
-n=$(h3n)
-[ "$n" = "1" ] && ok "H3: nothing redelivered after the restart replay (count=$n)" \
-  || bad "H3: count=$n after the restart (want 1; 2 = the skipped event was redelivered on replay)"
+sleep 6   # the replay drain, and any (wrong) redelivery of E
+c1=$(h3n "$A")
+[ "$c1" = "$c0" ] && ok "H3: nothing was redelivered after the restart replay (count=$c1)" \
+  || bad "H3: count $c0 -> $c1 after the restart (E was redelivered on replay)"
+curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"v":"3","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/5" -o /dev/null   # positive control
+c2=$c1; for _ in $(seq 1 50); do c2=$(h3n "$A"); [ "$c2" -gt "$c1" ] && break; sleep 0.2; done
+[ "$c2" = "$((c1+1))" ] && ok "H3: the subscription is live after the restart (count=$c2)" \
+  || bad "H3: positive control count=$c2 (want $((c1+1)))"
+# Non-vacuity is proven by ATTACK, not by reading: with the skip's (sub_id, seq) claim removed
+# from the host temporarily, the c1 assertion above MUST fail (c0 -> c0+1). If it does not,
+# lengthen the post-restart sleep until it does, then restore the code.
 
 # ============================================================================
 # Phase I: object collection listing + DELETE + idempotency-claim RELEASE (review E) —

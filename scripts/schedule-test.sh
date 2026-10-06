@@ -269,6 +269,18 @@ code "PUT widget/9 (auto-publish onChange under isolation)" 204 -X PUT -H "$JA" 
 CJ="$CI"
 for _ in $(seq 1 24); do CJ="$(count_or_zero)"; [ "$CJ" -gt "$CI" ] && break; sleep 0.5; done
 [ "$CJ" -gt "$CI" ] && ok "subscription fires under isolation ($CI -> $CJ)" || bad "subscription did not fire under isolation ($CI -> $CJ)"
+# ADR-0110: the read gate runs in the PARENT under process isolation, but this
+# repo requires both backends to execute the skip path. The anonymous owner can
+# still write; revoking with an unmatched reader makes nobody able to read.
+sleep 1.3   # beyond the default 1000ms min gap
+code "isolation: revoke read on widget/9 (this write is the probe event)" 204 -X PUT -H "$JA" \
+  -d '{"x":"2","$policy":{"read":["sub:nobody"]}}' "$B/v1/widget/9"
+sleep 4   # a would-be delivery spawns a worker (~1s+ cold)
+CK="$(count_or_zero)"
+[ "$CK" = "$CJ" ] && ok "isolation: revoked, no delivery (count stable at $CK)" || bad "isolation: a delivery fired after the revocation ($CJ -> $CK)"
+code "isolation: re-grant (policy cleared)" 204 -X PUT -H "$JA" -d '{"x":"3"}' "$B/v1/widget/9"
+CL="$CK"; for _ in $(seq 1 24); do CL="$(count_or_zero)"; [ "$CL" -gt "$CK" ] && break; sleep 0.5; done
+[ "$CL" -gt "$CK" ] && ok "isolation: re-granted, deliveries resume ($CK -> $CL)" || bad "isolation: no delivery after the re-grant ($CK -> $CL)"
 [ -n "$SIDI" ] && code "delete isolation subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$SIDI"
 
 say "Results: $PASS passed, $FAIL failed"

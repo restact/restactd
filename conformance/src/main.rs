@@ -1738,6 +1738,7 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
             "AUTHZ/SUBREG-ATTENUATED",
             "AUTHZ/SUBDELIVER-REVOKE",
             "AUTHZ/SUBDELIVER-DELETE",
+            "AUTHZ/SUBREG-RUNAS",
         ] {
             r.skip(id, D, why);
         }
@@ -1763,6 +1764,26 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         }
         // Control: the owner registers on her own topic.
         status(&subscribe_as(c, ah, "confrg/secret", "confrga:mark", None)?, 201)
+    });
+
+    // Registration: a public `runs_as=owner` relay owned by alice does NOT lend
+    // alice's read to the registrant (the draft's MUST NOT) -> still 404.
+    // Gated on `runs-as-owner`, and meaningful only with the read gate (it is
+    // advertised by every host that advertises verb-subscriptions after PR D).
+    r.run("AUTHZ/SUBREG-RUNAS", D, Level::Optional("runs-as-owner"), |c| {
+        put_obj_as(c, ah, "confrg/ra", r#"{"s":"v","$policy":{"read":["owner"]}}"#)?;
+        let h = [("authorization", ah), ("content-type", "text/javascript")];
+        status(
+            &c.send(
+                "POST",
+                "/v1/modules?verb=confrga:fwd&kind=action&runs_as=owner&lang=text/javascript",
+                &h,
+                Some(SUB_GATE_COUNTER_SRC),
+            )?,
+            201,
+        )?;
+        let resp = subscribe_as(c, bh, "confrg/ra", "confrga:fwd", None)?;
+        status(&resp, 404)
     });
 
     // Registration: readable only through a group matcher -> honest 403.

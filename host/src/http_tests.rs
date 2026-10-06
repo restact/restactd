@@ -13579,7 +13579,12 @@ async fn ordinary_bearer_data_plane_round_trip_is_unaffected() {
 /// per-owner subscription cap and min gap. `None` (a visible skip) when the runner artifact is absent, unless
 /// `RESTACT_REQUIRE_JS=1` (a missing artifact must then be a hard failure,
 /// never a silent green).
-fn rg_state_full(inherit: bool, max_subs: usize, gap_ms: u64) -> Option<Arc<AppState>> {
+fn rg_state_full(
+    inherit: bool,
+    max_subs: usize,
+    gap_ms: u64,
+    max_calls: Option<u64>,
+) -> Option<Arc<AppState>> {
     if !artifact(JS_RUNNER).exists() {
         require_js_or_skip("js-runner unavailable (ADR-0110 read-gate tests)");
         return None;
@@ -13588,6 +13593,9 @@ fn rg_state_full(inherit: bool, max_subs: usize, gap_ms: u64) -> Option<Arc<AppS
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
     if inherit {
         exec.set_policy_inheritance(true);
+    }
+    if max_calls.is_some() {
+        exec.set_quotas(None, max_calls);
     }
     // Production wires ONE bus into both the executor (lifecycle auto-publish)
     // and `AppState`; `mk_state` gives `AppState` a separate one, so a test that
@@ -13624,12 +13632,12 @@ fn rg_state_full(inherit: bool, max_subs: usize, gap_ms: u64) -> Option<Arc<AppS
 
 /// Gap 0 and the default cap: every delivery the gate admits fires.
 fn rg_state(inherit: bool) -> Option<Arc<AppState>> {
-    rg_state_full(inherit, 32, 0)
+    rg_state_full(inherit, 32, 0, None)
 }
 
 /// `js_auth_inherit_state`: `js_auth_state` plus prefix-policy inheritance.
 fn js_auth_inherit_state() -> Option<Arc<AppState>> {
-    rg_state_full(true, 32, 10)
+    rg_state_full(true, 32, 10, None)
 }
 
 const RG_MARK_SRC: &str = r#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
@@ -13883,7 +13891,7 @@ async fn sub_registration_honours_inherited_anchor_and_own_policy_opt_out() {
 /// R7: the gate sits after the target checks and BEFORE the cap.
 #[tokio::test]
 async fn sub_registration_gate_order_target_first_then_topic_then_cap() {
-    let Some(st) = rg_state_full(false, 1, 0) else { return };
+    let Some(st) = rg_state_full(false, 1, 0, None) else { return };
     let (alice, bob, _, _) = rg_tokens();
     rg_put(&st, "alice/secret", &alice, "s", Some(RG_OWNER_ONLY)).await;
     rg_put(&st, "alice/shared", &alice, "s", Some(RG_OWNER_BOB)).await;
@@ -13967,6 +13975,67 @@ async fn pre_gate_subscription_on_unreadable_topic_is_skipped_not_deleted() {
     let (s, after) = get_as(&st, "/v1/subscriptions/sub-pre-1", &bob).await;
     assert_eq!(s, StatusCode::OK, "{after}");
     assert_eq!(keys(&after), keys_before, "a skip leaves no registrant-visible field");
+}
+
+/// D1 (list surface, D3): bob's `GET /v1/subscriptions` has the same top-level
+/// keys and per-item key set before and after a skip, so no skip field leaks
+/// through the list either.
+#[tokio::test]
+async fn skip_leaves_the_subscription_list_shape_unchanged() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/secret", &alice, "s", Some(RG_OWNER_ONLY)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    rg_insert_pre_gate(&st, "sub-pre-9", "bob", "bobw:mark", "alice/secret", None);
+    let shape = |b: &str| -> (Vec<String>, Vec<Vec<String>>) {
+        let v: serde_json::Value = serde_json::from_str(b).unwrap();
+        let top: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        let items = v
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|x| x.as_array())
+            .flatten()
+            .map(|i| i.as_object().unwrap().keys().cloned().collect())
+            .collect();
+        (top, items)
+    };
+    let (s, before) = get_as(&st, "/v1/subscriptions", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{before}");
+    let (top0, items0) = shape(&before);
+    assert!(!items0.is_empty(), "control: the record is listed: {before}");
+    let n = crate::registrations::deliver_event(&st, &rg_event("alice/secret", "onChange", 1)).await;
+    assert_eq!(n, 0, "the read gate skips the delivery");
+    let (s, after) = get_as(&st, "/v1/subscriptions", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{after}");
+    assert_eq!(shape(&after), (top0, items0), "a skip leaves no field in the list");
+}
+
+/// Calls the quota ledger counts before D12's final delivery: the three
+/// `PUT`s (create, revoke, re-grant); an upload is not counted (measured by
+/// probing caps 1..7 against the current host). The cap is exactly this plus the one firing.
+const RG_D12_SETUP_CALLS: u64 = 3;
+
+/// D12: a skipped delivery charges no call quota. Every tenant has a cap of
+/// "setup calls + 1"; three skips must leave that one call for the delivery
+/// after the re-grant.
+#[tokio::test]
+async fn skipped_delivery_charges_no_quota() {
+    let Some(st) = rg_state_full(false, 32, 0, Some(RG_D12_SETUP_CALLS + 1)) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
+    for seq in 1..=3 {
+        crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", seq)).await;
+    }
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "three events while revoked: never invoked");
+    rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
+    let n = crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 4)).await;
+    assert_eq!(n, 1, "the one remaining call is spent on the real delivery");
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "a skip charged the quota if this stays 0");
 }
 
 /// D2: revocation and re-grant take effect at the next event, both directions.
@@ -14167,7 +14236,7 @@ async fn gate_does_not_require_the_runs_as_owner_to_read() {
 /// suppressed by it; a delivery that does fire still starts the gap.
 #[tokio::test]
 async fn skip_does_not_consume_the_min_gap() {
-    let Some(st) = rg_state_full(false, 32, 60_000) else { return };
+    let Some(st) = rg_state_full(false, 32, 60_000, None) else { return };
     let (alice, bob, _, _) = rg_tokens();
     rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
     rg_upload_mark(&st, "bobw:mark", "", &bob).await;
