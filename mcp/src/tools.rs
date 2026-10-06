@@ -3455,7 +3455,7 @@ mod tests {
         assert!(!has(&required, "event"), "event is optional");
         let (props, required) = schema("delete_registration");
         assert!(has(&props, "id") && has(&props, "kind"), "{props:?}");
-        assert_eq!(required, vec!["id".to_string()]);
+        assert_eq!(required, vec!["id".to_string(), "kind".to_string()]);
         let (_, required) = schema("get_operation");
         assert_eq!(required, vec!["id".to_string()]);
     }

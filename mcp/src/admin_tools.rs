@@ -338,10 +338,10 @@ pub(crate) fn tools_for(
                     ("id", string("The registration id.")),
                     (
                         "kind",
-                        json!({"type": "string", "enum": ["schedule", "subscription"], "description": "Which collection the id is in (required; a call without it is refused)."}),
+                        json!({"type": "string", "enum": ["schedule", "subscription"], "description": "Which collection the id is in."}),
                     ),
                 ]),
-                &["id"],
+                &["id", "kind"],
                 multi_host,
                 host_names,
             ));
