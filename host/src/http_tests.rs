@@ -15399,7 +15399,9 @@ async fn events_after_delete_and_on_recreation_follow_the_new_object() {
 }
 
 async fn rg_upload_fwd(st: &Arc<AppState>, carol: &str) {
-    rg_upload_mark(st, "carolr:fwd", "&runs_as=owner", carol).await;
+    // A relay carol publishes for others: under ADR-0108 a verb is born owner-only, so
+    // the relay is opened with `exec=public` (the scenario is about the gate, not exec).
+    rg_upload_mark(st, "carolr:fwd", "&runs_as=owner&exec=public", carol).await;
 }
 
 /// D8: the gate uses the REGISTRANT, never the target's run-as owner (no
