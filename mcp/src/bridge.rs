@@ -3755,6 +3755,8 @@ mod tests {
         let server = single_host_server(host, true, None).with_opt_in(true, false, false);
         let mut args = deploy_args_json(None).unwrap();
         args.insert("runs_as".into(), serde_json::json!("owner"));
+        // Structural D12 (ruling Q1): only an ACTION is granted `llm`.
+        args.insert("kind".into(), serde_json::json!("action"));
         args.insert(
             "source".into(),
             serde_json::json!("function invoke(i){ return llm.complete({}); }"),
@@ -7214,7 +7216,7 @@ mod verb_conditional_tests {
     }
 
     #[tokio::test]
-    async fn deploy_verb_if_none_match_is_create_only_and_sends_the_header() {
+    async fn a_create_under_the_token_always_sends_create_only() {
         let host = host_with(&[TOKEN]).await;
         let srv = server(&host.url);
         let (result, changed) = bounded(srv.call_builtin_tool_impl(
@@ -7319,5 +7321,103 @@ mod verb_conditional_tests {
         assert_eq!(result.is_error, Some(true));
         assert!(!changed);
         assert!(writes(&host).is_empty());
+    }
+
+    // --- B1: get_verb returns the ETags if_match needs ---------------------------------------
+
+    /// A host whose verb facets carry ETags; `props_etag: None` serves GET :props without one.
+    async fn etag_host(
+        features: &'static [&'static str],
+        props_etag: Option<&'static str>,
+    ) -> MockHost {
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("").to_string();
+            let with = |etag: Option<&str>, body: Value| {
+                let mut head = "content-type: application/json\r\n".to_string();
+                if let Some(e) = etag {
+                    head.push_str(&format!("etag: {e}\r\n"));
+                }
+                (200u16, head, body.to_string().into_bytes())
+            };
+            match (req.method.as_str(), path.as_str()) {
+                ("GET", "/.well-known/restact") => json_reply(
+                    200,
+                    &json!({"service": {"features": features}, "verbs": [
+                        {"route": ROUTE, "verb": {"name": "shout", "kind": "function",
+                                                  "sourceMediaType": "text/javascript"}}]}),
+                ),
+                ("GET", "/v1/demo:shout/meta") => with(None, json!({"verb": {"name": "shout"}})),
+                ("GET", "/v1/demo:shout/policy") => with(
+                    Some("\"pol-1\""),
+                    json!({"owner": "o", "execute": ["owner"]}),
+                ),
+                ("GET", "/v1/demo:shout/props") => with(props_etag, json!({"dataProperties": []})),
+                ("GET", "/v1/demo:shout/code") => (
+                    200,
+                    "content-type: text/javascript\r\netag: \"code-1\"\r\n".to_string(),
+                    b"function invoke(i){return 1}".to_vec(),
+                ),
+                _ => (204, String::new(), Vec::new()),
+            }
+        })
+        .await
+    }
+
+    async fn get_verb_result(host: &MockHost) -> CallToolResult {
+        let srv = server(&host.url);
+        bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout"})),
+            None,
+        ))
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_verb_returns_the_facet_etags_under_the_token() {
+        let host = etag_host(&[TOKEN], Some("\"props-1\"")).await;
+        let result = get_verb_result(&host).await;
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let sc = result.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(
+            sc["etags"],
+            json!({"code": "\"code-1\"", "policy": "\"pol-1\"", "props": "\"props-1\""}),
+            "{sc}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_verb_omits_a_facet_whose_get_returned_no_etag() {
+        let host = etag_host(&[TOKEN], None).await;
+        let sc = get_verb_result(&host)
+            .await
+            .structured_content
+            .unwrap_or(Value::Null);
+        assert!(sc["etags"].get("props").is_none(), "{sc}");
+        assert_eq!(sc["etags"]["policy"], json!("\"pol-1\""), "{sc}");
+    }
+
+    /// No token: no `etags` key and no extra request (props is never read).
+    #[tokio::test]
+    async fn get_verb_without_the_token_has_no_etags_and_reads_no_props() {
+        let host = etag_host(&["conditional-requests"], Some("\"props-1\"")).await;
+        let sc = get_verb_result(&host)
+            .await
+            .structured_content
+            .unwrap_or(Value::Null);
+        assert!(sc.get("etags").is_none(), "{sc}");
+        assert!(
+            !host.requests().iter().any(|r| r.path.contains("/props")),
+            "{:?}",
+            host.requests()
+                .iter()
+                .map(|r| r.path.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !host.requests().iter().any(|r| r.path.ends_with("/code")),
+            "source is not read unless asked"
+        );
     }
 }

@@ -154,13 +154,14 @@ fn if_match_property(what: &str) -> Value {
 /// The `if_match` property of a verb-management write, offered ONLY when a host advertises
 /// `verb-conditional-requests` (ADR-0108 D12). `facet` says which validator the write is
 /// compared against (D8/D9), so a model sends the right one.
-pub(crate) fn verb_if_match_property(what: &str, facet: &str) -> Value {
+pub(crate) fn verb_if_match_property(what: &str, facet: &str, key: &str) -> Value {
     json!({
         "type": "string",
         "description": format!(
             "An ETag, sent as If-Match: {what} is refused with 412 and nothing is changed unless \
-             {facet} still has this ETag. Needs the host's `verb-conditional-requests` feature; \
-             a host without it gets a tool error, never a silently unconditional write."
+             {facet} still has this ETag. Pass the matching value from get_verb's `etags` \
+             (`etags.{key}`). Needs the host's `verb-conditional-requests` feature; a host \
+             without it gets a tool error, never a silently unconditional write."
         )
     })
 }
@@ -951,10 +952,7 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: boo
     if verb_conditional {
         properties.insert(
             "if_match".to_string(),
-            verb_if_match_property(
-                "the delete (DELETE :code)",
-                "the verb's code (its quoted source sha256)",
-            ),
+            verb_if_match_property("the delete (DELETE :code)", "the verb's code", "code"),
         );
     }
     if multi_host {
@@ -4145,10 +4143,30 @@ mod tests {
         let p = props_of(&conditional_doc(), "deploy_verb");
         let d = p["if_match"]["description"].as_str().unwrap_or_default();
         assert!(d.contains("PUT"), "{d}");
-        assert!(
-            d.contains(VERB_COND) || d.contains("conditional-requests"),
-            "{d}"
-        );
+        assert!(d.contains(VERB_COND), "names the verb-plane token: {d}");
+        assert!(d.contains("refuses If-Match"), "says POST refuses it: {d}");
+        assert!(!d.contains("ignores"), "no pre-8b wording: {d}");
+    }
+
+    /// B1: the value an agent must send is reachable, and the descriptions say where.
+    #[test]
+    fn every_verb_if_match_description_points_at_get_verb_etags() {
+        let with = conditional_doc();
+        for (tool, facet) in [
+            ("delete_verb", "code"),
+            ("rollback_verb", "code"),
+            ("set_verb_policy", "policy"),
+            ("set_verb_props", "props"),
+        ] {
+            let d = props_of(&with, tool)["if_match"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                d.contains("get_verb") && d.contains(&format!("etags.{facet}")),
+                "{tool}: must say to pass get_verb's etags.{facet}: {d}"
+            );
+        }
     }
 
     /// Multi-host: one host advertising the token is enough to list the parameter; the

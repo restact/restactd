@@ -275,6 +275,7 @@ pub(crate) fn tools_for(
                 verb_conditional,
                 "the rollback (POST :rollback)",
                 "the verb's CURRENT head code (the version the rollback would supersede, not the target's)",
+                "code",
             ),
             &["object", "verb", "sha256"],
             multi_host,
@@ -306,7 +307,8 @@ pub(crate) fn tools_for(
             .with_if_match(
                 verb_conditional,
                 "the policy write (PUT :policy)",
-                "the verb's policy (the ETag GET :policy returns)",
+                "the verb's policy",
+                "policy",
             ),
             &["object", "verb", "policy"],
             multi_host,
@@ -341,7 +343,8 @@ pub(crate) fn tools_for(
             .with_if_match(
                 verb_conditional,
                 "the props write (PUT :props)",
-                "the verb's data-property declarations (the ETag GET :props returns)",
+                "the verb's data-property declarations",
+                "props",
             ),
             &["object", "verb", "dataProperties"],
             multi_host,
@@ -457,15 +460,15 @@ type Props = serde_json::Map<String, Value>;
 /// Adds the verb-plane `if_match` property (ADR-0108 D12) to a tool's properties, only when
 /// some host advertises `verb-conditional-requests`.
 trait WithIfMatch {
-    fn with_if_match(self, enabled: bool, what: &str, facet: &str) -> Props;
+    fn with_if_match(self, enabled: bool, what: &str, facet: &str, key: &str) -> Props;
 }
 
 impl WithIfMatch for Props {
-    fn with_if_match(mut self, enabled: bool, what: &str, facet: &str) -> Props {
+    fn with_if_match(mut self, enabled: bool, what: &str, facet: &str, key: &str) -> Props {
         if enabled {
             self.insert(
                 "if_match".to_string(),
-                crate::tools::verb_if_match_property(what, facet),
+                crate::tools::verb_if_match_property(what, facet, key),
             );
         }
         self

@@ -276,7 +276,7 @@ pub async fn deploy_impl(
     // Whether the request is `POST /v1/modules`, whose 404/405/501 means the host does not
     // offer the reference deployment profile (ADR-0108 D13).
     let mut via_post = true;
-    let (invocation, created, runs_as_owner) = if !route_exists || create_only {
+    let (invocation, created, runs_as_owner, llm_granted) = if !route_exists || create_only {
         // A create. Under create-only an existing route still goes here, never to a bare
         // `PUT :code` (which would replace it): the host's 412 is the authority, and it also
         // covers a route this caller cannot see.
@@ -292,7 +292,10 @@ pub async fn deploy_impl(
             host.post_module_params(&params, &args.language_or_default(), &args.source)
                 .await
         };
-        (invocation, true, owner)
+        // A new verb is granted `llm` unless it withholds it; the host never grants a function
+        // `llm` (ruling Q1: the D12 criterion is structural, not a source scan).
+        let llm = kind == "action" && args.llm.as_deref() != Some("deny");
+        (invocation, true, owner, llm)
     } else if options_redeploy {
         if !born_private {
             // `POST /v1/modules` on an existing route replaces the verb and, on a host
@@ -318,7 +321,8 @@ pub async fn deploy_impl(
         let invocation = host
             .post_module_params(&params, &language, &args.source)
             .await;
-        (invocation, false, owner)
+        let llm = kind == "action" && !params.iter().any(|(k, v)| k == "llm" && v == "deny");
+        (invocation, false, owner, llm)
     } else {
         via_post = false;
         // A plain code redeploy keeps the verb's own media type unless the caller named one.
@@ -329,7 +333,17 @@ pub async fn deploy_impl(
                 .unwrap_or_else(default_language)
         });
         let invocation = host.put_code(&route, &language, &args.source).await;
-        (invocation, false, owner)
+        // Source-only: the verb keeps its grants, so read `llm` off its own descriptor (an
+        // unreadable capability list is treated as granted: over-warning beats a silent miss).
+        let llm = existing.is_none_or(|e| {
+            e.verb
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.get("interfaces"))
+                .and_then(Value::as_array)
+                .is_none_or(|i| i.iter().any(|v| v.as_str() == Some("rest-act:plugin/llm")))
+        });
+        (invocation, false, owner, llm)
     };
     let invocation = match invocation {
         Ok(invocation) => invocation,
@@ -339,7 +353,7 @@ pub async fn deploy_impl(
     match invocation {
         Invocation::Ok { body, .. } => {
             let mut warnings = Vec::new();
-            if runs_as_owner && uses_llm_global(&args.source) {
+            if runs_as_owner && llm_granted {
                 warnings.push(D12_WARNING.to_string());
             }
             let result = deploy_success_result(&route, &tool_name, body, created, &warnings);
@@ -407,24 +421,14 @@ pub(crate) fn canonical_route(route: &str) -> String {
     format!("{}:{verb}", segments.join("/"))
 }
 
-/// D12 (upstream ADR-0095 B4), echoed to the model when an owner-run verb uses `llm`.
-const D12_WARNING: &str = "Warning: this verb runs as its owner and its source uses the `llm` \
-    global. An elevated verb that uses llm makes its execute policy the spend policy of every \
-    connector it names (upstream ADR-0095 B4), so keep its execute list narrower than the \
-    connector's read grant and never let an agent subject execute it.";
-
-/// Whether `source` references the `llm` global: the identifier `llm` with no identifier
-/// character on either side. Textual on purpose (strings and comments over-warn);
-/// obfuscated access (`globalThis["l"+"lm"]`) is a documented residual.
-fn uses_llm_global(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-    bytes.windows(3).enumerate().any(|(i, w)| {
-        w == b"llm"
-            && (i == 0 || !ident(bytes[i - 1]))
-            && bytes.get(i + 3).is_none_or(|b| !ident(*b))
-    })
-}
+/// D12 (upstream ADR-0095 B4), echoed to the model when a verb runs as its owner AND is
+/// granted `llm` (structural, from the deploy's own declarations or the verb's descriptor,
+/// never from scanning its source; ruling Q1).
+const D12_WARNING: &str = "Warning: this verb runs as its owner and is granted the `llm` \
+    capability. An elevated verb that can use llm makes its execute policy the spend policy of \
+    every connector it names (upstream ADR-0095 B4), so keep its execute list narrower than the \
+    connector's read grant and never let an agent subject execute it. Pass llm: \"deny\" if it \
+    does not need an AI connector.";
 
 /// Whether the caller named any declaration: such a redeploy must go through
 /// `POST /v1/modules` (a bare `PUT :code` carries none of them). `calls` and `produces`
@@ -2052,63 +2056,67 @@ mod m9_deploy_tests {
         );
     }
 
+    /// Ruling Q1: the criterion is structural (the verb runs as its owner AND is granted
+    /// `llm`), not a scan of the source. A new owner ACTION is granted `llm` unless it
+    /// withholds it, so it warns even when its source never mentions `llm`.
     #[tokio::test]
-    async fn d12_warns_when_a_new_owner_verb_uses_llm() {
-        let host = host_for(World::absent()).await;
-        let (result, changed) =
-            deploy(&host, json!({"runs_as": "owner", "source": LLM_SOURCE})).await;
-        assert!(changed, "the warning never blocks the deploy");
-        assert_eq!(module_posts(&host).len(), 1);
-        assert_d12_warning(&result);
+    async fn d12_warns_when_a_new_owner_action_is_granted_llm_whatever_its_source_says() {
+        for source in [LLM_SOURCE, "function invoke(i){ return 1; }"] {
+            let host = host_for(World::absent()).await;
+            let (result, changed) = deploy(
+                &host,
+                json!({"kind": "action", "runs_as": "owner", "source": source}),
+            )
+            .await;
+            assert!(changed, "the warning never blocks the deploy");
+            assert_eq!(module_posts(&host).len(), 1);
+            assert_d12_warning(&result);
+        }
     }
 
     #[tokio::test]
-    async fn d12_is_silent_for_runs_as_without_llm() {
+    async fn d12_is_silent_when_the_owner_verb_withholds_llm() {
         let host = host_for(World::absent()).await;
         let (result, _) = deploy(
             &host,
-            json!({"runs_as": "owner", "source": "function invoke(i){ return 1; }"}),
+            json!({"kind": "action", "runs_as": "owner", "llm": "deny", "source": LLM_SOURCE}),
         )
         .await;
+        assert_no_warning(&result);
+    }
+
+    /// The host never grants a function `llm`, so a source that mentions it is not a spend risk.
+    #[tokio::test]
+    async fn d12_is_silent_for_an_owner_function_even_if_its_source_mentions_llm() {
+        let host = host_for(World::absent()).await;
+        let (result, _) = deploy(&host, json!({"runs_as": "owner", "source": LLM_SOURCE})).await;
         assert_no_warning(&result);
     }
 
     #[tokio::test]
     async fn d12_is_silent_for_llm_without_runs_as() {
         let host = host_for(World::absent()).await;
-        let (result, _) = deploy(&host, json!({"source": LLM_SOURCE})).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "source": LLM_SOURCE})).await;
         assert_no_warning(&result);
     }
 
+    /// A source-only redeploy of an owner verb: granted `llm` comes from its descriptor's
+    /// interfaces, so a source that never mentions `llm` still warns, and a verb without the
+    /// grant stays silent even if the new source mentions it.
     #[tokio::test]
-    async fn d12_matches_the_llm_global_not_a_substring_of_another_word() {
-        for source in [
-            "function invoke(i){ return 'hellmouth' + allmighty(); }",
-            "function invoke(i){ var llmx = 1; return llmx; }",
-        ] {
-            let host = host_for(World::absent()).await;
-            let (result, _) = deploy(&host, json!({"runs_as": "owner", "source": source})).await;
-            assert_no_warning(&result);
-        }
-        for source in [
-            "function invoke(i){ const l = llm; return l.complete({}); }",
-            "function invoke(i){ return globalThis.llm.complete({}); }",
-        ] {
-            let host = host_for(World::absent()).await;
-            let (result, _) = deploy(&host, json!({"runs_as": "owner", "source": source})).await;
-            assert_d12_warning(&result);
-        }
-    }
-
-    /// The verb is ALREADY owner-run: a source-only redeploy (a bare PUT, no options) that
-    /// adds `llm` is the exact path a bridge that only looked at the arguments would miss.
-    /// The runs-as is known from discovery's descriptor.
-    #[tokio::test]
-    async fn d12_warns_on_a_source_only_redeploy_of_an_existing_owner_verb() {
+    async fn d12_on_a_source_only_redeploy_follows_the_descriptors_llm_grant() {
         let host = host_for(World::with(full_descriptor())).await;
-        let (result, _) = deploy(&host, json!({"source": LLM_SOURCE})).await;
+        let (result, _) = deploy(&host, json!({"source": "function invoke(i){ return 1; }"})).await;
         assert!(module_posts(&host).is_empty(), "still a bare PUT");
         assert_d12_warning(&result);
+
+        let mut no_llm = full_descriptor();
+        if let Some(i) = no_llm["capabilities"]["interfaces"].as_array_mut() {
+            i.retain(|v| v.as_str() != Some("rest-act:plugin/llm"));
+        }
+        let host = host_for(World::with(no_llm)).await;
+        let (result, _) = deploy(&host, json!({"source": LLM_SOURCE})).await;
+        assert_no_warning(&result);
     }
 
     #[tokio::test]
@@ -2116,6 +2124,26 @@ mod m9_deploy_tests {
         let host = host_for(World::with(plain_descriptor())).await;
         let (result, _) = deploy(&host, json!({"source": LLM_SOURCE})).await;
         assert_no_warning(&result);
+    }
+
+    /// An options redeploy re-declares the verb: an owner verb that was an action with `llm`
+    /// withheld (absent from its interfaces) carries the withhold, so it stays silent; a
+    /// function turned into an action is newly granted `llm` and warns.
+    #[tokio::test]
+    async fn d12_on_an_options_redeploy_follows_the_resulting_grant() {
+        let mut action = full_descriptor();
+        action["kind"] = json!("action");
+        if let Some(i) = action["capabilities"]["interfaces"].as_array_mut() {
+            i.retain(|v| v.as_str() != Some("rest-act:plugin/llm"));
+        }
+        let host = host_for(World::with(action).born_private()).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "wall_ms": 1500})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert_no_warning(&result);
+
+        let host = host_for(World::with(full_descriptor()).born_private()).await;
+        let (result, _) = deploy(&host, json!({"kind": "action", "wall_ms": 1500})).await;
+        assert_d12_warning(&result);
     }
 
     // --- ADR-0108 (Task 8b): options redeploy on a born-private host --------------------------
@@ -2301,6 +2329,19 @@ mod m9_deploy_tests {
         let (result, changed) = deploy(&host, json!({"exec": "public"})).await;
         assert_eq!(result.is_error, Some(true));
         assert!(!changed);
+        // The request WAS sent (one POST carrying exec=public) and the host's own words come
+        // back: a bridge-side refusal that sent nothing would not satisfy this.
+        let posts = module_posts(&host);
+        assert_eq!(posts.len(), 1, "exactly one POST /v1/modules");
+        assert_eq!(
+            query(&posts[0]).get("exec").map(String::as_str),
+            Some("public")
+        );
+        assert!(
+            all_text(&result).contains("exec is owner-only"),
+            "{}",
+            all_text(&result)
+        );
     }
 
     /// The refusal of PR A stays for a host that does not advertise the born-private token:

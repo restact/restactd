@@ -1390,7 +1390,7 @@ redeploy; a conditional replacement is a source-only redeploy. `deploy_verb` als
 (create-only, `verb-conditional-requests`): it always goes through `POST /v1/modules`, even for a route
 discovery lists, so the host's 412 is the authority; combining it with `if_match` is refused. The schema
 lists a parameter only when some host advertises its token, and the call is checked against the chosen host.
-The option is never accepted and then sent unenforced (`SPEC-GAPS.md` (k), shipped). `idempotency_key`
+The value to send is `get_verb`'s `etags.code`/`etags.policy`/`etags.props` (only returned when the token is advertised; a facet whose read carried no ETag is absent). The option is never accepted and then sent unenforced (`SPEC-GAPS.md` (k), shipped). `idempotency_key`
 (sent as `Idempotency-Key`) on `invoke_verb`, for an action only; `filter`/`read_mask` on
 `list_objects`. Each is checked against a FRESH discovery fetch, made only when the option is given:
 `filter`/`read_mask` need `object-query`. An option whose
@@ -1456,7 +1456,7 @@ it exposed when the restore failed.
 *With the token* ADR-0108 D2/D3 remove the problem rather than manage it: an owner replacement keeps the policy,
 and `exec` replaces `execute` alone. The bridge therefore sends ONE `POST /v1/modules` after reading the
 descriptor (`GET :meta`; unreadable is a refusal, never a lossy replace), and reads, writes and restores no
-policy, so there is no window and no restore to fail. Every other declaration is re-declared from the upload
+policy, so there is no policy window and no restore to fail. The redeploy does replace the source unconditionally, though: `if_match` is refused on it, so a code publish or declaration change landing between the descriptor read and the POST is overwritten (a conditional replacement is a source-only redeploy with `if_match`). Every other declaration is re-declared from the upload
 (D3), so the bridge rebuilds them from the descriptor and overrides only what the caller named: calls (an
 explicit empty list clears them), produces, description, runs_as, invoker (`false` drops it) and the three
 limits. A withhold is carried only when the descriptor shows one the owner could have set: a grant the verb
@@ -1480,12 +1480,17 @@ POST are atomic (a verb another caller made in between is a 412, not a replaceme
 answered 404/405/501 is reported as a refusal that says the host does not offer the reference deployment
 profile (`verb-reference-deployment`, ADR-0108 D13) and not to retry.
 
-**D12 echo.** When the resulting verb runs as its owner and its source references the `llm`
-global, the result carries `warnings: ["..."]` (also a model-visible text block): an elevated verb
-that uses `llm` makes its `execute` policy the spend policy of every connector it names (upstream
-ADR-0095 B4). Non-blocking. The runs-as comes from the argument (create) or discovery's `runsAs`
-(source-only redeploy). Detection is textual (identifier `llm`, no identifier character either
-side), so a string or comment over-warns; obfuscated access is a documented residual.
+**D12 echo.** When the resulting verb runs as its owner AND is granted `llm`, the result carries
+`warnings: ["..."]` (also a model-visible text block): an elevated verb that can use `llm` makes its
+`execute` policy the spend policy of every connector it names (upstream ADR-0095 B4). Non-blocking. The
+criterion is structural (ruling Q1; PR A scanned the source for the identifier `llm`, which missed an
+owner action that never names it and over-warned on strings): a create or options redeploy is granted
+`llm` when it is an action and does not withhold it (an options redeploy counts a carried `llm=deny`); a
+source-only redeploy reads the grant off the verb's descriptor interfaces, and an unreadable capability
+list counts as granted (over-warning beats a silent miss). The runs-as comes from the argument (create)
+or discovery's `runsAs` (source-only redeploy). The ruling's further clause, that an elevated create
+should withhold `llm` unless the author says it calls an AI connector, is NOT implemented here: it
+changes what a create grants rather than what the echo says, and goes to the orchestrator.
 
 **Route aliases.** The host keys verbs by a normalized route (empty object segments dropped, every
 `{...}` segment one wildcard, discovery printing it `{id}`), so `demo/`, `/demo` and

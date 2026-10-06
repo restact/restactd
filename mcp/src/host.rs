@@ -137,15 +137,23 @@ pub enum Invocation {
         // which need to know whether the object read genuinely produced JSON before
         // deciding the MCP resource content's `mime_type`.
         is_json: bool,
+        /// The response's `ETag` header, verbatim (quotes included), when the host sent one.
+        /// `get_verb` returns it so an agent can pass it back as `if_match` (ADR-0108 D8).
+        etag: Option<String>,
     },
     Problem(Problem),
 }
 
 /// The outcome of a bounded source read (`HostClient::verb_get_code`).
 pub enum CodeReply {
-    Text(String),
+    Text {
+        text: String,
+        etag: Option<String>,
+    },
     /// More than the caller's byte bound.
-    TooLarge,
+    TooLarge {
+        etag: Option<String>,
+    },
     /// The reply was not valid UTF-8 (a compiled component, say): not text to return.
     NotText,
     Problem(Problem),
@@ -470,11 +478,16 @@ impl HostClient {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let mut bytes: Vec<u8> = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|err| self.classify(err))? {
             bytes.extend_from_slice(&chunk);
             if status.is_success() && bytes.len() > max_bytes {
-                return Ok(CodeReply::TooLarge);
+                return Ok(CodeReply::TooLarge { etag });
             }
         }
         if !status.is_success() {
@@ -485,7 +498,7 @@ impl HostClient {
             )));
         }
         Ok(match String::from_utf8(bytes) {
-            Ok(text) => CodeReply::Text(text),
+            Ok(text) => CodeReply::Text { text, etag },
             Err(_) => CodeReply::NotText,
         })
     }
@@ -562,6 +575,11 @@ impl HostClient {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let bytes = response.bytes().await.map_err(|err| self.classify(err))?;
 
         if status.is_success() {
@@ -578,6 +596,7 @@ impl HostClient {
                 status: status.as_u16(),
                 body,
                 is_json,
+                etag,
             })
         } else {
             Ok(Invocation::Problem(Problem::from_http(
@@ -1282,6 +1301,7 @@ mod tests {
                 status,
                 body,
                 is_json,
+                ..
             } => {
                 assert_eq!(status, 200);
                 assert_eq!(body["$raw"], "plain text, not json");

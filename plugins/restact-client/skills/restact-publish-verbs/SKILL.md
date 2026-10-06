@@ -20,7 +20,8 @@ description: Publish, update, and manage verbs on a REST/ACT (restact) server. U
 > `VERBSMITH_ALLOW_VERB_ADMIN`. On a host advertising
 > `verb-conditional-requests`, `delete_verb`, `rollback_verb`, `set_verb_policy`
 > and `set_verb_props` take `if_match`, and `deploy_verb` takes
-> `if_none_match: "*"` (create-only). A route with `%`, `\`, `?`, `#` or a `.`/`..`
+> `if_none_match: "*"` (create-only). `get_verb` then also returns
+> `etags` (`code`, `policy`, `props`): pass the matching one as `if_match`. A route with `%`, `\`, `?`, `#` or a `.`/`..`
 > segment is refused, never encoded. The HTTP workflow below is the
 > fallback for Codex/Cursor and other MCP-less environments.
 

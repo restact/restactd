@@ -304,6 +304,5 @@ so the bridge sends one request and reads or restores no policy); without the to
 `If-None-Match: *` on every create, so a verb another caller made after the discovery check is never replaced (the host
 answers 412). Without the token the race remains, and the bridge does not claim otherwise.
 
-**Still open (not a host gap):** the bridge returns no ETag for an agent to put in `if_match`. A verb's code ETag is
-the quoted sha256 of its source, which `verb_history` shows as `sourceSha256`; the policy and props ETags (a sha256
-over the exact JSON `GET` serves) are not surfaced by `get_verb`.
+**The values to send:** `get_verb` returns `etags: {code, policy, props}` (only when the host advertises the
+token; a facet whose read carried no ETag is omitted), and every `if_match` description points at it.
