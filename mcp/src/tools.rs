@@ -4012,19 +4012,105 @@ mod tests {
         assert_eq!(props["raw"]["type"], "boolean");
     }
 
-    /// No admin tool offers `if_match`: the host ignores it on every one of these routes.
+    /// The read tools never offer `if_match`: the host ignores it on them.
     #[test]
-    fn no_verb_admin_tool_offers_if_match() {
+    fn no_verb_read_tool_offers_if_match() {
+        for tool in ["get_verb", "verb_history", "get_policy"] {
+            let (keys, _, _) = schema_of(tool);
+            assert!(!keys.iter().any(|k| k == "if_match"), "{tool}");
+        }
+    }
+
+    // --- ADR-0108 (Task 8b): conditional verb management, offered only under the token -------
+
+    const VERB_COND: &str = "verb-conditional-requests";
+
+    fn conditional_doc() -> DiscoveryDoc {
+        doc_with_features(&[
+            "data-plane",
+            "code-management",
+            "conditional-requests",
+            VERB_COND,
+            "object-query",
+        ])
+    }
+
+    fn props_of(doc: &DiscoveryDoc, tool: &str) -> serde_json::Map<String, Value> {
+        let catalog = build_catalog_with_gates(&[hd(0, "default", doc)], false, &all_open());
+        find_tool(&catalog, tool)
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_four_management_writes_offer_if_match_only_when_the_token_is_advertised() {
+        let with = conditional_doc();
+        let without = rich_doc();
         for tool in [
-            "get_verb",
-            "verb_history",
-            "get_policy",
+            "delete_verb",
             "rollback_verb",
             "set_verb_policy",
             "set_verb_props",
         ] {
-            let (keys, _, _) = schema_of(tool);
-            assert!(!keys.iter().any(|k| k == "if_match"), "{tool}");
+            let p = props_of(&with, tool);
+            let d = p
+                .get("if_match")
+                .and_then(|v| v["description"].as_str())
+                .unwrap_or_else(|| panic!("{tool}: if_match must be offered under the token"));
+            assert!(d.contains(VERB_COND), "{tool}: names its token: {d}");
+            assert!(
+                !props_of(&without, tool).contains_key("if_match"),
+                "{tool}: absent without the token"
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_if_match_is_described_against_the_current_head() {
+        let p = props_of(&conditional_doc(), "rollback_verb");
+        let d = p["if_match"]["description"].as_str().unwrap_or_default().to_lowercase();
+        assert!(d.contains("head") || d.contains("current"), "{d}");
+    }
+
+    #[test]
+    fn deploy_verb_offers_if_none_match_create_only_only_under_the_token() {
+        let p = props_of(&conditional_doc(), "deploy_verb");
+        let prop = p.get("if_none_match").expect("offered under the token");
+        assert_eq!(prop["enum"], serde_json::json!(["*"]));
+        let d = prop["description"].as_str().unwrap_or_default();
+        assert!(d.contains(VERB_COND) && d.to_lowercase().contains("create"), "{d}");
+        assert!(!props_of(&rich_doc(), "deploy_verb").contains_key("if_none_match"));
+    }
+
+    #[test]
+    fn the_deploy_if_match_description_no_longer_says_a_redeploy_with_options_is_refused_forever() {
+        let p = props_of(&conditional_doc(), "deploy_verb");
+        let d = p["if_match"]["description"].as_str().unwrap_or_default();
+        assert!(d.contains("PUT"), "{d}");
+        assert!(d.contains(VERB_COND) || d.contains("conditional-requests"), "{d}");
+    }
+
+    /// Multi-host: one host advertising the token is enough to list the parameter; the
+    /// per-call check against the CHOSEN host is the bridge's.
+    #[test]
+    fn if_match_on_management_writes_is_listed_when_any_host_advertises_the_token() {
+        let a = rich_doc();
+        let b = conditional_doc();
+        let catalog = build_catalog_with_gates(
+            &[hd(0, "a", &a), hd(1, "b", &b)],
+            true,
+            &all_open(),
+        );
+        for tool in ["delete_verb", "rollback_verb", "set_verb_policy", "set_verb_props"] {
+            let has = find_tool(&catalog, tool)
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.contains_key("if_match"));
+            assert!(has, "{tool}");
         }
     }
 }

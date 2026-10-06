@@ -248,6 +248,7 @@ impl VerbsmithServer {
         };
         Ok(RequestOptions {
             if_match: read("if_match")?,
+            if_none_match: None,
             idempotency_key: read("idempotency_key")?,
         })
     }
@@ -3351,38 +3352,11 @@ mod tests {
     const DISCOVERY_WITH_ROUTE: &[u8] = br#"{"service":{"features":["conditional-requests"]},"verbs":[{"route":"demo:shout","verb":{"name":"shout","kind":"function"}}]}"#;
     const JSON_CT: &str = "content-type: application/json\r\n";
 
-    /// The host ignores If-Match on `DELETE :code`, so the bridge must refuse the option
-    /// there and never send the request (an unreachable host proves nothing was sent).
-    #[tokio::test]
-    async fn delete_verb_with_if_match_is_refused_and_never_sent() {
-        let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
-        let server = single_host_server(host, true, None);
-        let (result, changed) = server
-            .call_builtin_tool_impl(
-                tools::DELETE_VERB_TOOL_NAME,
-                obj(serde_json::json!({"object": "demo", "verb": "x", "if_match": "\"e\""})),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.is_error, Some(true));
-        assert!(!changed);
-        assert!(
-            error_text(&result).contains("does not enforce"),
-            "{}",
-            error_text(&result)
-        );
-    }
-
     #[tokio::test]
     async fn if_match_is_refused_on_every_tool_whose_route_the_host_does_not_enforce() {
         let host = HostClient::new("http://127.0.0.1:1", None).unwrap();
         let server = single_host_server(host, true, None).with_opt_in(true, true, true);
-        for name in [
-            admin_tools::ROLLBACK_VERB,
-            admin_tools::SET_VERB_POLICY,
-            admin_tools::SET_VERB_PROPS,
-        ] {
+        for name in [admin_tools::GET_VERB, admin_tools::VERB_HISTORY] {
             let result = server
                 .call_admin_tool_impl(name, obj(serde_json::json!({"if_match": "\"e\""})), None)
                 .await
@@ -5133,19 +5107,13 @@ mod m9_verb_admin_tests {
     }
 
     // =====================================================================================
-    // if_match: the host ignores it on these routes until PR B, so it is refused at call time
+    // if_match: the host ignores it on the read routes, so it is refused at call time (the
+    // management writes honour it under `verb-conditional-requests`, ADR-0108)
     // =====================================================================================
 
     #[tokio::test]
     async fn if_match_is_refused_at_call_time_on_every_route_the_host_does_not_enforce() {
-        for tool in [
-            admin_tools::SET_VERB_POLICY,
-            admin_tools::SET_VERB_PROPS,
-            admin_tools::ROLLBACK_VERB,
-            admin_tools::GET_VERB,
-            admin_tools::VERB_HISTORY,
-            tools::DELETE_VERB_TOOL_NAME,
-        ] {
+        for tool in [admin_tools::GET_VERB, admin_tools::VERB_HISTORY] {
             let (host, world) = admin_host(AdminWorld::new()).await;
             let srv = server(&host.url, true, true);
             let mut a = valid_args(tool).unwrap_or_default();
@@ -7020,5 +6988,317 @@ mod m9_registration_tests {
         .await;
         assert!(refused(&r), "{r:?}");
         assert!(data_requests(&none).is_empty());
+    }
+}
+
+// ADR-0108 D8-D12 (Task 8b): `if_match` on the verb-management writes and `if_none_match`
+// (create-only) on `deploy_verb`, each gated on the `verb-conditional-requests` token. Written
+// BEFORE the implementation.
+#[cfg(test)]
+mod verb_conditional_tests {
+    use super::*;
+    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
+    use rmcp::model::ErrorCode;
+    use serde_json::{json, Value};
+
+    const ROUTE: &str = "demo:shout";
+    const TOKEN: &str = "verb-conditional-requests";
+
+    /// A host with one verb. `If-Match: "stale"` answers 412 on every management write;
+    /// `If-None-Match: *` on `POST /v1/modules` answers 412 (the route exists).
+    async fn host_with(features: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("").to_string();
+            if req.method == "GET" && path == "/.well-known/restact" {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": features}, "verbs": [
+                        {"route": ROUTE, "verb": {"name": "shout", "kind": "function",
+                                                  "sourceMediaType": "text/javascript"}}]}),
+                );
+            }
+            if req.header("if-match") == Some("\"stale\"") {
+                return problem_reply(412, "precondition failed");
+            }
+            if req.method == "POST" && path == "/v1/modules" {
+                if req.header("if-none-match") == Some("*") && path_exists(&req.path) {
+                    return problem_reply(412, "exists");
+                }
+                return json_reply(201, &json!({}));
+            }
+            (204, String::new(), Vec::new())
+        })
+        .await
+    }
+
+    fn path_exists(path: &str) -> bool {
+        path.contains("verb=demo%3Ashout") || path.contains("verb=demo:shout")
+    }
+
+    fn server(url: &str) -> VerbsmithServer {
+        let host = HostClient::new(url, None).unwrap();
+        VerbsmithServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_opt_in(true, false, false)
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// (tool name, arguments without if_match, the write it makes).
+    fn cases() -> Vec<(&'static str, Value, &'static str, &'static str)> {
+        vec![
+            (
+                tools::DELETE_VERB_TOOL_NAME,
+                json!({"object": "demo", "verb": "shout"}),
+                "DELETE",
+                "/v1/demo:shout/code",
+            ),
+            (
+                admin_tools::ROLLBACK_VERB,
+                json!({"object": "demo", "verb": "shout", "sha256": "sha-v1"}),
+                "POST",
+                "/v1/demo:shout/rollback",
+            ),
+            (
+                admin_tools::SET_VERB_POLICY,
+                json!({"object": "demo", "verb": "shout", "policy": {"execute": ["owner"]}}),
+                "PUT",
+                "/v1/demo:shout/policy",
+            ),
+            (
+                admin_tools::SET_VERB_PROPS,
+                json!({"object": "demo", "verb": "shout", "dataProperties": []}),
+                "PUT",
+                "/v1/demo:shout/props",
+            ),
+        ]
+    }
+
+    async fn call(srv: &VerbsmithServer, name: &str, a: Value) -> CallToolResult {
+        if name == tools::DELETE_VERB_TOOL_NAME {
+            bounded(srv.call_builtin_tool_impl(name, args(a), None))
+                .await
+                .map(|(r, _)| r)
+                .unwrap()
+        } else {
+            bounded(srv.call_admin_tool_impl(name, args(a), None))
+                .await
+                .unwrap()
+        }
+    }
+
+    fn unescape(path: &str) -> String {
+        path.replace("%3A", ":").replace("%3a", ":")
+    }
+
+    fn writes(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+        host.requests()
+            .into_iter()
+            .filter(|r| r.method != "GET")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn if_match_is_sent_as_if_match_on_every_verb_management_write() {
+        for (name, base, method, path) in cases() {
+            let host = host_with(&["conditional-requests", TOKEN]).await;
+            let srv = server(&host.url);
+            let mut a = base.clone();
+            a["if_match"] = json!("\"e1\"");
+            let result = call(&srv, name, a).await;
+            assert_ne!(result.is_error, Some(true), "{name}: {}", text(&result));
+            let w = writes(&host);
+            assert_eq!(w.len(), 1, "{name}: exactly one write, got {w:?}");
+            assert_eq!(w[0].method, method, "{name}");
+            assert_eq!(unescape(&w[0].path), path, "{name}");
+            assert_eq!(w[0].header("if-match"), Some("\"e1\""), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_if_match_surfaces_the_hosts_412_as_a_tool_error() {
+        for (name, base, _, _) in cases() {
+            let host = host_with(&[TOKEN]).await;
+            let srv = server(&host.url);
+            let mut a = base.clone();
+            a["if_match"] = json!("\"stale\"");
+            let result = call(&srv, name, a).await;
+            assert_eq!(result.is_error, Some(true), "{name}");
+            let sc = result.structured_content.clone().unwrap_or(Value::Null);
+            assert_eq!(sc["status"], json!(412), "{name}: {sc}");
+        }
+    }
+
+    /// Without the token the host ignores If-Match on these routes (ADR-0108 D12): the
+    /// bridge refuses, names the token, and sends no write.
+    #[tokio::test]
+    async fn if_match_without_the_token_is_refused_naming_it_and_nothing_is_written() {
+        for (name, base, _, _) in cases() {
+            // `conditional-requests` (the data plane's token) must NOT satisfy this.
+            let host = host_with(&["conditional-requests"]).await;
+            let srv = server(&host.url);
+            let mut a = base.clone();
+            a["if_match"] = json!("\"e1\"");
+            let result = call(&srv, name, a).await;
+            assert_eq!(result.is_error, Some(true), "{name}");
+            assert!(text(&result).contains(TOKEN), "{name}: {}", text(&result));
+            assert!(writes(&host).is_empty(), "{name}: {:?}", writes(&host));
+        }
+    }
+
+    /// Without an `if_match`, no header and no extra discovery cost beyond today's.
+    #[tokio::test]
+    async fn no_if_match_means_no_header() {
+        for (name, base, _, _) in cases() {
+            let host = host_with(&[TOKEN]).await;
+            let srv = server(&host.url);
+            let result = call(&srv, name, base.clone()).await;
+            assert_ne!(result.is_error, Some(true), "{name}: {}", text(&result));
+            let w = writes(&host);
+            assert_eq!(w.len(), 1, "{name}");
+            assert_eq!(w[0].header("if-match"), None, "{name}");
+        }
+    }
+
+    fn deploy_args(extra: Value) -> Option<rmcp::model::JsonObject> {
+        let mut a = json!({"object": "demo", "verb": "fresh", "kind": "function",
+                           "source": "return 1;"});
+        if let (Some(b), Some(e)) = (a.as_object_mut(), extra.as_object()) {
+            b.extend(e.clone());
+        }
+        args(a)
+    }
+
+    #[tokio::test]
+    async fn deploy_verb_if_none_match_is_create_only_and_sends_the_header() {
+        let host = host_with(&[TOKEN]).await;
+        let srv = server(&host.url);
+        let (result, changed) = bounded(srv.call_builtin_tool_impl(
+            tools::DEPLOY_VERB_TOOL_NAME,
+            deploy_args(json!({"if_none_match": "*"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        assert!(changed);
+        let w = writes(&host);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].method, "POST");
+        assert_eq!(w[0].header("if-none-match"), Some("*"));
+    }
+
+    #[tokio::test]
+    async fn deploy_verb_if_none_match_on_an_existing_route_is_the_hosts_412() {
+        let host = host_with(&[TOKEN]).await;
+        let srv = server(&host.url);
+        let mut a = deploy_args(json!({"if_none_match": "*"})).unwrap();
+        a.insert("verb".to_string(), json!("shout"));
+        let (result, changed) = bounded(srv.call_builtin_tool_impl(
+            tools::DEPLOY_VERB_TOOL_NAME,
+            Some(a),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        let sc = result.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(sc["status"], json!(412), "{sc}");
+        assert!(
+            writes(&host).iter().all(|r| r.method == "POST"),
+            "never a PUT :code"
+        );
+    }
+
+    #[tokio::test]
+    async fn deploy_verb_if_none_match_without_the_token_is_refused_and_nothing_is_written() {
+        let host = host_with(&["conditional-requests"]).await;
+        let srv = server(&host.url);
+        let (result, changed) = bounded(srv.call_builtin_tool_impl(
+            tools::DEPLOY_VERB_TOOL_NAME,
+            deploy_args(json!({"if_none_match": "*"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert!(text(&result).contains(TOKEN), "{}", text(&result));
+        assert!(writes(&host).is_empty());
+    }
+
+    /// `*` is the only value ADR-0108 D10 accepts; anything else is `invalid_params`, never
+    /// forwarded for the host to answer 400.
+    #[tokio::test]
+    async fn deploy_verb_if_none_match_other_than_star_is_invalid_params() {
+        let host = host_with(&[TOKEN]).await;
+        let srv = server(&host.url);
+        for bad in [json!("\"e1\""), json!(""), json!(true)] {
+            let err = bounded(srv.call_builtin_tool_impl(
+                tools::DEPLOY_VERB_TOOL_NAME,
+                deploy_args(json!({"if_none_match": bad})),
+                None,
+            ))
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS, "{bad}");
+        }
+        assert!(writes(&host).is_empty());
+    }
+
+    /// `if_none_match` means create-only on `deploy_verb` and nothing elsewhere.
+    #[tokio::test]
+    async fn if_none_match_is_refused_on_every_other_tool() {
+        let host = host_with(&[TOKEN]).await;
+        let srv = server(&host.url);
+        for (name, base, _, _) in cases() {
+            let mut a = base.clone();
+            a["if_none_match"] = json!("*");
+            let result = call(&srv, name, a).await;
+            assert_eq!(result.is_error, Some(true), "{name}");
+            assert!(text(&result).contains("if_none_match"), "{name}");
+        }
+        assert!(writes(&host).is_empty(), "{:?}", writes(&host));
+    }
+
+    /// The PR A refusal stays: `if_match` on a NEW route or an options redeploy (both ride
+    /// `POST /v1/modules`, which answers 400 on If-Match under the token, D10).
+    #[tokio::test]
+    async fn if_match_on_a_create_is_still_refused_even_with_the_token() {
+        let host = host_with(&["conditional-requests", TOKEN]).await;
+        let srv = server(&host.url);
+        let (result, changed) = bounded(srv.call_builtin_tool_impl(
+            tools::DEPLOY_VERB_TOOL_NAME,
+            deploy_args(json!({"if_match": "\"e1\""})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert!(writes(&host).is_empty());
     }
 }

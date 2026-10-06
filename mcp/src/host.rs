@@ -592,6 +592,8 @@ impl HostClient {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestOptions {
     pub if_match: Option<String>,
+    /// `If-None-Match: *` (create-only), only ever on `POST /v1/modules` (ADR-0108 D10).
+    pub if_none_match: Option<String>,
     pub idempotency_key: Option<String>,
 }
 
@@ -1780,6 +1782,7 @@ mod tests {
         host.with_bearer(None)
             .with_options(RequestOptions {
                 if_match: Some("\"v1\"".to_string()),
+                if_none_match: None,
                 idempotency_key: None,
             })
             .put_object("library/book/1", &json!({"title": "Dune"}))
@@ -1797,6 +1800,7 @@ mod tests {
         host.with_bearer(None)
             .with_options(RequestOptions {
                 if_match: None,
+                if_none_match: None,
                 idempotency_key: Some("k-123".to_string()),
             })
             .invoke("docs:publish", VerbKind::Action, None)
@@ -1805,6 +1809,29 @@ mod tests {
         let captured = handle.await.unwrap();
         assert_eq!(captured.method, "POST");
         assert_eq!(captured.header("idempotency-key"), Some("k-123"));
+        assert_eq!(captured.header("if-match"), None);
+    }
+
+    /// ADR-0108 D10: create-only is `If-None-Match: *` on `POST /v1/modules`.
+    #[tokio::test]
+    async fn if_none_match_option_is_sent_as_an_if_none_match_header_on_post_modules() {
+        let (url, handle) = mock_once(201, "content-type: application/json\r\n", b"{}").await;
+        let host = HostClient::new(&url, None).unwrap();
+        host.with_bearer(None)
+            .with_options(RequestOptions {
+                if_none_match: Some("*".to_string()),
+                ..Default::default()
+            })
+            .post_module_params(
+                &[("verb".to_string(), "demo:x".to_string())],
+                "text/javascript",
+                "return 1;",
+            )
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "POST");
+        assert_eq!(captured.header("if-none-match"), Some("*"));
         assert_eq!(captured.header("if-match"), None);
     }
 
@@ -1826,6 +1853,7 @@ mod tests {
     fn if_match_without_conditional_requests_is_refused_naming_the_feature() {
         let opts = RequestOptions {
             if_match: Some("\"v1\"".to_string()),
+            if_none_match: None,
             idempotency_key: None,
         };
         let err = opts.check_advertised(&[]).unwrap_err();
@@ -1840,6 +1868,7 @@ mod tests {
         assert!(RequestOptions::default().check_advertised(&[]).is_ok());
         let idem = RequestOptions {
             if_match: None,
+            if_none_match: None,
             idempotency_key: Some("k".to_string()),
         };
         assert!(idem.check_advertised(&[]).is_ok());
