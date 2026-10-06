@@ -13,6 +13,9 @@
 #                        .js→text/javascript  .py→text/x-python  .wasm→application/wasm
 #     --fuel <n> --mem-mb <n> --wall-ms <n>   requested limits (server-clamped)
 #     --runs-as owner    setuid-style: run with the OWNER's authority (feature runs-as-owner)
+#     --exec public|owner  set the new verb's execute policy only (ADR-0108: a new verb is
+#                        born owner-only on a host advertising verb-private-default, so pass
+#                        --exec public if anyone else must call it; ignored with --update)
 #     --deny <cap>       withhold a declared gated capability: object|compose|event (repeatable)
 #     --lib <file>       prepend a shared-library file to the source (script tiers
 #                        only — there is no module system server-side; repeatable)
@@ -39,6 +42,7 @@ FUEL=""
 MEM_MB=""
 WALL_MS=""
 RUNS_AS=""
+EXEC=""
 DENIES=()
 LIBS=()
 TOKEN="${RESTACT_TOKEN:-}"
@@ -54,6 +58,7 @@ while [ $# -gt 0 ]; do
     --mem-mb) MEM_MB="${2:?--mem-mb needs a number}"; shift ;;
     --wall-ms) WALL_MS="${2:?--wall-ms needs a number}"; shift ;;
     --runs-as) RUNS_AS="${2:?--runs-as needs owner|caller}"; shift ;;
+    --exec) EXEC="${2:?--exec needs public|owner}"; shift ;;
     --deny) DENIES+=("${2:?--deny needs object|compose|event}"); shift ;;
     --lib) LIBS+=("${2:?--lib needs a path}"); shift ;;
     --token) TOKEN="${2:?--token needs a value}"; shift ;;
@@ -115,6 +120,7 @@ else
   [ -n "$MEM_MB" ] && Q="$Q&mem_mb=$MEM_MB"
   [ -n "$WALL_MS" ] && Q="$Q&wall_ms=$WALL_MS"
   [ -n "$RUNS_AS" ] && Q="$Q&runs_as=$RUNS_AS"
+  [ -n "$EXEC" ] && Q="$Q&exec=$EXEC"
   for d in ${DENIES[@]+"${DENIES[@]}"}; do Q="$Q&$d=deny"; done
   URL="$BASE/v1/modules?$Q"
   ARGS+=(-X POST)

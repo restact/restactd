@@ -20,7 +20,7 @@
 // Build + deploy:
 //   cargo build --release --target wasm32-wasip2
 //   curl -X POST --data-binary @target/wasm32-wasip2/release/shout.wasm \
-//     'localhost:8080/v1/modules?verb=text:shout&kind=function'          # -> 201
+//     'localhost:8080/v1/modules?verb=text:shout&kind=function&exec=public'  # -> 201 (exec=public: born owner-only otherwise, ADR-0108)
 
 use restact_sdk::{export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
 

@@ -27,7 +27,9 @@ script safe under every object-binding mode:
    then every per-object noun, all owned by the seeding principal (the "wizard").
 3. **Bind verbs** with `POST /v1/modules?verb=<obj>:<verb>&kind=...`. Generic base verbs on a
    collection are inherited by every object beneath; more-specific definitions override by
-   depth (the ancestor walk).
+   depth (the ancestor walk). **A new verb is born owner-only** (feature `verb-private-default`,
+   ADR-0108): pass `&exec=public` for every verb the app's other users must call, or they get
+   `403`; omit it only for admin-only verbs. Finer grants go through `PUT /v1/<obj>:<verb>/policy`.
 4. **Set property ACLs and object `$policy`** with `PUT /v1/<obj>:<verb>/props` and data-plane
    `$policy` writes — *after* the verbs exist (a property ACL is declared on its carrier verb).
 5. **Register schedules/subscriptions** and any per-role config last.
