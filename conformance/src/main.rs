@@ -2095,7 +2095,7 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         status(
             &c.send(
                 "POST",
-                "/v1/modules?verb=confrga:fwd&kind=action&runs_as=owner&lang=text/javascript",
+                "/v1/modules?verb=confrga:fwd&kind=action&runs_as=owner&exec=public&lang=text/javascript",
                 &h,
                 Some(SUB_GATE_COUNTER_SRC),
             )?,
