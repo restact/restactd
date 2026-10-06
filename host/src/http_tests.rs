@@ -14669,6 +14669,33 @@ async fn undecodable_precondition_headers_are_400_and_change_nothing() {
     }
 }
 
+/// Task 7c N2 — D11: authorization precedes the precondition's syntax check. A
+/// non-owner who sends an undecodable `If-Match` on a gated verb-property write gets
+/// the authorization refusal (403), never the 400, and nothing changes. (Hoisting the
+/// 400 above `deny()` kept every other filter test green; this pins the order.)
+#[tokio::test]
+async fn undecodable_precondition_from_non_owner_is_403_not_400() {
+    let comp = component_with_no_imports();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    deploy_demo_as(&st, "verb=vc:obs403", &alice, &comp).await;
+    let before_policy = policy_json_as(&st, "vc:obs403", &alice).await;
+    let before_code = facet_etag(&st, "vc:obs403", "code", &alice).await;
+    let bad: &[u8] = b"\"\xff\"";
+    for (m, uri, ctype, body) in [
+        ("PUT", "/v1/vc:obs403/policy", "application/json", &br#"{"execute":"public"}"#[..]),
+        ("PUT", "/v1/vc:obs403/props", "application/json", &br#"[]"#[..]),
+        ("DELETE", "/v1/vc:obs403/code", "application/json", &b""[..]),
+        ("POST", "/v1/vc:obs403/rollback", "application/json", &br#"{"sha256":"00"}"#[..]),
+        ("PUT", "/v1/vc:obs403/code", "application/wasm", &comp[..]),
+    ] {
+        let (s, _, b) = vreq_raw(&st, m, uri, &bob, &[("if-match", bad)], ctype, body).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{m} {uri}: a non-owner is refused before the header is parsed: {b}");
+    }
+    assert_eq!(policy_json_as(&st, "vc:obs403", &alice).await, before_policy);
+    assert_eq!(facet_etag(&st, "vc:obs403", "code", &alice).await, before_code);
+}
+
 /// M3 — the 204s of `PUT …/policy` and `PUT …/props` carry the new `ETag` and no
 /// `Content-Type` header at all (not an empty one).
 #[tokio::test]
