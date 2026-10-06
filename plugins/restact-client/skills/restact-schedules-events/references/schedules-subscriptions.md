@@ -40,6 +40,12 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   write publishes `onCreate` or `onChange` and a delete publishes `onDelete`
   (the names a lifecycle hook verb uses); a name nothing publishes,
   such as `change`, registers fine and never fires.
+- Read-gated (feature `verb-subscriptions-read-gate`, advertised with `verb-subscriptions`): the
+  topic object must exist and you must be able to read it, else `404 not-found` (identical for
+  absent and unreadable; create the object first). A topic you can read but your subject-only
+  registrant cannot (readable only via a role/group/scope/claim matcher) is `403`. Every delivery
+  re-checks read access; a refused delivery is skipped, never retried, and not visible to you.
+  An `onDelete` is checked against the pre-delete state (skipped on PostgreSQL hosts for now).
 - Servers enforce a minimum gap between two firings of one subscription — a
   publish→fire→publish loop won't spin.
 

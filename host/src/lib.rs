@@ -3035,20 +3035,8 @@ fn sse_subscribe(
                             // (`ev.topic`), never against the subscribed anchor —
                             // subscribe authority on `topic` does not imply read
                             // authority on everything under it.
-                            let allowed = if ev.name == "onDelete" {
-                                // The onDelete read-gate pin (M16 acceptance amendment):
-                                // the object is already gone from the store, so gate
-                                // against the PRE-DELETE snapshot, never a live
-                                // (now-absent, fail-closed-for-everyone) lookup.
-                                match ev.delete_pre_attrs.as_deref() {
-                                    Some(attrs) => {
-                                        exec.object_readable_from_snapshot(&ev.topic, attrs, &subscriber)
-                                    }
-                                    None => false,
-                                }
-                            } else {
-                                exec.object_directly_readable(&ev.topic, &subscriber)
-                            };
+                            let allowed =
+                                crate::registrations::event_read_gate(&*exec, &ev, &subscriber).is_ok();
                             if allowed {
                                 Some(event_to_sse_no_id(ev))
                             } else {

@@ -66,6 +66,7 @@ stripped); an authenticated read of `…:<verb>/meta` serves the full descriptor
 | `active-properties` / `bare-path-accessor-dispatch` / `set-list-accessors` | accessor-verb dispatch details |
 | `lifecycle-hooks` | `onCreate`/`onChange`/`onDelete` hook firing |
 | `event-subscriptions` / `verb-subscriptions` | SSE object streams / `POST /v1/subscriptions` |
+| `verb-subscriptions-read-gate` | subscriptions need `read` on the topic at registration and every delivery (`404`/`403` refusals) |
 | `schedules` | `POST /v1/schedules` timers |
 | `admin-reset` / `admin-checkpoint` | `POST /admin/reset` / `POST /admin/checkpoint` |
 | `query-input` | function input via `?input=` |

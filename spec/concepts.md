@@ -224,6 +224,9 @@ confined-deputy/owner-acts-as-owner rule, §8). They fire **best-effort** — a 
 back the mutation — through the ordinary invocation path (limits / the owner's quota / `execute`-policy
 enforced), and a hook→write→hook chain is bounded by a hook-depth cap. The rest of eventing (the
 `publish` capability, subscriptions, schedules, SSE) ships behind separate event tokens [ADR-0039].
+A verb subscription is **read-gated** exactly as an SSE stream is **[ADR-0110]**: the registrant must
+be able to read the topic both when it registers and at every delivery, so revoking a read stops the
+deliveries, and a refused delivery is skipped and logged, never retried.
 
 ## 7. Authorization & identity **[ADR-0007, ADR-0008]**
 

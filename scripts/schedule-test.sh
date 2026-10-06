@@ -18,7 +18,10 @@
 #   (8) with HS256 auth: anonymous registration -> 401 (M3) and the collections
 #       are owner-scoped; and
 #   (9) the firing matrix again under process isolation (ADR-0019) for
-#       executor-backend parity.
+#       executor-backend parity; and
+#  (10) ADR-0110: verb subscriptions are read-gated -- registration on an
+#       unreadable or absent topic is 404, delivery stops on a revocation and
+#       resumes on a re-grant, and RESTACT_DISABLE_EVENTS withdraws both tokens.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -84,6 +87,8 @@ start_host || exit 1
 deploy_targets "inproc"
 body "discovery advertises schedules"          '"schedules"'          "$B/.well-known/restact"
 body "discovery advertises verb-subscriptions" '"verb-subscriptions"' "$B/.well-known/restact"
+# ADR-0110: the read gate is REQUIRED alongside verb-subscriptions.
+body "discovery advertises verb-subscriptions-read-gate" '"verb-subscriptions-read-gate"' "$B/.well-known/restact"
 
 code "register: unresolvable target -> 400" 400 -X POST -H "$JA" \
   -d '{"target":"no:such","intervalSeconds":1}' "$B/v1/schedules"
@@ -148,10 +153,14 @@ sleep 2.2
 C3="$(count_or_zero)"; sleep 1.3; C4="$(count_or_zero)"
 [ "$C3" = "$C4" ] && ok "deleted schedule is inert (count stable at $C3)" || bad "deleted schedule still fired ($C3 -> $C4)"
 
+# ADR-0110: a subscription binds an EXISTING, readable topic object, so the
+# topic is created first and the firing is its next write (an onChange).
+code "PUT widget/7 (creates the topic object)" 204 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/7"
+C4="$(count_or_zero)"
 SUBREG="$(curl -gs -X POST -H "$JA" -d '{"topic":"widget/7","target":"npc:tick"}' "$B/v1/subscriptions")"
 SUBID="$(printf '%s' "$SUBREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 [ -n "$SUBID" ] && ok "subscription registered ($SUBID)" || bad "subscription registration failed: $SUBREG"
-code "PUT widget/7 (auto-publishes onCreate)" 204 -X PUT -H "$JA" -d '{"color":"teal"}' "$B/v1/widget/7"
+code "PUT widget/7 (auto-publishes onChange)" 204 -X PUT -H "$JA" -d '{"color":"teal"}' "$B/v1/widget/7"
 sleep 1.0
 C5="$(count_or_zero)"
 [ "$C5" -gt "$C4" ] && ok "subscription fired on the published event ($C4 -> $C5)" || bad "subscription did not fire ($C4 -> $C5)"
@@ -164,6 +173,12 @@ deploy_targets "killswitch"
 nbody "discovery omits the schedules token" '"schedules"' "$B/.well-known/restact"
 code "registration refused -> 501" 501 -X POST -H "$JA" \
   -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules"
+
+# ---------------------------------------------------------------------------
+say "Kill switch: RESTACT_DISABLE_EVENTS withdraws BOTH subscription tokens (ADR-0110 D6)"
+start_host RESTACT_DISABLE_EVENTS=1 || exit 1
+nbody "events off: discovery omits verb-subscriptions" '"verb-subscriptions"' "$B/.well-known/restact"
+nbody "events off: discovery omits verb-subscriptions-read-gate" '"verb-subscriptions-read-gate"' "$B/.well-known/restact"
 
 # ---------------------------------------------------------------------------
 say "Auth (M3 + owner scoping)"
@@ -192,6 +207,39 @@ if command -v openssl >/dev/null 2>&1; then
   nbody "bob's listing omits alice's schedule" "$ASID" -H "Authorization: Bearer $BOB" "$B/v1/schedules"
   code  "bob GET by id -> 404 (owner-scoped)" 404 -H "Authorization: Bearer $BOB" "$B/v1/schedules/$ASID"
   code  "bob DELETE -> 404 (owner-scoped)" 404 -X DELETE -H "Authorization: Bearer $BOB" "$B/v1/schedules/$ASID"
+
+  # ADR-0110: verb subscriptions are read-gated at registration and at every
+  # delivery. bob's target is his OWN action (bound to `bnpc`), so his firings
+  # are observable on an object he owns.
+  AH="Authorization: Bearer $ALICE"; BH="Authorization: Bearer $BOB"
+  bcount() { curl -gs -H "$BH" "$B/v1/bnpc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p'; }
+  bcount0() { local c; c="$(bcount)"; echo "${c:-0}"; }
+  code "deploy bnpc:tick (bob)" 201 -X POST -H 'Content-Type: text/javascript' -H "$BH" \
+    --data-binary "$TICK" "$B/v1/modules?verb=bnpc:tick&kind=action&lang=text/javascript"
+  code "alice PUT secret/1 (read: owner only)" 204 -X PUT -H "$JA" -H "$AH" \
+    -d '{"s":"v","$policy":{"read":["owner"]}}' "$B/v1/secret/1"
+  code "bob registering on alice's unreadable object -> 404" 404 -X POST -H "$JA" -H "$BH" \
+    -d '{"topic":"secret/1","target":"bnpc:tick"}' "$B/v1/subscriptions"
+  code "bob registering on an absent topic -> 404 (identical refusal)" 404 -X POST -H "$JA" -H "$BH" \
+    -d '{"topic":"secret/never","target":"bnpc:tick"}' "$B/v1/subscriptions"
+  code "alice PUT shared/1 (read: owner + bob)" 204 -X PUT -H "$JA" -H "$AH" \
+    -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$B/v1/shared/1"
+  GREG="$(curl -gs -X POST -H "$JA" -H "$BH" -d '{"topic":"shared/1","target":"bnpc:tick"}' "$B/v1/subscriptions")"
+  case "$GREG" in *'"owner":"bob"'*) ok "bob registered on the topic he can read";; *) bad "bob's readable registration failed: $GREG";; esac
+  code "alice PUT shared/1 (v1, still readable)" 204 -X PUT -H "$JA" -H "$AH" \
+    -d '{"v":"1","$policy":{"read":["owner","sub:bob"]}}' "$B/v1/shared/1"
+  G1=0; for _ in $(seq 1 50); do G1="$(bcount0)"; [ "$G1" -ge 1 ] && break; sleep 0.1; done
+  [ "$G1" -ge 1 ] && ok "granted: the subscription fires (count=$G1)" || bad "granted: the subscription did not fire (count=$G1)"
+  sleep 1.3   # beyond the default 1000ms min gap
+  code "alice revokes bob's read (this write is the probe event)" 204 -X PUT -H "$JA" -H "$AH" \
+    -d '{"v":"2","$policy":{"read":["owner"]}}' "$B/v1/shared/1"
+  sleep 2.5
+  G2="$(bcount0)"
+  [ "$G2" = "$G1" ] && ok "revoked: no delivery (count stable at $G2)" || bad "revoked: a delivery fired after the revocation ($G1 -> $G2)"
+  code "alice re-grants bob's read" 204 -X PUT -H "$JA" -H "$AH" \
+    -d '{"v":"3","$policy":{"read":["owner","sub:bob"]}}' "$B/v1/shared/1"
+  G3="$G2"; for _ in $(seq 1 50); do G3="$(bcount0)"; [ "$G3" -gt "$G2" ] && break; sleep 0.1; done
+  [ "$G3" -gt "$G2" ] && ok "re-granted: deliveries resume ($G2 -> $G3)" || bad "re-granted: no delivery after the re-grant ($G2 -> $G3)"
 else
   echo "  (skip) auth section — openssl unavailable"
 fi
@@ -209,16 +257,32 @@ ISID="$(printf '%s' "$IREG" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 CI=0
 for _ in $(seq 1 24); do CI="$(count_or_zero)"; [ "$CI" -ge 2 ] && break; sleep 0.5; done
 [ "$CI" -ge 2 ] && ok "schedule fires through the worker backend (count=$CI)" || bad "no firing under isolation (count=$CI)"
+# ADR-0110: create the topic object before subscribing (see widget/7 above).
+code "PUT widget/9 (creates the topic object)" 204 -X PUT -H "$JA" -d '{"x":"0"}' "$B/v1/widget/9"
 SUBI="$(curl -gs -X POST -H "$JA" -d '{"topic":"widget/9","target":"npc:tick"}' "$B/v1/subscriptions")"
 SIDI="$(printf '%s' "$SUBI" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
 # Stop the schedule first so the count delta below is attributable to the
 # SUBSCRIPTION firing alone (and poll for the async worker-backed delivery).
 [ -n "$ISID" ] && code "delete isolation schedule -> 204" 204 -X DELETE "$B/v1/schedules/$ISID"
+sleep 4   # let a schedule firing already inside a (cold, ~1s+) worker land, so it cannot be mistaken for the delivery below
 CI="$(count_or_zero)"
-code "PUT widget/9 (auto-publish under isolation)" 204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/widget/9"
+code "PUT widget/9 (auto-publish onChange under isolation)" 204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/widget/9"
 CJ="$CI"
 for _ in $(seq 1 24); do CJ="$(count_or_zero)"; [ "$CJ" -gt "$CI" ] && break; sleep 0.5; done
 [ "$CJ" -gt "$CI" ] && ok "subscription fires under isolation ($CI -> $CJ)" || bad "subscription did not fire under isolation ($CI -> $CJ)"
+# ADR-0110: the read gate runs in the PARENT under process isolation, but this
+# repo requires both backends to execute the skip path. The anonymous owner can
+# still write; revoking with an unmatched reader makes nobody able to read.
+sleep 1.3   # beyond the default 1000ms min gap
+code "isolation: revoke read on widget/9 (this write is the probe event)" 204 -X PUT -H "$JA" \
+  -d '{"x":"2","$policy":{"read":["sub:nobody"]}}' "$B/v1/widget/9"
+sleep 4   # a would-be delivery spawns a worker (~1s+ cold)
+CK="$(count_or_zero)"
+[ "$CK" = "$CJ" ] && ok "isolation: revoked, no delivery (count stable at $CK)" || bad "isolation: a delivery fired after the revocation ($CJ -> $CK)"
+# A PUT merges attributes (it does not drop the stored $policy), so the re-grant writes one.
+code "isolation: re-grant (read: public)" 204 -X PUT -H "$JA" -d '{"x":"3","$policy":{"read":["public"]}}' "$B/v1/widget/9"
+CL="$CK"; for _ in $(seq 1 24); do CL="$(count_or_zero)"; [ "$CL" -gt "$CK" ] && break; sleep 0.5; done
+[ "$CL" -gt "$CK" ] && ok "isolation: re-granted, deliveries resume ($CK -> $CL)" || bad "isolation: no delivery after the re-grant ($CK -> $CL)"
 [ -n "$SIDI" ] && code "delete isolation subscription -> 204" 204 -X DELETE "$B/v1/subscriptions/$SIDI"
 
 say "Results: $PASS passed, $FAIL failed"
