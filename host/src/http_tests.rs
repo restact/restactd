@@ -14739,3 +14739,166 @@ async fn create_only_checks_the_exact_key_not_an_ancestor() {
     let (s, _, b) = upload_hdr_as(&st, "verb=ca/7:go", &alice, &[("if-none-match", "*")], &comp).await;
     assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
 }
+
+// =========================================================================
+// ADR-0108 D7 — the `readers:<path>` verb-policy matcher: parse, validation,
+// discovery token (Task 9). Evaluation at enforcement sites is Task 10.
+// Red against the current host: `readers:` is an unknown matcher there.
+// =========================================================================
+
+/// Deploy `verb` (no imports) as `alice` and return the auth state.
+async fn readers_fixture(verb: &str) -> (Arc<AppState>, String, String) {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    deploy_demo_as(&st, &format!("verb={verb}"), &alice, &component_with_no_imports()).await;
+    (st, alice, bob)
+}
+
+/// D7 — discovery advertises `readers-matchers`, on anonymous-open and auth-on hosts.
+#[tokio::test]
+async fn discovery_advertises_readers_matchers() {
+    for st in [fresh_state(), auth_state()] {
+        let (s, body) = get(&st, "/.well-known/restact").await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let feats = v["service"]["features"].as_array().unwrap();
+        assert!(feats.iter().any(|f| f == "readers-matchers"), "missing feature readers-matchers: {feats:?}");
+    }
+}
+
+/// D7 — a bare string and a list are accepted in verb policy and round-trip as
+/// written (one matcher reads back as a bare string, a list as a list).
+#[tokio::test]
+async fn readers_matcher_accepted_in_verb_policy_and_round_trips() {
+    let (st, alice, _) = readers_fixture("rd:rt").await;
+    let s = put_json_as(&st, "/v1/rd:rt/policy", &alice, br#"{"execute":"readers:ws/a"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "bare readers: matcher must be accepted");
+    let pol = policy_json_as(&st, "rd:rt", &alice).await;
+    assert_eq!(pol["execute"], "readers:ws/a", "{pol}");
+
+    let s = put_json_as(&st, "/v1/rd:rt/policy", &alice, br#"{"execute":["readers:ws/a","readers:ws/b/c"]}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let pol = policy_json_as(&st, "rd:rt", &alice).await;
+    assert_eq!(list(&pol, "execute"), ["readers:ws/a", "readers:ws/b/c"], "{pol}");
+}
+
+/// D7 — valid in a verb's `read`, `execute` and `write` lists ("Verb policy only.
+/// It is valid in a verb's `read`, `execute` and `write` lists").
+#[tokio::test]
+async fn readers_matcher_accepted_in_read_execute_and_write() {
+    let (st, alice, _) = readers_fixture("rd:acts").await;
+    for action in ["read", "execute", "write"] {
+        let body = format!(r#"{{"{action}":["owner","readers:ws/a"]}}"#);
+        let s = put_json_as(&st, "/v1/rd:acts/policy", &alice, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "readers: must be accepted in `{action}`");
+        let pol = policy_json_as(&st, "rd:acts", &alice).await;
+        assert_eq!(list(&pol, action), ["owner", "readers:ws/a"], "{action}: {pol}");
+    }
+}
+
+/// D7 edge — mixed with other subjects in one list: all kept, order preserved,
+/// and a malformed `readers:` among valid subjects refuses the whole write.
+#[tokio::test]
+async fn readers_matcher_mixed_with_other_subjects() {
+    let (st, alice, _) = readers_fixture("rd:mix").await;
+    let mixed = br#"{"execute":["owner","sub:bob","readers:ws/a","role:editor","group:g","scope:s","claim:k=v"]}"#;
+    assert_eq!(put_json_as(&st, "/v1/rd:mix/policy", &alice, mixed).await, StatusCode::NO_CONTENT);
+    let pol = policy_json_as(&st, "rd:mix", &alice).await;
+    assert_eq!(
+        list(&pol, "execute"),
+        ["owner", "sub:bob", "readers:ws/a", "role:editor", "group:g", "scope:s", "claim:k=v"],
+        "{pol}"
+    );
+    // One malformed readers: spoils the whole list and the stored policy is unchanged.
+    let bad = br#"{"execute":["owner","readers:ws/a","readers:a/../b"]}"#;
+    assert_eq!(put_json_as(&st, "/v1/rd:mix/policy", &alice, bad).await, StatusCode::BAD_REQUEST);
+    let after = policy_json_as(&st, "rd:mix", &alice).await;
+    assert_eq!(after, pol, "a refused write must change nothing");
+}
+
+/// D7 — malformed paths are 400 at policy write, never normalized.
+#[tokio::test]
+async fn readers_matcher_malformed_forms_are_400() {
+    let (st, alice, _) = readers_fixture("rd:bad").await;
+    // Establish a known policy that a refused write must not change.
+    assert_eq!(
+        put_json_as(&st, "/v1/rd:bad/policy", &alice, br#"{"execute":"readers:ws/ok"}"#).await,
+        StatusCode::NO_CONTENT,
+        "baseline: a well-formed readers: matcher is accepted"
+    );
+    let before = policy_json_as(&st, "rd:bad", &alice).await;
+    for tok in [
+        "readers:",            // empty path
+        "readers:/abs",        // leading slash
+        "readers:a/../b",      // `..` segment (never normalized to `b`)
+        "readers:..",
+        "readers:a/..",
+        "readers:./a",         // `.` segment
+        "readers:a/./b",
+        "readers:a?x",         // query
+        "readers:a#x",         // fragment
+        "readers:a:v",         // verb
+        "readers:a/b:v",
+        "readers:a/*",         // wildcard segment
+        "readers:*",
+        "readers:a/{id}",      // template segment
+    ] {
+        let body = format!(r#"{{"execute":["{tok}"]}}"#);
+        let s = put_json_as(&st, "/v1/rd:bad/policy", &alice, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "`{tok}` must be 400 invalid-input");
+    }
+    assert_eq!(policy_json_as(&st, "rd:bad", &alice).await, before, "refused writes change nothing");
+}
+
+/// D7 — a 400 in verb policy is `invalid-input` (problem+json), not a bare status.
+#[tokio::test]
+async fn readers_matcher_malformed_is_invalid_input_problem() {
+    let (st, alice, _) = readers_fixture("rd:prob").await;
+    let (s, _, b) = vreq(&st, "PUT", "/v1/rd:prob/policy", &alice, &[], br#"{"execute":"readers:ws/a"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "baseline: well-formed readers: is accepted: {b}");
+    let (s, _, b) = vreq(&st, "PUT", "/v1/rd:prob/policy", &alice, &[], br#"{"execute":["readers:/abs"]}"#).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-input"), "problem type must be invalid-input: {b}");
+}
+
+/// D7 — refused in an object `$policy` (400); the write stores nothing. Green today
+/// (`all_tokens_valid` already rejects the unknown token); it is the guard that
+/// must stay green once a verb-policy parser learns `readers:`.
+#[tokio::test]
+async fn readers_matcher_refused_in_object_policy() {
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    // Control: the same body with a supported matcher is accepted.
+    assert_eq!(
+        put_json_as(&st, "/v1/rdobj/0", &alice, br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    for action in ["read", "write", "delete"] {
+        // The other two actions stay valid, so only `readers:` can cause the 400.
+        let mut pol = serde_json::json!({"read":["owner"],"write":["owner"],"delete":["owner"]});
+        pol[action] = serde_json::json!(["owner", "readers:ws/a"]);
+        let body = serde_json::json!({"k": "v", "$policy": pol}).to_string();
+        let s = put_json_as(&st, "/v1/rdobj/1", &alice, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "readers: in object $policy.{action} must be 400");
+    }
+    let (s, _) = get_as(&st, "/v1/rdobj/1", &alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "a refused write creates no object");
+}
+
+/// D7 — refused in a per-property ACL (400), for every ACL action; the
+/// declaration stores nothing.
+#[tokio::test]
+async fn readers_matcher_refused_in_property_acl() {
+    let (st, alice, _) = readers_fixture("rd:acl").await;
+    // Control: the same declaration with a supported matcher is accepted.
+    let ok = br#"[{"name":"body","acl":{"read":["owner"],"write":["owner"]}}]"#;
+    assert_eq!(put_json_as(&st, "/v1/rd:acl/props", &alice, ok).await, StatusCode::NO_CONTENT);
+    let (_, before) = get_as(&st, "/v1/rd:acl/props", &alice).await;
+    for action in ["read", "write"] {
+        let body = format!(r#"[{{"name":"body","acl":{{"{action}":["owner","readers:ws/a"]}}}}]"#);
+        let s = put_json_as(&st, "/v1/rd:acl/props", &alice, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "readers: in a property ACL `{action}` must be 400");
+    }
+    let (_, after) = get_as(&st, "/v1/rd:acl/props", &alice).await;
+    assert_eq!(after, before, "refused declarations change nothing");
+}

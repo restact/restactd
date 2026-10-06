@@ -769,4 +769,34 @@ mod tests {
         assert!(acl.allows_write_ctx(&principal(Some("bob"), &["editor"], &[], &[]), "alice", None));
         assert!(!acl.allows_write_ctx(&principal(Some("bob"), &["viewer"], &[], &[]), "alice", None));
     }
+
+    // ---- readers: verb-policy matcher (ADR-0108 D7, Task 9) ----------------
+
+    /// D7 "never evaluated outside verb policy": the shared lenient parser stays
+    /// ignorant of `readers:`, so a token that reaches an object `$policy` or a
+    /// property ACL out of band loads deny-all, never as an evaluable matcher.
+    /// Green today and must stay green: the guard against the shared parser
+    /// learning `readers:` (recursion + widening on upgrade).
+    #[test]
+    fn readers_token_is_deny_all_in_the_shared_lenient_parser() {
+        assert_eq!(Subject::parse("readers:ws/a"), Subject::Never);
+        assert_eq!(Subject::try_parse("readers:ws/a"), None);
+        let subs = parse_subjects(&["readers:ws/a".to_string(), "owner".to_string()]);
+        assert_eq!(subs[0], Subject::Never);
+        assert!(!subs[0].matches(&principal(Some("alice"), &[], &[], &[]), "alice"));
+        assert!(!subs[0].matches(&anon(), "alice"));
+    }
+
+    /// D7: `RESTACT_ADMIN_RESET=readers:x` must stay OFF with the warning, not
+    /// enable the admin gate with a context-free matcher. Green today; pins it.
+    #[test]
+    fn readers_token_in_admin_env_keeps_the_feature_off() {
+        // crate is edition 2021, so `set_var`/`remove_var` are safe.
+        const VAR: &str = "RESTACT_T9_READERS_ADMIN";
+        std::env::set_var(VAR, "readers:x");
+        assert!(parse_admin_matchers(VAR).is_none());
+        std::env::set_var(VAR, "sub:alice,readers:x");
+        assert!(parse_admin_matchers(VAR).is_none());
+        std::env::remove_var(VAR);
+    }
 }

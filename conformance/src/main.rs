@@ -1449,6 +1449,58 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
         let b = [("authorization", bh.as_str()), ("content-type", "application/json"), ("if-match", "\"stale\"")];
         status(&c.send("PUT", "/v1/conf:cva/policy", &b, Some(br#"{"execute":["public"]}"#))?, 403)
     });
+    // ADR-0108 D7: `readers:<path>`, an optional verb-policy matcher (feature
+    // `readers-matchers`). Parse and validation only; evaluation is Task 10. Accepted
+    // in a verb's policy (bare string and list, every action, round-tripped as
+    // written), 400 for a malformed path, and 400 in object `$policy` and in a
+    // per-property ACL.
+    let rdm = Level::Optional("readers-matchers");
+    r.run("AUTHZ/READERS-MATCHER-VERB-POLICY", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:rdm", &h, Some(&demo))?, 201)?;
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let a = [("authorization", ah.as_str())];
+        for action in ["read", "execute", "write"] {
+            let body = format!(r#"{{"{action}":["owner","readers:confws/a"]}}"#);
+            status(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(body.as_bytes()))?, 204)?;
+            let g = c.send("GET", "/v1/conf:rdm/policy", &a, None)?;
+            status(&g, 200).and_then(|_| contains(&g.body, "readers:confws/a"))?;
+        }
+        // A single matcher is accepted as a bare string.
+        status(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:confws/a"}"#))?, 204)?;
+        // Malformed paths are 400 and never normalized.
+        for tok in [
+            "readers:", "readers:/abs", "readers:a/../b", "readers:./a", "readers:a?x",
+            "readers:a:v", "readers:a/*",
+        ] {
+            let body = format!(r#"{{"execute":["{tok}"]}}"#);
+            let resp = c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(body.as_bytes()))?;
+            status(&resp, 400).map_err(|e| format!("`{tok}`: {e}"))?;
+        }
+        Ok(())
+    });
+    r.run("AUTHZ/READERS-MATCHER-REFUSED-ELSEWHERE", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:rdn", &h, Some(&demo))?, 201)?;
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        // Object `$policy`: 400.
+        status(
+            &c.send("PUT", "/v1/confrdobj/1", &hj, Some(br#"{"n":1,"$policy":{"read":["owner","readers:confws/a"]}}"#))?,
+            400,
+        )?;
+        // Per-property ACL: 400.
+        status(
+            &c.send(
+                "PUT",
+                "/v1/conf:rdn/props",
+                &hj,
+                Some(br#"[{"name":"body","acl":{"read":["readers:confws/a"]}}]"#),
+            )?,
+            400,
+        )
+    });
     // D13: the create endpoint itself is advertised. The draft makes the
     // token a MAY ("A server MAY advertise ..."), so absence is a warning.
     r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery (ADR-0108 D13)", Level::Should, |c| {
