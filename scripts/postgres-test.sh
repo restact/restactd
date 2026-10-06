@@ -434,9 +434,12 @@ sleep 1
 BUMP='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
 curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$BUMP" "$A/v1/modules?verb=subcount:bump&kind=action&lang=text/javascript"
-# Subscribe to the FIRST write (onCreate) of object `bell/1`.
+# ADR-0110: a subscription binds an EXISTING, readable topic object, so `bell/1` is created
+# FIRST and the single event under test is its next write (an onChange).
+curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+  -d '{"k":"v0"}' "$A/v1/bell/1" -o /dev/null
 subreg=$(curl -s -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  -d '{"target":"subcount:bump","topic":"bell/1","event":"onCreate"}' "$A/v1/subscriptions")
+  -d '{"target":"subcount:bump","topic":"bell/1","event":"onChange"}' "$A/v1/subscriptions")
 subid=$(printf '%s' "$subreg" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
 # Wait until BOTH the target verb AND the subscription have propagated to B, so the dedup
 # is genuinely exercised (both nodes hold the subscription and can run the target — either
@@ -449,7 +452,7 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 [ -n "$ready" ] || bad "subscription single-fire setup: verb/subscription did not propagate to B (verb=$vc sub=$sc)"
-# Publish exactly ONE matching event: create bell/1 (one onCreate on topic bell/1).
+# Publish exactly ONE matching event: rewrite bell/1 (one onChange on topic bell/1).
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"k":"v"}' "$A/v1/bell/1" -o /dev/null
 sleep 3  # cross-node fan-out + the single fire
@@ -463,6 +466,98 @@ subdel=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorizatio
 { [ "$subitem" = "200" ] && [ "$subdel" = "204" ]; } \
   && ok "subscription fetchable by id on B + DELETE on A (item=$subitem del=$subdel)" \
   || bad "subscription item/delete: item=$subitem (want 200) del=$subdel (want 204)"
+
+# ADR-0110: the read gate on a multi-node host. bob subscribes on node A to a topic alice
+# lets him read; alice revokes and writes on node B (that write is the probe event, because
+# the gate reads state AFTER the write). Every node skips it, so bob's counter is unchanged;
+# the re-grant write then delivers exactly ONCE cluster-wide -- one node's skip never
+# consumed the cross-node claim or the min gap.
+say "Phase H2 (ADR-0110): the read gate skips per node and never consumes the claim"
+BH="Authorization: Bearer $BOB"; AH="Authorization: Bearer $ALICE"
+curl -s -m 10 -o /dev/null -X POST -H "$BH" -H 'Content-Type: text/javascript' \
+  --data-binary "$BUMP" "$A/v1/modules?verb=subbob:bump&kind=action&lang=text/javascript"
+curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/2" -o /dev/null
+bsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
+  -d '{"target":"subbob:bump","topic":"bell/2"}' "$A/v1/subscriptions")
+[ "$bsub" = "201" ] && ok "bob registers on a topic alice lets him read (201)" || bad "bob's readable registration: $bsub (want 201)"
+bunread=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
+  -d '{"target":"subbob:bump","topic":"bell/never"}' "$A/v1/subscriptions")
+[ "$bunread" = "404" ] && ok "registration on an absent topic is 404 on a PG host (got $bunread)" || bad "absent-topic registration: $bunread (want 404)"
+ready=""
+for _ in $(seq 1 50); do
+  sc=$(curl -sf -m 10 -H "$BH" "$B/v1/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subbob:bump'))" 2>/dev/null || echo 0)
+  vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "$BH" "$B/v1/subbob:bump/code")
+  { [ "$sc" -ge 1 ] && [ "$vc" = "200" ]; } && { ready=1; break; }; sleep 0.2
+done
+[ -n "$ready" ] || bad "H2 setup: bob's subscription/verb did not propagate to B (sub=$sc verb=$vc)"
+bcnt() { curl -sf -m 10 -H "$BH" "$A/v1/subbob" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
+curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"v":"1","$policy":{"read":["owner"]}}' "$B/v1/bell/2" -o /dev/null   # revoke; this write is the probe
+sleep 3
+n=$(bcnt)
+[ "$n" = "0" ] && ok "revoked: no node delivered (bob's count=$n)" || bad "revoked: bob's subscription delivered ($n; want 0)"
+curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"v":"2","$policy":{"read":["owner","sub:bob"]}}' "$B/v1/bell/2" -o /dev/null   # re-grant
+n=0; for _ in $(seq 1 50); do n=$(bcnt); [ "$n" -ge 1 ] && break; sleep 0.2; done
+sleep 2; n=$(bcnt)
+[ "$n" = "1" ] && ok "re-granted: delivered exactly once cluster-wide (count=$n; the skip consumed no claim)" \
+  || bad "re-granted: count=$n (want 1; 0 = a skip consumed the claim/gap, 2 = dedup broke)"
+
+# ADR-0110 residual 1 (known behaviour, pinned on purpose): the pre-delete snapshot does not
+# cross the PostgreSQL event transport, so EVERY node fails closed on an onDelete delivery.
+# A future snapshot-transport fix flips this assertion deliberately.
+DELBUMP='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
+curl -s -m 10 -o /dev/null -X POST -H "$AH" -H 'Content-Type: text/javascript' \
+  --data-binary "$DELBUMP" "$A/v1/modules?verb=subdel:bump&kind=action&lang=text/javascript"
+curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/bell/3" -o /dev/null
+dsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$AH" -H 'Content-Type: application/json' \
+  -d '{"target":"subdel:bump","topic":"bell/3","event":"onDelete"}' "$A/v1/subscriptions")
+[ "$dsub" = "201" ] && ok "alice registers an onDelete subscription on her own topic (201)" || bad "onDelete registration: $dsub (want 201)"
+ready=""
+for _ in $(seq 1 50); do
+  sc=$(curl -sf -m 10 -H "$AH" "$B/v1/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subdel:bump'))" 2>/dev/null || echo 0)
+  [ "$sc" -ge 1 ] && { ready=1; break; }; sleep 0.2
+done
+[ -n "$ready" ] || bad "H2 setup: the onDelete subscription did not propagate to B"
+curl -s -m 10 -o /dev/null -X DELETE -H "$AH" "$A/v1/bell/3"
+sleep 3
+dn=$(curl -sf -m 10 -H "$AH" "$A/v1/subdel" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0)
+[ "$dn" = "0" ] && ok "onDelete is skipped on every node over PostgreSQL (count=$dn)" || bad "onDelete delivered over PostgreSQL (count=$dn; want 0 until the snapshot crosses the transport)"
+if grep -q 'reason=no-pre-delete-snapshot' "$LOGA" "$LOGB" 2>/dev/null; then
+  ok "the skip is logged with reason=no-pre-delete-snapshot"
+else
+  bad "no 'reason=no-pre-delete-snapshot' line in either node's log"
+fi
+
+# ADR-0110: a delivery SKIPPED by the read gate takes the same per-event (sub_id, seq) claim
+# as a delivery, so it is never redelivered. A restarted node replays the event log from
+# seq 0 (pg/events.rs `last_seen = 0`); without the skip claim, the event that was skipped
+# while bob was revoked would be DELIVERED on replay once he is re-granted.
+say "Phase H3 (ADR-0110): a skipped delivery is never redelivered after a node restart"
+curl -s -m 10 -o /dev/null -X POST -H "$BH" -H 'Content-Type: text/javascript' \
+  --data-binary "$BUMP" "$A/v1/modules?verb=subbob4:bump&kind=action&lang=text/javascript"
+curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/4" -o /dev/null
+h3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
+  -d '{"target":"subbob4:bump","topic":"bell/4","event":"onChange"}' "$A/v1/subscriptions")
+[ "$h3" = "201" ] && ok "H3: bob registers on bell/4 for onChange (201)" || bad "H3 registration: $h3 (want 201)"
+sleep 1
+curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"v":"1","$policy":{"read":["owner"]}}' "$A/v1/bell/4" -o /dev/null   # E1: revoked -> skipped
+sleep 2
+h3n() { curl -sf -m 10 -H "$BH" "$A/v1/subbob4" | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
+[ "$(h3n)" = "0" ] && ok "H3: the revoked write was skipped (count=0)" || bad "H3: the revoked write was delivered ($(h3n); want 0)"
+curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"v":"2","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/4" -o /dev/null   # E2: re-granted -> delivered
+n=0; for _ in $(seq 1 50); do n=$(h3n); [ "$n" -ge 1 ] && break; sleep 0.2; done
+[ "$n" = "1" ] && ok "H3: the re-grant write was delivered once (count=$n)" || bad "H3: re-grant delivery count=$n (want 1)"
+# Restart BOTH nodes over the same database: every node replays the whole event log from 0.
+start_two RESTACT_SUB_MIN_GAP_MS=1 || exit 2
+sleep 6   # the replay + any (wrong) redelivery of E1
+n=$(h3n)
+[ "$n" = "1" ] && ok "H3: nothing redelivered after the restart replay (count=$n)" \
+  || bad "H3: count=$n after the restart (want 1; 2 = the skipped event was redelivered on replay)"
 
 # ============================================================================
 # Phase I: object collection listing + DELETE + idempotency-claim RELEASE (review E) —

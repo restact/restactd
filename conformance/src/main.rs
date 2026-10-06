@@ -1150,6 +1150,10 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     201,
                 )?;
                 let hj = [("content-type", "application/json")];
+                // ADR-0110: a subscription binds an EXISTING, readable topic, so
+                // the topic object is created first and the firing is its next
+                // write (an `onChange`), not its creation.
+                status(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"0"}"#))?, 204)?;
                 let reg = c.send(
                     "POST",
                     "/v1/subscriptions",
@@ -1157,7 +1161,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                     Some(br#"{"topic":"confsubobj/1","target":"confsub:onev"}"#),
                 )?;
                 status(&reg, 201)?;
-                // A data-plane write auto-publishes onCreate on its topic → the
+                // A data-plane write auto-publishes onChange on its topic → the
                 // subscription fires → the target's write becomes visible. Delivery
                 // is asynchronous; poll briefly.
                 status(&c.send("PUT", "/v1/confsubobj/1", &hj, Some(br#"{"x":"1"}"#))?, 204)?;
@@ -1181,6 +1185,23 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.skip("REG/SCHEDULE-CRUD", "§Server-initiated invocation", why);
         r.skip("REG/SUBSCRIPTION-FIRES", "§Server-initiated invocation", why);
     }
+
+    // ADR-0110 / draft §Verb subscriptions: a server that advertises
+    // `verb-subscriptions` MUST implement the read gate and MUST advertise
+    // `verb-subscriptions-read-gate` alongside it.
+    let advertises_read_gate = r.features.contains("verb-subscriptions-read-gate");
+    r.run(
+        "DISC/VERB-SUB-READ-GATE",
+        "§Verb subscriptions",
+        Level::Optional("verb-subscriptions"),
+        move |_c| {
+            if advertises_read_gate {
+                Ok(())
+            } else {
+                Err("`verb-subscriptions` is advertised without `verb-subscriptions-read-gate`".into())
+            }
+        },
+    );
 
     // Operator clean-reset (ADR-0047). Potentially DESTRUCTIVE when the host
     // admits the anonymous caller (an open demo host with `public` configured),
@@ -1651,6 +1672,192 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
     } else {
         r.skip("IDENT/INVOKER", "§Caller identity", "needs a JS source tier");
     }
+
+    sub_read_gate_checks(r, &ah, &bh, has_js);
+}
+
+// ---- ADR-0110: verb subscriptions are read-gated ---------------------------
+//
+// Gated on `verb-subscriptions` (NOT on the new token): a server that
+// advertises `verb-subscriptions` MUST implement the gate (draft §Verb
+// subscriptions), so these cases are what catch a server that advertises the
+// base token without the gate -- gating them on the new token would let exactly
+// that server skip them all. `DISC/VERB-SUB-READ-GATE` pins the companion token.
+
+const SUB_GATE_COUNTER_SRC: &[u8] = br#"function invoke(i){ var n = Number(obj.get("n")||"0")+1; obj.set("n", String(n)); return String(n); }"#;
+
+fn deploy_js_as(c: &Client, auth: &str, verb: &str, src: &[u8]) -> Result<(), String> {
+    let h = [("authorization", auth), ("content-type", "text/javascript")];
+    status(
+        &c.send("POST", &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript"), &h, Some(src))?,
+        201,
+    )
+}
+
+fn put_obj_as(c: &Client, auth: &str, path: &str, body: &str) -> Result<(), String> {
+    let h = [("authorization", auth), ("content-type", "application/json")];
+    status(&c.send("PUT", &format!("/v1/{path}"), &h, Some(body.as_bytes()))?, 204)
+}
+
+fn subscribe_as(c: &Client, auth: &str, topic: &str, target: &str, event: Option<&str>) -> Result<Resp, String> {
+    let h = [("authorization", auth), ("content-type", "application/json")];
+    let body = match event {
+        Some(e) => format!(r#"{{"topic":"{topic}","target":"{target}","event":"{e}"}}"#),
+        None => format!(r#"{{"topic":"{topic}","target":"{target}"}}"#),
+    };
+    c.send("POST", "/v1/subscriptions", &h, Some(body.as_bytes()))
+}
+
+fn problem_code(r: &Resp) -> String {
+    serde_json::from_str::<serde_json::Value>(&r.body)
+        .ok()
+        .and_then(|v| v["restact_code"].as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+/// Poll `GET /v1/<path>` as `auth` until its body contains `needle` (5 s).
+fn poll_body(c: &Client, auth: &str, path: &str, needle: &str, secs: u64) -> Result<bool, String> {
+    for _ in 0..(secs * 10) {
+        let g = c.send("GET", &format!("/v1/{path}"), &[("authorization", auth)], None)?;
+        if g.body.contains(needle) {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(false)
+}
+
+fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
+    const D: &str = "§Verb subscriptions";
+    const GRANT: &str = r#""$policy":{"read":["owner","sub:bob"]}"#;
+    let groups_tok = std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty());
+    if !has_js {
+        let why = "needs a JS source tier to author the target";
+        for id in [
+            "AUTHZ/SUBREG-HIDDEN",
+            "AUTHZ/SUBREG-ATTENUATED",
+            "AUTHZ/SUBDELIVER-REVOKE",
+            "AUTHZ/SUBDELIVER-DELETE",
+        ] {
+            r.skip(id, D, why);
+        }
+        return;
+    }
+    let opt = Level::Optional("verb-subscriptions");
+
+    // Registration: an unreadable topic and an absent one are refused alike, 404.
+    r.run("AUTHZ/SUBREG-HIDDEN", D, opt, |c| {
+        put_obj_as(c, ah, "confrg/secret", r#"{"s":"v","$policy":{"read":["owner"]}}"#)?;
+        deploy_js_as(c, bh, "confrgb:mark", SUB_GATE_COUNTER_SRC)?;
+        deploy_js_as(c, ah, "confrga:mark", SUB_GATE_COUNTER_SRC)?;
+        let hidden = subscribe_as(c, bh, "confrg/secret", "confrgb:mark", None)?;
+        status(&hidden, 404)?;
+        let absent = subscribe_as(c, bh, "confrg/absent", "confrgb:mark", None)?;
+        status(&absent, 404)?;
+        if problem_code(&hidden) != "not-found" || problem_code(&hidden) != problem_code(&absent) {
+            return Err(format!(
+                "unreadable and absent must share restact_code `not-found`: {} vs {}",
+                problem_code(&hidden),
+                problem_code(&absent)
+            ));
+        }
+        // Control: the owner registers on her own topic.
+        status(&subscribe_as(c, ah, "confrg/secret", "confrga:mark", None)?, 201)
+    });
+
+    // Registration: readable only through a group matcher -> honest 403.
+    match groups_tok {
+        Some(g) => {
+            let gh = format!("Bearer {g}");
+            r.run("AUTHZ/SUBREG-ATTENUATED", D, opt, |c| {
+                put_obj_as(
+                    c,
+                    ah,
+                    "confrg/grp",
+                    r#"{"s":"v","$policy":{"read":["owner","group:builders"]}}"#,
+                )?;
+                deploy_js_as(c, &gh, "confrgg:mark", SUB_GATE_COUNTER_SRC)?;
+                // Control: the group token reads it.
+                status(&c.send("GET", "/v1/confrg/grp", &[("authorization", gh.as_str())], None)?, 200)?;
+                let resp = subscribe_as(c, &gh, "confrg/grp", "confrgg:mark", None)?;
+                status(&resp, 403)?;
+                if problem_code(&resp) != "forbidden" {
+                    return Err(format!("expected restact_code forbidden: {}", resp.body));
+                }
+                Ok(())
+            });
+        }
+        None => r.skip("AUTHZ/SUBREG-ATTENUATED", D, "needs RESTACT_TOKEN_GROUPS"),
+    }
+
+    // Delivery: granted -> fires; revoked -> a probe write does not; re-granted
+    // -> fires again (the positive controls make the negative mean something).
+    // The revocation PUT is itself the probe event: the gate reads state AFTER
+    // the write.
+    r.run("AUTHZ/SUBDELIVER-REVOKE", D, opt, |c| {
+        let put = |v: &str, grant: bool| {
+            let body = if grant {
+                format!(r#"{{"v":"{v}",{GRANT}}}"#)
+            } else {
+                format!(r#"{{"v":"{v}","$policy":{{"read":["owner"]}}}}"#)
+            };
+            put_obj_as(c, ah, "confrg/rv", &body)
+        };
+        put("0", true)?;
+        deploy_js_as(c, bh, "confrgr:bump", SUB_GATE_COUNTER_SRC)?;
+        status(&subscribe_as(c, bh, "confrg/rv", "confrgr:bump", None)?, 201)?;
+        put("1", true)?;
+        if !poll_body(c, bh, "confrgr", "\"n\":\"1\"", 15)? {
+            return Err("positive control: a granted write did not fire within 15s".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1200)); // beyond the default gap
+        put("2", false)?; // revoke; this write is the probe event
+        // A firing under process isolation spawns a worker (~1s+ cold), so give a
+        // would-be delivery of the revocation probe time to land before asserting
+        // it never does.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        if poll_body(c, bh, "confrgr", "\"n\":\"2\"", 6)? {
+            return Err("a delivery fired after read was revoked".into());
+        }
+        put("3", true)?; // re-grant
+        if !poll_body(c, bh, "confrgr", "\"n\":\"2\"", 15)? {
+            return Err("deliveries did not resume after the re-grant".into());
+        }
+        Ok(())
+    });
+
+    // Deletion is gated on the authorization the object had BEFORE removal. On a
+    // multi-node PostgreSQL host this case fails closed (ADR-0110 residual 1:
+    // the pre-delete snapshot does not cross the event transport); the
+    // conformance runner targets one node, so it asserts the single-node
+    // behaviour.
+    r.run("AUTHZ/SUBDELIVER-DELETE", D, opt, |c| {
+        for t in ["confrg/d1", "confrg/d2"] {
+            put_obj_as(c, ah, t, &format!(r#"{{"v":"0",{GRANT}}}"#))?;
+        }
+        // One recorder per topic, each bound to its OWN object, so two concurrent
+        // firings (process isolation) can never lose one another's write.
+        let rec = br#"function invoke(i){ obj.set("saw", "yes"); return "ok"; }"#;
+        deploy_js_as(c, bh, "confrgd1:rec", rec)?;
+        deploy_js_as(c, bh, "confrgd2:rec", rec)?;
+        status(&subscribe_as(c, bh, "confrg/d1", "confrgd1:rec", Some("onDelete"))?, 201)?;
+        status(&subscribe_as(c, bh, "confrg/d2", "confrgd2:rec", Some("onDelete"))?, 201)?;
+        // d2 is revoked BEFORE it is deleted; d1 stays readable.
+        put_obj_as(c, ah, "confrg/d2", r#"{"v":"1","$policy":{"read":["owner"]}}"#)?;
+        for t in ["confrg/d1", "confrg/d2"] {
+            status(&c.send("DELETE", &format!("/v1/{t}"), &[("authorization", ah)], None)?, 204)?;
+        }
+        if !poll_body(c, bh, "confrgd1", "\"saw\":\"yes\"", 15)? {
+            return Err("a reader at delete time did not receive onDelete".into());
+        }
+        // Let a would-be delivery for d2 land (worker spawn under process isolation).
+        std::thread::sleep(std::time::Duration::from_millis(4000));
+        let g = c.send("GET", "/v1/confrgd2", &[("authorization", bh)], None)?;
+        if g.body.contains("\"saw\":\"yes\"") {
+            return Err("onDelete reached a principal revoked before the delete".into());
+        }
+        Ok(())
+    });
 }
 
 // ---- reporting ------------------------------------------------------------

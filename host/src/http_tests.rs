@@ -10584,6 +10584,13 @@ async fn schedules_and_subscriptions_register_and_fire() {
     );
 
     // Subscriptions: topic-bound, optional event filter, min-gap rate limit.
+    // ADR-0110: the topic object must exist (and be readable by the
+    // registrant) before a subscription can bind it.
+    assert_eq!(
+        put_json_as(&st, "/v1/rooms/bar", &alice, b"{}").await,
+        StatusCode::NO_CONTENT,
+        "create the topic object first"
+    );
     let (s, b) = post_as(
         &st,
         "/v1/subscriptions",
@@ -13554,4 +13561,674 @@ async fn ordinary_bearer_data_plane_round_trip_is_unaffected() {
     assert_eq!(s, StatusCode::OK);
     assert!(b.contains("\"k\":\"v\""), "{b}");
     assert_eq!(delete_as(&st, "/v1/plain/1", &alice).await, StatusCode::NO_CONTENT);
+}
+
+// =========================================================================
+// ADR-0110: verb subscriptions are read-gated, at registration and at every
+// delivery (feature `verb-subscriptions-read-gate`).
+//
+// Registration is driven through the real router; delivery through the
+// `deliver_event` seam with synthetic events (the loops are thin wrappers
+// over it, exactly as `schedules_and_subscriptions_register_and_fire`).
+// "Counter unchanged" on bob's `bobw:mark` target is the proof a delivery
+// did not invoke it.
+// =========================================================================
+
+/// A JS-runner state for the read-gate tests: HS256 auth, optionally with
+/// prefix-policy inheritance (ADR-0062), a fresh `RegState` with the given
+/// per-owner subscription cap and min gap. `None` (a visible skip) when the runner artifact is absent, unless
+/// `RESTACT_REQUIRE_JS=1` (a missing artifact must then be a hard failure,
+/// never a silent green).
+fn rg_state_full(inherit: bool, max_subs: usize, gap_ms: u64) -> Option<Arc<AppState>> {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (ADR-0110 read-gate tests)");
+        return None;
+    }
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    if inherit {
+        exec.set_policy_inheritance(true);
+    }
+    // Production wires ONE bus into both the executor (lifecycle auto-publish)
+    // and `AppState`; `mk_state` gives `AppState` a separate one, so a test that
+    // taps the bus (D4/D5) must share the executor's, exactly as `lib.rs` does.
+    let bus = exec.event_bus();
+    let mut st = mk_state(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+    );
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    {
+        // Single owner here (bootstrap took no second ref).
+        let s = Arc::get_mut(&mut st).expect("sole owner");
+        s.event_bus = bus;
+        if inherit {
+            // Flip the discovery-advert flag to match the executor seam (the
+            // `auth_state_inherit` idiom).
+            s.policy_inheritance = true;
+        }
+    }
+    Some(with_regs(
+        st,
+        Arc::new(crate::registrations::RegState::new(
+            Arc::new(MemStore::new()),
+            true,
+            10,
+            32,
+            max_subs,
+            gap_ms,
+        )),
+    ))
+}
+
+/// Gap 0 and the default cap: every delivery the gate admits fires.
+fn rg_state(inherit: bool) -> Option<Arc<AppState>> {
+    rg_state_full(inherit, 32, 0)
+}
+
+/// `js_auth_inherit_state`: `js_auth_state` plus prefix-policy inheritance.
+fn js_auth_inherit_state() -> Option<Arc<AppState>> {
+    rg_state_full(true, 32, 10)
+}
+
+const RG_MARK_SRC: &str = r#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
+
+fn rg_tokens() -> (String, String, String, String) {
+    (
+        mint(r#"{"sub":"alice","exp":9999999999}"#),
+        mint(r#"{"sub":"bob","exp":9999999999}"#),
+        mint(r#"{"sub":"carol","exp":9999999999}"#),
+        mint(r#"{"sub":"bob","groups":["auditors"],"exp":9999999999}"#),
+    )
+}
+
+/// Upload the counting action `route` (bound object = the route's object) as `who`.
+async fn rg_upload_mark(st: &Arc<AppState>, route: &str, extra: &str, who: &str) {
+    let (s, b) = upload_src_as(
+        st,
+        &format!("verb={route}&kind=action{extra}&lang=text/javascript"),
+        who,
+        "text/javascript",
+        RG_MARK_SRC,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+}
+
+/// PUT `{"v":"<tag>"[, "$policy": policy]}` as `who`; asserts 204.
+async fn rg_put(st: &Arc<AppState>, path: &str, who: &str, tag: &str, policy: Option<&str>) {
+    let body = match policy {
+        Some(p) => format!(r#"{{"v":"{tag}","$policy":{p}}}"#),
+        None => format!(r#"{{"v":"{tag}"}}"#),
+    };
+    let s = put_json_as(st, &format!("/v1/{path}"), who, body.as_bytes()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "PUT {path}");
+}
+
+/// The counter `n` on `/v1/<path>` as `who` (0 when absent).
+async fn rg_n(st: &Arc<AppState>, path: &str, who: &str) -> u64 {
+    let (s, b) = get_as(st, &format!("/v1/{path}"), who).await;
+    if s != StatusCode::OK {
+        return 0;
+    }
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    match &v["n"] {
+        serde_json::Value::String(x) => x.parse().unwrap_or(0),
+        serde_json::Value::Number(x) => x.as_u64().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+async fn rg_subscribe(
+    st: &Arc<AppState>,
+    who: &str,
+    topic: &str,
+    target: &str,
+    event: Option<&str>,
+) -> (StatusCode, String) {
+    let body = match event {
+        Some(e) => format!(r#"{{"topic":"{topic}","target":"{target}","event":"{e}"}}"#),
+        None => format!(r#"{{"topic":"{topic}","target":"{target}"}}"#),
+    };
+    post_as(st, "/v1/subscriptions", who, body.as_bytes()).await
+}
+
+fn rg_event(topic: &str, name: &str, seq: u64) -> crate::events::Event {
+    crate::events::Event {
+        seq,
+        topic: topic.into(),
+        name: name.into(),
+        data: r#"{"object":"alice/secret","subject":"alice","m":"RG-CONTENT-7f3a"}"#.into(),
+        ..Default::default()
+    }
+}
+
+fn rg_live_len(st: &Arc<AppState>) -> usize {
+    st.regs.live.read().unwrap().len()
+}
+
+fn rg_problem(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("not a problem document ({e}): {body}"))
+}
+
+/// Insert a subscription record the way a pre-gate host would have created it
+/// (ADR-0110 D4): straight into the live registry, no gate.
+fn rg_insert_pre_gate(
+    st: &Arc<AppState>,
+    id: &str,
+    owner: &str,
+    target: &str,
+    topic: &str,
+    event: Option<&str>,
+) {
+    let rec = crate::store::RegistrationRecord {
+        id: id.into(),
+        kind: "subscription".into(),
+        owner: owner.into(),
+        target: target.into(),
+        interval_seconds: None,
+        topic: Some(topic.into()),
+        event: event.map(String::from),
+        created_at_unix: crate::store::now_unix(),
+        last_fired_unix: crate::store::now_unix(),
+    };
+    st.regs.live.write().unwrap().insert(id.into(), rec);
+}
+
+const RG_OWNER_ONLY: &str = r#"{"read":["owner"]}"#;
+const RG_OWNER_BOB: &str = r#"{"read":["owner","sub:bob"]}"#;
+
+// ---- registration gate ---------------------------------------------------
+
+/// R1: bob has no read on alice's object, so his `GET` and SSE subscribe are
+/// `404` -- and so is his verb-subscription registration, creating no record.
+#[tokio::test]
+async fn sub_registration_on_unreadable_topic_is_404_like_get_and_sse() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/secret", &alice, "s", Some(RG_OWNER_ONLY)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+
+    // Controls: the existing refusals the registration must match.
+    let (s, _) = get_as(&st, "/v1/alice/secret", &bob).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "control: GET");
+    let sse = Request::builder()
+        .method("GET")
+        .uri("/v1/alice/secret")
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {bob}"))
+        .body(Body::empty())
+        .unwrap();
+    let (s, _, _) = send(&st, sse).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "control: SSE subscribe");
+
+    let before = rg_live_len(&st);
+    let (s, b) = rg_subscribe(&st, &bob, "alice/secret", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "registration on an unreadable topic: {b}");
+    let p = rg_problem(&b);
+    assert_eq!(p["restact_code"], "not-found", "{b}");
+    assert!(
+        p["detail"].as_str().unwrap_or("").contains("no readable topic at 'alice/secret'"),
+        "{b}"
+    );
+    assert_eq!(rg_live_len(&st), before, "a refused registration creates no record");
+    let (_, list) = get_as(&st, "/v1/subscriptions", &bob).await;
+    assert!(!list.contains("alice/secret"), "not listed: {list}");
+}
+
+/// R2: no new existence oracle -- an unreadable topic and an absent one are
+/// refused identically.
+#[tokio::test]
+async fn sub_registration_404_is_identical_for_absent_and_unreadable() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/secret", &alice, "s", Some(RG_OWNER_ONLY)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+
+    let (s1, b1) = rg_subscribe(&st, &bob, "alice/secret", "bobw:mark", None).await;
+    let (s2, b2) = rg_subscribe(&st, &bob, "alice/never", "bobw:mark", None).await;
+    assert_eq!(s1, StatusCode::NOT_FOUND, "unreadable: {b1}");
+    assert_eq!(s2, StatusCode::NOT_FOUND, "absent: {b2}");
+    let (p1, p2) = (rg_problem(&b1), rg_problem(&b2));
+    assert_eq!(p1["restact_code"], p2["restact_code"]);
+    assert_eq!(p1["type"], p2["type"]);
+    let d1 = p1["detail"].as_str().unwrap().replace("alice/secret", "<P>");
+    let d2 = p2["detail"].as_str().unwrap().replace("alice/never", "<P>");
+    assert_eq!(d1, d2, "detail identical once the path is substituted");
+}
+
+/// R3: a topic must exist to be subscribed to -- even for its future owner.
+#[tokio::test]
+async fn sub_registration_on_absent_topic_is_404_even_for_its_future_owner() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, _, _, _) = rg_tokens();
+    rg_upload_mark(&st, "alicew:mark", "", &alice).await;
+
+    let (s, b) = rg_subscribe(&st, &alice, "alice/notyet", "alicew:mark", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "absent topic: {b}");
+    assert_eq!(rg_live_len(&st), 0);
+
+    let s = put_json_as(&st, "/v1/alice/notyet", &alice, b"{}").await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, b) = rg_subscribe(&st, &alice, "alice/notyet", "alicew:mark", None).await;
+    assert_eq!(s, StatusCode::CREATED, "once created it registers: {b}");
+}
+
+/// R4 (green today): the gate does not over-refuse a readable topic.
+#[tokio::test]
+async fn sub_registration_on_readable_topic_succeeds() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "s", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(rg_problem(&b)["owner"], "bob", "{b}");
+}
+
+/// R5: a requester who can read only through a `group:` matcher gets an honest
+/// `403` -- the subject-only registrant could never receive a delivery.
+#[tokio::test]
+async fn sub_registration_refuses_attenuated_registrant_403() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, _, _, bobg) = rg_tokens();
+    rg_put(
+        &st,
+        "alice/audit",
+        &alice,
+        "s",
+        Some(r#"{"read":["owner","group:auditors"]}"#),
+    )
+    .await;
+    rg_upload_mark(&st, "bobw:mark", "", &bobg).await;
+
+    let (s, b) = get_as(&st, "/v1/alice/audit", &bobg).await;
+    assert_eq!(s, StatusCode::OK, "control: the group token reads it: {b}");
+    let before = rg_live_len(&st);
+    let (s, b) = rg_subscribe(&st, &bobg, "alice/audit", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let p = rg_problem(&b);
+    assert_eq!(p["restact_code"], "forbidden", "{b}");
+    assert!(
+        p["detail"].as_str().unwrap_or("").contains("subject-only"),
+        "the detail names the attenuation: {b}"
+    );
+    assert_eq!(rg_live_len(&st), before, "no record created");
+}
+
+/// R6: the gate resolves the EFFECTIVE policy -- an anchor's inherited grant
+/// admits a descendant; the descendant's own `$policy` overrides it.
+#[tokio::test]
+async fn sub_registration_honours_inherited_anchor_and_own_policy_opt_out() {
+    let Some(st) = js_auth_inherit_state() else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    let anchor = r#"{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+    rg_put(&st, "alicews", &alice, "a", Some(anchor)).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/alicews/doc", &alice, b"{}").await,
+        StatusCode::NO_CONTENT
+    );
+    rg_put(&st, "alicews/private", &alice, "p", Some(RG_OWNER_ONLY)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+
+    let (s, b) = rg_subscribe(&st, &bob, "alicews/doc", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::CREATED, "inherited grant admits bob: {b}");
+    let before = rg_live_len(&st);
+    let (s, b) = rg_subscribe(&st, &bob, "alicews/private", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "own $policy opts out of the anchor: {b}");
+    assert_eq!(rg_live_len(&st), before);
+}
+
+/// R7: the gate sits after the target checks and BEFORE the cap.
+#[tokio::test]
+async fn sub_registration_gate_order_target_first_then_topic_then_cap() {
+    let Some(st) = rg_state_full(false, 1, 0) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/secret", &alice, "s", Some(RG_OWNER_ONLY)).await;
+    rg_put(&st, "alice/shared", &alice, "s", Some(RG_OWNER_BOB)).await;
+    rg_put(&st, "alice/shared2", &alice, "s", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=bobw:peek&kind=function&lang=text/javascript",
+        &bob,
+        "text/javascript",
+        r#"function invoke(i){ return "f"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::CREATED, "bob now holds his one subscription: {b}");
+
+    let (s, b) = rg_subscribe(&st, &bob, "alice/secret", "bobw:peek", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "(a) the target check still comes first: {b}");
+    let (s, b) = rg_subscribe(&st, &bob, "alice/secret", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "(b) the topic gate comes before the cap: {b}");
+    let (s, b) = rg_subscribe(&st, &bob, "alice/shared2", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "(c) a readable topic reaches the cap: {b}");
+}
+
+/// R8 (green today): the host-topic branch is the authenticated-principal rule.
+#[tokio::test]
+async fn sub_registration_host_topic_rule_unchanged() {
+    let Some(st) = rg_state(false) else { return };
+    let (_, bob, _, _) = rg_tokens();
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = rg_subscribe(&st, &bob, "@host/checkpoint", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, _) = post(
+        &st,
+        "/v1/subscriptions",
+        br#"{"topic":"@host/checkpoint","target":"bobw:mark"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous under auth");
+}
+
+/// R9 (green today): a sub-token never reaches the gate (ADR-0092 D4).
+#[tokio::test]
+async fn sub_registration_by_sub_token_still_refused_before_the_gate() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "s", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let v = mint_sub_token_as(&st, &bob, &serde_json::json!({"prefix": "alice/shared"})).await;
+    let sub = v["token"].as_str().unwrap().to_string();
+    let (s, b) = rg_subscribe(&st, &sub, "alice/shared", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("path-scoped sub-token"), "the existing refusal: {b}");
+}
+
+// ---- delivery gate -------------------------------------------------------
+
+/// D1: a record created through the defect (pre-gate) on a topic its registrant
+/// cannot read is skipped -- not invoked, not deleted, and nothing leaks.
+#[tokio::test]
+async fn pre_gate_subscription_on_unreadable_topic_is_skipped_not_deleted() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/secret", &alice, "s", Some(RG_OWNER_ONLY)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    rg_insert_pre_gate(&st, "sub-pre-1", "bob", "bobw:mark", "alice/secret", None);
+
+    let (s, before) = get_as(&st, "/v1/subscriptions/sub-pre-1", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{before}");
+    let keys = |b: &str| -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(b).unwrap();
+        v.as_object().unwrap().keys().cloned().collect()
+    };
+    let keys_before = keys(&before);
+
+    let n = crate::registrations::deliver_event(&st, &rg_event("alice/secret", "onChange", 1)).await;
+    assert_eq!(n, 0, "the read gate skips the delivery");
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "the target was not invoked");
+    assert!(st.regs.live.read().unwrap().contains_key("sub-pre-1"), "skipped, not deleted");
+    let (s, after) = get_as(&st, "/v1/subscriptions/sub-pre-1", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{after}");
+    assert_eq!(keys(&after), keys_before, "a skip leaves no registrant-visible field");
+}
+
+/// D2: revocation and re-grant take effect at the next event, both directions.
+#[tokio::test]
+async fn delivery_tracks_revocation_and_regrant() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let ev = |seq| rg_event("alice/shared", "onChange", seq);
+    assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
+    rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
+    assert_eq!(crate::registrations::deliver_event(&st, &ev(2)).await, 0, "revoked");
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "not invoked while revoked");
+    rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
+    assert_eq!(crate::registrations::deliver_event(&st, &ev(3)).await, 1, "re-granted");
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 2);
+}
+
+/// D3: anchor-policy changes and a descendant's own policy are re-resolved at
+/// each delivery.
+#[tokio::test]
+async fn delivery_tracks_anchor_policy_changes() {
+    let Some(st) = rg_state(true) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    let open = r#"{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+    let shut = r#"{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}"#;
+    rg_put(&st, "alicews", &alice, "a1", Some(open)).await;
+    assert_eq!(
+        put_json_as(&st, "/v1/alicews/doc", &alice, b"{}").await,
+        StatusCode::NO_CONTENT
+    );
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alicews/doc", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+
+    let ev = |seq| rg_event("alicews/doc", "onChange", seq);
+    assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 1);
+    rg_put(&st, "alicews", &alice, "a2", Some(shut)).await;
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &ev(2)).await,
+        0,
+        "the anchor's read narrowed"
+    );
+    rg_put(&st, "alicews/doc", &alice, "d", Some(RG_OWNER_BOB)).await;
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &ev(3)).await,
+        1,
+        "the descendant's own policy admits bob again"
+    );
+}
+
+/// Subscribe bob to `alice/gone` (readable, or readable-then-revoked) for
+/// `onDelete`, delete it as alice, and return the real `onDelete` event the bus
+/// published (it carries `delete_pre_attrs`).
+async fn rg_delete_and_tap(st: &Arc<AppState>, alice: &str, revoke_first: bool) -> crate::events::Event {
+    let mut tap = st.event_bus.tap_subscribe();
+    if revoke_first {
+        rg_put(st, "alice/gone", alice, "2", Some(RG_OWNER_ONLY)).await;
+    }
+    assert_eq!(delete_as(st, "/v1/alice/gone", alice).await, StatusCode::NO_CONTENT);
+    loop {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), tap.recv())
+            .await
+            .expect("an onDelete event within 5s")
+            .expect("tap open");
+        if ev.name == "onDelete" && ev.topic == "alice/gone" {
+            assert!(ev.delete_pre_attrs.is_some(), "the real event carries the snapshot");
+            return ev;
+        }
+    }
+}
+
+/// D4 (green today): a reader at delete time receives the `onDelete`.
+#[tokio::test]
+async fn on_delete_delivered_to_a_reader_at_delete_time() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/gone", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/gone", "bobw:mark", Some("onDelete")).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let ev = rg_delete_and_tap(&st, &alice, false).await;
+    assert_eq!(crate::registrations::deliver_event(&st, &ev).await, 1);
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
+}
+
+/// D5: revoked BEFORE the delete -> the pre-delete authorization denies bob.
+#[tokio::test]
+async fn on_delete_withheld_from_a_principal_revoked_before_delete() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/gone", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/gone", "bobw:mark", Some("onDelete")).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let ev = rg_delete_and_tap(&st, &alice, true).await;
+    assert_eq!(crate::registrations::deliver_event(&st, &ev).await, 0);
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 0, "not invoked");
+}
+
+/// D6: an `onDelete` with no pre-delete snapshot fails closed, even on a topic
+/// the registrant can read (a forged event, or one that crossed PostgreSQL).
+#[tokio::test]
+async fn on_delete_without_snapshot_fails_closed_even_on_a_readable_topic() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &rg_event("alice/shared", "onChange", 1)).await,
+        1,
+        "control: a readable topic delivers"
+    );
+    let forged = crate::events::Event {
+        delete_pre_attrs: None,
+        ..rg_event("alice/shared", "onDelete", 2)
+    };
+    assert_eq!(crate::registrations::deliver_event(&st, &forged).await, 0);
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 1, "the forged onDelete invoked nothing");
+}
+
+/// D7: a subscription binds a PATH -- after deletion and on re-creation the
+/// current object's policy decides.
+#[tokio::test]
+async fn events_after_delete_and_on_recreation_follow_the_new_object() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/re", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/re", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(delete_as(&st, "/v1/alice/re", &alice).await, StatusCode::NO_CONTENT);
+
+    let ev = |seq| rg_event("alice/re", "onChange", seq);
+    assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "absent path");
+    rg_put(&st, "alice/re", &alice, "2", Some(RG_OWNER_ONLY)).await;
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &ev(2)).await,
+        0,
+        "re-created under a policy that denies bob"
+    );
+    rg_put(&st, "alice/re", &alice, "3", Some(RG_OWNER_BOB)).await;
+    assert_eq!(crate::registrations::deliver_event(&st, &ev(3)).await, 1, "admits bob again");
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
+}
+
+async fn rg_upload_fwd(st: &Arc<AppState>, carol: &str) {
+    rg_upload_mark(st, "carolr:fwd", "&runs_as=owner", carol).await;
+}
+
+/// D8: the gate uses the REGISTRANT, never the target's run-as owner (no
+/// confused deputy through a `runs_as=owner` relay that can read more).
+#[tokio::test]
+async fn gate_uses_registrant_not_runs_as_owner_target() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, carol, _) = rg_tokens();
+    rg_put(
+        &st,
+        "alice/c",
+        &alice,
+        "s",
+        Some(r#"{"read":["owner","sub:carol"]}"#),
+    )
+    .await;
+    rg_upload_fwd(&st, &carol).await;
+
+    let (s, b) = rg_subscribe(&st, &bob, "alice/c", "carolr:fwd", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "(a) bob cannot read alice/c: {b}");
+    rg_insert_pre_gate(&st, "sub-pre-8", "bob", "carolr:fwd", "alice/c", None);
+    let n = crate::registrations::deliver_event(&st, &rg_event("alice/c", "onChange", 1)).await;
+    assert_eq!(n, 0, "(b) a pre-gate record is skipped on the registrant's authority");
+    assert_eq!(rg_n(&st, "carolr", &carol).await, 0, "carol's relay never ran");
+}
+
+/// D9 (green today): requiring the run-as owner to read too is REJECTED
+/// (ADR-0110 alternative B) -- a conjunction gate would fail this.
+#[tokio::test]
+async fn gate_does_not_require_the_runs_as_owner_to_read() {
+    let Some(st) = rg_state(false) else { return };
+    let (alice, bob, carol, _) = rg_tokens();
+    rg_put(&st, "alice/b", &alice, "s", Some(RG_OWNER_BOB)).await;
+    rg_upload_fwd(&st, &carol).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/b", "carolr:fwd", None).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let n = crate::registrations::deliver_event(&st, &rg_event("alice/b", "onChange", 1)).await;
+    assert_eq!(n, 1);
+    assert_eq!(rg_n(&st, "carolr", &carol).await, 1);
+}
+
+/// D10: a skip never records the min gap, so the next PERMITTED delivery is not
+/// suppressed by it; a delivery that does fire still starts the gap.
+#[tokio::test]
+async fn skip_does_not_consume_the_min_gap() {
+    let Some(st) = rg_state_full(false, 32, 60_000) else { return };
+    let (alice, bob, _, _) = rg_tokens();
+    rg_put(&st, "alice/shared", &alice, "1", Some(RG_OWNER_BOB)).await;
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    let (s, b) = rg_subscribe(&st, &bob, "alice/shared", "bobw:mark", None).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    rg_put(&st, "alice/shared", &alice, "2", Some(RG_OWNER_ONLY)).await;
+
+    let ev = |seq| rg_event("alice/shared", "onChange", seq);
+    assert_eq!(crate::registrations::deliver_event(&st, &ev(1)).await, 0, "revoked: skipped");
+    rg_put(&st, "alice/shared", &alice, "3", Some(RG_OWNER_BOB)).await;
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &ev(2)).await,
+        1,
+        "the skip left no gap behind"
+    );
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &ev(3)).await,
+        0,
+        "control: the gap is still enforced after a real firing"
+    );
+}
+
+/// D11: under auth, an anonymous registrant on a host topic is skipped.
+#[tokio::test]
+async fn host_topic_delivery_skips_anonymous_registrant_under_auth() {
+    let Some(st) = rg_state(false) else { return };
+    let (_, bob, _, _) = rg_tokens();
+    rg_upload_mark(&st, "bobw:mark", "", &bob).await;
+    rg_insert_pre_gate(&st, "sub-pre-anon", "anonymous", "bobw:mark", "@host/checkpoint", None);
+    rg_insert_pre_gate(&st, "sub-pre-bob", "bob", "bobw:mark", "@host/checkpoint", None);
+    let ev = rg_event("@host/checkpoint", "checkpoint-finished", 1);
+    assert_eq!(
+        crate::registrations::deliver_event(&st, &ev).await,
+        1,
+        "only bob's record delivers"
+    );
+    assert_eq!(rg_n(&st, "bobw", &bob).await, 1);
+}
+
+// ---- discovery -----------------------------------------------------------
+
+/// T1: the gate token is advertised wherever `verb-subscriptions` is.
+#[tokio::test]
+async fn verb_subscriptions_read_gate_token_advertised_with_verb_subscriptions() {
+    let st = fresh_state();
+    let (_s, _h, b) = send(
+        &st,
+        Request::builder()
+            .method("GET")
+            .uri("/.well-known/restact")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let doc: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&b)).unwrap();
+    let feats: Vec<&str> = doc["service"]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(feats.contains(&"verb-subscriptions"), "sanity: {feats:?}");
+    assert!(feats.contains(&"verb-subscriptions-read-gate"), "features: {feats:?}");
 }
