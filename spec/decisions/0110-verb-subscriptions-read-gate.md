@@ -74,6 +74,13 @@ Both gates are evaluated against the **registrant**: the attenuated, subject-onl
 There is one exception, stage 1 of the registration gate (D2). It checks the **requesting
 principal**, because its only job is to decide whether the response may disclose existence.
 
+**Premise: which principal becomes the registrant.** The registrant is whichever principal reaches
+the gate after `create_registration`'s existing credential checks. Today that is the authenticated
+caller (`principal.label()`), after `deny_unscoped` has refused ADR-0092 sub-tokens. This ADR does
+not decide how an on-behalf-of (delegated) token, reserved for ADR-0109, is treated there. ADR-0109
+must decide whether such a token is refused before the gate, or which subject it yields as the
+registrant. Whatever it decides, this gate then applies to that subject unchanged.
+
 The gate **never** looks at the target verb's execution identity. Here is why:
 
 - **The registrant decides where the topic's events go.** A delivery passes the topic's events to
@@ -126,9 +133,24 @@ non-addressable topic and before the `429` cap check. The checks run in two stag
    caller also cannot read, otherwise an honest `403`) and ADR-0045's own `403` for a target the
    attenuated registrant cannot execute.
 
-Stage 1 can be checked first because attenuation is monotone. Object policies are OR-lists of allow
-matchers with no deny form, so whatever the subject-only registrant may read, the full requester may
-read as well.
+Stage 1 can be checked first because it evaluates the full requester, whom any matching `deny` rule
+already blocks. Stage 2 runs only for a requester who passed stage 1, so the split never discloses
+existence, with or without `deny` rules.
+
+**Attenuation never escapes a `deny` rule (fail closed).** The draft's canonical policy model is
+deny-overrides with default-deny. The deny-free OR-list is the simple profile, and a server that
+implements only that profile must say so (draft §Authorization and Identity). On a server that
+accepts `deny` rules, removing the registrant's roles, groups, scopes and claims could *widen* what it
+may read: a `deny` keyed on `group:contractors` would no longer match a registrant stripped of its
+groups. Revoking through a `deny` rule would then never stop a subscription. So the draft requires
+such a server to treat **every `deny` rule whose matcher depends on a role, group, scope or claim as
+matching the attenuated registrant**, at registration (stage 2) and at every delivery (D3). This
+keeps the draft's rule that attenuation only narrows and never widens (draft §Path-scoped
+sub-tokens). It refuses some registrants that a full re-derivation of their claims would admit. That
+is the fail-closed cost, and it is accepted because the registrant's claims cannot be re-derived at
+delivery time without a live credential. The reference host is deny-free (its `ObjectPolicy` has
+only `read`/`write`/`delete` allow lists, and it rejects deny-bearing policies), so it is
+unaffected, and no reference-host or conformance test can exercise the clause (see Testing).
 
 **A topic must exist to be subscribed to.** A topic that is absent at registration is refused
 `404`, as an SSE subscribe to it already is. That ends two patterns the reference tests use today:
@@ -149,9 +171,10 @@ configured (the M3 mutation gate), so the registration side changes nothing for 
 ### D3 — Delivery: re-checked at every delivery, before anything else is spent
 
 In `deliver_event`, for each subscription that matches on topic and event-name filter, the gate is
-evaluated **first**: before the min-gap check, before `claim_subscription_fire`, before the quota
-pre-check inside `fire`, and before the payload is built. It is evaluated against the registrant and
-against current store state.
+evaluated **first**: before the min-gap check, before the quota pre-check inside `fire`, and before
+the payload is built. It is evaluated against the registrant and against current store state. If it
+admits, the existing order follows unchanged: min gap, then `claim_subscription_fire`, then `fire`.
+If it refuses, the delivery is a skip (below), and the skip itself takes the per-event claim.
 
 | Event | Admit when | Skip reason |
 |---|---|---|
@@ -166,17 +189,39 @@ subtree SSE gate already applies (`lib.rs` `sse_subscribe`). It fails closed. An
 host deletion that crossed the PostgreSQL transport. The implementer **should** factor this table
 into **one** helper, used both by the subtree SSE branch (whose behavior must not change) and by
 `deliver_event`, so the two read gates cannot drift apart. The helper's name and location belong to
-the implementer.
+the implementer. In its `onDelete` branch, a snapshot with **no attributes** counts as unreadable,
+just as `object_directly_readable` requires non-empty attributes in the other branch.
+`object_readable_from_snapshot` has no such check today, and without it the two branches could
+disagree about an empty object.
 
-**A skip has no side effects.** The target is not invoked. The quota is not checked or debited.
-Nothing is written to `sub_last_fired`, so a skip never uses up the min gap that a later permitted
-delivery needs. The cross-node claim is never attempted, so on PostgreSQL a node that skips never
-takes the claim away from a node that would deliver. No retry, no queue, no deferral. No span is
-created and nothing on the subscription resource changes. A skip must also stay invisible to the
-registrant: a `lastSkippedAt` field or a skip counter would tell the registrant that an object it
-cannot read has changed, which is the metadata leak this ADR closes.
+**A skip is final, and spends nothing that belongs to a later event.**
 
-**The log line.** The ruling requires a log. Each skip writes exactly one stderr line:
+- The target is not invoked. The quota is not checked or debited.
+- Nothing is written to `sub_last_fired`, so a skip never uses up the min gap that a later permitted
+  delivery needs.
+- The skip **takes the same per-event claim a delivery takes**, `claim_subscription_fire(rec.id,
+  ev.seq)`, and drops the event whether or not it wins the claim. This records the pair
+  `(subscription, event)` as decided. On PostgreSQL every node starts its event listener at
+  `last_seen = 0` and drains the retained `event_log` rows through the subscription loop
+  (`pg/events.rs`), so a skipped pair left unclaimed would be evaluated again after a restart. If the
+  registrant had been granted read access in between, or the path re-created under a policy that
+  admits it, the event would be delivered after the fact. That is a deferred retry, which the ruling
+  forbids. The claim key is per event, so taking it can never suppress a *later* event. On the
+  in-process coordinator the claim is a no-op that always succeeds, and nothing replays events into
+  the subscription loop there.
+- No retry, no queue, no deferral. No span is created and nothing on the subscription resource
+  changes.
+- A skip must also stay invisible to the registrant: a `lastSkippedAt` field or a skip counter would
+  tell the registrant that an object it cannot read has changed, which is the metadata leak this ADR
+  closes.
+
+A cross-node race fails closed. If node A evaluates before a re-grant and node B after it, whichever
+node claims first decides. If A wins, the event is skipped. If B wins, the event is delivered, which
+B's evaluation admitted.
+
+**The log line.** The ruling requires a log. Each skip writes exactly one stderr line, emitted by
+the node that wins the claim. A node that loses it, or a restart drain that meets an already-decided
+pair, writes nothing, so one skipped pair is logged once across the cluster:
 
 ```text
 tracing::warn!(target: TARGET_REGISTRATIONS,
@@ -230,12 +275,16 @@ event**, in both directions:
   (`not-readable`). A subscription binds a **path**, not an object identity. If someone re-creates
   the path, the new object's policy decides each delivery from then on. A re-creation under a policy
   that denies the registrant delivers nothing, and one that admits the registrant resumes delivery.
-  Nothing from the old object can reach the registrant through the new one.
+  Nothing from the old object can reach the registrant through the new one, because every event that
+  was skipped while the registrant could not read is a decided pair that is never re-evaluated (D3).
 
-**Delivered events reflect read authority at delivery time, not at publish time.** An event
-published while Bob could not read the topic, and delivered after Alice granted him read access, is
-delivered. Live delivery is effectively immediate, so the window is milliseconds. SSE already
-behaves this way: a reader who subscribes now receives the topic's retained earlier events.
+**The gate reflects read authority at the first delivery attempt for each (subscription, event)
+pair, and that verdict is final.** Live delivery attempts each event as it is published, so the gap
+between publishing and the verdict is normally milliseconds. An event published while Bob could not
+read the topic is skipped then, and a later grant never brings it back. The one way a pair can be
+attempted for the first time long after publication is a PostgreSQL node's start-up drain of retained
+events that no node had attempted. That drain is pre-existing behavior (a `DEFERRED.md` row), and the
+gate then evaluates the authority in force at that attempt.
 
 ### D6 — Discovery: a new token, required alongside `verb-subscriptions`, with no opt-out
 
@@ -346,9 +395,17 @@ The full setup for each case is in the consumer's test plan
   rule against redefining a token, and a client could not tell a gated server from an ungated one.
 - **L. Log a skip at `debug`, or not at all.** Rejected. The ruling says "and logged", and an operator
   has no other way to find stale or hostile subscriptions.
-- **M. Evaluate the gate after the cross-node claim, or after the min gap.** Rejected. A node that
-  cannot admit (on PostgreSQL, one without the snapshot) would take the claim and drop the delivery
-  for the whole cluster. A skip that recorded the min gap would suppress the next permitted delivery.
+- **M. Evaluate the gate after the min gap, or leave a skipped event unclaimed.** Rejected. A skip
+  that recorded the min gap would suppress the next permitted delivery, so the gate runs first. A skip
+  that left the per-event claim untaken would be evaluated again by a PostgreSQL node's restart drain,
+  and could deliver the event later, which is a deferred retry (D3). Taking the claim costs nothing:
+  the key is per event, and every node reaches the same verdict from the same shared state (no
+  PostgreSQL node has a delete snapshot, residual 1), apart from a race at a policy change, which
+  fails closed.
+- **N. Skip events at or below a node's start-up high-water mark instead of claiming skips.** Not
+  chosen. It would also fix the pre-existing restart-drain re-deliveries (the `DEFERRED.md` row), but
+  it changes when *admitted* events are delivered, which is outside the ruling. The per-event claim
+  fixes the ruling's case with no change to admitted deliveries.
 
 ## Consequences
 
@@ -378,7 +435,9 @@ The full setup for each case is in the consumer's test plan
 - **Downstream reach (the consumer's three channels).** The gate is enforced by the server, so it
   applies identically to the consumer's web UI, its sidecar agent and its plugin agent. None of them
   can register or receive anything the registrant cannot read, and none needs a channel-parity
-  exception. Each channel only has to surface the `404`/`403` refusal.
+  exception. Each channel only has to surface the `404`/`403` refusal. When the consumer adopts this
+  (its pin bump), the subscribe-before-create `404` needs user-facing copy: the sidecar's
+  registration path today surfaces it only as a raw `host-refused-registration` detail.
 
 ## Residual risk, stated
 
@@ -386,7 +445,8 @@ The full setup for each case is in the consumer's test plan
    `#[serde(skip)]`, and the LISTEN loop rebuilds every event from its row
    (`pg/events.rs`: `Event { seq, topic, name, data, ..Default::default() }`). This includes the
    origin node, which also receives its own event through LISTEN. Every subscription's topic
-   `onDelete` therefore fails closed with `no-pre-delete-snapshot`, logged once per node. This is
+   `onDelete` therefore fails closed with `no-pre-delete-snapshot`, logged once by the node that
+   claims the pair (D3). This is
    **pre-existing for ADR-0083's subtree SSE** on PostgreSQL, which suppresses every descendant
    `onDelete` for the same reason. This ADR does not introduce that gap, but it widens its reach.
    Fixing both needs the snapshot carried across the transport. It fails closed, so it was ruled a
@@ -395,7 +455,10 @@ The full setup for each case is in the consumer's test plan
 2. **Log volume.** Each event writes one `warn` line per matching subscription that fails the gate,
    bounded by the per-owner cap times the number of owners matching that topic. A hostile pre-gate
    subscription on a busy topic is loud, which is the point. A stale one is loud until its owner
-   deletes it. Rate-limiting the lines is not part of this change.
+   deletes it. Rate-limiting the lines is not part of this change. On PostgreSQL a node's start-up
+   drain re-evaluates up to `RESTACT_PG_EVENT_LOG_CAP` retained events at once. Pairs already decided
+   are silent (D3), so the burst is bounded by the retained events no node had attempted, times the
+   failing subscriptions on each event's topic.
 3. **SSE exact-topic streams are gated only when they open** (no per-event check), bounded by
    `RESTACT_SSE_MAX_SECS` (default 1 h). On SSE, a revoked reader therefore keeps receiving a topic's
    events until the stream next reconnects. Verb subscriptions have no lifetime bound, which is why
@@ -432,16 +495,26 @@ in the consumer's test plan:
   site, plus the two gap-test fixtures.
 - **`scripts/schedule-test.sh`:** a black-box `404` refusal, delivery stopping after a revocation,
   and the token present when events are on and absent under `RESTACT_DISABLE_EVENTS=1`.
-- **`scripts/postgres-test.sh`:** the cross-node dedupe fixture moves to `onChange`, plus a two-node
-  skip assertion that one node's skip never consumes the claim.
+- **`scripts/postgres-test.sh`:**
+  - the cross-node dedupe fixture moves to `onChange`;
+  - a two-node assertion that a skipped event is delivered by no node, while the next event after a
+    re-grant is delivered exactly once;
+  - a **restart leg** for D3's finality: skip an event, re-grant read, restart the node so its
+    listener drains the retained log from `last_seen = 0`, and assert that the skipped event is never
+    delivered.
+- **The deny clause (D2) is not testable here.** The reference host is deny-free and rejects
+  deny-bearing policies, and no registered feature token says a server accepts `deny` rules, so a
+  conformance case would have nothing to gate on. A deny-capable implementation must test the clause
+  itself.
 - **Conformance:** the D8 cases.
 - **Both executor backends:** this repo's rule. `schedule-test.sh` already runs the subscription leg
   under `RESTACT_ISOLATION=process`.
 
 ## Follow-up ADR candidates
 
-Ruled follow-ups (Chris, 2026-10-05). Each is the same metadata-disclosure class as this ADR,
-reached by a different mechanism. Neither is changed here.
+Items 1 and 2 are ruled follow-ups (Chris, 2026-10-05). Each is the same metadata-disclosure class as
+this ADR, reached by a different mechanism. Item 3 came from the ADR's review and is the same widening
+that D2's deny clause closes. None is changed here.
 
 1. **Lifecycle hooks resolved from an ancestor** (residual 4). An ancestor's hook fires, as the
    hook's owner, on a descendant's mutation and receives `{event, object, subject}`, even when the
@@ -452,6 +525,12 @@ reached by a different mechanism. Neither is changed here.
    only when it opens, so a revoked reader keeps receiving the topic's events until the stream
    reconnects, at most `RESTACT_SSE_MAX_SECS` later. A candidate fix is a per-event gate on the exact
    topic, which the subtree branch already has.
+3. **Attenuation under `deny` rules elsewhere in the draft** (review B1 follow-up, outside Ruling 16).
+   The same latent widening that D2's fail-closed clause closes for subscriptions exists in the
+   pre-existing attenuation rules for `runs_as=owner` execution and for path-scoped sub-tokens. On a
+   deny-capable server, stripping roles, groups, scopes or claims there could also escape a `deny`
+   rule. A candidate fix is a draft-wide clause: a `deny` rule keyed on a stripped matcher matches the
+   attenuated principal. The reference host is deny-free, so this is a text-only risk today.
 
 ## Open questions: resolved, Chris 2026-10-05
 

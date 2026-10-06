@@ -1580,13 +1580,21 @@ The registrant chooses where the topic's events go, so the registrant's authorit
 them; a target's execution identity can also change after registration (a redeploy, or a more
 specific definition that later shadows a wildcard one, {{resolution}}).
 
-**At registration.** A server MUST refuse to create a subscription whose topic the requesting
-principal could not `GET` ({{authz}}), and MUST give an absent topic and an unreadable topic the
-same refusal: `404` `not-found`, as the SSE subscribe and the data-plane `GET` would answer the same
+**Attenuation never escapes a `deny` rule.** On a server that accepts `deny` rules ({{authz}}),
+removing the registrant's roles, groups, scopes, or claims could otherwise widen what it may read: a
+`deny` rule keyed on a matcher the attenuated registrant no longer carries would stop matching. Such a
+server MUST treat every `deny` rule whose matcher depends on a role, group, scope, or claim as
+**matching** the attenuated registrant, both at registration and at every delivery, so that
+attenuation only narrows and never widens ({{path-scoped-tokens}}). A server that implements only the
+deny-free simple profile is unaffected.
+
+**At registration.** A server MUST refuse to create a subscription whose topic object the requesting
+principal is not authorized to read ({{authz}}), and MUST give an absent topic and an unreadable
+topic the same refusal: `404` `not-found`, the refusal an SSE subscribe to the topic gives the same
 principal. A subscription to a topic that does not exist yet is therefore refused; the topic object
-is created first. When the requester can read the topic but the attenuated registrant authority
-could not, the server MUST refuse the registration, and SHOULD do so with `403` `forbidden`, since
-that refusal discloses nothing the requester's own `GET` does not. A reserved host topic
+is created first. When the requester is authorized to read the topic but the attenuated registrant
+authority is not, the server MUST refuse the registration, and SHOULD do so with `403` `forbidden`,
+since that refusal discloses nothing the requester could not already learn by reading the topic. A reserved host topic
 ({{event-publish}}) has no backing object; it is subscribable only by an authenticated principal on
 a deployment where authentication is configured, as for SSE.
 
@@ -1603,8 +1611,12 @@ authorization.
 
 **A refused delivery is skipped.** It is not delivered, not retried, and not deferred. The target is
 not invoked, no quota or cost is charged to the registrant, and the skip MUST NOT consume any
-per-subscription rate allowance or cross-node delivery claim the server applies, so that it never
-suppresses a later delivery that is permitted. A skip MUST NOT be observable to the registrant
+per-subscription rate allowance the server applies (such as a minimum interval between deliveries),
+so that it never suppresses a permitted delivery of a later event. A skip is final: a server MUST
+NOT deliver a skipped (subscription, event) pair later — including through a replay, a catch-up, or
+a restart's drain of retained events — even if the registrant has since become authorized to read
+the topic. A server that deduplicates deliveries across nodes can meet this by recording a skipped
+pair exactly as it records a delivered one. A skip MUST NOT be observable to the registrant
 through the subscription resource or any other surface (a skip count or timestamp would itself
 disclose that the unreadable topic changed). A server SHOULD record each skip in an operator-facing
 log identifying the subscription and the registrant; any such record MUST NOT carry the event's
