@@ -13817,8 +13817,10 @@ async fn owner_shadow_of_native_keeps_native_policy() {
             crate::wasm_exec::VerbKind::Function,
             crate::policy::Policy {
                 owner: "alice".to_string(),
-                read: vec![crate::policy::Subject::Owner],
-                execute: vec![crate::policy::Subject::Owner],
+                // Deliberately NOT the born policy (all owner): a mutant that
+                // gives the shadowing upload the born policy must change this.
+                read: vec![crate::policy::Subject::Public],
+                execute: vec![crate::policy::Subject::Public],
                 write: vec![crate::policy::Subject::Owner],
             },
         ),
@@ -13829,8 +13831,8 @@ async fn owner_shadow_of_native_keeps_native_policy() {
     let (s, b) = upload_as(&st, "verb=kn:native", &alice, &comp).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let pol = policy_json_as(&st, "kn:native", &alice).await;
-    assert_eq!(list(&pol, "read"), ["owner"], "native policy kept: {pol}");
-    assert_eq!(list(&pol, "execute"), ["owner"], "native policy kept: {pol}");
+    assert_eq!(list(&pol, "read"), ["public"], "native policy kept: {pol}");
+    assert_eq!(list(&pol, "execute"), ["public"], "native policy kept: {pol}");
     assert_eq!(list(&pol, "write"), ["owner"], "{pol}");
 }
 

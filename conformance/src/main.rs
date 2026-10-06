@@ -1375,8 +1375,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
         ];
         status(&c.send("POST", "/v1/modules?verb=conf:once2", &bad, Some(&demo))?, 400)
     });
-    // D13: the create endpoint itself is advertised.
-    r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery (ADR-0108 D13)", Must, |c| {
+    // D13: the create endpoint itself is advertised. The draft makes the
+    // token a MAY ("A server MAY advertise ..."), so absence is a warning.
+    r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery (ADR-0108 D13)", Level::Should, |c| {
         let d = c.anonymous().send("GET", "/.well-known/restact", &[], None)?;
         contains(&d.body, "verb-reference-deployment")
     });
