@@ -548,6 +548,9 @@ impl HostClient {
         if let Some(etag) = ctx.options.if_match.as_deref() {
             request = request.header(reqwest::header::IF_MATCH, etag);
         }
+        if let Some(etag) = ctx.options.if_none_match.as_deref() {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
         if let Some(key) = ctx.options.idempotency_key.as_deref() {
             request = request.header("Idempotency-Key", key);
         }
@@ -597,24 +600,54 @@ pub struct RequestOptions {
     pub idempotency_key: Option<String>,
 }
 
+/// The feature token for `If-Match` on the data plane (and, historically, the only one the
+/// bridge looked at).
+pub const CONDITIONAL_REQUESTS: &str = "conditional-requests";
+/// ADR-0108 D12: `If-Match` on every verb-management write and `If-None-Match: *` on
+/// `POST /v1/modules`.
+pub const VERB_CONDITIONAL_REQUESTS: &str = "verb-conditional-requests";
+/// ADR-0108 D5: a verb is born owner-only and an owner replacement keeps its policy.
+pub const VERB_PRIVATE_DEFAULT: &str = "verb-private-default";
+/// ADR-0108 D13: the host accepts verb creation through `POST /v1/modules`.
+pub const VERB_REFERENCE_DEPLOYMENT: &str = "verb-reference-deployment";
+
 impl RequestOptions {
-    /// `Err(message)` naming the unadvertised feature when `if_match` is set but
-    /// `features` lacks `conditional-requests`; an option is never silently dropped.
-    /// `Idempotency-Key` carries no feature token: the host's discovery advertises
-    /// none for it, and a host that ignores the header simply does not dedupe.
-    pub fn check_advertised(&self, features: &[String]) -> Result<(), String> {
-        if self.if_match.is_some() && !features.iter().any(|f| f == "conditional-requests") {
-            return Err(
-                "'if_match' needs the host's `conditional-requests` feature, which this host \
-                 does not advertise; the write was not sent"
-                    .to_string(),
-            );
+    /// `Err(message)` naming the unadvertised feature when an option needs one the host's
+    /// `features` lack; an option is never silently dropped. `if_match_tokens` are the tokens
+    /// of which ANY one makes `If-Match` honoured on the route the calling tool writes (the
+    /// data plane's and the verb plane's differ, ADR-0108 D12). `If-None-Match` exists only
+    /// on `POST /v1/modules` and needs `verb-conditional-requests`. `Idempotency-Key` carries
+    /// no feature token: the host's discovery advertises none for it, and a host that ignores
+    /// the header simply does not dedupe.
+    pub fn check_advertised(
+        &self,
+        features: &[String],
+        if_match_tokens: &[&str],
+    ) -> Result<(), String> {
+        let has = |token: &str| features.iter().any(|f| f == token);
+        if self.if_match.is_some() && !if_match_tokens.iter().any(|t| has(t)) {
+            let needs = if_match_tokens
+                .iter()
+                .map(|t| format!("`{t}`"))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            return Err(format!(
+                "'if_match' needs the host's {needs} feature, which this host does not \
+                 advertise; the write was not sent"
+            ));
+        }
+        if self.if_none_match.is_some() && !has(VERB_CONDITIONAL_REQUESTS) {
+            return Err(format!(
+                "'if_none_match' needs the host's `{VERB_CONDITIONAL_REQUESTS}` feature, which \
+                 this host does not advertise; the write was not sent (without it the host \
+                 ignores the header and would replace an existing verb)"
+            ));
         }
         Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.if_match.is_none() && self.idempotency_key.is_none()
+        self.if_match.is_none() && self.if_none_match.is_none() && self.idempotency_key.is_none()
     }
 }
 
@@ -646,6 +679,11 @@ impl<'a> HostCall<'a> {
     /// Whether the caller asked for a conditional request (`If-Match`).
     pub fn if_match_set(&self) -> bool {
         self.options.if_match.is_some()
+    }
+
+    /// Whether the caller asked for create-only (`If-None-Match: *`).
+    pub fn if_none_match_set(&self) -> bool {
+        self.options.if_none_match.is_some()
     }
 
     fn ctx(&self) -> CallCtx<'_> {
@@ -730,6 +768,26 @@ impl HostCall<'_> {
     ) -> anyhow::Result<Invocation> {
         self.host
             .post_module_params(params, language, source, &self.ctx())
+            .await
+    }
+
+    /// `post_module_params` with `If-None-Match: *` (create-only, ADR-0108 D10) added to
+    /// this call's options for this one request. The caller has checked the host advertises
+    /// `verb-conditional-requests`: without it the host would ignore the header.
+    pub async fn post_module_params_create_only(
+        &self,
+        params: &[(String, String)],
+        language: &str,
+        source: &str,
+    ) -> anyhow::Result<Invocation> {
+        let mut options = self.options.clone();
+        options.if_none_match = Some("*".to_string());
+        let ctx = CallCtx {
+            bearer: self.bearer,
+            options: &options,
+        };
+        self.host
+            .post_module_params(params, language, source, &ctx)
             .await
     }
 
@@ -918,7 +976,7 @@ pub(crate) mod mock {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     pub(crate) struct CapturedRequest {
         pub(crate) method: String,
         pub(crate) path: String,
@@ -1856,22 +1914,58 @@ mod tests {
             if_none_match: None,
             idempotency_key: None,
         };
-        let err = opts.check_advertised(&[]).unwrap_err();
+        let err = opts
+            .check_advertised(&[], &[CONDITIONAL_REQUESTS])
+            .unwrap_err();
         assert!(err.contains("conditional-requests"), "{err}");
         assert!(opts
-            .check_advertised(&["conditional-requests".to_string()])
+            .check_advertised(
+                &["conditional-requests".to_string()],
+                &[CONDITIONAL_REQUESTS]
+            )
+            .is_ok());
+    }
+
+    /// The verb plane's `If-Match` and create-only need the verb plane's token, and the data
+    /// plane's token does not stand in for it (ADR-0108 D12).
+    #[test]
+    fn verb_plane_options_need_verb_conditional_requests() {
+        let data_plane = vec!["conditional-requests".to_string()];
+        let verb_plane = vec!["verb-conditional-requests".to_string()];
+        let if_match = RequestOptions {
+            if_match: Some("\"e\"".to_string()),
+            ..Default::default()
+        };
+        let err = if_match
+            .check_advertised(&data_plane, &[VERB_CONDITIONAL_REQUESTS])
+            .unwrap_err();
+        assert!(err.contains("verb-conditional-requests"), "{err}");
+        assert!(if_match
+            .check_advertised(&verb_plane, &[VERB_CONDITIONAL_REQUESTS])
+            .is_ok());
+        let create_only = RequestOptions {
+            if_none_match: Some("*".to_string()),
+            ..Default::default()
+        };
+        assert!(create_only
+            .check_advertised(&data_plane, &[CONDITIONAL_REQUESTS])
+            .is_err());
+        assert!(create_only
+            .check_advertised(&verb_plane, &[CONDITIONAL_REQUESTS])
             .is_ok());
     }
 
     #[test]
     fn options_that_need_no_feature_are_never_refused() {
-        assert!(RequestOptions::default().check_advertised(&[]).is_ok());
+        assert!(RequestOptions::default()
+            .check_advertised(&[], &[CONDITIONAL_REQUESTS])
+            .is_ok());
         let idem = RequestOptions {
             if_match: None,
             if_none_match: None,
             idempotency_key: Some("k".to_string()),
         };
-        assert!(idem.check_advertised(&[]).is_ok());
+        assert!(idem.check_advertised(&[], &[CONDITIONAL_REQUESTS]).is_ok());
     }
     /// Review M2: `verb_url` is the last line of defence. A caller that skipped its own
     /// check still cannot put an unsafe route on the wire, on any verb call.

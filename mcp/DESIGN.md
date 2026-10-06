@@ -1379,18 +1379,21 @@ feature (`schedules`, `event-subscriptions`) in discovery, so a flag cannot list
 cannot serve. `VERBSMITH_FILE_ROOT` is carried as a path in `Config` but only its presence reaches
 the catalog; the tasks that read files own the path confinement.
 
-**Request options.** `if_match` (sent as `If-Match`) is offered ONLY where the host enforces it:
-`put_object`, `delete_object`, and `deploy_verb` on a REDEPLOY of an existing route (`PUT :code`).
-The host ignores `If-Match` on `DELETE :code`, `POST /v1/modules` (a new route; D23 refuses an options redeploy rather than use it), `PUT :policy`,
-`PUT :props` and `POST :rollback`, and `conditional-requests` is a data-plane token that says nothing about those
-routes (`SPEC-GAPS.md` (k)). So `delete_verb`, `rollback_verb`, `set_verb_policy` and
-`set_verb_props` do not carry the argument in their schema, and every dispatcher refuses it at call
-time with a tool error saying the host does not enforce it on that route; `deploy_verb` learns after
-its discovery fetch whether the route exists and refuses `if_match` on a new route the same way. The
-option is never accepted and then sent unenforced. `idempotency_key`
+**Request options.** `if_match` (sent as `If-Match`) is offered ONLY where the host enforces it, and
+which token says so depends on the plane. Data plane (`put_object`, `delete_object`): `conditional-requests`.
+Verb plane (`delete_verb`, `rollback_verb`, `set_verb_policy`, `set_verb_props`): `verb-conditional-requests`
+(ADR-0108 D8-D12; `rollback_verb` compares against the current head, not the rollback target). `deploy_verb`'s
+plain redeploy (`PUT :code`) has always enforced it, so either token qualifies. `POST /v1/modules` (a new
+route, or an options redeploy) refuses `If-Match` (400 under the token, ignored without), so `deploy_verb`
+learns after its discovery fetch whether the route exists and refuses `if_match` on a create or an options
+redeploy; a conditional replacement is a source-only redeploy. `deploy_verb` also takes `if_none_match: "*"`
+(create-only, `verb-conditional-requests`): it always goes through `POST /v1/modules`, even for a route
+discovery lists, so the host's 412 is the authority; combining it with `if_match` is refused. The schema
+lists a parameter only when some host advertises its token, and the call is checked against the chosen host.
+The option is never accepted and then sent unenforced (`SPEC-GAPS.md` (k), shipped). `idempotency_key`
 (sent as `Idempotency-Key`) on `invoke_verb`, for an action only; `filter`/`read_mask` on
 `list_objects`. Each is checked against a FRESH discovery fetch, made only when the option is given:
-`if_match` needs `conditional-requests`, `filter`/`read_mask` need `object-query`. An option whose
+`filter`/`read_mask` need `object-query`. An option whose
 feature the host does not advertise is a **tool error naming the feature and the request is not
 sent** — a conditional write that silently became unconditional would be worse than no option.
 `Idempotency-Key` has no discovery token in the host, so it is never refused. Options ride every
@@ -1442,28 +1445,40 @@ both. The bridge maps `object_data` to the host's `object`.
    (`text/javascript` only when none is recorded); a create defaults to `text/javascript`. The
    schema carries no `language` default, so an explicit choice is detectable.
 
-**Refused: an options redeploy of an existing route.** Naming any of `calls`, `produces`,
-`runs_as`, `invoker`, `exec`, a limit, `description` or a withhold on a verb that already exists is a
-tool error that names them and sends nothing. Reason: replacing a verb goes through
-`POST /v1/modules`, which on a host without `verb-private-default` builds a fresh default policy (read and execute public)
-and applies it before any caller could put the prior policy back; the bridge cannot make that atomic.
-On a host advertising `verb-private-default` (ADR-0108) an owner re-upload keeps the policy and a
-fresh upload is born owner-only.
-A first implementation (declaration-preserving, restoring the policy afterwards) was proven by
-execution to expose an owner-only elevated verb to other principals during the window, and to
-leave it exposed when the restore failed. The bridge still does not re-enable it; a host advertising
-`verb-private-default` now creates and replaces verbs private, so the work left is the bridge's own
-parity decision, not a host gap. A source-only redeploy still works.
+**An options redeploy of an existing route: refused without `verb-private-default`, one request with
+it (Task 8b).** Naming any of `calls`, `produces`, `runs_as`, `invoker`, `exec`, a limit, `description` or
+a withhold on a verb that already exists replaces it through `POST /v1/modules`.
+*Without the token* it is a tool error that names them and sends nothing: that host builds a fresh default policy
+(read and execute public) and applies it before any caller could put the prior policy back, and the bridge
+cannot make that atomic. A first implementation (declaration-preserving, restoring the policy afterwards) was
+proven by execution to expose an owner-only elevated verb to other principals during the window, and to leave
+it exposed when the restore failed.
+*With the token* ADR-0108 D2/D3 remove the problem rather than manage it: an owner replacement keeps the policy,
+and `exec` replaces `execute` alone. The bridge therefore sends ONE `POST /v1/modules` after reading the
+descriptor (`GET :meta`; unreadable is a refusal, never a lossy replace), and reads, writes and restores no
+policy, so there is no window and no restore to fail. Every other declaration is re-declared from the upload
+(D3), so the bridge rebuilds them from the descriptor and overrides only what the caller named: calls (an
+explicit empty list clears them), produces, description, runs_as, invoker (`false` drops it) and the three
+limits. A withhold is carried only when the descriptor shows one the owner could have set: a grant the verb
+lacks (compose, object, event) stays withheld so a redeploy never widens, but a FUNCTION is never granted `llm`,
+so its missing `llm` is the host's default and is NOT carried. A function-to-action change would otherwise
+acquire an `llm=deny` nobody chose. The descriptor cannot tell an explicit withhold from a runner that never
+declared the capability, so a withhold of the second kind is carried too: harmless today, and it stays denied if
+a later runner declares it. A redeploy with only `source` still works on any host and keeps everything.
 
 **Exposure on a NEW verb (closed on a `verb-private-default` host).** On a host without that token
 a verb created with options, including `runs_as=owner`, is public between its create and any
 policy write; the web UI's deploy path has the same window on such a host. A host advertising the
 token closes it in its upload path (born owner-only, ADR-0108), not in this bridge.
 
-**`if_match`.** Only on a plain code redeploy. It is refused on a new route and on an options
-redeploy, both of which go through `POST /v1/modules`. That endpoint ignores `If-Match` on a host
+**`if_match` and create-only.** `if_match` only on a plain code redeploy. It is refused on a new route and on
+an options redeploy, both of which go through `POST /v1/modules`. That endpoint ignores `If-Match` on a host
 without `verb-conditional-requests` and answers `400` on one with it (ADR-0108 D10), so the bridge
-refuses it either way (D22, `SPEC-GAPS.md` (k)).
+refuses it either way (D22, `SPEC-GAPS.md` (k)). A create (a route absent from discovery) sends
+`If-None-Match: *` whenever the host advertises `verb-conditional-requests`, so the discovery check and the
+POST are atomic (a verb another caller made in between is a 412, not a replacement). A `POST /v1/modules`
+answered 404/405/501 is reported as a refusal that says the host does not offer the reference deployment
+profile (`verb-reference-deployment`, ADR-0108 D13) and not to retry.
 
 **D12 echo.** When the resulting verb runs as its owner and its source references the `llm`
 global, the result carries `warnings: ["..."]` (also a model-visible text block): an elevated verb

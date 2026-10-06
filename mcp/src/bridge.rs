@@ -248,7 +248,18 @@ impl VerbsmithServer {
         };
         Ok(RequestOptions {
             if_match: read("if_match")?,
-            if_none_match: None,
+            if_none_match: match read("if_none_match")? {
+                None => None,
+                // ADR-0108 D10: `*` is the only precondition POST /v1/modules accepts. Any
+                // other value would be a host 400 at best, so it is refused before sending.
+                Some(value) if value == "*" => Some(value),
+                Some(other) => {
+                    return Err(McpError::invalid_params(
+                        format!("'if_none_match' must be \"*\" (create-only), got {other:?}"),
+                        None,
+                    ));
+                }
+            },
             idempotency_key: read("idempotency_key")?,
         })
     }
@@ -275,11 +286,14 @@ impl VerbsmithServer {
     }
 
     /// `Some(tool error)` when `options` name a feature this host does not advertise —
-    /// the one fresh discovery fetch happens only when an option was actually given.
+    /// the one fresh discovery fetch happens only when an option was actually given. `tool`
+    /// picks which token makes `If-Match` honoured on the route it writes
+    /// (`admin_tools::if_match_tokens`).
     async fn refuse_unadvertised(
         host: &HostClient,
         bearer: Option<&str>,
         options: &RequestOptions,
+        tool: &str,
     ) -> Result<Option<CallToolResult>, McpError> {
         if options.is_empty() {
             return Ok(None);
@@ -288,8 +302,10 @@ impl VerbsmithServer {
             Ok(doc) => doc,
             Err(timed_out) => return Ok(Some(timed_out)),
         };
+        let tokens =
+            admin_tools::if_match_tokens(tool).unwrap_or(&[crate::host::CONDITIONAL_REQUESTS]);
         Ok(options
-            .check_advertised(&doc.service.features)
+            .check_advertised(&doc.service.features, tokens)
             .err()
             .map(|message| tools::option_refusal(&message)))
     }
@@ -352,7 +368,7 @@ impl VerbsmithServer {
                             self.host_names.join(", ")
                         ),
                         None,
-                    )))
+                    )));
                 }
             }
         };
@@ -597,13 +613,13 @@ impl VerbsmithServer {
                             problem.summary()
                         ),
                         None,
-                    ))
+                    ));
                 }
                 Err(err) => {
                     return Err(McpError::internal_error(
                         format!("host '{host_name}' call failed: {err}"),
                         None,
-                    ))
+                    ));
                 }
             }
         }
@@ -800,7 +816,7 @@ impl VerbsmithServer {
             .get(host_idx)
             .ok_or_else(|| McpError::internal_error("no host configured", None))?;
         let options = Self::request_options(arguments.as_ref())?;
-        if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options).await? {
+        if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok((refused, false));
         }
         let call = host.with_bearer(bearer).with_options(options);
@@ -856,7 +872,7 @@ impl VerbsmithServer {
             .get(host_idx)
             .ok_or_else(|| McpError::internal_error("no host configured", None))?;
         let options = Self::request_options(arguments.as_ref())?;
-        if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options).await? {
+        if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
             return Ok(refused);
         }
         let call = host.with_bearer(bearer).with_options(options);
@@ -933,7 +949,13 @@ impl VerbsmithServer {
         ) {
             return crate::registrations::call(name, arguments, host, bearer).await;
         }
-        crate::verb_admin::call(self, name, arguments, host, bearer).await
+        // ADR-0108 D9/D12: the verb-management writes honour `If-Match` under
+        // `verb-conditional-requests`. The tools that cannot take one were refused above.
+        let options = Self::request_options(arguments.as_ref())?;
+        if let Some(refused) = Self::refuse_unadvertised(host, bearer, &options, name).await? {
+            return Ok(refused);
+        }
+        crate::verb_admin::call(self, name, arguments, host, bearer, options).await
     }
 
     /// The route's kind on `host_idx` per the CURRENT catalog snapshot, if it's there
@@ -7216,13 +7238,10 @@ mod verb_conditional_tests {
         let srv = server(&host.url);
         let mut a = deploy_args(json!({"if_none_match": "*"})).unwrap();
         a.insert("verb".to_string(), json!("shout"));
-        let (result, changed) = bounded(srv.call_builtin_tool_impl(
-            tools::DEPLOY_VERB_TOOL_NAME,
-            Some(a),
-            None,
-        ))
-        .await
-        .unwrap();
+        let (result, changed) =
+            bounded(srv.call_builtin_tool_impl(tools::DEPLOY_VERB_TOOL_NAME, Some(a), None))
+                .await
+                .unwrap();
         assert_eq!(result.is_error, Some(true));
         assert!(!changed);
         let sc = result.structured_content.clone().unwrap_or(Value::Null);

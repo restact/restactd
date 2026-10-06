@@ -7,9 +7,10 @@
 //! only the discovery fetch sent. The URL itself is built, and re-checked, by `host.rs`.
 //!
 //! Gates and `if_match` are decided by the caller (`bridge::call_admin_tool_impl`) before
-//! anything here runs. No tool here offers `if_match`: the host ignores it on `:verb/policy`,
-//! `:verb/props` and `:verb/rollback` until a later host change, so sending it would be a
-//! conditional write that ran unconditionally.
+//! anything here runs: a read tool never takes `if_match` (the host ignores it), and the three
+//! writes (`rollback_verb`, `set_verb_policy`, `set_verb_props`) take one only on a host
+//! advertising `verb-conditional-requests` (ADR-0108 D12), checked there against the chosen
+//! host. The accepted options ride on the write's request here, never on a read.
 
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
 use rmcp::ErrorData as McpError;
@@ -19,7 +20,7 @@ use serde_json::{json, Value};
 use crate::bridge::VerbsmithServer;
 use crate::discovery::DiscoveryDoc;
 use crate::forge::{canonical_route, deserialize_args};
-use crate::host::{CodeReply, HostClient, Invocation};
+use crate::host::{CodeReply, HostClient, Invocation, RequestOptions};
 use crate::problem::Problem;
 use crate::tools::{self, json_success_result};
 
@@ -128,15 +129,16 @@ fn problem_result(problem: Problem) -> CallToolResult {
 }
 
 /// Dispatch one verb-admin tool. The caller has already refused a closed gate and an
-/// `if_match`.
+/// `if_match` the host does not honour; `options` are the request options the write sends.
 pub(crate) async fn call(
     server: &VerbsmithServer,
     name: &str,
     arguments: Option<JsonObject>,
     host: &HostClient,
     bearer: Option<&str>,
+    options: RequestOptions,
 ) -> Result<CallToolResult, McpError> {
-    let call = host.with_bearer(bearer);
+    let call = host.with_bearer(bearer).with_options(options);
     match name {
         crate::admin_tools::GET_VERB => {
             let args: VerbArgs = deserialize_args(arguments, name)?;

@@ -220,9 +220,32 @@ pub async fn deploy_impl(
         .find(|entry| canonical_route(&entry.route) == wanted);
     let route = existing.map_or(route, |entry| entry.route.clone());
     let route_exists = existing.is_some();
-    let options_redeploy = route_exists && has_option_arguments(&args);
-    // `POST /v1/modules` (a new route, or an options redeploy) ignores If-Match; only
-    // `PUT :code` enforces it. Never send an option the host will not honour (D22).
+    let create_only = host.if_none_match_set();
+    let born_private = doc.service.has_feature(crate::host::VERB_PRIVATE_DEFAULT);
+    let verb_conditional = doc
+        .service
+        .has_feature(crate::host::VERB_CONDITIONAL_REQUESTS);
+    let advertised_reference = doc
+        .service
+        .has_feature(crate::host::VERB_REFERENCE_DEPLOYMENT);
+    let options_redeploy = route_exists && !create_only && has_option_arguments(&args);
+    // `If-None-Match: *` is create-only and `If-Match` is a conditional replacement, which
+    // `POST /v1/modules` refuses (ADR-0108 D10): they contradict each other, so naming both
+    // is a refusal rather than a guess at which was meant.
+    if create_only && host.if_match_set() {
+        return Ok((
+            refusal(
+                "'if_none_match' (create-only) and 'if_match' (conditional replacement) cannot \
+                 be combined: create-only creates the verb or changes nothing, and a conditional \
+                 replacement is a plain source redeploy with if_match. Nothing was sent."
+                    .to_string(),
+            ),
+            false,
+        ));
+    }
+    // `POST /v1/modules` (a new route, or an options redeploy) refuses If-Match (400 under
+    // `verb-conditional-requests`, ignored without it); only `PUT :code` enforces it. Never
+    // send an option the host will not honour (D22).
     if host.if_match_set() {
         if !route_exists {
             return Ok((
@@ -247,19 +270,57 @@ pub async fn deploy_impl(
         VerbKind::Action => "action",
     };
 
-    let (invocation, created, runs_as_owner) = if !route_exists {
-        let params = module_params(&route, kind, &args);
+    // A create asks the host for create-only whenever it can (D10); `sent_create_only` is
+    // whether the `POST` carries `If-None-Match: *`.
+    let sent_create_only = (!route_exists || create_only) && (create_only || verb_conditional);
+    // Whether the request is `POST /v1/modules`, whose 404/405/501 means the host does not
+    // offer the reference deployment profile (ADR-0108 D13).
+    let mut via_post = true;
+    let (invocation, created, runs_as_owner) = if !route_exists || create_only {
+        // A create. Under create-only an existing route still goes here, never to a bare
+        // `PUT :code` (which would replace it): the host's 412 is the authority, and it also
+        // covers a route this caller cannot see.
+        let params = module_params(&route, kind, &args.language_or_default(), &args, None);
         let owner = args.runs_as.as_deref() == Some("owner");
-        let invocation = host
-            .post_module_params(&params, &args.language_or_default(), &args.source)
-            .await;
+        // The route was absent from discovery, so this deploy must create and never replace
+        // a verb another caller made in between (or one this caller cannot see): with the
+        // token the host makes that atomic (D10), so the bridge always asks for it.
+        let invocation = if sent_create_only {
+            host.post_module_params_create_only(&params, &args.language_or_default(), &args.source)
+                .await
+        } else {
+            host.post_module_params(&params, &args.language_or_default(), &args.source)
+                .await
+        };
         (invocation, true, owner)
     } else if options_redeploy {
-        // `POST /v1/modules` on an existing route replaces the verb and, on today's host,
-        // resets its policy to public until the bridge could put it back: not atomic, so
-        // not offered (DESIGN D23). Nothing is sent.
-        return Ok((options_redeploy_refused(&args), false));
+        if !born_private {
+            // `POST /v1/modules` on an existing route replaces the verb and, on a host
+            // without `verb-private-default`, resets its policy to public until the bridge
+            // could put it back: not atomic, so not offered (DESIGN D23). Nothing is sent.
+            return Ok((options_redeploy_refused(&args), false));
+        }
+        // The born-private host keeps an owner's policy on a replacement and lets `exec`
+        // override `execute` alone (ADR-0108 D2/D3), so this is ONE request with no window and
+        // nothing to read or put back. Every other declaration is re-declared from the upload,
+        // so rebuild them from the verb's own descriptor and override only what was given.
+        let descriptor = match read_descriptor(host, &route).await {
+            Ok(d) => d,
+            Err(refused) => return Ok((refused, false)),
+        };
+        let language = args.language.clone().unwrap_or_else(|| {
+            existing
+                .and_then(|e| e.verb.source_media_type.clone())
+                .unwrap_or_else(default_language)
+        });
+        let params = module_params(&route, kind, &language, &args, Some(&descriptor));
+        let owner = params.iter().any(|(k, v)| k == "runs_as" && v == "owner");
+        let invocation = host
+            .post_module_params(&params, &language, &args.source)
+            .await;
+        (invocation, false, owner)
     } else {
+        via_post = false;
         // A plain code redeploy keeps the verb's own media type unless the caller named one.
         let owner = existing.and_then(|e| e.verb.runs_as.as_deref()) == Some("owner");
         let language = args.language.clone().unwrap_or_else(|| {
@@ -298,9 +359,23 @@ pub async fn deploy_impl(
             // rewrite of the error itself.
             let is_invalid_source = problem.restact_code.as_deref() == Some("invalid-source")
                 || problem.status == Some(422);
+            let problem_status = problem.status;
+            let unsupported = (via_post && matches!(problem.status, Some(404 | 405 | 501)))
+                .then(|| unsupported_create_note(problem.status, advertised_reference));
             let mut result = problem.into_tool_error();
             if is_invalid_source {
                 append_guide_hint(&mut result);
+            }
+            if let Some(note) = unsupported {
+                result.content.push(ContentBlock::text(note));
+            }
+            if sent_create_only && problem_status == Some(412) {
+                result.content.push(ContentBlock::text(
+                    "The host refused the create because a verb already exists at this route \
+                     (create-only: nothing was replaced). To replace its code, redeploy with \
+                     `source` only; otherwise pick another name."
+                        .to_string(),
+                ));
             }
             Ok((result, false))
         }
@@ -370,17 +445,96 @@ fn has_option_arguments(args: &DeployArgs) -> bool {
         || args.llm.is_some()
 }
 
-/// The `POST /v1/modules` query for a NEW route: exactly the given arguments, nothing
-/// defaulted in. `exec` is sent only when given; `invoker:false` is omitted (the host
-/// accepts only `invoker=1`).
-fn module_params(route: &str, kind: &str, args: &DeployArgs) -> Vec<(String, String)> {
-    let mut out = vec![
-        ("verb".to_string(), route.to_string()),
-        ("kind".to_string(), kind.to_string()),
-        ("lang".to_string(), args.language_or_default()),
-    ];
-    if let Some(csv) = calls_csv(&args.calls) {
-        out.push(("calls".to_string(), csv));
+const INTERFACE_PREFIX: &str = "rest-act:plugin/";
+
+/// The `POST /v1/modules` query for a deploy. `base` is `None` for a new route (only the
+/// given arguments are sent, nothing defaulted in) and the verb's descriptor for an options
+/// redeploy (every declaration is carried over, then the given arguments override).
+/// `exec` is sent only when given: the host sets `execute` from it and nothing else, and
+/// keeps the rest of the owner's policy (ADR-0108 D3).
+///
+/// A withhold is carried only where the descriptor shows one the owner could have set. A
+/// grant a verb does not hold stays withheld (a redeploy never widens), but a FUNCTION is
+/// never granted `llm` by the host, so its missing `llm` is the host's own default, not a
+/// choice: carrying it would turn a function->action change into an implicit `llm=deny`
+/// that removes a capability the new kind has.
+fn module_params(
+    route: &str,
+    kind: &str,
+    language: &str,
+    args: &DeployArgs,
+    base: Option<&Value>,
+) -> Vec<(String, String)> {
+    let mut p: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    if let Some(d) = base {
+        let caps = d.get("capabilities");
+        if let Some(graph) = d.get("callGraph").and_then(Value::as_array) {
+            let verbs: Vec<&str> = graph
+                .iter()
+                .filter_map(|e| e.get("verb").and_then(Value::as_str))
+                .collect();
+            if !verbs.is_empty() {
+                p.insert("calls", verbs.join(","));
+            }
+        }
+        if let Some(fuel) = caps
+            .and_then(|c| c.get("maxComputeUnits"))
+            .and_then(Value::as_u64)
+        {
+            p.insert("fuel", fuel.to_string());
+        }
+        if let Some(bytes) = caps
+            .and_then(|c| c.get("maxMemoryBytes"))
+            .and_then(Value::as_u64)
+        {
+            p.insert("mem_mb", bytes.div_ceil(1024 * 1024).to_string());
+        }
+        if let Some(secs) = caps
+            .and_then(|c| c.get("maxDurationSeconds"))
+            .and_then(Value::as_f64)
+        {
+            p.insert("wall_ms", format!("{}", (secs * 1000.0).round() as u64));
+        }
+        if let Some(interfaces) = caps
+            .and_then(|c| c.get("interfaces"))
+            .and_then(Value::as_array)
+        {
+            let was_function = d.get("kind").and_then(Value::as_str) == Some("function");
+            for (param, name) in [
+                ("compose", "compose"),
+                ("object", "object"),
+                ("event", "event"),
+                ("llm", "llm"),
+            ] {
+                if name == "llm" && was_function {
+                    continue;
+                }
+                let want = format!("{INTERFACE_PREFIX}{name}");
+                if !interfaces.iter().any(|i| i.as_str() == Some(&want)) {
+                    p.insert(param, "deny".to_string());
+                }
+            }
+        }
+        if let Some(v) = d.get("produces").and_then(Value::as_str) {
+            p.insert("produces", v.to_string());
+        }
+        if let Some(v) = d.get("description").and_then(Value::as_str) {
+            p.insert("description", v.to_string());
+        }
+        if d.get("runsAs").and_then(Value::as_str) == Some("owner") {
+            p.insert("runs_as", "owner".to_string());
+        }
+        if d.get("invoker").and_then(Value::as_bool) == Some(true) {
+            p.insert("invoker", "1".to_string());
+        }
+    }
+    // Given arguments override. `calls`: an explicit empty list clears the edges on a
+    // redeploy and is simply omitted on a create.
+    if let Some(calls) = &args.calls {
+        match calls_csv(&Some(calls.clone())) {
+            Some(csv) => p.insert("calls", csv),
+            None => p.remove("calls"),
+        };
     }
     for (key, value) in [
         ("produces", args.produces.clone()),
@@ -396,13 +550,68 @@ fn module_params(route: &str, kind: &str, args: &DeployArgs) -> Vec<(String, Str
         ("llm", args.llm.clone()),
     ] {
         if let Some(v) = value {
-            out.push((key.to_string(), v));
+            p.insert(key, v);
         }
     }
-    if args.invoker == Some(true) {
-        out.push(("invoker".to_string(), "1".to_string()));
+    match args.invoker {
+        // The host accepts only `invoker=1`; `false` is the absence of the grant.
+        Some(true) => {
+            p.insert("invoker", "1".to_string());
+        }
+        Some(false) => {
+            p.remove("invoker");
+        }
+        None => {}
     }
+    let mut out = vec![
+        ("verb".to_string(), route.to_string()),
+        ("kind".to_string(), kind.to_string()),
+        ("lang".to_string(), language.to_string()),
+    ];
+    out.extend(p.into_iter().map(|(k, v)| (k.to_string(), v)));
     out
+}
+
+fn refusal(message: String) -> CallToolResult {
+    let mut result = CallToolResult::structured_error(json!({
+        "title": "deploy refused",
+        "detail": message,
+    }));
+    result.content = vec![ContentBlock::text(message)];
+    result
+}
+
+/// `GET <route>/meta` -> the verb descriptor. Unreadable is a refusal, never a lossy
+/// redeploy: a replacement that could not carry the verb's declarations would drop them.
+async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<Value, CallToolResult> {
+    let why = match host.verb_get(route, "meta").await {
+        Ok(Invocation::Ok { body, .. }) => return Ok(body.get("verb").cloned().unwrap_or(body)),
+        Ok(Invocation::Problem(p)) => p.detail.unwrap_or_else(|| "no detail".to_string()),
+        Err(err) => err.to_string(),
+    };
+    Err(refusal(format!(
+        "an options redeploy needs read on the verb: GET {route}/meta failed ({why}). \
+         Nothing was changed."
+    )))
+}
+
+/// The plain statement for a 404/405/501 on `POST /v1/modules` (ADR-0108 D13, ruling 14): the
+/// host does not offer the reference deployment profile. Said as a refusal, never as a
+/// transient failure, because retrying cannot help.
+fn unsupported_create_note(status: Option<u16>, advertised: bool) -> String {
+    let status = status.map_or_else(|| "an error".to_string(), |s| format!("HTTP {s}"));
+    let token = crate::host::VERB_REFERENCE_DEPLOYMENT;
+    let said = if advertised {
+        format!("although it advertises `{token}`")
+    } else {
+        format!("and it does not advertise `{token}`")
+    };
+    format!(
+        "This host refused POST /v1/modules ({status}), {said}: it does not accept verb \
+         creation through the reference deployment profile. This is a refusal, not a \
+         transient failure: do not retry. Verbs on this host are managed another way (its \
+         own deployment interface), or not at all."
+    )
 }
 
 /// The tool error for an options redeploy of an existing route, naming what was asked for.
@@ -428,8 +637,9 @@ fn options_redeploy_refused(args: &DeployArgs) -> CallToolResult {
     let message = format!(
         "deploy_verb cannot change {} on an existing verb yet: that replaces the verb through \
          POST /v1/modules, and a host that creates verbs public would expose it until its \
-         policy is put back. It needs a host that creates verbs private (coming next). Nothing \
-         was changed. A redeploy with only `source` (and optionally `language`) still works \
+         policy is put back. It needs a host that advertises `verb-private-default` (a verb is \
+         born owner-only and an owner replacement keeps its policy), which this host does not. \
+         Nothing was changed. A redeploy with only `source` (and optionally `language`) still works \
          and keeps the verb's declarations and policy.",
         named.join(", ")
     );
@@ -1929,7 +2139,10 @@ mod m9_deploy_tests {
         assert!(changed);
         assert_eq!(
             requests_except_discovery(&host),
-            vec![format!("GET /v1/{ROUTE}/meta"), "POST /v1/modules".to_string()],
+            vec![
+                format!("GET /v1/{ROUTE}/meta"),
+                "POST /v1/modules".to_string()
+            ],
             "read the descriptor, then exactly one replacing POST: no policy read/write, no PUT :code"
         );
         assert_eq!(structured(&result)["created"], json!(false));
@@ -2015,7 +2228,11 @@ mod m9_deploy_tests {
             "rest-act:plugin/identity"
         ]);
         let host = host_for(World::with(d).born_private()).await;
-        let (_, _) = deploy(&host, json!({"kind": "action", "description": "now an action"})).await;
+        let (_, _) = deploy(
+            &host,
+            json!({"kind": "action", "description": "now an action"}),
+        )
+        .await;
         let q = query(&one_post(&host));
         assert_eq!(q.get("kind").map(String::as_str), Some("action"), "{q:?}");
         assert!(
@@ -2199,8 +2416,14 @@ mod m9_deploy_tests {
             assert_eq!(result.is_error, Some(true), "{status}");
             assert!(!changed, "{status}");
             let text = all_text(&result);
-            assert!(text.contains("verb-reference-deployment"), "{status}: {text}");
-            assert!(text.to_lowercase().contains("not retry"), "{status}: {text}");
+            assert!(
+                text.contains("verb-reference-deployment"),
+                "{status}: {text}"
+            );
+            assert!(
+                text.to_lowercase().contains("not retry"),
+                "{status}: {text}"
+            );
         }
     }
 
@@ -2215,5 +2438,48 @@ mod m9_deploy_tests {
         let (result, _) = deploy(&host, json!({})).await;
         assert_eq!(result.is_error, Some(true));
         assert!(!all_text(&result).contains("verb-reference-deployment"));
+    }
+
+    // --- a create is create-only whenever the host can make it so (D10) ---------------------
+
+    /// SPEC-GAPS (k): the bridge's "absent from discovery" check and its POST are not atomic;
+    /// under the token the host closes the race, so every create asks for it.
+    #[tokio::test]
+    async fn a_create_of_an_absent_route_is_create_only_when_the_host_advertises_the_token() {
+        let host = host_for(World::absent().born_private()).await;
+        let (result, _) = deploy(&host, json!({})).await;
+        assert_ne!(result.is_error, Some(true), "{}", all_text(&result));
+        assert_eq!(one_post(&host).header("if-none-match"), Some("*"));
+    }
+
+    #[tokio::test]
+    async fn a_create_sends_no_if_none_match_to_a_host_that_does_not_advertise_the_token() {
+        let host = host_for(World::absent()).await;
+        let (_, _) = deploy(&host, json!({})).await;
+        assert_eq!(
+            one_post(&host).header("if-none-match"),
+            None,
+            "the host would ignore it, and the bridge must not pretend it is atomic"
+        );
+    }
+
+    /// The race this closes: another caller made the verb after discovery. The host's 412 is
+    /// reported as a refusal that says nothing was replaced.
+    #[tokio::test]
+    async fn a_lost_create_race_is_a_412_that_says_nothing_was_replaced() {
+        let mut world = World::absent().born_private();
+        world.post_reply = Some((
+            412,
+            r#"{"type":"about:blank","title":"precondition failed","status":412}"#.to_string(),
+        ));
+        let host = host_for(world).await;
+        let (result, changed) = deploy(&host, json!({})).await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(!changed);
+        assert!(
+            all_text(&result).contains("nothing was replaced"),
+            "{}",
+            all_text(&result)
+        );
     }
 }
