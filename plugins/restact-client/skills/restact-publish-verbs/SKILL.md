@@ -48,6 +48,8 @@ description: Publish, update, and manage verbs on a REST/ACT (restact) server. U
 
    ```sh
    scripts/deploy-verb.sh <base-url> docs:wordCount ./wc.js --kind function
+   scripts/deploy-verb.sh <base-url> docs:wordCount ./wc.js --kind function \
+       --exec public      # a new verb is born owner-only; --exec public lets other callers run it
    scripts/deploy-verb.sh <base-url> rooms/{id}:look ./look.js --kind function \
        --lib ./_lib.js --token "$TOKEN"
    scripts/deploy-verb.sh <base-url> docs:summarize ./sum.js \

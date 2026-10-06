@@ -261,8 +261,9 @@ non-owner holding `write` keeps the policy verbatim and refuses `exec` (`400`, A
 only if the route is free: when a registration already exists at that exact route (the reference
 host ignores empty segments and treats any `{name}` wildcard as `{id}`, exactly as for replacement),
 the host answers `412 precondition-failed` and changes nothing, or the replacement's `401`/`403` if
-you could not have replaced that verb. Of concurrent create-only requests for one route at most one
-succeeds. It is
+you could not have replaced that verb. Of concurrent create-only requests for one route, handled by
+one host process, at most one succeeds (the serialization is per node; see the paragraph on
+conditional management writes below). It is
 the only precondition this endpoint accepts: any other `If-None-Match` value, or an `If-Match`, is
 `400`.
 
