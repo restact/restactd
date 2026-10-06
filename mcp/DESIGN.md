@@ -1445,8 +1445,10 @@ both. The bridge maps `object_data` to the host's `object`.
 **Refused: an options redeploy of an existing route.** Naming any of `calls`, `produces`,
 `runs_as`, `invoker`, `exec`, a limit, `description` or a withhold on a verb that already exists is a
 tool error that names them and sends nothing. Reason: replacing a verb goes through
-`POST /v1/modules`, which on today's host builds a fresh default policy (read and execute public)
+`POST /v1/modules`, which on a host without `verb-private-default` builds a fresh default policy (read and execute public)
 and applies it before any caller could put the prior policy back; the bridge cannot make that atomic.
+On a host advertising `verb-private-default` (ADR-0108) an owner re-upload keeps the policy and a
+fresh upload is born owner-only.
 A first implementation (declaration-preserving, restoring the policy afterwards) was proven by
 execution to expose an owner-only elevated verb to other principals during the window, and to
 leave it exposed when the restore failed. Re-enabling it waits for a host whose upload path

@@ -69,6 +69,24 @@ macro_rules! require {
     };
 }
 
+/// The ADR-0108 tests need `examples/demo`. They skip when it is not built,
+/// unless `RESTACT_REQUIRE_DEMO=1` (the hosted `suites` job), where a missing
+/// artifact is a failure so these guarantees cannot go green by skipping.
+macro_rules! require_demo_adr0108 {
+    () => {
+        match read_artifact(DEMO) {
+            Some(v) => v,
+            None if std::env::var("RESTACT_REQUIRE_DEMO").as_deref() == Ok("1") => {
+                panic!("RESTACT_REQUIRE_DEMO=1 but demo.wasm is not built")
+            }
+            None => {
+                eprintln!("  (skip) demo.wasm unavailable");
+                return;
+            }
+        }
+    };
+}
+
 // ---- state construction -------------------------------------------------
 
 /// A fresh ephemeral app state (in-memory store, anonymous-only auth).
@@ -13622,7 +13640,7 @@ fn alice_bob() -> (String, String) {
 /// except discovery, which still lists the verb.
 #[tokio::test]
 async fn born_private_fresh_upload_is_owner_only() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let demo = require_demo_adr0108!();
     let st = auth_state();
     let (alice, bob) = alice_bob();
     deploy_demo_as(&st, "verb=bp:fresh", &alice, &demo).await;
@@ -13660,7 +13678,7 @@ async fn born_private_fresh_upload_is_owner_only() {
 /// write stay owner-only.
 #[tokio::test]
 async fn exec_public_opts_in_to_public_execute_only() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let demo = require_demo_adr0108!();
     let st = auth_state();
     let (alice, bob) = alice_bob();
     deploy_demo_as(&st, "verb=bp:pub&exec=public", &alice, &demo).await;
@@ -13713,7 +13731,7 @@ async fn exec_is_strict() {
 /// from `default_for`, so the re-upload silently resets both.
 #[tokio::test]
 async fn owner_replacement_keeps_widened_policy() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let demo = require_demo_adr0108!();
     let st = auth_state();
     let (alice, bob) = alice_bob();
     deploy_demo_as(&st, "verb=bp:keep", &alice, &demo).await;
@@ -13772,7 +13790,7 @@ async fn owner_replacement_exec_sets_execute_only() {
 /// with no window under any default). Probes interleave with five replacements.
 #[tokio::test]
 async fn no_exposure_window_during_owner_replacement() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let demo = require_demo_adr0108!();
     let st = auth_state();
     let (alice, bob) = alice_bob();
     deploy_demo_as(&st, "verb=bp:win", &alice, &demo).await;
@@ -13836,6 +13854,81 @@ async fn owner_shadow_of_native_keeps_native_policy() {
     assert_eq!(list(&pol, "write"), ["owner"], "{pol}");
 }
 
+/// D1, every tier — a fresh JS or Python source upload with no `exec` is born
+/// owner-only: bob 403, anonymous 401, alice 200.
+async fn assert_source_upload_born_private(st: Arc<AppState>, query: &str, mime: &str, src: &str, route: &str) {
+    let (alice, bob) = alice_bob();
+    let (s, b) = upload_src_as(&st, query, &alice, mime, src).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let pol = policy_json_as(&st, route, &alice).await;
+    for a in ["read", "execute", "write"] {
+        assert_eq!(list(&pol, a), ["owner"], "{a} born owner-only: {pol}");
+    }
+    let uri = format!("/v1/{route}");
+    assert_eq!(post_as(&st, &uri, &bob, b"x").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(post(&st, &uri, b"x").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(post_as(&st, &uri, &alice, b"x").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn js_upload_without_exec_is_born_owner_only() {
+    let Some(st) = js_auth_state() else { return };
+    assert_source_upload_born_private(
+        st,
+        "verb=bpjs:v&kind=action&lang=text/javascript",
+        "text/javascript",
+        r#"function invoke(i){ return "ok"; }"#,
+        "bpjs:v",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn py_upload_without_exec_is_born_owner_only() {
+    let Some(st) = py_auth_state() else { return };
+    assert_source_upload_born_private(
+        st,
+        "verb=bppy:v&kind=action&lang=text/x-python",
+        "text/x-python",
+        "def invoke(i): return \"ok\"",
+        "bppy:v",
+    )
+    .await;
+}
+
+/// ADR-0017 — execute is checked against the REAL caller at every compose hop.
+/// The outer verb is public, the inner is owner-only: bob passes the outer hop
+/// and must be refused at the INNER hop, the refusal naming the inner route.
+#[tokio::test]
+async fn compose_hop_checks_execute_against_the_real_caller() {
+    let Some(st) = js_auth_state() else { return };
+    let (alice, bob) = alice_bob();
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=hop:inner&kind=action&exec=owner&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "inner"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=hop:outer&kind=action&exec=public&calls=hop:inner&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return compose("hop:inner", i); }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/hop:outer", &alice, b"x").await;
+    assert_eq!((s, b.as_str()), (StatusCode::OK, "inner"));
+    let (s, b) = post_as(&st, "/v1/hop:outer", &bob, b"x").await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    assert!(b.contains("hop:inner"), "refusal must name the INNER hop: {b}");
+    assert!(!b.contains("hop:outer"), "bob must pass the outer hop: {b}");
+}
+
 /// ADR-0060 D2 regression — a non-owner (write-grantee) replacement that
 /// carries `exec` is still 400, and without it the policy is preserved
 /// verbatim (on a born-private verb).
@@ -13866,7 +13959,7 @@ async fn non_owner_replacement_still_refuses_exec_and_preserves_policy() {
 /// invoke and read both succeed, as before. `exec` strictness (D2) still applies.
 #[tokio::test]
 async fn anonymous_open_host_born_policy_is_unobservable() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let demo = require_demo_adr0108!();
     let st = fresh_state();
     deploy_demo(&st, "verb=bp:anon", &demo).await;
     let (s, b) = post(&st, "/v1/bp:anon", b"echo hi").await;
@@ -13886,7 +13979,7 @@ async fn anonymous_open_host_born_policy_is_unobservable() {
 /// the bootstrap demo verbs, and a native registered with `default_for`.
 #[tokio::test]
 async fn other_registration_sites_keep_default_for() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let demo = require_demo_adr0108!();
     // Bootstrap site (anonymous-owned, public).
     let st = fresh_state();
     crate::bootstrap::bootstrap_demo(&st, artifact(DEMO).to_str().unwrap()).expect("bootstrap");

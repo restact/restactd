@@ -1480,9 +1480,10 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
         let callee = br#"function invoke(i){ return "inner"; }"#;
         let caller = br#"function invoke(i){ return compose("jschain:inner", i); }"#;
         let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
-        // Inner: owned by alice, owner-only. Outer: public, declares the call.
+        // Inner: owned by alice, owner-only. Outer: exec=public (born private otherwise,
+        // and bob would be refused at the OUTER hop), declares the call.
         status(&c.send("POST", "/v1/modules?verb=jschain:inner&kind=action&exec=owner&lang=text/javascript", &ha, Some(callee))?, 201)?;
-        status(&c.send("POST", "/v1/modules?verb=jschain:outer&kind=action&calls=jschain:inner&lang=text/javascript", &ha, Some(caller))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=jschain:outer&kind=action&exec=public&calls=jschain:inner&lang=text/javascript", &ha, Some(caller))?, 201)?;
         status(&c.send("POST", "/v1/jschain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
         status(&c.send("POST", "/v1/jschain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
     });
@@ -1503,7 +1504,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             let caller = b"def invoke(i): return compose(\"pychain:inner\", i)";
             let ha = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
             status(&c.send("POST", "/v1/modules?verb=pychain:inner&kind=action&exec=owner&lang=text/x-python", &ha, Some(callee))?, 201)?;
-            status(&c.send("POST", "/v1/modules?verb=pychain:outer&kind=action&calls=pychain:inner&lang=text/x-python", &ha, Some(caller))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=pychain:outer&kind=action&exec=public&calls=pychain:inner&lang=text/x-python", &ha, Some(caller))?, 201)?;
             status(&c.send("POST", "/v1/pychain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
             status(&c.send("POST", "/v1/pychain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
         });

@@ -65,6 +65,7 @@ Deploy a new verb:
 ```
 POST /v1/modules?verb=<route>[&kind=function|action][&calls=a,b][&produces=<mime>]
      [&description=<text>][&lang=<mime>][&fuel=N][&mem_mb=N][&wall_ms=N][&runs_as=caller|owner]
+     [&exec=public|owner]
      [&object=deny][&compose=deny][&event=deny][&llm=deny]
 Content-Type: application/wasm | text/javascript | text/x-python
 <bytes / source>                                          → 201 Created
