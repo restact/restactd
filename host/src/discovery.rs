@@ -150,10 +150,13 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "verb-history",
         // ADR-0108 D5/D13: verbs are born owner-only, `exec` is strict, an owner
         // replacement keeps the policy; and the reference `POST /v1/modules`
-        // profile exists. Unconditional. (`verb-conditional-requests` is not
-        // advertised until Task 7c.)
+        // profile exists. Unconditional.
         "verb-private-default",
         "verb-reference-deployment",
+        // ADR-0108 D8-D12: per-facet policy/props validators, `If-Match` on
+        // every verb-management write, `If-None-Match: *` create-only on
+        // `POST /v1/modules`. Unconditional.
+        "verb-conditional-requests",
     ];
     if !langs.is_empty() {
         features.push("source-languages");
