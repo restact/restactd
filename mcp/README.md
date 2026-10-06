@@ -115,6 +115,7 @@ the reference host
 | ✅ M9 — verb admin (task 3) | `get_verb` (descriptor, policy, source as bounded text), `verb_history`, `rollback_verb`, `set_verb_policy` (per-action merge, no `owner`), `set_verb_props`, `get_policy`; one safe route/URL builder every verb tool shares (refuses `%`, `\`, `?`, `#`, dot segments rather than misaddress a verb); the facet refusal on the object tools (DESIGN.md D24) |
 | ✅ M9 — blobs (task 4) | `put_blob`/`get_blob` confined to `VERBSMITH_FILE_ROOT` (whole-path resolver: no `..`, absolute path or symlink escape; writes never follow a link, never create directories, land via temp file + rename), `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB), `inline` base64 for at most 64 KiB (DESIGN.md D26) |
 | ✅ M9 — `deploy_verb` options (task 2) | limits, `description`, withholds (`compose`/`object_data`/`event`/`llm`), admin-gated `runs_as`/`invoker`/`exec`; options apply to new verbs (an options redeploy of an existing route is refused until the host creates verbs private); a code redeploy keeps the verb's media type; `created` flag; the D12 `llm` spend-policy warning (DESIGN.md D23) |
+| ✅ M9 — registrations and operations (task 5) | `create_schedule`, `create_subscription` (gated on `verb-subscriptions`, never the SSE `event-subscriptions` token), `list_registrations`, `delete_registration` (`kind` required, never inferred from the id) and `get_operation`; the three writes need `VERBSMITH_ALLOW_REGISTRATIONS`; targets and topics go through the safe route builder, ids are one plain segment (DESIGN.md D27) |
 
 ## Build & test
 
