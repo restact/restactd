@@ -325,8 +325,8 @@ run_deploy_round() {
   [ "$RC" = "201" ] || bad "seed of demo:pol failed (RC=$RC)"
 
   # --- an options redeploy of an EXISTING route is refused, sends nothing, and leaves the
-  # verb's declarations and policy exactly as they were (POST /v1/modules would reset the policy
-  # to public on today's host; review B1) ---
+  # verb's declarations and policy exactly as they were (a plain redeploy must not touch the
+  # policy either; review B1) ---
   req PUT "$BASE/v1/demo:pol/policy" '{"execute":["owner"]}'
   is_2xx || bad "seed policy PUT failed ($RC): $BODY"
   BEFORE=$(meta_of demo:pol)
@@ -520,7 +520,9 @@ run_verb_admin_round() {
   fi
 
   # --- set_verb_policy merges per action: execute only, read and write untouched ---
-  req PUT "$BASE/v1/demo:adm/policy" '{"read":"owner","write":["owner","sub:bob"]}'
+  # A verb is born owner-only (ADR-0108), so the seed names execute: public itself — the
+  # precondition below then proves the seed took, and the merge test starts from a known state.
+  req PUT "$BASE/v1/demo:adm/policy" '{"read":"owner","execute":"public","write":["owner","sub:bob"]}'
   is_2xx || bad "seed policy PUT failed ($RC): $BODY"
   local PBEFORE PAFTER
   PBEFORE=$(npolicy_of demo:adm)

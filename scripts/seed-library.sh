@@ -86,10 +86,11 @@ PY
 
 # ---- 3. verbs ---------------------------------------------------------------------------
 # deploy <verb-route> <kind> <produces-encoded> <source-file>
+# exec=public: a new verb is born owner-only (ADR-0108), and these are the demo's user-facing views.
 # POST creates; on 409 (already deployed) replace the source via PUT .../code (idempotent).
 deploy() {
   verb="$1"; kind="$2"; produces="$3"; file="$4"
-  url="$B/v1/modules?verb=${verb}&kind=${kind}&lang=text/javascript&produces=${produces}"
+  url="$B/v1/modules?verb=${verb}&kind=${kind}&lang=text/javascript&produces=${produces}&exec=public"
   tmp="$(mktemp)"
   code="$(curl -gsS -o "$tmp" -w '%{http_code}' -X POST \
           -H 'Content-Type: text/javascript' --data-binary @"$file" "$url")"

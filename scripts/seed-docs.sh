@@ -23,7 +23,7 @@ fi
 
 echo "==> deploying docs:renderHTML (function, produces=text/html)"
 curl -fsS -X POST --data-binary @"$RH" \
-  "$B/v1/modules?verb=docs:renderHTML&kind=function&produces=text/html" >/dev/null
+  "$B/v1/modules?verb=docs:renderHTML&kind=function&produces=text/html&exec=public" >/dev/null
 echo "    deployed"
 
 for f in docs/*.md; do
