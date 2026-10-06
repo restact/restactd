@@ -9,9 +9,15 @@ description: Automate a REST/ACT (restact) server — async operations, timers, 
 > themselves. This plugin ships the `restact` MCP server (the verbsmith
 > bridge, launched via `.mcp.json`) — its `tools/call` maps onto the same
 > `GET`/`POST /v1/<obj>:<verb>` invocation these mechanisms fire into.
-> Registering the mechanisms (`POST /v1/schedules`, `POST /v1/subscriptions`)
-> has no dedicated MCP tool yet, so the HTTP workflow below is how you set
-> them up on any client, MCP or not.
+> Registering and inspecting the mechanisms has dedicated MCP tools, which
+> send your configured bearer for you: `create_schedule` (needs the
+> `schedules` feature), `create_subscription` (needs `verb-subscriptions`),
+> `list_registrations`, `delete_registration` (requires `kind`:
+> `"schedule"` or `"subscription"`) and `get_operation` (needs
+> `async-operations`). The three writes are listed only when the bridge runs
+> with `--allow-registrations`; a tool whose feature the host does not
+> advertise is absent. The HTTP workflow below is the same wire contract, for
+> clients without MCP.
 
 > **Iron rule: discover first.** `GET <base>/.well-known/restact` — gate on
 > `async-operations` / `operations-listing` (operations), `schedules`
@@ -75,8 +81,10 @@ one subscription. Details: `references/schedules-subscriptions.md`.
 ## Cleanup discipline
 
 Registrations persist and keep firing (and consuming your quota) until
-deleted. When an experiment ends: `GET /v1/schedules` + `GET /v1/subscriptions`
-with your token, `DELETE` each id you registered.
+deleted. When an experiment ends: call `list_registrations`, then
+`delete_registration` (with its `kind`) for each id you registered. Without
+MCP: `GET /v1/schedules` + `GET /v1/subscriptions` with your token, `DELETE`
+each id you registered.
 
 ## Related skills
 

@@ -1,4 +1,4 @@
-//! M9 task 3 (DESIGN.md D24-D25): the bodies of the verb admin tools (`get_verb`,
+//! M9 task 3 (DESIGN.md D24): the bodies of the verb admin tools (`get_verb`,
 //! `verb_history`, `rollback_verb`, `set_verb_policy`, `set_verb_props`) and `get_policy`.
 //!
 //! Every verb tool here goes through `route::verb_route` (validate, drop empty segments) and

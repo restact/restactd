@@ -890,9 +890,8 @@ impl VerbsmithServer {
 
     /// Dispatch for the M9 tools in `admin_tools` (D22), called by `call_tool` before the
     /// discovered-verb catalog. Layer two of the gate: a tool whose gate is closed is
-    /// `invalid_params` here whatever `tools/list` showed. Only `host_features` has a body
-    /// in this task; the rest answer with a "not implemented" tool error until their own
-    /// task lands (see the `admin_tools` module doc).
+    /// `invalid_params` here whatever `tools/list` showed. Bodies live in `verb_admin`, `blobs` and
+    /// `registrations` (see the `admin_tools` module doc).
     async fn call_admin_tool_impl(
         &self,
         name: &str,
@@ -6337,9 +6336,9 @@ mod m9_blob_tests {
 //   create_subscription {topic, target, event?}          -> POST /v1/subscriptions {"topic","target"[,"event"]}
 //   list_registrations  {}                               -> GET /v1/schedules and/or /v1/subscriptions, one per
 //                                                           ADVERTISED kind; structuredContent {schedules?, subscriptions?}
-//   delete_registration {id, kind?}                      -> DELETE /v1/{schedules|subscriptions}/<id>; the collection
-//                                                           is `kind` ("schedule"|"subscription") or, absent, the id's
-//                                                           `sch-`/`sub-` prefix; neither -> refused, nothing sent
+//   delete_registration {id, kind}                       -> DELETE /v1/{schedules|subscriptions}/<id>; the collection
+//                                                           is `kind` ("schedule"|"subscription"), REQUIRED (never
+//                                                           inferred from the id); absent/other -> refused, nothing sent
 //   get_operation       {id}                             -> GET /operations/<id>; structuredContent is the host's body
 // Gates: create_*/delete_* need ALLOW_REGISTRATIONS; create_schedule needs `schedules`,
 // create_subscription needs `verb-subscriptions` (the host's registration token; the SSE token
@@ -6635,6 +6634,8 @@ mod m9_registration_tests {
             json!({"topic": "rooms/lobby"}),
             json!({"topic": "rooms/lobby", "target": "npc:react/code"}),
             json!({"topic": "rooms/lobby", "target": "npc:react", "event": ""}),
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": " onChange"}),
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": "onChange "}),
             json!({"topic": "rooms/lobby", "target": "npc:react", "event": 5}),
         ] {
             let r = call(&srv, "create_subscription", args.clone()).await;
@@ -6984,6 +6985,30 @@ mod m9_registration_tests {
         .await;
         assert!(refused(&r), "{r:?}");
         assert_eq!(data_requests(&subs).len(), before);
+
+        // delete's gate follows `kind`: the other kind's token does not stand in
+        let sched_only = host_with(&["schedules"]).await;
+        let srv = server(&sched_only, true);
+        let before = data_requests(&sched_only).len();
+        let r = call(
+            &srv,
+            "delete_registration",
+            json!({"id": "sub-1-abc", "kind": "subscription"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert_eq!(data_requests(&sched_only).len(), before, "nothing sent");
+        let subs_only = host_with(&["verb-subscriptions"]).await;
+        let srv = server(&subs_only, true);
+        let before = data_requests(&subs_only).len();
+        let r = call(
+            &srv,
+            "delete_registration",
+            json!({"id": "sch-1-abc", "kind": "schedule"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert_eq!(data_requests(&subs_only).len(), before, "nothing sent");
 
         // neither: delete is refused too
         let none = host_with(&["data-plane"]).await;

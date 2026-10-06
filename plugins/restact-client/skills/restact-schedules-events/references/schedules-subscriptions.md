@@ -28,7 +28,7 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
 ```sh
 curl -gsS -X POST -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" \
-  --data-binary '{"topic":"rooms/lobby","target":"npc:react","event":"change"}' \
+  --data-binary '{"topic":"rooms/lobby","target":"npc:react","event":"onChange"}' \
   "$BASE/v1/subscriptions"
 ```
 
@@ -36,7 +36,10 @@ curl -gsS -X POST -H 'Content-Type: application/json' \
   reserved host topic like `@host/checkpoint` (consume-only).
 - `target` (required): a deployed action, run with the event delivered as its
   input payload (JSON: topic, event name, subject, …).
-- `event` (optional): filter to one event name; omit for all.
+- `event` (optional): filter to one event name; omit for all. A data-plane
+  write publishes `onCreate` or `onChange` and a delete publishes `onDelete`
+  (the names a lifecycle hook verb uses); a name nothing publishes,
+  such as `change`, registers fine and never fires.
 - Servers enforce a minimum gap between two firings of one subscription — a
   publish→fire→publish loop won't spin.
 

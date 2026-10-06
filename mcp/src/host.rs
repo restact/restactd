@@ -300,11 +300,6 @@ impl HostClient {
         self.execute(request, ctx).await
     }
 
-    /// `DELETE {base}/v1/<path>` — remove an object's stored data (draft §Addressing;
-    /// ADR-0030's coupled object-binding modes may cascade this to the object's bound
-    /// verbs/shared state, entirely a host-side decision). Bridges the `delete_object`
-    /// built-in tool (M7) — see `put_object`'s doc comment for how this differs from
-    /// `delete_code`, which removes a VERB's code, not an object's data.
     /// One request to a fixed host path (`/v1/schedules`, `/operations/<id>`, ...). The
     /// caller builds `path` from validated segments only; a JSON `body` is sent as such.
     async fn registry_request(
@@ -322,6 +317,11 @@ impl HostClient {
         self.execute(request, ctx).await
     }
 
+    /// `DELETE {base}/v1/<path>` — remove an object's stored data (draft §Addressing;
+    /// ADR-0030's coupled object-binding modes may cascade this to the object's bound
+    /// verbs/shared state, entirely a host-side decision). Bridges the `delete_object`
+    /// built-in tool (M7) — see `put_object`'s doc comment for how this differs from
+    /// `delete_code`, which removes a VERB's code, not an object's data.
     async fn delete_object(&self, path: &str, ctx: &CallCtx<'_>) -> anyhow::Result<Invocation> {
         crate::route::check_data_url(path)?;
         let url = format!("{}/v1/{path}", self.base_url);
@@ -1529,6 +1529,16 @@ mod tests {
             Invocation::Ok { status, .. } => assert_eq!(status, 204),
             Invocation::Problem(_) => panic!("expected Invocation::Ok"),
         }
+    }
+
+    #[tokio::test]
+    async fn put_and_delete_object_refuse_a_whitespace_padded_path_before_any_request() {
+        let (url, _handle) = mock_once(204, "", b"").await;
+        let host = HostClient::new(&url, None).unwrap();
+        let h = host.with_bearer(None);
+        assert!(h.delete_object(" library/book/1").await.is_err());
+        assert!(h.delete_object("library/book/1 ").await.is_err());
+        assert!(h.put_object(" library/book/1", &json!({})).await.is_err());
     }
 
     #[tokio::test]

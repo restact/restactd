@@ -3877,7 +3877,7 @@ mod tests {
         );
     }
 
-    // --- M9 task 3: verb admin tool schemas (DESIGN.md D24-D25) -------------------------
+    // --- M9 task 3: verb admin tool schemas (DESIGN.md D24) -------------------------
 
     fn all_open() -> Gates {
         Gates {

@@ -178,13 +178,15 @@ pub(crate) async fn call(
             match args.event {
                 None => {}
                 Some(Value::String(event))
-                    if !event.trim().is_empty() && !event.chars().any(char::is_control) =>
+                    if !event.is_empty()
+                        && event.trim() == event
+                        && !event.chars().any(char::is_control) =>
                 {
                     body.insert("event".to_string(), json!(event));
                 }
                 Some(_) => {
                     return Err(invalid(
-                        "'event' must be a non-empty string when given (omit it to receive every event)",
+                        "'event' must be a non-empty string without surrounding whitespace when given (omit it to receive every event)",
                     ))
                 }
             }

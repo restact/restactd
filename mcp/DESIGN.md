@@ -1650,8 +1650,8 @@ exactly the kinds advertised and leaves the other key out; `get_operation` needs
 **`delete_registration` takes `kind`, and refuses a call without it.** The collection is chosen by
 `kind` (`"schedule"` or `"subscription"`), never inferred from the id. The spec documents no id
 format for either registration, so reading the host's current `sch-`/`sub-` spelling would rely on
-a host quirk. The schema lists only `id` as required (the field is `kind`-optional in shape) but the
-description says required and the call is `invalid_params` naming `kind` without it; the 404 for a
+a host quirk. The schema lists both `id` and `kind` as required (and `kind` is an enum), and the call is
+`invalid_params` naming `kind` without it; the 404 for a
 wrong collection is the host's own tool error. The token that gates the call follows `kind`.
 
 **Checks.** `target` is a plain action route (`<object>:<verb>`, no facet, no climb, no query)

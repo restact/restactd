@@ -1,12 +1,10 @@
 //! M9 bridge tools beyond M2/M7/M8 (DESIGN.md D22): the flag matrix, the tool
 //! declarations that hang off it, and the call-time refusal that backs the listing.
 //!
-//! Task 1 of M9 lands the PLUMBING only: which tool is listed under which gate, and
-//! that a gated call is refused at call time, never by the listing alone. Of these
-//! tools only `host_features` has a body here; every other declaration answers a call
-//! with a tool error saying it is declared but not yet implemented, until its own task
-//! (D23-D27) replaces `not_implemented` with the real host call. A declared-but-inert
-//! tool is deliberately a loud tool error, never a silent no-op.
+//! Which tool is listed under which gate, and that a gated call is refused at call time,
+//! never by the listing alone. The bodies live beside their tool family (`verb_admin`,
+//! `blobs`, `registrations`, D23-D27); a tool declared here with no body yet answers with
+//! a loud `not_implemented` tool error, never a silent no-op.
 
 use std::sync::Arc;
 
@@ -214,7 +212,7 @@ pub(crate) fn tools_for(
         out.push(
             read_tool(
                 GET_OPERATION,
-                "Reads an async operation's status (GET /operations/<id>), e.g. one started with a Prefer: respond-async invocation: `{done, result | error, ...}`. Needs the host's `async-operations` feature.",
+                "Reads an async operation's status (GET /operations/<id>), e.g. the `callId` (or the last segment of `statusUrl`) from a 202 response: `{done, result | error, ...}`. Needs the host's `async-operations` feature.",
                 props(&[("id", string("The operation id."))]),
                 &["id"],
                 multi_host,
@@ -323,7 +321,7 @@ pub(crate) fn tools_for(
                 props(&[
                     ("topic", string("An object path, or a reserved host topic like \"@host/checkpoint\".")),
                     ("target", string("The action route to run, like \"npc:react\" (<object>:<verb>).")),
-                    ("event", string("Only this event name; omit it for every event.")),
+                    ("event", string("Only this event name; omit it for every event. A data-plane write publishes \"onCreate\" or \"onChange\", a delete \"onDelete\"; any other name fires only if a verb publishes it.")),
                 ]),
                 &["topic", "target"],
                 multi_host,
