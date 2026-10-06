@@ -20,7 +20,7 @@ PY_MANIFEST := examples/py-runner/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The verbsmith MCP bridge's black-box milestone suites (mcp/scripts/m<N>-*.sh, one per
 # landed milestone — mirrors the old standalone repo's Makefile SUITES list).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash

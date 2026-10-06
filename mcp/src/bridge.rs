@@ -6309,3 +6309,646 @@ mod m9_blob_tests {
         );
     }
 }
+
+// --- M9 task 5: registrations and operations tools (D27) ---------------------------------
+//
+// Written BEFORE the implementation (TDD). Drives `call_admin_tool_impl` against a
+// request-capturing mock host. Every refusal test runs a CONTROL call first (a valid call that
+// must succeed), so it cannot pass against a stub that answers every call with an error.
+//
+// Pinned interface (the implementer follows this; change it only with the report's author):
+//   create_schedule     {target, intervalSeconds}        -> POST /v1/schedules {"target","intervalSeconds"}
+//   create_subscription {topic, target, event?}          -> POST /v1/subscriptions {"topic","target"[,"event"]}
+//   list_registrations  {}                               -> GET /v1/schedules and/or /v1/subscriptions, one per
+//                                                           ADVERTISED kind; structuredContent {schedules?, subscriptions?}
+//   delete_registration {id, kind?}                      -> DELETE /v1/{schedules|subscriptions}/<id>; the collection
+//                                                           is `kind` ("schedule"|"subscription") or, absent, the id's
+//                                                           `sch-`/`sub-` prefix; neither -> refused, nothing sent
+//   get_operation       {id}                             -> GET /operations/<id>; structuredContent is the host's body
+// Gates: create_*/delete_* need ALLOW_REGISTRATIONS; create_schedule needs `schedules`,
+// create_subscription needs `verb-subscriptions` (the host's registration token; the SSE token
+// `event-subscriptions` is NOT enough), delete_registration needs `schedules` or
+// `verb-subscriptions`, list_registrations the same pair, get_operation `async-operations`.
+// Ids and targets go through the shared safe route checks; a refusal sends nothing.
+#[cfg(test)]
+mod m9_registration_tests {
+    use super::*;
+    use crate::host::mock::{bounded, json_reply, mock_router, problem_reply, MockHost};
+    use serde_json::{json, Value};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    const ALL: &[&str] = &[
+        "data-plane",
+        "schedules",
+        "event-subscriptions",
+        "verb-subscriptions",
+        "async-operations",
+        "operations-listing",
+    ];
+
+    fn obj(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn sc(result: &CallToolResult) -> Value {
+        result.structured_content.clone().unwrap_or(Value::Null)
+    }
+
+    fn refused(result: &Result<CallToolResult, McpError>) -> bool {
+        match result {
+            Err(_) => true,
+            Ok(r) => r.is_error == Some(true),
+        }
+    }
+
+    fn succeeded(result: &Result<CallToolResult, McpError>) -> bool {
+        matches!(result, Ok(r) if r.is_error != Some(true))
+    }
+
+    fn data_requests(host: &MockHost) -> Vec<crate::host::mock::CapturedRequest> {
+        host.requests()
+            .into_iter()
+            .filter(|r| !(r.method == "GET" && r.path == DISCOVERY))
+            .collect()
+    }
+
+    /// A host advertising `features` with a tiny registrations + operations API.
+    async fn host_with(features: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| {
+            if req.method == "GET" && req.path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": features}, "verbs": []}),
+                );
+            }
+            match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/v1/schedules") => json_reply(
+                    201,
+                    &json!({"id": "sch-1-abc", "kind": "schedule", "target": "npc:tick", "intervalSeconds": 60}),
+                ),
+                ("POST", "/v1/subscriptions") => json_reply(
+                    201,
+                    &json!({"id": "sub-2-def", "kind": "subscription", "topic": "rooms/lobby", "target": "npc:react"}),
+                ),
+                ("GET", "/v1/schedules") => json_reply(
+                    200,
+                    &json!({"schedules": [{"id": "sch-1-abc", "kind": "schedule", "target": "npc:tick", "intervalSeconds": 60}]}),
+                ),
+                ("GET", "/v1/subscriptions") => json_reply(
+                    200,
+                    &json!({"subscriptions": [{"id": "sub-2-def", "kind": "subscription", "topic": "rooms/lobby", "target": "npc:react"}]}),
+                ),
+                ("DELETE", p) if p.starts_with("/v1/schedules/") || p.starts_with("/v1/subscriptions/") => {
+                    (204, String::new(), Vec::new())
+                }
+                ("GET", "/operations/op-9-xyz") => json_reply(
+                    200,
+                    &json!({"name": "operations/op-9-xyz", "done": true, "result": {"ok": 1}}),
+                ),
+                _ => problem_reply(404, "no such thing"),
+            }
+        })
+        .await
+    }
+
+    fn server(host: &MockHost, allow_registrations: bool) -> VerbsmithServer {
+        let client = HostClient::new(&host.url, None).unwrap();
+        VerbsmithServer::new(
+            vec![client],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_opt_in(false, allow_registrations, false)
+    }
+
+    async fn call(
+        srv: &VerbsmithServer,
+        name: &str,
+        args: Value,
+    ) -> Result<CallToolResult, McpError> {
+        bounded(srv.call_admin_tool_impl(name, obj(args), None)).await
+    }
+
+    fn body_of(req: &crate::host::mock::CapturedRequest) -> Value {
+        serde_json::from_slice(&req.body).unwrap_or(Value::Null)
+    }
+
+    // --- create_schedule ------------------------------------------------------------
+
+    #[tokio::test]
+    async fn create_schedule_posts_target_and_interval_and_returns_the_id() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        let result = call(
+            &srv,
+            "create_schedule",
+            json!({"target": "npc:tick", "intervalSeconds": 60}),
+        )
+        .await;
+        assert!(succeeded(&result), "{result:?}");
+        let sent = data_requests(&host);
+        assert_eq!(
+            sent.len(),
+            1,
+            "exactly one request after discovery: {:?}",
+            sent.len()
+        );
+        assert_eq!(sent[0].method, "POST");
+        assert_eq!(sent[0].path, "/v1/schedules");
+        assert_eq!(
+            body_of(&sent[0]),
+            json!({"target": "npc:tick", "intervalSeconds": 60})
+        );
+        assert!(
+            sent[0]
+                .header("content-type")
+                .is_some_and(|c| c.starts_with("application/json")),
+            "{:?}",
+            sent[0].header("content-type")
+        );
+        let r = result.unwrap();
+        assert_eq!(
+            sc(&r)["id"],
+            json!("sch-1-abc"),
+            "the id is in structuredContent"
+        );
+        assert!(
+            text(&r).contains("sch-1-abc"),
+            "the id is in the text: {}",
+            text(&r)
+        );
+    }
+
+    #[tokio::test]
+    async fn create_schedule_refuses_a_bad_interval_or_target_and_sends_nothing() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        let control = call(
+            &srv,
+            "create_schedule",
+            json!({"target": "npc:tick", "intervalSeconds": 60}),
+        )
+        .await;
+        assert!(succeeded(&control), "control: {control:?}");
+        let before = data_requests(&host).len();
+        for args in [
+            json!({"target": "npc:tick", "intervalSeconds": 0}),
+            json!({"target": "npc:tick", "intervalSeconds": -5}),
+            json!({"target": "npc:tick", "intervalSeconds": 1.5}),
+            json!({"target": "npc:tick", "intervalSeconds": "60"}),
+            json!({"target": "npc:tick"}),
+            json!({"intervalSeconds": 60}),
+            json!({"target": "", "intervalSeconds": 60}),
+            // not a plain action route: facets, climbs and query/fragment smuggling
+            json!({"target": "npc:tick/policy", "intervalSeconds": 60}),
+            json!({"target": "../npc:tick", "intervalSeconds": 60}),
+            json!({"target": "npc:tick?x=1", "intervalSeconds": 60}),
+            json!({"target": "npc:ti ck", "intervalSeconds": 60}),
+            json!({"target": "npc", "intervalSeconds": 60}),
+        ] {
+            let r = call(&srv, "create_schedule", args.clone()).await;
+            assert!(refused(&r), "{args} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn create_schedule_surfaces_the_hosts_problem_as_a_tool_error() {
+        let host = mock_router(|req| {
+            if req.path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": ["schedules"]}, "verbs": []}),
+                );
+            }
+            problem_reply(400, "intervalSeconds below the floor")
+        })
+        .await;
+        let srv = server(&host, true);
+        let r = call(
+            &srv,
+            "create_schedule",
+            json!({"target": "npc:tick", "intervalSeconds": 1}),
+        )
+        .await;
+        match &r {
+            Ok(res) => {
+                assert_eq!(res.is_error, Some(true), "{res:?}");
+                assert_eq!(sc(res)["status"], json!(400), "{res:?}");
+                assert!(text(res).contains("floor"), "{}", text(res));
+            }
+            Err(e) => panic!("a host problem is a tool error, not a protocol error: {e:?}"),
+        }
+    }
+
+    // --- create_subscription --------------------------------------------------------
+
+    #[tokio::test]
+    async fn create_subscription_posts_topic_target_and_optional_event() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        let with_event = call(
+            &srv,
+            "create_subscription",
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": "change"}),
+        )
+        .await;
+        assert!(succeeded(&with_event), "{with_event:?}");
+        let without = call(
+            &srv,
+            "create_subscription",
+            json!({"topic": "@host/checkpoint", "target": "npc:react"}),
+        )
+        .await;
+        assert!(
+            succeeded(&without),
+            "a reserved host topic is allowed: {without:?}"
+        );
+        let sent = data_requests(&host);
+        assert_eq!(sent.len(), 2);
+        assert!(sent
+            .iter()
+            .all(|r| r.method == "POST" && r.path == "/v1/subscriptions"));
+        assert_eq!(
+            body_of(&sent[0]),
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": "change"})
+        );
+        // an absent event is OMITTED, never sent as null or ""
+        assert_eq!(
+            body_of(&sent[1]),
+            json!({"topic": "@host/checkpoint", "target": "npc:react"})
+        );
+        assert_eq!(sc(&with_event.unwrap())["id"], json!("sub-2-def"));
+    }
+
+    #[tokio::test]
+    async fn create_subscription_refuses_unsafe_topics_targets_and_events_and_sends_nothing() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        let control = call(
+            &srv,
+            "create_subscription",
+            json!({"topic": "rooms/lobby", "target": "npc:react"}),
+        )
+        .await;
+        assert!(succeeded(&control), "control: {control:?}");
+        let before = data_requests(&host).len();
+        for args in [
+            json!({"topic": "rooms/../etc", "target": "npc:react"}),
+            json!({"topic": "rooms/lobby?x=1", "target": "npc:react"}),
+            json!({"topic": "rooms/%2e%2e/x", "target": "npc:react"}),
+            json!({"topic": "", "target": "npc:react"}),
+            json!({"target": "npc:react"}),
+            json!({"topic": "rooms/lobby"}),
+            json!({"topic": "rooms/lobby", "target": "npc:react/code"}),
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": ""}),
+            json!({"topic": "rooms/lobby", "target": "npc:react", "event": 5}),
+        ] {
+            let r = call(&srv, "create_subscription", args.clone()).await;
+            assert!(refused(&r), "{args} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+    }
+
+    // --- list_registrations ---------------------------------------------------------
+
+    #[tokio::test]
+    async fn list_registrations_returns_both_kinds_when_both_are_advertised() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, false); // a read: needs no gate
+        let r = call(&srv, "list_registrations", json!({})).await;
+        assert!(succeeded(&r), "{r:?}");
+        let sent = data_requests(&host);
+        let mut paths: Vec<_> = sent
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![("GET", "/v1/schedules"), ("GET", "/v1/subscriptions")]
+        );
+        let v = sc(&r.unwrap());
+        assert_eq!(v["schedules"][0]["id"], json!("sch-1-abc"), "{v}");
+        assert_eq!(v["subscriptions"][0]["id"], json!("sub-2-def"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn list_registrations_asks_only_for_the_advertised_kind() {
+        let sched_only = host_with(&["schedules"]).await;
+        let r = call(&server(&sched_only, false), "list_registrations", json!({})).await;
+        assert!(succeeded(&r), "{r:?}");
+        let sent = data_requests(&sched_only);
+        assert_eq!(sent.len(), 1, "only schedules asked for");
+        assert_eq!(sent[0].path, "/v1/schedules");
+        assert!(sc(&r.unwrap()).get("subscriptions").is_none());
+
+        let sub_only = host_with(&["verb-subscriptions"]).await;
+        let r = call(&server(&sub_only, false), "list_registrations", json!({})).await;
+        assert!(succeeded(&r), "{r:?}");
+        let sent = data_requests(&sub_only);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].path, "/v1/subscriptions");
+
+        // neither advertised: refused, nothing but discovery sent
+        let neither = host_with(&["data-plane"]).await;
+        let r = call(&server(&neither, false), "list_registrations", json!({})).await;
+        assert!(refused(&r), "{r:?}");
+        assert!(data_requests(&neither).is_empty());
+    }
+
+    // --- delete_registration --------------------------------------------------------
+
+    #[tokio::test]
+    async fn delete_registration_picks_the_collection_from_kind_or_the_id_prefix() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        for (args, want) in [
+            (json!({"id": "sch-1-abc"}), "/v1/schedules/sch-1-abc"),
+            (json!({"id": "sub-2-def"}), "/v1/subscriptions/sub-2-def"),
+            (
+                json!({"id": "x-1-abc", "kind": "schedule"}),
+                "/v1/schedules/x-1-abc",
+            ),
+            (
+                json!({"id": "x-2-abc", "kind": "subscription"}),
+                "/v1/subscriptions/x-2-abc",
+            ),
+        ] {
+            let before = data_requests(&host).len();
+            let r = call(&srv, "delete_registration", args.clone()).await;
+            assert!(succeeded(&r), "{args}: {r:?}");
+            let sent = data_requests(&host);
+            assert_eq!(sent.len(), before + 1, "{args}");
+            let last = sent.last().unwrap();
+            assert_eq!((last.method.as_str(), last.path.as_str()), ("DELETE", want));
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_registration_refuses_unsafe_or_unclassifiable_ids_and_sends_nothing() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, true);
+        let control = call(&srv, "delete_registration", json!({"id": "sch-1-abc"})).await;
+        assert!(succeeded(&control), "control: {control:?}");
+        let before = data_requests(&host).len();
+        for args in [
+            json!({"id": ""}),
+            json!({"id": "."}),
+            json!({"id": ".."}),
+            json!({"id": "sch-1/../../x"}),
+            json!({"id": "sch-1-abc/extra"}),
+            json!({"id": "sch-1-abc?all=1"}),
+            json!({"id": "sch-1-abc#f"}),
+            json!({"id": "sch-%2e%2e"}),
+            json!({"id": "sch-1 abc"}),
+            json!({"id": "..", "kind": "schedule"}),
+            // no kind and no recognised prefix: the collection cannot be chosen
+            json!({"id": "zzz-1-abc"}),
+            json!({"id": "sch-1-abc", "kind": "operation"}),
+        ] {
+            let r = call(&srv, "delete_registration", args.clone()).await;
+            assert!(refused(&r), "{args} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn delete_registration_surfaces_a_404_as_a_tool_error() {
+        let host = mock_router(|req| {
+            if req.path == DISCOVERY {
+                return json_reply(
+                    200,
+                    &json!({"service": {"features": ["schedules"]}, "verbs": []}),
+                );
+            }
+            problem_reply(404, "no such registration")
+        })
+        .await;
+        let r = call(
+            &server(&host, true),
+            "delete_registration",
+            json!({"id": "sch-7-nope"}),
+        )
+        .await;
+        match &r {
+            Ok(res) => {
+                assert_eq!(res.is_error, Some(true), "{res:?}");
+                assert_eq!(
+                    sc(res)["status"],
+                    json!(404),
+                    "the host's status surfaces: {res:?}"
+                );
+            }
+            Err(e) => panic!("a host 404 is a tool error: {e:?}"),
+        }
+    }
+
+    // --- get_operation --------------------------------------------------------------
+
+    #[tokio::test]
+    async fn get_operation_returns_the_hosts_operation_body() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, false);
+        let r = call(&srv, "get_operation", json!({"id": "op-9-xyz"})).await;
+        assert!(succeeded(&r), "{r:?}");
+        let sent = data_requests(&host);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].method.as_str(), sent[0].path.as_str()),
+            ("GET", "/operations/op-9-xyz")
+        );
+        let v = sc(&r.unwrap());
+        assert_eq!(v["done"], json!(true), "{v}");
+        assert_eq!(v["result"], json!({"ok": 1}), "{v}");
+    }
+
+    #[tokio::test]
+    async fn get_operation_refuses_unsafe_ids_and_a_host_without_the_feature() {
+        let host = host_with(ALL).await;
+        let srv = server(&host, false);
+        let control = call(&srv, "get_operation", json!({"id": "op-9-xyz"})).await;
+        assert!(succeeded(&control), "control: {control:?}");
+        let before = data_requests(&host).len();
+        for id in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "../v1/schedules",
+            "op-9-xyz?x=1",
+            "op-9#x",
+            "%2e%2e",
+            "op 9",
+        ] {
+            let r = call(&srv, "get_operation", json!({"id": id})).await;
+            assert!(refused(&r), "id {id:?} must be refused: {r:?}");
+        }
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+
+        let without = host_with(&["data-plane", "schedules"]).await;
+        let r = call(
+            &server(&without, false),
+            "get_operation",
+            json!({"id": "op-9-xyz"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert!(
+            data_requests(&without).is_empty(),
+            "no GET /operations without the feature"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_operation_surfaces_a_404_as_a_tool_error() {
+        let host = host_with(ALL).await;
+        let r = call(
+            &server(&host, false),
+            "get_operation",
+            json!({"id": "op-1-gone"}),
+        )
+        .await;
+        match &r {
+            Ok(res) => {
+                assert_eq!(res.is_error, Some(true), "{res:?}");
+                assert_eq!(
+                    sc(res)["status"],
+                    json!(404),
+                    "the host's status surfaces: {res:?}"
+                );
+            }
+            Err(e) => panic!("a host 404 is a tool error: {e:?}"),
+        }
+    }
+
+    // --- gates ----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn writes_are_refused_at_call_time_without_allow_registrations() {
+        let host = host_with(ALL).await;
+        // control: the same calls succeed with the gate open
+        let open = server(&host, true);
+        for (name, args) in [
+            (
+                "create_schedule",
+                json!({"target": "npc:tick", "intervalSeconds": 60}),
+            ),
+            (
+                "create_subscription",
+                json!({"topic": "rooms/lobby", "target": "npc:react"}),
+            ),
+            ("delete_registration", json!({"id": "sch-1-abc"})),
+        ] {
+            let r = call(&open, name, args).await;
+            assert!(succeeded(&r), "control {name}: {r:?}");
+        }
+        let before = data_requests(&host).len();
+        let closed = server(&host, false);
+        for (name, args) in [
+            (
+                "create_schedule",
+                json!({"target": "npc:tick", "intervalSeconds": 60}),
+            ),
+            (
+                "create_subscription",
+                json!({"topic": "rooms/lobby", "target": "npc:react"}),
+            ),
+            ("delete_registration", json!({"id": "sch-1-abc"})),
+        ] {
+            let r = call(&closed, name, args).await;
+            match &r {
+                Err(e) => assert_eq!(
+                    e.code,
+                    rmcp::model::ErrorCode::INVALID_PARAMS,
+                    "{name}: {e:?}"
+                ),
+                Ok(res) => panic!("{name} must be invalid_params without the gate, got {res:?}"),
+            }
+            let msg = r.unwrap_err().message.to_string();
+            assert!(
+                msg.contains("VERBSMITH_ALLOW_REGISTRATIONS"),
+                "{name}: {msg}"
+            );
+        }
+        assert_eq!(
+            data_requests(&host).len(),
+            before,
+            "no write reached the host"
+        );
+    }
+
+    #[tokio::test]
+    async fn each_write_tool_needs_its_own_host_feature_at_call_time() {
+        // schedules only: a subscription cannot be created, and the SSE token does not stand in
+        let sched = host_with(&["schedules", "event-subscriptions"]).await;
+        let srv = server(&sched, true);
+        let ok = call(
+            &srv,
+            "create_schedule",
+            json!({"target": "npc:tick", "intervalSeconds": 60}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let before = data_requests(&sched).len();
+        let r = call(
+            &srv,
+            "create_subscription",
+            json!({"topic": "rooms/lobby", "target": "npc:react"}),
+        )
+        .await;
+        assert!(
+            refused(&r),
+            "event-subscriptions is the SSE token, not registrations: {r:?}"
+        );
+        assert_eq!(data_requests(&sched).len(), before);
+
+        // verb-subscriptions only: a schedule cannot be created
+        let subs = host_with(&["verb-subscriptions"]).await;
+        let srv = server(&subs, true);
+        let ok = call(
+            &srv,
+            "create_subscription",
+            json!({"topic": "rooms/lobby", "target": "npc:react"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "control: {ok:?}");
+        let before = data_requests(&subs).len();
+        let r = call(
+            &srv,
+            "create_schedule",
+            json!({"target": "npc:tick", "intervalSeconds": 60}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert_eq!(data_requests(&subs).len(), before);
+
+        // neither: delete is refused too
+        let none = host_with(&["data-plane"]).await;
+        let r = call(
+            &server(&none, true),
+            "delete_registration",
+            json!({"id": "sch-1-abc"}),
+        )
+        .await;
+        assert!(refused(&r), "{r:?}");
+        assert!(data_requests(&none).is_empty());
+    }
+}

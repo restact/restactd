@@ -3190,8 +3190,10 @@ mod tests {
             "object-query",
             "schedules",
             "event-subscriptions",
+            "verb-subscriptions",
             "binary-values",
             "async-operations",
+            "operations-listing",
         ])
     }
 
@@ -3328,6 +3330,134 @@ mod tests {
                 "{t} needs the host's own feature as well as the flag"
             );
         }
+    }
+
+    // --- M9 task 5: registration/operation tools are discovery-gated (D27) ----------
+
+    fn names_for(features: &[&str], gates: &Gates) -> Vec<String> {
+        let doc = doc_with_features(features);
+        names(&build_catalog_with_gates(
+            &[hd(0, "default", &doc)],
+            false,
+            gates,
+        ))
+    }
+
+    fn registrations_open() -> Gates {
+        Gates {
+            allow_registrations: true,
+            ..all_closed()
+        }
+    }
+
+    #[test]
+    fn each_registration_tool_is_listed_exactly_when_its_feature_and_flag_pass() {
+        // control: everything advertised + flag open lists all five
+        let all = names_for(
+            &["schedules", "verb-subscriptions", "async-operations"],
+            &registrations_open(),
+        );
+        for t in [
+            "create_schedule",
+            "create_subscription",
+            "delete_registration",
+            "list_registrations",
+            "get_operation",
+        ] {
+            assert!(all.iter().any(|n| n == t), "{t} missing: {all:?}");
+        }
+        // schedules alone: no subscription tool; delete and list still serve schedules
+        let sched = names_for(&["schedules"], &registrations_open());
+        assert!(sched.iter().any(|n| n == "create_schedule"));
+        assert!(
+            !sched.iter().any(|n| n == "create_subscription"),
+            "{sched:?}"
+        );
+        assert!(sched.iter().any(|n| n == "delete_registration"));
+        assert!(sched.iter().any(|n| n == "list_registrations"));
+        // verb-subscriptions alone: no schedule tool
+        let subs = names_for(&["verb-subscriptions"], &registrations_open());
+        assert!(subs.iter().any(|n| n == "create_subscription"));
+        assert!(!subs.iter().any(|n| n == "create_schedule"), "{subs:?}");
+        // the SSE token is not the registration token
+        let sse = names_for(&["event-subscriptions"], &registrations_open());
+        assert!(
+            !sse.iter().any(|n| n == "create_subscription"),
+            "event-subscriptions (SSE) must not list create_subscription: {sse:?}"
+        );
+    }
+
+    #[test]
+    fn read_registration_tools_follow_the_host_feature_not_the_flag() {
+        // flag closed, features present: the reads are listed
+        let have = names_for(&["schedules", "async-operations"], &all_closed());
+        assert!(have.iter().any(|n| n == "list_registrations"), "{have:?}");
+        assert!(have.iter().any(|n| n == "get_operation"), "{have:?}");
+        // features absent: the reads are absent, flag open or not
+        for gates in [all_closed(), registrations_open()] {
+            let bare = names_for(&["data-plane"], &gates);
+            assert!(!bare.iter().any(|n| n == "list_registrations"), "{bare:?}");
+            assert!(!bare.iter().any(|n| n == "get_operation"), "{bare:?}");
+            assert!(!bare.iter().any(|n| n == "delete_registration"), "{bare:?}");
+        }
+        // get_operation needs async-operations specifically
+        let sched = names_for(&["schedules"], &all_closed());
+        assert!(!sched.iter().any(|n| n == "get_operation"), "{sched:?}");
+    }
+
+    #[test]
+    fn registration_tools_declare_their_real_input_schemas() {
+        let doc = rich_doc();
+        let catalog =
+            build_catalog_with_gates(&[hd(0, "default", &doc)], false, &registrations_open());
+        let schema = |name: &str| {
+            let tool = catalog
+                .tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name} not listed"));
+            let props: Vec<String> = tool
+                .input_schema
+                .get("properties")
+                .and_then(|p| p.as_object())
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            let required: Vec<String> = tool
+                .input_schema
+                .get("required")
+                .and_then(|r| r.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (props, required)
+        };
+        let has = |v: &[String], k: &str| v.iter().any(|x| x == k);
+        let (props, required) = schema("create_schedule");
+        assert!(
+            has(&props, "target") && has(&props, "intervalSeconds"),
+            "{props:?}"
+        );
+        assert!(
+            has(&required, "target") && has(&required, "intervalSeconds"),
+            "{required:?}"
+        );
+        let (props, required) = schema("create_subscription");
+        for k in ["topic", "target", "event"] {
+            assert!(has(&props, k), "{k} in {props:?}");
+        }
+        assert!(
+            has(&required, "topic") && has(&required, "target"),
+            "{required:?}"
+        );
+        assert!(!has(&required, "event"), "event is optional");
+        let (props, required) = schema("delete_registration");
+        assert!(has(&props, "id") && has(&props, "kind"), "{props:?}");
+        assert_eq!(required, vec!["id".to_string()]);
+        let (_, required) = schema("get_operation");
+        assert_eq!(required, vec!["id".to_string()]);
     }
 
     #[test]
