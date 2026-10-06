@@ -148,9 +148,12 @@ matching the attenuated registrant**, at registration (stage 2) and at every del
 keeps the draft's rule that attenuation only narrows and never widens (draft §Path-scoped
 sub-tokens). It refuses some registrants that a full re-derivation of their claims would admit. That
 is the fail-closed cost, and it is accepted because the registrant's claims cannot be re-derived at
-delivery time without a live credential. The reference host is deny-free (its `ObjectPolicy` has
-only `read`/`write`/`delete` allow lists, and it rejects deny-bearing policies), so it is
-unaffected, and no reference-host or conformance test can exercise the clause (see Testing).
+delivery time without a live credential. The reference host is deny-free and never evaluates a
+`deny`: its `ObjectPolicy` has only `read`/`write`/`delete` allow lists, and an unknown `deny` key
+in a `$policy` write is accepted (`204`) and silently dropped. So the host is unaffected, and no
+reference-host or conformance test can exercise the clause (see Testing). The silent drop itself
+conflicts with the draft's simple-profile rule that a deny-free server rejects a deny-bearing policy
+with `400`. That gap predates this ADR and is a `DEFERRED.md` row.
 
 **A topic must exist to be subscribed to.** A topic that is absent at registration is refused
 `404`, as an SSE subscribe to it already is. That ends two patterns the reference tests use today:
@@ -191,8 +194,9 @@ into **one** helper, used both by the subtree SSE branch (whose behavior must no
 `deliver_event`, so the two read gates cannot drift apart. The helper's name and location belong to
 the implementer. In its `onDelete` branch, a snapshot with **no attributes** counts as unreadable,
 just as `object_directly_readable` requires non-empty attributes in the other branch.
-`object_readable_from_snapshot` has no such check today, and without it the two branches could
-disagree about an empty object.
+`object_readable_from_snapshot` has no such check today. The rule is defensive and unreachable in
+practice: a real delete's snapshot is taken from an object that existed, so it is never empty, and the
+subtree SSE branch's behavior therefore does not change.
 
 **A skip is final, and spends nothing that belongs to a later event.**
 
@@ -275,8 +279,12 @@ event**, in both directions:
   (`not-readable`). A subscription binds a **path**, not an object identity. If someone re-creates
   the path, the new object's policy decides each delivery from then on. A re-creation under a policy
   that denies the registrant delivers nothing, and one that admits the registrant resumes delivery.
-  Nothing from the old object can reach the registrant through the new one, because every event that
-  was skipped while the registrant could not read is a decided pair that is never re-evaluated (D3).
+  No event this subscription skipped while the registrant could not read can reach it later, because
+  a skipped pair is decided and never re-evaluated (D3). This covers pairs the subscription
+  attempted. An old-object event the subscription never attempted (one published before it was
+  registered, or lagged out of the subscription loop's buffer) can still reach a PostgreSQL node's
+  start-up drain, evaluated against the authority in force then, as SSE `Last-Event-ID` replay is.
+  That drain is the pre-existing `DEFERRED.md` row.
 
 **The gate reflects read authority at the first delivery attempt for each (subscription, event)
 pair, and that verdict is final.** Live delivery attempts each event as it is published, so the gap
@@ -404,8 +412,11 @@ The full setup for each case is in the consumer's test plan
   fails closed.
 - **N. Skip events at or below a node's start-up high-water mark instead of claiming skips.** Not
   chosen. It would also fix the pre-existing restart-drain re-deliveries (the `DEFERRED.md` row), but
-  it changes when *admitted* events are delivered, which is outside the ruling. The per-event claim
-  fixes the ruling's case with no change to admitted deliveries.
+  it changes when *admitted* events are delivered, which is outside the ruling. It would also remove a
+  recovery path. Today a node's drain from `last_seen = 0` is how an event gets attempted when it was
+  inserted into `event_log` but never fanned out, because the node died between the insert and its own
+  LISTEN drain (`pg/events.rs`). A high-water mark would silently drop that recovery for admitted
+  events. The per-event claim fixes the ruling's case with no change to admitted deliveries.
 
 ## Consequences
 
@@ -423,7 +434,9 @@ The full setup for each case is in the consumer's test plan
 - **Per-delivery cost.** Each delivery adds one attribute read of the topic plus the anchor walk,
   multiplied by the number of matching subscriptions. On PostgreSQL that is a database read. The
   implementer may read the topic's attributes once per event and evaluate each matching registrant
-  against them. That is an optimization, not a requirement.
+  against them. That is an optimization, not a requirement. On PostgreSQL a skip also costs one claim
+  `INSERT` per node per event (D3), the same cost a delivery already pays, bounded by the matching
+  subscriptions.
 - **No record-shape, store, WIT, or js-runner change.** The host changes are `registrations.rs`, a
   shared read-gate helper used by `lib.rs`'s subtree branch, and `discovery.rs`, plus tests.
 - **Documentation in the implementing change** (the restact convention: change the HTTP surface,
@@ -458,7 +471,8 @@ The full setup for each case is in the consumer's test plan
    deletes it. Rate-limiting the lines is not part of this change. On PostgreSQL a node's start-up
    drain re-evaluates up to `RESTACT_PG_EVENT_LOG_CAP` retained events at once. Pairs already decided
    are silent (D3), so the burst is bounded by the retained events no node had attempted, times the
-   failing subscriptions on each event's topic.
+   failing subscriptions on each event's topic. The real burst is smaller: the subscription loop's
+   tap buffer holds 256 events, so a large drain lags and only its tail is evaluated.
 3. **SSE exact-topic streams are gated only when they open** (no per-event check), bounded by
    `RESTACT_SSE_MAX_SECS` (default 1 h). On SSE, a revoked reader therefore keeps receiving a topic's
    events until the stream next reconnects. Verb subscriptions have no lifetime bound, which is why
@@ -475,6 +489,13 @@ The full setup for each case is in the consumer's test plan
    topic. That is an integrity gap (forged events), not a confidentiality one. Under D3 a forged
    `onDelete` carries no snapshot and is skipped, so a forgery cannot widen what the gate admits. Not
    changed here.
+6. **A skip whose claim errors is not final.** `claim_subscription_fire` fails closed on a PostgreSQL
+   error: it returns `false` and writes no row (`pg/coordinator.rs`). A skip whose claim errors
+   drops the event now, but leaves the pair unclaimed, so a later start-up drain can evaluate it
+   again and deliver it if the registrant has since become authorized. No node logs that skip,
+   because only the claim winner logs. A delivery whose claim errors behaves the same way today, so
+   this is not new. It is bounded by event retention and needs a database error at the exact
+   moment of the skip.
 
 ## Testing (acceptance criteria for the implementing change)
 
@@ -502,10 +523,10 @@ in the consumer's test plan:
   - a **restart leg** for D3's finality: skip an event, re-grant read, restart the node so its
     listener drains the retained log from `last_seen = 0`, and assert that the skipped event is never
     delivered.
-- **The deny clause (D2) is not testable here.** The reference host is deny-free and rejects
-  deny-bearing policies, and no registered feature token says a server accepts `deny` rules, so a
-  conformance case would have nothing to gate on. A deny-capable implementation must test the clause
-  itself.
+- **The deny clause (D2) is not testable here.** The reference host never evaluates a `deny` (an
+  unknown `deny` key in `$policy` is dropped on write), and no registered feature token says a server
+  accepts `deny` rules, so a conformance case would have nothing to gate on. A deny-capable
+  implementation must test the clause itself.
 - **Conformance:** the D8 cases.
 - **Both executor backends:** this repo's rule. `schedule-test.sh` already runs the subscription leg
   under `RESTACT_ISOLATION=process`.
