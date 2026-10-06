@@ -195,7 +195,10 @@ POL_ETAG="$(curl -gs -o /dev/null -D - "$B/v1/bp:pub/policy" | awk 'tolower($1)=
 check_code "stale If-Match on PUT policy -> 412 (ADR-0108 D9)" 412 -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data '{"execute":"public"}' "$B/v1/bp:pub/policy"
 check_code "current If-Match on PUT policy -> 204 (ADR-0108 D9)" 204 -X PUT -H 'Content-Type: application/json' -H "If-Match: $POL_ETAG" --data '{"execute":"public"}' "$B/v1/bp:pub/policy"
 check_code "stale If-Match on PUT props -> 412 (ADR-0108 D9)" 412 -X PUT -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data '[]' "$B/v1/bp:pub/props"
-check_code "stale If-Match on rollback -> 412 (ADR-0108 D9)" 412 -X POST -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data '{"sha256":"00"}' "$B/v1/bp:pub/rollback"
+# A well-formed rollback body (the head's own sha256), so this checks the precondition,
+# not the order in which a host evaluates it against body validation.
+HEAD_SHA="$(curl -gs -o /dev/null -D - "$B/v1/bp:pub/code" | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r"')"
+check_code "stale If-Match on rollback -> 412 (ADR-0108 D9)" 412 -X POST -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data "{\"sha256\":\"$HEAD_SHA\"}" "$B/v1/bp:pub/rollback"
 check_code "stale If-Match on DELETE code -> 412 (ADR-0108 D9)" 412 -X DELETE -H 'If-Match: "stale"' "$B/v1/bp:pub/code"
 check_code "verb survives a refused conditional DELETE" 200 "$B/v1/bp:pub/code"
 check_code "create-only on a fresh route -> 201 (ADR-0108 D10)" 201 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once"

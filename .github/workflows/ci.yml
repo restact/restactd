@@ -183,11 +183,13 @@ jobs:
       # OR-of-substrings: the six demo tests (born_private, exec_public,
       # owner_replacement, no_exposure_window, anonymous_open_host,
       # other_registration_sites), the JS source-tier born-private pin
-      # (js_upload_without_exec) and the per-hop compose execute pin
-      # (compose_hop_checks). Python lib tests stay out: the Python runner is
+      # (js_upload_without_exec), the per-hop compose execute pin
+      # (compose_hop_checks), and the Task 7c tests: the two R1 policy-race
+      # tests (r1_policy_put, which need the demo verb) plus the conditional
+      # verb-management tests (D8-D12). Python lib tests stay out: the Python runner is
       # built only after this point.
       - name: ADR-0108 born-private lib tests (demo + JS) — required
-        run: RESTACT_REQUIRE_DEMO=1 RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- born_private exec_public owner_replacement no_exposure_window anonymous_open_host other_registration_sites js_upload_without_exec compose_hop_checks
+        run: RESTACT_REQUIRE_DEMO=1 RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- born_private exec_public owner_replacement no_exposure_window anonymous_open_host other_registration_sites js_upload_without_exec compose_hop_checks r1_policy_put discovery_advertises_verb_conditional_requests policy_and_props_validators if_match_on partial_policy_put_with_if_match unauthorized_caller_with_stale concurrent_if_match create_only other_preconditions_on_post_modules
       # ADR-0100 stage A (guest-log limiter + access-log escaping): this
       # file's tests spawn the real binary and read its process-level
       # stderr, so like the llm conformance step above they need the built
