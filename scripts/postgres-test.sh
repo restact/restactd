@@ -602,7 +602,8 @@ curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content
   --data-binary 'function invoke(i){return "ok";}' "$A/v1/modules?verb=rdpg:run&kind=action&lang=text/javascript"
 curl -s -m 10 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"read":["owner"],"execute":["owner","readers:rdpg/ws"],"write":["owner"]}' "$A/v1/rdpg:run/policy"
-sleep 1
+# Wait for the verb registry to propagate to B (NOTIFY/LISTEN reload, as Phase D polls).
+for _ in $(seq 1 50); do [ "$(rdpost "$B" "$ALICE")" = "200" ] && break; sleep 0.2; done
 c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: non-member refused on node B ($c)" || bad "readers: non-member on B got $c (want 403)"
 rdput '["owner","sub:bob"]' >/dev/null
 c=$(rdpost "$B" "$BOB"); [ "$c" = "200" ] && ok "readers: grant on A admits bob on B immediately ($c)" || bad "readers: grant on A, B got $c (want 200)"

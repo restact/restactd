@@ -853,7 +853,8 @@ impl Executor for ProcessExecutor {
             .map(|_| crate::telemetry::facade::policy_span());
         let _policy_entered = policy_span.as_ref().map(tracing::Span::enter);
         if let (Some(policy), Some(policy_span)) = (&policy, &policy_span) {
-            if policy.allows(Action::Execute, principal) {
+            let readers_resolver = crate::executors::ExecutorReaders(&self.inner);
+            if policy.allows(Action::Execute, principal, &readers_resolver) {
                 crate::telemetry::facade::record_policy_allow(policy_span);
             } else {
                 crate::telemetry::facade::record_policy_deny(

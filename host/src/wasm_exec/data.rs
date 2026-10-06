@@ -429,10 +429,14 @@ impl WasmtimeExecutor {
                 };
                 let _obj_delete_entered = _obj_delete_span.as_ref().map(|s| s.enter());
                 // Fail-closed precheck: every bound verb must be the caller's to delete.
+                let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
                 for route in &routes {
                     let (op, v) = split_route(route);
                     if let Some(dv) = self.ctx.registry.resolve(op, v) {
-                        if !dv.policy.allows(crate::policy::Action::Write, principal) {
+                        if !dv
+                            .policy
+                            .allows(crate::policy::Action::Write, principal, readers_resolver)
+                        {
                             return Err(InvokeError::Forbidden(format!(
                                 "object '{object_path}' carries a verb ('{route}') you may not remove; \
                                  delete or reassign it before deleting the object"
@@ -753,6 +757,14 @@ pub(crate) struct ObjShape {
 /// the `object` capability (`HostState`, which holds only an `ExecCtx`). This is
 /// where the per-property ACL / object-`$policy` / `final` / scope / size-cap
 /// authorization actually lives — never duplicated.
+/// ADR-0108 D7: `readers:<path>` resolves against the live store through the
+/// object read gate, for exactly the principal being checked.
+impl crate::policy::ReadersResolver for ExecCtx {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+        self.object_directly_readable(path, principal)
+    }
+}
+
 impl ExecCtx {
     /// Ordered, prefix-scoped, ACL-filtered object query — the security layer over
     /// [`Store::query`](crate::store::Store::query). Fetch candidate rows in order,
@@ -2071,7 +2083,15 @@ impl ExecCtx {
         }
         let attrs = match self.store.get_attrs(path) {
             Ok(a) => a,
-            Err(_) => return false,
+            Err(e) => {
+                // Fail closed. The path is the caller's own addressed object;
+                // no principal identity is logged.
+                tracing::warn!(
+                    "object store error while resolving read access for '{}': {e}",
+                    crate::egress::escape_field(path)
+                );
+                return false;
+            }
         };
         if attrs.is_empty() {
             return false;

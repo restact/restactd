@@ -437,3 +437,15 @@ pub trait Executor: Send + Sync {
     /// backend before removing the reference.
     fn secret_mount_delete(&self, object_path: &str, principal: &Principal) -> Result<(), InvokeError>;
 }
+
+/// ADR-0108 D7: the `readers:<path>` resolver over any [`Executor`]. Delegates
+/// to [`Executor::object_directly_readable`], which reads the live store on
+/// every call (no cache) and answers `false` for an absent object or a store
+/// error, for exactly the principal passed.
+pub struct ExecutorReaders<'a>(pub &'a dyn Executor);
+
+impl crate::policy::ReadersResolver for ExecutorReaders<'_> {
+    fn principal_can_read(&self, path: &str, principal: &Principal) -> bool {
+        self.0.object_directly_readable(path, principal)
+    }
+}

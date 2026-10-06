@@ -15044,6 +15044,62 @@ async fn readers_on_a_public_object_admits_the_anonymous_principal() {
     assert_eq!(s, StatusCode::UNAUTHORIZED, "no longer public: anonymous is refused");
 }
 
+/// I-1: a public object's `readers:` verb is decided by the resolver (read=public
+/// admits every authenticated caller, bob included), and tightening the object's
+/// read policy is honoured on the next call — never a widened fallback.
+#[tokio::test]
+async fn readers_on_a_public_object_is_decided_by_the_resolver_for_a_plain_member() {
+    let demo = require_demo_adr0108!();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    rd_put_object(&st, "rdq/ws", &alice, &["public"]).await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdq:run",
+        "rdq:run",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["readers:rdq/ws"],"write":["owner"]}),
+    )
+    .await;
+    assert_eq!(rd_invoke(&st, "rdq:run", &bob).await, StatusCode::OK);
+    rd_put_object(&st, "rdq/ws", &alice, &["owner"]).await;
+    assert_eq!(rd_invoke(&st, "rdq:run", &bob).await, StatusCode::FORBIDDEN);
+}
+
+/// I-2: a persisted `readers:` verb policy survives a host restart (it is loaded
+/// through `parse_verb_subjects`) and is still live afterwards.
+#[tokio::test]
+async fn readers_verb_policy_survives_a_restart_and_stays_live() {
+    let demo = require_demo_adr0108!();
+    let data = tempfile::tempdir().unwrap();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    {
+        let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
+        let exec = WasmtimeExecutor::new(store).expect("exec");
+        let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+        rd_put_object(&st, "rds/ws", &alice, &["owner", "sub:bob"]).await;
+        rd_deploy_with_policy(
+            &st,
+            &demo,
+            "verb=rds:run",
+            "rds:run",
+            &alice,
+            serde_json::json!({"read":["owner"],"execute":["readers:rds/ws"],"write":["owner"]}),
+        )
+        .await;
+        assert_eq!(rd_invoke(&st, "rds:run", &bob).await, StatusCode::OK);
+    }
+    let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
+    let exec = WasmtimeExecutor::new(store).expect("exec after restart");
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    assert_eq!(rd_invoke(&st, "rds:run", &bob).await, StatusCode::OK, "member admitted after restart");
+    assert_eq!(rd_invoke(&st, "rds:run", &carol).await, StatusCode::FORBIDDEN, "non-member refused after restart");
+    let pol = policy_json_as(&st, "rds:run", &alice).await;
+    assert_eq!(list(&pol, "execute"), ["readers:rds/ws"], "{pol}");
+}
+
 /// D7 compose: runs-as-caller means the callee's `readers:` gate is evaluated
 /// at the inner hop for the ORIGINAL caller, live.
 #[tokio::test]
