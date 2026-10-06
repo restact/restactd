@@ -50,41 +50,73 @@ pub(crate) const ALL: [&str; 14] = [
     GET_BLOB,
 ];
 
-/// The tools that accept `if_match`: exactly where the host enforces `If-Match`
-/// (the data plane, and `PUT :verb/code` — which is `deploy_verb` on a REDEPLOY; a new
-/// route goes through `POST /v1/modules`, which ignores it, so `deploy_impl` refuses it
-/// there). Every other built-in refuses the option rather than send it unenforced.
-const IF_MATCH_TOOLS: [&str; 3] = [
-    crate::tools::PUT_OBJECT_TOOL_NAME,
-    crate::tools::DELETE_OBJECT_TOOL_NAME,
-    crate::tools::DEPLOY_VERB_TOOL_NAME,
-];
+/// The feature tokens of which any one makes the host enforce `If-Match` on the route
+/// `name` writes, or `None` for a tool whose route ignores it. The data plane has
+/// `conditional-requests`; the verb plane has `verb-conditional-requests` (ADR-0108 D12) on
+/// `DELETE :code`, `POST :rollback`, `PUT :policy` and `PUT :props`. `deploy_verb`'s plain
+/// redeploy is `PUT :code`, which has always enforced it, so either token qualifies; a NEW
+/// route or an options redeploy goes through `POST /v1/modules`, which refuses `If-Match`
+/// (D10), so `deploy_impl` refuses it there. Every other built-in refuses the option rather
+/// than send it unenforced.
+pub(crate) fn if_match_tokens(name: &str) -> Option<&'static [&'static str]> {
+    use crate::host::{CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS};
+    match name {
+        crate::tools::PUT_OBJECT_TOOL_NAME | crate::tools::DELETE_OBJECT_TOOL_NAME => {
+            Some(&[CONDITIONAL_REQUESTS])
+        }
+        crate::tools::DEPLOY_VERB_TOOL_NAME => {
+            Some(&[CONDITIONAL_REQUESTS, VERB_CONDITIONAL_REQUESTS])
+        }
+        crate::tools::DELETE_VERB_TOOL_NAME | ROLLBACK_VERB | SET_VERB_POLICY | SET_VERB_PROPS => {
+            Some(&[VERB_CONDITIONAL_REQUESTS])
+        }
+        _ => None,
+    }
+}
 
 /// The tool error for an `if_match` on a route the host does not enforce it on.
 pub(crate) fn if_match_unenforced(what: &str) -> CallToolResult {
+    option_unsupported("if_match", "If-Match", what)
+}
+
+fn option_unsupported(option: &str, header: &str, what: &str) -> CallToolResult {
     let message = format!(
-        "'if_match' is not supported on {what}: the host does not enforce If-Match on that \
+        "'{option}' is not supported on {what}: the host does not enforce {header} on that \
          route, so the request was not sent (a conditional write that ran unconditionally \
          would be worse than none)"
     );
     let mut result = CallToolResult::structured_error(json!({
-        "title": "if_match not enforced",
+        "title": format!("{option} not enforced"),
         "detail": message,
     }));
     result.content = vec![ContentBlock::text(message)];
     result
 }
 
-/// `Some(tool error)` when `arguments` carry `if_match` and `name` is not one of the
-/// host-enforced tools. Checked at call time by every built-in dispatcher.
+fn given(arguments: Option<&JsonObject>, key: &str) -> bool {
+    arguments
+        .and_then(|args| args.get(key))
+        .is_some_and(|v| !v.is_null())
+}
+
+/// `Some(tool error)` when `arguments` carry `if_match` and `name` has no route that
+/// enforces it, or carry `if_none_match` and `name` is not `deploy_verb` (create-only is
+/// `POST /v1/modules`'s alone). Checked at call time by every built-in dispatcher.
 pub(crate) fn if_match_refusal(
     name: &str,
     arguments: Option<&JsonObject>,
 ) -> Option<CallToolResult> {
-    let given = arguments
-        .and_then(|args| args.get("if_match"))
-        .is_some_and(|v| !v.is_null());
-    (given && !IF_MATCH_TOOLS.contains(&name)).then(|| if_match_unenforced(&format!("'{name}'")))
+    if given(arguments, "if_match") && if_match_tokens(name).is_none() {
+        return Some(if_match_unenforced(&format!("'{name}'")));
+    }
+    if given(arguments, "if_none_match") && name != crate::tools::DEPLOY_VERB_TOOL_NAME {
+        return Some(option_unsupported(
+            "if_none_match",
+            "If-None-Match",
+            &format!("'{name}' (it is create-only for deploy_verb)"),
+        ));
+    }
+    None
 }
 
 /// `deploy_verb` arguments that need `VERBSMITH_ALLOW_VERB_ADMIN`.
@@ -154,7 +186,7 @@ pub(crate) fn tools_for(
     let mut out = vec![
         read_tool(
             GET_VERB,
-            "Reads a verb: its descriptor (GET <object>:<verb>/meta) and its policy (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error). With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to VERBSMITH_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document.",
+            "Reads a verb: its descriptor (GET <object>:<verb>/meta) and its policy (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error). With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to VERBSMITH_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document. When the host advertises `verb-conditional-requests` it also returns `etags` {code, policy, props} (a facet whose read carried no ETag is omitted): pass the matching value as `if_match` to delete_verb / rollback_verb (code), set_verb_policy (policy) or set_verb_props (props).",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
@@ -180,7 +212,10 @@ pub(crate) fn tools_for(
             "Reads an object's access policy (GET /v1/<path>?meta=policy); needs the host's `object-policy-read` feature. Use this, not get_object, for an object's policy.",
             props(&[
                 ("path", string("The object's path.")),
-                ("raw", boolean("Return the stored policy rather than the effective one (adds raw=1).")),
+                (
+                    "raw",
+                    boolean("Return the stored policy rather than the effective one (adds raw=1)."),
+                ),
             ]),
             &["path"],
             multi_host,
@@ -221,6 +256,7 @@ pub(crate) fn tools_for(
         );
     }
 
+    let verb_conditional = any_host(crate::host::VERB_CONDITIONAL_REQUESTS);
     if gates.allow_deploy {
         out.push(write_tool(
             ROLLBACK_VERB,
@@ -234,7 +270,13 @@ pub(crate) fn tools_for(
                     "sourceMediaType",
                     string("The history entry's sourceMediaType, when it has one."),
                 ),
-            ]),
+            ])
+            .with_if_match(
+                verb_conditional,
+                "the rollback (POST :rollback)",
+                "the verb's CURRENT head code (the version the rollback would supersede, not the target's)",
+                "code",
+            ),
             &["object", "verb", "sha256"],
             multi_host,
             host_names,
@@ -261,7 +303,13 @@ pub(crate) fn tools_for(
                         },
                     }),
                 ),
-            ]),
+            ])
+            .with_if_match(
+                verb_conditional,
+                "the policy write (PUT :policy)",
+                "the verb's policy",
+                "policy",
+            ),
             &["object", "verb", "policy"],
             multi_host,
             host_names,
@@ -291,7 +339,13 @@ pub(crate) fn tools_for(
                         },
                     }),
                 ),
-            ]),
+            ])
+            .with_if_match(
+                verb_conditional,
+                "the props write (PUT :props)",
+                "the verb's data-property declarations",
+                "props",
+            ),
             &["object", "verb", "dataProperties"],
             multi_host,
             host_names,
@@ -402,6 +456,24 @@ pub(crate) fn host_features_result(doc: &DiscoveryDoc) -> CallToolResult {
 }
 
 type Props = serde_json::Map<String, Value>;
+
+/// Adds the verb-plane `if_match` property (ADR-0108 D12) to a tool's properties, only when
+/// some host advertises `verb-conditional-requests`.
+trait WithIfMatch {
+    fn with_if_match(self, enabled: bool, what: &str, facet: &str, key: &str) -> Props;
+}
+
+impl WithIfMatch for Props {
+    fn with_if_match(mut self, enabled: bool, what: &str, facet: &str, key: &str) -> Props {
+        if enabled {
+            self.insert(
+                "if_match".to_string(),
+                crate::tools::verb_if_match_property(what, facet, key),
+            );
+        }
+        self
+    }
+}
 
 fn props(entries: &[(&str, Value)]) -> Props {
     entries

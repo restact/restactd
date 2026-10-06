@@ -7,9 +7,10 @@
 //! only the discovery fetch sent. The URL itself is built, and re-checked, by `host.rs`.
 //!
 //! Gates and `if_match` are decided by the caller (`bridge::call_admin_tool_impl`) before
-//! anything here runs. No tool here offers `if_match`: the host ignores it on `:verb/policy`,
-//! `:verb/props` and `:verb/rollback` until a later host change, so sending it would be a
-//! conditional write that ran unconditionally.
+//! anything here runs: a read tool never takes `if_match` (the host ignores it), and the three
+//! writes (`rollback_verb`, `set_verb_policy`, `set_verb_props`) take one only on a host
+//! advertising `verb-conditional-requests` (ADR-0108 D12), checked there against the chosen
+//! host. The accepted options ride on the write's request here, never on a read.
 
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
 use rmcp::ErrorData as McpError;
@@ -19,7 +20,7 @@ use serde_json::{json, Value};
 use crate::bridge::VerbsmithServer;
 use crate::discovery::DiscoveryDoc;
 use crate::forge::{canonical_route, deserialize_args};
-use crate::host::{CodeReply, HostClient, Invocation};
+use crate::host::{CodeReply, HostClient, Invocation, RequestOptions};
 use crate::problem::Problem;
 use crate::tools::{self, json_success_result};
 
@@ -99,6 +100,25 @@ async fn resolve_route(
     resolve_in(&doc, &route).map(Ok)
 }
 
+/// `resolve_route`, also saying whether the host advertises `verb-conditional-requests`
+/// (the one fact `get_verb` needs from the same discovery fetch to decide on `etags`).
+async fn resolve_route_conditional(
+    host: &HostClient,
+    bearer: Option<&str>,
+    object: &str,
+    verb: &str,
+) -> Result<Result<(String, bool), CallToolResult>, McpError> {
+    let route = crate::route::verb_route(object, verb)?;
+    let doc = match VerbsmithServer::discover_for_tool(host, bearer).await? {
+        Ok(doc) => doc,
+        Err(timed_out) => return Ok(Err(timed_out)),
+    };
+    let conditional = doc
+        .service
+        .has_feature(crate::host::VERB_CONDITIONAL_REQUESTS);
+    resolve_in(&doc, &route).map(|r| Ok((r, conditional)))
+}
+
 fn resolve_in(doc: &DiscoveryDoc, route: &str) -> Result<String, McpError> {
     let wanted = canonical_route(route);
     let entry = doc
@@ -128,25 +148,28 @@ fn problem_result(problem: Problem) -> CallToolResult {
 }
 
 /// Dispatch one verb-admin tool. The caller has already refused a closed gate and an
-/// `if_match`.
+/// `if_match` the host does not honour; `options` are the request options the write sends.
 pub(crate) async fn call(
     server: &VerbsmithServer,
     name: &str,
     arguments: Option<JsonObject>,
     host: &HostClient,
     bearer: Option<&str>,
+    options: RequestOptions,
 ) -> Result<CallToolResult, McpError> {
-    let call = host.with_bearer(bearer);
+    let call = host.with_bearer(bearer).with_options(options);
     match name {
         crate::admin_tools::GET_VERB => {
             let args: VerbArgs = deserialize_args(arguments, name)?;
-            let route = match resolve_route(host, bearer, &args.object, &args.verb).await? {
-                Ok(route) => route,
-                Err(result) => return Ok(result),
-            };
+            let (route, etags) =
+                match resolve_route_conditional(host, bearer, &args.object, &args.verb).await? {
+                    Ok(found) => found,
+                    Err(result) => return Ok(result),
+                };
             get_verb(
                 &call,
                 &route,
+                etags,
                 args.source == Some(true),
                 server.max_source_bytes(),
             )
@@ -319,6 +342,7 @@ pub(crate) async fn call(
 async fn get_verb(
     call: &crate::host::HostCall<'_>,
     route: &str,
+    want_etags: bool,
     want_source: bool,
     max_source_bytes: usize,
 ) -> Result<CallToolResult, McpError> {
@@ -337,9 +361,21 @@ async fn get_verb(
     };
     out.entry("route").or_insert_with(|| json!(route));
 
+    // The facet validators `if_match` needs (ADR-0108 D8/D12), only when the host honours
+    // them; a facet whose read returned no ETag is simply absent.
+    let mut etags = serde_json::Map::new();
+    let mut put_etag = |facet: &str, etag: Option<String>| {
+        if let Some(e) = etag {
+            etags.insert(facet.to_string(), Value::String(e));
+        }
+    };
+
     match call.verb_get(route, "policy").await {
-        Ok(Invocation::Ok { body, .. }) => {
+        Ok(Invocation::Ok { body, etag, .. }) => {
             out.insert("policy".to_string(), body);
+            if want_etags {
+                put_etag("policy", etag);
+            }
         }
         Ok(Invocation::Problem(problem)) if matches!(problem.status, Some(401 | 403)) => {
             out.insert(
@@ -354,12 +390,30 @@ async fn get_verb(
         Err(err) => return tools::host_failure(err),
     }
 
+    if want_etags {
+        // Props has no other reader in the bridge; the UI makes this same GET.
+        if let Ok(Invocation::Ok { etag, .. }) = call.verb_get(route, "props").await {
+            put_etag("props", etag);
+        }
+        if !want_source {
+            // The code ETag rides on the source read, which is bounded and discarded here.
+            if let Ok(CodeReply::Text { etag, .. } | CodeReply::TooLarge { etag }) =
+                call.verb_get_code(route, max_source_bytes).await
+            {
+                put_etag("code", etag);
+            }
+        }
+    }
+
     if want_source {
         match call.verb_get_code(route, max_source_bytes).await {
-            Ok(CodeReply::Text(text)) => {
+            Ok(CodeReply::Text { text, etag }) => {
+                if want_etags {
+                    put_etag("code", etag);
+                }
                 out.insert("source".to_string(), Value::String(text));
             }
-            Ok(CodeReply::TooLarge) => {
+            Ok(CodeReply::TooLarge { .. }) => {
                 return Ok(tool_error(
                     "source too large",
                     &format!(
@@ -378,6 +432,9 @@ async fn get_verb(
             Ok(CodeReply::Problem(problem)) => return Ok(problem_result(problem)),
             Err(err) => return tools::host_failure(err),
         }
+    }
+    if !etags.is_empty() {
+        out.insert("etags".to_string(), Value::Object(etags));
     }
     Ok(json_success_result(Value::Object(out)))
 }
