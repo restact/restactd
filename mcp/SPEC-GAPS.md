@@ -298,7 +298,7 @@ client can restore it, and a new verb is created public the same way. The standa
 private-by-default upload and no atomic create-with-policy, so `deploy_verb` refuses an options
 redeploy of an existing route (DESIGN.md D23); a new verb created with options, including
 `runs_as=owner`, is public between its create and its policy write (pre-existing; the web UI's path
-is the same). Closed by a host change in the next PR, not by this bridge.
+is the same). A host advertising `verb-private-default` (ADR-0108) closes it in its upload path, not in this bridge.
 
 **Related (M9 task 2): create is not create-only.** `POST /v1/modules` has no create-only
 precondition, so the bridge's check ("the route is absent from discovery") and its POST are not

@@ -1451,16 +1451,19 @@ On a host advertising `verb-private-default` (ADR-0108) an owner re-upload keeps
 fresh upload is born owner-only.
 A first implementation (declaration-preserving, restoring the policy afterwards) was proven by
 execution to expose an owner-only elevated verb to other principals during the window, and to
-leave it exposed when the restore failed. Re-enabling it waits for a host whose upload path
-creates and replaces verbs private (the next PR). A source-only redeploy still works.
+leave it exposed when the restore failed. The bridge still does not re-enable it; a host advertising
+`verb-private-default` now creates and replaces verbs private, so the work left is the bridge's own
+parity decision, not a host gap. A source-only redeploy still works.
 
-**Known exposure on a NEW verb (pre-existing, not introduced here).** On today's host a verb
-created with options, including `runs_as=owner`, is public between its create and any policy write.
-The web UI's deploy path has the same window. It is closed by the born-private upload path, not by
-this bridge.
+**Exposure on a NEW verb (closed on a `verb-private-default` host).** On a host without that token
+a verb created with options, including `runs_as=owner`, is public between its create and any
+policy write; the web UI's deploy path has the same window on such a host. A host advertising the
+token closes it in its upload path (born owner-only, ADR-0108), not in this bridge.
 
 **`if_match`.** Only on a plain code redeploy. It is refused on a new route and on an options
-redeploy, both of which go through `POST /v1/modules`, which ignores it (D22, `SPEC-GAPS.md` (k)).
+redeploy, both of which go through `POST /v1/modules`. That endpoint ignores `If-Match` on a host
+without `verb-conditional-requests` and answers `400` on one with it (ADR-0108 D10), so the bridge
+refuses it either way (D22, `SPEC-GAPS.md` (k)).
 
 **D12 echo.** When the resulting verb runs as its owner and its source references the `llm`
 global, the result carries `warnings: ["..."]` (also a model-visible text block): an elevated verb
