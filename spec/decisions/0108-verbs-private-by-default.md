@@ -169,9 +169,19 @@ shared or unshared. `readers:<path>` names the audience instead of copying it:
   segment, no `.` or `..` segment and no verb. Any other path is a `400` at policy write, and is
   never normalized (a server that rewrote `a/../b` to `b` would consult an object nobody wrote).
 - **Fail closed.** An absent object, or one the principal may not read, is a non-match. If the
-  host cannot complete the evaluation (for example, its store is unavailable), the request fails
-  with a server error; the matcher is neither a match nor a non-match that another matcher in the
-  list could outvote.
+  host cannot complete the evaluation (for example, its store is unavailable), the matcher is a
+  non-match and the host writes a `warn` log line naming only the subject's own path (no caller
+  identity); other matchers in the list are still evaluated, so the denial is never a widening.
+  This covers every store read the decision makes, including each record on the governing-anchor
+  walk: an unreadable anchor never falls through to the default `read=[public]`.
+- **Registration firing.** A registration (a schedule or subscription) fires with its registrant's
+  subject-only attenuated authority (ADR-0110), so the matcher is evaluated for that principal: a
+  read that only a role, group, scope or claim grants does not carry to the firing, and the
+  registration is refused at creation and at each firing exactly as any other execute denial.
+  This is ADR-0110's accepted limit, not a new one.
+- **One principal, never widened.** At every site (direct invoke, each compose hop, a firing, a
+  management gate) the check is for exactly the principal being checked, including any sub-token
+  confinement. With no resolver in hand a `readers:` matcher matches nobody.
 - **Verb policy only.** It is valid in a verb's `read`, `execute` and `write` lists. It is a
   `400 invalid-input` in object `$policy` and in per-property ACLs, the mirror of `prop:` being
   refused in verb policy (ADR-0042).

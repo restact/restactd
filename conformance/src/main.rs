@@ -1470,6 +1470,178 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
         let b = [("authorization", bh.as_str()), ("content-type", "application/json"), ("if-match", "\"stale\"")];
         status(&c.send("PUT", "/v1/conf:cva/policy", &b, Some(br#"{"execute":["public"]}"#))?, 403)
     });
+    // ADR-0108 D7: `readers:<path>`, an optional verb-policy matcher (feature
+    // `readers-matchers`). Parse and validation only; evaluation is Task 10. Accepted
+    // in a verb's policy (bare string and list, every action, round-tripped as
+    // written), 400 for a malformed path, and 400 in object `$policy` and in a
+    // per-property ACL.
+    let rdm = Level::Optional("readers-matchers");
+    r.run("AUTHZ/READERS-MATCHER-VERB-POLICY", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:rdm", &h, Some(&demo))?, 201)?;
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let a = [("authorization", ah.as_str())];
+        for action in ["read", "execute", "write"] {
+            let body = format!(r#"{{"{action}":["owner","readers:confws/a"]}}"#);
+            status(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(body.as_bytes()))?, 204)?;
+            let g = c.send("GET", "/v1/conf:rdm/policy", &a, None)?;
+            status(&g, 200).and_then(|_| contains(&g.body, "readers:confws/a"))?;
+        }
+        // A single matcher is accepted as a bare string.
+        status(&c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(br#"{"execute":"readers:confws/a"}"#))?, 204)?;
+        // Malformed paths are 400 and never normalized.
+        for tok in [
+            "readers:", "readers:/abs", "readers:a/../b", "readers:./a", "readers:a?x",
+            "readers:a:v", "readers:a/*",
+        ] {
+            let body = format!(r#"{{"execute":["{tok}"]}}"#);
+            let resp = c.send("PUT", "/v1/conf:rdm/policy", &hj, Some(body.as_bytes()))?;
+            status(&resp, 400).map_err(|e| format!("`{tok}`: {e}"))?;
+        }
+        Ok(())
+    });
+    r.run("AUTHZ/READERS-MATCHER-REFUSED-ELSEWHERE", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=conf:rdn", &h, Some(&demo))?, 201)?;
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        // Object `$policy`: 400.
+        status(
+            &c.send("PUT", "/v1/confrdobj/1", &hj, Some(br#"{"n":1,"$policy":{"read":["owner","readers:confws/a"]}}"#))?,
+            400,
+        )?;
+        // Per-property ACL: 400.
+        status(
+            &c.send(
+                "PUT",
+                "/v1/conf:rdn/props",
+                &hj,
+                Some(br#"[{"name":"body","acl":{"read":["readers:confws/a"]}}]"#),
+            )?,
+            400,
+        )
+    });
+    // ADR-0108 D7 (Task 10): `readers:<path>` is EVALUATED, live, at every enforcement
+    // site. RED against a host that parses it but treats it as deny-all. These run on
+    // both executor backends (the process backend enforces inside the worker).
+    let rdput = |c: &Client, path: &str, who: &str, read: &str| -> Result<(), String> {
+        let hj = [("authorization", who), ("content-type", "application/json")];
+        let body = format!(r#"{{"n":"1","$policy":{{"read":{read},"write":["owner"],"delete":["owner"]}}}}"#);
+        status(&c.send("PUT", &format!("/v1/{path}"), &hj, Some(body.as_bytes()))?, 204)
+    };
+    r.run("AUTHZ/READERS-EXECUTE-LIVE", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let a = [("authorization", ah.as_str())];
+        let b = [("authorization", bh.as_str())];
+        rdput(c, "confrdx/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("POST", "/v1/modules?verb=conf:rdx", &h, Some(&demo))?, 201)?;
+        status(
+            &c.send(
+                "PUT",
+                "/v1/conf:rdx/policy",
+                &hj,
+                Some(br#"{"read":["owner"],"execute":["owner","readers:confrdx/ws"],"write":["owner"]}"#),
+            )?,
+            204,
+        )?;
+        // Not a reader yet: 403. The verb owner passes via `owner`.
+        status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 403)?;
+        status(&c.send("POST", "/v1/conf:rdx", &a, Some(b"echo ok"))?, 200)?;
+        // Grant bob read on the object: admitted on the very next request.
+        rdput(c, "confrdx/ws", &ah, r#"["owner","sub:bob"]"#)?;
+        status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 200)?;
+        // Revoke: the next request is 403 (no cache).
+        rdput(c, "confrdx/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 403)?;
+        // Re-grant, then delete the object: fails closed (everyone but `owner`).
+        rdput(c, "confrdx/ws", &ah, r#"["owner","sub:bob"]"#)?;
+        status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 200)?;
+        status(&c.send("DELETE", "/v1/confrdx/ws", &a, None)?, 204)?;
+        status(&c.send("POST", "/v1/conf:rdx", &b, Some(b"echo ok"))?, 403)?;
+        status(&c.send("POST", "/v1/conf:rdx", &a, Some(b"echo ok"))?, 200)
+    });
+    r.run("AUTHZ/READERS-MGMT-READ", "§Authorization policy (ADR-0108 D7)", rdm, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let b = [("authorization", bh.as_str())];
+        rdput(c, "confrdm/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("POST", "/v1/modules?verb=conf:rdmr", &h, Some(&demo))?, 201)?;
+        status(
+            &c.send(
+                "PUT",
+                "/v1/conf:rdmr/policy",
+                &hj,
+                Some(br#"{"read":["owner","readers:confrdm/ws"],"execute":["owner"],"write":["owner"]}"#),
+            )?,
+            204,
+        )?;
+        status(&c.send("GET", "/v1/conf:rdmr/meta", &b, None)?, 403)?;
+        rdput(c, "confrdm/ws", &ah, r#"["owner","sub:bob"]"#)?;
+        status(&c.send("GET", "/v1/conf:rdmr/meta", &b, None)?, 200)?;
+        status(&c.send("GET", "/v1/conf:rdmr/code", &b, None)?, 200)?;
+        rdput(c, "confrdm/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("GET", "/v1/conf:rdmr/meta", &b, None)?, 403)
+    });
+    r.run("AUTHZ/READERS-REGISTRATION", "§Server-initiated invocation (ADR-0108 D7)", Level::Optional("schedules"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        rdput(c, "confrdr/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("POST", "/v1/modules?verb=conf:rdr&kind=action", &h, Some(&demo))?, 201)?;
+        status(
+            &c.send(
+                "PUT",
+                "/v1/conf:rdr/policy",
+                &hj,
+                Some(br#"{"read":["owner"],"execute":["owner","readers:confrdr/ws"],"write":["owner"]}"#),
+            )?,
+            204,
+        )?;
+        let reg = br#"{"target":"conf:rdr","intervalSeconds":3600}"#;
+        // A registration runs with the registrant's authority: refused while bob cannot read.
+        status(&c.send("POST", "/v1/schedules", &bj, Some(reg))?, 403)?;
+        rdput(c, "confrdr/ws", &ah, r#"["owner","sub:bob"]"#)?;
+        let ok = c.send("POST", "/v1/schedules", &bj, Some(reg))?;
+        status(&ok, 201)?;
+        let id = ok.body.split("\"id\":\"").nth(1).and_then(|t| t.split('"').next()).ok_or("no schedule id")?.to_string();
+        status(&c.send("DELETE", &format!("/v1/schedules/{id}"), &[("authorization", bh.as_str())], None)?, 204)?;
+        rdput(c, "confrdr/ws", &ah, r#"["owner"]"#)?;
+        status(&c.send("POST", "/v1/schedules", &bj, Some(reg))?, 403)
+    });
+    r.run(
+        "AUTHZ/READERS-COMPOSE",
+        "§Execution identity (ADR-0108 D7)",
+        Level::Optional("source-languages"),
+        |c| {
+            let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+            let hj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+            let b = [("authorization", bh.as_str())];
+            rdput(c, "confrdc/ws", &ah, r#"["owner"]"#)?;
+            let callee = br#"function invoke(i){ return "inner"; }"#;
+            let caller = br#"function invoke(i){ return compose("rdchain:inner", i); }"#;
+            status(&c.send("POST", "/v1/modules?verb=rdchain:inner&kind=action&lang=text/javascript", &ha, Some(callee))?, 201)?;
+            status(
+                &c.send(
+                    "PUT",
+                    "/v1/rdchain:inner/policy",
+                    &hj,
+                    Some(br#"{"read":["owner"],"execute":["owner","readers:confrdc/ws"],"write":["owner"]}"#),
+                )?,
+                204,
+            )?;
+            status(&c.send("POST", "/v1/modules?verb=rdchain:outer&kind=action&exec=public&calls=rdchain:inner&lang=text/javascript", &ha, Some(caller))?, 201)?;
+            status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 403)?;
+            rdput(c, "confrdc/ws", &ah, r#"["owner","sub:bob"]"#)?;
+            status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 200)?;
+            rdput(c, "confrdc/ws", &ah, r#"["owner"]"#)?;
+            status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 403)
+        },
+    );
     // D13: the create endpoint itself is advertised. The draft makes the
     // token a MAY ("A server MAY advertise ..."), so absence is a warning.
     r.run("DISC/REFERENCE-DEPLOYMENT", "§Discovery (ADR-0108 D13)", Level::Should, |c| {

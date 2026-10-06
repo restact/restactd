@@ -730,7 +730,8 @@ async fn upload_module_inner(
         // EXACT-key lookup (not the ancestor walk `verb_policy` performs) — see
         // registry::resolve_exact's doc comment for why.
         if let Some(reg) = exec.verb_registration_at(&verb) {
-            if !reg.policy.allows(policy::Action::Write, &who) {
+            let readers_resolver = crate::executors::ExecutorReaders(&*exec);
+            if !reg.policy.allows(policy::Action::Write, &who, &readers_resolver) {
                 return Err(GateOrDeploy::Gate {
                     status: if who.is_anonymous() {
                         StatusCode::UNAUTHORIZED
@@ -1121,7 +1122,7 @@ fn property_op_locked(
 
     match (prop, method) {
         ("code", &Method::GET) => {
-            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;
             }
             // Content negotiation (ADR-0010): a source-language verb returns its
@@ -1161,7 +1162,7 @@ fn property_op_locked(
             resp
         }
         ("code", &Method::PUT) => {
-            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
             }
             // ADR-0060 D3: replacing the code of a verb deployed runs-as-owner is
@@ -1304,7 +1305,7 @@ fn property_op_locked(
             // seizure open (a grantee deletes, then re-`POST`s as a fresh key and
             // becomes the new owner), making D1 pointless against a patient
             // attacker. Owner-only (`manage`).
-            if let Some(r) = deny(&policy, policy::Action::Manage, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
                 return r;
             }
             if let Some(im) = match parse_if_match(headers) {
@@ -1322,7 +1323,7 @@ fn property_op_locked(
             }
         }
         ("policy", &Method::GET) => {
-            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;
             }
             let v = policy_json(&policy);
@@ -1340,7 +1341,7 @@ fn property_op_locked(
             // reads `read, manage`) and closes the owner-reassignment /
             // owner-lockout hole a `write`-grantee would otherwise have via the
             // body's `owner` field (`parse_policy_body` below).
-            if let Some(r) = deny(&policy, policy::Action::Manage, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
                 return r;
             }
             if let Some(im) = match parse_if_match(headers) {
@@ -1366,7 +1367,7 @@ fn property_op_locked(
             }
         }
         ("meta", &Method::GET) => {
-            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;
             }
             match state.exec.verb_info(route) {
@@ -1380,7 +1381,7 @@ fn property_op_locked(
         // Declared data properties (ADR-0020). GET returns the declarations; PUT
         // replaces them with a JSON array (or { "dataProperties": [...] }).
         ("props", &Method::GET) => {
-            if let Some(r) = deny(&policy, policy::Action::Read, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Read, principal, route) {
                 return r;
             }
             match state.exec.verb_props(route) {
@@ -1398,7 +1399,7 @@ fn property_op_locked(
             }
         }
         ("props", &Method::PUT) => {
-            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
             }
             if let Some(im) = match parse_if_match(headers) {
@@ -1414,6 +1415,20 @@ fn property_op_locked(
                 Ok(p) => p,
                 Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
             };
+            // ADR-0108 D7: `readers:` is verb-policy only; a property ACL refuses it.
+            if let Some(p) = props.iter().find(|p| {
+                p.acl.read.iter().chain(&p.acl.write).any(|t| t.trim().starts_with("readers:"))
+            }) {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "invalid-input",
+                    format!(
+                        "property '{}': readers: matchers apply only to verb policy, not property ACLs",
+                        p.name
+                    ),
+                    route,
+                );
+            }
             match state.exec.set_properties(route, props) {
                 Some(Ok(())) => {
                     // The new validator is read back from the store, so it equals the
@@ -1439,7 +1454,7 @@ fn property_op_locked(
         // (deployment-plane facts): anyone entitled to replace the code may
         // see its lineage, execute-only principals may not.
         ("history", &Method::GET) => {
-            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
             }
             match state.exec.verb_history(route) {
@@ -1453,7 +1468,7 @@ fn property_op_locked(
         // (D5 mirrors ADR-0060 D1+D2 in full) — never changes owner or policy,
         // accepts no policy-shaping parameters, rebinds code and nothing else.
         ("rollback", &Method::POST) => {
-            if let Some(r) = deny(&policy, policy::Action::Write, principal, route) {
+            if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
             }
             let resolved_info = state.exec.verb_info(route);
@@ -1606,8 +1621,15 @@ pub(crate) fn store_error_problem(context: &str, detail: &str, route: &str) -> R
 
 /// Policy gate: None to proceed, or a ready 401/403 response.
 #[allow(clippy::result_large_err)]
-fn deny(policy: &Policy, action: policy::Action, p: &Principal, route: &str) -> Option<Response> {
-    if policy.allows(action, p) {
+fn deny(
+    state: &Arc<AppState>,
+    policy: &Policy,
+    action: policy::Action,
+    p: &Principal,
+    route: &str,
+) -> Option<Response> {
+    let readers_resolver = crate::executors::ExecutorReaders(state.exec.as_ref());
+    if policy.allows(action, p, &readers_resolver) {
         return None;
     }
     Some(if p.is_anonymous() {
@@ -1712,7 +1734,7 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
     tokens
         .iter()
         .map(|t| {
-            match Subject::try_parse(t) {
+            match Subject::try_parse_verb(t) {
                 // A per-instance `prop:` matcher needs a concrete object's
                 // attribute map to resolve; verb policy has none (a verb may be
                 // unbound or pattern-bound), so it is rejected here rather than
@@ -1722,7 +1744,7 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
                 )),
                 Some(s) => Ok(s),
                 None => Err(format!(
-                    "invalid matcher '{t}' for '{key}' (expected public|owner|sub:|role:|group:|scope:|claim:k=v)"
+                    "invalid matcher '{t}' for '{key}' (expected public|owner|sub:|role:|group:|scope:|claim:k=v|readers:<path>)"
                 )),
             }
         })

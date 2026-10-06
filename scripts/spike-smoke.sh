@@ -238,6 +238,17 @@ check_body "ancestor resolution"     "ok"   -X GET  --data-binary 'echo ok' "$B/
 check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=:bulkPing"
 check_body "unbound root verb"       "hey"  -X POST --data-binary 'echo hey' "$B/v1/:bulkPing"
 
+say "ADR-0108 D7: readers:<path> verb-policy matcher (live, fails closed)"
+# This host is anonymous-open, so the principal is anonymous: a reader is admitted
+# (200); once the object's read policy no longer admits it the SAME verb refuses
+# (401 for an anonymous caller, 403 for an authenticated one), with no redeploy.
+check_code "PUT readers object (public read)" 204 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/rdr/ws"
+check_code "upload rdr:run" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=rdr:run&exec=owner"
+check_code "PUT policy execute readers:rdr/ws" 204 -X PUT -H "$JA" --data-binary '{"execute":["readers:rdr/ws"]}' "$B/v1/rdr:run/policy"
+check_code "granted reader invokes readers: verb" 200 -X POST --data-binary 'echo hi' "$B/v1/rdr:run"
+check_code "PUT readers object (read revoked)" 204 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["sub:nobody"],"write":["owner"],"delete":["owner"]}}' "$B/v1/rdr/ws"
+check_code "non-reader refused on the next call (live)" 401 -X POST --data-binary 'echo hi' "$B/v1/rdr:run"
+
 say "Verb-property management plane (code/policy/meta; anonymous owner)"
 check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function&exec=public"
 check_code "GET :verb/code -> 200"       200 -X GET "$B/v1/mgmt:op/code"

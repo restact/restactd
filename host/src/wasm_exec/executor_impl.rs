@@ -200,6 +200,9 @@ impl Executor for WasmtimeExecutor {
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool {
         WasmtimeExecutor::object_directly_readable(self, object_path, principal)
     }
+    fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool {
+        WasmtimeExecutor::readers_can_read(self, object_path, principal)
+    }
     fn object_readable_from_snapshot(
         &self,
         object_path: &str,

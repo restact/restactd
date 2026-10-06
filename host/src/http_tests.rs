@@ -15512,3 +15512,872 @@ async fn verb_subscriptions_read_gate_token_advertised_with_verb_subscriptions()
     assert!(feats.contains(&"verb-subscriptions"), "sanity: {feats:?}");
     assert!(feats.contains(&"verb-subscriptions-read-gate"), "features: {feats:?}");
 }
+
+// =========================================================================
+// ADR-0108 D7 — the `readers:<path>` verb-policy matcher: parse, validation,
+// discovery token (Task 9). Evaluation at enforcement sites is Task 10.
+// Red against the current host: `readers:` is an unknown matcher there.
+// =========================================================================
+
+/// Deploy `verb` (no imports) as `alice` and return the auth state.
+async fn readers_fixture(verb: &str) -> (Arc<AppState>, String, String) {
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    deploy_demo_as(&st, &format!("verb={verb}"), &alice, &component_with_no_imports()).await;
+    (st, alice, bob)
+}
+
+/// D7 — discovery advertises `readers-matchers`, on anonymous-open and auth-on hosts.
+#[tokio::test]
+async fn discovery_advertises_readers_matchers() {
+    for st in [fresh_state(), auth_state()] {
+        let (s, body) = get(&st, "/.well-known/restact").await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let feats = v["service"]["features"].as_array().unwrap();
+        assert!(feats.iter().any(|f| f == "readers-matchers"), "missing feature readers-matchers: {feats:?}");
+    }
+}
+
+/// D7 — a bare string and a list are accepted in verb policy and round-trip as
+/// written (one matcher reads back as a bare string, a list as a list).
+#[tokio::test]
+async fn readers_matcher_accepted_in_verb_policy_and_round_trips() {
+    let (st, alice, _) = readers_fixture("rd:rt").await;
+    let s = put_json_as(&st, "/v1/rd:rt/policy", &alice, br#"{"execute":"readers:ws/a"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "bare readers: matcher must be accepted");
+    let pol = policy_json_as(&st, "rd:rt", &alice).await;
+    assert_eq!(pol["execute"], "readers:ws/a", "{pol}");
+
+    let s = put_json_as(&st, "/v1/rd:rt/policy", &alice, br#"{"execute":["readers:ws/a","readers:ws/b/c"]}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let pol = policy_json_as(&st, "rd:rt", &alice).await;
+    assert_eq!(list(&pol, "execute"), ["readers:ws/a", "readers:ws/b/c"], "{pol}");
+}
+
+/// D7 — valid in a verb's `read`, `execute` and `write` lists ("Verb policy only.
+/// It is valid in a verb's `read`, `execute` and `write` lists").
+#[tokio::test]
+async fn readers_matcher_accepted_in_read_execute_and_write() {
+    let (st, alice, _) = readers_fixture("rd:acts").await;
+    for action in ["read", "execute", "write"] {
+        let body = format!(r#"{{"{action}":["owner","readers:ws/a"]}}"#);
+        let s = put_json_as(&st, "/v1/rd:acts/policy", &alice, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "readers: must be accepted in `{action}`");
+        let pol = policy_json_as(&st, "rd:acts", &alice).await;
+        assert_eq!(list(&pol, action), ["owner", "readers:ws/a"], "{action}: {pol}");
+    }
+}
+
+/// D7 edge — mixed with other subjects in one list: all kept, order preserved,
+/// and a malformed `readers:` among valid subjects refuses the whole write.
+#[tokio::test]
+async fn readers_matcher_mixed_with_other_subjects() {
+    let (st, alice, _) = readers_fixture("rd:mix").await;
+    let mixed = br#"{"execute":["owner","sub:bob","readers:ws/a","role:editor","group:g","scope:s","claim:k=v"]}"#;
+    assert_eq!(put_json_as(&st, "/v1/rd:mix/policy", &alice, mixed).await, StatusCode::NO_CONTENT);
+    let pol = policy_json_as(&st, "rd:mix", &alice).await;
+    assert_eq!(
+        list(&pol, "execute"),
+        ["owner", "sub:bob", "readers:ws/a", "role:editor", "group:g", "scope:s", "claim:k=v"],
+        "{pol}"
+    );
+    // One malformed readers: spoils the whole list and the stored policy is unchanged.
+    let bad = br#"{"execute":["owner","readers:ws/a","readers:a/../b"]}"#;
+    assert_eq!(put_json_as(&st, "/v1/rd:mix/policy", &alice, bad).await, StatusCode::BAD_REQUEST);
+    let after = policy_json_as(&st, "rd:mix", &alice).await;
+    assert_eq!(after, pol, "a refused write must change nothing");
+}
+
+/// D7 — malformed paths are 400 at policy write, never normalized.
+#[tokio::test]
+async fn readers_matcher_malformed_forms_are_400() {
+    let (st, alice, _) = readers_fixture("rd:bad").await;
+    // Establish a known policy that a refused write must not change.
+    assert_eq!(
+        put_json_as(&st, "/v1/rd:bad/policy", &alice, br#"{"execute":"readers:ws/ok"}"#).await,
+        StatusCode::NO_CONTENT,
+        "baseline: a well-formed readers: matcher is accepted"
+    );
+    let before = policy_json_as(&st, "rd:bad", &alice).await;
+    for tok in [
+        "readers:",            // empty path
+        "readers:/abs",        // leading slash
+        "readers:a/../b",      // `..` segment (never normalized to `b`)
+        "readers:..",
+        "readers:a/..",
+        "readers:./a",         // `.` segment
+        "readers:a/./b",
+        "readers:a?x",         // query
+        "readers:a#x",         // fragment
+        "readers:a:v",         // verb
+        "readers:a/b:v",
+        "readers:a/*",         // wildcard segment
+        "readers:*",
+        "readers:a/{id}",      // template segment
+    ] {
+        let body = format!(r#"{{"execute":["{tok}"]}}"#);
+        let s = put_json_as(&st, "/v1/rd:bad/policy", &alice, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "`{tok}` must be 400 invalid-input");
+    }
+    assert_eq!(policy_json_as(&st, "rd:bad", &alice).await, before, "refused writes change nothing");
+}
+
+/// D7 — a 400 in verb policy is `invalid-input` (problem+json), not a bare status.
+#[tokio::test]
+async fn readers_matcher_malformed_is_invalid_input_problem() {
+    let (st, alice, _) = readers_fixture("rd:prob").await;
+    let (s, _, b) = vreq(&st, "PUT", "/v1/rd:prob/policy", &alice, &[], br#"{"execute":"readers:ws/a"}"#).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "baseline: well-formed readers: is accepted: {b}");
+    let (s, _, b) = vreq(&st, "PUT", "/v1/rd:prob/policy", &alice, &[], br#"{"execute":["readers:/abs"]}"#).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("invalid-input"), "problem type must be invalid-input: {b}");
+}
+
+/// D7 — refused in an object `$policy` (400); the write stores nothing. Green today
+/// (`all_tokens_valid` already rejects the unknown token); it is the guard that
+/// must stay green once a verb-policy parser learns `readers:`.
+#[tokio::test]
+async fn readers_matcher_refused_in_object_policy() {
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    // Control: the same body with a supported matcher is accepted.
+    assert_eq!(
+        put_json_as(&st, "/v1/rdobj/0", &alice, br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    for action in ["read", "write", "delete"] {
+        // The other two actions stay valid, so only `readers:` can cause the 400.
+        let mut pol = serde_json::json!({"read":["owner"],"write":["owner"],"delete":["owner"]});
+        pol[action] = serde_json::json!(["owner", "readers:ws/a"]);
+        let body = serde_json::json!({"k": "v", "$policy": pol}).to_string();
+        let s = put_json_as(&st, "/v1/rdobj/1", &alice, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "readers: in object $policy.{action} must be 400");
+    }
+    let (s, _) = get_as(&st, "/v1/rdobj/1", &alice).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "a refused write creates no object");
+}
+
+/// D7 — refused in a per-property ACL (400), for every ACL action; the
+/// declaration stores nothing.
+#[tokio::test]
+async fn readers_matcher_refused_in_property_acl() {
+    let (st, alice, _) = readers_fixture("rd:acl").await;
+    // Control: the same declaration with a supported matcher is accepted.
+    let ok = br#"[{"name":"body","acl":{"read":["owner"],"write":["owner"]}}]"#;
+    assert_eq!(put_json_as(&st, "/v1/rd:acl/props", &alice, ok).await, StatusCode::NO_CONTENT);
+    let (_, before) = get_as(&st, "/v1/rd:acl/props", &alice).await;
+    for action in ["read", "write"] {
+        let body = format!(r#"[{{"name":"body","acl":{{"{action}":["owner","readers:ws/a"]}}}}]"#);
+        let s = put_json_as(&st, "/v1/rd:acl/props", &alice, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "readers: in a property ACL `{action}` must be 400");
+    }
+    let (_, after) = get_as(&st, "/v1/rd:acl/props", &alice).await;
+    assert_eq!(after, before, "refused declarations change nothing");
+}
+
+// =========================================================================
+// ADR-0108 D7 — `readers:<path>` EVALUATION at every verb-policy enforcement
+// site (Task 10). Task 9 made the subject parse; until Task 10 it is deny-all
+// everywhere, so every positive assertion below is red against the current
+// host and every negative one is a guard that must stay green after it.
+//
+// Sites covered (the verified inventory is pinned by
+// `tests/adr0108_d7_readers_sites.rs`):
+//   direct invoke + compose hop .. wasm_exec.rs  (`invoke_core` execute gate)
+//   registration create .......... registrations.rs (`validate_target`)
+//   registration firing .......... wasm_exec.rs execute gate, registrant authority
+//   management read .............. management.rs `deny(.., Action::Read, ..)`
+//   verb replace (write) ......... management.rs POST /v1/modules replacement gate
+//   object-delete cascade ........ wasm_exec/data.rs write precheck
+// The process backend runs the same gate inside the worker; its black-box
+// coverage is the conformance suite (both backends) and a worker round trip in
+// `process_exec.rs`.
+// =========================================================================
+
+/// `PUT /v1/<path>` an object with the given `$policy.read` list (owner-only
+/// write and delete), as `token`.
+async fn rd_put_object(st: &Arc<AppState>, path: &str, token: &str, read: &[&str]) {
+    let body = serde_json::json!({
+        "n": "1",
+        "$policy": {"read": read, "write": ["owner"], "delete": ["owner"]}
+    })
+    .to_string();
+    let s = put_json_as(st, &format!("/v1/{path}"), token, body.as_bytes()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "PUT {path}");
+}
+
+/// Deploy `verb` (demo component) as `token` and set a FULL explicit verb policy,
+/// so the test does not depend on the born-private default of Task 7.
+async fn rd_deploy_with_policy(
+    st: &Arc<AppState>,
+    demo: &[u8],
+    query: &str,
+    verb: &str,
+    token: &str,
+    policy: serde_json::Value,
+) {
+    deploy_demo_as(st, query, token, demo).await;
+    let s = put_json_as(st, &format!("/v1/{verb}/policy"), token, policy.to_string().as_bytes()).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "PUT policy of {verb}");
+}
+
+async fn rd_invoke(st: &Arc<AppState>, verb: &str, token: &str) -> StatusCode {
+    post_as(st, &format!("/v1/{verb}"), token, b"echo hi").await.0
+}
+
+/// D7 direct invoke: member admitted; non-member 403; anonymous 401; a revoked
+/// read grant is honoured on the very next call (live, no cache); restoring it
+/// re-admits; deleting the object fails closed for everyone but the verb owner.
+#[tokio::test]
+async fn readers_execute_is_live_at_direct_invoke_and_fails_closed_when_object_absent() {
+    let demo = require_demo_adr0108!();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    rd_put_object(&st, "rdd/ws", &alice, &["owner", "sub:bob"]).await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdd:run",
+        "rdd:run",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["owner","readers:rdd/ws"],"write":["owner"]}),
+    )
+    .await;
+
+    assert_eq!(rd_invoke(&st, "rdd:run", &bob).await, StatusCode::OK, "member");
+    assert_eq!(rd_invoke(&st, "rdd:run", &carol).await, StatusCode::FORBIDDEN, "non-member");
+    assert_eq!(rd_invoke(&st, "rdd:run", &alice).await, StatusCode::OK, "verb owner via `owner`");
+    let (s, _) = post(&st, "/v1/rdd:run", b"echo hi").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "anonymous cannot read a private object");
+
+    // Revoke bob's read grant: the NEXT invoke is 403.
+    rd_put_object(&st, "rdd/ws", &alice, &["owner"]).await;
+    assert_eq!(rd_invoke(&st, "rdd:run", &bob).await, StatusCode::FORBIDDEN, "revoked, no cache");
+    // Restore it: admitted again, on the next call.
+    rd_put_object(&st, "rdd/ws", &alice, &["owner", "sub:bob"]).await;
+    assert_eq!(rd_invoke(&st, "rdd:run", &bob).await, StatusCode::OK, "re-granted");
+
+    // Delete the object: absent => non-match for everyone except via `owner`.
+    assert_eq!(delete_as(&st, "/v1/rdd/ws", &alice).await, StatusCode::NO_CONTENT);
+    assert_eq!(rd_invoke(&st, "rdd:run", &bob).await, StatusCode::FORBIDDEN, "object deleted");
+    assert_eq!(rd_invoke(&st, "rdd:run", &carol).await, StatusCode::FORBIDDEN, "object deleted");
+    assert_eq!(rd_invoke(&st, "rdd:run", &alice).await, StatusCode::OK, "owner matcher still admits");
+}
+
+/// D7 fail closed with `readers:` as the ONLY matcher: the object's owner is
+/// admitted while the object exists and is refused once it is gone.
+#[tokio::test]
+async fn readers_only_matcher_admits_object_reader_and_refuses_when_absent() {
+    let demo = require_demo_adr0108!();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    rd_put_object(&st, "rdo/ws", &alice, &["owner"]).await;
+    // The verb is bob's; the object is alice's.
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdo:run",
+        "rdo:run",
+        &bob,
+        serde_json::json!({"read":["owner"],"execute":["readers:rdo/ws"],"write":["owner"]}),
+    )
+    .await;
+    assert_eq!(rd_invoke(&st, "rdo:run", &alice).await, StatusCode::OK, "object owner reads it");
+    assert_eq!(
+        rd_invoke(&st, "rdo:run", &bob).await,
+        StatusCode::FORBIDDEN,
+        "the VERB owner is not an object reader: readers: is the only matcher"
+    );
+    assert_eq!(delete_as(&st, "/v1/rdo/ws", &alice).await, StatusCode::NO_CONTENT);
+    assert_eq!(rd_invoke(&st, "rdo:run", &alice).await, StatusCode::FORBIDDEN, "absent => fail closed");
+}
+
+/// D7: "A publicly readable object therefore admits the anonymous principal too."
+#[tokio::test]
+async fn readers_on_a_public_object_admits_the_anonymous_principal() {
+    let demo = require_demo_adr0108!();
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    rd_put_object(&st, "rdp/ws", &alice, &["public"]).await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdp:run",
+        "rdp:run",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["readers:rdp/ws"],"write":["owner"]}),
+    )
+    .await;
+    let (s, b) = post(&st, "/v1/rdp:run", b"echo hi").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    rd_put_object(&st, "rdp/ws", &alice, &["owner"]).await;
+    let (s, _) = post(&st, "/v1/rdp:run", b"echo hi").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "no longer public: anonymous is refused");
+}
+
+/// I-1: a public object's `readers:` verb is decided by the resolver (read=public
+/// admits every authenticated caller, bob included), and tightening the object's
+/// read policy is honoured on the next call — never a widened fallback.
+#[tokio::test]
+async fn readers_on_a_public_object_is_decided_by_the_resolver_for_a_plain_member() {
+    let demo = require_demo_adr0108!();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    rd_put_object(&st, "rdq/ws", &alice, &["public"]).await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdq:run",
+        "rdq:run",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["readers:rdq/ws"],"write":["owner"]}),
+    )
+    .await;
+    assert_eq!(rd_invoke(&st, "rdq:run", &bob).await, StatusCode::OK);
+    rd_put_object(&st, "rdq/ws", &alice, &["owner"]).await;
+    assert_eq!(rd_invoke(&st, "rdq:run", &bob).await, StatusCode::FORBIDDEN);
+}
+
+/// I-2: a persisted `readers:` verb policy survives a host restart (it is loaded
+/// through `parse_verb_subjects`) and is still live afterwards.
+#[tokio::test]
+async fn readers_verb_policy_survives_a_restart_and_stays_live() {
+    let demo = require_demo_adr0108!();
+    let data = tempfile::tempdir().unwrap();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    {
+        let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
+        let exec = WasmtimeExecutor::new(store).expect("exec");
+        let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+        rd_put_object(&st, "rds/ws", &alice, &["owner", "sub:bob"]).await;
+        rd_deploy_with_policy(
+            &st,
+            &demo,
+            "verb=rds:run",
+            "rds:run",
+            &alice,
+            serde_json::json!({"read":["owner"],"execute":["readers:rds/ws"],"write":["owner"]}),
+        )
+        .await;
+        assert_eq!(rd_invoke(&st, "rds:run", &bob).await, StatusCode::OK);
+    }
+    let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
+    let exec = WasmtimeExecutor::new(store).expect("exec after restart");
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    assert_eq!(rd_invoke(&st, "rds:run", &bob).await, StatusCode::OK, "member admitted after restart");
+    assert_eq!(rd_invoke(&st, "rds:run", &carol).await, StatusCode::FORBIDDEN, "non-member refused after restart");
+    let pol = policy_json_as(&st, "rds:run", &alice).await;
+    assert_eq!(list(&pol, "execute"), ["readers:rds/ws"], "{pol}");
+}
+
+/// B-1: a store error while resolving the governing ANCHOR is a non-match, never a
+/// fall-through to the default `read=[public]`. FsStore, inheritance on, only the
+/// anchor's state file corrupted.
+#[tokio::test]
+async fn readers_fails_closed_when_the_governing_anchor_record_is_unreadable() {
+    let demo = require_demo_adr0108!();
+    let data = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_policy_inheritance(true);
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").policy_inheritance = true;
+    let (alice, bob) = alice_bob();
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/rdf",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_json_as(&st, "/v1/rdf/p1", &alice, br#"{"body":"hi"}"#).await, StatusCode::NO_CONTENT);
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdf:run",
+        "rdf:run",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["readers:rdf/p1"],"write":["owner","readers:rdf/p1"]}),
+    )
+    .await;
+    // Healthy: the anchor (owner-only read) refuses bob and the anonymous caller.
+    assert_eq!(rd_invoke(&st, "rdf:run", &bob).await, StatusCode::FORBIDDEN);
+    assert_eq!(post(&st, "/v1/rdf:run", b"echo hi").await.0, StatusCode::UNAUTHORIZED);
+    // Corrupt ONLY the anchor's state file.
+    let anchor_file = data
+        .path()
+        .join("state")
+        .join(format!("{}.json", crate::store::sha256_hex(b"rdf")));
+    assert!(anchor_file.exists());
+    std::fs::write(&anchor_file, b"{ not json").unwrap();
+    assert_eq!(rd_invoke(&st, "rdf:run", &bob).await, StatusCode::FORBIDDEN, "bob must stay refused");
+    assert_eq!(
+        post(&st, "/v1/rdf:run", b"echo hi").await.0,
+        StatusCode::UNAUTHORIZED,
+        "anonymous must stay refused"
+    );
+    let (s, b) = upload_as(&st, "verb=rdf:run", &bob, &demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "bob must not replace the verb's code: {b}");
+}
+
+/// N-1/N-6: every failure inside the `readers:` resolver is a non-match with ONE
+/// path-only `warn` (no principal, no record content): an error on the named
+/// object, on an intermediate ancestor, a mode-000 record, and a readable record
+/// whose `$policy` value is corrupt (own, or on an ancestor the walk visits).
+#[test]
+fn readers_resolver_fails_closed_with_a_path_only_warn_on_every_store_or_record_fault() {
+    use crate::policy::ReadersResolver;
+    use crate::telemetry::test_capture::CaptureLayer;
+    use tracing_subscriber::layer::SubscriberExt;
+    use crate::auth::Principal;
+    use std::collections::BTreeMap;
+    const SENTINEL: &str = "SENTINEL-T10-RECORD";
+    let data = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    exec.set_policy_inheritance(true);
+    let bob = Principal { subject: Some("bob".to_string()), ..Principal::default() };
+    let put = |path: &str, policy: &str| {
+        let mut a = BTreeMap::new();
+        a.insert("n".to_string(), "1".to_string());
+        a.insert("$owner".to_string(), "alice".to_string());
+        a.insert("$policy".to_string(), policy.to_string());
+        store.put_attrs(path, &a).unwrap();
+    };
+    let state_file = |path: &str| {
+        data.path().join("state").join(format!("{}.json", crate::store::sha256_hex(path.as_bytes())))
+    };
+    let anchor = r#"{"inherit":true,"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#;
+    let reset = || {
+        put("rdn", anchor);
+        put("rdn/mid", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#);
+        // The object carries no `$policy` of its own (anchor-governed).
+        let mut a = BTreeMap::new();
+        a.insert("n".to_string(), "1".to_string());
+        store.put_attrs("rdn/mid/obj", &a).unwrap();
+        // A second, own-policy object.
+        put("rdn/own", r#"{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}"#);
+    };
+    let r = crate::executors::ExecutorReaders(&exec);
+    let layer = CaptureLayer::new();
+    let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    let warns = |layer: &CaptureLayer| -> Vec<String> {
+        layer
+            .events()
+            .into_iter()
+            .filter(|e| e.level == "WARN")
+            .filter_map(|e| e.fields.get("message").cloned())
+            .collect()
+    };
+
+    reset();
+    // Healthy controls: the anchor admits bob (through the policy-less object)
+    // and an own-policy object admits bob; no warn is written.
+    assert!(r.principal_can_read("rdn/mid/obj", &bob));
+    assert!(r.principal_can_read("rdn/own", &bob));
+    assert!(warns(&layer).is_empty(), "healthy resolution is silent: {:?}", warns(&layer));
+
+    // (path, what to break, how)
+    type Break<'a> = Box<dyn Fn() + 'a>;
+    let cases: Vec<(&str, &str, Break)> = vec![
+        ("rdn/mid/obj", "named object record unparseable", Box::new(|| {
+            std::fs::write(state_file("rdn/mid/obj"), format!("{{ {SENTINEL}")).unwrap()
+        })),
+        ("rdn/mid/obj", "intermediate ancestor record unparseable", Box::new(|| {
+            std::fs::write(state_file("rdn/mid"), format!("{{ {SENTINEL}")).unwrap()
+        })),
+        ("rdn/mid/obj", "anchor record unparseable", Box::new(|| {
+            std::fs::write(state_file("rdn"), format!("{{ {SENTINEL}")).unwrap()
+        })),
+        ("rdn/mid/obj", "intermediate record mode 000", Box::new(|| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(state_file("rdn/mid"), std::fs::Permissions::from_mode(0o000)).unwrap()
+        })),
+        ("rdn/own", "own $policy value unparseable", Box::new(|| {
+            put("rdn/own", &format!("{{ {SENTINEL}"))
+        })),
+        ("rdn/mid/obj", "ancestor $policy value unparseable", Box::new(|| {
+            put("rdn/mid", &format!("{{ {SENTINEL}"))
+        })),
+        ("rdn/mid/obj", "anchor $policy value unparseable", Box::new(|| {
+            put("rdn", &format!("{{ {SENTINEL}"))
+        })),
+    ];
+    for (path, what, brk) in cases {
+        reset();
+        // Restore perms from a previous mode-000 case.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(state_file("rdn/mid"), std::fs::Permissions::from_mode(0o644));
+        }
+        let before = warns(&layer).len();
+        brk();
+        // A mode-000 file is still readable by root; skip that case if so.
+        if what.contains("mode 000") && std::fs::read(state_file("rdn/mid")).is_ok() {
+            eprintln!("  (skip) running as a user that ignores file modes");
+            continue;
+        }
+        assert!(!r.principal_can_read(path, &bob), "{what}: must fail closed for bob");
+        let owner = Principal { subject: Some("alice".to_string()), ..Principal::default() };
+        assert!(!r.principal_can_read(path, &owner), "{what}: fails closed for everyone");
+        let w = warns(&layer);
+        let new: Vec<&String> = w.iter().skip(before).collect();
+        assert_eq!(new.len(), 2, "{what}: one warn per evaluation: {new:?}");
+        for line in new {
+            assert!(line.contains(path), "{what}: names the path: {line}");
+            assert!(!line.contains("bob") && !line.contains("alice"), "{what}: no principal: {line}");
+            assert!(!line.contains(SENTINEL), "{what}: no record content: {line}");
+        }
+    }
+}
+
+/// I-1: the resolver applies a path-scoped sub-token's confinement: an
+/// out-of-scope principal is refused even where its subject could read.
+#[tokio::test]
+async fn readers_resolver_applies_sub_token_confinement() {
+    use crate::auth::{Principal, SubScope};
+    let st = auth_state();
+    let (alice, _) = alice_bob();
+    rd_put_object(&st, "rdz/ws", &alice, &["public"]).await;
+    let scoped = |prefix: &str| Principal {
+        subject: Some("bob".to_string()),
+        sub_scope: Some(SubScope { prefix: prefix.to_string(), read_only: true }),
+        ..Principal::default()
+    };
+    let r = crate::executors::ExecutorReaders(st.exec.as_ref());
+    use crate::policy::ReadersResolver;
+    assert!(r.principal_can_read("rdz/ws", &Principal { subject: Some("bob".into()), ..Principal::default() }));
+    assert!(r.principal_can_read("rdz/ws", &scoped("rdz")), "in scope");
+    assert!(!r.principal_can_read("rdz/ws", &scoped("elsewhere")), "out of scope");
+    assert!(!r.principal_can_read("rdz/ws", &scoped("rd")), "byte prefix is not a segment prefix");
+}
+
+/// D7 compose: runs-as-caller means the callee's `readers:` gate is evaluated
+/// at the inner hop for the ORIGINAL caller, live.
+#[tokio::test]
+async fn readers_gate_is_evaluated_at_a_compose_hop_for_the_original_caller() {
+    let demo = require_demo_adr0108!();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    rd_put_object(&st, "rdc/ws", &alice, &["owner", "sub:bob"]).await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdc:inner",
+        "rdc:inner",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["readers:rdc/ws"],"write":["owner"]}),
+    )
+    .await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdc:outer&calls=rdc:inner",
+        "rdc:outer",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["public"],"write":["owner"]}),
+    )
+    .await;
+    let via = |who: &String| {
+        let st = st.clone();
+        let who = who.clone();
+        async move { post_as(&st, "/v1/rdc:outer", &who, b"call rdc:inner echo hi").await }
+    };
+    let (s, b) = via(&bob).await;
+    assert_eq!(s, StatusCode::OK, "member composes through: {b}");
+    assert!(b.contains("via rdc:inner: hi"), "{b}");
+    assert_eq!(via(&carol).await.0, StatusCode::FORBIDDEN, "non-member refused at the inner hop");
+    rd_put_object(&st, "rdc/ws", &alice, &["owner"]).await;
+    assert_eq!(via(&bob).await.0, StatusCode::FORBIDDEN, "revoked: refused at the inner hop, live");
+    assert_eq!(delete_as(&st, "/v1/rdc/ws", &alice).await, StatusCode::NO_CONTENT);
+    assert_eq!(via(&bob).await.0, StatusCode::FORBIDDEN, "absent object: fail closed at the inner hop");
+}
+
+/// D7 management read: a verb whose `read` list names `readers:` gates its
+/// `meta` and `code` reads live, and fails closed when the object is absent.
+#[tokio::test]
+async fn readers_in_read_policy_gates_management_reads_live() {
+    let demo = require_demo_adr0108!();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    rd_put_object(&st, "rdm/ws", &alice, &["owner", "sub:bob"]).await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdm:v",
+        "rdm:v",
+        &alice,
+        serde_json::json!({"read":["owner","readers:rdm/ws"],"execute":["owner"],"write":["owner"]}),
+    )
+    .await;
+    for facet in ["meta", "code"] {
+        let uri = format!("/v1/rdm:v/{facet}");
+        assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::OK, "member reads {facet}");
+        assert_eq!(get_as(&st, &uri, &carol).await.0, StatusCode::FORBIDDEN, "non-member {facet}");
+    }
+    rd_put_object(&st, "rdm/ws", &alice, &["owner"]).await;
+    assert_eq!(get_as(&st, "/v1/rdm:v/meta", &bob).await.0, StatusCode::FORBIDDEN, "revoked");
+    rd_put_object(&st, "rdm/ws", &alice, &["owner", "sub:bob"]).await;
+    assert_eq!(get_as(&st, "/v1/rdm:v/meta", &bob).await.0, StatusCode::OK, "re-granted");
+    assert_eq!(delete_as(&st, "/v1/rdm/ws", &alice).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, "/v1/rdm:v/meta", &bob).await.0, StatusCode::FORBIDDEN, "absent object");
+    assert_eq!(get_as(&st, "/v1/rdm:v/meta", &alice).await.0, StatusCode::OK, "owner matcher admits");
+}
+
+/// D7 write site (replacement through `POST /v1/modules`, ADR-0060 D1): a
+/// non-owner replacement must satisfy the registration's own `write` list.
+#[tokio::test]
+async fn readers_in_write_policy_gates_verb_replacement_live() {
+    let demo = require_demo_adr0108!();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    rd_put_object(&st, "rdw/ws", &alice, &["owner", "sub:bob"]).await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdw:v",
+        "rdw:v",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["owner"],"write":["owner","readers:rdw/ws"]}),
+    )
+    .await;
+    let replace = |who: &String| {
+        let st = st.clone();
+        let demo = demo.clone();
+        let who = who.clone();
+        async move { upload_as(&st, "verb=rdw:v", &who, &demo).await.0 }
+    };
+    assert_eq!(replace(&carol).await, StatusCode::FORBIDDEN, "non-member");
+    assert_eq!(replace(&bob).await, StatusCode::CREATED, "member passes the write gate");
+    rd_put_object(&st, "rdw/ws", &alice, &["owner"]).await;
+    assert_eq!(replace(&bob).await, StatusCode::FORBIDDEN, "revoked, live");
+}
+
+/// D7 write site (object DELETE cascade precheck, wasm_exec/data.rs): the
+/// caller must be able to write every verb bound to the object.
+#[tokio::test]
+async fn readers_in_write_policy_gates_the_object_delete_cascade_live() {
+    let demo = require_demo_adr0108!();
+    let store = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::AutoCreate,
+    );
+    let (alice, bob) = alice_bob();
+    // The gate object is bob's and private to him.
+    rd_put_object(&st, "rdx/gate", &bob, &["owner"]).await;
+    // Alice's verb on alice's auto-created object `rdx`; its write list is ONLY readers:.
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdx:v",
+        "rdx:v",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["owner"],"write":["readers:rdx/gate"]}),
+    )
+    .await;
+    assert_eq!(
+        delete_as(&st, "/v1/rdx", &alice).await,
+        StatusCode::FORBIDDEN,
+        "alice cannot read rdx/gate, so she may not cascade-remove the verb"
+    );
+    assert_eq!(get_as(&st, "/v1/rdx:v/meta", &alice).await.0, StatusCode::OK, "verb survived");
+    rd_put_object(&st, "rdx/gate", &bob, &["owner", "sub:alice"]).await;
+    assert_eq!(
+        delete_as(&st, "/v1/rdx", &alice).await,
+        StatusCode::NO_CONTENT,
+        "granted read on the gate: the cascade is allowed"
+    );
+}
+
+/// D7 registrations: creation checks the registrant's attenuated (subject-only)
+/// authority against `readers:`, and every FIRING re-evaluates it live under the
+/// same authority (schedule and subscription alike).
+#[tokio::test]
+async fn readers_gate_registration_creation_and_every_firing_live() {
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => {
+            require_js_or_skip("js-runner unavailable (ADR-0108 D7 registrations)");
+            return;
+        }
+    };
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    rd_put_object(&st, "rdr/ws", &alice, &["owner", "sub:bob"]).await;
+    // The bound object the target counts into: publicly writable so a registrant can bump it.
+    let s = put_json_as(
+        &st,
+        "/v1/rdnpc",
+        &alice,
+        br#"{"count":"0","$policy":{"read":["public"],"write":["public"],"delete":["owner"]}}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let tick = r#"function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }"#;
+    let (s, b) = upload_src_as(&st, "verb=rdnpc:tick&kind=action&lang=text/javascript", &alice, "text/javascript", tick).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let s = put_json_as(
+        &st,
+        "/v1/rdnpc:tick/policy",
+        &alice,
+        br#"{"read":["owner"],"execute":["owner","readers:rdr/ws"],"write":["owner"]}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let count = |st: Arc<AppState>, who: String| async move {
+        let (_, repr) = get_as(&st, "/v1/rdnpc", &who).await;
+        let v: serde_json::Value = serde_json::from_str(&repr).unwrap_or_default();
+        v["count"].as_str().unwrap_or("?").to_string()
+    };
+
+    // Creation: the member registers; the non-member is refused up front.
+    let sched = br#"{"target":"rdnpc:tick","intervalSeconds":10}"#;
+    let (s, b) = post_as(&st, "/v1/schedules", &carol, sched).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "non-member cannot register: {b}");
+    let (s, b) = post_as(&st, "/v1/schedules", &bob, sched).await;
+    assert_eq!(s, StatusCode::CREATED, "member registers a schedule: {b}");
+    for topic in ["rdr/t1", "rdr/t2"] {
+        let body = format!(r#"{{"topic":"{topic}","target":"rdnpc:tick","event":"say"}}"#);
+        let (s, b) = post_as(&st, "/v1/subscriptions", &bob, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::CREATED, "member registers a subscription on {topic}: {b}");
+    }
+
+    // Firing while a member: the target runs under bob's registrant authority.
+    let t0 = crate::store::now_unix();
+    assert_eq!(crate::registrations::fire_due_schedules(&st, t0 + 10).await, 1);
+    assert_eq!(count(st.clone(), alice.clone()).await, "1", "member's schedule firing landed");
+    let ev = |topic: &str, seq: u64| crate::events::Event {
+        seq,
+        topic: topic.into(),
+        name: "say".into(),
+        data: "hi".into(),
+        ..Default::default()
+    };
+    crate::registrations::deliver_event(&st, &ev("rdr/t1", 1)).await;
+    assert_eq!(count(st.clone(), alice.clone()).await, "2", "member's subscription firing landed");
+
+    // Revoke bob's read: the next firings are denied at the execute gate.
+    rd_put_object(&st, "rdr/ws", &alice, &["owner"]).await;
+    crate::registrations::fire_due_schedules(&st, t0 + 20).await;
+    crate::registrations::deliver_event(&st, &ev("rdr/t2", 2)).await;
+    assert_eq!(count(st.clone(), alice.clone()).await, "2", "revoked: neither registration fires");
+    let (s, b) = post_as(&st, "/v1/schedules", &bob, sched).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "revoked: a new registration is refused: {b}");
+}
+
+/// D7 "Never evaluated outside verb policy": a `readers:` token that is stored
+/// in an OBJECT's `$policy` out of band is a non-match and is never resolved
+/// (no recursion, no widening). The positive control (`sub:carol` in the same
+/// list) proves the resolver is live for the gated verb.
+#[tokio::test]
+async fn readers_token_inside_object_policy_is_a_non_match_and_never_recursed() {
+    let demo = require_demo_adr0108!();
+    let st = auth_state();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    // ws/b is world-readable: if `readers:rdn/b` WERE evaluated for ws/a, bob would read ws/a.
+    rd_put_object(&st, "rdn/b", &alice, &["public"]).await;
+    rd_put_object(&st, "rdn/a", &alice, &["owner", "sub:carol"]).await;
+    // Overwrite ws/a's policy out of band (the HTTP path refuses `readers:`).
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("n".to_string(), "1".to_string());
+    attrs.insert(
+        "$policy".to_string(),
+        r#"{"read":["owner","sub:carol","readers:rdn/b"],"write":["owner"],"delete":["owner"]}"#.to_string(),
+    );
+    let alice_p = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
+    st.exec
+        .object_put("rdn/a", &alice_p, attrs, None)
+        .expect("out-of-band store of a readers: token in object $policy");
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdn:run",
+        "rdn:run",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["readers:rdn/a"],"write":["owner"]}),
+    )
+    .await;
+    assert_eq!(rd_invoke(&st, "rdn:run", &carol).await, StatusCode::OK, "control: carol reads rdn/a");
+    assert_eq!(
+        rd_invoke(&st, "rdn:run", &bob).await,
+        StatusCode::FORBIDDEN,
+        "a readers: token in object $policy is never evaluated, however it was stored"
+    );
+}
+
+/// D7 "chain": `readers:<path>` follows the object's governing anchor (ADR-0062)
+/// when it has no `$policy` of its own, and tracks changes to the ANCHOR live. A
+/// verb's `readers:` never consults another VERB's policy (resolution is the
+/// object-read decision only).
+#[tokio::test]
+async fn readers_resolves_through_an_inherited_anchor_policy_live() {
+    let demo = require_demo_adr0108!();
+    let st = auth_state_inherit();
+    let (alice, bob) = alice_bob();
+    let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
+    let anchor = |read: &str| {
+        format!(r#"{{"$policy":{{"inherit":true,"read":{read},"write":["owner"],"delete":["owner"]}}}}"#)
+    };
+    assert_eq!(
+        put_json_as(&st, "/v1/rdi", &alice, anchor(r#"["owner","sub:bob"]"#).as_bytes()).await,
+        StatusCode::NO_CONTENT
+    );
+    // A policy-less child: its read decision is the anchor's.
+    assert_eq!(
+        put_json_as(&st, "/v1/rdi/pages/p1", &alice, br#"{"body":"hi"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdi:run",
+        "rdi:run",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["readers:rdi/pages/p1"],"write":["owner"]}),
+    )
+    .await;
+    assert_eq!(rd_invoke(&st, "rdi:run", &bob).await, StatusCode::OK, "admitted via the anchor");
+    assert_eq!(rd_invoke(&st, "rdi:run", &carol).await, StatusCode::FORBIDDEN, "anchor does not admit carol");
+    assert_eq!(
+        put_json_as(&st, "/v1/rdi", &alice, anchor(r#"["owner"]"#).as_bytes()).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(rd_invoke(&st, "rdi:run", &bob).await, StatusCode::FORBIDDEN, "anchor revoked: live");
+
+    // The verb whose execute is `readers:<another verb's route>` resolves the
+    // OBJECT at that path only; the target verb's own execute policy (public here)
+    // is never consulted, and there is no object there to read.
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdi:pub",
+        "rdi:pub",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["public"],"write":["owner"]}),
+    )
+    .await;
+    rd_deploy_with_policy(
+        &st,
+        &demo,
+        "verb=rdi:viaverb",
+        "rdi:viaverb",
+        &alice,
+        serde_json::json!({"read":["owner"],"execute":["readers:rdi/missing"],"write":["owner"]}),
+    )
+    .await;
+    assert_eq!(rd_invoke(&st, "rdi:viaverb", &carol).await, StatusCode::FORBIDDEN, "no object => no match");
+}

@@ -176,7 +176,7 @@ pub(crate) fn enforce_object_scope(
 /// has different, already-documented semantics) would let `ws/1` also admit
 /// `ws/10` or `ws/1-private` — a real confinement leak for a credential whose
 /// entire safety property is confinement.
-fn in_scope(path: &str, prefix: &str) -> bool {
+pub(crate) fn in_scope(path: &str, prefix: &str) -> bool {
     // A minter-supplied prefix MAY already end in `/` (an explicit way to ask
     // for a segment-boundary-safe scope); normalize it away so the match
     // logic below has exactly one shape to handle instead of two.
