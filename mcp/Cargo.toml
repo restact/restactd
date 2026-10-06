@@ -70,6 +70,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # transitively, pinned here directly since this crate now reads a stream itself rather
 # than just a whole-body `.bytes()`/`.text()`.
 futures-util = "0.3"
+# `libc::O_NOFOLLOW` for the blob file opens (blobs.rs): the per-target constant, no `unsafe`.
+# Already in the workspace lock (tokio/mio/socket2), so no new crate.
+libc = "0.2"
 
 # Mirror the REST/ACT family's security-critical lint posture (the bridge carries the
 # caller's bearer token — trusted code); inherited from the workspace root (unsafe

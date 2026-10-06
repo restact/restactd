@@ -5877,6 +5877,53 @@ mod m9_blob_tests {
     }
 
     #[tokio::test]
+    async fn put_blob_refuses_json_family_types_and_empty_files_and_sends_nothing() {
+        let fs = Scratch::new();
+        std::fs::write(fs.root.join("settings.json"), b"{\"title\":\"x\"}").unwrap();
+        std::fs::write(fs.root.join("empty.bin"), b"").unwrap();
+        let host = host_with(BLOB_FEATURES).await;
+        let srv = server(&host, &fs.root);
+        let before = data_requests(&host).len();
+        for ct in [
+            "application/json",
+            "Application/JSON; charset=utf-8",
+            "text/json",
+            "TEXT/JSON",
+            "application/ld+json",
+            "application/vnd.api+JSON ; v=1",
+        ] {
+            let r = call(
+                &srv,
+                "put_blob",
+                json!({"path": "art/page", "file": "settings.json", "content_type": ct}),
+            )
+            .await;
+            assert!(refused(&r), "{ct}: {r:?}");
+            let msg = match &r {
+                Ok(r) => text(r),
+                Err(e) => e.message.to_string(),
+            };
+            assert!(msg.contains("application/octet-stream"), "{ct}: {msg}");
+        }
+        let empty = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/e", "file": "empty.bin", "content_type": "application/octet-stream"}),
+        )
+        .await;
+        assert!(refused(&empty), "{empty:?}");
+        assert_eq!(data_requests(&host).len(), before, "nothing was sent");
+        // A non-JSON type that merely mentions json is still a blob.
+        let ok = call(
+            &srv,
+            "put_blob",
+            json!({"path": "art/ok", "file": "settings.json", "content_type": "application/jsonl"}),
+        )
+        .await;
+        assert!(succeeded(&ok), "{ok:?}");
+    }
+
+    #[tokio::test]
     async fn put_blob_surfaces_the_hosts_413() {
         let fs = Scratch::new();
         std::fs::write(fs.root.join("logo.png"), PNGISH).unwrap();

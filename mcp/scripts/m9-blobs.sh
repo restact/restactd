@@ -71,6 +71,17 @@ run_roundtrip_round() {
   ETAG=$(grep -i '^etag:' "$FILE_ROOT/h.txt" | sed 's/^[^:]*: *//' | tr -d '\r')
   [ -n "$ETAG" ] && ok "the host served an ETag ($ETAG)" || bad "no ETag served"
 
+  # JSON-family types and empty files are not blob uploads: refused locally, nothing sent.
+  echo '{"title":"from-file"}' >"$FILE_ROOT/settings.json"
+  : >"$FILE_ROOT/empty.bin"
+  for ct in application/json 'Application/JSON; charset=utf-8' text/json application/ld+json; do
+    call put_blob "$(jq -nc --arg c "$ct" '{path:"art/jsonput",file:"settings.json",content_type:$c}')"
+    refused_call && ok "put_blob refuses content type '$ct'" || bad "put_blob accepted '$ct': $BODY"
+  done
+  call put_blob '{"path":"art/jsonput","file":"empty.bin","content_type":"application/octet-stream"}'
+  refused_call && ok "put_blob refuses an empty file" || bad "put_blob accepted an empty file: $BODY"
+  [ "$(status_of art/jsonput)" = "404" ] && ok "none of the refused uploads touched art/jsonput" || bad "art/jsonput exists on the host"
+
   call get_blob '{"path":"art/logo","file":"dl/copy.png"}'
   if tool_ok && cmp -s "$FILE_ROOT/logo.png" "$FILE_ROOT/dl/copy.png"; then
     ok "get_blob writes a byte-identical copy under the root"

@@ -1585,8 +1585,12 @@ component (`""`, `.`). Then the disk is consulted:
 
 - **Read.** Canonicalise the whole path; the real path must sit inside the canonical root and be a
   regular file. A symlink that stays inside the root is accepted, one that leaves is not. The file
-  is opened `O_NOFOLLOW` and its length is taken from the open handle, so a link swapped in after
-  the check is an error, not a redirect.
+  is opened `O_NOFOLLOW` (`libc::O_NOFOLLOW`, the per-target value) and its length is taken from
+  the open handle, so a final component swapped for a link after the check is an error. A
+  swapped *directory* is not: if a directory component becomes a symlink between the check and the
+  open, the source read of `put_blob` can be redirected outside the root (the window is
+  `canonicalize` to `open`), so those bytes could be uploaded. Same residual and same deferred fix
+  as the write path below.
 - **Write.** Stricter: no directory in the parent chain may be a symlink, the parent must exist
   (never created), and the target may never be a symlink (live, dangling, or pointing inside the
   root: a write never travels through a link), a directory or any non-regular file. An existing
@@ -1599,6 +1603,12 @@ component (`""`, `.`). Then the disk is consulted:
   the check and the temp-file create is not excluded by the open itself; the re-verification
   before the rename narrows it to two syscalls. Closing it needs a directory-fd walk (a dependency)
   and the root is the operator's own directory, so this is recorded rather than built.
+
+**Content types.** `put_blob` refuses, before any request, a JSON-family `content_type`
+(`application/json`, `text/json`, any `+json`; case-insensitive, parameters ignored) and an empty
+file: the host stores a body as a binary value only when it is non-empty and not JSON-family
+(`host/src/data_plane.rs`), and otherwise merges it into the object's properties (or answers a
+misleading 400). The refusal names `application/octet-stream` and `put_object`.
 
 **Bounds.** `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB) caps what `put_blob` sends (the length is
 checked on the open handle BEFORE the bytes are allocated, and `take` guards a file that grows) and

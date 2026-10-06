@@ -192,7 +192,7 @@ fn write_atomically(
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .custom_flags(libc_o_nofollow())
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(&tmp)
         .map_err(|err| io("creating the temporary file", err))?;
@@ -216,15 +216,6 @@ fn write_atomically(
         let _ = std::fs::remove_file(&tmp);
     }
     outcome
-}
-
-/// `O_NOFOLLOW` for this platform (Linux and macOS values), so no libc dependency is needed.
-fn libc_o_nofollow() -> i32 {
-    if cfg!(target_os = "linux") {
-        0o400000
-    } else {
-        0x100
-    }
 }
 
 /// Standard-alphabet, padded base64 (no dependency for 30 lines).
@@ -277,6 +268,21 @@ fn check_content_type(content_type: &str) -> Result<(), String> {
             .chars()
             .all(|c| c.is_ascii_graphic() || c == ' ')
         && content_type.contains('/');
+    // The host merges a JSON-family body into the object's properties instead of storing
+    // a blob (`is_json_media_type`: application/json, text/json, any +json), so a "blob
+    // upload" of one would silently rewrite properties. Parameters are ignored.
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ok && (essence == "application/json" || essence == "text/json" || essence.ends_with("+json"))
+    {
+        return Err(format!(
+            "'content_type' ({content_type:?}) is a JSON type: the host would merge the body              into the object's properties instead of storing a blob. Use put_object for              properties, or a non-JSON type such as application/octet-stream to store the              bytes; nothing was sent"
+        ));
+    }
     if ok {
         Ok(())
     } else {
@@ -340,6 +346,15 @@ pub(crate) async fn call(
             Err(why) => return Ok(tool_error("file refused", &why)),
         };
         let size = bytes.len();
+        if size == 0 {
+            return Ok(tool_error(
+                "file refused",
+                &format!(
+                    "{:?} is empty; the host cannot store an empty binary value; nothing was sent",
+                    args.file
+                ),
+            ));
+        }
         return match call.put_blob(&args.path, bytes, &args.content_type).await {
             Ok(Invocation::Ok { status, .. }) => {
                 let mut result = CallToolResult::success(vec![ContentBlock::text(format!(
@@ -429,7 +444,7 @@ fn read_bounded(path: &Path, max: usize) -> Result<Result<Vec<u8>, u64>, String>
     use std::io::Read;
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc_o_nofollow())
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|err| format!("cannot open the file: {err}"))?;
     let meta = file
@@ -443,7 +458,7 @@ fn read_bounded(path: &Path, max: usize) -> Result<Result<Vec<u8>, u64>, String>
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     // `take` guards a file that grows after the stat.
-    file.take(max as u64 + 1)
+    file.take((max as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| format!("reading the file: {err}"))?;
     if bytes.len() > max {

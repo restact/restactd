@@ -4033,6 +4033,7 @@ dependencies = [
  "axum",
  "futures-util",
  "http",
+ "libc",
  "reqwest 0.12.28",
  "rmcp",
  "serde",
