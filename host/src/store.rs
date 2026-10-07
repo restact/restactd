@@ -976,7 +976,24 @@ pub trait Store: Send + Sync {
     /// the record carries the snapshot and, for a client actor, the secret hash,
     /// so neither backend ever hands one to the wire (the handlers build the
     /// wire form field by field).
+    ///
+    /// An UPSERT: it would bring a just-revoked grant back, so no production
+    /// read-modify-write may use it (B1). Production creates through
+    /// [`create_grant_record`](Self::create_grant_record) and renews through
+    /// [`update_grant_if_present`](Self::update_grant_if_present); this stays for
+    /// tests that seed records directly.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn put_grant(&self, rec: &GrantRecord) -> io::Result<()>;
+    /// Insert a NEW grant and, in the same write, remove up to `prune_limit` of
+    /// the same subject's EXPIRED records (never `rec` itself): dead records
+    /// cannot pile up, and the whole-file backend still rewrites once. Returns
+    /// how many were removed.
+    fn create_grant_record(&self, rec: &GrantRecord, now: u64, prune_limit: usize) -> io::Result<usize>;
+    /// Replace an EXISTING grant, atomically: `Ok(false)` and nothing written when
+    /// the id is no longer stored (a concurrent revocation won). A read-modify-
+    /// write caller (PATCH) MUST use this, never `put_grant`, which upserts and
+    /// would bring a just-revoked grant back.
+    fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool>;
     /// Every stored grant record, live or not (liveness is the caller's check,
     /// [`GrantRecord::is_live`]), sorted by id.
     fn grants(&self) -> io::Result<Vec<GrantRecord>>;
@@ -1085,7 +1102,7 @@ pub struct GrantSnapshot {
 /// Room for later work: every member is serde-defaulted on read, so U2's stamp
 /// and grant-id-beside-history-entry state land as new defaulted members (or a
 /// sibling record keyed by grant id) with no migration of stored grants.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct GrantRecord {
     pub id: String,
     pub subject: String,
@@ -1106,6 +1123,43 @@ pub struct GrantRecord {
     /// can produce one). Any value, including `[]`, makes the grant not live.
     #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     pub prefixes: Option<serde_json::Value>,
+}
+
+/// `Debug` names the grant but never prints the snapshot (the subject's roles,
+/// groups, scopes, claims) or the secret hash: a store error or a stray `{:?}`
+/// must not carry them into a log.
+impl std::fmt::Debug for GrantRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrantRecord")
+            .field("id", &self.id)
+            .field("subject", &self.subject)
+            .field("actor", &self.actor)
+            .field("read_only", &self.read_only)
+            .field("snapshot", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("label", &self.label)
+            .field("last_used_at", &self.last_used_at)
+            .field("secret_hash", &self.secret_hash.as_ref().map(|_| "<redacted>"))
+            .field("prefixes", &self.prefixes)
+            .finish()
+    }
+}
+
+/// The ids to prune when `subject` writes a new grant: that subject's expired
+/// records (never `keep`), oldest-expired first, at most `limit`.
+pub(crate) fn expired_grant_ids<'a>(
+    records: impl Iterator<Item = &'a GrantRecord>,
+    subject: &str,
+    keep: &str,
+    now: u64,
+    limit: usize,
+) -> Vec<String> {
+    let mut dead: Vec<&GrantRecord> = records
+        .filter(|g| g.subject == subject && g.id != keep && g.expires_at <= now)
+        .collect();
+    dead.sort_by(|a, b| a.expires_at.cmp(&b.expires_at).then_with(|| a.id.cmp(&b.id)));
+    dead.into_iter().take(limit).map(|g| g.id.clone()).collect()
 }
 
 /// Deserialize a member so that its mere PRESENCE is kept: a stored
@@ -1207,6 +1261,25 @@ impl Store for MemStore {
     fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> {
         self.grants.lock_safe().insert(rec.id.clone(), rec.clone());
         Ok(())
+    }
+    fn create_grant_record(&self, rec: &GrantRecord, now: u64, prune_limit: usize) -> io::Result<usize> {
+        let mut map = self.grants.lock_safe();
+        let dead = expired_grant_ids(map.values(), &rec.subject, &rec.id, now, prune_limit);
+        for id in &dead {
+            map.remove(id);
+        }
+        map.insert(rec.id.clone(), rec.clone());
+        Ok(dead.len())
+    }
+    fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool> {
+        let mut map = self.grants.lock_safe();
+        match map.get_mut(&rec.id) {
+            Some(slot) => {
+                *slot = rec.clone();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
     fn grants(&self) -> io::Result<Vec<GrantRecord>> {
         let mut v: Vec<GrantRecord> = self.grants.lock_safe().values().cloned().collect();
@@ -1767,6 +1840,33 @@ impl Store for FsStore {
         self.write_grants(&next)?;
         *map = next;
         Ok(())
+    }
+    fn create_grant_record(&self, rec: &GrantRecord, now: u64, prune_limit: usize) -> io::Result<usize> {
+        let mut map = self.grants.lock_safe();
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let dead = expired_grant_ids(map.values(), &rec.subject, &rec.id, now, prune_limit);
+        let mut next = map.clone();
+        for id in &dead {
+            next.remove(id);
+        }
+        next.insert(rec.id.clone(), rec.clone());
+        // ONE whole-file rewrite, exactly as a plain `put_grant` costs.
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(dead.len())
+    }
+    fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool> {
+        // The check and the write happen under the same lock `delete_grant` takes.
+        let mut map = self.grants.lock_safe();
+        if !map.contains_key(&rec.id) {
+            return Ok(false);
+        }
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let mut next = map.clone();
+        next.insert(rec.id.clone(), rec.clone());
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(true)
     }
     fn grants(&self) -> io::Result<Vec<GrantRecord>> {
         let mut v: Vec<GrantRecord> = self.grants.lock_safe().values().cloned().collect();

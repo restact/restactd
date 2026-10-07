@@ -531,6 +531,69 @@ impl Store for PgStore {
         })
     }
 
+    fn create_grant_record(&self, rec: &GrantRecord, now: u64, prune_limit: usize) -> io::Result<usize> {
+        let pool = self.backend.pool();
+        let id = rec.id.clone();
+        let subject = rec.subject.clone();
+        let actor_sub = match &rec.actor {
+            GrantActor::Principal { sub } => Some(sub.clone()),
+            GrantActor::Client { .. } => None,
+        };
+        let created_at = rec.created_at as i64;
+        let record = serde_json::to_value(rec).map_err(to_io)?;
+        let now = now as i64;
+        let limit = prune_limit as i64;
+        self.backend.block(async move {
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            let removed = sqlx::query(
+                "DELETE FROM grants WHERE id IN ( \
+                   SELECT id FROM grants \
+                   WHERE subject = $1 AND id <> $2 AND (record->>'expires_at')::bigint <= $3 \
+                   ORDER BY (record->>'expires_at')::bigint, id LIMIT $4)",
+            )
+            .bind(&subject)
+            .bind(&id)
+            .bind(now)
+            .bind(limit)
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?
+            .rows_affected();
+            sqlx::query(
+                "INSERT INTO grants (id, subject, actor_sub, created_at, record) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(&id)
+            .bind(&subject)
+            .bind(&actor_sub)
+            .bind(created_at)
+            .bind(&record)
+            .execute(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
+            Ok(removed as usize)
+        })
+    }
+
+    fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool> {
+        let pool = self.backend.pool();
+        let id = rec.id.clone();
+        let record = serde_json::to_value(rec).map_err(to_io)?;
+        self.backend.block(async move {
+            // One statement: a row a concurrent DELETE removed affects zero rows,
+            // so a lost race can never recreate the grant.
+            let n = sqlx::query("UPDATE grants SET record = $2 WHERE id = $1")
+                .bind(&id)
+                .bind(&record)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?
+                .rows_affected();
+            Ok(n > 0)
+        })
+    }
+
     fn grants(&self) -> io::Result<Vec<GrantRecord>> {
         let pool = self.backend.pool();
         self.backend.block(async move {

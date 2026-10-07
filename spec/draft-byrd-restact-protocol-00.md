@@ -1483,6 +1483,8 @@ fresh exchange.
   `unauthorized`); and builds the **delegated principal**, whose subject is `grant.subject` and
   whose roles, groups, scopes and claims come from `grant.snapshot`. Beside it, never on it, the
   server carries the **delegation record** `{actor, grant, read_only}`.
+* The precedence of authentication mechanisms is unchanged: a delegated token is recognized only
+  where a bearer is the credential that authenticated the request.
 * The token's own claims (`act`, `grant`, `aud`) MUST NOT be visible to any matcher or to
   `identity.claim()`. All bounds come from the stored grant on every request, so a `PATCH` or a
   `DELETE` takes effect on the next request without a new token.
@@ -1493,12 +1495,13 @@ fresh exchange.
   `revocationLatencySeconds`.
 
 **The bounds: additional denials only.** Like a sub-token's, the bounds can turn an allow into a
-deny, never the reverse. Ordinary authorization is evaluated for the delegated principal first (the
-**ceiling**: a request the user could not make is refused exactly as the user's would be). A
-`read_only` grant additionally admits ONLY `GET` and `HEAD` of stored representations and facets,
-and `GET` invocations of functions; it refuses every other method with `403` `delegation-bound`,
-decided from the request and the grant alone, before policy or existence is consulted. Read-only
-blocks changes only: it does not block what a read or a function reaches without changing anything.
+deny, never the reverse. A request the delegated principal could not make is refused exactly as the
+subject's own would be (the **ceiling**). A `read_only` grant additionally admits ONLY `GET` and
+`HEAD` of stored representations and facets, and `GET` invocations of functions; it refuses every
+other method with `403` `delegation-bound`, decided from the request and the grant alone, before
+policy or existence is consulted, so the refusal is no existence oracle. Inside a frame, the guest
+sees the same error a policy denial gives it, with no new error case. Read-only blocks changes
+only: it does not block what a read or a function reaches without changing anything.
 
 **The bounds follow the work.** Code installed under a delegation stays bound by it, whoever
 triggers it.
@@ -1522,9 +1525,15 @@ triggers it.
   applies to stamped actions and every stamped hook, but a stamped function proceeds. When the grant
   is live, the switch proceeds and carries the stamp's actor. The stamp is cleared when a
   non-delegated credential of the grant's subject, or of the verb's owner, makes any stamping write
-  on the verb; a rollback re-applies the grant recorded with the history entry it restores, unless
-  made by a non-delegated credential of that grant's subject. While a verb is stamped, its `meta`
+  on the verb; a rollback that leaves the verb running as its owner, or a verb that is a lifecycle
+  hook, re-applies the grant recorded with the history entry it restores, unless made by a
+  non-delegated credential of that grant's subject. While a verb is stamped, its `meta`
   carries `boundVia: <actor id>` and NEVER the grant id.
+* *The actor's own registrations.* A schedule or subscription whose registrant is a stamp grant's
+  actor, created with that actor's own credential while its target is stamped, MUST record that
+  grant; its firings are skipped once the grant is not live, even after the target is re-saved, so a
+  standing registration the agent set up for itself does not come back to life because the user
+  later re-saved the verb.
 * *Hook code is the owner's to replace.* Replacing the code of a lifecycle hook, which runs under
   its owner's authority, MUST be performed by the owner ({{deployment}}). This applies to every
   caller.
@@ -1561,7 +1570,10 @@ exists. The paths `tokens/grants` (and everything beneath it) and `tokens/exchan
 are reserved on every server, whether or not it advertises delegation, as `/v1/tokens/sub` is. A
 server that switches delegation off MUST fail closed: every grant is not live, and a server that
 boots with delegation off MUST revoke every stored grant before serving a request, so that
-switching it back on revives nothing.
+switching it back on revives nothing. If that revocation cannot be committed the server MUST refuse
+to boot. On a multi-node backend the revocation is made in the shared store, and a node running
+with delegation off treats every grant as not live, even one another node created after it booted.
+A pending asynchronous operation started under delegation is not resumed.
 
 ## Client actors (OPTIONAL, feature `delegated-client-actors`) {#client-actors}
 
@@ -1594,7 +1606,7 @@ secret in an environment variable that tools the agent runs inherit.
 An actor id SHOULD NOT encode the delegating subject. On a server advertising this token, no
 ordinary credential whose subject begins with `client:` authenticates (`401`).
 
-### The provenance facet (OPTIONAL, feature `object-provenance`) {#provenance-facet}
+## The provenance facet (OPTIONAL, feature `object-provenance`) {#provenance-facet}
 
 `GET /v1/<obj>?meta=provenance` returns `{"created":{"subject","actor"?,"at"},"updated":{…}}` for
 the object. It covers every committed mutation of the object (data-plane and capability writes,

@@ -861,3 +861,175 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
         }
     }
 }
+
+// =========================================================================
+// Fix round 1 (task-1-review): B1, I1, S2, M1, M3
+// =========================================================================
+
+/// B1: a PATCH that read a grant, lost the race to a DELETE, and then writes
+/// must NOT bring the revoked grant back. The interleaving is driven at the
+/// store layer (deterministic): read, delete, conditional write. On every
+/// backend the conditional write reports "absent" and recreates nothing; and on
+/// a present grant it replaces in place.
+#[test]
+fn b1_update_if_present_never_resurrects_a_deleted_grant_on_every_backend() {
+    for b in backends() {
+        let n = b.name;
+        let r = rec(&uniq("alice"), &uniq("bob"));
+        b.store.put_grant(&r).unwrap_or_else(|e| panic!("[{n}] put: {e}"));
+
+        // The PATCH's read...
+        let mut widened = stored(&b.store, &r.id).expect("present");
+        widened.read_only = false;
+        // ...the racing DELETE (the revocation)...
+        b.store.delete_grant(&r.id).unwrap_or_else(|e| panic!("[{n}] delete: {e}"));
+        // ...and the PATCH's write.
+        let wrote = b
+            .store
+            .update_grant_if_present(&widened)
+            .unwrap_or_else(|e| panic!("[{n}] update_grant_if_present: {e}"));
+        assert!(!wrote, "[{n}] a write that lost the race to a DELETE must report absent");
+        assert!(stored(&b.store, &r.id).is_none(), "[{n}] a revoked grant must stay revoked");
+
+        // A present grant is replaced in place.
+        b.store.put_grant(&r).unwrap_or_else(|e| panic!("[{n}] re-put: {e}"));
+        assert!(b.store.update_grant_if_present(&widened).unwrap_or_else(|e| panic!("[{n}] {e}")), "[{n}]");
+        assert_eq!(stored(&b.store, &r.id).map(|g| g.read_only), Some(false), "[{n}] updated in place");
+        b.store.delete_grant(&r.id).ok();
+    }
+}
+
+/// I1: creating a grant lazily removes the subject's EXPIRED records, bounded
+/// per write, never another subject's, never a live one, never the new one.
+#[test]
+fn i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend() {
+    for b in backends() {
+        let n = b.name;
+        let (alice, other) = (uniq("alice"), uniq("carol"));
+        let now = now_unix();
+        let mut dead = Vec::new();
+        for _ in 0..5 {
+            let mut d = rec(&alice, &uniq("bob"));
+            d.created_at = now - 100;
+            d.expires_at = now - 10;
+            b.store.put_grant(&d).unwrap();
+            dead.push(d.id);
+        }
+        let live = rec(&alice, &uniq("bob"));
+        b.store.put_grant(&live).unwrap();
+        let mut others_dead = rec(&other, &uniq("bob"));
+        others_dead.created_at = now - 100;
+        others_dead.expires_at = now - 10;
+        b.store.put_grant(&others_dead).unwrap();
+
+        // Bounded: only 2 of the 5 dead go.
+        let fresh = rec(&alice, &uniq("bob"));
+        let removed = b.store.create_grant_record(&fresh, now, 2).unwrap_or_else(|e| panic!("[{n}] {e}"));
+        assert_eq!(removed, 2, "[{n}] the per-write bound is honoured");
+        let left_dead = dead.iter().filter(|id| stored(&b.store, id).is_some()).count();
+        assert_eq!(left_dead, 3, "[{n}] exactly the bound is pruned");
+        // Unbounded enough: the rest go on the next write.
+        let fresh2 = rec(&alice, &uniq("bob"));
+        let removed = b.store.create_grant_record(&fresh2, now, 50).unwrap_or_else(|e| panic!("[{n}] {e}"));
+        assert_eq!(removed, 3, "[{n}]");
+        assert!(dead.iter().all(|id| stored(&b.store, id).is_none()), "[{n}] all dead gone");
+        for keep in [&live.id, &fresh.id, &fresh2.id, &others_dead.id] {
+            assert!(stored(&b.store, keep).is_some(), "[{n}] live / new / other-subject records are kept");
+        }
+        for g in [&live.id, &fresh.id, &fresh2.id, &others_dead.id] {
+            b.store.delete_grant(g).ok();
+        }
+    }
+}
+
+/// I1 over HTTP: a POST removes the caller's expired records.
+#[tokio::test(flavor = "multi_thread")]
+async fn i1_post_removes_expired_records_over_http() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let mut d = rec(&alice, &bob);
+        d.created_at = now_unix() - 100;
+        d.expires_at = now_unix() - 10;
+        b.store.put_grant(&d).unwrap();
+        create(&st, &token(&alice), &bob, json!({})).await;
+        assert!(stored(&b.store, &d.id).is_none(), "[{n}] the expired record was removed by the write");
+    }
+}
+
+/// S2: the reserved namespace holds on the ORDINARY router after percent
+/// decoding: no object may be created at `tokens/grants`, beneath it, or at
+/// `tokens/exchange`, however the path is spelled. The refusal is the same 404
+/// the dark routes give. A neighbour (`tokens/grantsx`) is NOT reserved.
+#[tokio::test(flavor = "multi_thread")]
+async fn s2_reserved_namespace_refuses_writes_on_the_ordinary_router() {
+    for b in backends().into_iter().filter(|b| b.name != "postgres") {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let at = token(&uniq("alice"));
+        for p in [
+            "tokens/grants/a/b",
+            "tokens/grants/a",
+            "tokens/exchange/x",
+            "tokens/%67rants",
+            "tokens/grants%2Fx",
+            "tokens/%65xchange",
+            "tokens/%65xchange/x",
+        ] {
+            for method in ["PUT", "POST", "PATCH", "DELETE"] {
+                let r = send(crate::build_router(st.clone(), Vec::new()), method, &format!("/v1/{p}"), Some(&at), Some(json!({"name": "x"}))).await;
+                assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] {method} /v1/{p} must be 404: {}", r.text);
+            }
+            let r = send(crate::build_router(st.clone(), Vec::new()), "GET", &format!("/v1/{p}"), Some(&at), None).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] nothing exists at /v1/{p}: {}", r.text);
+        }
+        let ok = send(crate::build_router(st.clone(), Vec::new()), "PUT", "/v1/tokens/grantsx", Some(&at), Some(json!({"name": "x"}))).await;
+        assert_eq!(ok.status, StatusCode::NO_CONTENT, "[{n}] a neighbouring name is not reserved: {}", ok.text);
+    }
+}
+
+/// M1: the framework-generated 405 on a live route carries `no-store` too.
+#[tokio::test(flavor = "multi_thread")]
+async fn m1_framework_405_on_live_routes_is_no_store() {
+    let b = backends().into_iter().next().expect("a backend");
+    let st = state_on(b.store.clone());
+    let at = token(&uniq("alice"));
+    for uri in ["/v1/tokens/grants", "/v1/tokens/grants/abc"] {
+        let r = send(crate::grants::test_router(&st), "PUT", uri, Some(&at), Some(json!({}))).await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{uri}");
+        let cc = r.headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(cc.contains("no-store"), "{uri}: 405 must be no-store, got {cc:?}");
+    }
+}
+
+/// M3: `GrantRecord`'s `Debug` never prints the snapshot or the secret hash.
+#[test]
+fn m3_grant_record_debug_redacts_secrets() {
+    let mut r = rec("alice", "bob");
+    r.secret_hash = Some("SECRETHASHVALUE".into());
+    r.snapshot = GrantSnapshot {
+        roles: vec!["ROLEVALUE".into()],
+        groups: vec!["GROUPVALUE".into()],
+        scopes: vec!["SCOPEVALUE".into()],
+        claims: [("k".to_string(), "CLAIMVALUE".to_string())].into(),
+    };
+    let d = format!("{r:?}");
+    for banned in ["SECRETHASHVALUE", "ROLEVALUE", "GROUPVALUE", "SCOPEVALUE", "CLAIMVALUE"] {
+        assert!(!d.contains(banned), "Debug leaked {banned}: {d}");
+    }
+    assert!(d.contains("alice"), "Debug still names the grant: {d}");
+}
+
+/// B1 call-site guard: the handlers write back a read grant ONLY through
+/// `update_grant_if_present` (a `put_grant` upsert would resurrect a grant a
+/// concurrent DELETE just revoked), and creation goes through
+/// `create_grant_record`. The racing interleaving itself is pinned at the store
+/// layer above; this pins that the handler uses it.
+#[test]
+fn b1_handlers_never_upsert_a_grant() {
+    let src = include_str!("grants.rs");
+    assert!(!src.contains(".put_grant("), "grants.rs must not upsert: use update_grant_if_present / create_grant_record");
+    assert!(src.contains(".update_grant_if_present("), "PATCH must write conditionally");
+    assert!(src.contains(".create_grant_record("), "POST must create (and prune) through the store");
+}

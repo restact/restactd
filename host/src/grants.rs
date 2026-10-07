@@ -43,6 +43,9 @@ pub(crate) const GRANT_TTL_MAX_SECS: u64 = 2_592_000;
 /// check is read-then-write, so concurrent creations can overshoot it by the
 /// number in flight; it bounds growth, it is not an exact ledger.
 const MAX_LIVE_GRANTS_PER_SUBJECT: usize = 200;
+/// Expired records one grant creation may remove (I1): above the write rate
+/// limit, so a subject's dead records cannot outgrow the pruning.
+const PRUNE_PER_WRITE: usize = 50;
 /// `label` is at most 200 characters (D1).
 const LABEL_MAX_CHARS: usize = 200;
 /// A subject string longer than this is not a subject this host would mint.
@@ -77,6 +80,22 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
                 .delete(delete_grant)
                 .options(options_item),
         )
+        // The framework's own 405 / 413 / path-rejection responses are `no-store`
+        // too (D2: every response).
+        .layer(axum::middleware::map_response(|r: Response| async move {
+            ns(r)
+        }))
+}
+
+/// The reserved delegation paths (D12, spec §Delegated tokens): object paths
+/// `tokens/grants`, everything beneath it, and `tokens/exchange`. Checked on the
+/// DECODED object path, so `%67rants` and `grants%2Fx` are caught.
+pub(crate) fn is_reserved_object_path(p: &str) -> bool {
+    let p = p.trim_matches('/');
+    p == "tokens/grants"
+        || p.starts_with("tokens/grants/")
+        || p == "tokens/exchange"
+        || p.starts_with("tokens/exchange/")
 }
 
 /// The reserved paths while delegation is not advertised (D12): every method
@@ -405,7 +424,9 @@ async fn create_grant(
         if live >= MAX_LIVE_GRANTS_PER_SUBJECT {
             return Ok(false);
         }
-        st.store.put_grant(&stored)?;
+        // Insert + lazily prune this subject's expired records, one write (I1).
+        st.store
+            .create_grant_record(&stored, now, PRUNE_PER_WRITE)?;
         Ok(true)
     })
     .await;
@@ -582,7 +603,11 @@ async fn patch_grant(
             g.label = l;
         }
         g.snapshot = snapshot;
-        st.store.put_grant(&g)?;
+        // Conditional on the grant still being stored: a DELETE that landed
+        // between the read above and this write must win (B1), never be undone.
+        if !st.store.update_grant_if_present(&g)? {
+            return Ok(None);
+        }
         Ok(Some(g))
     })
     .await;
