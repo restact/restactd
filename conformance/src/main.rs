@@ -1466,6 +1466,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
     // under its owner's authority) is the OWNER's to replace or roll back, for every
     // caller, whatever `$policy` grants. Not gated on any token: it needs only the
     // `lifecycle-hooks` feature. An ordinary verb under the same grant is the control.
+    // The case drives `PUT :verb/code` (code-management) and rollback (verb-history)
+    // as well as the hook itself, so it needs all three tokens (ADR-0109 conformance row).
+    if r.features.contains("lifecycle-hooks") && r.features.contains("verb-history") && r.features.contains("code-management") {
     r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks (ADR-0109 D6 c)", Level::Optional("lifecycle-hooks"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO");
         let wc = fixture("RESTACT_FIX_WC");
@@ -1488,16 +1491,25 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
             status(&c.send("PUT", &format!("{u}/code"), &wasm_a, Some(&wc))?, 204)?;
         }
         // The hook: bob's PUT :verb/code, rollback and redeploy are all 403.
+        let hk_etag = c.send("GET", "/v1/confhk/%7Bid%7D:onChange/code", &a_only, None)?.etag.ok_or("no ETag on GET hook code")?;
         status(&c.send("PUT", "/v1/confhk/%7Bid%7D:onChange/code", &wasm_b, Some(&demo))?, 403)?;
         status(&c.send("POST", "/v1/confhk/%7Bid%7D:onChange/rollback", &rb_b, Some(body.as_bytes()))?, 403)?;
         status(&c.send("POST", "/v1/modules?verb=confhk/%7Bid%7D:onChange&kind=action&object=allow", &wasm_b, Some(&demo))?, 403)?;
-        // The hook: the owner may roll back (the refusals changed nothing) and replace.
+        // The refusals changed nothing: the hook's code validator is unchanged.
+        let hk_after = c.send("GET", "/v1/confhk/%7Bid%7D:onChange/code", &a_only, None)?.etag.ok_or("no ETag on GET hook code")?;
+        if hk_after != hk_etag {
+            return Err(format!("a refused attempt changed the hook's code ({hk_etag} -> {hk_after})"));
+        }
+        // The hook: the owner may roll back and replace.
         status(&c.send("POST", "/v1/confhk/%7Bid%7D:onChange/rollback", &json_a, Some(body.as_bytes()))?, 204)?;
         status(&c.send("PUT", "/v1/confhk/%7Bid%7D:onChange/code", &wasm_a, Some(&wc))?, 204)?;
         // Control: the same grant on a plain verb still reaches its code.
         status(&c.send("POST", "/v1/conf:hkctl/rollback", &rb_b, Some(body.as_bytes()))?, 204)?;
         status(&c.send("PUT", "/v1/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)
     });
+    } else {
+        r.skip("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks (ADR-0109 D6 c)", "needs lifecycle-hooks, verb-history and code-management");
+    }
     // D11: authorization is decided before the precondition.
     r.run("AUTHZ/COND-VERB-AUTHZ-FIRST", "§Conditional verb management (ADR-0108 D11)", vcond, |c| {
         let demo = fixture("RESTACT_FIX_DEMO");

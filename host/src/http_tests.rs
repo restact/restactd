@@ -2990,27 +2990,62 @@ impl HookCase {
     fn demo_sha(&self) -> String {
         crate::store::sha256_hex(&self.demo)
     }
+    /// The hook's current code validator (the `ETag` of `GET …/code`), as alice.
+    async fn code_etag(&self) -> String {
+        let (s, h, _) = send(
+            &self.st,
+            Request::builder()
+                .method("GET")
+                .uri(format!("{}/code", self.uri))
+                .header(header::AUTHORIZATION, format!("Bearer {}", self.alice))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        h.get(header::ETAG).expect("ETag on GET code").to_str().unwrap().to_string()
+    }
 }
 
 async fn hook_put_code_denied_to_write_grantee(st: Arc<AppState>, tag: &str) {
     let c = HookCase::new(st, tag, true).await;
+    let before = c.code_etag().await;
     assert_eq!(
         put_code_as(&c.st, &format!("{}/code", c.uri), &c.bob, &c.demo).await,
         StatusCode::FORBIDDEN,
         "a non-owner's PUT :verb/code on a lifecycle hook must be 403 even with a write grant"
     );
+    assert_eq!(c.code_etag().await, before, "a refused PUT must leave the hook's code unchanged");
+}
+
+/// The instance path (a concrete object under the hook's template) is a separate
+/// door: `replace_code` there would shadow-write a registration at the concrete key.
+async fn hook_instance_path_denied_to_write_grantee(st: Arc<AppState>, tag: &str) {
+    let c = HookCase::new(st, tag, true).await;
+    let inst = format!("/v1/hk{tag}/x1:onCreate");
+    assert_eq!(
+        put_code_as(&c.st, &format!("{inst}/code"), &c.bob, &c.demo).await,
+        StatusCode::FORBIDDEN,
+        "a non-owner's PUT :verb/code on a hook's instance path must be 403"
+    );
+    let (s, b) = rollback_as(&c.st, &format!("{inst}/rollback"), &c.bob, &c.demo_sha(), None, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a non-owner's rollback on a hook's instance path must be 403: {b}");
 }
 
 async fn hook_rollback_denied_to_write_grantee(st: Arc<AppState>, tag: &str) {
     let c = HookCase::new(st, tag, true).await;
+    let before = c.code_etag().await;
     let (s, b) = rollback_as(&c.st, &format!("{}/rollback", c.uri), &c.bob, &c.demo_sha(), None, None).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a non-owner's rollback of a hook must be 403: {b}");
+    assert_eq!(c.code_etag().await, before, "a refused rollback must leave the hook's code unchanged");
 }
 
 async fn hook_redeploy_denied_to_write_grantee(st: Arc<AppState>, tag: &str) {
     let c = HookCase::new(st, tag, true).await;
+    let before = c.code_etag().await;
     let (s, b) = upload_as(&c.st, &c.query, &c.bob, &c.demo).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a non-owner's POST redeploy of a hook must be 403: {b}");
+    assert_eq!(c.code_etag().await, before, "a refused redeploy must leave the hook's code unchanged");
 }
 
 /// The owner is unaffected, and a refused non-owner attempt changes nothing.
@@ -3049,6 +3084,10 @@ async fn plain_verb_write_grantee_unchanged(st: Arc<AppState>, tag: &str) {
 #[tokio::test]
 async fn hook_put_code_owner_only_mem() {
     hook_put_code_denied_to_write_grantee(auth_state(), "mem").await;
+}
+#[tokio::test]
+async fn hook_instance_path_owner_only_mem() {
+    hook_instance_path_denied_to_write_grantee(auth_state(), "mem").await;
 }
 #[tokio::test]
 async fn hook_rollback_owner_only_mem() {
@@ -3103,6 +3142,8 @@ macro_rules! hook_pg_case {
 }
 #[cfg(feature = "postgres")]
 hook_pg_case!(hook_put_code_owner_only_pg, hook_put_code_denied_to_write_grantee);
+#[cfg(feature = "postgres")]
+hook_pg_case!(hook_instance_path_owner_only_pg, hook_instance_path_denied_to_write_grantee);
 #[cfg(feature = "postgres")]
 hook_pg_case!(hook_rollback_owner_only_pg, hook_rollback_denied_to_write_grantee);
 #[cfg(feature = "postgres")]

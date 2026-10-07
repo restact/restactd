@@ -70,5 +70,5 @@ needs and let the clamp protect the host. Read back the *effective* limits from
 
 Replacing the code of a lifecycle hook (`onCreate`, `onChange`, `onDelete`) is owner-only for every
 caller, whatever `$policy` grants: a non-owner's `POST /v1/modules` redeploy, `PUT …:verb/code`
-or `POST …:verb/rollback` on a hook answers `403 forbidden`. A `write` grant on a hook's object
-does not let the grantee change what the hook runs as the owner. No discovery token gates this.
+or `POST …:verb/rollback` on a hook answers `403 forbidden`. A `write` grant in the hook verb's own
+`policy` does not let the grantee change what the hook runs as the owner. No discovery token gates this.
