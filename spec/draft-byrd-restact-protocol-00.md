@@ -706,7 +706,11 @@ usual, and a replacement by a deployer not authorized for `manage` MUST refuse `
 then agree, and re-declaring a verb's options never opens a window in which the verb runs under
 a default policy. Replacing the code of a verb deployed
 runs-as-owner — or setting `runs_as=owner` on a replacement — is making the owner's opt-in
-({{exec-identity}}) and MUST be performed by the owner. Registering at a route with no
+({{exec-identity}}) and MUST be performed by the owner. Likewise, replacing the code of a
+lifecycle hook ({{events}}), which runs under its owner's authority, MUST be performed by the
+owner, through every interface (`PUT …:verb/code`, rollback, and re-registration): a non-owner
+receives `403`, whatever `$policy` grants. This rule is not gated on a feature token.
+Registering at a route with no
 existing definition on that exact path pattern creates the verb; the deployer becomes its
 owner ({{authz}}). A deployer that must not replace an existing verb can make the
 registration create-only ({{verb-conditional}}).

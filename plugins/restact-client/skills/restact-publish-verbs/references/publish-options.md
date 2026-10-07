@@ -65,3 +65,10 @@ not accept deployment this way, and do not retry.
 The server clamps every request to its own ceilings, so ask for what the verb
 needs and let the clamp protect the host. Read back the *effective* limits from
 `GET /v1/<obj>:<verb>/meta` after deploying.
+
+## Lifecycle-hook code is owner-only
+
+Replacing the code of a lifecycle hook (`onCreate`, `onChange`, `onDelete`) is owner-only for every
+caller, whatever `$policy` grants: a non-owner's `POST /v1/modules` redeploy, `PUT …:verb/code`
+or `POST …:verb/rollback` on a hook answers `403 forbidden`. A `write` grant on a hook's object
+does not let the grantee change what the hook runs as the owner. No discovery token gates this.
