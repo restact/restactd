@@ -202,8 +202,18 @@ fn rec(subject: &str, actor: &str) -> GrantRecord {
         label: None,
         last_used_at: None,
         secret_hash: None,
+        exchanged_at: None,
         prefixes: None,
     }
+}
+
+/// Mark a stored grant as exchanged by its actor (ruling 32 / ADR-0109 amendment E1):
+/// the exchange route is U2's, so tests seed the field the way the stored-prefixes
+/// tests seed theirs.
+fn mark_exchanged(store: &Arc<dyn Store>, id: &str) {
+    let mut g = stored(store, id).expect("grant to mark exchanged");
+    g.exchanged_at = Some(now_unix());
+    assert!(store.update_grant_if_present(&g).expect("mark exchanged"));
 }
 
 /// For the PR 1 router tests: store the grant so the strongest form of the
@@ -749,6 +759,8 @@ async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
         // Alice delegates to bob.
         let ag = create(&st, &token(&alice), &bob, json!({})).await;
         let ag_id = ag["id"].as_str().unwrap().to_string();
+        // D7 binds an actor only once it has EXCHANGED the grant (E1, ruling 32).
+        mark_exchanged(&b.store, &ag_id);
 
         let r = expect(call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await, StatusCode::FORBIDDEN);
         assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
@@ -775,8 +787,10 @@ async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
         let mut expired = rec(&alice, &dead_actor);
         expired.created_at = now_unix() - 7200;
         expired.expires_at = now_unix() - 10;
+        expired.exchanged_at = Some(now_unix() - 3600);
         let mut prefixed = rec(&alice, &prefix_actor);
         prefixed.prefixes = Some(json!(["ws/1"]));
+        prefixed.exchanged_at = Some(now_unix());
         b.store.put_grant(&expired).expect("put");
         b.store.put_grant(&prefixed).expect("put");
         create(&st, &token(&dead_actor), &carol, json!({})).await;
@@ -924,13 +938,13 @@ fn i1_create_prunes_only_the_subjects_expired_records_bounded_on_every_backend()
 
         // Bounded: only 2 of the 5 dead go.
         let fresh = rec(&alice, &uniq("bob"));
-        let removed = b.store.create_grant_record(&fresh, now, 2).unwrap_or_else(|e| panic!("[{n}] {e}"));
+        let removed = b.store.create_grant_record(&fresh, now, 2, 200).unwrap_or_else(|e| panic!("[{n}] {e}")).expect("under the cap");
         assert_eq!(removed, 2, "[{n}] the per-write bound is honoured");
         let left_dead = dead.iter().filter(|id| stored(&b.store, id).is_some()).count();
         assert_eq!(left_dead, 3, "[{n}] exactly the bound is pruned");
         // Unbounded enough: the rest go on the next write.
         let fresh2 = rec(&alice, &uniq("bob"));
-        let removed = b.store.create_grant_record(&fresh2, now, 50).unwrap_or_else(|e| panic!("[{n}] {e}"));
+        let removed = b.store.create_grant_record(&fresh2, now, 50, 200).unwrap_or_else(|e| panic!("[{n}] {e}")).expect("under the cap");
         assert_eq!(removed, 3, "[{n}]");
         assert!(dead.iter().all(|id| stored(&b.store, id).is_none()), "[{n}] all dead gone");
         for keep in [&live.id, &fresh.id, &fresh2.id, &others_dead.id] {
@@ -1032,4 +1046,145 @@ fn b1_handlers_never_upsert_a_grant() {
     assert!(!src.contains(".put_grant("), "grants.rs must not upsert: use update_grant_if_present / create_grant_record");
     assert!(src.contains(".update_grant_if_present("), "PATCH must write conditionally");
     assert!(src.contains(".create_grant_record("), "POST must create (and prune) through the store");
+}
+
+
+// =========================================================================
+// Fix round 2: E1, ruling 32 (D7 binds an actor only once it has exchanged)
+// =========================================================================
+
+/// E1: a principal merely NAMED as the actor of a live grant is not bound: it
+/// still creates, renews and revokes its own grants. Once it has exchanged the
+/// grant it is bound (403 delegation-bound on POST and PATCH), and revocation or
+/// expiry of that grant releases it. `exchanged_at` is never on the wire.
+#[tokio::test(flavor = "multi_thread")]
+async fn e1_named_but_unexchanged_actor_is_not_bound_exchanged_is() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob, carol) = (uniq("alice"), uniq("bob"), uniq("carol"));
+        let (at, bt) = (token(&alice), token(&bob));
+        let ag = create(&st, &at, &bob, json!({})).await; // alice names bob; bob has not exchanged
+        let ag_id = ag["id"].as_str().unwrap().to_string();
+
+        // Named, not bound: POST 201 and PATCH 200 with bob's own bearer.
+        let mine = create(&st, &bt, &carol, json!({})).await;
+        let mine_id = mine["id"].as_str().unwrap().to_string();
+        let r = expect(
+            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"label": "ok"}))).await,
+            StatusCode::OK,
+        );
+        assert!(!r.text.contains("exchanged"), "[{n}] exchanged_at is never on the wire: {}", r.text);
+
+        // Bob exchanges alice's grant: now bound.
+        mark_exchanged(&b.store, &ag_id);
+        let r = expect(call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await, StatusCode::FORBIDDEN);
+        assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
+        let r = expect(
+            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"label": "no"}))).await,
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
+        let got = expect(call(&st, "GET", &format!("/v1/tokens/grants/{ag_id}"), Some(&at), None).await, StatusCode::OK);
+        assert!(!got.text.contains("exchanged"), "[{n}] the subject does not see exchanged_at either: {}", got.text);
+
+        // Alice revokes: released.
+        expect(call(&st, "DELETE", &format!("/v1/tokens/grants/{ag_id}"), Some(&at), None).await, StatusCode::NO_CONTENT);
+        create(&st, &bt, &carol, json!({})).await;
+
+        // An exchanged but EXPIRED grant does not bind either.
+        let dead_actor = uniq("exp");
+        let mut expired = rec(&alice, &dead_actor);
+        expired.created_at = now_unix() - 7200;
+        expired.expires_at = now_unix() - 10;
+        expired.exchanged_at = Some(now_unix() - 3600);
+        b.store.put_grant(&expired).expect("put");
+        create(&st, &token(&dead_actor), &carol, json!({})).await;
+    }
+}
+
+/// E1 shared predicate: only a LIVE, EXCHANGED grant binds its actor. Task 2's
+/// sub-token refusal calls the same function.
+#[test]
+fn e1_the_shared_predicate_needs_live_and_exchanged() {
+    for b in backends() {
+        let n = b.name;
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let now = now_unix();
+        let named = rec(&alice, &bob);
+        b.store.put_grant(&named).unwrap();
+        assert!(!crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] named only");
+        // Each layer is pinned on its own: the record predicate and the store lookup.
+        assert!(!named.binds_its_actor(now), "[{n}] record predicate: live but unexchanged");
+        assert!(
+            b.store.exchanged_grants_for_actor(&bob).unwrap().is_empty(),
+            "[{n}] the lookup returns only exchanged grants"
+        );
+        assert_eq!(b.store.grants_for_actor(&bob).unwrap().len(), 1, "[{n}] named is still stored");
+        let mut x = named.clone();
+        x.exchanged_at = Some(now);
+        assert!(b.store.update_grant_if_present(&x).unwrap());
+        assert!(crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] live and exchanged");
+        assert!(!crate::grants::is_bound_actor(b.store.as_ref(), &bob, x.expires_at + 1).unwrap(), "[{n}] expired releases");
+        b.store.delete_grant(&named.id).unwrap();
+        assert!(!crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] revoked releases");
+    }
+}
+
+/// E1: `exchanged_at` is set once and never cleared: a conditional write whose
+/// record lacks it (a PATCH that read the grant before the exchange) keeps the
+/// stored value, on every backend.
+#[test]
+fn e1_update_never_clears_exchanged_at() {
+    for b in backends() {
+        let n = b.name;
+        let r = rec(&uniq("alice"), &uniq("bob"));
+        b.store.put_grant(&r).unwrap();
+        let stale = stored(&b.store, &r.id).unwrap(); // read before the exchange
+        mark_exchanged(&b.store, &r.id);
+        let mut patched = stale.clone();
+        patched.label = Some("late".into());
+        assert!(b.store.update_grant_if_present(&patched).unwrap(), "[{n}]");
+        let now_stored = stored(&b.store, &r.id).unwrap();
+        assert!(now_stored.exchanged_at.is_some(), "[{n}] a stale PATCH must not clear exchanged_at");
+        assert_eq!(now_stored.label.as_deref(), Some("late"), "[{n}] the rest of the update applies");
+        // The actor lookup (the PG column behind the narrowed index) must agree.
+        let actor = match &r.actor {
+            GrantActor::Principal { sub } => sub.clone(),
+            GrantActor::Client { .. } => unreachable!("rec() names a principal actor"),
+        };
+        assert_eq!(
+            b.store.exchanged_grants_for_actor(&actor).unwrap().len(),
+            1,
+            "[{n}] the lookup still sees the exchange after a stale update"
+        );
+        b.store.delete_grant(&r.id).ok();
+    }
+}
+
+/// M4: the per-subject live cap is enforced inside the store's creating write
+/// (atomically), on every backend; a refused write stores nothing.
+#[test]
+fn m4_cap_is_enforced_atomically_in_the_store_on_every_backend() {
+    for b in backends() {
+        let n = b.name;
+        let alice = uniq("alice");
+        let now = now_unix();
+        let ids: Vec<String> = (0..3)
+            .map(|_| {
+                let g = rec(&alice, &uniq("bob"));
+                let ok = b.store.create_grant_record(&g, now, 10, 3).unwrap_or_else(|e| panic!("[{n}] {e}"));
+                assert!(ok.is_some(), "[{n}] under the cap");
+                g.id
+            })
+            .collect();
+        let over = rec(&alice, &uniq("bob"));
+        assert!(b.store.create_grant_record(&over, now, 10, 3).unwrap().is_none(), "[{n}] at the cap: refused");
+        assert!(stored(&b.store, &over.id).is_none(), "[{n}] a refused creation stores nothing");
+        // Another subject is unaffected, and revoking one frees a slot.
+        let other = rec(&uniq("carol"), &uniq("bob"));
+        assert!(b.store.create_grant_record(&other, now, 10, 3).unwrap().is_some(), "[{n}]");
+        b.store.delete_grant(&ids[0]).unwrap();
+        assert!(b.store.create_grant_record(&over, now, 10, 3).unwrap().is_some(), "[{n}] a freed slot admits");
+    }
 }

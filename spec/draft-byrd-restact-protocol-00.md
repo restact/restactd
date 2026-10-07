@@ -1328,7 +1328,7 @@ ever turn an `allow` into a `deny`, never the reverse:
    FURTHER sub-token from a sub-token MUST likewise be refused `403` (a non-read action against
    `POST /v1/tokens/sub` itself), foreclosing scope-laundering and unbounded delegation depth. A sub-token MUST likewise be refused
    `403` `delegation-bound` on the grants API and the exchange ({{delegated-tokens}}), and a principal
-   that is the actor of a live grant MUST NOT mint one.
+   that is the actor of a live grant it has exchanged MUST NOT mint one.
 3. A read within `prefix` is authorized exactly as the minting principal's own read would be
    (subject to the narrowing in "Recognizing a sub-token" above) — no NEW grant is created.
 
@@ -1411,7 +1411,7 @@ snake_case, as `POST /v1/tokens/sub` does.
 
 * An anonymous caller MUST get `401`.
 * A sub-token or delegated caller MUST get `403` `delegation-bound`.
-* `POST` and `PATCH` by a principal that is the actor of ANY live grant MUST get `403`
+* `POST` and `PATCH` by a principal that is the actor of ANY live grant it has exchanged MUST get `403`
   `delegation-bound`, even with its own ordinary bearer. Its `GET` and `DELETE` are unaffected:
   revoking is always allowed. This refusal precedes any ownership answer.
 * Excess requests, or a per-subject cap on live grants, give `429` `quota`.
@@ -1541,7 +1541,7 @@ triggers it.
 **Never-delegable acts, and refused surfaces.** A delegated principal MUST be refused `403`
 `delegation-bound` for every method of the grants API, the exchange (whether as the caller or as
 the `actor_token`), client-actor redemption, and sub-token minting. A **principal that is the actor
-of any live grant** MUST likewise be refused when it creates or renews a grant or mints a sub-token,
+of any live grant it has exchanged** MUST likewise be refused when it creates or renews a grant or mints a sub-token,
 EVEN WITH ITS OWN ORDINARY BEARER; its reading, listing and revoking of its own grants stay
 allowed. A server MUST also refuse a delegated principal, `403` `delegation-bound`, on the surfaces
 whose bounds cannot be shown to hold: SSE subscriptions, a remote MCP facet, embedder custom
@@ -2091,7 +2091,7 @@ e.g. `:summarize`). The defined `restact_code` values and their HTTP status code
 | `invalid-component` | 400 | the uploaded bytes are not a valid Wasm component |
 | `invalid-source` | 422 | source rejected by the runtime (parse/validation) |
 | `invalid-input` | 400/422 | malformed or rejected input |
-| `delegation-bound` | 403 | the credential is bound by delegation ({{delegated-tokens}}): a sub-token, a delegated token, or the actor of a live grant, on an act it may never perform; or a delegated request outside its grant's bounds |
+| `delegation-bound` | 403 | the credential is bound by delegation ({{delegated-tokens}}): a sub-token, a delegated token, or the actor of a live grant it has exchanged, on an act it may never perform; or a delegated request outside its grant's bounds |
 
 Additional values MAY be registered ({{iana}}). For multi-field validation failures, a response MAY
 include an `errors` array whose entries carry a `source` object with `pointer` and/or `parameter`

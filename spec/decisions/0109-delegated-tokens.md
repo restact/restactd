@@ -93,6 +93,7 @@ A **grant** is a durable, server-held record. With it, one principal (the **subj
 | `created_at`, `expires_at` | `expires_at` ≤ `created_at` + the advertised `grantTtl.maxSeconds` (D12) |
 | `label` | optional display text, at most 200 characters |
 | `last_used_at` | the time of the last successful exchange (SHOULD) |
+| `exchanged_at` | the time of the grant's first successful exchange. Server-held: set once, never changed or cleared (a `PATCH` keeps it), never on the wire. D7 binds an actor only once this is set (amendment of 2026-10-07, E1). |
 | `secret_hash` | client actors only (D8): the hash of the current grant secret. Never returned on the wire. |
 
 - **Only the subject's own ordinary credential manages a grant.** It must be non-anonymous, and
@@ -131,7 +132,7 @@ All routes live under the `/v1/tokens/` namespace, which `POST /v1/tokens/sub` a
 The following rules apply to every route above:
 - An anonymous caller gets `401`.
 - A sub-token or delegated caller gets `403` `delegation-bound` (D7).
-- `POST` and `PATCH` by a principal that is the actor of any live grant get `403`
+- `POST` and `PATCH` by a principal that is the actor of any live grant it has exchanged get `403`
   `delegation-bound` (D7). Its `GET` and `DELETE` are unaffected: revoking is always allowed.
 - Excess requests, or a per-subject cap on live grants, give `429` `quota`.
 - A `prefixes` member gives `400` `invalid-input` (D1).
@@ -198,6 +199,11 @@ party that learns a grant id cannot exhaust its actor's refreshes.
 - `grant_secret` is present for a client actor only. It is the client's new secret, and it
   supersedes the one just presented (D8).
 
+A successful exchange records `exchanged_at`, if it is unset, before it returns the token. The write
+is conditional on the grant still being stored and live, so it never revives a revoked grant. On a
+multi-node backend it is committed to the shared store. If it cannot be committed, the exchange
+fails `500` and issues no token (amendment of 2026-10-07, E1).
+
 **Errors** are Problem Details, as for every other route in this protocol, with one added member
 `error` that carries the RFC 6749 §5.2 code (`invalid_request`, `invalid_grant`). OAuth client
 libraries can then branch on it. Status codes follow this protocol's error table, not RFC 6749's:
@@ -234,8 +240,8 @@ A refresh is a fresh exchange.
 
 **Per request.**
 1. Verify the signature and `exp`.
-2. Load the grant and check that it is live, that `grant.subject == sub`, and that
-   `grant.actor == act.sub`. Otherwise the request gets `401` `unauthorized`.
+2. Load the grant and check that it is live and has a recorded exchange, that
+   `grant.subject == sub`, and that `grant.actor == act.sub`. Otherwise the request gets `401` `unauthorized`.
 3. Build the **delegated principal**. Its subject is `grant.subject`, and its roles, groups,
    scopes and claims come from `grant.snapshot`.
 4. Beside it, never on it, carry the **delegation record** `{actor, grant, read_only}`. At the
@@ -413,8 +419,8 @@ for:
 Draft §Path-scoped sub-tokens' rule 2 gains the converse: a sub-token is refused `403` on the
 grants API and the exchange.
 
-**The actor of a live grant may not mint, with any credential.** A principal that is the actor of
-any live grant is refused `403` `delegation-bound` when it creates or renews a grant (`POST` or
+**The actor of a live grant it has exchanged may not mint, with any credential.** A principal that is the actor of
+any live grant it has exchanged is refused `403` `delegation-bound` when it creates or renews a grant (`POST` or
 `PATCH` on the grants API) or mints a sub-token, **even with its own ordinary bearer**. Without
 this, delegated permission passes on in two steps:
 1. under the grant, the agent shares the user's object to its own principal, or transfers it;
@@ -424,10 +430,10 @@ The consumer's agent principals need neither. Reading, listing and revoking its 
 allowed. The rule binds any principal named as an actor, so a person acting for another person
 also cannot create grants or mint sub-tokens of their own while that grant lives.
 
-**The claim, stated exactly.** Neither a delegated request nor the actor of a live grant can mint
+**The claim, stated exactly.** Neither a delegated request nor the actor of a live grant it has exchanged can mint
 or extend a credential. What can survive is **access**:
 - a share the agent made to its own principal stays usable by that principal with its own bearer;
-- once that principal is no live grant's actor, it may again mint over that access.
+- once that principal is no live exchanged grant's actor, it may again mint over that access.
 
 Each such credential is bounded by the share and ends when the share is removed, apart from an
 ownership transfer, which the user cannot undo herself (honest limits 1 and 18).
@@ -1222,7 +1228,8 @@ advertised `revocationLatencySeconds` first.
 | `AUTHZ/DELEG-EXCHANGE-MISMATCH` | an `Authorization` header gets `400`. The stranger's bearer for bob's grant, an unknown id, a revoked grant and an expired grant all get `401` with identical bodies. A forged `actor_token` gets `401`, never `403`. | same |
 | `AUTHZ/DELEG-TTL-CLAMP` | `expires_in` ≤ the advertised max, and ≤ the grant's remaining life | same |
 | `AUTHZ/DELEG-NO-REDELEGATION` | a delegated token as `actor_token`, on the grants API, on `POST /v1/tokens/sub` or on redeem gets `403` `delegation-bound` | same |
-| `AUTHZ/DELEG-ACTOR-NO-MINT` | while alice's grant to bob is live, bob's **own** bearer gets `403` `delegation-bound` on `POST /v1/tokens/grants`, on `PATCH` of a grant bob made earlier, and on `POST /v1/tokens/sub`; its `GET` and `DELETE` of its own grants succeed; the stranger mints normally | same, plus `path-scoped-tokens` for the sub-token leg |
+| `AUTHZ/DELEG-ACTOR-NO-MINT` | bob has exchanged alice's grant; while it is live, bob's **own** bearer gets `403` `delegation-bound` on `POST /v1/tokens/grants`, on `PATCH` of a grant bob made earlier, and on `POST /v1/tokens/sub`; its `GET` and `DELETE` of its own grants succeed; the stranger mints normally | same, plus `path-scoped-tokens` for the sub-token leg |
+| `AUTHZ/DELEG-ACTOR-NAMED-NOT-BOUND` | while alice's grant naming bob is live and unexchanged, bob's own bearer creates a grant (`201`), renews it (`200`) and mints a sub-token (`200`); after bob exchanges alice's grant all three get `403` `delegation-bound`; after alice revokes, all three succeed again | same, plus `path-scoped-tokens` for the sub-token leg |
 | `AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN` | a sub-token on the grants API or the exchange gets `403` | same, plus `path-scoped-tokens` |
 | `AUTHZ/DELEG-REVOKE` / `-EXPIRE` | an unexpired token is `401` on its next request after `DELETE`, or after grant expiry | `delegated-tokens` |
 | `AUTHZ/DELEG-CEILING` | an object only bob may read is `403` through alice's grant to bob (the actor adds nothing); alice's own object is `200`; through a grant whose subject is the groups principal, an object gated on its group is `200`; through alice's grant to the groups principal, the same object is `403` (the actor's groups never join the snapshot) | same |
@@ -1316,3 +1323,75 @@ coordinator adopted the owner-only rule for hook code (D6 c), which the owner ap
 
 The consumer records this standard change in its `docs/spec-changes.md` (proposed until approved),
 and the host change in its `docs/host-changes.md` at the pin bump.
+
+## Amendment (2026-10-07) — D7 binds an actor only once it has exchanged the grant (E1)
+
+**The defect.** D1 accepted any subject as `actor`, and D2 and D7 refused grant creation, renewal
+and sub-token minting to the actor of any live grant. Any authenticated principal could therefore
+name another as the actor of a grant and keep it alive by renewal. The principal it named lost
+those acts with no notice and no remedy, since only a grant's subject can revoke it. The review of
+the first implementing PR found this (E1). The consumer's owner ruled this amendment on
+2026-10-07 (stackumi program ruling 32).
+
+**The rule.** A principal is bound by D7's actor rule only while it is the actor of a live grant
+**that it has exchanged**. Being named binds no one.
+- **D1** gains a server-held field, `exchanged_at`: the time of the grant's first successful
+  exchange. It is set once and never changed or cleared (a `PATCH` keeps it), and it is never on
+  the wire. `last_used_at` stays a SHOULD for display. No rule reads it.
+- **D3.** A successful exchange records `exchanged_at`, if it is unset, before it returns the
+  token. The write is conditional on the grant still being stored and live, so it never revives a
+  revoked grant. On a multi-node backend it is committed to the shared store. If it cannot be
+  committed, the exchange fails `500` and issues no token.
+- **D4, per request, step 2.** A grant with no recorded exchange is not live for authentication
+  (`401`). No delegated request is served under a grant whose exchange the store does not show,
+  for example after a restore (limit 6).
+- **D2 and D7.** "The actor of a live grant" reads "the actor of a live grant it has exchanged",
+  for grant `POST` and `PATCH` and for `POST /v1/tokens/sub`. The grants API and the sub-token
+  mint apply one predicate. A cached copy of a grant that shows no exchange is never trusted: both
+  D7's check and D4's refusal re-read it.
+
+**Why the exchange is the line.** D7 stops a two-step chain. Under the grant, the actor shares or
+gives the user's object to its own principal. Then, with its own bearer, it mints over that
+access. The first step needs a delegated token for that grant. Only the exchange issues one, and
+only against the actor's own proof (D3 step 5). A principal that has never exchanged a grant has
+done nothing under it, so binding that principal protects nothing. And since only the actor can
+exchange, the exchange is its consent: no one else can bind a principal.
+
+**Alternatives rejected.**
+- *A separate acceptance step.* It binds at the same point as the exchange and adds a route, a
+  pending state and actor-side discovery. For an agent actor, acceptance would be automatic.
+- *Letting the actor decline or relinquish any grant naming it.* If relinquishing lifted D7, the
+  actor could exchange, share the user's object to itself, relinquish and mint at once: the chain
+  D7 exists to stop, at a time of the actor's choosing. If it did not lift D7, it would not cure
+  the lockout. Actor-side relinquishing stays not decided. Whenever it is decided, it MUST NOT lift
+  D7 for a grant its actor has exchanged.
+- *Restricting who may be named* (one's own agents, or an operator list). The standard has no
+  notion of whose agent a principal is (limit 3). The consumer's sidecar principal is shared by a
+  workspace's members. A list that admits humans keeps the lockout for them, and one that excludes
+  them removes a supported use.
+
+**Conformance and tests.**
+- `AUTHZ/DELEG-ACTOR-NO-MINT` has bob exchange alice's grant before it asserts the refusals.
+- New `AUTHZ/DELEG-ACTOR-NAMED-NOT-BOUND`:
+  - while alice's grant naming bob is live and unexchanged, bob's own bearer creates a grant
+    (`201`), renews it (`200`) and mints a sub-token (`200`);
+  - after bob exchanges alice's grant, all three get `403` `delegation-bound`;
+  - after alice revokes, all three succeed again.
+- Unit: the field is set once, kept by `PATCH`, and not set by a failed exchange.
+- Mutation:
+  - a check that ignores `exchanged_at`, or reads `last_used_at` instead, fails the new case;
+  - an exchange that skips the record fails `-NO-MINT`;
+  - removing D4's refusal fails a restore test.
+
+**Honest limit 20. D7 binds an actor from its first exchange, not from being named.**
+- *Credentials minted before then survive.* Until a principal first exchanges a grant, its own
+  bearer may mint sub-tokens (up to 900 s) and grants (up to 30 days). They keep working
+  afterwards, and each reaches what that principal can reach when it is used, including shares the
+  actor later gives itself under the grant.
+  - This was already true of credentials minted before the principal was named. The line has moved
+    from naming, which the subject controls, to the first exchange, which the actor controls.
+  - The actor gains no capability, since it could always mint before being named.
+  - The bound is unchanged: shares the user can see and remove (limit 18).
+- *Exchanging is accepting.* An actor that exchanges a grant id it did not expect is bound until
+  that grant ends, and its subject can renew it without limit. D3's `subject` check comes after the
+  exchange, so an actor exchanges only grant ids that the user it serves gave it.

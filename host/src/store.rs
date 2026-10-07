@@ -988,7 +988,16 @@ pub trait Store: Send + Sync {
     /// the same subject's EXPIRED records (never `rec` itself): dead records
     /// cannot pile up, and the whole-file backend still rewrites once. Returns
     /// how many were removed.
-    fn create_grant_record(&self, rec: &GrantRecord, now: u64, prune_limit: usize) -> io::Result<usize>;
+    ///
+    /// The per-subject live cap is enforced in the same atomic write: `Ok(None)`
+    /// and nothing stored when the subject already holds `cap` live grants.
+    fn create_grant_record(
+        &self,
+        rec: &GrantRecord,
+        now: u64,
+        prune_limit: usize,
+        cap: usize,
+    ) -> io::Result<Option<usize>>;
     /// Replace an EXISTING grant, atomically: `Ok(false)` and nothing written when
     /// the id is no longer stored (a concurrent revocation won). A read-modify-
     /// write caller (PATCH) MUST use this, never `put_grant`, which upserts and
@@ -1003,6 +1012,16 @@ pub trait Store: Send + Sync {
     /// [`grants`](Self::grants); `PgStore` overrides it with an indexed query.
     fn grants_of_subject(&self, subject: &str) -> io::Result<Vec<GrantRecord>> {
         Ok(self.grants()?.into_iter().filter(|g| g.subject == subject).collect())
+    }
+    /// The grant records that name `actor_sub` AND that the actor has exchanged
+    /// (D7's lookup, E1). The default filters; `PgStore` overrides it with a query
+    /// the narrowed `grants_actor` index answers.
+    fn exchanged_grants_for_actor(&self, actor_sub: &str) -> io::Result<Vec<GrantRecord>> {
+        Ok(self
+            .grants_for_actor(actor_sub)?
+            .into_iter()
+            .filter(|g| g.exchanged_at.is_some())
+            .collect())
     }
     /// The grant records that name `actor_sub` as their principal actor, live or
     /// not (D2's "actor of any live grant" rule). The default filters
@@ -1118,6 +1137,13 @@ pub struct GrantRecord {
     /// Client actors only (D8). Never on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_hash: Option<String>,
+    /// The time of the grant's first successful EXCHANGE by its actor (ADR-0109
+    /// amendment E1, stackumi ruling 32). Set once, never cleared (an update
+    /// keeps a stored value), never on the wire. D7 binds an actor only while it
+    /// has exchanged a live grant, so being named binds no one. U1 has no
+    /// exchange route: nothing sets it but tests; U2's exchange writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchanged_at: Option<u64>,
     /// RESERVED (D1, ruling 13). A stored grant carrying this member is NOT
     /// LIVE while `delegated-prefixes` is unadvertised (a downgrade or restore
     /// can produce one). Any value, including `[]`, makes the grant not live.
@@ -1141,6 +1167,7 @@ impl std::fmt::Debug for GrantRecord {
             .field("label", &self.label)
             .field("last_used_at", &self.last_used_at)
             .field("secret_hash", &self.secret_hash.as_ref().map(|_| "<redacted>"))
+            .field("exchanged_at", &self.exchanged_at)
             .field("prefixes", &self.prefixes)
             .finish()
     }
@@ -1181,6 +1208,13 @@ impl GrantRecord {
     /// so a record that is stored and passes this check is live.
     pub fn is_live(&self, now: u64) -> bool {
         self.prefixes.is_none() && self.expires_at > now
+    }
+
+    /// Does this grant bind its actor under D7? Only a LIVE grant the actor has
+    /// EXCHANGED does (E1, ruling 32): being named binds no one. The single
+    /// definition; [`crate::grants::is_bound_actor`] and every D7 refusal use it.
+    pub fn binds_its_actor(&self, now: u64) -> bool {
+        self.is_live(now) && self.exchanged_at.is_some()
     }
 }
 
@@ -1262,20 +1296,32 @@ impl Store for MemStore {
         self.grants.lock_safe().insert(rec.id.clone(), rec.clone());
         Ok(())
     }
-    fn create_grant_record(&self, rec: &GrantRecord, now: u64, prune_limit: usize) -> io::Result<usize> {
+    fn create_grant_record(
+        &self,
+        rec: &GrantRecord,
+        now: u64,
+        prune_limit: usize,
+        cap: usize,
+    ) -> io::Result<Option<usize>> {
         let mut map = self.grants.lock_safe();
+        let live = map.values().filter(|g| g.subject == rec.subject && g.is_live(now)).count();
+        if live >= cap {
+            return Ok(None);
+        }
         let dead = expired_grant_ids(map.values(), &rec.subject, &rec.id, now, prune_limit);
         for id in &dead {
             map.remove(id);
         }
         map.insert(rec.id.clone(), rec.clone());
-        Ok(dead.len())
+        Ok(Some(dead.len()))
     }
     fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool> {
         let mut map = self.grants.lock_safe();
         match map.get_mut(&rec.id) {
             Some(slot) => {
+                let kept = slot.exchanged_at.or(rec.exchanged_at);
                 *slot = rec.clone();
+                slot.exchanged_at = kept;
                 Ok(true)
             }
             None => Ok(false),
@@ -1841,8 +1887,18 @@ impl Store for FsStore {
         *map = next;
         Ok(())
     }
-    fn create_grant_record(&self, rec: &GrantRecord, now: u64, prune_limit: usize) -> io::Result<usize> {
+    fn create_grant_record(
+        &self,
+        rec: &GrantRecord,
+        now: u64,
+        prune_limit: usize,
+        cap: usize,
+    ) -> io::Result<Option<usize>> {
         let mut map = self.grants.lock_safe();
+        let live = map.values().filter(|g| g.subject == rec.subject && g.is_live(now)).count();
+        if live >= cap {
+            return Ok(None);
+        }
         read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
         let dead = expired_grant_ids(map.values(), &rec.subject, &rec.id, now, prune_limit);
         let mut next = map.clone();
@@ -1853,7 +1909,7 @@ impl Store for FsStore {
         // ONE whole-file rewrite, exactly as a plain `put_grant` costs.
         self.write_grants(&next)?;
         *map = next;
-        Ok(dead.len())
+        Ok(Some(dead.len()))
     }
     fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool> {
         // The check and the write happen under the same lock `delete_grant` takes.
@@ -1863,7 +1919,9 @@ impl Store for FsStore {
         }
         read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
         let mut next = map.clone();
-        next.insert(rec.id.clone(), rec.clone());
+        let mut kept = rec.clone();
+        kept.exchanged_at = map.get(&rec.id).and_then(|g| g.exchanged_at).or(rec.exchanged_at);
+        next.insert(rec.id.clone(), kept);
         self.write_grants(&next)?;
         *map = next;
         Ok(true)
@@ -2391,6 +2449,7 @@ mod tests {
             label: None,
             last_used_at: None,
             secret_hash: None,
+            exchanged_at: None,
             prefixes: None,
         }
     }

@@ -87,6 +87,20 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
         }))
 }
 
+/// Is `subject` bound by D7: the actor of a LIVE grant it has EXCHANGED (E1,
+/// ruling 32)? Being named binds no one. The one predicate the grants `POST` /
+/// `PATCH` refusal uses, and the one Task 2's sub-token refusal must call.
+pub(crate) fn is_bound_actor(
+    store: &dyn crate::store::Store,
+    subject: &str,
+    now: u64,
+) -> std::io::Result<bool> {
+    Ok(store
+        .exchanged_grants_for_actor(subject)?
+        .iter()
+        .any(|g| g.binds_its_actor(now)))
+}
+
 /// The reserved delegation paths (D12, spec §Delegated tokens): object paths
 /// `tokens/grants`, everything beneath it, and `tokens/exchange`. Checked on the
 /// DECODED object path, so `%67rants` and `grants%2Fx` are caught.
@@ -230,18 +244,11 @@ async fn gate(
     if mutating {
         let st = state.clone();
         let who = subject.clone();
-        let actor_of_live = blocking(move || {
-            let now = now_unix();
-            Ok(st
-                .store
-                .grants_for_actor(&who)?
-                .iter()
-                .any(|g| g.is_live(now)))
-        })
-        .await?;
+        let actor_of_live =
+            blocking(move || is_bound_actor(st.store.as_ref(), &who, now_unix())).await?;
         if actor_of_live {
             return Err(delegation_bound(
-                "a principal that is the actor of a live grant may not create or renew grants",
+                "a principal that is the actor of a live grant it has exchanged may not create or renew grants",
             ));
         }
     }
@@ -410,24 +417,17 @@ async fn create_grant(
         label: common.label.flatten(),
         last_used_at: None,
         secret_hash: None,
+        exchanged_at: None,
         prefixes: None,
     };
     let st = state.clone();
     let stored = rec.clone();
     let made = blocking(move || {
-        let live = st
+        // Cap check + prune + insert in ONE atomic store write (M4, I1).
+        Ok(st
             .store
-            .grants_of_subject(&stored.subject)?
-            .iter()
-            .filter(|g| g.is_live(now))
-            .count();
-        if live >= MAX_LIVE_GRANTS_PER_SUBJECT {
-            return Ok(false);
-        }
-        // Insert + lazily prune this subject's expired records, one write (I1).
-        st.store
-            .create_grant_record(&stored, now, PRUNE_PER_WRITE)?;
-        Ok(true)
+            .create_grant_record(&stored, now, PRUNE_PER_WRITE, MAX_LIVE_GRANTS_PER_SUBJECT)?
+            .is_some())
     })
     .await;
     match made {

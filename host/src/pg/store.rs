@@ -510,20 +510,23 @@ impl Store for PgStore {
             GrantActor::Client { .. } => None,
         };
         let created_at = rec.created_at as i64;
+        let exchanged_at = rec.exchanged_at.map(|v| v as i64);
         let record = serde_json::to_value(rec).map_err(to_io)?;
         self.backend.block(async move {
             sqlx::query(
-                "INSERT INTO grants (id, subject, actor_sub, created_at, record) \
-                 VALUES ($1, $2, $3, $4, $5) \
+                "INSERT INTO grants (id, subject, actor_sub, created_at, exchanged_at, record) \
+                 VALUES ($1, $2, $3, $4, $6, $5) \
                  ON CONFLICT (id) DO UPDATE SET \
                    subject = EXCLUDED.subject, actor_sub = EXCLUDED.actor_sub, \
-                   created_at = EXCLUDED.created_at, record = EXCLUDED.record",
+                   created_at = EXCLUDED.created_at, exchanged_at = EXCLUDED.exchanged_at, \
+                   record = EXCLUDED.record",
             )
             .bind(&id)
             .bind(&subject)
             .bind(&actor_sub)
             .bind(created_at)
             .bind(&record)
+            .bind(exchanged_at)
             .execute(&pool)
             .await
             .map_err(to_io)?;
@@ -531,7 +534,13 @@ impl Store for PgStore {
         })
     }
 
-    fn create_grant_record(&self, rec: &GrantRecord, now: u64, prune_limit: usize) -> io::Result<usize> {
+    fn create_grant_record(
+        &self,
+        rec: &GrantRecord,
+        now: u64,
+        prune_limit: usize,
+        cap: usize,
+    ) -> io::Result<Option<usize>> {
         let pool = self.backend.pool();
         let id = rec.id.clone();
         let subject = rec.subject.clone();
@@ -540,11 +549,33 @@ impl Store for PgStore {
             GrantActor::Client { .. } => None,
         };
         let created_at = rec.created_at as i64;
+        let exchanged_at = rec.exchanged_at.map(|v| v as i64);
         let record = serde_json::to_value(rec).map_err(to_io)?;
         let now = now as i64;
         let limit = prune_limit as i64;
+        let cap = cap as i64;
         self.backend.block(async move {
             let mut tx = pool.begin().await.map_err(to_io)?;
+            // Serialize one subject's creations across nodes, so the cap check and
+            // the insert are atomic (M4).
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+                .bind(&subject)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            let live: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM grants \
+                 WHERE subject = $1 AND (record->>'expires_at')::bigint > $2 \
+                   AND NOT (record ? 'prefixes')",
+            )
+            .bind(&subject)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            if live >= cap {
+                return Ok(None);
+            }
             let removed = sqlx::query(
                 "DELETE FROM grants WHERE id IN ( \
                    SELECT id FROM grants \
@@ -560,32 +591,47 @@ impl Store for PgStore {
             .map_err(to_io)?
             .rows_affected();
             sqlx::query(
-                "INSERT INTO grants (id, subject, actor_sub, created_at, record) \
-                 VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO grants (id, subject, actor_sub, created_at, exchanged_at, record) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(&id)
             .bind(&subject)
             .bind(&actor_sub)
             .bind(created_at)
+            .bind(exchanged_at)
             .bind(&record)
             .execute(&mut *tx)
             .await
             .map_err(to_io)?;
             tx.commit().await.map_err(to_io)?;
-            Ok(removed as usize)
+            Ok(Some(removed as usize))
         })
     }
 
     fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool> {
         let pool = self.backend.pool();
         let id = rec.id.clone();
+        let exchanged_at = rec.exchanged_at.map(|v| v as i64);
         let record = serde_json::to_value(rec).map_err(to_io)?;
         self.backend.block(async move {
             // One statement: a row a concurrent DELETE removed affects zero rows,
             // so a lost race can never recreate the grant.
-            let n = sqlx::query("UPDATE grants SET record = $2 WHERE id = $1")
+            // The `exchanged_at` COLUMN is the source of truth: set once (the first
+            // non-NULL value wins) and never cleared, so an update that read the
+            // grant before the exchange cannot undo it. The stored record is
+            // overlaid with the column.
+            let n = sqlx::query(
+                "UPDATE grants SET \
+                   exchanged_at = COALESCE(exchanged_at, $3::bigint), \
+                   record = CASE WHEN COALESCE(exchanged_at, $3::bigint) IS NULL \
+                                 THEN $2::jsonb - 'exchanged_at' \
+                                 ELSE $2::jsonb || jsonb_build_object( \
+                                        'exchanged_at', COALESCE(exchanged_at, $3::bigint)) END \
+                 WHERE id = $1",
+            )
                 .bind(&id)
                 .bind(&record)
+                .bind(exchanged_at)
                 .execute(&pool)
                 .await
                 .map_err(to_io)?
@@ -634,6 +680,24 @@ impl Store for PgStore {
                     .fetch_all(&pool)
                     .await
                     .map_err(to_io)?;
+            rows.into_iter()
+                .map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant")))
+                .collect()
+        })
+    }
+
+    fn exchanged_grants_for_actor(&self, actor_sub: &str) -> io::Result<Vec<GrantRecord>> {
+        let pool = self.backend.pool();
+        let actor_sub = actor_sub.to_string();
+        self.backend.block(async move {
+            let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+                "SELECT record FROM grants \
+                 WHERE actor_sub = $1 AND exchanged_at IS NOT NULL ORDER BY id",
+            )
+            .bind(&actor_sub)
+            .fetch_all(&pool)
+            .await
+            .map_err(to_io)?;
             rows.into_iter()
                 .map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant")))
                 .collect()
@@ -975,7 +1039,7 @@ mod tests {
                 }
                 "get_attrs" | "query" => ("map_stored_row_err", &[], &["\"object\""]),
                 "registrations" => ("map_stored_row_err", &[], &["\"registration\""]),
-                "grants" | "grants_of_subject" | "grants_for_actor" => {
+                "grants" | "grants_of_subject" | "grants_for_actor" | "exchanged_grants_for_actor" => {
                     ("map_stored_row_err", &["\"object\"", "\"registration\""], &["\"grant\""])
                 }
                 other => panic!(
