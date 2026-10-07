@@ -441,6 +441,18 @@ jobs:
         # of 2026-09-14, when this job moved off GitHub-hosted ubuntu (whose umask is
         # already 022, making this a no-op there).
         run: umask 022 && cargo test -p restact-host --features postgres
+      # ADR-0109 U1: the grants tests (host/src/grants_tests.rs) add a PostgreSQL leg when the
+      # feature is on AND a database is named; without the URL that leg prints SKIP and passes,
+      # leaving the PG store of record untested. REQUIRE_PG turns a missing URL into a failure.
+      # Scoped to the grants tests on purpose: a database URL in the environment is inherited by
+      # process-isolation workers, which would then open the (empty) database instead of the
+      # test's in-memory store. The tests use unique subjects/ids, so no truncation is needed.
+      - name: grants tests against PostgreSQL (--features postgres)
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_PG_ALLOW_PLAINTEXT: "1"
+          RESTACT_TEST_REQUIRE_PG: "1"
+        run: umask 022 && cargo test -p restact-host --features postgres --lib grants
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component

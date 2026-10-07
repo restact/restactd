@@ -972,26 +972,30 @@ pub trait Store: Send + Sync {
     fn delete_registration(&self, id: &str) -> io::Result<()>;
 
     /// Record (or replace) a delegation grant (ADR-0109 D1), keyed by id.
-    ///
-    /// STUB (U1 test-first dispatch): the default refuses, so a backend that has
-    /// not implemented grants fails loudly instead of silently dropping one. The
-    /// implementer replaces this default with a real method on every backend
-    /// (`MemStore`, `FsStore`, `PgStore`) and may drop the default.
-    #[allow(dead_code)] // U1 stub: the grants handlers that call this land with the implementation
-    fn put_grant(&self, _rec: &GrantRecord) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "grants are not implemented by this store"))
+    /// Durable on `FsStore` (`grants.json`) and `PgStore` (the `grants` table);
+    /// the record carries the snapshot and, for a client actor, the secret hash,
+    /// so neither backend ever hands one to the wire (the handlers build the
+    /// wire form field by field).
+    fn put_grant(&self, rec: &GrantRecord) -> io::Result<()>;
+    /// Every stored grant record, live or not (liveness is the caller's check,
+    /// [`GrantRecord::is_live`]), sorted by id.
+    fn grants(&self) -> io::Result<Vec<GrantRecord>>;
+    /// Remove a grant record by id (no-op if absent) — the revocation.
+    fn delete_grant(&self, id: &str) -> io::Result<()>;
+    /// One subject's grant records, live or not. The default filters
+    /// [`grants`](Self::grants); `PgStore` overrides it with an indexed query.
+    fn grants_of_subject(&self, subject: &str) -> io::Result<Vec<GrantRecord>> {
+        Ok(self.grants()?.into_iter().filter(|g| g.subject == subject).collect())
     }
-    /// Every stored grant record, live or not (liveness is the caller's check),
-    /// sorted by id. STUB: see [`put_grant`](Self::put_grant).
-    #[allow(dead_code)] // U1 stub: the grants handlers that call this land with the implementation
-    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "grants are not implemented by this store"))
-    }
-    /// Remove a grant record by id (no-op if absent). STUB: see
-    /// [`put_grant`](Self::put_grant).
-    #[allow(dead_code)] // U1 stub: the grants handlers that call this land with the implementation
-    fn delete_grant(&self, _id: &str) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "grants are not implemented by this store"))
+    /// The grant records that name `actor_sub` as their principal actor, live or
+    /// not (D2's "actor of any live grant" rule). The default filters
+    /// [`grants`](Self::grants); `PgStore` overrides it with an indexed query.
+    fn grants_for_actor(&self, actor_sub: &str) -> io::Result<Vec<GrantRecord>> {
+        Ok(self
+            .grants()?
+            .into_iter()
+            .filter(|g| matches!(&g.actor, GrantActor::Principal { sub } if sub == actor_sub))
+            .collect())
     }
 
     /// Wipe EVERYTHING this store holds — blobs, deployments, object state +
@@ -1053,7 +1057,6 @@ pub struct RegistrationRecord {
 }
 
 /// Who a delegation grant lets act (ADR-0109 D1). Immutable once created.
-#[allow(dead_code)] // U1 stub type: used by the grants handlers that land with the implementation
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum GrantActor {
@@ -1065,7 +1068,6 @@ pub enum GrantActor {
 
 /// The creating (or last renewing) credential's roles, groups, scopes and
 /// scalar claims (ADR-0109 D1). Never on the wire.
-#[allow(dead_code)] // U1 stub type: used by the grants handlers that land with the implementation
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantSnapshot {
     #[serde(default)]
@@ -1078,9 +1080,11 @@ pub struct GrantSnapshot {
     pub claims: std::collections::BTreeMap<String, String>,
 }
 
-/// A persisted delegation grant (ADR-0109 D1). STUB shape for the U1 tests;
-/// the implementer owns the final field set (and the room for U2's stamp state).
-#[allow(dead_code)] // U1 stub type: used by the grants handlers that land with the implementation
+/// A persisted delegation grant (ADR-0109 D1).
+///
+/// Room for later work: every member is serde-defaulted on read, so U2's stamp
+/// and grant-id-beside-history-entry state land as new defaulted members (or a
+/// sibling record keyed by grant id) with no migration of stored grants.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GrantRecord {
     pub id: String,
@@ -1100,8 +1104,30 @@ pub struct GrantRecord {
     /// RESERVED (D1, ruling 13). A stored grant carrying this member is NOT
     /// LIVE while `delegated-prefixes` is unadvertised (a downgrade or restore
     /// can produce one). Any value, including `[]`, makes the grant not live.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     pub prefixes: Option<serde_json::Value>,
+}
+
+/// Deserialize a member so that its mere PRESENCE is kept: a stored
+/// `"prefixes": null` becomes `Some(Null)`, not `None` (serde's default for an
+/// `Option` maps `null` to `None`, which would make a downgraded record look
+/// prefix-free and therefore live). Absent stays `None` via `#[serde(default)]`.
+fn present_value<'de, D>(d: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(d).map(Some)
+}
+
+impl GrantRecord {
+    /// Whether this grant is live at `now` (ADR-0109 D1/D2): not expired, and
+    /// carrying no `prefixes` member of any value (reserved by ruling 13 and
+    /// refused until `delegated-prefixes` is advertised, so a stored one, after
+    /// a downgrade or restore, is never live). Revocation removes the record,
+    /// so a record that is stored and passes this check is live.
+    pub fn is_live(&self, now: u64) -> bool {
+        self.prefixes.is_none() && self.expires_at > now
+    }
 }
 
 /// In-memory, ephemeral store (default). Nothing survives a restart.
@@ -1111,6 +1137,7 @@ pub struct MemStore {
     deployments: Mutex<HashMap<String, DeploymentRecord>>,
     attrs: Mutex<HashMap<String, BTreeMap<String, String>>>,
     registrations: Mutex<HashMap<String, RegistrationRecord>>,
+    grants: Mutex<HashMap<String, GrantRecord>>,
     /// Sorted mirror of `attrs`'s keys (ADR-0077): `attrs` is a `HashMap`, so it has
     /// no usable order on its own; `query`'s path-ordered resume needs a sorted
     /// range to scan, exactly like `FsStore`'s `objects.json` index. Maintained
@@ -1177,6 +1204,19 @@ impl Store for MemStore {
         self.registrations.lock_safe().remove(id);
         Ok(())
     }
+    fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> {
+        self.grants.lock_safe().insert(rec.id.clone(), rec.clone());
+        Ok(())
+    }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
+        let mut v: Vec<GrantRecord> = self.grants.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(v)
+    }
+    fn delete_grant(&self, id: &str) -> io::Result<()> {
+        self.grants.lock_safe().remove(id);
+        Ok(())
+    }
     fn label(&self) -> &'static str {
         "in-memory (ephemeral)"
     }
@@ -1220,6 +1260,7 @@ impl Store for MemStore {
         self.deployments.lock_safe().clear();
         self.attrs.lock_safe().clear();
         self.registrations.lock_safe().clear();
+        self.grants.lock_safe().clear();
         self.index.lock_safe().clear();
         Ok(())
     }
@@ -1241,6 +1282,7 @@ impl Store for MemStore {
             "state": state,
             "deployments": self.deployments()?,
             "registrations": self.registrations()?,
+            "grants": self.grants()?,
             "blobsHex": blobs,
         });
         write_atomic(&dest.join("memstore.json"), dump.to_string().as_bytes())
@@ -1257,6 +1299,9 @@ pub struct FsStore {
     /// same whole-file pattern as the deployments manifest.
     regs_path: PathBuf,
     regs: Mutex<HashMap<String, RegistrationRecord>>,
+    /// Delegation grants (`grants.json`, ADR-0109) — the same whole-file pattern.
+    grants_path: PathBuf,
+    grants: Mutex<HashMap<String, GrantRecord>>,
     /// Per-object attribute state: `state/<sha256(object_path)>.json`. Each write
     /// is atomic (temp + rename) and each object maps to its own file, so a torn
     /// read/write is impossible; the read-modify-write *cycle* is serialized by
@@ -1436,6 +1481,7 @@ impl FsStore {
         let manifest_path = root.join("deployments.json");
         let objects_path = root.join("objects.json");
         let regs_path = root.join("registrations.json");
+        let grants_path = root.join("grants.json");
         // Self-identifying store (ADR-0048): a `format.json` stamp names the
         // layout this root holds, so a future host (or a different system) can
         // tell what it is looking at instead of guessing — the LambdaMOO
@@ -1495,6 +1541,11 @@ impl FsStore {
                 .into_iter()
                 .map(|r| (r.id.clone(), r))
                 .collect();
+        let grants: HashMap<String, GrantRecord> =
+            read_manifest_or_refuse::<GrantRecord>(&grants_path, "grants")?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&state_dir)?;
         if !stamp.is_file() {
@@ -1519,6 +1570,8 @@ impl FsStore {
             manifest: Mutex::new(manifest),
             regs_path,
             regs: Mutex::new(regs),
+            grants_path,
+            grants: Mutex::new(grants),
             state_dir,
             objects_path,
             objects: Mutex::new(objects),
@@ -1600,6 +1653,13 @@ impl FsStore {
         recs.sort_by(|a, b| a.id.cmp(&b.id));
         let data = serde_json::to_vec_pretty(&recs).map_err(io::Error::other)?;
         write_atomic(&self.regs_path, &data)
+    }
+
+    fn write_grants(&self, map: &HashMap<String, GrantRecord>) -> io::Result<()> {
+        let mut recs: Vec<&GrantRecord> = map.values().collect();
+        recs.sort_by(|a, b| a.id.cmp(&b.id));
+        let data = serde_json::to_vec_pretty(&recs).map_err(io::Error::other)?;
+        write_atomic(&self.grants_path, &data)
     }
 
     fn write_manifest(&self, map: &HashMap<String, DeploymentRecord>) -> io::Result<()> {
@@ -1694,6 +1754,36 @@ impl Store for FsStore {
         read_manifest_or_refuse::<RegistrationRecord>(&self.regs_path, "registrations")?;
         map.remove(id);
         self.write_regs(&map)
+    }
+    fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> {
+        let mut map = self.grants.lock_safe();
+        // Same tripwire as `put_registration` — `grants.json` is the same
+        // whole-file manifest shape.
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        // Write first, cache after: a refused write must never leave the cache
+        // holding a grant the disk does not (the F-2 cache-coherence rule).
+        let mut next = map.clone();
+        next.insert(rec.id.clone(), rec.clone());
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(())
+    }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
+        let mut v: Vec<GrantRecord> = self.grants.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(v)
+    }
+    fn delete_grant(&self, id: &str) -> io::Result<()> {
+        let mut map = self.grants.lock_safe();
+        if !map.contains_key(id) {
+            return Ok(());
+        }
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let mut next = map.clone();
+        next.remove(id);
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(())
     }
     fn label(&self) -> &'static str {
         "filesystem (durable)"
@@ -1832,9 +1922,11 @@ impl Store for FsStore {
         // writer already past its lock is accepted and recorded in ADR-0047).
         let mut manifest = self.manifest.lock_safe();
         let mut regs = self.regs.lock_safe();
+        let mut grants = self.grants.lock_safe();
         let mut objects = self.objects.lock_safe();
         manifest.clear();
         regs.clear();
+        grants.clear();
         objects.clear();
         for dir in [&self.blobs_dir, &self.state_dir] {
             for entry in fs::read_dir(dir)? {
@@ -1844,7 +1936,7 @@ impl Store for FsStore {
                 }
             }
         }
-        for f in [&self.manifest_path, &self.regs_path, &self.objects_path] {
+        for f in [&self.manifest_path, &self.regs_path, &self.grants_path, &self.objects_path] {
             match fs::remove_file(f) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1882,7 +1974,7 @@ impl Store for FsStore {
             }
         }
         let stamp = self.manifest_path.with_file_name("format.json");
-        for src in [&self.manifest_path, &self.regs_path, &self.objects_path, &stamp] {
+        for src in [&self.manifest_path, &self.regs_path, &self.grants_path, &self.objects_path, &stamp] {
             if src.is_file() {
                 let name = src.file_name().ok_or_else(|| {
                     io::Error::new(

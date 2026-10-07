@@ -70,6 +70,13 @@ pub struct SubScope {
 /// bearer at every downstream gate.
 pub const SUBTOKEN_AUD: &str = "restact-subtoken";
 
+/// The `aud` value that marks an HS256 bearer as a DELEGATED token (ADR-0109
+/// D4). Until a server advertises `delegated-tokens` (U2), authentication
+/// refuses every token carrying it, whether signed or not by this host: nothing
+/// may be served as the subject on the strength of a token whose enforcement
+/// (the grant's bounds) does not exist yet.
+pub const DELEGATED_AUD: &str = "restact-delegated";
+
 impl Principal {
     pub fn anonymous() -> Self {
         Self::default()
@@ -247,6 +254,16 @@ pub fn authenticate(
     // never reach here.
     if claims.aud.as_ref().is_some_and(|a| a.contains(SUBTOKEN_AUD)) {
         return sub_token_principal(claims);
+    }
+    // ADR-0109 D12: "Authentication refuses every delegated token with `401`"
+    // until delegation is advertised. Checked after the signature and expiry
+    // verification, like the sub-token branch, and BEFORE the ordinary
+    // principal is built, so a delegated token can never be served as its
+    // subject's ordinary bearer.
+    if claims.aud.as_ref().is_some_and(|a| a.contains(DELEGATED_AUD)) {
+        return Err(AuthError::InvalidToken(
+            "delegated tokens are not accepted by this server".into(),
+        ));
     }
     Ok(Principal {
         subject: claims.sub,

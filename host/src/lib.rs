@@ -1580,6 +1580,20 @@ pub(crate) fn build_router_with(
     custom_routes: Vec<RouteSpec>,
     builtin_site: bool,
 ) -> axum::Router {
+    // ADR-0109 D12: until a server advertises `delegated-tokens` (U2), the
+    // grants routes are dark. `false` here is that state; the test-only
+    // `grants::test_router` is the one caller that passes `true`.
+    build_router_assembled(state, custom_routes, builtin_site, false)
+}
+
+/// [`build_router_with`] plus the one switch the delegation PRs move: whether
+/// the grants API (`/v1/tokens/grants`, ADR-0109 D2) is mounted live or dark.
+pub(crate) fn build_router_assembled(
+    state: Arc<AppState>,
+    custom_routes: Vec<RouteSpec>,
+    builtin_site: bool,
+    grants_live: bool,
+) -> axum::Router {
     let mut router = axum::Router::new()
         .route("/healthz", get(healthz))
         // Readiness (ADR-0050 / review 4B-H3): liveness `/healthz` answers OK while the
@@ -1671,6 +1685,11 @@ pub(crate) fn build_router_with(
             "/v1/subscriptions/{id}",
             get(registrations::subscription_item).delete(registrations::subscription_item),
         );
+    // ADR-0109 D12: the grants API and the exchange are reserved paths. Static
+    // routes beside the `/v1/{*path}` wildcard, like `/v1/tokens/sub`, so an
+    // object can never be created where they will live. Dark (every method,
+    // `404`) until delegation is advertised.
+    router = router.merge(if grants_live { grants::live_routes() } else { grants::dark_routes() });
     // ADR-0106 D4: the site's own `repo_doc` fallback — curated read-only
     // access to in-repo docs (the rendered Internet-Draft, the OpenAPI
     // extension, ADRs, examples, conformance) so the static site's

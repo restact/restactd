@@ -73,6 +73,10 @@ owner-only, `403` for others).
 | `lifecycle-hooks` | `onCreate`/`onChange`/`onDelete` hook firing |
 | `event-subscriptions` / `verb-subscriptions` | SSE object streams / `POST /v1/subscriptions` |
 | `verb-subscriptions-read-gate` | subscriptions need `read` on the topic at registration and every delivery (`404`/`403` refusals) |
+| `delegated-tokens` | grants API `/v1/tokens/grants` (`POST`, `GET`, `GET`/`PATCH`/`DELETE {id}`) and `POST /v1/tokens/exchange` (RFC 8693); until advertised all answer `404`. `prefixes` in a grant body is refused `400`; a sub-token, delegated token or actor-of-a-live-grant gets `403` `delegation-bound` on grant writes |
+| `delegated-client-actors` | a grant's actor may be a client program (`client:<id>`), redeemed at `POST /v1/tokens/grants/redeem` |
+| `identity-actor` | verbs may read the delegation actor via `identity.actor()` |
+| `object-provenance` | `GET /v1/<obj>?meta=provenance` (who created/updated, with the delegation actor) |
 | `schedules` | `POST /v1/schedules` timers |
 | `admin-reset` / `admin-checkpoint` | `POST /admin/reset` / `POST /admin/checkpoint` |
 | `query-input` | function input via `?input=` |

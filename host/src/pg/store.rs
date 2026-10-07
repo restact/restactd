@@ -12,8 +12,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::store::{
-    page_from_sorted, sha256_hex, Cursor, DeploymentRecord, Query, QueryRow, RegistrationRecord,
-    Store,
+    page_from_sorted, sha256_hex, Cursor, DeploymentRecord, GrantActor, GrantRecord, Query,
+    QueryRow, RegistrationRecord, Store,
 };
 
 use super::{to_io, PgBackend};
@@ -501,6 +501,95 @@ impl Store for PgStore {
         })
     }
 
+    fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let id = rec.id.clone();
+        let subject = rec.subject.clone();
+        let actor_sub = match &rec.actor {
+            GrantActor::Principal { sub } => Some(sub.clone()),
+            GrantActor::Client { .. } => None,
+        };
+        let created_at = rec.created_at as i64;
+        let record = serde_json::to_value(rec).map_err(to_io)?;
+        self.backend.block(async move {
+            sqlx::query(
+                "INSERT INTO grants (id, subject, actor_sub, created_at, record) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (id) DO UPDATE SET \
+                   subject = EXCLUDED.subject, actor_sub = EXCLUDED.actor_sub, \
+                   created_at = EXCLUDED.created_at, record = EXCLUDED.record",
+            )
+            .bind(&id)
+            .bind(&subject)
+            .bind(&actor_sub)
+            .bind(created_at)
+            .bind(&record)
+            .execute(&pool)
+            .await
+            .map_err(to_io)?;
+            Ok(())
+        })
+    }
+
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let rows: Vec<serde_json::Value> =
+                sqlx::query_scalar("SELECT record FROM grants ORDER BY id")
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(to_io)?;
+            rows.into_iter()
+                .map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant")))
+                .collect()
+        })
+    }
+
+    fn grants_of_subject(&self, subject: &str) -> io::Result<Vec<GrantRecord>> {
+        let pool = self.backend.pool();
+        let subject = subject.to_string();
+        self.backend.block(async move {
+            let rows: Vec<serde_json::Value> =
+                sqlx::query_scalar("SELECT record FROM grants WHERE subject = $1 ORDER BY id")
+                    .bind(&subject)
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(to_io)?;
+            rows.into_iter()
+                .map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant")))
+                .collect()
+        })
+    }
+
+    fn grants_for_actor(&self, actor_sub: &str) -> io::Result<Vec<GrantRecord>> {
+        let pool = self.backend.pool();
+        let actor_sub = actor_sub.to_string();
+        self.backend.block(async move {
+            let rows: Vec<serde_json::Value> =
+                sqlx::query_scalar("SELECT record FROM grants WHERE actor_sub = $1 ORDER BY id")
+                    .bind(&actor_sub)
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(to_io)?;
+            rows.into_iter()
+                .map(|v| serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant")))
+                .collect()
+        })
+    }
+
+    fn delete_grant(&self, id: &str) -> io::Result<()> {
+        let pool = self.backend.pool();
+        let id = id.to_string();
+        self.backend.block(async move {
+            sqlx::query("DELETE FROM grants WHERE id = $1")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            Ok(())
+        })
+    }
+
     fn wipe_all(&self) -> io::Result<()> {
         let pool = self.backend.pool();
         self.backend.block(async move {
@@ -508,7 +597,7 @@ impl Store for PgStore {
             // (the SSE cursor seq) must SURVIVE a reset (ADR-0047 "seq survives"), so
             // sequences keep advancing across a wipe.
             sqlx::query(
-                "TRUNCATE blobs, deployments, object_attrs, registrations, \
+                "TRUNCATE blobs, deployments, object_attrs, registrations, grants, \
                  idempotency, operations, quota_usage, event_log, subscription_fires",
             )
             .execute(&pool)
@@ -823,6 +912,9 @@ mod tests {
                 }
                 "get_attrs" | "query" => ("map_stored_row_err", &[], &["\"object\""]),
                 "registrations" => ("map_stored_row_err", &[], &["\"registration\""]),
+                "grants" | "grants_of_subject" | "grants_for_actor" => {
+                    ("map_stored_row_err", &["\"object\"", "\"registration\""], &["\"grant\""])
+                }
                 other => panic!(
                     "unexpected enclosing fn {other:?} for a from_value call -- this test's \
                      per-site table needs a new arm: {stmt:?}"

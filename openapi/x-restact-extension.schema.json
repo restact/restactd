@@ -106,7 +106,11 @@
         "path-scoped-tokens",
         "mcp-facet",
         "mediated-egress",
-        "llm-connector"
+        "llm-connector",
+        "delegated-tokens",
+        "delegated-client-actors",
+        "identity-actor",
+        "object-provenance"
       ]
     },
     "world": {
@@ -557,6 +561,39 @@
               "description": "Ceiling a longer requested ttl_seconds is clamped to (never refused).",
               "type": "integer",
               "minimum": 1
+            }
+          }
+        },
+        "delegation": {
+          "description": "The delegated-token configuration (ADR-0109 D12): the lifetimes a delegated token and a grant are issued with, and the longest a revoked grant may still authenticate. Present only when the delegated-tokens feature is advertised; a client can otherwise learn the clamps only by exchanging or creating a grant and inspecting the result.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tokenTtl", "grantTtl", "revocationLatencySeconds"],
+          "properties": {
+            "tokenTtl": {
+              "description": "Delegated-token lifetime (POST /v1/tokens/exchange): the TTL applied, and the ceiling. The token's exp is also capped by the grant's expires_at.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["defaultSeconds", "maxSeconds"],
+              "properties": {
+                "defaultSeconds": { "type": "integer", "minimum": 1 },
+                "maxSeconds": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "grantTtl": {
+              "description": "Grant lifetime (POST/PATCH /v1/tokens/grants): the TTL used when the request omits ttl_seconds, and the ceiling a longer one is clamped to (never refused).",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["defaultSeconds", "maxSeconds"],
+              "properties": {
+                "defaultSeconds": { "type": "integer", "minimum": 1 },
+                "maxSeconds": { "type": "integer", "minimum": 1 }
+              }
+            },
+            "revocationLatencySeconds": {
+              "description": "The longest a revoked grant may still authenticate (the server's cache bound). 0 means a revocation takes effect on the next request.",
+              "type": "integer",
+              "minimum": 0
             }
           }
         }
