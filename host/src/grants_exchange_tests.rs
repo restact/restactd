@@ -45,7 +45,7 @@ use crate::store::{now_unix, GrantActor, GrantPatch, GrantRecord, GrantSnapshot,
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const SUBJECT_TYPE: &str = "urn:restact:params:oauth:token-type:grant";
 const SECRET_TYPE: &str = "urn:restact:params:oauth:token-type:grant-secret";
-const ACCESS_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+pub(crate) const ACCESS_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 const EXCHANGE: &str = "/v1/tokens/exchange";
 const REDEEM: &str = "/v1/tokens/grants/redeem";
 
@@ -55,7 +55,7 @@ static SRC: AtomicU32 = AtomicU32::new(0);
 
 /// A source address no other call in this process has used, so the per-source
 /// limiter never couples two tests (or two requests of one test).
-fn fresh_source() -> SocketAddr {
+pub(crate) fn fresh_source() -> SocketAddr {
     let n = SRC.fetch_add(1, Ordering::Relaxed)
         ^ (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -123,7 +123,7 @@ async fn resp_of(resp: axum::response::Response) -> Resp {
 }
 
 /// A principal-actor exchange from a fresh source, no `Authorization` header.
-async fn xchg(st: &Arc<AppState>, grant: &str, actor_tok: &str, actor_type: &str) -> Resp {
+pub(crate) async fn xchg(st: &Arc<AppState>, grant: &str, actor_tok: &str, actor_type: &str) -> Resp {
     xchg_raw(st, &base(grant, actor_tok, actor_type), None, fresh_source()).await
 }
 
@@ -137,7 +137,7 @@ fn status(r: Resp, s: StatusCode) -> Resp {
     r
 }
 
-fn ok(r: Resp) -> Resp {
+pub(crate) fn ok(r: Resp) -> Resp {
     let r = status(r, StatusCode::OK);
     let cc = r.headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
     assert!(cc.contains("no-store"), "D3: a success carries Cache-Control: no-store, got {cc:?}");
