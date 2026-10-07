@@ -70,7 +70,7 @@ REST/ACT's own compiled code:
 
 ## Product-improvement opportunities
 
-Concrete capabilities the newer majors add that REST/ACT could use. Numbered so DEFERRED.md rows can
+Concrete capabilities the newer majors add that REST/ACT could use. Numbered so backlog items can
 cite them. Ordered roughly by value to the host.
 
 **O1 — `tower-http`: total-transfer body deadlines (`DeadlineBody`, `RequestBodyDeadlineLayer`,

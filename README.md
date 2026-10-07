@@ -145,7 +145,7 @@ rendering this project's own docs through a sandboxed verb (`docs/<name>:renderH
 **caller-identity capability**
 ([ADR-0027](spec/decisions/0027-caller-identity-capability.md)) lets a verb read its runs-as-caller
 (`subject`/`roles`/`scopes`/`claim`) across all three tiers, for audit and per-user data. Remaining
-deferred work is catalogued in [`DEFERRED.md`](DEFERRED.md).
+deferred work is tracked as [GitHub issues](https://github.com/stackumi/restact/issues).
 
 ## Key design choices
 
