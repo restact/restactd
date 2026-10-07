@@ -1,14 +1,15 @@
 # ADR-0109 — Delegated tokens: a user's grant, exchanged by an agent, carrying both identities
 
 - Status: proposed (becomes accepted when the implementing PRs merge)
-- Date: 2026-10-06. Revised the same day, after the consumer's owner ruled on the first draft's
-  nine open questions and an adversarial security review of that draft.
+- Date: 2026-10-06. Revised twice the same day: after the consumer's owner ruled on the first
+  draft's nine open questions and an adversarial security review of that draft, and again after he
+  ruled on the revision's three.
 - Feature tokens: `delegated-tokens`, `delegated-client-actors`, `identity-actor`, `object-provenance`
 - Approval: this is a change to the standard. Its text needs the consumer's owner's approval before
-  any implementation starts. His rulings of 2026-10-06 (items 13 to 16) settled the first draft's
-  nine open questions, and the decisions below follow them. Three new questions remain
-  ([OQ10 to OQ12](#open-questions-for-chris)). The decisions are written **without** them, and
-  each question states the text it would add.
+  any implementation starts. His rulings of 2026-10-06 settled every question this record raised:
+  items 13 to 16 answered the first draft's nine, and items 17 to 20 answered the revision's three
+  and accepted the cost of D6's stamp. The decisions below follow them, and
+  [none remains open](#questions-for-chris-all-ruled).
 
 ## Context
 
@@ -47,7 +48,11 @@
   - (item 14) read-only blocks changes only, not outbound or model calls;
   - (item 15) expiry, revocation and read-only follow the agent's work into hooks, schedules and
     subscriptions;
-  - (item 16) the draft's other recommendations stand.
+  - (item 16) the draft's other recommendations stand;
+  - (item 17) code the agent installs that runs as the user pauses when its grant ends or turns
+    read-only, until the user re-saves it;
+  - (items 18 to 20) no separate sharing setting on a grant, no agent-side spend ceiling under
+    delegation, and no stamp on ordinary verbs. Each is an honest limit.
 - **Prior art.** RFC 8693 (OAuth 2.0 Token Exchange) defines delegation as distinct from
   impersonation:
   - a delegated token names the subject in `sub` and the acting party in an `act` claim;
@@ -363,8 +368,9 @@ anonymous `GET` of a public function, or a hook.
 - **Visible trace.** While a verb is stamped, its `meta` property carries `boundVia: <actor id>`.
   It shows the actor only, never the grant id (D10's rule). A `policy` write is not a history
   entry, so this is how a user finds what an agent has elevated.
-- **Cost.** Elevated verbs and hooks the agent installs stop working when its grant ends or turns
-  read-only, until the user re-saves them (honest limit 15).
+- **Cost, accepted (item 17).** Elevated verbs and hooks the agent installs stop working when its
+  grant ends or turns read-only, until the user re-saves them (honest limit 15). A consumer needs a
+  "keep what the AI built" step ([Consequences for consumers](#consequences-for-consumers)).
 
 ### D7 — Never-delegable acts, and surfaces refused under delegation
 
@@ -395,7 +401,7 @@ or extend a credential. What can survive is **access**:
 - once that principal is no live grant's actor, it may again mint over that access.
 
 Each such credential is bounded by the share and ends when the share is removed, apart from an
-ownership transfer, which the user cannot undo herself (honest limit 1, OQ10).
+ownership transfer, which the user cannot undo herself (honest limits 1 and 18).
 
 **PX-5, what the host enforces.** Only a subject's own credential creates a grant, so an agent
 cannot create a grant. That is all the host enforces. Under a write grant the agent can register
@@ -680,7 +686,7 @@ D7 and D11 do. X1 is that register's existing row.
     (`host/src/llm.rs:587-592`, `host/src/budget.rs:426-455`), which under delegation is the
     subject. `bySubject` and `subCeilings` key only on that label. So a consumer's per-agent
     `subCeilings` entry never sees the agent's delegated spend: that spend is bounded by the
-    user's own ceiling and the root's (honest limit 14). OQ11 would add the actor's.
+    user's own ceiling and the root's (honest limit 14). No actor ceiling is added (item 19).
   - `actor()` lets such a verb refuse an actor, but only where the agent cannot rewrite the verb
     (D11). Under a write grant it can deploy its own elevated `llm` verb as the user. That verb is
     stamped (D6 c), so it stops with the grant, but while the grant lives it spends.
@@ -806,7 +812,7 @@ unimplemented, the draft correctly describes a server without the features.
   - an ownership transfer.
 
   So the rule would suggest a containment the host does not provide. D7's actor rule stops the
-  minting step instead, and OQ10 asks about refusing the share itself.
+  minting step instead. Refusing the share itself was declined too (item 18).
 - **A durable "was ever an actor" mark that forbids minting forever.** It would also close the
   after-revocation window in D7. But it permanently strips the minting ability from any human
   principal ever named as another's actor. What it would close is already bounded by a share the
@@ -815,6 +821,14 @@ unimplemented, the draft correctly describes a server without the features.
   would come back when the switch was turned on again (D12).
 - **A plain client secret with no rotation.** It would be a 30-day, renewable, unbound
   bearer-equivalent, and its theft would be invisible (D8).
+- **A `may_share` setting on write grants** (declined, item 18). Delegated `$policy`, verb `policy`
+  and `$owner` writes would have been refused unless the user set it on the grant. A write grant
+  covers them instead (honest limit 18).
+- **Counting delegated spend against the agent's own sub-ceiling too** (declined, item 19). It
+  would have added an actor-keyed comparison to ADR-0095's reserve (honest limit 14).
+- **Stamping ordinary verbs the agent changed** (declined, item 20). D6 c would have covered
+  non-elevated verbs wherever the user's own automation ran them, pausing that automation when the
+  grant ended (honest limit 19).
 
 ## Consequences
 
@@ -832,18 +846,18 @@ unimplemented, the draft correctly describes a server without the features.
      - **shares and ownership transfers it made** (`$policy`, `$owner`). These include shares to
        the agent's own principal, which then uses them with its own bearer. Once it is no live
        grant's actor, it may also mint over them (D7). The user can remove a share herself, but
-       she cannot undo an ownership transfer (OQ10);
+       she cannot undo an ownership transfer (limit 18);
      - **ordinary, non-elevated verbs it deployed or changed.** They run as whoever calls them.
        That is harmless to another caller. But when the user, or automation she made herself
        (her schedules, hooks or elevated verbs), runs one, the agent's code runs as the user, with
-       no actor (OQ12);
+       no actor (limit 19);
      - **connector wiring it made.** D13 keeps secret values the user's.
    - Requests and operations already in flight complete (limit 7).
 
    The mitigations sit with the consumer:
    - Ask mode, which is read-only and host-enforced;
    - its tripwire on sharing, permission changes and connections. The harness enforces it, and the
-     plugin has none (OQ10);
+     plugin has none (limit 18);
    - `deployedVia`, `boundVia` and provenance's `actor`, which make the agent's work findable.
 
    The "Active permissions" dialog shows grants, not these.
@@ -893,18 +907,67 @@ unimplemented, the draft correctly describes a server without the features.
     send, wherever a view can. In the standard today, a function can do neither (D5), so the
     exposure is embedder code a read reaches, chiefly native verbs. Any later feature that gives a
     function an outbound path is not blocked by read-only.
-14. **Per-agent spend ceilings do not bound delegated spend.** The budget plane bills the subject
-    (Interactions). An agent acting for a user is bounded by that user's ceiling and the root's,
-    not by its own (OQ11).
+14. **A runaway delegated agent is stopped only by the user's and the workspace's budgets (item
+    19).** The budget plane bills the subject (Interactions). What an agent spends for a user counts
+    against that user's sub-ceiling and the budget's root ceiling, which in the consumer is the
+    workspace's. The agent's own sub-ceiling never sees it. An agent acting for several users can
+    spend up to each one's limit, within the workspace's total.
 15. **Elevated code the agent builds pauses with its grant.** A `runs_as=owner` verb or a hook
     installed or changed under a grant stops when the grant expires, is revoked or turns read-only.
-    It resumes when the user re-saves it (D6 c). A consumer that lets an agent build such verbs
-    needs a "keep what the AI built" step, offered before the grant ends.
+    It resumes when the user re-saves it (D6 c). The owner accepted this (item 17). A consumer that
+    lets an agent build such verbs needs a "keep what the AI built" step (Consequences for
+    consumers).
 16. **The actor is disclosed widely.** It reaches the object's readers, the verb's writers and
     `meta` readers, the topic's subscribers, and every verb a delegated tree reaches, other owners'
     included (D10, Spec changes). The consumer's actor ids name a workspace.
 17. **PX-5 is host-enforced for grants only.** Under a write grant the agent can register standing
     work. It stops with the grant, but starting it is not refused (D7).
+18. **Shares and give-aways outlive the grant, and the plugin has no host brake on sharing (item
+    18).** A write grant also writes `$policy`, verb `policy` and `$owner`. So the agent can share
+    the user's items, open the user's verbs to others, and give items away, including to its own
+    principal. Revocation undoes none of it. The user can remove a share herself, but she cannot
+    take back an item given away. The consumer's sidecar is braked by its own tripwire, and the
+    plugin by nothing but Claude Code's classifier. What the host still enforces is D7's rule: while
+    the agent is a live grant's actor, it cannot mint a grant or a sub-token over what it was given.
+19. **An ordinary verb the agent rewrote keeps running as the user through the user's own
+    automation after revocation (item 20).** Ordinary verbs run as their caller and are not
+    stamped. When the user's own schedules, hooks or elevated verbs run one the agent changed, the
+    agent's code runs as the user, with no actor, for as long as that automation runs it. History's
+    `deployedVia` shows which verbs the agent last deployed. Only a re-deploy or rollback by the
+    user removes the agent's code.
+
+### Consequences for consumers
+
+What a consumer must build or decide to use this record safely. In the consumer, its ADR-0054
+(agent behavior) and ADR-0055 (plugin sign-in) carry these.
+- **A "keep what the AI built" step (item 17).** Elevated verbs and hooks an agent installs stop
+  when its grant ends or turns read-only (D6 c).
+  - The consumer finds them through `meta`'s `boundVia`.
+  - It offers to keep them before the grant ends, after it ends, and at a switch from Auto to Ask,
+    which pauses them too.
+  - Keeping one is a re-save with the user's own credential. An unchanged `PUT …:verb/policy` is
+    enough.
+- **Approval verbs under a different owner.** `actor()` refuses an agent structurally only where
+  the subject cannot rewrite the verb or its records (D11, limit 10).
+- **Its own brake on sharing (item 18).** The host refuses no share under a write grant. The
+  consumer's tripwire is the only brake, and the plugin has none (limit 18).
+- **Spend (item 19).** A per-agent `subCeilings` entry does not see delegated spend, and no host
+  setting bounds a delegated agent below the user's own sub-ceiling (limit 14). The consumer's
+  budget screens must not suggest otherwise.
+- **The user's own automation (item 20).** A verb an agent rewrote keeps running as the user from
+  the user's own schedules, hooks and elevated verbs. History's `deployedVia` is how a consumer
+  shows which verbs those are (limit 19).
+- **The exchange's `subject`.** A sidecar serving several users checks it before using a token
+  (D3).
+- **Client sign-in** (D8):
+  - relay to a loopback IP literal only;
+  - show the label as plain text beside the host-assigned id;
+  - serialize exchanges, storing each rotated secret before using the token;
+  - meet the storage rule, or disclose that it cannot.
+
+  The consumer's ADR-0055 uses `client:<random>` as the actor id. A label is display text only.
+- **Channel-parity rows.** The consumer's PX-3 to PX-5 rows state the host-enforced parts exactly
+  as D7 and D11 do.
 
 ### Sites (reference host, as of `5668bf9`)
 
@@ -924,7 +987,7 @@ unimplemented, the draft correctly describes a server without the features.
 | `process_exec.rs` worker request; `lib.rs:2350-2361` | the worker wire format carries the delegation record (PR 3) |
 | `wasm_exec/native.rs` `NativeCtx` (`principal()` `:97`, `header()` `:138`) | `actor()`; `header()` withholds `Authorization` under delegation (D7) |
 | `registrations.rs` (`validate_target` `:162-200`, firing `:645-660`) | the grant id on registrations made under delegation; the actor's own registrations of stamped targets; liveness and read-only at each firing; the skip, as ADR-0110 skips |
-| `budget.rs` reserve and reconcile (`:426-455`), `llm.rs:587-592` | unchanged in v1: the subject is billed (Interactions). This is where OQ11's actor sub-ceiling would land. |
+| `budget.rs` reserve and reconcile (`:426-455`), `llm.rs:587-592` | unchanged: the subject is billed, and no actor sub-ceiling is added (Interactions, item 19) |
 | `telemetry/facade.rs:140` (`caller_kind`) and the auth span | `delegated`; the two attributes (D9) |
 | `discovery.rs` (around `:280-365`) | four tokens and `delegation`, computed from live state |
 | the store (both backends, PostgreSQL included) | grant records with secret hashes; the stamp on verb records; the provenance record committed with each write (D10) |
@@ -1012,12 +1075,10 @@ The review checked the first draft's design. These are its notes; none blocks v1
 - Recording verb `policy` and property writes in history. They are not history entries; `boundVia`
   and telemetry carry them.
 - Delegation depth beyond one. It is never allowed: PX-3.
-- The three open questions below.
-- The consumer's own designs:
-  - the Ask/Auto mapping, the tripwire, run records, the "keep what the AI built" step and the
-    elevated-`llm` choice (its ADR-0054);
-  - plugin sign-in, the secret's storage and the bridge's token handling (its ADR-0055). That ADR
-    uses the host-assigned `client:<random>` id. A label is display text only.
+- The consumer's own designs, beyond what [Consequences for consumers](#consequences-for-consumers)
+  requires:
+  - the Ask/Auto mapping, the tripwire, run records and the elevated-`llm` choice (its ADR-0054);
+  - plugin sign-in, the secret's storage and the bridge's token handling (its ADR-0055).
 
 ### Relation to other records
 
@@ -1030,9 +1091,10 @@ The review checked the first draft's design. These are its notes; none blocks v1
   as stated above.
 - [ADR-0027](0027-caller-identity-capability.md)'s interface gains a method.
 
-## Open questions for Chris
+## Questions for Chris (all ruled)
 
-**Ruled on 2026-10-06 (items 13 to 16).** These are recorded so the reasoning is not lost.
+**Ruled on 2026-10-06.** Items 13 to 16 answered the first draft's nine questions, and items 17 to
+20 answered the revision's three. None remains open. Each is recorded so the reasoning is not lost.
 
 1. **The workspace list.** Not in v1. It is reserved and refused (D1), and a later amendment adds
    it (see the amendment notes). The first draft called it "the main bound", but the review showed
@@ -1054,43 +1116,21 @@ The review checked the first draft's design. These are its notes; none blocks v1
    secrets, and revokes every grant so that turning it back on revives none (D12, D8). Before
    those fixes, deferring would have left the operator no working tool.
 
-**New, and open.** The decisions above are written without these, and each states the text it
-would add.
+10. **A separate `may_share` setting on write grants: no (item 18).** It would have refused
+    delegated `$policy`, verb `policy` and `$owner` writes unless the user set it on the grant. A
+    write grant therefore also shares, opens verbs to others, and transfers ownership. Honest limit
+    18 states what that leaves: shares and give-aways outlive the grant, and the plugin has no host
+    brake on sharing. D7's rule still stops the agent minting while it is a live grant's actor.
+11. **Delegated spend against the agent's own sub-ceiling: no (item 19).** It would have added an
+    actor-keyed comparison to ADR-0095's reserve. Delegated spend counts only against the user's
+    sub-ceiling and the budget's root ceiling (honest limit 14).
+12. **Stamping ordinary verbs the agent changed: no (item 20).** It would have extended D6 c to
+    non-elevated verbs run by the user's own automation. They are not stamped, and keep running as
+    the user after revocation (honest limit 19).
 
-10. **Should a write grant be allowed to share?** This would add a `may_share` field to D1: a
-    boolean, default `false`, settable on `POST` and `PATCH`. A grant without it would refuse
-    delegated `$policy` and `$owner` writes `403` `delegation-bound` (D5).
-    - **Recommendation: yes, default `false`, and refuse verb `policy` writes too.** The user turns
-      it on per grant, which is the parity path back.
-      - Shares and ownership transfers are what survives revocation (limit 1), and an ownership
-        transfer is one the user cannot undo.
-      - The sidecar loses nothing: its approved share cards already run in the user's own browser
-        session.
-      - For the plugin, which has no tripwire (ruling 5), it turns a harness-only rule into a host
-        fence.
-      - Verb `policy` writes are included because a verb's execute list is how elevated code is
-        offered to others. Without them, D6 c's door stays open for as long as the grant lives.
-    - **The review's reasoning** reaches the same answer for `$policy` and `$owner`, and is silent
-      on verb `policy`.
-    - **Cost:** an agent that builds a team app must ask the user to open it to others.
-11. **Should a per-agent spend ceiling see delegated spend?** This would add to ADR-0095's reserve,
-    under delegation, a third independent comparison: `bySubject[<actor id>]` against
-    `subCeilings[<actor id>]`, where an entry exists. The ledger row would gain `actor`.
-    - **Recommendation: yes.** Without it, the consumer's per-agent ceilings never see what an
-      agent spends for a user, so a tricked agent is bounded only by that user's own ceiling (limit
-      14).
-    - **Cost:** two budget-plane sites, and one ledger member. A sidecar's actor id is also its
-      principal's subject, so one entry bounds both its own spend and its delegated spend.
-12. **Should the stamp also cover ordinary verbs the agent changed, when the user's own automation
-    runs them?** This would extend D6 c. Any verb whose code was set under delegation would be
-    stamped. Its grant would be checked wherever the verb runs as the subject without the
-    subject's own live request: a registration firing, a hook frame, or an authority-switched
-    frame.
-    - **Recommendation: yes.** Otherwise the agent can rewrite a verb the user's nightly schedule
-      runs, and that verb keeps acting as the user after revocation, with no actor. That is D6 c's
-      door, reached by another route.
-    - **Cost:** the user's own automation pauses on code the agent changed when the grant ends,
-      until she re-saves it. The user's own live calls are unaffected.
+Item 17 also accepted D6 c's cost. Elevated verbs and hooks the agent installs pause when its grant
+ends or turns read-only, until the user re-saves them (honest limit 15), so a consumer needs a
+"keep what the AI built" step ([Consequences for consumers](#consequences-for-consumers)).
 
 ## Conformance cases
 
@@ -1191,6 +1231,6 @@ draft. The two critical ones were:
 This revision answers both, applies the other findings, and follows the rulings. The consumer's
 coordinator chose the stamp (D6 c) over refusing elevated code outright.
 
-The three new questions above are the owner's to rule on before implementation. The consumer
-records this standard change in its `docs/spec-changes.md` (proposed until approved), and the host
-change in its `docs/host-changes.md` at the pin bump.
+Its owner ruled on the revision's three questions, and on the stamp's cost, the same day (items
+17 to 20). The consumer records this standard change in its `docs/spec-changes.md` (proposed until
+approved), and the host change in its `docs/host-changes.md` at the pin bump.
