@@ -1464,8 +1464,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
     });
     // ADR-0109 D6 c: the code of a lifecycle hook (a reserved `on…` verb, which runs
     // under its owner's authority) is the OWNER's to replace or roll back, for every
-    // caller, whatever `$policy` grants. Not gated on any token: it needs only the
-    // `lifecycle-hooks` feature. An ordinary verb under the same grant is the control.
+    // caller, whatever `$policy` grants. The rule itself is not gated on any delegation
+    // token. An ordinary verb under the same grant is the control.
     // The case drives `PUT :verb/code` (code-management) and rollback (verb-history)
     // as well as the hook itself, so it needs all three tokens (ADR-0109 conformance row).
     if r.features.contains("lifecycle-hooks") && r.features.contains("verb-history") && r.features.contains("code-management") {
