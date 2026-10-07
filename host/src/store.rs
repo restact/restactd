@@ -971,6 +971,29 @@ pub trait Store: Send + Sync {
     /// Remove a registration record by id (no-op if absent).
     fn delete_registration(&self, id: &str) -> io::Result<()>;
 
+    /// Record (or replace) a delegation grant (ADR-0109 D1), keyed by id.
+    ///
+    /// STUB (U1 test-first dispatch): the default refuses, so a backend that has
+    /// not implemented grants fails loudly instead of silently dropping one. The
+    /// implementer replaces this default with a real method on every backend
+    /// (`MemStore`, `FsStore`, `PgStore`) and may drop the default.
+    #[allow(dead_code)] // U1 stub: the grants handlers that call this land with the implementation
+    fn put_grant(&self, _rec: &GrantRecord) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "grants are not implemented by this store"))
+    }
+    /// Every stored grant record, live or not (liveness is the caller's check),
+    /// sorted by id. STUB: see [`put_grant`](Self::put_grant).
+    #[allow(dead_code)] // U1 stub: the grants handlers that call this land with the implementation
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "grants are not implemented by this store"))
+    }
+    /// Remove a grant record by id (no-op if absent). STUB: see
+    /// [`put_grant`](Self::put_grant).
+    #[allow(dead_code)] // U1 stub: the grants handlers that call this land with the implementation
+    fn delete_grant(&self, _id: &str) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "grants are not implemented by this store"))
+    }
+
     /// Wipe EVERYTHING this store holds — blobs, deployments, object state +
     /// index, registrations — returning it to a freshly-opened store over an
     /// empty root (the operator clean-reset, ADR-0047). The store is a pure
@@ -1027,6 +1050,58 @@ pub struct RegistrationRecord {
     /// bursts missed intervals (at most one catch-up firing).
     #[serde(default)]
     pub last_fired_unix: u64,
+}
+
+/// Who a delegation grant lets act (ADR-0109 D1). Immutable once created.
+#[allow(dead_code)] // U1 stub type: used by the grants handlers that land with the implementation
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum GrantActor {
+    /// An ordinary principal, named by its subject.
+    Principal { sub: String },
+    /// A client actor (D8): `client:<random>` plus a display label.
+    Client { id: String, label: String },
+}
+
+/// The creating (or last renewing) credential's roles, groups, scopes and
+/// scalar claims (ADR-0109 D1). Never on the wire.
+#[allow(dead_code)] // U1 stub type: used by the grants handlers that land with the implementation
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantSnapshot {
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub claims: std::collections::BTreeMap<String, String>,
+}
+
+/// A persisted delegation grant (ADR-0109 D1). STUB shape for the U1 tests;
+/// the implementer owns the final field set (and the room for U2's stamp state).
+#[allow(dead_code)] // U1 stub type: used by the grants handlers that land with the implementation
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GrantRecord {
+    pub id: String,
+    pub subject: String,
+    pub actor: GrantActor,
+    pub read_only: bool,
+    pub snapshot: GrantSnapshot,
+    pub created_at: u64,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<u64>,
+    /// Client actors only (D8). Never on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_hash: Option<String>,
+    /// RESERVED (D1, ruling 13). A stored grant carrying this member is NOT
+    /// LIVE while `delegated-prefixes` is unadvertised (a downgrade or restore
+    /// can produce one). Any value, including `[]`, makes the grant not live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefixes: Option<serde_json::Value>,
 }
 
 /// In-memory, ephemeral store (default). Nothing survives a restart.

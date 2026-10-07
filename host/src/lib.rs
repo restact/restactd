@@ -55,6 +55,8 @@ mod discovery;
 mod egress;
 mod events;
 mod executors;
+// ADR-0109 D1/D2: delegation grants API (`/v1/tokens/grants`).
+mod grants;
 // ADR-0100 D6 (stage A): the guest-log limiter (process ceiling + per-tenant
 // token bucket + the per-(tenant, route) drop marker) behind `wasm_exec.rs`'s
 // `HostState::log`.
@@ -112,6 +114,8 @@ mod sync;
 pub mod telemetry;
 mod wasm_exec;
 
+#[cfg(test)]
+mod grants_tests;
 #[cfg(test)]
 mod http_tests;
 

@@ -1,0 +1,863 @@
+//! ADR-0109 D1/D2 — the delegation grants API (`/v1/tokens/grants`), U1 / PR 1.
+//!
+//! Written FIRST (TDD by dispatch order): every test here fails against the U1
+//! stubs and passes only once the grant store and the grants handlers exist.
+//!
+//! **How the routes are reached.** PR 1's state is "every new route answers
+//! `404`, every delegated token `401`, until PR 2 advertises". The grants routes
+//! are therefore NOT on the ordinary router; the tests reach them through the
+//! test-only constructor [`crate::grants::test_router`], which the implementer
+//! backs with a router that mounts the grants routes over `state.store`. The
+//! PR 1 state itself is pinned through the ORDINARY router
+//! (`crate::build_router`) in the `pr1_*` tests at the bottom.
+//!
+//! **Both backends.** Every behaviour test loops [`backends`]: `MemStore`,
+//! `FsStore`, and — under `--features postgres` — the PostgreSQL store named by
+//! `RESTACT_DATABASE_URL` (plus `RESTACT_PG_ALLOW_PLAINTEXT=1` for a throwaway
+//! server). This repo's PostgreSQL legs are live-server legs (`make
+//! postgres-test`, CI's `postgres` job); with the feature on and no URL the PG
+//! leg prints a loud SKIP, and `RESTACT_TEST_REQUIRE_PG=1` turns that into a
+//! failure (the CI postgres job should set both, see the U1 test report).
+//! Tests use unique subjects/ids, so a shared database needs no truncation.
+//!
+//! **Wire pins this file makes** (the ADR leaves them open; the implementer
+//! follows them, never the reverse): the list body is
+//! `{"grants":[…],"nextPageToken"?:…}` (`nextPageToken`/`pageSize`/`pageToken`
+//! per draft §Collections); `created_at`/`expires_at` are unix seconds; the
+//! grant's wire `actor` is `{"kind":"principal","sub":…}`; problem bodies carry
+//! `restact_code` as everywhere else.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use crate::app_state::AppState;
+use crate::store::{now_unix, FsStore, GrantActor, GrantRecord, GrantSnapshot, MemStore, Store};
+use crate::wasm_exec::WasmtimeExecutor;
+
+const SECRET: &[u8] = b"grants-tests-secret";
+/// The ADR's default `grantTtl.maxSeconds` (D12): 30 days.
+const GRANT_MAX_TTL: u64 = 2_592_000;
+
+// ---- backends -----------------------------------------------------------
+
+struct Backend {
+    name: &'static str,
+    store: Arc<dyn Store>,
+    _dir: Option<tempfile::TempDir>,
+}
+
+fn backends() -> Vec<Backend> {
+    let mut v = vec![Backend { name: "mem", store: Arc::new(MemStore::new()), _dir: None }];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fs = FsStore::open(dir.path()).expect("open FsStore");
+    v.push(Backend { name: "fs", store: Arc::new(fs), _dir: Some(dir) });
+    #[cfg(feature = "postgres")]
+    {
+        match std::env::var("RESTACT_DATABASE_URL") {
+            Ok(url) if !url.is_empty() => {
+                let pg = crate::pg::connect(&url).expect("connect the PostgreSQL test backend");
+                v.push(Backend { name: "postgres", store: pg.store, _dir: None });
+            }
+            _ => {
+                assert!(
+                    std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                    "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+                );
+                eprintln!("SKIP postgres leg of grants tests: RESTACT_DATABASE_URL unset");
+            }
+        }
+    }
+    v
+}
+
+fn state_on(store: Arc<dyn Store>) -> Arc<AppState> {
+    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    Arc::new(st)
+}
+
+// ---- identities ---------------------------------------------------------
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn uniq(prefix: &str) -> String {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{prefix}-{t:x}-{n}")
+}
+
+fn token_with(sub: &str, extra: Value) -> String {
+    let mut claims = json!({"sub": sub, "exp": 9_999_999_999u64});
+    if let (Some(c), Some(e)) = (claims.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            c.insert(k.clone(), v.clone());
+        }
+    }
+    crate::auth::mint_hs256(&claims, SECRET)
+}
+
+fn token(sub: &str) -> String {
+    token_with(sub, json!({}))
+}
+
+// ---- requests -----------------------------------------------------------
+
+struct Resp {
+    status: StatusCode,
+    headers: HeaderMap,
+    text: String,
+    json: Value,
+}
+
+async fn send(router: axum::Router, method: &str, uri: &str, tok: Option<&str>, body: Option<Value>) -> Resp {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = tok {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let body = match body {
+        Some(v) => {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let resp = router.oneshot(b.body(body).expect("request")).await.expect("response");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Resp { status, headers, text, json }
+}
+
+/// A request through the TEST constructor (the grants routes mounted).
+async fn call(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, body: Option<Value>) -> Resp {
+    send(crate::grants::test_router(st), method, uri, tok, body).await
+}
+
+/// Assert the status FIRST (so a red run names the missing behaviour), then the
+/// D2 wire rules every grants response obeys: `Cache-Control: no-store`, and no
+/// `snapshot`, `secret_hash` or `code_challenge` anywhere in the body.
+fn expect(r: Resp, status: StatusCode) -> Resp {
+    assert_eq!(r.status, status, "unexpected status; body: {}", r.text);
+    let cc = r
+        .headers
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cc.contains("no-store"), "D2: every response carries Cache-Control: no-store, got {cc:?}");
+    for banned in ["snapshot", "secret_hash", "code_challenge"] {
+        assert!(!r.text.contains(banned), "D2: `{banned}` must never be on the wire: {}", r.text);
+    }
+    r
+}
+
+fn code(r: &Resp) -> &str {
+    r.json["restact_code"].as_str().unwrap_or("")
+}
+
+/// Create a grant over the API as `tok` for principal actor `actor`.
+async fn create(st: &Arc<AppState>, tok: &str, actor: &str, extra: Value) -> Value {
+    let mut body = json!({"actor": actor});
+    if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            b.insert(k.clone(), v.clone());
+        }
+    }
+    let r = expect(call(st, "POST", "/v1/tokens/grants", Some(tok), Some(body)).await, StatusCode::CREATED);
+    assert!(r.json["id"].is_string(), "{}", r.text);
+    r.json
+}
+
+fn list_ids(v: &Value) -> Vec<String> {
+    v["grants"]
+        .as_array()
+        .unwrap_or_else(|| panic!("list body must be {{\"grants\":[…]}}: {v}"))
+        .iter()
+        .filter_map(|g| g["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// A stored, live grant written straight to the store (bypassing the API).
+fn rec(subject: &str, actor: &str) -> GrantRecord {
+    let now = now_unix();
+    GrantRecord {
+        id: uniq("g"),
+        subject: subject.to_string(),
+        actor: GrantActor::Principal { sub: actor.to_string() },
+        read_only: true,
+        snapshot: GrantSnapshot::default(),
+        created_at: now,
+        expires_at: now + 3600,
+        label: None,
+        last_used_at: None,
+        secret_hash: None,
+        prefixes: None,
+    }
+}
+
+/// For the PR 1 router tests: store the grant so the strongest form of the
+/// assertion holds once grants exist (a live, exactly-matching grant must still
+/// not make a delegated token work). While the store is still the U1 stub it
+/// refuses with `Unsupported`; tolerating exactly that keeps these tests red
+/// for their OWN reason (the router answers), not for the missing store.
+fn put_if_supported(store: &Arc<dyn Store>, r: &GrantRecord) {
+    if let Err(e) = store.put_grant(r) {
+        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "put_grant: {e}");
+    }
+}
+
+fn stored(store: &Arc<dyn Store>, id: &str) -> Option<GrantRecord> {
+    store.grants().expect("store.grants()").into_iter().find(|g| g.id == id)
+}
+
+// =========================================================================
+// The store contract, on every backend
+// =========================================================================
+
+/// The grant store round-trips a record on every backend: put, list, replace by
+/// id, delete (and delete of an absent id is a no-op). Fails today because no
+/// store implements grants. Pins the stored shape the API tests rely on.
+#[test]
+fn grant_store_round_trips_a_record_on_every_backend() {
+    for b in backends() {
+        let n = b.name;
+        let mut r = rec(&uniq("alice"), &uniq("bob"));
+        r.label = Some("ci".into());
+        r.snapshot = GrantSnapshot {
+            roles: vec!["user".into()],
+            groups: vec!["eng".into()],
+            scopes: vec!["read".into()],
+            claims: [("dept".to_string(), "eng".to_string())].into(),
+        };
+        b.store.put_grant(&r).unwrap_or_else(|e| panic!("[{n}] put_grant: {e}"));
+        assert_eq!(stored(&b.store, &r.id).as_ref(), Some(&r), "[{n}] a stored grant reads back unchanged");
+
+        let mut r2 = r.clone();
+        r2.read_only = false;
+        b.store.put_grant(&r2).unwrap_or_else(|e| panic!("[{n}] replace: {e}"));
+        let all: Vec<_> = b.store.grants().expect("grants").into_iter().filter(|g| g.id == r.id).collect();
+        assert_eq!(all, vec![r2], "[{n}] put with an existing id replaces, never duplicates");
+
+        b.store.delete_grant(&r.id).unwrap_or_else(|e| panic!("[{n}] delete_grant: {e}"));
+        assert!(stored(&b.store, &r.id).is_none(), "[{n}] deleted grant is gone");
+        b.store.delete_grant(&r.id).unwrap_or_else(|e| panic!("[{n}] delete of an absent id is a no-op: {e}"));
+    }
+}
+
+// =========================================================================
+// AUTHZ/DELEG-GRANT-CRUD
+// =========================================================================
+
+/// DELEG-GRANT-CRUD: create 201, list contains it, get, PATCH, DELETE 204,
+/// then get 404; no response carries `snapshot`/`secret_hash`/`code_challenge`
+/// and every response is `no-store` (`expect` asserts both on every call).
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_grant_crud() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let at = token(&alice);
+
+        let before = now_unix();
+        let g = create(&st, &at, &bob, json!({"label": "marvin"})).await;
+        let id = g["id"].as_str().unwrap().to_string();
+        assert!(id.len() >= 22, "[{n}] id carries >= 128 random bits (>= 22 base64url / 32 hex chars): {id}");
+        assert_eq!(g["subject"], json!(alice), "[{n}]");
+        assert_eq!(g["actor"], json!({"kind": "principal", "sub": bob}), "[{n}]");
+        assert_eq!(g["read_only"], json!(true), "[{n}] read_only defaults to true when omitted");
+        assert_eq!(g["label"], json!("marvin"), "[{n}]");
+        let (c, e) = (g["created_at"].as_u64().unwrap(), g["expires_at"].as_u64().unwrap());
+        assert!(c >= before && c <= now_unix() + 1, "[{n}] created_at is now (unix seconds)");
+        assert!(e > c && e <= c + GRANT_MAX_TTL, "[{n}] expires_at in (created_at, created_at + max]");
+
+        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        assert!(list_ids(&list.json).contains(&id), "[{n}] the caller's list contains it: {}", list.text);
+
+        let got = expect(call(&st, "GET", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await, StatusCode::OK);
+        assert_eq!(got.json["id"], json!(id), "[{n}]");
+
+        let patched = expect(
+            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&at), Some(json!({"read_only": false, "label": "x"})))
+                .await,
+            StatusCode::OK,
+        );
+        assert_eq!(patched.json["read_only"], json!(false), "[{n}]");
+        assert_eq!(patched.json["label"], json!("x"), "[{n}]");
+        assert_eq!(stored(&b.store, &id).map(|r| r.read_only), Some(false), "[{n}] the PATCH is persisted");
+
+        let del = expect(call(&st, "DELETE", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NO_CONTENT);
+        assert!(del.text.is_empty(), "[{n}] 204 has no body");
+        expect(call(&st, "GET", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NOT_FOUND);
+        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        assert!(!list_ids(&list.json).contains(&id), "[{n}] a revoked grant is not listed");
+        // Again: 404 (D2).
+        expect(call(&st, "DELETE", &format!("/v1/tokens/grants/{id}"), Some(&at), None).await, StatusCode::NOT_FOUND);
+        // ...and a revoked grant cannot be revived by PATCH.
+        expect(
+            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&at), Some(json!({"label": "z"}))).await,
+            StatusCode::NOT_FOUND,
+        );
+    }
+}
+
+/// `ttl_seconds` is honoured when in range and CLAMPED (never refused) to
+/// `grantTtl.maxSeconds`; PATCH resets `expires_at` from now. Kills: the POST
+/// clamp, the PATCH clamp, PATCH not resetting from now.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_grant_ttl_is_honoured_clamped_and_reset_by_patch() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let at = token(&alice);
+
+        let g = create(&st, &at, &bob, json!({"ttl_seconds": 60})).await;
+        let (c, e) = (g["created_at"].as_u64().unwrap(), g["expires_at"].as_u64().unwrap());
+        assert_eq!(e - c, 60, "[{n}] an in-range ttl_seconds is honoured exactly");
+
+        let g = create(&st, &at, &bob, json!({"ttl_seconds": 4_000_000_000u64})).await;
+        let (c, e) = (g["created_at"].as_u64().unwrap(), g["expires_at"].as_u64().unwrap());
+        assert!(e - c <= GRANT_MAX_TTL, "[{n}] an over-max ttl is clamped to grantTtl.maxSeconds, got {}", e - c);
+        assert!(e - c > 60, "[{n}] ...but still a long grant, not refused or shortened to nothing");
+        let id = g["id"].as_str().unwrap();
+
+        let p = expect(
+            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&at), Some(json!({"ttl_seconds": 120}))).await,
+            StatusCode::OK,
+        );
+        let now = now_unix();
+        let e = p.json["expires_at"].as_u64().unwrap();
+        assert!(e >= now + 115 && e <= now + 125, "[{n}] PATCH resets expires_at from NOW (+120), got {} vs now {now}", e);
+
+        let p = expect(
+            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&at), Some(json!({"ttl_seconds": 4_000_000_000u64}))).await,
+            StatusCode::OK,
+        );
+        let e = p.json["expires_at"].as_u64().unwrap();
+        assert!(e <= now_unix() + GRANT_MAX_TTL, "[{n}] a PATCHed ttl is clamped too");
+    }
+}
+
+/// D2: the list is the caller's own live grants, NEWEST FIRST, paginated by
+/// `pageSize`/`pageToken` returning `nextPageToken` only while more remain.
+/// Kills: wrong order, no pagination, a token that repeats or skips an item.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_grant_list_is_newest_first_and_paginated() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let alice = uniq("alice");
+        let at = token(&alice);
+        let now = now_unix();
+        let mut ids = Vec::new();
+        for (i, age) in [300u64, 200, 100].iter().enumerate() {
+            let mut r = rec(&alice, &uniq("bob"));
+            r.created_at = now - age; // i = 0 oldest
+            b.store.put_grant(&r).expect("put");
+            ids.push((i, r.id));
+        }
+        let newest_first: Vec<String> = ids.iter().rev().map(|(_, id)| id.clone()).collect();
+
+        let all = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        assert_eq!(list_ids(&all.json), newest_first, "[{n}] newest first");
+        assert!(all.json.get("nextPageToken").is_none(), "[{n}] no nextPageToken when everything fit");
+
+        let p1 = expect(call(&st, "GET", "/v1/tokens/grants?pageSize=2", Some(&at), None).await, StatusCode::OK);
+        assert_eq!(list_ids(&p1.json), newest_first[..2].to_vec(), "[{n}] page 1");
+        let tok = p1.json["nextPageToken"].as_str().unwrap_or_else(|| panic!("[{n}] nextPageToken while more remain: {}", p1.text));
+        let p2 = expect(
+            call(&st, "GET", &format!("/v1/tokens/grants?pageSize=2&pageToken={tok}"), Some(&at), None).await,
+            StatusCode::OK,
+        );
+        assert_eq!(list_ids(&p2.json), newest_first[2..].to_vec(), "[{n}] page 2 resumes exactly after page 1");
+        assert!(p2.json.get("nextPageToken").is_none(), "[{n}] the last page has no nextPageToken");
+    }
+}
+
+/// D2: a stored grant that is expired is not listed, not gettable, not
+/// patchable, not deletable (404 for all). A live control grant beside it IS
+/// served, so a blanket 404 cannot pass. Kills the expiry check on every route.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_grant_expired_is_not_live_everywhere() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let alice = uniq("alice");
+        let at = token(&alice);
+        let mut dead = rec(&alice, &uniq("bob"));
+        dead.created_at = now_unix() - 7200;
+        dead.expires_at = now_unix() - 10;
+        let live = rec(&alice, &uniq("bob"));
+        b.store.put_grant(&dead).expect("put");
+        b.store.put_grant(&live).expect("put");
+
+        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        assert_eq!(list_ids(&list.json), vec![live.id.clone()], "[{n}] only the live grant is listed");
+        expect(call(&st, "GET", &format!("/v1/tokens/grants/{}", live.id), Some(&at), None).await, StatusCode::OK);
+        let uri = format!("/v1/tokens/grants/{}", dead.id);
+        expect(call(&st, "GET", &uri, Some(&at), None).await, StatusCode::NOT_FOUND);
+        expect(call(&st, "PATCH", &uri, Some(&at), Some(json!({"ttl_seconds": 600}))).await, StatusCode::NOT_FOUND);
+        assert!(stored(&b.store, &dead.id).is_some_and(|r| r.expires_at < now_unix()), "[{n}] a PATCH never revives an expired grant");
+        expect(call(&st, "DELETE", &uri, Some(&at), None).await, StatusCode::NOT_FOUND);
+    }
+}
+
+// =========================================================================
+// AUTHZ/DELEG-GRANT-NOT-YOURS
+// =========================================================================
+
+/// DELEG-GRANT-NOT-YOURS: a stranger's GET, PATCH and DELETE of alice's grant
+/// are `404`, byte-identical in substance to the answer for an id that never
+/// existed (no existence oracle), the grant is untouched afterwards, and the
+/// stranger's list omits it. The ACTOR is not the subject: bob gets the same
+/// `404` (only the subject manages a grant). Kills the ownership check on each
+/// of GET, PATCH, DELETE and on list.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_grant_not_yours() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob, carol) = (uniq("alice"), uniq("bob"), uniq("carol"));
+        let g = create(&st, &token(&alice), &bob, json!({"read_only": true, "label": "mine"})).await;
+        let id = g["id"].as_str().unwrap().to_string();
+        let before = stored(&b.store, &id).expect("stored");
+        let ghost = "deadbeefdeadbeefdeadbeefdeadbeef";
+
+        let norm = |r: &Resp, id: &str| -> Value {
+            let s = r.json.to_string().replace(id, "<id>");
+            let mut v: Value = serde_json::from_str(&s).unwrap_or(Value::Null);
+            if let Some(o) = v.as_object_mut() {
+                o.remove("restact_verb");
+            }
+            v
+        };
+
+        // bob is the ACTOR of alice's live grant, so his PATCH is the D2 actor
+        // rule's `403 delegation-bound`, not a `404` (tested in
+        // `deleg_actor_of_a_live_grant_cannot_mint_or_renew`); his GET/DELETE
+        // are the not-yours `404`.
+        for (who, is_actor) in [(token(&carol), false), (token(&bob), true)] {
+            for (method, body) in [
+                ("GET", None),
+                ("PATCH", Some(json!({"read_only": false, "label": "hijack", "ttl_seconds": 1}))),
+                ("DELETE", None),
+            ] {
+                if is_actor && method == "PATCH" {
+                    continue;
+                }
+                let theirs = expect(call(&st, method, &format!("/v1/tokens/grants/{id}"), Some(&who), body.clone()).await, StatusCode::NOT_FOUND);
+                let absent = expect(call(&st, method, &format!("/v1/tokens/grants/{ghost}"), Some(&who), body).await, StatusCode::NOT_FOUND);
+                assert_eq!(norm(&theirs, &id), norm(&absent, ghost), "[{n}] {method}: not-yours must be indistinguishable from absent");
+            }
+            let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&who), None).await, StatusCode::OK);
+            assert!(!list_ids(&list.json).contains(&id), "[{n}] list is the caller's OWN grants only");
+        }
+        assert_eq!(stored(&b.store, &id), Some(before), "[{n}] the refused PATCH/DELETE changed nothing");
+        expect(call(&st, "GET", &format!("/v1/tokens/grants/{id}"), Some(&token(&alice)), None).await, StatusCode::OK);
+    }
+}
+
+// =========================================================================
+// AUTHZ/DELEG-GRANT-ANON
+// =========================================================================
+
+/// DELEG-GRANT-ANON: no credential, or a credential that does not verify, is
+/// `401` on every route; nothing is created. Kills the anonymous refusal on each
+/// route (a handler that forgets it would serve or create as "anonymous").
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_grant_anon() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let g = create(&st, &token(&alice), &bob, json!({})).await;
+        let id = g["id"].as_str().unwrap();
+        let forged = crate::auth::mint_hs256(&json!({"sub": alice, "exp": 9_999_999_999u64}), b"some-other-secret");
+
+        for tok in [None, Some(forged.as_str())] {
+            for (method, uri, body) in [
+                ("POST", "/v1/tokens/grants".to_string(), Some(json!({"actor": bob}))),
+                ("GET", "/v1/tokens/grants".to_string(), None),
+                ("GET", format!("/v1/tokens/grants/{id}"), None),
+                ("PATCH", format!("/v1/tokens/grants/{id}"), Some(json!({"read_only": false}))),
+                ("DELETE", format!("/v1/tokens/grants/{id}"), None),
+            ] {
+                let r = expect(call(&st, method, &uri, tok, body).await, StatusCode::UNAUTHORIZED);
+                assert!(r.headers.contains_key(header::WWW_AUTHENTICATE), "[{n}] {method} {uri}: a 401 carries a challenge");
+            }
+        }
+        let all = b.store.grants().expect("grants");
+        assert_eq!(all.iter().filter(|g| g.subject == alice).count(), 1, "[{n}] nothing was created or changed anonymously");
+        assert!(stored(&b.store, id).is_some_and(|r| r.read_only), "[{n}] the anonymous PATCH changed nothing");
+    }
+}
+
+// =========================================================================
+// AUTHZ/DELEG-GRANT-SELF-ACTOR
+// =========================================================================
+
+/// DELEG-GRANT-SELF-ACTOR: an actor equal to the subject is `400`
+/// `invalid-input` and stores nothing. A different actor beside it succeeds
+/// (so a blanket 400 cannot pass). Kills the self-actor check.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_grant_self_actor() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let at = token(&alice);
+        let r = expect(
+            call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"actor": alice}))).await,
+            StatusCode::BAD_REQUEST,
+        );
+        assert_eq!(code(&r), "invalid-input", "[{n}] {}", r.text);
+        assert!(b.store.grants().expect("grants").iter().all(|g| g.subject != alice), "[{n}] nothing stored");
+        create(&st, &at, &bob, json!({})).await;
+    }
+}
+
+// =========================================================================
+// AUTHZ/DELEG-PREFIXES-REFUSED  (+ the stored-prefixes not-live case)
+// =========================================================================
+
+/// DELEG-PREFIXES-REFUSED: a `prefixes` member — a list, an empty list, `null`,
+/// or any other value — is `400` `invalid-input` ("workspace prefixes are not
+/// supported by this server") on POST and on PATCH, and creates or changes
+/// nothing: a PATCH that also carries a legitimate change applies NEITHER.
+/// Kills: the POST refusal, the PATCH refusal, a null/empty special-case
+/// ("never accepted and left unenforced"), partial application.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_prefixes_refused() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let at = token(&alice);
+        let g = create(&st, &at, &bob, json!({"label": "orig"})).await;
+        let id = g["id"].as_str().unwrap().to_string();
+        let untouched = stored(&b.store, &id).expect("stored");
+        let count = |s: &Arc<dyn Store>| s.grants().expect("grants").iter().filter(|g| g.subject == alice).count();
+
+        for prefixes in [json!(["ws/1"]), json!([]), Value::Null, json!("ws/1"), json!({}), json!(false)] {
+            let r = expect(
+                call(&st, "POST", "/v1/tokens/grants", Some(&at), Some(json!({"actor": bob, "prefixes": prefixes}))).await,
+                StatusCode::BAD_REQUEST,
+            );
+            assert_eq!(code(&r), "invalid-input", "[{n}] POST prefixes={prefixes}: {}", r.text);
+            assert!(
+                r.text.contains("workspace prefixes are not supported by this server"),
+                "[{n}] the refusal names the reason: {}",
+                r.text
+            );
+            assert_eq!(count(&b.store), 1, "[{n}] a refused POST created nothing (prefixes={prefixes})");
+
+            let r = expect(
+                call(
+                    &st,
+                    "PATCH",
+                    &format!("/v1/tokens/grants/{id}"),
+                    Some(&at),
+                    Some(json!({"read_only": false, "label": "changed", "prefixes": prefixes})),
+                )
+                .await,
+                StatusCode::BAD_REQUEST,
+            );
+            assert_eq!(code(&r), "invalid-input", "[{n}] PATCH prefixes={prefixes}: {}", r.text);
+            assert_eq!(stored(&b.store, &id), Some(untouched.clone()), "[{n}] a refused PATCH changed nothing (prefixes={prefixes})");
+        }
+    }
+}
+
+/// D1 (ruling 13): a STORED grant carrying `prefixes` (after a downgrade or a
+/// restore) is NOT LIVE — absent for get/list/patch/delete — while the same
+/// record without `prefixes` is served. Both a list and an empty list make it
+/// not live. Kills the liveness check's `prefixes` clause on every grants route.
+/// (The exchange, authentication and firing legs of this rule land with U2/U3;
+/// their tests are theirs.)
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_prefixes_grant_is_not_live() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let alice = uniq("alice");
+        let at = token(&alice);
+        let control = rec(&alice, &uniq("bob"));
+        let mut with_list = rec(&alice, &uniq("bob"));
+        with_list.prefixes = Some(json!(["ws/1"]));
+        let mut with_empty = rec(&alice, &uniq("bob"));
+        with_empty.prefixes = Some(json!([]));
+        for r in [&control, &with_list, &with_empty] {
+            b.store.put_grant(r).expect("put");
+        }
+
+        expect(call(&st, "GET", &format!("/v1/tokens/grants/{}", control.id), Some(&at), None).await, StatusCode::OK);
+        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        assert_eq!(list_ids(&list.json), vec![control.id.clone()], "[{n}] only the prefix-free grant is listed");
+        for dead in [&with_list, &with_empty] {
+            let uri = format!("/v1/tokens/grants/{}", dead.id);
+            expect(call(&st, "GET", &uri, Some(&at), None).await, StatusCode::NOT_FOUND);
+            expect(call(&st, "PATCH", &uri, Some(&at), Some(json!({"read_only": false}))).await, StatusCode::NOT_FOUND);
+            assert_eq!(stored(&b.store, &dead.id).as_ref(), Some(dead), "[{n}] a PATCH never edits a not-live grant");
+            expect(call(&st, "DELETE", &uri, Some(&at), None).await, StatusCode::NOT_FOUND);
+        }
+    }
+}
+
+// =========================================================================
+// The snapshot (D1): captured at creation, re-captured at every PATCH, never
+// on the wire, never wider than the presenting credential
+// =========================================================================
+
+/// D1: the snapshot is the creating credential's roles, groups, scopes and
+/// scalar claims; every PATCH re-captures it from the PRESENTING credential
+/// (replace, not merge — a narrower credential narrows it; a label-only PATCH
+/// re-captures too). Nothing of the actor joins it. Observed in the store, since
+/// it is never on the wire. Kills: no capture, capture from the wrong source,
+/// merge instead of replace, no re-capture on a PATCH that changes no authority.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_snapshot_is_captured_and_recaptured() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let wide = token_with(&alice, json!({"roles": ["user", "admin"], "groups": ["eng", "oncall"], "scope": "read write", "dept": "eng"}));
+        let g = create(&st, &wide, &bob, json!({})).await;
+        let id = g["id"].as_str().unwrap().to_string();
+
+        let s = stored(&b.store, &id).expect("stored").snapshot;
+        assert_eq!(s.roles, vec!["user", "admin"], "[{n}]");
+        assert_eq!(s.groups, vec!["eng", "oncall"], "[{n}]");
+        assert_eq!(s.scopes, vec!["read", "write"], "[{n}]");
+        assert_eq!(s.claims.get("dept").map(String::as_str), Some("eng"), "[{n}]");
+        assert!(!s.roles.iter().chain(&s.groups).any(|x| x.contains("bob")), "[{n}] nothing of the actor joins the snapshot");
+
+        // A label-only PATCH from a NARROWER credential re-captures (replaces).
+        let narrow = token_with(&alice, json!({"roles": ["user"], "groups": [], "scope": "read"}));
+        expect(
+            call(&st, "PATCH", &format!("/v1/tokens/grants/{id}"), Some(&narrow), Some(json!({"label": "again"}))).await,
+            StatusCode::OK,
+        );
+        let s = stored(&b.store, &id).expect("stored").snapshot;
+        assert_eq!(s.roles, vec!["user"], "[{n}] re-captured from the presenting credential, not merged");
+        assert!(s.groups.is_empty(), "[{n}] a group the renewing credential lacks is gone");
+        assert_eq!(s.scopes, vec!["read"], "[{n}]");
+        assert!(!s.claims.contains_key("dept"), "[{n}] scalar claims are replaced too");
+    }
+}
+
+/// D2: nothing secret reaches the wire even when the stored record holds it.
+/// A record with a `secret_hash` and a snapshot full of sentinels is served by
+/// GET, list and PATCH with neither key nor value present. Kills a handler that
+/// serialises the stored record wholesale.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_stored_secrets_never_reach_the_wire() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let alice = uniq("alice");
+        let at = token(&alice);
+        let mut r = rec(&alice, &uniq("bob"));
+        r.secret_hash = Some("SENTINEL-SECRET-HASH".into());
+        r.snapshot = GrantSnapshot {
+            roles: vec!["SENTINEL-ROLE".into()],
+            groups: vec!["SENTINEL-GROUP".into()],
+            scopes: vec!["SENTINEL-SCOPE".into()],
+            claims: [("k".to_string(), "SENTINEL-CLAIM".to_string())].into(),
+        };
+        b.store.put_grant(&r).expect("put");
+        let uri = format!("/v1/tokens/grants/{}", r.id);
+        let got = expect(call(&st, "GET", &uri, Some(&at), None).await, StatusCode::OK);
+        let list = expect(call(&st, "GET", "/v1/tokens/grants", Some(&at), None).await, StatusCode::OK);
+        // PATCH re-captures the snapshot from alice's token; the SENTINELs are gone from the store
+        // but a handler that echoed the stored record before the update would still leak them.
+        let patched = expect(call(&st, "PATCH", &uri, Some(&at), Some(json!({"label": "p"}))).await, StatusCode::OK);
+        for body in [&got.text, &list.text, &patched.text] {
+            assert!(!body.contains("SENTINEL"), "[{n}] stored secret material leaked: {body}");
+        }
+    }
+}
+
+// =========================================================================
+// D2 rules that need no later PR: sub-token callers, and the actor of a live
+// grant (the "actor adds nothing" half of DELEG-ACTOR-NO-MINT)
+// =========================================================================
+
+/// D7/D2: a path-scoped sub-token is `403` `delegation-bound` on every grants
+/// route, and cannot create or change anything. Kills the sub-token refusal on
+/// each route (the sub-token's own `deny_unscoped` is not on this path).
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_subtoken_caller_is_refused_on_the_grants_api() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let at = token(&alice);
+        let g = create(&st, &at, &bob, json!({})).await;
+        let id = g["id"].as_str().unwrap().to_string();
+        let before = stored(&b.store, &id).expect("stored");
+
+        let obj = uniq("ws");
+        let put = send(crate::grants::test_router(&st), "PUT", &format!("/v1/{obj}"), Some(&at), Some(json!({"name": "x"}))).await;
+        assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
+        let m = send(crate::grants::test_router(&st), "POST", "/v1/tokens/sub", Some(&at), Some(json!({"prefix": obj}))).await;
+        assert_eq!(m.status, StatusCode::OK, "{}", m.text);
+        let sub = m.json["token"].as_str().expect("sub-token").to_string();
+
+        for (method, uri, body) in [
+            ("POST", "/v1/tokens/grants".to_string(), Some(json!({"actor": bob}))),
+            ("GET", "/v1/tokens/grants".to_string(), None),
+            ("GET", format!("/v1/tokens/grants/{id}"), None),
+            ("PATCH", format!("/v1/tokens/grants/{id}"), Some(json!({"read_only": false}))),
+            ("DELETE", format!("/v1/tokens/grants/{id}"), None),
+        ] {
+            let r = expect(call(&st, method, &uri, Some(&sub), body).await, StatusCode::FORBIDDEN);
+            assert_eq!(code(&r), "delegation-bound", "[{n}] {method} {uri}: {}", r.text);
+        }
+        assert_eq!(stored(&b.store, &id), Some(before), "[{n}] the sub-token changed nothing");
+    }
+}
+
+/// DELEG-ACTOR-NO-MINT (grants-API legs; its sub-token leg is conformance-only
+/// here): while alice's grant to bob is live, bob's OWN bearer is `403`
+/// `delegation-bound` on POST, and on PATCH of a grant bob made earlier; his GET
+/// and DELETE of his own grants are unaffected; a stranger mints normally. Once
+/// the grant is gone, expired, or carries `prefixes` (not live), its actor mints
+/// again. Kills: the actor check on POST, on PATCH, its over-reach onto
+/// GET/DELETE, and its liveness clause (revoked / expired / prefixes).
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob, carol, stranger) = (uniq("alice"), uniq("bob"), uniq("carol"), uniq("stranger"));
+        let bt = token(&bob);
+        // Bob mints a grant of his own BEFORE becoming an actor.
+        let mine = create(&st, &bt, &carol, json!({})).await;
+        let mine_id = mine["id"].as_str().unwrap().to_string();
+        // Alice delegates to bob.
+        let ag = create(&st, &token(&alice), &bob, json!({})).await;
+        let ag_id = ag["id"].as_str().unwrap().to_string();
+
+        let r = expect(call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await, StatusCode::FORBIDDEN);
+        assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
+        let r = expect(
+            call(&st, "PATCH", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), Some(json!({"read_only": false}))).await,
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(code(&r), "delegation-bound", "[{n}] {}", r.text);
+        assert_eq!(stored(&b.store, &mine_id).map(|g| g.read_only), Some(true), "[{n}] the refused PATCH changed nothing");
+
+        expect(call(&st, "GET", "/v1/tokens/grants", Some(&bt), None).await, StatusCode::OK);
+        expect(call(&st, "GET", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), None).await, StatusCode::OK);
+        // The stranger mints normally.
+        create(&st, &token(&stranger), &carol, json!({})).await;
+        // Revoking is always allowed.
+        expect(call(&st, "DELETE", &format!("/v1/tokens/grants/{mine_id}"), Some(&bt), None).await, StatusCode::NO_CONTENT);
+
+        // Alice revokes: bob is no longer an actor of a live grant.
+        expect(call(&st, "DELETE", &format!("/v1/tokens/grants/{ag_id}"), Some(&token(&alice)), None).await, StatusCode::NO_CONTENT);
+        create(&st, &bt, &carol, json!({})).await;
+
+        // Expired and prefixes-carrying grants are not live, so they do not bind their actor.
+        let (dead_actor, prefix_actor) = (uniq("exp"), uniq("pfx"));
+        let mut expired = rec(&alice, &dead_actor);
+        expired.created_at = now_unix() - 7200;
+        expired.expires_at = now_unix() - 10;
+        let mut prefixed = rec(&alice, &prefix_actor);
+        prefixed.prefixes = Some(json!(["ws/1"]));
+        b.store.put_grant(&expired).expect("put");
+        b.store.put_grant(&prefixed).expect("put");
+        create(&st, &token(&dead_actor), &carol, json!({})).await;
+        create(&st, &token(&prefix_actor), &carol, json!({})).await;
+    }
+}
+
+// =========================================================================
+// PR 1 state, through the ORDINARY router (no test constructor)
+// =========================================================================
+
+/// PR 1 state: until PR 2 advertises, every new route answers `404` on the
+/// ordinary router for every caller (an authenticated owner, an anonymous one),
+/// whatever the method, and creates nothing. Kills any route registered live on
+/// the ordinary router in PR 1 (and keeps the `404` honest after the implementer
+/// wires the test constructor).
+#[tokio::test(flavor = "multi_thread")]
+async fn pr1_every_grants_route_is_404_on_the_ordinary_router() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let live = rec(&alice, &bob);
+        put_if_supported(&b.store, &live);
+        let at = token(&alice);
+        let id = &live.id;
+        for tok in [Some(at.as_str()), None] {
+            for (method, uri, body) in [
+                ("POST", "/v1/tokens/grants".to_string(), Some(json!({"actor": bob}))),
+                ("GET", "/v1/tokens/grants".to_string(), None),
+                ("GET", format!("/v1/tokens/grants/{id}"), None),
+                ("PATCH", format!("/v1/tokens/grants/{id}"), Some(json!({"read_only": false}))),
+                ("DELETE", format!("/v1/tokens/grants/{id}"), None),
+            ] {
+                let r = send(crate::build_router(st.clone(), Vec::new()), method, &uri, tok, body).await;
+                assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] PR 1: {method} {uri} must be 404 on the ordinary router: {}", r.text);
+            }
+        }
+        if let Ok(all) = b.store.grants() {
+            let mine: Vec<_> = all.iter().filter(|g| g.subject == alice).collect();
+            assert_eq!(mine.len(), 1, "[{n}] nothing created");
+            assert_eq!((mine[0].read_only, mine[0].label.clone()), (true, None), "[{n}] and nothing changed");
+        }
+    }
+}
+
+/// PR 1 state: authentication refuses EVERY delegated token with `401` until
+/// PR 2 advertises, even one that is correctly signed, names a live stored
+/// grant, and matches it exactly (subject, actor, grant id): `aud` containing
+/// `restact-delegated` (string or array form), `act.sub`, `grant`. A control
+/// ordinary bearer on the same route is served. Kills a verifier that
+/// recognises delegated tokens early, or that ignores the `aud` marker and so
+/// would serve the token as alice's ordinary bearer.
+#[tokio::test(flavor = "multi_thread")]
+async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let live = rec(&alice, &bob);
+        put_if_supported(&b.store, &live);
+        let at = token(&alice);
+        let obj = uniq("ws");
+        let put = send(crate::build_router(st.clone(), Vec::new()), "PUT", &format!("/v1/{obj}"), Some(&at), Some(json!({"name": "x"}))).await;
+        assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
+
+        let control = send(crate::build_router(st.clone(), Vec::new()), "GET", &format!("/v1/{obj}"), Some(&at), None).await;
+        assert_eq!(control.status, StatusCode::OK, "[{n}] control: the ordinary bearer is served: {}", control.text);
+
+        for aud in [json!("restact-delegated"), json!(["other", "restact-delegated"])] {
+            let delegated = crate::auth::mint_hs256(
+                &json!({
+                    "sub": alice, "aud": aud, "act": {"sub": bob}, "grant": live.id,
+                    "iat": now_unix(), "exp": now_unix() + 600,
+                }),
+                SECRET,
+            );
+            for method in ["GET", "HEAD"] {
+                let r = send(crate::build_router(st.clone(), Vec::new()), method, &format!("/v1/{obj}"), Some(&delegated), None).await;
+                assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] PR 1: a delegated token (aud={aud}) is refused 401, never served as alice: {}", r.text);
+            }
+        }
+    }
+}
