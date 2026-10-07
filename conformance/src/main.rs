@@ -1462,6 +1462,42 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
         let del = [("authorization", ah.as_str()), ("if-match", cur.as_str())];
         status(&c.send("DELETE", "/v1/conf:cvc/code", &del, None)?, 204)
     });
+    // ADR-0109 D6 c: the code of a lifecycle hook (a reserved `on…` verb, which runs
+    // under its owner's authority) is the OWNER's to replace or roll back, for every
+    // caller, whatever `$policy` grants. Not gated on any token: it needs only the
+    // `lifecycle-hooks` feature. An ordinary verb under the same grant is the control.
+    r.run("AUTHZ/HOOK-CODE-OWNER-ONLY", "§Lifecycle hooks (ADR-0109 D6 c)", Level::Optional("lifecycle-hooks"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let wc = fixture("RESTACT_FIX_WC");
+        let wasm_a = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let wasm_b = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        let json_a = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let rb_b = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        // alice owns a hook and a plain verb; bob is write-granted on both.
+        status(&c.send("POST", "/v1/modules?verb=confhk/%7Bid%7D:onChange&kind=action&object=allow", &wasm_a, Some(&demo))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=conf:hkctl&kind=action", &wasm_a, Some(&demo))?, 201)?;
+        // The first history entry's hash (the rollback target) is the code ETag.
+        let a_only = [("authorization", ah.as_str())];
+        let tag = c.send("GET", "/v1/conf:hkctl/code", &a_only, None)?.etag.ok_or("no ETag on GET code")?;
+        let body = format!("{{\"sha256\":\"{}\"}}", tag.trim_matches('"'));
+        for u in ["/v1/confhk/%7Bid%7D:onChange/policy", "/v1/conf:hkctl/policy"] {
+            let grant = format!("{{\"write\":[\"owner\",\"sub:{}\"]}}", "bob");
+            status(&c.send("PUT", u, &json_a, Some(grant.as_bytes()))?, 204)?;
+        }
+        for u in ["/v1/confhk/%7Bid%7D:onChange", "/v1/conf:hkctl"] {
+            status(&c.send("PUT", &format!("{u}/code"), &wasm_a, Some(&wc))?, 204)?;
+        }
+        // The hook: bob's PUT :verb/code, rollback and redeploy are all 403.
+        status(&c.send("PUT", "/v1/confhk/%7Bid%7D:onChange/code", &wasm_b, Some(&demo))?, 403)?;
+        status(&c.send("POST", "/v1/confhk/%7Bid%7D:onChange/rollback", &rb_b, Some(body.as_bytes()))?, 403)?;
+        status(&c.send("POST", "/v1/modules?verb=confhk/%7Bid%7D:onChange&kind=action&object=allow", &wasm_b, Some(&demo))?, 403)?;
+        // The hook: the owner may roll back (the refusals changed nothing) and replace.
+        status(&c.send("POST", "/v1/confhk/%7Bid%7D:onChange/rollback", &json_a, Some(body.as_bytes()))?, 204)?;
+        status(&c.send("PUT", "/v1/confhk/%7Bid%7D:onChange/code", &wasm_a, Some(&wc))?, 204)?;
+        // Control: the same grant on a plain verb still reaches its code.
+        status(&c.send("POST", "/v1/conf:hkctl/rollback", &rb_b, Some(body.as_bytes()))?, 204)?;
+        status(&c.send("PUT", "/v1/conf:hkctl/code", &wasm_b, Some(&wc))?, 204)
+    });
     // D11: authorization is decided before the precondition.
     r.run("AUTHZ/COND-VERB-AUTHZ-FIRST", "§Conditional verb management (ADR-0108 D11)", vcond, |c| {
         let demo = fixture("RESTACT_FIX_DEMO");

@@ -2933,6 +2933,185 @@ async fn rollback_runs_as_owner_verb_only_owner_may_roll_back() {
     assert_eq!(s, StatusCode::NO_CONTENT, "{b}");
 }
 
+// =========================================================================
+// ADR-0109 D6 c — HOOK-CODE-OWNER-ONLY: replacing or rolling back the code of
+// a lifecycle hook (a reserved `on…` verb) is owner-only for EVERY caller,
+// whatever `$policy` grants and whether or not any token/delegation is in play.
+// Each enforcement site is its own test (PUT :verb/code, POST :verb/rollback,
+// POST /v1/modules redeploy) so dropping any one guard fails exactly its test.
+// Every case runs once per store backend: in-memory always; PostgreSQL when built
+// `--features postgres` with `RESTACT_DATABASE_URL` set (else that variant skips).
+// =========================================================================
+
+/// A fixture these cases cannot run without. Unlike `require!` this never turns a
+/// missing artifact into a silent pass: these tests are a security pin, and a
+/// skipped pin is no pin.
+fn require_fixture(rel: &str) -> Vec<u8> {
+    read_artifact(rel).unwrap_or_else(|| panic!("{rel} is not built; build the example fixtures"))
+}
+
+/// Fixture for one case: alice owns a lifecycle hook (`kind` = hook) or a plain
+/// verb, with bob write-granted on its `$policy`; the verb has two history entries.
+struct HookCase {
+    st: Arc<AppState>,
+    alice: String,
+    bob: String,
+    /// `/v1/<route>` with the route percent-encoded.
+    uri: String,
+    /// The `POST /v1/modules?…` query that (re)deploys the verb.
+    query: String,
+    demo: Vec<u8>,
+    wc: Vec<u8>,
+}
+
+impl HookCase {
+    async fn new(st: Arc<AppState>, tag: &str, hook: bool) -> Self {
+        let demo = require_fixture(DEMO);
+        let wc = require_fixture(WC);
+        let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+        let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+        let (uri, query) = if hook {
+            (
+                format!("/v1/hk{tag}/%7Bid%7D:onCreate"),
+                format!("verb=hk{tag}/{{id}}:onCreate&kind=action&object=allow"),
+            )
+        } else {
+            (format!("/v1/hkctl{tag}:op"), format!("verb=hkctl{tag}:op&kind=action"))
+        };
+        assert_eq!(upload_as(&st, &query, &alice, &demo).await.0, StatusCode::CREATED);
+        assert_eq!(
+            put_json_as(&st, &format!("{uri}/policy"), &alice, br#"{"write":["owner","sub:bob"]}"#).await,
+            StatusCode::NO_CONTENT,
+            "alice grants bob write on {uri}"
+        );
+        assert_eq!(put_code_as(&st, &format!("{uri}/code"), &alice, &wc).await, StatusCode::NO_CONTENT);
+        Self { st, alice, bob, uri, query, demo, wc }
+    }
+    fn demo_sha(&self) -> String {
+        crate::store::sha256_hex(&self.demo)
+    }
+}
+
+async fn hook_put_code_denied_to_write_grantee(st: Arc<AppState>, tag: &str) {
+    let c = HookCase::new(st, tag, true).await;
+    assert_eq!(
+        put_code_as(&c.st, &format!("{}/code", c.uri), &c.bob, &c.demo).await,
+        StatusCode::FORBIDDEN,
+        "a non-owner's PUT :verb/code on a lifecycle hook must be 403 even with a write grant"
+    );
+}
+
+async fn hook_rollback_denied_to_write_grantee(st: Arc<AppState>, tag: &str) {
+    let c = HookCase::new(st, tag, true).await;
+    let (s, b) = rollback_as(&c.st, &format!("{}/rollback", c.uri), &c.bob, &c.demo_sha(), None, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a non-owner's rollback of a hook must be 403: {b}");
+}
+
+async fn hook_redeploy_denied_to_write_grantee(st: Arc<AppState>, tag: &str) {
+    let c = HookCase::new(st, tag, true).await;
+    let (s, b) = upload_as(&c.st, &c.query, &c.bob, &c.demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a non-owner's POST redeploy of a hook must be 403: {b}");
+}
+
+/// The owner is unaffected, and a refused non-owner attempt changes nothing.
+async fn hook_owner_may_replace_and_roll_back(st: Arc<AppState>, tag: &str) {
+    let c = HookCase::new(st, tag, true).await;
+    // A refused attempt first: it must not poison the owner's later success.
+    let _ = put_code_as(&c.st, &format!("{}/code", c.uri), &c.bob, &c.demo).await;
+    assert_eq!(
+        put_code_as(&c.st, &format!("{}/code", c.uri), &c.alice, &c.demo).await,
+        StatusCode::NO_CONTENT,
+        "the owner's PUT :verb/code on a hook succeeds"
+    );
+    assert_eq!(put_code_as(&c.st, &format!("{}/code", c.uri), &c.alice, &c.wc).await, StatusCode::NO_CONTENT);
+    let (s, b) = rollback_as(&c.st, &format!("{}/rollback", c.uri), &c.alice, &c.demo_sha(), None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "the owner's rollback of a hook succeeds: {b}");
+    let (s, b) = upload_as(&c.st, &c.query, &c.alice, &c.demo).await;
+    assert_eq!(s, StatusCode::CREATED, "the owner's redeploy of a hook succeeds: {b}");
+}
+
+/// Control: an ordinary (non-hook) verb keeps today's behaviour — the same write
+/// grant DOES reach its code, by every interface.
+async fn plain_verb_write_grantee_unchanged(st: Arc<AppState>, tag: &str) {
+    let c = HookCase::new(st, tag, false).await;
+    // Head is word_count (alice's setup PUT); history holds demo behind it.
+    let (s, b) = rollback_as(&c.st, &format!("{}/rollback", c.uri), &c.bob, &c.demo_sha(), None, None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "an ordinary write-grantee may still roll back a non-hook verb: {b}");
+    assert_eq!(
+        put_code_as(&c.st, &format!("{}/code", c.uri), &c.bob, &c.wc).await,
+        StatusCode::NO_CONTENT,
+        "an ordinary write-grantee may still replace a non-hook verb's code"
+    );
+    let (s, b) = upload_as(&c.st, &c.query, &c.bob, &c.demo).await;
+    assert_eq!(s, StatusCode::CREATED, "an ordinary write-grantee may still redeploy a non-hook verb: {b}");
+}
+
+#[tokio::test]
+async fn hook_put_code_owner_only_mem() {
+    hook_put_code_denied_to_write_grantee(auth_state(), "mem").await;
+}
+#[tokio::test]
+async fn hook_rollback_owner_only_mem() {
+    hook_rollback_denied_to_write_grantee(auth_state(), "mem").await;
+}
+#[tokio::test]
+async fn hook_redeploy_owner_only_mem() {
+    hook_redeploy_denied_to_write_grantee(auth_state(), "mem").await;
+}
+#[tokio::test]
+async fn hook_owner_replace_and_rollback_mem() {
+    hook_owner_may_replace_and_roll_back(auth_state(), "mem").await;
+}
+#[tokio::test]
+async fn hook_control_plain_verb_unchanged_mem() {
+    plain_verb_write_grantee_unchanged(auth_state(), "mem").await;
+}
+
+/// The PostgreSQL-backed `AppState`: `None` (skip, loudly) unless
+/// `RESTACT_DATABASE_URL` is set — the same posture as `scripts/postgres-test.sh`.
+#[cfg(feature = "postgres")]
+fn pg_auth_state() -> Option<Arc<AppState>> {
+    let url = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())?;
+    std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+    let pg = crate::pg::connect(&url).expect("connect postgres");
+    let exec = WasmtimeExecutor::new(pg.store).expect("exec");
+    Some(mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()))
+}
+
+/// Unique per run: a persistent database never sees a route collision.
+#[cfg(feature = "postgres")]
+fn pg_tag() -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("pg{}x{}", std::process::id(), n)
+}
+
+#[cfg(feature = "postgres")]
+macro_rules! hook_pg_case {
+    ($name:ident, $scenario:ident) => {
+        #[tokio::test(flavor = "multi_thread")]
+        async fn $name() {
+            let Some(st) = pg_auth_state() else {
+                eprintln!("SKIP {}: RESTACT_DATABASE_URL unset", stringify!($name));
+                return;
+            };
+            $scenario(st, &pg_tag()).await;
+        }
+    };
+}
+#[cfg(feature = "postgres")]
+hook_pg_case!(hook_put_code_owner_only_pg, hook_put_code_denied_to_write_grantee);
+#[cfg(feature = "postgres")]
+hook_pg_case!(hook_rollback_owner_only_pg, hook_rollback_denied_to_write_grantee);
+#[cfg(feature = "postgres")]
+hook_pg_case!(hook_redeploy_owner_only_pg, hook_redeploy_denied_to_write_grantee);
+#[cfg(feature = "postgres")]
+hook_pg_case!(hook_owner_replace_and_rollback_pg, hook_owner_may_replace_and_roll_back);
+#[cfg(feature = "postgres")]
+hook_pg_case!(hook_control_plain_verb_unchanged_pg, plain_verb_write_grantee_unchanged);
+
 /// D5 — a rollback on an invoker-granted verb is refused to a non-owner
 /// write-grantee, mirroring ADR-0084's D3 extension of the same rule.
 #[tokio::test]
