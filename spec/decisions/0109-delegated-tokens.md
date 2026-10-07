@@ -184,7 +184,8 @@ purpose.
 **Rate limits.** The endpoint is rate-limited per actor and per source, with `429` `quota`. A
 failed exchange counts against the presenting source and actor, never against the grant, so a
 party that learns a grant id cannot exhaust its actor's refreshes. A limit never refuses a proof
-that verifies; `429` replaces only a failure (stackumi ruling 34).
+that verifies; `429` replaces only a failure (stackumi ruling 34). A host MAY still evaluate a
+limited key's failing request in full: the limit changes the answer, it does not shed load.
 
 **Success** is `200`, sent with `Cache-Control: no-store`:
 
@@ -1424,9 +1425,9 @@ review's X1). Neither changes a behaviour the ADR approved; each states one the 
   bearer, a matching secret and a valid single-use code proceed whatever the state of their source
   or actor key. A failure from a key that has used up its budget answers `429` `quota`
   (with `Retry-After`) instead of its own status and is not counted again. Reusing a superseded
-  secret revokes the grant whatever the source. Guessing gains nothing from a limited source's
-  valid proofs: secrets are 256 bits, codes are single-use and random, and a bearer is an
-  HMAC-verified credential.
+  secret revokes the grant whatever the source. A limited source's guesses are still evaluated,
+  and they gain nothing: secrets are 256 bits, codes are single-use and random, and a bearer is
+  an HMAC-verified credential.
 - **Codes and secrets in the store.** A client grant's one-time code is stored as a hash with its
   PKCE challenge and deadline, and the first redeem attempt clears it. Superseded secrets are kept
   as hashes, the most recent 256. An older one is an ordinary `401`, not a revocation.
@@ -1442,3 +1443,7 @@ review's X1). Neither changes a behaviour the ADR approved; each states one the 
 - *The key map is bounded.* At most 10,000 keys are tracked per window. While the map is full of
   live windows, a failure from a key it does not track answers `429` (fail closed), so flooding
   distinct keys cannot buy an unlimited one.
+- *The limiter does not shed load.* A limited key's failing request is still fully evaluated (an
+  HMAC verify, a grant read, a SHA-256, and for redeem a `consume_client_code` transaction); only
+  the answer changes to `429`. It tells well-behaved callers to back off but does not protect the
+  host's CPU or store from a flood, which is the operator's proxy to handle.

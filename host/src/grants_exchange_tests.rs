@@ -719,8 +719,9 @@ fn x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret() {
 // Rate limits (D3): per source and per actor, never per grant
 // =========================================================================
 
-/// A source that keeps failing gets `429` `quota` with `Retry-After`, and is then
-/// refused even a valid exchange (the limiter refuses before it looks). It is
+/// A source that keeps failing gets `429` `quota` with `Retry-After` on its next
+/// FAILURE, but a valid exchange from it still succeeds (ruling 34: a limit
+/// never refuses a proof that verifies). It is
 /// keyed by SOURCE: every failure here is a different stranger, so no actor key
 /// can be what trips. The real actor from another source is untouched, so the
 /// GRANT is not the key (a party that learns a grant id cannot exhaust its
@@ -920,8 +921,16 @@ async fn deleg_no_redelegation_at_the_token_endpoints() {
         // Redeem: refused, and the refusal does NOT spend the code.
         let (cg, verifier) = client_grant(&st, &at, json!({})).await;
         for (label, t) in [("delegated", &delegated), ("sub-token", &sub)] {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(REDEEM)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {t}"))
+                .body(Body::from(json!({"code": cg["code"], "code_verifier": verifier}).to_string()))
+                .expect("request");
+            req.extensions_mut().insert(axum::extract::ConnectInfo(fresh_source()));
             let r = status(
-                call(&st, "POST", REDEEM, Some(t), Some(json!({"code": cg["code"], "code_verifier": verifier}))).await,
+                resp_of(crate::grants::test_router(&st).oneshot(req).await.expect("response")).await,
                 StatusCode::FORBIDDEN,
             );
             assert_eq!(code(&r), "delegation-bound", "[{n}] {label} on redeem: {}", r.text);
@@ -1212,6 +1221,41 @@ async fn deleg_client_reuse_of_a_superseded_secret_revokes_the_grant() {
         status(xchg(&st, &gid, &s0, SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
         assert!(stored(&b.store, &gid).is_none_or(|g| !g.is_live(now_unix())), "[{n}] a secret two rotations old revokes too");
         status(xchg(&st, &gid, &s2, SECRET_TYPE).await, StatusCode::UNAUTHORIZED);
+    }
+}
+
+/// Ruling 34 on the client-secret path, from a source that is already limited:
+/// a VALID secret still exchanges, and REUSE of the superseded one is the `429`
+/// answer yet still revokes the grant (ADR-0109 D8: "whatever the source").
+/// Kills: a limit check ahead of the secret success path, and one ahead of the
+/// reuse revoke.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_limited_source_still_exchanges_a_secret_and_reuse_still_revokes() {
+    let _g = client_lock().await;
+    for b in backends() {
+        let n = b.name;
+        let st = state_on(b.store.clone());
+        let (gid, s0, _) = signed_in(&st, &token(&uniq("alice"))).await;
+        let src = fresh_source();
+        let mut limited = false;
+        for i in 0..400 {
+            let r = xchg_raw(&st, &base(&gid, &uniq("garbage"), SECRET_TYPE), None, src).await;
+            if r.status == StatusCode::TOO_MANY_REQUESTS {
+                limited = true;
+                break;
+            }
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] attempt {i}: {}", r.text);
+        }
+        assert!(limited, "[{n}] the source never became limited");
+        // A valid secret from the limited source succeeds ...
+        ok(xchg_raw(&st, &base(&gid, &s0, SECRET_TYPE), None, src).await);
+        // ... and reuse of the superseded one is the 429 answer AND revokes.
+        let r = xchg_raw(&st, &base(&gid, &s0, SECRET_TYPE), None, src).await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] {}", r.text);
+        assert!(
+            stored(&b.store, &gid).is_none_or(|g| !g.is_live(now_unix())),
+            "[{n}] reuse from a limited source must revoke"
+        );
     }
 }
 

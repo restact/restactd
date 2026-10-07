@@ -842,8 +842,9 @@ const FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 /// is simply not tracked, so memory stays bounded under a flood of distinct keys.
 pub(crate) const FAIL_MAP_MAX: usize = 10_000;
 
-/// A fixed-window counter of failures, `limited` before the work and `record`
-/// after a failure.
+/// A fixed-window counter of failures: `record` after a failure, and `limited`
+/// consulted only once a request has failed (it picks the 429 answer; it never
+/// refuses work up front).
 pub(crate) struct FailLimiter {
     limit: u32,
     map: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
@@ -922,13 +923,13 @@ pub(crate) fn source_of(req: &axum::extract::Request) -> String {
             std::net::IpAddr::V4(v4) => v4.to_string(),
             // A dual-stack listener presents an IPv4 peer as `::ffff:a.b.c.d`,
             // whose /64 is all zeros: key it as the IPv4 address it is.
-            std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => {
-                v6.to_ipv4_mapped().map(|v4| v4.to_string()).unwrap_or_default()
-            }
-            std::net::IpAddr::V6(v6) => {
-                let s = v6.segments();
-                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
-            }
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => {
+                    let s = v6.segments();
+                    format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+                }
+            },
         },
         None => "unknown".into(),
     }
