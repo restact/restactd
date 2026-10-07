@@ -183,7 +183,8 @@ purpose.
 
 **Rate limits.** The endpoint is rate-limited per actor and per source, with `429` `quota`. A
 failed exchange counts against the presenting source and actor, never against the grant, so a
-party that learns a grant id cannot exhaust its actor's refreshes.
+party that learns a grant id cannot exhaust its actor's refreshes. A limit never refuses a proof
+that verifies; `429` replaces only a failure (stackumi ruling 34).
 
 **Success** is `200`, sent with `Cache-Control: no-store`:
 
@@ -1417,6 +1418,27 @@ review's X1). Neither changes a behaviour the ADR approved; each states one the 
   token included, is the D3 step 1 `400` `invalid_request`. A sub-token or delegated token as the
   `actor_token` is the D3 step 3 `403` `delegation-bound`. A sub-token as the bearer of a grants API
   call is `403`. The conformance case `AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN` reads accordingly.
+- **A limit never refuses a proof that verifies; `429` replaces only a failure (ruling 34).** The
+  source is the TCP peer, so a party with no credentials could otherwise lock every caller behind
+  a shared peer (a reverse proxy, loopback, a NAT) out of the exchange and of redeem. A verified
+  bearer, a matching secret and a valid single-use code proceed whatever the state of their source
+  or actor key. A failure from a key that has used up its budget answers `429` `quota`
+  (with `Retry-After`) instead of its own status and is not counted again. Reusing a superseded
+  secret revokes the grant whatever the source. Guessing gains nothing from a limited source's
+  valid proofs: secrets are 256 bits, codes are single-use and random, and a bearer is an
+  HMAC-verified credential.
 - **Codes and secrets in the store.** A client grant's one-time code is stored as a hash with its
   PKCE challenge and deadline, and the first redeem attempt clears it. Superseded secrets are kept
   as hashes, the most recent 256. An older one is an ordinary `401`, not a revocation.
+
+**Honest limit 21. The reference host's exchange and redeem rate limits are coarse.**
+- *The source is the TCP peer.* Every caller behind a proxy shares one source, and
+  `X-Forwarded-For` is never read (it is the caller's own claim). An IPv6 peer is keyed by its
+  /64, and an IPv4-mapped IPv6 peer by its IPv4 address. A shared source reaches its budget
+  sooner, which costs those callers only a `429` in place of a failure, never a valid proof
+  (ruling 34).
+- *State is per process.* The counters are in memory, so N nodes give N times the budget, and a
+  restart clears them.
+- *The key map is bounded.* At most 10,000 keys are tracked per window. While the map is full of
+  live windows, a failure from a key it does not track answers `429` (fail closed), so flooding
+  distinct keys cannot buy an unlimited one.

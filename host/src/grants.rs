@@ -840,29 +840,38 @@ const FAILS_PER_ACTOR: u32 = 20;
 const FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 /// Past this many tracked keys, expired windows are swept; still full, a NEW key
 /// is simply not tracked, so memory stays bounded under a flood of distinct keys.
-const FAIL_MAP_MAX: usize = 10_000;
+pub(crate) const FAIL_MAP_MAX: usize = 10_000;
 
 /// A fixed-window counter of failures, `limited` before the work and `record`
 /// after a failure.
-struct FailLimiter {
+pub(crate) struct FailLimiter {
     limit: u32,
     map: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
 }
 
 impl FailLimiter {
-    fn new(limit: u32) -> Self {
+    pub(crate) fn new(limit: u32) -> Self {
         Self { limit, map: std::sync::Mutex::new(std::collections::HashMap::new()) }
     }
     /// Has `key` used up its failures in the current window? Fails CLOSED on a
-    /// poisoned lock.
-    fn limited(&self, key: &str) -> bool {
-        let Ok(map) = self.map.lock() else {
+    /// poisoned lock, and on an untracked key while the map is full of live
+    /// windows (so flooding distinct keys never buys an unlimited key). A limit
+    /// only ever replaces a FAILURE's answer (see [`failure_is_limited`]), so
+    /// failing closed here refuses no proof that verifies.
+    pub(crate) fn limited(&self, key: &str) -> bool {
+        let Ok(mut map) = self.map.lock() else {
             return true;
         };
-        map.get(key)
-            .is_some_and(|(start, n)| start.elapsed() < FAIL_WINDOW && *n >= self.limit)
+        if let Some((start, n)) = map.get(key) {
+            return start.elapsed() < FAIL_WINDOW && *n >= self.limit;
+        }
+        if map.len() >= FAIL_MAP_MAX {
+            map.retain(|_, (start, _)| start.elapsed() < FAIL_WINDOW);
+            return map.len() >= FAIL_MAP_MAX;
+        }
+        false
     }
-    fn record(&self, key: &str) {
+    pub(crate) fn record(&self, key: &str) {
         let Ok(mut map) = self.map.lock() else {
             return;
         };
@@ -887,14 +896,35 @@ static EXCHANGE_ACTOR_FAILS: LazyLock<FailLimiter> =
 static REDEEM_SOURCE_FAILS: LazyLock<FailLimiter> =
     LazyLock::new(|| FailLimiter::new(FAILS_PER_SOURCE));
 
+/// A proof FAILED (D3 "Rate limits"). If its source key or its verified actor
+/// key has used up its failure budget, the answer is `429` instead of the
+/// failure's own, and nothing more is counted; otherwise the failure is counted
+/// against both keys. A limit never refuses a proof that verifies (ruling 34):
+/// this is called only on a failure path.
+fn failure_is_limited(source_fails: &FailLimiter, source: &str, actor: Option<&str>) -> bool {
+    let limited = source_fails.limited(source) || actor.is_some_and(|a| EXCHANGE_ACTOR_FAILS.limited(a));
+    if !limited {
+        source_fails.record(source);
+        if let Some(a) = actor {
+            EXCHANGE_ACTOR_FAILS.record(a);
+        }
+    }
+    limited
+}
+
 /// The request's source (D3): the TCP peer's address, from `ConnectInfo`
 /// (`serve()` starts the server with it). `X-Forwarded-For` is never read: it is
 /// the caller's own claim. An IPv6 peer is keyed by its /64. Absent, every
 /// request shares one `unknown` source.
-fn source_of(req: &axum::extract::Request) -> String {
+pub(crate) fn source_of(req: &axum::extract::Request) -> String {
     match req.extensions().get::<ConnectInfo<std::net::SocketAddr>>() {
         Some(ConnectInfo(a)) => match a.ip() {
             std::net::IpAddr::V4(v4) => v4.to_string(),
+            // A dual-stack listener presents an IPv4 peer as `::ffff:a.b.c.d`,
+            // whose /64 is all zeros: key it as the IPv4 address it is.
+            std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => {
+                v6.to_ipv4_mapped().map(|v4| v4.to_string()).unwrap_or_default()
+            }
             std::net::IpAddr::V6(v6) => {
                 let s = v6.segments();
                 format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
@@ -934,7 +964,7 @@ fn quota_exceeded() -> Response {
     let mut resp = oauth_problem(
         StatusCode::TOO_MANY_REQUESTS,
         "quota",
-        "invalid_request",
+        "quota",
         "too many failed attempts; wait for the window to roll over",
     );
     resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
@@ -945,8 +975,9 @@ fn quota_exceeded() -> Response {
 enum Bearer {
     /// Verified, ordinary, with a subject.
     Ordinary(String),
-    /// Verified, and a path-scoped sub-token or a delegated token (PX-3, D7).
-    Confined,
+    /// Verified, and a path-scoped sub-token or a delegated token (PX-3, D7). A
+    /// sub-token carries its subject (the actor key its failures count against).
+    Confined(Option<String>),
     /// Not verified, expired, anonymous, or without a subject.
     Invalid,
 }
@@ -961,7 +992,7 @@ enum Bearer {
 async fn classify_bearer(state: &Arc<AppState>, token: &str) -> Bearer {
     if let Some(secret) = state.jwt_secret.as_deref() {
         if crate::auth::is_verified_delegated(token, secret, now_unix()) {
-            return Bearer::Confined;
+            return Bearer::Confined(None);
         }
     }
     let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) else {
@@ -970,7 +1001,7 @@ async fn classify_bearer(state: &Arc<AppState>, token: &str) -> Bearer {
     let mut headers = HeaderMap::new();
     headers.insert(header::AUTHORIZATION, value);
     match crate::authenticate_in_span(state, &headers).await {
-        Ok(p) if p.sub_scope.is_some() => Bearer::Confined,
+        Ok(p) if p.sub_scope.is_some() => Bearer::Confined(p.subject),
         Ok(p) => p.subject.map_or(Bearer::Invalid, Bearer::Ordinary),
         Err(_) => Bearer::Invalid,
     }
@@ -1009,11 +1040,8 @@ enum Proof {
 /// the GRANT's `actor.kind`. Steps 4 and 5 answer identically.
 async fn exchange(State(state): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
     let source = source_of(&req);
-    // The limiter refuses before the proof is looked at, so a limited source is
-    // refused even a valid exchange.
-    if EXCHANGE_SOURCE_FAILS.limited(&source) {
-        return quota_exceeded();
-    }
+    // No limiter check here: a limit never refuses a proof that verifies, so it
+    // is applied only where a proof FAILS (`failure_is_limited`, ruling 34).
     // Step 1: the actor is proven only by `actor_token`.
     if req.headers().contains_key(header::AUTHORIZATION) {
         return invalid_request("an exchange carries no Authorization header; the actor is proven by actor_token");
@@ -1078,14 +1106,18 @@ async fn exchange(State(state): State<Arc<AppState>>, req: axum::extract::Reques
     } else {
         match classify_bearer(&state, actor_token).await {
             Bearer::Ordinary(sub) => Proof::Bearer(sub),
-            Bearer::Confined => {
-                EXCHANGE_SOURCE_FAILS.record(&source);
+            Bearer::Confined(sub) => {
+                if failure_is_limited(&EXCHANGE_SOURCE_FAILS, &source, sub.as_deref()) {
+                    return quota_exceeded();
+                }
                 return delegation_bound(
                     "a delegated token or a path-scoped sub-token may not be the actor of an exchange",
                 );
             }
             Bearer::Invalid => {
-                EXCHANGE_SOURCE_FAILS.record(&source);
+                if failure_is_limited(&EXCHANGE_SOURCE_FAILS, &source, None) {
+                    return quota_exceeded();
+                }
                 return invalid_grant();
             }
         }
@@ -1094,13 +1126,9 @@ async fn exchange(State(state): State<Arc<AppState>>, req: axum::extract::Reques
         Proof::Bearer(sub) => Some(sub.clone()),
         Proof::Secret(_) => None,
     };
-    if actor_key.as_deref().is_some_and(|a| EXCHANGE_ACTOR_FAILS.limited(a)) {
-        return quota_exceeded();
-    }
     let fail = || {
-        EXCHANGE_SOURCE_FAILS.record(&source);
-        if let Some(a) = &actor_key {
-            EXCHANGE_ACTOR_FAILS.record(a);
+        if failure_is_limited(&EXCHANGE_SOURCE_FAILS, &source, actor_key.as_deref()) {
+            return quota_exceeded();
         }
         invalid_grant()
     };
@@ -1202,13 +1230,15 @@ fn is_pkce_verifier(v: &str) -> bool {
 /// guessed online; every failure past that is the same `401`.
 async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
     let source = source_of(&req);
-    if REDEEM_SOURCE_FAILS.limited(&source) {
-        return quota_exceeded();
-    }
+    // No limiter check up front: a valid single-use code succeeds from a limited
+    // source, and `429` replaces only a failure (ruling 34).
     // A sub-token or a delegated token on the request is refused (D7). This is
     // BEFORE the code is touched, so the refusal does not spend it.
     if let Some(tok) = bearer_of(req.headers()) {
-        if matches!(classify_bearer(&state, tok).await, Bearer::Confined) {
+        if let Bearer::Confined(_) = classify_bearer(&state, tok).await {
+            if failure_is_limited(&REDEEM_SOURCE_FAILS, &source, None) {
+                return quota_exceeded();
+            }
             return delegation_bound(
                 "a delegated token or a path-scoped sub-token may not redeem a client sign-in",
             );
@@ -1229,7 +1259,9 @@ async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request)
         _ => return invalid_request("the redeem body must be a JSON object"),
     };
     let fail = || {
-        REDEEM_SOURCE_FAILS.record(&source);
+        if failure_is_limited(&REDEEM_SOURCE_FAILS, &source, None) {
+            return quota_exceeded();
+        }
         invalid_grant()
     };
     // Consumed first: whatever follows, this code is dead.

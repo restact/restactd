@@ -662,7 +662,7 @@ impl Store for PgStore {
             // second finds the code already cleared.
             let row: Option<(String, serde_json::Value, Option<i64>)> = sqlx::query_as(
                 "SELECT id, record, exchanged_at FROM grants \
-                 WHERE record->'pending_code'->>'hash' = $1 FOR UPDATE",
+                 WHERE record ? 'pending_code' AND record->'pending_code'->>'hash' = $1 FOR UPDATE",
             )
             .bind(&code_hash)
             .fetch_optional(&mut *tx)

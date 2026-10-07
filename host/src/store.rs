@@ -1223,8 +1223,8 @@ pub struct GrantRecord {
     /// The time of the grant's first successful EXCHANGE by its actor (ADR-0109
     /// amendment E1, stackumi ruling 32). Set once, never cleared (an update
     /// keeps a stored value), never on the wire. D7 binds an actor only while it
-    /// has exchanged a live grant, so being named binds no one. U1 has no
-    /// exchange route: nothing sets it but tests; U2's exchange writes it.
+    /// has exchanged a live grant, so being named binds no one. Only the
+    /// exchange's `apply_exchange` sets it (tests seed it directly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchanged_at: Option<u64>,
     /// A client grant's pending sign-in (D8): the hashed one-time code, the PKCE

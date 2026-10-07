@@ -1455,7 +1455,11 @@ A server MUST apply these refusals in this order:
 
 Steps 4 and 5 MUST answer identically, in status and body. The endpoint MUST be rate-limited per
 actor and per source (`429` `quota`); a failed exchange counts against the presenting source and
-actor, never against the grant. Success is `200` with `Cache-Control: no-store`:
+actor, never against the grant. A limit MUST NOT refuse a proof that verifies; `429` replaces
+only a failure. The source is the transport peer, so a server behind a proxy has one source for
+all of its callers; a server's counters MAY be per process (N nodes then give N times the budget)
+and MAY be bounded, in which case a failure from an untracked key is limited rather than
+unlimited. Success is `200` with `Cache-Control: no-store`:
 
 ~~~json
 { "access_token": "…", "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",

@@ -745,11 +745,19 @@ async fn deleg_exchange_rate_limit_per_source_never_the_grant() {
         }
         let (_, r) = limited.unwrap_or_else(|| panic!("[{n}] 400 failures from one source never hit 429"));
         assert_eq!(code(&r), "quota", "[{n}] {}", r.text);
+        assert_eq!(r.json["error"], "quota", "[{n}] the 429 body names the quota, ADR-0109 D3: {}", r.text);
         assert!(r.headers.get(header::RETRY_AFTER).is_some(), "[{n}] 429 carries Retry-After");
-        // The limited source is refused even a valid exchange ...
-        let again = xchg_raw(&st, &base(&id, &token(&bob), ACCESS_TYPE), None, src).await;
+        // Ruling 34: a limit never refuses a proof that verifies. The limited
+        // source still exchanges a VALID proof (a shared proxy peer must not be
+        // lockable by a stranger) ...
+        ok(xchg_raw(&st, &base(&id, &token(&bob), ACCESS_TYPE), None, src).await);
+        // ... and its next FAILURE is the 429.
+        let again = xchg_raw(&st, &base(&id, &token(&uniq("stranger")), ACCESS_TYPE), None, src).await;
         assert_eq!(again.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] {}", again.text);
-        // ... and bob, from elsewhere, is not affected: the grant was never the key.
+        // A forged bearer from the limited source is a failure too.
+        let forged = xchg_raw(&st, &base(&id, "not.a.token", ACCESS_TYPE), None, src).await;
+        assert_eq!(forged.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] {}", forged.text);
+        // bob, from elsewhere, is not affected: the grant was never the key.
         ok(xchg(&st, &id, &token(&bob), ACCESS_TYPE).await);
     }
 }
@@ -778,6 +786,11 @@ async fn deleg_exchange_rate_limit_per_actor_never_the_grant() {
         assert_eq!(code(&r), "quota", "[{n}] {}", r.text);
         assert_eq!(xchg(&st, &id, &mt, ACCESS_TYPE).await.status, StatusCode::TOO_MANY_REQUESTS, "[{n}] still limited from a fresh source");
         ok(xchg(&st, &id, &token(&bob), ACCESS_TYPE).await);
+        // I5 / ruling 34: the LIMITED actor's own valid exchange (it is the
+        // actor of another user's grant) still succeeds; only its failures are 429.
+        let own = create(&st, &token(&uniq("carol")), &mallory, json!({})).await["id"].as_str().unwrap().to_string();
+        ok(xchg(&st, &own, &mt, ACCESS_TYPE).await);
+        assert_eq!(xchg(&st, &id, &mt, ACCESS_TYPE).await.status, StatusCode::TOO_MANY_REQUESTS, "[{n}]");
     }
 }
 
@@ -952,8 +965,21 @@ async fn client_grant(st: &Arc<AppState>, owner_tok: &str, extra: Value) -> (Val
     (r.json, verifier)
 }
 
+async fn redeem_from(st: &Arc<AppState>, code: &str, verifier: &str, src: SocketAddr) -> Resp {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(REDEEM)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"code": code, "code_verifier": verifier}).to_string()))
+        .expect("request");
+    req.extensions_mut().insert(axum::extract::ConnectInfo(src));
+    resp_of(crate::grants::test_router(st).oneshot(req).await.expect("response")).await
+}
+
+/// Redeem from a fresh source (the limiter is process-global, so tests must not
+/// share one).
 async fn redeem(st: &Arc<AppState>, code: &str, verifier: &str) -> Resp {
-    call(st, "POST", REDEEM, None, Some(json!({"code": code, "code_verifier": verifier}))).await
+    redeem_from(st, code, verifier, fresh_source()).await
 }
 
 /// Redeem the whole way: returns (grant id, first secret, actor id).
@@ -1199,7 +1225,98 @@ async fn deleg_client_secret_declared_as_a_bearer_is_refused() {
     let st = state_on(b.store.clone());
     let (gid, s0, _) = signed_in(&st, &token(&uniq("alice"))).await;
     status(xchg(&st, &gid, &s0, ACCESS_TYPE).await, StatusCode::UNAUTHORIZED);
+    // The step-5 dispatch itself (I2): a VERIFIED bearer whose `sub` is the
+    // current secret passes step 3, so only the grant's `actor.kind` refuses it.
+    // Kills a dispatch that also accepts a bearer for a client grant.
+    status(xchg(&st, &gid, &token(&s0), ACCESS_TYPE).await, StatusCode::UNAUTHORIZED);
     ok(xchg(&st, &gid, &s0, SECRET_TYPE).await);
+}
+
+/// Ruling 34, redeem: a limited source still redeems a VALID single-use code;
+/// `429` replaces only a failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_redeem_rate_limit_never_refuses_a_valid_code() {
+    let _g = client_lock().await;
+    let b = backends().into_iter().next().expect("a backend");
+    let st = state_on(b.store.clone());
+    let alice = token(&uniq("alice"));
+    let (g, v) = client_grant(&st, &alice, json!({})).await;
+    let src = fresh_source();
+    let mut limited = None;
+    for i in 0..400 {
+        let r = redeem_from(&st, &uniq("junk"), &v, src).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = Some(r);
+            break;
+        }
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "attempt {i}: {}", r.text);
+    }
+    let r = limited.expect("failed redeems from one source never hit 429");
+    assert_eq!(r.json["error"], "quota", "{}", r.text);
+    assert!(r.headers.get(header::RETRY_AFTER).is_some());
+    // The valid code redeems from the limited source ...
+    ok(redeem_from(&st, g["code"].as_str().unwrap(), &v, src).await);
+    // ... and the next failure from it is the 429.
+    let (g2, _v2) = client_grant(&st, &alice, json!({})).await;
+    let bad = redeem_from(&st, g2["code"].as_str().unwrap(), "short", src).await;
+    assert_eq!(bad.status, StatusCode::TOO_MANY_REQUESTS, "{}", bad.text);
+}
+
+/// M3: a VERIFIED sub-token is a known subject, so its refusals count against
+/// that subject's actor key too (from fresh sources, so only the actor key can
+/// be what limits it). The subject's own later failure is then `429`, while its
+/// valid ordinary exchange still succeeds (ruling 34).
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_a_verified_sub_token_counts_against_its_subject() {
+    let b = backends().into_iter().next().expect("a backend");
+    let st = state_on(b.store.clone());
+    let (alice, carol) = (uniq("alice"), uniq("carol"));
+    let own = create(&st, &token(&alice), &carol, json!({})).await["id"].as_str().unwrap().to_string();
+    let sub = sub_token_of(&st, &token(&carol)).await;
+    let mut limited = false;
+    for i in 0..400 {
+        let r = xchg(&st, &own, &sub, ACCESS_TYPE).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "attempt {i}: {}", r.text);
+    }
+    assert!(limited, "403s for a verified sub-token never hit its subject's limit");
+    let wrong = xchg(&st, "no-such-grant", &token(&carol), ACCESS_TYPE).await;
+    assert_eq!(wrong.status, StatusCode::TOO_MANY_REQUESTS, "{}", wrong.text);
+    ok(xchg(&st, &own, &token(&carol), ACCESS_TYPE).await);
+}
+
+/// I1: past `FAIL_MAP_MAX` live keys, a NEW key is limited (fail closed), not
+/// silently unlimited; a tracked key under its budget is unaffected. Since a
+/// limit replaces only a failure's answer, no valid proof is refused by this.
+#[test]
+fn a_full_failure_map_fails_closed_for_new_keys() {
+    use crate::grants::{FailLimiter, FAIL_MAP_MAX};
+    let l = FailLimiter::new(5);
+    for i in 0..FAIL_MAP_MAX {
+        l.record(&format!("k{i}"));
+    }
+    assert!(!l.limited("k0"), "a tracked key under its budget is not limited");
+    assert!(l.limited("a-new-key"), "a new key past the map bound is limited, not unlimited");
+}
+
+/// B2: a dual-stack listener presents an IPv4 peer as `::ffff:a.b.c.d`. Two
+/// different mapped peers are two sources, a mapped peer keys like its plain
+/// IPv4 form, and genuine IPv6 peers are still keyed by /64.
+#[test]
+fn source_key_maps_ipv4_mapped_peers_to_their_ipv4_address() {
+    let key = |a: SocketAddr| {
+        let mut req = Request::builder().body(Body::empty()).expect("request");
+        req.extensions_mut().insert(axum::extract::ConnectInfo(a));
+        crate::grants::source_of(&req)
+    };
+    let mapped = |s: &str| key(format!("[{s}]:5000").parse().unwrap());
+    assert_ne!(mapped("::ffff:10.1.2.3"), mapped("::ffff:10.1.2.4"), "two mapped peers are two sources");
+    assert_eq!(mapped("::ffff:10.1.2.3"), key("10.1.2.3:5000".parse().unwrap()), "mapped == plain IPv4");
+    assert_eq!(mapped("2001:db8:1:2:aaaa::1"), mapped("2001:db8:1:2:bbbb::2"), "an IPv6 /64 is one source");
+    assert_ne!(mapped("2001:db8:1:2::1"), mapped("2001:db8:1:3::1"), "different /64s differ");
 }
 
 // =========================================================================
