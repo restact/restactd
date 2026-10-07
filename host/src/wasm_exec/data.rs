@@ -586,11 +586,6 @@ impl WasmtimeExecutor {
             // owner out while a planter keeps the power to substitute the value.
             // (The anchor owner can still delete a policy-less slot and recreate it.)
             let restamp = stamp_policy && !was_created;
-            if restamp && fresh.get("$owner").map(String::as_str) != Some(caller.as_str()) {
-                return Err(InvokeError::Forbidden(
-                    "only the owner of an unprotected secret slot may fill it".into(),
-                ));
-            }
 
             // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an
             // ordinary PUT: a mediated creation self-anchors (D6.1) because it
@@ -633,6 +628,15 @@ impl WasmtimeExecutor {
                 policy_write_authorized,
             )?;
             drop(effective);
+
+            // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
+            // who cannot even write the slot gets that gate's ordinary refusal and
+            // never text revealing the slot's unprotected state.
+            if restamp && fresh.get("$owner").map(String::as_str) != Some(caller.as_str()) {
+                return Err(InvokeError::Forbidden(
+                    "only the owner of an unprotected secret slot may fill it".into(),
+                ));
+            }
 
             // Authorized — now forward `value` to the backend (D1/R1).
             let m = backend.put(object_path, &value).map_err(|e| {
@@ -1810,6 +1814,16 @@ impl ExecCtx {
         ) {
             return Err(Deny::Forbidden(format!(
                 "'{name}' is reserved on the secrets mount at '{object_path}' (ADR-0087)"
+            )));
+        }
+        // ADR-0087 (fix round 2, I1): a buffered write never CREATES a secrets-mount
+        // object — refused HERE, at the call, so the verb sees the error instead of
+        // losing the write at commit (the commit-time recheck stays as the race
+        // backstop). Only an OWNED mount object (born through the mediated PUT or
+        // a stamped write) may be written by a bound `set`.
+        if self.is_secret_mount_path(object_path) && !instance_attrs.contains_key("$owner") {
+            return Err(Deny::Forbidden(format!(
+                "'{object_path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"
             )));
         }
         match self.registry.resolve_property(object_path, name) {
@@ -4943,7 +4957,7 @@ mod tests {
     /// `op=rotate` but carries `restamped=true` in its audit line.
     #[test]
     fn secret_mount_put_rule2_stamp_is_refused_for_a_non_owner_and_audited_restamped_for_the_owner() {
-        let lines = capture_audit_lines(|| {
+        let lines = capture_audit_lines(2, || {
             let (exec, backend) = exec_secrets();
             seed(&exec, MOUNT_PATH, "bob", &[]); // legacy slot planted by bob
             let err = exec
@@ -4979,10 +4993,12 @@ mod tests {
     /// process-global, and a test thread racing another test's subscriber setup
     /// can see a callsite cached `never`, dropping ALL events of that attempt (a
     /// measured ~2-3% flake). An attempt that captured NO audit line at all is
-    /// therefore not evidence of anything and is retried (bounded); an attempt
-    /// that captured lines is returned and asserted EXACTLY by the caller.
-    fn capture_audit_lines(f: impl Fn()) -> Vec<String> {
+    /// therefore not evidence of anything and is retried (bounded) until at least
+    /// `expected` lines arrive; the caller then asserts the lines EXACTLY, so a
+    /// deterministic bug (wrong or extra lines) is never hidden.
+    fn capture_audit_lines(expected: usize, f: impl Fn()) -> Vec<String> {
         use tracing_subscriber::layer::SubscriberExt;
+        let mut last = Vec::new();
         for _ in 0..50 {
             let layer = crate::telemetry::test_capture::CaptureLayer::new();
             let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
@@ -4995,11 +5011,14 @@ mod tests {
                 .filter_map(|e| e.fields.get("message").cloned())
                 .filter(|m| m.starts_with("secrets-audit:"))
                 .collect();
-            if !lines.is_empty() {
+            // A PARTIAL capture (fewer lines than the deterministic run emits) is
+            // the same dropped-event race as an empty one, and is retried too.
+            if lines.len() >= expected {
                 return lines;
             }
+            last = lines;
         }
-        Vec::new()
+        last
     }
 
     /// Rule 3: the audit line stays honest about birth vs rotate. A value write
@@ -5007,7 +5026,7 @@ mod tests {
     /// `op=create`.
     #[test]
     fn secret_mount_put_audit_op_is_create_for_birth_and_rotate_after() {
-        let lines = capture_audit_lines(|| {
+        let lines = capture_audit_lines(2, || {
             let (exec, _backend) = exec_secrets();
             exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
                 .expect("create");

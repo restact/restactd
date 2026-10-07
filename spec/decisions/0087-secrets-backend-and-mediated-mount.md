@@ -444,6 +444,14 @@ write; this amendment makes the host conform. No spec text changes.
 4. **Verb tier.** Synchronous `object.set-at` / `set-at-if` creating a mount object take the
    stamp (item 1) and its gates. A BUFFERED verb write (bound `object.set`, or the
    atomic-invocation foreign `set-at`) can neither stamp nor clear the manage gate, so it
-   never creates a mount object: the commit re-checks under the lock and drops (bound set) or
-   discards (atomic) the write. A secret is born only through the mediated PUT or a stamped,
-   gated data-plane/`set-at` write.
+   never creates a mount object: it is refused AT THE CALL (the guest sees `forbidden`, so
+   the invocation's other writes are not silently lost) when the target has no `$owner`, and
+   the commit re-checks under the lock as the race backstop (dropped for a bound set,
+   discarded for an atomic write set). The two consistency modes therefore diverge on one
+   shape: in conditional mode the anchor owner's synchronous `set-at` create is admitted
+   (and stamped), while in atomic-invocation mode the same create is refused. A secret is
+   born only through the mediated PUT or a stamped, gated data-plane/synchronous `set-at`
+   write.
+5. **Order of the legacy-stamp refusal.** Item 3's owner check runs after the ordinary write
+   gate, so a caller who cannot write the slot gets that gate's refusal, never text that
+   reveals the slot's unprotected state.

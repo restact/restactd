@@ -1522,6 +1522,16 @@ impl HostState {
             Some(b) => b,
             None => return Err(ie("internal", "foreign write buffer missing".into())),
         };
+        // ADR-0087 (fix round 2, I1): a buffered foreign `set-at` never CREATES a
+        // secrets-mount object; refused here, at the call (the commit-time recheck
+        // is the race backstop), so the guest sees the error rather than silently
+        // losing the invocation's write set.
+        if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
+            return Err(ie(
+                "forbidden",
+                format!("'{path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"),
+            ));
+        }
         let mut incoming = BTreeMap::new();
         incoming.insert(name.clone(), value.clone());
         // Governed-tree creation admission (ADR-0062 rule 5, extended by ADR-0085)
