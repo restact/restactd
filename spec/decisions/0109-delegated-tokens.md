@@ -8,9 +8,9 @@
 - Approval: this is a change to the standard. Its text needs the consumer's owner's approval before
   any implementation starts. His rulings of 2026-10-06 settled every question this record raised:
   items 13 to 16 answered the first draft's nine, and items 17 to 20 answered the revision's three
-  and accepted the cost of D6's stamp. The decisions below follow them. One later addition awaits
-  his approval: D6 c's owner-only rule for hook code, which changes the base standard for every
-  caller ([question 13](#questions-for-chris)).
+  and accepted the cost of D6's stamp. The decisions below follow them. He approved the full text,
+  including D6 c's owner-only rule for hook code, which changes the base standard for every
+  caller ([question 13](#questions-for-chris)), on 2026-10-06 (item 22).
 
 ## Context
 
@@ -784,7 +784,7 @@ unimplemented, the draft correctly describes a server without the features.
   token: "Replacing the code of a lifecycle hook, which runs under its owner's authority, MUST be
   performed by the owner." §Deployment history's existing rule, that a rollback is authorized
   identically to `PUT …:verb/code`, then makes a hook's rollback owner-only without further text.
-  This sentence awaits approval (question 13).
+  This sentence was approved on 2026-10-06 (question 13, item 22).
 - **Draft §Events**: the auto-published payload MAY carry an `actor` member. It MUST carry one
   for a mutation made under delegation on a server advertising `delegated-tokens` and
   `targeted-invalidation`, within D9's scope.
@@ -1151,7 +1151,7 @@ The review checked the first draft's design. These are its notes; none blocks v1
 
 **Questions 1 to 12 were ruled on 2026-10-06.** Items 13 to 16 answered the first draft's nine
 questions, and items 17 to 20 answered the revision's three. Each is recorded so the reasoning is
-not lost. Question 13 is new and awaits approval.
+not lost. Question 13 was approved on 2026-10-06 (item 22), with the rest of the text.
 
 1. **The workspace list.** Not in v1. It is reserved and refused (D1), and a later amendment adds
    it (see the amendment notes). The first draft called it "the main bound", but the review showed
@@ -1190,7 +1190,7 @@ installed pauses until the user re-saves it. A switch to read-only pauses the st
 hooks only: stamped functions keep running, which matches item 14 (honest limit 15). So a consumer
 needs a "keep what the AI built" step ([Consequences for consumers](#consequences-for-consumers)).
 
-13. **NEW, for approval: only a hook's owner may replace its code.** The consumer's coordinator
+13. **Approved 2026-10-06 (item 22): only a hook's owner may replace its code.** The consumer's coordinator
     adopted this after the second re-review (D6 c, Spec changes). It is a change beyond
     delegation: today anyone with write on a lifecycle hook may replace or roll back its code, and
     afterwards only its owner may, whoever the caller. The reason is that otherwise the agent's own
@@ -1311,8 +1311,8 @@ consumer's coordinator ruled the fixes the same day:
 - a rollback re-applies the stamp.
 
 A second re-review found that a write share still let its grantee replace a hook's code. The
-coordinator adopted the owner-only rule for hook code (D6 c), which awaits the owner's approval
-(question 13).
+coordinator adopted the owner-only rule for hook code (D6 c), which the owner approved on
+2026-10-06 with the rest of the text (question 13, item 22).
 
 The consumer records this standard change in its `docs/spec-changes.md` (proposed until approved),
 and the host change in its `docs/host-changes.md` at the pin bump.
