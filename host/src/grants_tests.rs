@@ -39,19 +39,19 @@ use crate::app_state::AppState;
 use crate::store::{now_unix, FsStore, GrantActor, GrantRecord, GrantSnapshot, MemStore, Store};
 use crate::wasm_exec::WasmtimeExecutor;
 
-const SECRET: &[u8] = b"grants-tests-secret";
+pub(crate) const SECRET: &[u8] = b"grants-tests-secret";
 /// The ADR's default `grantTtl.maxSeconds` (D12): 30 days.
 const GRANT_MAX_TTL: u64 = 2_592_000;
 
 // ---- backends -----------------------------------------------------------
 
-struct Backend {
-    name: &'static str,
-    store: Arc<dyn Store>,
+pub(crate) struct Backend {
+    pub(crate) name: &'static str,
+    pub(crate) store: Arc<dyn Store>,
     _dir: Option<tempfile::TempDir>,
 }
 
-fn backends() -> Vec<Backend> {
+pub(crate) fn backends() -> Vec<Backend> {
     let mut v = vec![Backend { name: "mem", store: Arc::new(MemStore::new()), _dir: None }];
     let dir = tempfile::tempdir().expect("tempdir");
     let fs = FsStore::open(dir.path()).expect("open FsStore");
@@ -75,7 +75,7 @@ fn backends() -> Vec<Backend> {
     v
 }
 
-fn state_on(store: Arc<dyn Store>) -> Arc<AppState> {
+pub(crate) fn state_on(store: Arc<dyn Store>) -> Arc<AppState> {
     let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
     let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
     let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
@@ -87,7 +87,7 @@ fn state_on(store: Arc<dyn Store>) -> Arc<AppState> {
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn uniq(prefix: &str) -> String {
+pub(crate) fn uniq(prefix: &str) -> String {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -96,7 +96,7 @@ fn uniq(prefix: &str) -> String {
     format!("{prefix}-{t:x}-{n}")
 }
 
-fn token_with(sub: &str, extra: Value) -> String {
+pub(crate) fn token_with(sub: &str, extra: Value) -> String {
     let mut claims = json!({"sub": sub, "exp": 9_999_999_999u64});
     if let (Some(c), Some(e)) = (claims.as_object_mut(), extra.as_object()) {
         for (k, v) in e {
@@ -106,20 +106,20 @@ fn token_with(sub: &str, extra: Value) -> String {
     crate::auth::mint_hs256(&claims, SECRET)
 }
 
-fn token(sub: &str) -> String {
+pub(crate) fn token(sub: &str) -> String {
     token_with(sub, json!({}))
 }
 
 // ---- requests -----------------------------------------------------------
 
-struct Resp {
-    status: StatusCode,
-    headers: HeaderMap,
-    text: String,
-    json: Value,
+pub(crate) struct Resp {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) text: String,
+    pub(crate) json: Value,
 }
 
-async fn send(router: axum::Router, method: &str, uri: &str, tok: Option<&str>, body: Option<Value>) -> Resp {
+pub(crate) async fn send(router: axum::Router, method: &str, uri: &str, tok: Option<&str>, body: Option<Value>) -> Resp {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = tok {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
@@ -141,14 +141,14 @@ async fn send(router: axum::Router, method: &str, uri: &str, tok: Option<&str>, 
 }
 
 /// A request through the TEST constructor (the grants routes mounted).
-async fn call(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, body: Option<Value>) -> Resp {
+pub(crate) async fn call(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, body: Option<Value>) -> Resp {
     send(crate::grants::test_router(st), method, uri, tok, body).await
 }
 
 /// Assert the status FIRST (so a red run names the missing behaviour), then the
 /// D2 wire rules every grants response obeys: `Cache-Control: no-store`, and no
 /// `snapshot`, `secret_hash` or `code_challenge` anywhere in the body.
-fn expect(r: Resp, status: StatusCode) -> Resp {
+pub(crate) fn expect(r: Resp, status: StatusCode) -> Resp {
     assert_eq!(r.status, status, "unexpected status; body: {}", r.text);
     let cc = r
         .headers
@@ -162,12 +162,12 @@ fn expect(r: Resp, status: StatusCode) -> Resp {
     r
 }
 
-fn code(r: &Resp) -> &str {
+pub(crate) fn code(r: &Resp) -> &str {
     r.json["restact_code"].as_str().unwrap_or("")
 }
 
 /// Create a grant over the API as `tok` for principal actor `actor`.
-async fn create(st: &Arc<AppState>, tok: &str, actor: &str, extra: Value) -> Value {
+pub(crate) async fn create(st: &Arc<AppState>, tok: &str, actor: &str, extra: Value) -> Value {
     let mut body = json!({"actor": actor});
     if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
         for (k, v) in e {
@@ -189,7 +189,7 @@ fn list_ids(v: &Value) -> Vec<String> {
 }
 
 /// A stored, live grant written straight to the store (bypassing the API).
-fn rec(subject: &str, actor: &str) -> GrantRecord {
+pub(crate) fn rec(subject: &str, actor: &str) -> GrantRecord {
     let now = now_unix();
     GrantRecord {
         id: uniq("g"),
@@ -210,7 +210,7 @@ fn rec(subject: &str, actor: &str) -> GrantRecord {
 /// Mark a stored grant as exchanged by its actor (ruling 32 / ADR-0109 amendment E1):
 /// the exchange route is U2's, so tests seed the field the way the stored-prefixes
 /// tests seed theirs.
-fn mark_exchanged(store: &Arc<dyn Store>, id: &str) {
+pub(crate) fn mark_exchanged(store: &Arc<dyn Store>, id: &str) {
     let mut g = stored(store, id).expect("grant to mark exchanged");
     g.exchanged_at = Some(now_unix());
     assert!(store.update_grant_if_present(&g).expect("mark exchanged"));
@@ -227,7 +227,7 @@ fn put_if_supported(store: &Arc<dyn Store>, r: &GrantRecord) {
     }
 }
 
-fn stored(store: &Arc<dyn Store>, id: &str) -> Option<GrantRecord> {
+pub(crate) fn stored(store: &Arc<dyn Store>, id: &str) -> Option<GrantRecord> {
     store.grants().expect("store.grants()").into_iter().find(|g| g.id == id)
 }
 

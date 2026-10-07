@@ -80,6 +80,10 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
                 .delete(delete_grant)
                 .options(options_item),
         )
+        // T2 stub: the exchange (D3) and the client-actor redeem (D8). `404`
+        // until the implementer replaces these handlers.
+        .route("/v1/tokens/exchange", any(crate::site::not_found))
+        .route("/v1/tokens/grants/redeem", any(crate::site::not_found))
         // The framework's own 405 / 413 / path-rejection responses are `no-store`
         // too (D2: every response).
         .layer(axum::middleware::map_response(|r: Response| async move {
@@ -119,6 +123,49 @@ pub(crate) fn dark_routes() -> axum::Router<Arc<AppState>> {
         .route("/v1/tokens/grants", any(crate::site::not_found))
         .route("/v1/tokens/grants/{id}", any(crate::site::not_found))
         .route("/v1/tokens/exchange", any(crate::site::not_found))
+}
+
+/// How long a client actor's one-time `code` lives (D8 step 3).
+#[allow(dead_code)] // T2 stub: the redeem handler is its production caller
+pub(crate) const CLIENT_CODE_TTL_SECS: u64 = 120;
+
+/// T2 stub. The redeem's code-expiry check, and ONLY that check, reads "now"
+/// through this function, so a test can move the code clock without sleeping
+/// 120 s. The implementer keeps `now_unix()` + the test skew here.
+#[cfg(test)]
+pub(crate) static CODE_CLOCK_SKEW_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[allow(dead_code)] // T2 stub: the redeem handler is its caller
+pub(crate) fn code_clock_now() -> u64 {
+    let skew = {
+        #[cfg(test)]
+        {
+            CODE_CLOCK_SKEW_SECS.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            0
+        }
+    };
+    now_unix() + skew
+}
+
+/// T2 stub: parse `RESTACT_DELEGATION` (D12). `Ok(true)` enabled, `Ok(false)`
+/// off, `Err(message naming the variable)` for anything else.
+#[allow(dead_code)] // T2 stub
+pub(crate) fn parse_delegation_switch(_raw: Option<&str>) -> Result<bool, String> {
+    Ok(true)
+}
+
+/// T2 stub: the boot-time step (D12): parse the switch, and when it is off
+/// revoke EVERY stored grant before returning. `Err` refuses boot (a bad value,
+/// or a revocation the store could not commit).
+#[allow(dead_code)] // T2 stub
+pub(crate) fn boot_delegation_switch(
+    _store: &dyn crate::store::Store,
+    _raw: Option<&str>,
+) -> Result<bool, String> {
+    Ok(true)
 }
 
 /// A router with the grants routes LIVE over `state.store`, for the host tests.
