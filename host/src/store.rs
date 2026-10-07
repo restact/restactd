@@ -2279,6 +2279,57 @@ mod tests {
         }
     }
 
+    fn grant_fixture(id: &str) -> GrantRecord {
+        GrantRecord {
+            id: id.to_string(),
+            subject: "alice".to_string(),
+            actor: GrantActor::Principal { sub: "bob".to_string() },
+            read_only: true,
+            snapshot: GrantSnapshot::default(),
+            created_at: 100,
+            expires_at: 200,
+            label: None,
+            last_used_at: None,
+            secret_hash: None,
+            prefixes: None,
+        }
+    }
+
+    /// A stored grant carrying `prefixes` (even `null`, even `[]`) is not live
+    /// (ADR-0109 D1, ruling 13), and a stored `null` survives a JSON round-trip
+    /// as PRESENT rather than collapsing to absent.
+    #[test]
+    fn a_stored_grant_with_prefixes_is_not_live_even_when_null() {
+        let live = grant_fixture("g1");
+        assert!(live.is_live(150));
+        assert!(!live.is_live(200), "expiry is exclusive");
+        for v in ["null", "[]", "[\"w/\"]"] {
+            let mut j = serde_json::to_value(&live).unwrap();
+            j["prefixes"] = serde_json::from_str(v).unwrap();
+            let r: GrantRecord = serde_json::from_value(j).unwrap();
+            assert!(r.prefixes.is_some(), "prefixes {v} must be kept as present");
+            assert!(!r.is_live(150), "prefixes {v} must make the grant not live");
+            let again: GrantRecord =
+                serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+            assert!(!again.is_live(150), "prefixes {v} must survive a round-trip");
+        }
+    }
+
+    /// FsStore keeps grants across a reopen, and a delete is durable too.
+    #[test]
+    fn fsstore_grants_persist_across_reopen_and_delete_is_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            s.put_grant(&grant_fixture("g1")).unwrap();
+            s.put_grant(&grant_fixture("g2")).unwrap();
+            s.delete_grant("g1").unwrap();
+        }
+        let s = FsStore::open(dir.path()).unwrap();
+        let ids: Vec<String> = s.grants().unwrap().into_iter().map(|g| g.id).collect();
+        assert_eq!(ids, vec!["g2".to_string()]);
+    }
+
     /// THE cost claim ADR-0077 exists to fix: a resumed path-ordered page must not
     /// re-read attrs for rows at-or-before the cursor. Before this ADR, `FsStore`
     /// re-visited the WHOLE prefix slice on every page (P pages over N rows cost
