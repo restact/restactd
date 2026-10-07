@@ -1,9 +1,9 @@
 # ADR-0109 — Delegated tokens: a user's grant, exchanged by an agent, carrying both identities
 
 - Status: proposed (becomes accepted when the implementing PRs merge)
-- Date: 2026-10-06. Revised twice the same day: after the consumer's owner ruled on the first
-  draft's nine open questions and an adversarial security review of that draft, and again after he
-  ruled on the revision's three.
+- Date: 2026-10-06. Revised three times the same day: after the consumer's owner ruled on the
+  first draft's nine open questions and an adversarial security review of that draft, after he
+  ruled on the revision's three, and after a re-review of that revision.
 - Feature tokens: `delegated-tokens`, `delegated-client-actors`, `identity-actor`, `object-provenance`
 - Approval: this is a change to the standard. Its text needs the consumer's owner's approval before
   any implementation starts. His rulings of 2026-10-06 settled every question this record raised:
@@ -350,10 +350,14 @@ anonymous `GET` of a public function, or a hook.
   whoever the caller and whatever the path: a direct request, a composition hop, a registration
   firing, or an anonymous `GET` of a public function. It also checks at every firing of a stamped
   hook. The outcome:
-  - **The grant is not live.** The switch is refused `403` `delegation-bound`; inside a frame,
-    the guest sees a policy denial. A hook firing is skipped and logged.
-  - **The grant is read-only (ruling 15).** The same refusal applies to a switch into an action
-    and to every hook firing, since hooks are actions. A switch into a function proceeds.
+  - **The grant is not live** (expired, revoked, or switched off). Every stamped verb pauses,
+    functions included: the switch is refused `403` `delegation-bound`, and inside a frame the
+    guest sees a policy denial. A hook firing is skipped and logged.
+  - **The grant is read-only (ruling 15).** The same refusal applies to a switch into a stamped
+    action and to every stamped hook firing, since hooks are actions. A switch into a stamped
+    function proceeds. This is ruling 14's reading, that read-only blocks changes only: a function
+    cannot change anything (D5), and in the standard today it can neither spend nor send (honest
+    limit 13). Switching the grant back to write lets the stamped actions and hooks run again.
   - **The grant is live.** The switch or firing proceeds, and the frame carries the stamp's actor
     (D9, D11), even when someone other than the agent triggered it. Code the agent installed
     cannot launder the agent's acts into acts with no actor.
@@ -365,12 +369,24 @@ anonymous `GET` of a public function, or a hook.
 - **Clearing.** The stamp is cleared when a non-delegated credential of the grant's subject, or of
   the verb's owner, makes any stamping write on that verb. A `PUT …:verb/policy` that changes
   nothing is enough. That write is the user's "keep this" confirmation.
+- **Rollback re-stamps.** The host keeps the grant id with a version deployed under delegation, and
+  with each history entry that version later becomes. This is server-side state and is never on the
+  wire (D9). A rollback to such an entry, when it leaves the verb running as its owner or the verb
+  is a hook, re-applies that entry's grant as the stamp. The exception is a rollback made with a
+  non-delegated credential of that grant's subject: the user choosing that version is her "keep
+  this". Without this rule, any other non-delegated rollback would re-install the agent's code
+  unstamped, to run as its owner with no actor. A `runs_as=owner` verb can be rolled back only by
+  its owner (draft §Deployment history), but a hook can be rolled back by anyone with write on it,
+  including the agent's own principal through a write share it gave itself (limit 18). The draft
+  exempts rollback from strict binding's ancestor rule, so that does not stop it either.
 - **Visible trace.** While a verb is stamped, its `meta` property carries `boundVia: <actor id>`.
   It shows the actor only, never the grant id (D10's rule). A `policy` write is not a history
   entry, so this is how a user finds what an agent has elevated.
-- **Cost, accepted (item 17).** Elevated verbs and hooks the agent installs stop working when its
-  grant ends or turns read-only, until the user re-saves them (honest limit 15). A consumer needs a
-  "keep what the AI built" step ([Consequences for consumers](#consequences-for-consumers)).
+- **Cost, accepted (item 17).** When the agent's grant ends, every elevated verb and hook it
+  installed pauses, functions included. When the grant turns read-only, the stamped actions and
+  hooks pause and stamped functions keep running (ruling 14). A re-save by the user ends the pause
+  for good (honest limit 15). A consumer needs a "keep what the AI built" step
+  ([Consequences for consumers](#consequences-for-consumers)).
 
 ### D7 — Never-delegable acts, and surfaces refused under delegation
 
@@ -457,11 +473,12 @@ host-assigned id. It is never the only thing that names the client.
   works until either party next exchanges, and then the theft revokes the grant rather than going
   unnoticed. The cost is that a client must serialize its exchanges and store the new secret
   before using the token. A lost response strands it, and the user signs in again.
-- **Storage.** A client MUST keep the secret in an operating-system credential store whose access
-  is bound to the client program, for example a keychain entry with a per-application access
-  list. It MUST NOT keep it in a plain file or in an environment variable visible to tools the
-  agent runs. Where the platform offers no such store, the client MUST say so on the sign-in page:
-  there, the agent's own tools can read the secret.
+- **Storage.** Where the platform offers an operating-system credential store whose access is
+  bound to the client program, for example a keychain entry with a per-application access list,
+  the client MUST keep the secret there. Where it offers none, the client MUST tell the user at
+  sign-in that the agent's own tools may be able to read the secret. It MAY then keep the secret in
+  a file readable only by its operating-system user. The Linux Secret Service, for one, has no
+  per-program access list, so this fallback is the common case on Linux.
 
 **The actor id is random, so it does not reveal the user.** For principal actors, the actor id is
 the principal's subject. An actor id SHOULD NOT encode the delegating subject, because D9 to D11
@@ -476,8 +493,9 @@ posing as a client actor in `actor()` and provenance.
   builds for a user.
 - **Verb history** ([ADR-0089](0089-verb-deployment-history.md)). A deployment or rollback made
   under delegation records `deployedVia` (the actor id) beside the existing `deployedBy` (the
-  subject), on the current version and on each history entry it later becomes. The grant id is not
-  recorded there: a verb's writers need not be the grant's subject.
+  subject), on the current version and on each history entry it later becomes. The grant id is
+  never in a history representation: a verb's writers need not be the grant's subject. The host
+  keeps it beside the entry as server-side state, for D6 c's rollback rule.
 - **Verb `meta`.** `boundVia` while the verb is stamped (D6 c).
 - **Lifecycle and auto-published events.**
   - The payload gains an optional `actor` member when the mutation ran under delegation. On a
@@ -885,9 +903,9 @@ unimplemented, the draft correctly describes a server without the features.
 8. **A client actor's identity is possession of a secret** on the user's machine.
    - Rotation turns a theft into a revocation at the next exchange. It does not prevent the
      theft.
-   - The storage rule (D8) cannot be met on a platform where the agent's tools run as the same
-     operating-system user and no credential store binds access to one program. There, the
-     sign-in page says so.
+   - Where no credential store binds access to one program, the common case on Linux, the secret
+     sits where the agent's own tools, running as the same operating-system user, may read it. D8
+     makes the client say so at sign-in; nothing prevents the read.
    - **The short-lived delegated token is exposed too.** If the client hands it to a bridge through
      a file, the agent's own tools can read that file for up to 15 minutes.
 9. **The actor's own grants do not apply under delegation.** A verb whose `execute` names only the
@@ -912,11 +930,16 @@ unimplemented, the draft correctly describes a server without the features.
     against that user's sub-ceiling and the budget's root ceiling, which in the consumer is the
     workspace's. The agent's own sub-ceiling never sees it. An agent acting for several users can
     spend up to each one's limit, within the workspace's total.
-15. **Elevated code the agent builds pauses with its grant.** A `runs_as=owner` verb or a hook
-    installed or changed under a grant stops when the grant expires, is revoked or turns read-only.
-    It resumes when the user re-saves it (D6 c). The owner accepted this (item 17). A consumer that
-    lets an agent build such verbs needs a "keep what the AI built" step (Consequences for
-    consumers).
+15. **Elevated code the agent builds pauses with its grant.** For a `runs_as=owner` verb or a hook
+    installed or changed under a grant:
+    - **the grant ending** (expiry, revocation, the off switch) pauses everything stamped,
+      functions included;
+    - **the switch to read-only** (the consumer's Ask) pauses the stamped actions and hooks.
+      Stamped functions keep running, since read-only blocks changes only (ruling 14).
+
+    A re-save by the user ends the pause for good (D6 c), and so does her own rollback to a version
+    the agent deployed. The owner accepted this (item 17). A consumer that lets an agent build such
+    verbs needs a "keep what the AI built" step (Consequences for consumers).
 16. **The actor is disclosed widely.** It reaches the object's readers, the verb's writers and
     `meta` readers, the topic's subscribers, and every verb a delegated tree reaches, other owners'
     included (D10, Spec changes). The consumer's actor ids name a workspace.
@@ -940,11 +963,11 @@ unimplemented, the draft correctly describes a server without the features.
 
 What a consumer must build or decide to use this record safely. In the consumer, its ADR-0054
 (agent behavior) and ADR-0055 (plugin sign-in) carry these.
-- **A "keep what the AI built" step (item 17).** Elevated verbs and hooks an agent installs stop
-  when its grant ends or turns read-only (D6 c).
+- **A "keep what the AI built" step (item 17).** When an agent's grant ends, every elevated verb
+  and hook it installed pauses, functions included. A switch from Auto to Ask pauses the stamped
+  actions and hooks, while stamped functions keep running (ruling 14; D6 c).
   - The consumer finds them through `meta`'s `boundVia`.
-  - It offers to keep them before the grant ends, after it ends, and at a switch from Auto to Ask,
-    which pauses them too.
+  - It offers to keep them before the grant ends, after it ends, and at a switch from Auto to Ask.
   - Keeping one is a re-save with the user's own credential. An unchanged `PUT …:verb/policy` is
     enough.
 - **Approval verbs under a different owner.** `actor()` refuses an agent structurally only where
@@ -963,7 +986,8 @@ What a consumer must build or decide to use this record safely. In the consumer,
   - relay to a loopback IP literal only;
   - show the label as plain text beside the host-assigned id;
   - serialize exchanges, storing each rotated secret before using the token;
-  - meet the storage rule, or disclose that it cannot.
+  - keep the secret in a per-program credential store where the platform has one, and otherwise
+    tell the user at sign-in that the agent's own tools may read it.
 
   The consumer's ADR-0055 uses `client:<random>` as the actor id. A label is display text only.
 - **Channel-parity rows.** The consumer's PX-3 to PX-5 rows state the host-enforced parts exactly
@@ -980,7 +1004,7 @@ What a consumer must build or decide to use this record safely. In the consumer,
 | `lib.rs:3177` (`enforce_object_scope`, the data plane) | read-only on every data-plane request; the D13 secret-value refusal |
 | `sub_tokens.rs:240` (the mint refusal); the new grants handlers | the D7 refusals, including the actor-of-a-live-grant rule |
 | `mcp_facet.rs:416` | the D7 refusal |
-| `management.rs` verb writes (`runs_as` at `:576`, the owner-only rule at `:764-773`, `deployed_by` at `:659` and `:1121`), rollback, `policy` and property writes | stamping and clearing (D6 c); `deployedVia` and `boundVia` (D9) |
+| `management.rs` verb writes (`runs_as` at `:576`, the owner-only rule at `:764-773`, `deployed_by` at `:659` and `:1121`), rollback, `policy` and property writes | stamping and clearing (D6 c), including the re-stamp on a rollback to an entry deployed under a grant; `deployedVia` and `boundVia` (D9) |
 | `wasm_exec.rs` authority switch (`:2410-2420`) | the stamp check (D6 c); the stamp's actor onto the frame (PR 3) |
 | `wasm_exec.rs` hook firing (`:440-460`) | the stamp check; the actor carried onward (PR 3) |
 | `wasm_exec.rs` `invoke_core` / `run_tree` | the delegation record on the frame beside `invoker`, unchanged across a switch (PR 3) |
@@ -990,7 +1014,7 @@ What a consumer must build or decide to use this record safely. In the consumer,
 | `budget.rs` reserve and reconcile (`:426-455`), `llm.rs:587-592` | unchanged: the subject is billed, and no actor sub-ceiling is added (Interactions, item 19) |
 | `telemetry/facade.rs:140` (`caller_kind`) and the auth span | `delegated`; the two attributes (D9) |
 | `discovery.rs` (around `:280-365`) | four tokens and `delegation`, computed from live state |
-| the store (both backends, PostgreSQL included) | grant records with secret hashes; the stamp on verb records; the provenance record committed with each write (D10) |
+| the store (both backends, PostgreSQL included) | grant records with secret hashes; the stamp on verb records; the grant id beside each version and history entry deployed under delegation, never served (D6 c); the provenance record committed with each write (D10) |
 
 ### Implementation cost and the PR split
 
@@ -1128,9 +1152,10 @@ The review checked the first draft's design. These are its notes; none blocks v1
     non-elevated verbs run by the user's own automation. They are not stamped, and keep running as
     the user after revocation (honest limit 19).
 
-Item 17 also accepted D6 c's cost. Elevated verbs and hooks the agent installs pause when its grant
-ends or turns read-only, until the user re-saves them (honest limit 15), so a consumer needs a
-"keep what the AI built" step ([Consequences for consumers](#consequences-for-consumers)).
+Item 17 also accepted D6 c's cost. When the agent's grant ends, every elevated verb and hook it
+installed pauses until the user re-saves it. A switch to read-only pauses the stamped actions and
+hooks only: stamped functions keep running, which matches item 14 (honest limit 15). So a consumer
+needs a "keep what the AI built" step ([Consequences for consumers](#consequences-for-consumers)).
 
 ## Conformance cases
 
@@ -1163,9 +1188,11 @@ advertised `revocationLatencySeconds` first.
 | `AUTHZ/DELEG-READONLY` | `PUT`, `DELETE`, a `$policy` write, a verb deploy, a rollback, an action `POST`, and a schedule or subscription creation each get `403` `delegation-bound`; a function `GET` is `200`; after `PATCH read_only:false`, the same token's next `PUT` succeeds | `delegated-tokens` (each leg also gated on its own feature) |
 | `AUTHZ/DELEG-REGISTRATION` | a subscription and a schedule registered under the grant both fire while it is live; both are skipped after `PATCH read_only:true` when the target is an action, and after `DELETE` | same, plus `verb-subscriptions` and schedules |
 | `AUTHZ/DELEG-ELEVATED-DOOR` | under a write grant, the delegated token deploys a `runs_as=owner` action whose execute admits bob, and an `onChange` hook that writes a marker. Bob's own bearer registers a schedule targeting the action. While the grant is live, bob's own bearer invokes the action (`200`). After `PATCH read_only:true`, and again after `DELETE`: bob's own invocation gets `403` `delegation-bound`; alice's own write does not fire the hook (no marker); bob's schedule is skipped. After alice re-saves the action's policy unchanged with her own bearer, bob's own invocation is `200` again, and bob's schedule stays skipped. `meta` shows `boundVia` = bob until the re-save. | same, plus `runs-as-owner`, `lifecycle-hooks` and schedules |
+| `AUTHZ/DELEG-ELEVATED-DOOR-POLICY` | alice deploys a `runs_as=owner` action with her own bearer, whose execute does not admit bob. Under a write grant, the delegated token writes only the verb's `policy`, to admit bob (no deploy). `meta` shows `boundVia` = bob. While the grant is live, bob's own invocation is `200`. After `DELETE`, bob's own invocation gets `403` `delegation-bound`. After alice re-saves that policy unchanged with her own bearer, bob's own invocation is `200` and `boundVia` is gone. | same, plus `runs-as-owner` |
+| `AUTHZ/DELEG-ROLLBACK-RESTAMP` | alice deploys version 1 of an `onChange` hook that writes no marker. Under a write grant, the delegated token gives bob's principal write on the hook, then deploys version 2, which writes a marker. Alice deploys version 3, with no marker, using her own bearer, and `boundVia` is gone. After `DELETE`, bob's own bearer rolls back to version 2: the rollback succeeds, `meta` shows `boundVia` = bob, and alice's own write fires no hook (no marker). Alice then rolls back to version 2 with her own bearer: `boundVia` is gone, and her next write leaves the marker. No history or `meta` representation carries a grant id. | same, plus `lifecycle-hooks` and `verb-history` |
 | `AUTHZ/DELEG-REFUSED-SURFACES` | SSE subscribe, the MCP facet, and (on the reference host) an embedder custom route and `/admin/checkpoint` each get `403` | same, plus `event-subscriptions` and the MCP facet's token |
 | `AUTHZ/DELEG-TRACES` | `$owner` of a delegated create is alice; the history entry has `deployedVia` = bob and no grant id; the event payload of a delegated data-plane write carries `actor` = bob | same, plus `verb-history` and `targeted-invalidation` |
-| `AUTHZ/DELEG-CLIENT` | code plus verifier gives a secret once; a second redeem fails; a wrong verifier consumes the code; the secret exchanges and returns a new secret; the old secret afterwards gets `401` and revokes the grant (the new secret then fails too) | `delegated-client-actors` |
+| `AUTHZ/DELEG-CLIENT` | code plus verifier gives a secret once; a second redeem fails; a wrong verifier consumes the code; a never-valid secret for the live grant gets `401` with a body identical to the `401` causes in `DELEG-EXCHANGE-MISMATCH` (D3 steps 4 and 5); the secret exchanges and returns a new secret; the old secret afterwards gets `401` and revokes the grant (the new secret then fails too) | `delegated-client-actors` |
 | `AUTHZ/DELEG-PROVENANCE` | `created` and `updated` carry subject and actor for a delegated write, and subject only otherwise; no member ever carries a grant id; a stranger gets the object's own refusal | `object-provenance` |
 | `AUTHZ/DELEG-ACTOR` | `actor()` returns bob in a direct call, a composition hop, a switched frame, a hook fired by a delegated write, a firing of a registration made under delegation, an asynchronous operation (where supported), and a stamped verb invoked by bob's own bearer; it returns `none` under bob's own bearer elsewhere and under alice's own | `identity-actor` |
 | `AUTHZ/DELEG-EVENT-ACTOR-FRAMES` | a write inside a verb invoked with the delegated token publishes `actor` = bob | `identity-actor`, plus `targeted-invalidation` |
@@ -1204,7 +1231,9 @@ advertised `revocationLatencySeconds` first.
 - **Attack each enforcement site.** For every row in the Sites table, a test must fail when that
   site's check is removed. Review confirms this by mutation, never by reading. This is the
   ADR-0092 lesson made into a rule. It applies above all to the stamp check at the switch, at the
-  hook firing and at the registration firing, which are three separate sites.
+  hook firing and at the registration firing, which are three separate sites. Setting the stamp is
+  a separate site per write kind: a deploy, a rollback, a `policy` write, another property write,
+  and the rollback re-stamp each have their own failing test.
 - **Discovery.**
   - The four tokens and `delegation` are advertised only when signing is possible and delegation
     is not switched off.
@@ -1232,5 +1261,12 @@ This revision answers both, applies the other findings, and follows the rulings.
 coordinator chose the stamp (D6 c) over refusing elevated code outright.
 
 Its owner ruled on the revision's three questions, and on the stamp's cost, the same day (items
-17 to 20). The consumer records this standard change in its `docs/spec-changes.md` (proposed until
-approved), and the host change in its `docs/host-changes.md` at the pin bump.
+17 to 20). A re-review of that revision found three items partly addressed and one residual. The
+consumer's coordinator ruled the fixes the same day:
+- read-only pauses stamped actions and hooks only, as item 14 reads;
+- D8's storage rule has a disclosed fallback;
+- two conformance cases were added;
+- a rollback re-applies the stamp.
+
+The consumer records this standard change in its `docs/spec-changes.md` (proposed until approved),
+and the host change in its `docs/host-changes.md` at the pin bump.
