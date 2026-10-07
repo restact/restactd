@@ -70,6 +70,13 @@ pub struct SubScope {
 /// bearer at every downstream gate.
 pub const SUBTOKEN_AUD: &str = "restact-subtoken";
 
+/// The `aud` value that marks an HS256 bearer as a DELEGATED token (ADR-0109
+/// D4). Until a server advertises `delegated-tokens` (U2), authentication
+/// refuses every token carrying it, whether signed or not by this host: nothing
+/// may be served as the subject on the strength of a token whose enforcement
+/// (the grant's bounds) does not exist yet.
+pub const DELEGATED_AUD: &str = "restact-delegated";
+
 impl Principal {
     pub fn anonymous() -> Self {
         Self::default()
@@ -248,6 +255,16 @@ pub fn authenticate(
     if claims.aud.as_ref().is_some_and(|a| a.contains(SUBTOKEN_AUD)) {
         return sub_token_principal(claims);
     }
+    // ADR-0109 D12: "Authentication refuses every delegated token with `401`"
+    // until delegation is advertised. Checked after the signature and expiry
+    // verification, like the sub-token branch, and BEFORE the ordinary
+    // principal is built, so a delegated token can never be served as its
+    // subject's ordinary bearer.
+    if claims.aud.as_ref().is_some_and(|a| a.contains(DELEGATED_AUD)) {
+        return Err(AuthError::InvalidToken(
+            "delegated tokens are not accepted by this server".into(),
+        ));
+    }
     Ok(Principal {
         subject: claims.sub,
         scopes: claims
@@ -259,6 +276,14 @@ pub fn authenticate(
         claims: extra,
         sub_scope: None,
     })
+}
+
+/// Is `token` a DELEGATED token (ADR-0109 D4) whose signature and expiry verify
+/// under `secret`? Only a token that verifies is classified, so an unverified
+/// claim of delegation is never read (D3 step 3).
+pub(crate) fn is_verified_delegated(token: &str, secret: &[u8], now: u64) -> bool {
+    verify_hs256(token.trim(), secret, now)
+        .is_ok_and(|(c, _)| c.aud.as_ref().is_some_and(|a| a.contains(DELEGATED_AUD)))
 }
 
 /// Build a CONFINED [`Principal`] from a validated sub-token's claims (ADR-0092

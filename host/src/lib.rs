@@ -55,6 +55,8 @@ mod discovery;
 mod egress;
 mod events;
 mod executors;
+// ADR-0109 D1/D2: delegation grants API (`/v1/tokens/grants`).
+mod grants;
 // ADR-0100 D6 (stage A): the guest-log limiter (process ceiling + per-tenant
 // token bucket + the per-(tenant, route) drop marker) behind `wasm_exec.rs`'s
 // `HostState::log`.
@@ -112,6 +114,10 @@ mod sync;
 pub mod telemetry;
 mod wasm_exec;
 
+#[cfg(test)]
+mod grants_tests;
+#[cfg(test)]
+mod grants_exchange_tests;
 #[cfg(test)]
 mod http_tests;
 
@@ -1078,6 +1084,22 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         event_transport,
         listeners,
     } = open_backends(pg_url.as_deref(), data_dir.as_deref());
+    // ADR-0109 D12: `RESTACT_DELEGATION` fails closed. A bad value refuses boot;
+    // `off` revokes every stored grant (in the shared store on a multi-node
+    // backend) BEFORE the first request, and a revocation that cannot be
+    // committed refuses boot. Parent-only, like the other boot interlocks: a
+    // `RESTACT_WORKER` re-exec returns before `serve`.
+    match grants::boot_delegation_switch_from_env(store.as_ref()) {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "delegation: switched off by RESTACT_DELEGATION; every stored grant was revoked, and switching it back on revives none"
+        ),
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    }
     // The coordinator + quota ledger are shared (ADR-0050): the executor uses them for
     // write locks / metering, and the schedule loop (via AppState) claims through the
     // same coordinator — all over one backend. `shared` (idempotency + async ops) is
@@ -1525,8 +1547,13 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // every `RESTACT_BIND` it sets is an IP literal.
     let bound_addr = listener.local_addr()?;
     println!("REST/ACT host (spike) on http://{bound_addr}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    // Connect info: the delegation token endpoints rate-limit per source address
+    // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
         .await?;
     println!("shutdown complete");
     Ok(())
@@ -1575,6 +1602,20 @@ pub(crate) fn build_router_with(
     state: Arc<AppState>,
     custom_routes: Vec<RouteSpec>,
     builtin_site: bool,
+) -> axum::Router {
+    // ADR-0109 D12: until a server advertises `delegated-tokens` (U2), the
+    // grants routes are dark. `false` here is that state; the test-only
+    // `grants::test_router` is the one caller that passes `true`.
+    build_router_assembled(state, custom_routes, builtin_site, false)
+}
+
+/// [`build_router_with`] plus the one switch the delegation PRs move: whether
+/// the grants API (`/v1/tokens/grants`, ADR-0109 D2) is mounted live or dark.
+pub(crate) fn build_router_assembled(
+    state: Arc<AppState>,
+    custom_routes: Vec<RouteSpec>,
+    builtin_site: bool,
+    grants_live: bool,
 ) -> axum::Router {
     let mut router = axum::Router::new()
         .route("/healthz", get(healthz))
@@ -1667,6 +1708,11 @@ pub(crate) fn build_router_with(
             "/v1/subscriptions/{id}",
             get(registrations::subscription_item).delete(registrations::subscription_item),
         );
+    // ADR-0109 D12: the grants API and the exchange are reserved paths. Static
+    // routes beside the `/v1/{*path}` wildcard, like `/v1/tokens/sub`, so an
+    // object can never be created where they will live. Dark (every method,
+    // `404`) until delegation is advertised.
+    router = router.merge(if grants_live { grants::live_routes() } else { grants::dark_routes() });
     // ADR-0106 D4: the site's own `repo_doc` fallback — curated read-only
     // access to in-repo docs (the rendered Internet-Draft, the OpenAPI
     // extension, ADRs, examples, conformance) so the static site's

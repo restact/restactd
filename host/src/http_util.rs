@@ -115,7 +115,10 @@ fn restact_status(code: &str) -> StatusCode {
         "cpu-budget" | "quota" => StatusCode::TOO_MANY_REQUESTS,        // 429
         "memory-limit" => StatusCode::INSUFFICIENT_STORAGE,            // 507
         "composition-cycle" => StatusCode::LOOP_DETECTED,              // 508
-        "disallowed-import" | "not-declared" | "forbidden" | "forbidden-side-effect" => {
+        // ADR-0109 D7: a credential bound by delegation (a sub-token, a delegated
+        // token, or the actor of a live grant) on an act it may never perform.
+        "disallowed-import" | "not-declared" | "forbidden" | "forbidden-side-effect"
+        | "delegation-bound" => {
             StatusCode::FORBIDDEN
         } // 403
         "unauthorized" => StatusCode::UNAUTHORIZED,                   // 401

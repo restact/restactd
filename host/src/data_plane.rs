@@ -90,6 +90,20 @@ pub(crate) fn data_plane_op(
             object_path,
         );
     }
+    // ADR-0109 D12: the delegation paths are reserved on every server, so no
+    // object can be created there before the feature turns on and shadow the
+    // routes. Reads fall through to the ordinary 404; every other method is the
+    // same 404 the dark routes answer.
+    if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && crate::grants::is_reserved_object_path(object_path)
+    {
+        return problem(
+            StatusCode::NOT_FOUND,
+            "not-found",
+            format!("no resource at /v1/{object_path}"),
+            object_path,
+        );
+    }
     // ADR-0087 D4: is `object_path` under the configured secrets mount? `None`
     // (the feature not configured, the default) makes this always `false` —
     // byte-identical to before this ADR. Computed once here since both PUT

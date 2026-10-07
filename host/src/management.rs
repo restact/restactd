@@ -840,6 +840,9 @@ async fn upload_module_inner(
             GateDecision::Reject { status, code, detail } => {
                 return Err(GateOrDeploy::Gate { status, code, detail })
             }
+            // The reserved delegation namespace is never materialized as an object
+            // (ADR-0109 D12, N4): the verb still deploys, exactly as under `implicit`.
+            GateDecision::AutoCreate(obj) if crate::grants::is_reserved_object_path(&obj) => None,
             GateDecision::AutoCreate(obj) => Some(obj),
             GateDecision::Proceed => None,
         };

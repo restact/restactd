@@ -971,6 +971,122 @@ pub trait Store: Send + Sync {
     /// Remove a registration record by id (no-op if absent).
     fn delete_registration(&self, id: &str) -> io::Result<()>;
 
+    /// Record (or replace) a delegation grant (ADR-0109 D1), keyed by id.
+    /// Durable on `FsStore` (`grants.json`) and `PgStore` (the `grants` table);
+    /// the record carries the snapshot and, for a client actor, the secret hash,
+    /// so neither backend ever hands one to the wire (the handlers build the
+    /// wire form field by field).
+    ///
+    /// An UPSERT: it would bring a just-revoked grant back, so no production
+    /// read-modify-write may use it (B1). Production creates through
+    /// [`create_grant_record`](Self::create_grant_record) and writes a stored
+    /// grant only through the field-scoped updates
+    /// ([`patch_grant_fields`](Self::patch_grant_fields),
+    /// [`record_exchange`](Self::record_exchange),
+    /// [`set_initial_secret`](Self::set_initial_secret),
+    /// [`consume_client_code`](Self::consume_client_code)); this stays for tests
+    /// that seed records directly.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn put_grant(&self, rec: &GrantRecord) -> io::Result<()>;
+    /// Insert a NEW grant and, in the same write, remove up to `prune_limit` of
+    /// the same subject's EXPIRED records (never `rec` itself): dead records
+    /// cannot pile up, and the whole-file backend still rewrites once. Returns
+    /// how many were removed.
+    ///
+    /// The per-subject live cap is enforced in the same atomic write: `Ok(None)`
+    /// and nothing stored when the subject already holds `cap` live grants.
+    fn create_grant_record(
+        &self,
+        rec: &GrantRecord,
+        now: u64,
+        prune_limit: usize,
+        cap: usize,
+    ) -> io::Result<Option<usize>>;
+    /// Apply a [`GrantPatch`] to the stored grant `id`, atomically: only when it
+    /// is stored, belongs to `subject` and is live at `now`; otherwise `Ok(None)`
+    /// and nothing is written (a concurrent revocation wins, B1). Every other
+    /// field is read under the same lock or row lock and kept as stored, so a
+    /// PATCH never undoes what an exchange wrote (N3). Returns the updated record.
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        patch: &GrantPatch,
+    ) -> io::Result<Option<GrantRecord>>;
+    /// Record a successful EXCHANGE on the stored grant `id` (ADR-0109 D3, E1),
+    /// atomically and field by field: sets `last_used_at` = `now`, sets
+    /// `exchanged_at` = `now` only when it is unset, and, for a client actor
+    /// (`rotation`), swaps `secret_hash` from `rotation.expected_hash` to
+    /// `rotation.new_hash`, remembering the old hash as superseded. Every other
+    /// field is read under the same lock or row lock and kept as stored, so a
+    /// PATCH that landed after the caller's read is never undone (X1).
+    ///
+    /// `Ok(None)` and nothing written when the grant is no longer stored, is not
+    /// live at `now`, or (rotation) no longer holds `expected_hash`: a concurrent
+    /// revocation or rotation won, and the caller issues no token. Returns the
+    /// record as written.
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        rotation: Option<&SecretRotation>,
+    ) -> io::Result<Option<GrantRecord>>;
+    /// The pending sign-in code of a client grant, consumed (D8 "single use"):
+    /// finds the grant whose `pending_code.hash` is `code_hash`, atomically
+    /// clears `pending_code`, and returns the record AS IT WAS (so the caller
+    /// checks the verifier and the expiry against what was stored). `None` when
+    /// no grant holds that code, i.e. it is unknown or already consumed.
+    fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>>;
+    /// Install a client grant's FIRST secret (redeem, D8): only when the grant is
+    /// stored, a client actor's, live at `now`, and has no secret yet. `false`
+    /// and nothing written otherwise.
+    fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool>;
+    /// One stored grant by id, live or not. The default filters
+    /// [`grants`](Self::grants); every shipped backend overrides it.
+    fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
+        Ok(self.grants()?.into_iter().find(|g| g.id == id))
+    }
+    /// Revoke EVERY stored grant (the off boot, D12). The default deletes one by
+    /// one; shipped backends do it in one write. An error means the revocation
+    /// was not committed.
+    fn delete_all_grants(&self) -> io::Result<()> {
+        for g in self.grants()? {
+            self.delete_grant(&g.id)?;
+        }
+        Ok(())
+    }
+    /// Every stored grant record, live or not (liveness is the caller's check,
+    /// [`GrantRecord::is_live`]), sorted by id.
+    fn grants(&self) -> io::Result<Vec<GrantRecord>>;
+    /// Remove a grant record by id (no-op if absent) — the revocation.
+    fn delete_grant(&self, id: &str) -> io::Result<()>;
+    /// One subject's grant records, live or not. The default filters
+    /// [`grants`](Self::grants); `PgStore` overrides it with an indexed query.
+    fn grants_of_subject(&self, subject: &str) -> io::Result<Vec<GrantRecord>> {
+        Ok(self.grants()?.into_iter().filter(|g| g.subject == subject).collect())
+    }
+    /// The grant records that name `actor_sub` AND that the actor has exchanged
+    /// (D7's lookup, E1). The default filters; `PgStore` overrides it with a query
+    /// the narrowed `grants_actor` index answers.
+    fn exchanged_grants_for_actor(&self, actor_sub: &str) -> io::Result<Vec<GrantRecord>> {
+        Ok(self
+            .grants_for_actor(actor_sub)?
+            .into_iter()
+            .filter(|g| g.exchanged_at.is_some())
+            .collect())
+    }
+    /// The grant records that name `actor_sub` as their principal actor, live or
+    /// not (D2's "actor of any live grant" rule). The default filters
+    /// [`grants`](Self::grants); `PgStore` overrides it with an indexed query.
+    fn grants_for_actor(&self, actor_sub: &str) -> io::Result<Vec<GrantRecord>> {
+        Ok(self
+            .grants()?
+            .into_iter()
+            .filter(|g| matches!(&g.actor, GrantActor::Principal { sub } if sub == actor_sub))
+            .collect())
+    }
+
     /// Wipe EVERYTHING this store holds — blobs, deployments, object state +
     /// index, registrations — returning it to a freshly-opened store over an
     /// empty root (the operator clean-reset, ADR-0047). The store is a pure
@@ -1029,6 +1145,237 @@ pub struct RegistrationRecord {
     pub last_fired_unix: u64,
 }
 
+/// Who a delegation grant lets act (ADR-0109 D1). Immutable once created.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum GrantActor {
+    /// An ordinary principal, named by its subject.
+    Principal { sub: String },
+    /// A client actor (D8): `client:<random>` plus a display label.
+    Client { id: String, label: String },
+}
+
+/// The creating (or last renewing) credential's roles, groups, scopes and
+/// scalar claims (ADR-0109 D1). Never on the wire.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantSnapshot {
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub claims: std::collections::BTreeMap<String, String>,
+}
+
+/// What `PATCH /v1/tokens/grants/{id}` may change (ADR-0109 D2). A patch writes
+/// ONLY these fields, so a stale PATCH can never write back a field an exchange
+/// owns (`last_used_at`, `secret_hash`, `exchanged_at`): see
+/// [`Store::patch_grant_fields`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrantPatch {
+    pub read_only: Option<bool>,
+    /// The new absolute `expires_at`, already clamped by the caller.
+    pub expires_at: Option<u64>,
+    /// `Some(None)` clears the label.
+    pub label: Option<Option<String>>,
+    /// Always re-captured from the presenting credential (replace, not merge).
+    pub snapshot: GrantSnapshot,
+}
+
+impl GrantPatch {
+    pub fn apply(&self, g: &mut GrantRecord) {
+        if let Some(r) = self.read_only {
+            g.read_only = r;
+        }
+        if let Some(t) = self.expires_at {
+            g.expires_at = t;
+        }
+        if let Some(l) = &self.label {
+            g.label = l.clone();
+        }
+        g.snapshot = self.snapshot.clone();
+    }
+}
+
+/// A persisted delegation grant (ADR-0109 D1).
+///
+/// Room for later work: every member is serde-defaulted on read, so U2's stamp
+/// and grant-id-beside-history-entry state land as new defaulted members (or a
+/// sibling record keyed by grant id) with no migration of stored grants.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrantRecord {
+    pub id: String,
+    pub subject: String,
+    pub actor: GrantActor,
+    pub read_only: bool,
+    pub snapshot: GrantSnapshot,
+    pub created_at: u64,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<u64>,
+    /// Client actors only (D8). Never on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_hash: Option<String>,
+    /// The time of the grant's first successful EXCHANGE by its actor (ADR-0109
+    /// amendment E1, stackumi ruling 32). Set once, never cleared (an update
+    /// keeps a stored value), never on the wire. D7 binds an actor only while it
+    /// has exchanged a live grant, so being named binds no one. Only the
+    /// exchange's `apply_exchange` sets it (tests seed it directly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchanged_at: Option<u64>,
+    /// A client grant's pending sign-in (D8): the hashed one-time code, the PKCE
+    /// challenge and the code's deadline. Cleared by the first redeem attempt,
+    /// successful or not. Never on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_code: Option<PendingCode>,
+    /// Hashes of this client grant's SUPERSEDED secrets, oldest first, capped at
+    /// [`SUPERSEDED_SECRETS_MAX`] (D3 step 5, D8: presenting one revokes the
+    /// grant). Never on the wire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_secrets: Vec<String>,
+    /// RESERVED (D1, ruling 13). A stored grant carrying this member is NOT
+    /// LIVE while `delegated-prefixes` is unadvertised (a downgrade or restore
+    /// can produce one). Any value, including `[]`, makes the grant not live.
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    pub prefixes: Option<serde_json::Value>,
+}
+
+/// `Debug` names the grant but never prints the snapshot (the subject's roles,
+/// groups, scopes, claims) or the secret hash: a store error or a stray `{:?}`
+/// must not carry them into a log.
+impl std::fmt::Debug for GrantRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrantRecord")
+            .field("id", &self.id)
+            .field("subject", &self.subject)
+            .field("actor", &self.actor)
+            .field("read_only", &self.read_only)
+            .field("snapshot", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("label", &self.label)
+            .field("last_used_at", &self.last_used_at)
+            .field("secret_hash", &self.secret_hash.as_ref().map(|_| "<redacted>"))
+            .field("exchanged_at", &self.exchanged_at)
+            .field("pending_code", &self.pending_code.as_ref().map(|_| "<redacted>"))
+            .field("superseded_secrets", &self.superseded_secrets.len())
+            .field("prefixes", &self.prefixes)
+            .finish()
+    }
+}
+
+/// A client grant's pending sign-in (ADR-0109 D8 steps 3 and 6).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCode {
+    /// Hex SHA-256 of the one-time code. The code itself is never stored.
+    pub hash: String,
+    /// The PKCE S256 challenge the redeem's `code_verifier` must hash to.
+    pub challenge: String,
+    /// Unix seconds: the code is dead from this instant (created + 120 s).
+    pub expires_at: u64,
+}
+
+/// How many superseded secret hashes one client grant remembers. A secret older
+/// than the window is an ordinary mismatch (`401`) rather than a revocation: the
+/// record stays bounded however long the grant lives and however often it
+/// refreshes. A stolen secret more than this many exchanges old is also long
+/// dead by every other measure (256 refreshes at the 15-minute token ceiling is
+/// 64 hours).
+pub const SUPERSEDED_SECRETS_MAX: usize = 256;
+
+/// The secret swap of a client actor's exchange (D8): the hash it presented
+/// (which must still be the stored one) and the hash of its replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretRotation {
+    pub expected_hash: String,
+    pub new_hash: String,
+}
+
+/// The ids to prune when `subject` writes a new grant: that subject's expired
+/// records (never `keep`), oldest-expired first, at most `limit`.
+pub(crate) fn expired_grant_ids<'a>(
+    records: impl Iterator<Item = &'a GrantRecord>,
+    subject: &str,
+    keep: &str,
+    now: u64,
+    limit: usize,
+) -> Vec<String> {
+    let mut dead: Vec<&GrantRecord> = records
+        .filter(|g| g.subject == subject && g.id != keep && g.expires_at <= now)
+        .collect();
+    dead.sort_by(|a, b| a.expires_at.cmp(&b.expires_at).then_with(|| a.id.cmp(&b.id)));
+    dead.into_iter().take(limit).map(|g| g.id.clone()).collect()
+}
+
+/// Deserialize a member so that its mere PRESENCE is kept: a stored
+/// `"prefixes": null` becomes `Some(Null)`, not `None` (serde's default for an
+/// `Option` maps `null` to `None`, which would make a downgraded record look
+/// prefix-free and therefore live). Absent stays `None` via `#[serde(default)]`.
+fn present_value<'de, D>(d: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(d).map(Some)
+}
+
+impl GrantRecord {
+    /// Whether this grant is live at `now` (ADR-0109 D1/D2): not expired, and
+    /// carrying no `prefixes` member of any value (reserved by ruling 13 and
+    /// refused until `delegated-prefixes` is advertised, so a stored one, after
+    /// a downgrade or restore, is never live). Revocation removes the record,
+    /// so a record that is stored and passes this check is live.
+    pub fn is_live(&self, now: u64) -> bool {
+        self.prefixes.is_none() && self.expires_at > now
+    }
+
+    /// Does this grant bind its actor under D7? Only a LIVE grant the actor has
+    /// EXCHANGED does (E1, ruling 32): being named binds no one. The single
+    /// definition; [`crate::grants::is_bound_actor`] and every D7 refusal use it.
+    pub fn binds_its_actor(&self, now: u64) -> bool {
+        self.is_live(now) && self.exchanged_at.is_some()
+    }
+
+    /// The field-scoped exchange write ([`Store::record_exchange`]'s one
+    /// definition, shared by every backend). `false` and no change when the
+    /// grant is not live at `now` or a rotation's `expected_hash` is not the
+    /// stored one.
+    pub fn apply_exchange(&mut self, now: u64, rotation: Option<&SecretRotation>) -> bool {
+        if !self.is_live(now) {
+            return false;
+        }
+        if let Some(r) = rotation {
+            if self.secret_hash.as_deref() != Some(r.expected_hash.as_str()) {
+                return false;
+            }
+            self.superseded_secrets.push(r.expected_hash.clone());
+            let over = self.superseded_secrets.len().saturating_sub(SUPERSEDED_SECRETS_MAX);
+            self.superseded_secrets.drain(..over);
+            self.secret_hash = Some(r.new_hash.clone());
+        }
+        self.last_used_at = Some(now);
+        if self.exchanged_at.is_none() {
+            self.exchanged_at = Some(now);
+        }
+        true
+    }
+
+    /// The first-secret write ([`Store::set_initial_secret`]'s one definition).
+    pub fn apply_initial_secret(&mut self, now: u64, secret_hash: &str) -> bool {
+        if !self.is_live(now)
+            || !matches!(self.actor, GrantActor::Client { .. })
+            || self.secret_hash.is_some()
+        {
+            return false;
+        }
+        self.secret_hash = Some(secret_hash.to_string());
+        true
+    }
+}
+
 /// In-memory, ephemeral store (default). Nothing survives a restart.
 #[derive(Default)]
 pub struct MemStore {
@@ -1036,6 +1383,7 @@ pub struct MemStore {
     deployments: Mutex<HashMap<String, DeploymentRecord>>,
     attrs: Mutex<HashMap<String, BTreeMap<String, String>>>,
     registrations: Mutex<HashMap<String, RegistrationRecord>>,
+    grants: Mutex<HashMap<String, GrantRecord>>,
     /// Sorted mirror of `attrs`'s keys (ADR-0077): `attrs` is a `HashMap`, so it has
     /// no usable order on its own; `query`'s path-ordered resume needs a sorted
     /// range to scan, exactly like `FsStore`'s `objects.json` index. Maintained
@@ -1102,6 +1450,87 @@ impl Store for MemStore {
         self.registrations.lock_safe().remove(id);
         Ok(())
     }
+    fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> {
+        self.grants.lock_safe().insert(rec.id.clone(), rec.clone());
+        Ok(())
+    }
+    fn create_grant_record(
+        &self,
+        rec: &GrantRecord,
+        now: u64,
+        prune_limit: usize,
+        cap: usize,
+    ) -> io::Result<Option<usize>> {
+        let mut map = self.grants.lock_safe();
+        let live = map.values().filter(|g| g.subject == rec.subject && g.is_live(now)).count();
+        if live >= cap {
+            return Ok(None);
+        }
+        let dead = expired_grant_ids(map.values(), &rec.subject, &rec.id, now, prune_limit);
+        for id in &dead {
+            map.remove(id);
+        }
+        map.insert(rec.id.clone(), rec.clone());
+        Ok(Some(dead.len()))
+    }
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        rotation: Option<&SecretRotation>,
+    ) -> io::Result<Option<GrantRecord>> {
+        let mut map = self.grants.lock_safe();
+        Ok(map
+            .get_mut(id)
+            .and_then(|g| g.apply_exchange(now, rotation).then(|| g.clone())))
+    }
+    fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> {
+        let mut map = self.grants.lock_safe();
+        Ok(map
+            .values_mut()
+            .find(|g| g.pending_code.as_ref().is_some_and(|c| c.hash == code_hash))
+            .map(|g| {
+                let before = g.clone();
+                g.pending_code = None;
+                before
+            }))
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool> {
+        let mut map = self.grants.lock_safe();
+        Ok(map.get_mut(id).is_some_and(|g| g.apply_initial_secret(now, secret_hash)))
+    }
+    fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
+        Ok(self.grants.lock_safe().get(id).cloned())
+    }
+    fn delete_all_grants(&self) -> io::Result<()> {
+        self.grants.lock_safe().clear();
+        Ok(())
+    }
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        patch: &GrantPatch,
+    ) -> io::Result<Option<GrantRecord>> {
+        let mut map = self.grants.lock_safe();
+        match map.get_mut(id) {
+            Some(g) if g.subject == subject && g.is_live(now) => {
+                patch.apply(g);
+                Ok(Some(g.clone()))
+            }
+            _ => Ok(None),
+        }
+    }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
+        let mut v: Vec<GrantRecord> = self.grants.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(v)
+    }
+    fn delete_grant(&self, id: &str) -> io::Result<()> {
+        self.grants.lock_safe().remove(id);
+        Ok(())
+    }
     fn label(&self) -> &'static str {
         "in-memory (ephemeral)"
     }
@@ -1145,6 +1574,7 @@ impl Store for MemStore {
         self.deployments.lock_safe().clear();
         self.attrs.lock_safe().clear();
         self.registrations.lock_safe().clear();
+        self.grants.lock_safe().clear();
         self.index.lock_safe().clear();
         Ok(())
     }
@@ -1166,6 +1596,7 @@ impl Store for MemStore {
             "state": state,
             "deployments": self.deployments()?,
             "registrations": self.registrations()?,
+            "grants": self.grants()?,
             "blobsHex": blobs,
         });
         write_atomic(&dest.join("memstore.json"), dump.to_string().as_bytes())
@@ -1182,6 +1613,9 @@ pub struct FsStore {
     /// same whole-file pattern as the deployments manifest.
     regs_path: PathBuf,
     regs: Mutex<HashMap<String, RegistrationRecord>>,
+    /// Delegation grants (`grants.json`, ADR-0109) — the same whole-file pattern.
+    grants_path: PathBuf,
+    grants: Mutex<HashMap<String, GrantRecord>>,
     /// Per-object attribute state: `state/<sha256(object_path)>.json`. Each write
     /// is atomic (temp + rename) and each object maps to its own file, so a torn
     /// read/write is impossible; the read-modify-write *cycle* is serialized by
@@ -1361,6 +1795,7 @@ impl FsStore {
         let manifest_path = root.join("deployments.json");
         let objects_path = root.join("objects.json");
         let regs_path = root.join("registrations.json");
+        let grants_path = root.join("grants.json");
         // Self-identifying store (ADR-0048): a `format.json` stamp names the
         // layout this root holds, so a future host (or a different system) can
         // tell what it is looking at instead of guessing — the LambdaMOO
@@ -1420,6 +1855,11 @@ impl FsStore {
                 .into_iter()
                 .map(|r| (r.id.clone(), r))
                 .collect();
+        let grants: HashMap<String, GrantRecord> =
+            read_manifest_or_refuse::<GrantRecord>(&grants_path, "grants")?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
         fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(&state_dir)?;
         if !stamp.is_file() {
@@ -1444,6 +1884,8 @@ impl FsStore {
             manifest: Mutex::new(manifest),
             regs_path,
             regs: Mutex::new(regs),
+            grants_path,
+            grants: Mutex::new(grants),
             state_dir,
             objects_path,
             objects: Mutex::new(objects),
@@ -1525,6 +1967,13 @@ impl FsStore {
         recs.sort_by(|a, b| a.id.cmp(&b.id));
         let data = serde_json::to_vec_pretty(&recs).map_err(io::Error::other)?;
         write_atomic(&self.regs_path, &data)
+    }
+
+    fn write_grants(&self, map: &HashMap<String, GrantRecord>) -> io::Result<()> {
+        let mut recs: Vec<&GrantRecord> = map.values().collect();
+        recs.sort_by(|a, b| a.id.cmp(&b.id));
+        let data = serde_json::to_vec_pretty(&recs).map_err(io::Error::other)?;
+        write_atomic(&self.grants_path, &data)
     }
 
     fn write_manifest(&self, map: &HashMap<String, DeploymentRecord>) -> io::Result<()> {
@@ -1619,6 +2068,154 @@ impl Store for FsStore {
         read_manifest_or_refuse::<RegistrationRecord>(&self.regs_path, "registrations")?;
         map.remove(id);
         self.write_regs(&map)
+    }
+    fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> {
+        let mut map = self.grants.lock_safe();
+        // Same tripwire as `put_registration` — `grants.json` is the same
+        // whole-file manifest shape.
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        // Write first, cache after: a refused write must never leave the cache
+        // holding a grant the disk does not (the F-2 cache-coherence rule).
+        let mut next = map.clone();
+        next.insert(rec.id.clone(), rec.clone());
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(())
+    }
+    fn create_grant_record(
+        &self,
+        rec: &GrantRecord,
+        now: u64,
+        prune_limit: usize,
+        cap: usize,
+    ) -> io::Result<Option<usize>> {
+        let mut map = self.grants.lock_safe();
+        let live = map.values().filter(|g| g.subject == rec.subject && g.is_live(now)).count();
+        if live >= cap {
+            return Ok(None);
+        }
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let dead = expired_grant_ids(map.values(), &rec.subject, &rec.id, now, prune_limit);
+        let mut next = map.clone();
+        for id in &dead {
+            next.remove(id);
+        }
+        next.insert(rec.id.clone(), rec.clone());
+        // ONE whole-file rewrite, exactly as a plain `put_grant` costs.
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(Some(dead.len()))
+    }
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        rotation: Option<&SecretRotation>,
+    ) -> io::Result<Option<GrantRecord>> {
+        // The check and the write happen under the same lock `delete_grant` takes.
+        let mut map = self.grants.lock_safe();
+        if !map.contains_key(id) {
+            return Ok(None);
+        }
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let mut next = map.clone();
+        let Some(g) = next.get_mut(id) else {
+            return Ok(None);
+        };
+        if !g.apply_exchange(now, rotation) {
+            return Ok(None);
+        }
+        let out = g.clone();
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(Some(out))
+    }
+    fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> {
+        let mut map = self.grants.lock_safe();
+        let Some(id) = map
+            .values()
+            .find(|g| g.pending_code.as_ref().is_some_and(|c| c.hash == code_hash))
+            .map(|g| g.id.clone())
+        else {
+            return Ok(None);
+        };
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let mut next = map.clone();
+        let Some(g) = next.get_mut(&id) else {
+            return Ok(None);
+        };
+        let before = g.clone();
+        g.pending_code = None;
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(Some(before))
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool> {
+        let mut map = self.grants.lock_safe();
+        if !map.contains_key(id) {
+            return Ok(false);
+        }
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let mut next = map.clone();
+        let Some(g) = next.get_mut(id) else {
+            return Ok(false);
+        };
+        if !g.apply_initial_secret(now, secret_hash) {
+            return Ok(false);
+        }
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(true)
+    }
+    fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
+        Ok(self.grants.lock_safe().get(id).cloned())
+    }
+    fn delete_all_grants(&self) -> io::Result<()> {
+        let mut map = self.grants.lock_safe();
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let next = HashMap::new();
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(())
+    }
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        patch: &GrantPatch,
+    ) -> io::Result<Option<GrantRecord>> {
+        let mut map = self.grants.lock_safe();
+        if !map.get(id).is_some_and(|g| g.subject == subject && g.is_live(now)) {
+            return Ok(None);
+        }
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let mut next = map.clone();
+        let Some(g) = next.get_mut(id) else {
+            return Ok(None);
+        };
+        patch.apply(g);
+        let out = g.clone();
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(Some(out))
+    }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> {
+        let mut v: Vec<GrantRecord> = self.grants.lock_safe().values().cloned().collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(v)
+    }
+    fn delete_grant(&self, id: &str) -> io::Result<()> {
+        let mut map = self.grants.lock_safe();
+        if !map.contains_key(id) {
+            return Ok(());
+        }
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let mut next = map.clone();
+        next.remove(id);
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(())
     }
     fn label(&self) -> &'static str {
         "filesystem (durable)"
@@ -1757,9 +2354,11 @@ impl Store for FsStore {
         // writer already past its lock is accepted and recorded in ADR-0047).
         let mut manifest = self.manifest.lock_safe();
         let mut regs = self.regs.lock_safe();
+        let mut grants = self.grants.lock_safe();
         let mut objects = self.objects.lock_safe();
         manifest.clear();
         regs.clear();
+        grants.clear();
         objects.clear();
         for dir in [&self.blobs_dir, &self.state_dir] {
             for entry in fs::read_dir(dir)? {
@@ -1769,7 +2368,7 @@ impl Store for FsStore {
                 }
             }
         }
-        for f in [&self.manifest_path, &self.regs_path, &self.objects_path] {
+        for f in [&self.manifest_path, &self.regs_path, &self.grants_path, &self.objects_path] {
             match fs::remove_file(f) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1807,7 +2406,7 @@ impl Store for FsStore {
             }
         }
         let stamp = self.manifest_path.with_file_name("format.json");
-        for src in [&self.manifest_path, &self.regs_path, &self.objects_path, &stamp] {
+        for src in [&self.manifest_path, &self.regs_path, &self.grants_path, &self.objects_path, &stamp] {
             if src.is_file() {
                 let name = src.file_name().ok_or_else(|| {
                     io::Error::new(
@@ -2110,6 +2709,60 @@ mod tests {
             a.insert("ord".to_string(), format!("{i:04}"));
             s.put_attrs(&format!("{prefix}{i:04}"), &a).unwrap();
         }
+    }
+
+    fn grant_fixture(id: &str) -> GrantRecord {
+        GrantRecord {
+            id: id.to_string(),
+            subject: "alice".to_string(),
+            actor: GrantActor::Principal { sub: "bob".to_string() },
+            read_only: true,
+            snapshot: GrantSnapshot::default(),
+            created_at: 100,
+            expires_at: 200,
+            label: None,
+            last_used_at: None,
+            secret_hash: None,
+            exchanged_at: None,
+            pending_code: None,
+            superseded_secrets: Vec::new(),
+            prefixes: None,
+        }
+    }
+
+    /// A stored grant carrying `prefixes` (even `null`, even `[]`) is not live
+    /// (ADR-0109 D1, ruling 13), and a stored `null` survives a JSON round-trip
+    /// as PRESENT rather than collapsing to absent.
+    #[test]
+    fn a_stored_grant_with_prefixes_is_not_live_even_when_null() {
+        let live = grant_fixture("g1");
+        assert!(live.is_live(150));
+        assert!(!live.is_live(200), "expiry is exclusive");
+        for v in ["null", "[]", "[\"w/\"]"] {
+            let mut j = serde_json::to_value(&live).unwrap();
+            j["prefixes"] = serde_json::from_str(v).unwrap();
+            let r: GrantRecord = serde_json::from_value(j).unwrap();
+            assert!(r.prefixes.is_some(), "prefixes {v} must be kept as present");
+            assert!(!r.is_live(150), "prefixes {v} must make the grant not live");
+            let again: GrantRecord =
+                serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+            assert!(!again.is_live(150), "prefixes {v} must survive a round-trip");
+        }
+    }
+
+    /// FsStore keeps grants across a reopen, and a delete is durable too.
+    #[test]
+    fn fsstore_grants_persist_across_reopen_and_delete_is_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = FsStore::open(dir.path()).unwrap();
+            s.put_grant(&grant_fixture("g1")).unwrap();
+            s.put_grant(&grant_fixture("g2")).unwrap();
+            s.delete_grant("g1").unwrap();
+        }
+        let s = FsStore::open(dir.path()).unwrap();
+        let ids: Vec<String> = s.grants().unwrap().into_iter().map(|g| g.id).collect();
+        assert_eq!(ids, vec!["g2".to_string()]);
     }
 
     /// THE cost claim ADR-0077 exists to fix: a resumed path-ordered page must not

@@ -1292,7 +1292,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     let alice = std::env::var("RESTACT_TOKEN_ALICE").ok().filter(|s| !s.is_empty());
     let bob = std::env::var("RESTACT_TOKEN_BOB").ok().filter(|s| !s.is_empty());
     match (alice, bob) {
-        (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py),
+        (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, revocation_latency_secs(disc)),
         _ => {
             for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401"] {
                 r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
@@ -1303,7 +1303,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
 
 /// Authorization checks against an owner-only verb (`conf:secret`, owned by
 /// alice, `execute=owner`). Draft §Authorization, §Execution identity.
-fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
+fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_secs: u64) {
     use Level::Must;
     let ah = format!("Bearer {alice}");
     let bh = format!("Bearer {bob}");
@@ -2041,6 +2041,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool) {
     }
 
     sub_read_gate_checks(r, &ah, &bh, has_js);
+    deleg_grant_checks(r, &ah, &bh, latency_secs);
 }
 
 // ---- ADR-0110: verb subscriptions are read-gated ---------------------------
@@ -2243,6 +2244,176 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         let g = c.send("GET", "/v1/confrgd2", &[("authorization", bh)], None)?;
         if g.body.contains("\"saw\":\"yes\"") {
             return Err("onDelete reached a principal revoked before the delete".into());
+        }
+        Ok(())
+    });
+}
+
+// ---- ADR-0109 D1/D2: delegation grants API (U1) -----------------------------
+//
+// Every case is `Level::Optional("delegated-tokens")`: nothing advertises it
+// until U2, so these SKIP on every host today and are written first so U2's
+// advertisement turns them on. They run on both executor backends via
+// `./scripts/conformance-test.sh`. Principals: alice = the subject, bob = a
+// principal actor, gina (`RESTACT_TOKEN_GROUPS`) = the stranger. Subjects are
+// the harness's own mint names (`alice`, `bob`, `gina`).
+
+/// `serviceConfig.delegation.revocationLatencySeconds` (D12), default 0.
+fn revocation_latency_secs(disc: &Resp) -> u64 {
+    serde_json::from_str::<serde_json::Value>(&disc.body)
+        .ok()
+        .and_then(|v| v["service"]["delegation"]["revocationLatencySeconds"].as_u64())
+        .unwrap_or(0)
+}
+
+fn grants_req(
+    c: &Client,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: Option<&str>,
+) -> Result<Resp, String> {
+    let mut h: Vec<(&str, &str)> = Vec::new();
+    if let Some(a) = auth {
+        h.push(("authorization", a));
+    }
+    if body.is_some() {
+        h.push(("content-type", "application/json"));
+    }
+    c.anonymous().send(method, path, &h, body.map(str::as_bytes))
+}
+
+/// D2: every response is `no-store` and carries none of `snapshot`,
+/// `secret_hash`, `code_challenge`.
+fn grants_wire_clean(r: &Resp) -> Result<(), String> {
+    match r.cache_control.as_deref() {
+        Some(cc) if cc.contains("no-store") => {}
+        other => return Err(format!("missing Cache-Control: no-store (got {other:?}) on status {}", r.status)),
+    }
+    for banned in ["snapshot", "secret_hash", "code_challenge"] {
+        if r.body.contains(banned) {
+            return Err(format!("`{banned}` on the wire: {}", truncate(&r.body)));
+        }
+    }
+    Ok(())
+}
+
+/// `status` + `grants_wire_clean` in one.
+fn grants_status(r: &Resp, want: u16) -> Result<(), String> {
+    status(r, want)?;
+    grants_wire_clean(r)
+}
+
+fn grant_id(r: &Resp) -> Result<String, String> {
+    serde_json::from_str::<serde_json::Value>(&r.body)
+        .ok()
+        .and_then(|v| v["id"].as_str().map(String::from))
+        .ok_or_else(|| format!("no grant id in {}", truncate(&r.body)))
+}
+
+fn deleg_grant_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64) {
+    const D: &str = "§Delegated tokens";
+    let opt = Level::Optional("delegated-tokens");
+    let wait = || std::thread::sleep(std::time::Duration::from_secs(latency_secs));
+    const GRANTS: &str = "/v1/tokens/grants";
+
+    r.run("AUTHZ/DELEG-GRANT-CRUD", D, opt, |c| {
+        let created = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob","label":"conf"}"#))?;
+        grants_status(&created, 201)?;
+        let id = grant_id(&created)?;
+        let one = format!("{GRANTS}/{id}");
+        let list = grants_req(c, "GET", GRANTS, Some(ah), None)?;
+        grants_status(&list, 200)?;
+        contains(&list.body, &id)?;
+        grants_status(&grants_req(c, "GET", &one, Some(ah), None)?, 200)?;
+        let patched = grants_req(c, "PATCH", &one, Some(ah), Some(r#"{"read_only":false}"#))?;
+        grants_status(&patched, 200)?;
+        contains(&patched.body, "\"read_only\":false")?;
+        wait();
+        let del = grants_req(c, "DELETE", &one, Some(ah), None)?;
+        grants_status(&del, 204)?;
+        wait();
+        grants_status(&grants_req(c, "GET", &one, Some(ah), None)?, 404)
+    });
+
+    match std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty()) {
+        Some(g) => {
+            let gh = format!("Bearer {g}");
+            r.run("AUTHZ/DELEG-GRANT-NOT-YOURS", D, opt, |c| {
+                let id = grant_id(&{
+                    let cr = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob"}"#))?;
+                    grants_status(&cr, 201)?;
+                    cr
+                })?;
+                let one = format!("{GRANTS}/{id}");
+                grants_status(&grants_req(c, "GET", &one, Some(&gh), None)?, 404)?;
+                grants_status(&grants_req(c, "PATCH", &one, Some(&gh), Some(r#"{"read_only":false}"#))?, 404)?;
+                grants_status(&grants_req(c, "DELETE", &one, Some(&gh), None)?, 404)?;
+                // The actor is not the subject either, and nothing above changed the grant.
+                grants_status(&grants_req(c, "GET", &one, Some(bh), None)?, 404)?;
+                let still = grants_req(c, "GET", &one, Some(ah), None)?;
+                grants_status(&still, 200)?;
+                contains(&still.body, "\"read_only\":true")
+            });
+        }
+        None => r.skip("AUTHZ/DELEG-GRANT-NOT-YOURS", D, "needs RESTACT_TOKEN_GROUPS"),
+    }
+
+    r.run("AUTHZ/DELEG-GRANT-ANON", D, opt, |c| {
+        grants_status(&grants_req(c, "POST", GRANTS, None, Some(r#"{"actor":"bob"}"#))?, 401)?;
+        grants_status(&grants_req(c, "GET", GRANTS, None, None)?, 401)
+    });
+
+    r.run("AUTHZ/DELEG-GRANT-SELF-ACTOR", D, opt, |c| {
+        let resp = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"alice"}"#))?;
+        grants_status(&resp, 400)?;
+        if problem_code(&resp) != "invalid-input" {
+            return Err(format!("expected restact_code invalid-input: {}", truncate(&resp.body)));
+        }
+        Ok(())
+    });
+
+    // Gated on the base token AND on `delegated-prefixes` being absent: a server
+    // that advertises the later amendment accepts a list, so the refusal does not apply.
+    if r.features.contains("delegated-prefixes") {
+        r.skip("AUTHZ/DELEG-PREFIXES-REFUSED", D, "delegated-prefixes is advertised");
+        return;
+    }
+    r.run("AUTHZ/DELEG-PREFIXES-REFUSED", D, opt, |c| {
+        let before = grants_req(c, "GET", GRANTS, Some(ah), None)?;
+        grants_status(&before, 200)?;
+        let seed = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob","label":"keep"}"#))?;
+        grants_status(&seed, 201)?;
+        let id = grant_id(&seed)?;
+        let one = format!("{GRANTS}/{id}");
+        for prefixes in [r#"["ws/1"]"#, "[]", "null"] {
+            let post = grants_req(c, "POST", GRANTS, Some(ah), Some(&format!(r#"{{"actor":"bob","prefixes":{prefixes}}}"#)))?;
+            grants_status(&post, 400)?;
+            if problem_code(&post) != "invalid-input" {
+                return Err(format!("POST prefixes={prefixes}: expected invalid-input: {}", truncate(&post.body)));
+            }
+            let patch = grants_req(
+                c,
+                "PATCH",
+                &one,
+                Some(ah),
+                Some(&format!(r#"{{"label":"changed","prefixes":{prefixes}}}"#)),
+            )?;
+            grants_status(&patch, 400)?;
+            if problem_code(&patch) != "invalid-input" {
+                return Err(format!("PATCH prefixes={prefixes}: expected invalid-input: {}", truncate(&patch.body)));
+            }
+        }
+        wait();
+        // Nothing was created and the refused PATCHes changed nothing.
+        let got = grants_req(c, "GET", &one, Some(ah), None)?;
+        grants_status(&got, 200)?;
+        contains(&got.body, "\"label\":\"keep\"")?;
+        let list = grants_req(c, "GET", GRANTS, Some(ah), None)?;
+        grants_status(&list, 200)?;
+        let count = |b: &str| b.matches("\"id\":").count();
+        if count(&list.body) != count(&before.body) + 1 {
+            return Err(format!("a refused POST created a grant: {}", truncate(&list.body)));
         }
         Ok(())
     });

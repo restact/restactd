@@ -20,6 +20,8 @@ pub struct Resp {
     /// for verifying hardening on attacker-controlled `produces` output.
     pub nosniff: Option<String>,
     pub csp: Option<String>,
+    /// `Cache-Control` (ADR-0109 D2: every grants response is `no-store`).
+    pub cache_control: Option<String>,
     pub body: String,
 }
 
@@ -77,7 +79,8 @@ impl Client {
         let ctype = resp.header("content-type").map(String::from);
         let nosniff = resp.header("x-content-type-options").map(String::from);
         let csp = resp.header("content-security-policy").map(String::from);
+        let cache_control = resp.header("cache-control").map(String::from);
         let body = resp.into_string().unwrap_or_default();
-        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, body })
+        Ok(Resp { status, etag, allow, location, ctype, nosniff, csp, cache_control, body })
     }
 }
