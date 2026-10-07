@@ -6,6 +6,7 @@
 label, at least one `area:*` label, the Project's Program field, and native links (blocked-by, sub-issue, `#n`).
 Close one from the fixing PR with `Closes #n`.
 
-- **Old `D-` ids and rows:** [`docs/deferred-issue-map.md`](docs/deferred-issue-map.md) maps each to its issue, or
-  to the reason it was closed before migration. GitHub search for `"Migrated from D-123"` finds the issue too.
+- **Old rows:** [`docs/deferred-issue-map.md`](docs/deferred-issue-map.md) maps each row (by its title) to its
+  issue, or to the reason it was closed before migration. `D-` ids cited in restact's ADRs are stackumi's; they map
+  in [stackumi's map](https://github.com/stackumi/stackumi/blob/main/docs/deferred-issue-map.md).
 - **The last full version of this file:** https://github.com/stackumi/restact/blob/7d08937d7b2d3de64c59980765d851b408377563/DEFERRED.md

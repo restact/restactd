@@ -365,7 +365,7 @@ a few properties follow from that design:
   caller-visible.
 - **The source is parsed on every invoke.** There is no persistent per-invoke bytecode cache yet
   (deferred — see [ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md) and
-  [`deferred-issue-map.md`](deferred-issue-map.md)); each invocation re-evaluates the stored script. Keep hot scripts
+  [`DEFERRED.md`](../DEFERRED.md)); each invocation re-evaluates the stored script. Keep hot scripts
   small.
 - **The runner is trusted (TCB).** Every JS verb shares the one runner component, so a script's
   capability surface is enforced by the host's runtime gates (`allowed_calls`, property ACLs, grants,
