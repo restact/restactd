@@ -69,6 +69,14 @@ pub(crate) struct UploadParams {
 /// host's own deploy-time policy.
 const MAX_DESCRIPTION_BYTES: usize = 1024;
 
+/// ADR-0109 D6(c): is the verb at `route` a reserved lifecycle hook
+/// (`onCreate`/`onChange`/`onDelete`, ADR-0035)? The name is the route's leaf
+/// (after the last `/` or `:`).
+fn route_is_lifecycle_hook(route: &str) -> bool {
+    let leaf = route.rsplit(['/', ':']).next().unwrap_or(route);
+    crate::wasm_exec::is_lifecycle_hook(leaf)
+}
+
 /// Strictly decode the `description` upload param straight from the raw query
 /// string (ADR-0102 D1/S1) — bypassing `Query<UploadParams>`'s lossy UTF-8
 /// fallback for this one field (see the NOTE on `UploadParams` above). Applies
@@ -770,6 +778,18 @@ async fn upload_module_inner(
                             .to_string(),
                     });
                 }
+                // ADR-0109 D6(c): a lifecycle hook runs on every data-plane mutation
+                // under the owner's authority; replacing its code is owner-only
+                // whatever `$policy` grants.
+                if route_is_lifecycle_hook(&verb) {
+                    return Err(GateOrDeploy::Gate {
+                        status: StatusCode::FORBIDDEN,
+                        code: "forbidden",
+                        detail: format!(
+                            "'{verb}' is a lifecycle hook; only the owner may replace its code"
+                        ),
+                    });
+                }
                 if reg.runs_as_owner {
                     return Err(GateOrDeploy::Gate {
                         status: StatusCode::FORBIDDEN,
@@ -1174,6 +1194,17 @@ fn property_op_locked(
             // ordinary code replacement. `verb_info` is the same ancestor-resolved
             // lookup `policy` above came from, so an inherited route's own
             // override (not some ancestor's) governs, exactly as `write` already does.
+            // ADR-0109 D6(c): lifecycle-hook code is owner-only for every caller.
+            if route_is_lifecycle_hook(route)
+                && !crate::policy::Subject::Owner.matches(principal, &policy.owner)
+            {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!("'{route}' is a lifecycle hook; only the owner may replace its code"),
+                    route,
+                );
+            }
             let resolved_info = state.exec.verb_info(route);
             let resolved_runs_as_owner = resolved_info.as_ref().map(|i| i.runs_as_owner).unwrap_or(false);
             if resolved_runs_as_owner && !crate::policy::Subject::Owner.matches(principal, &policy.owner) {
@@ -1473,6 +1504,15 @@ fn property_op_locked(
         ("rollback", &Method::POST) => {
             if let Some(r) = deny(state, &policy, policy::Action::Write, principal, route) {
                 return r;
+            }
+            // ADR-0109 D6(c): lifecycle-hook code is owner-only for every caller.
+            if route_is_lifecycle_hook(route) && !Subject::Owner.matches(principal, &policy.owner) {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!("'{route}' is a lifecycle hook; only the owner may roll back its code"),
+                    route,
+                );
             }
             let resolved_info = state.exec.verb_info(route);
             let resolved_runs_as_owner = resolved_info.as_ref().map(|i| i.runs_as_owner).unwrap_or(false);
