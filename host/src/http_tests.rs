@@ -12383,6 +12383,141 @@ async fn secret_mount_grant_flow_policy_put_after_creation_keeps_working() {
     assert!(!body.contains("value"), "still metadata only: {body}");
 }
 
+// ---- Secret slots are born owner-only, whatever the creating write carries ----
+//
+// Defect: a value-less `PUT ws/<id>/secrets/<name> {}` is an ORDINARY object
+// write (R1), which sets `$owner` and NO `$policy`; the slot then inherits the
+// workspace anchor's grant (editors read+write), and the first `value` write is
+// classed a rotate (`$owner` present) so the born-owner-only stamp never lands.
+// Spec: "A reference created this way MUST be born with an explicit owner-only
+// `$policy` established in its creating write, so it is never world-readable
+// for an instant" (draft-byrd-restact-protocol-00.md, secrets-management).
+
+/// A mount + inheritance state, with `ws/w1` an inherited anchor whose grant
+/// admits `bob` as an EDITOR (read+write, never delete) — the workspace shape
+/// a stackumi editor gets. Alice owns the anchor and everything she creates.
+async fn secrets_editor_state() -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String) {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_policy_inheritance(true);
+    let backend = TestSecretsBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    {
+        let m = Arc::get_mut(&mut st).expect("sole owner");
+        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
+        m.policy_inheritance = true;
+    }
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let anchor = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::NO_CONTENT);
+    (st, backend, alice, bob)
+}
+
+/// The editor sees nothing of the slot: 404 on read, 403 on a `value` write
+/// (and the refused write never reaches the backend), absent from the listing.
+async fn assert_slot_owner_only_for_editor(
+    st: &Arc<AppState>,
+    backend: &TestSecretsBackend,
+    bob: &str,
+    what: &str,
+) {
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let (rs, rb) = get_as(st, &uri, bob).await;
+    assert_eq!(rs, StatusCode::NOT_FOUND, "{what}: an ungranted editor must not read the slot: {rb}");
+    let before = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    let ws = put_json_as(st, &uri, bob, br#"{"value":"sk_editor_substitution"}"#).await;
+    assert_eq!(ws, StatusCode::FORBIDDEN, "{what}: an ungranted editor must not write the slot's value");
+    assert_eq!(
+        backend.versions.lock().unwrap().get(MOUNT_PATH).copied(),
+        before,
+        "{what}: a refused write must never reach the backend"
+    );
+    let (ls, lb) = get_as(st, "/v1", bob).await;
+    assert_eq!(ls, StatusCode::OK, "{lb}");
+    assert!(!lb.contains(MOUNT_PATH), "{what}: the slot must be absent from the editor's listing: {lb}");
+}
+
+/// `PUT {}` alone: the slot is owner-only BEFORE any value exists.
+#[tokio::test]
+async fn secret_slot_valueless_put_is_born_owner_only() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
+    assert_slot_owner_only_for_editor(&st, &backend, &bob, "value-less create").await;
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the owner still reads her own slot");
+}
+
+/// `PUT {}` then `PUT {value}`: still owner-only after the value lands.
+#[tokio::test]
+async fn secret_slot_valueless_put_then_value_stays_owner_only() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::NO_CONTENT);
+    assert_slot_owner_only_for_editor(&st, &backend, &bob, "create-then-fill").await;
+    let (s, b) = get_as(&st, &uri, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("\"version\":\"1\""), "the owner's fill is the first version: {b}");
+}
+
+/// The credential-substitution case, stated directly: an editor's `PUT {value}`
+/// on an owner's EMPTY slot is refused, and the owner's later value stands.
+#[tokio::test]
+async fn secret_slot_editor_cannot_substitute_value_into_owners_empty_slot() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
+    let status = put_json_as(&st, &uri, &bob, br#"{"value":"sk_attacker_chosen"}"#).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "editor substitution into an empty slot must be refused");
+    assert!(
+        !backend.versions.lock().unwrap().contains_key(MOUNT_PATH),
+        "the refused substitution must never have reached the backend"
+    );
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_owner"}"#).await, StatusCode::NO_CONTENT);
+    let (_, b) = get_as(&st, &uri, &alice).await;
+    assert!(b.contains("\"version\":\"1\""), "only the owner's write ever reached the backend: {b}");
+}
+
+/// A value-less create carrying OTHER (non-`$`) members is born owner-only too.
+#[tokio::test]
+async fn secret_slot_create_with_other_members_is_born_owner_only() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"prod key"}"#).await, StatusCode::NO_CONTENT);
+    assert_slot_owner_only_for_editor(&st, &backend, &bob, "create with notes").await;
+}
+
+/// One-shot `PUT {value}`: unchanged, owner-only (regression guard — passes
+/// today by design; it must keep passing).
+#[tokio::test]
+async fn secret_slot_one_shot_value_put_stays_owner_only() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::NO_CONTENT);
+    assert_slot_owner_only_for_editor(&st, &backend, &bob, "one-shot create").await;
+}
+
+/// A creating write carrying its OWN `$policy` keeps it: the explicit policy
+/// stands, the host does not overwrite it with the birth policy. (Today's
+/// behaviour; the fix must preserve it.)
+#[tokio::test]
+async fn secret_slot_creating_write_with_explicit_policy_keeps_it() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let explicit = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, &uri, &alice, explicit).await, StatusCode::NO_CONTENT);
+    let (s, b) = get_as(&st, &uri, &bob).await;
+    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
+    assert_eq!(
+        put_json_as(&st, &uri, &bob, br#"{"value":"sk_x"}"#).await,
+        StatusCode::FORBIDDEN,
+        "the explicit policy withholds write from bob"
+    );
+}
+
 /// R5: DELETE purges the backend then removes the reference.
 #[tokio::test]
 async fn secret_mount_delete_over_http() {

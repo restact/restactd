@@ -4856,6 +4856,76 @@ mod tests {
         assert_eq!(exec.object_owner(MOUNT_PATH).as_deref(), Some("alice"));
     }
 
+    /// Slots born BEFORE the fix: a policy-less object with `$owner` (what a
+    /// value-less `PUT {}` used to leave behind) must be stamped owner-only by
+    /// the first mediated `value` write, so the editor's inherited access ends
+    /// there. Seeded straight into the store (the old state cannot be produced
+    /// through the fixed write path).
+    #[test]
+    fn secret_mount_put_value_onto_a_policyless_preexisting_slot_stamps_birth_policy() {
+        let (mut exec, _backend) = exec_secrets();
+        exec.set_policy_inheritance(true);
+        seed(
+            &exec,
+            "ws/w1",
+            "alice",
+            &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
+        );
+        seed(&exec, MOUNT_PATH, "alice", &[]); // the legacy empty slot: owner, no $policy
+        let created = exec
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("owner fills her own slot");
+        assert!(!created, "the object already existed: not a creation");
+        let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
+        let rec: crate::store::ObjectPolicyRecord = serde_json::from_str(
+            attrs.get("$policy").expect("rule 2: a value write onto a policy-less slot must stamp the birth policy"),
+        )
+        .unwrap();
+        assert_eq!(rec.read, vec!["owner".to_string()]);
+        assert_eq!(rec.write, vec!["owner".to_string()]);
+        assert!(!rec.inherit, "unmarked, like every birth policy");
+        let err = exec
+            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new())
+            .unwrap_err();
+        assert!(matches!(err, InvokeError::Forbidden(_)), "the editor is out after the stamp, got {err:?}");
+    }
+
+    /// Rule 2 must not clobber an explicit policy a pre-existing slot already
+    /// carries (the grant flow): only a POLICY-LESS slot is stamped.
+    #[test]
+    fn secret_mount_put_value_keeps_a_preexisting_explicit_policy() {
+        let (exec, _backend) = exec_secrets();
+        let explicit = policy_json(false, &["owner", "sub:bob"], &["owner"], &["owner"]);
+        seed(&exec, MOUNT_PATH, "alice", &[("$policy", &explicit)]);
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("owner rotates");
+        let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
+        assert_eq!(attrs.get("$policy"), Some(&explicit), "an explicit policy is never replaced");
+    }
+
+    /// Rule 3: the audit line stays honest about birth vs rotate. A value write
+    /// onto an existing slot is `op=rotate`; only the creating write is
+    /// `op=create`.
+    #[test]
+    fn secret_mount_put_audit_op_is_create_for_birth_and_rotate_after() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let (exec, _backend) = exec_secrets();
+        let layer = crate::telemetry::test_capture::CaptureLayer::new();
+        let _g = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("create");
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new())
+            .expect("rotate");
+        let ops: Vec<String> = layer
+            .events()
+            .iter()
+            .filter_map(|e| e.fields.get("message"))
+            .filter(|m| m.starts_with("secrets-audit:"))
+            .map(|m| m.split_whitespace().nth(1).unwrap_or("").to_string())
+            .collect();
+        assert_eq!(ops, vec!["op=create".to_string(), "op=rotate".to_string()], "{ops:?}");
+    }
+
     // ---- R1: verb-tier refusal (both the bound-`set` and foreign paths) ----
 
     #[test]
