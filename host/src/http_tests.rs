@@ -11004,6 +11004,26 @@ async fn object_binding_autocreate_materializes_object() {
     );
 }
 
+/// N4 (ADR-0109 D12): the reserved delegation namespace (`tokens/grants…`,
+/// `tokens/exchange…`) is never materialized as an object by a verb deploy under
+/// `auto-create`, exactly as the data plane refuses to write it. The verb itself
+/// still deploys (201), and a sibling path (`tokens/grantsx`) still auto-creates.
+#[tokio::test]
+async fn n4_autocreate_never_materializes_reserved_delegation_objects() {
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
+    deploy_demo(&st, "verb=tokens/grants:do&kind=action", &demo).await;
+    deploy_demo(&st, "verb=tokens/grants/a:do&kind=action", &demo).await;
+    deploy_demo(&st, "verb=tokens/exchange:do&kind=action", &demo).await;
+    deploy_demo(&st, "verb=tokens/exchange/x:do&kind=action", &demo).await;
+    deploy_demo(&st, "verb=tokens/grantsx:do&kind=action", &demo).await;
+    for p in ["tokens/grants", "tokens/grants/a", "tokens/exchange", "tokens/exchange/x", "tokens/gr%61nts"] {
+        let (s, body) = get(&st, &format!("/v1/{p}")).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{p} must not have been auto-created: {body}");
+    }
+    assert_eq!(get(&st, "/v1/tokens/grantsx").await.0, StatusCode::OK, "a sibling path still auto-creates");
+}
+
 #[tokio::test]
 async fn object_binding_coupled_delete_cascades_to_verbs() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");

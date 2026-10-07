@@ -1382,6 +1382,7 @@ workspace list. It is NOT defined here; its absence tells a client that `prefixe
 | `created_at`, `expires_at` | `expires_at` MUST NOT exceed `created_at` plus the advertised `grantTtl.maxSeconds` |
 | `label` | optional display text, at most 200 characters |
 | `last_used_at` | the time of the last successful exchange (SHOULD) |
+| `exchanged_at` | the time of the grant's first successful exchange. Server-held: set once, never changed or cleared (a `PATCH` keeps it), NEVER returned on the wire. A principal is bound as an actor ({{delegated-tokens}}) only once this is set. |
 | `secret_hash` | client actors only: the hash of the current grant secret. NEVER returned on the wire. |
 
 * Only the subject's own ordinary credential manages a grant. It MUST be non-anonymous, and neither
@@ -1466,6 +1467,8 @@ using the token. `grant_secret` is present for a client actor only. Errors are P
 ({{errors}}) with one added member, `error`, carrying the RFC 6749 §5.2 code (`invalid_request`,
 `invalid_grant`); status codes follow this protocol's error table, so an `invalid_grant` is `401`.
 
+A successful exchange MUST record `exchanged_at`, if it is unset, before it returns the token. The write MUST be conditional on the grant still being stored and live, so it never revives a revoked grant, and on a multi-node backend it MUST be committed to the shared store. If it cannot be committed, the exchange MUST fail `500` and issue no token.
+
 **The delegated token and the delegated principal.** The token is signed with the server's ordinary
 bearer key and MUST carry NO `kid` header (a `kid` would route it to an external identity
 provider's verifier). Its claims: `aud` containing the reserved value `restact-delegated`; `sub`
@@ -1479,8 +1482,9 @@ fresh exchange.
   `restact-delegated` MUST be refused `401`, so the proxy's identity cannot silently drop the
   grant's bounds. Reading `aud` for this refusal needs no verification, because it can only refuse.
 * **Per request**, the server verifies the signature and `exp`; loads the grant and checks that it
-  is live, that `grant.subject == sub` and that `grant.actor == act.sub` (otherwise `401`
-  `unauthorized`); and builds the **delegated principal**, whose subject is `grant.subject` and
+  is live and has a recorded exchange, that `grant.subject == sub` and that `grant.actor == act.sub`
+  (otherwise `401` `unauthorized`; so no delegated request is served under a grant whose exchange
+  the store does not show, for example after a restore); and builds the **delegated principal**, whose subject is `grant.subject` and
   whose roles, groups, scopes and claims come from `grant.snapshot`. Beside it, never on it, the
   server carries the **delegation record** `{actor, grant, read_only}`.
 * The precedence of authentication mechanisms is unchanged: a delegated token is recognized only

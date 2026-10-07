@@ -640,6 +640,48 @@ impl Store for PgStore {
         })
     }
 
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        patch: &crate::store::GrantPatch,
+    ) -> io::Result<Option<GrantRecord>> {
+        let pool = self.backend.pool();
+        let (id, subject, patch) = (id.to_string(), subject.to_string(), patch.clone());
+        self.backend.block(async move {
+            // The row lock serializes this read-modify-write with any other writer
+            // of the row (an exchange, a revocation): the fields a patch does not
+            // own are taken from the locked row, never from an earlier read.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            let row: Option<(serde_json::Value, Option<i64>)> = sqlx::query_as(
+                "SELECT record, exchanged_at FROM grants WHERE id = $1 FOR UPDATE",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            let Some((value, exchanged_at)) = row else {
+                return Ok(None);
+            };
+            let mut g: GrantRecord = serde_json::from_value(value).map_err(|e| map_stored_row_err(e, "grant"))?;
+            if g.subject != subject || !g.is_live(now) {
+                return Ok(None);
+            }
+            g.exchanged_at = exchanged_at.map(|v| v as u64);
+            patch.apply(&mut g);
+            let record = serde_json::to_value(&g).map_err(to_io)?;
+            sqlx::query("UPDATE grants SET record = $2 WHERE id = $1")
+                .bind(&id)
+                .bind(&record)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
+            Ok(Some(g))
+        })
+    }
+
     fn grants(&self) -> io::Result<Vec<GrantRecord>> {
         let pool = self.backend.pool();
         self.backend.block(async move {
@@ -1039,7 +1081,7 @@ mod tests {
                 }
                 "get_attrs" | "query" => ("map_stored_row_err", &[], &["\"object\""]),
                 "registrations" => ("map_stored_row_err", &[], &["\"registration\""]),
-                "grants" | "grants_of_subject" | "grants_for_actor" | "exchanged_grants_for_actor" => {
+                "grants" | "grants_of_subject" | "grants_for_actor" | "exchanged_grants_for_actor" | "patch_grant_fields" => {
                     ("map_stored_row_err", &["\"object\"", "\"registration\""], &["\"grant\""])
                 }
                 other => panic!(

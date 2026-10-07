@@ -1044,7 +1044,8 @@ fn m3_grant_record_debug_redacts_secrets() {
 fn b1_handlers_never_upsert_a_grant() {
     let src = include_str!("grants.rs");
     assert!(!src.contains(".put_grant("), "grants.rs must not upsert: use update_grant_if_present / create_grant_record");
-    assert!(src.contains(".update_grant_if_present("), "PATCH must write conditionally");
+    assert!(src.contains(".patch_grant_fields("), "PATCH must write only its own fields, conditionally");
+    assert!(!src.contains(".update_grant_if_present("), "PATCH must not write back a whole record (N3)");
     assert!(src.contains(".create_grant_record("), "POST must create (and prune) through the store");
 }
 
@@ -1186,5 +1187,50 @@ fn m4_cap_is_enforced_atomically_in_the_store_on_every_backend() {
         assert!(b.store.create_grant_record(&other, now, 10, 3).unwrap().is_some(), "[{n}]");
         b.store.delete_grant(&ids[0]).unwrap();
         assert!(b.store.create_grant_record(&over, now, 10, 3).unwrap().is_some(), "[{n}] a freed slot admits");
+    }
+}
+
+
+// =========================================================================
+// Fix round 3: N3 (PATCH writes only its own fields)
+// =========================================================================
+
+/// N3: a PATCH that read the grant BEFORE an exchange wrote the exchange-owned
+/// fields (`last_used_at`, the client secret hash, `exchanged_at`) must not write
+/// them back. `patch_grant_fields` touches only `read_only`, `expires_at`,
+/// `label` and `snapshot`, on every backend; it refuses a missing, expired or
+/// not-the-subject's grant and writes nothing.
+#[test]
+fn n3_patch_writes_only_its_own_fields_and_never_resurrects() {
+    for b in backends() {
+        let n = b.name;
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let r = rec(&alice, &bob);
+        b.store.put_grant(&r).unwrap();
+        // An exchange lands after the patcher's (conceptual) read.
+        let mut ex = stored(&b.store, &r.id).unwrap();
+        ex.exchanged_at = Some(now_unix());
+        ex.last_used_at = Some(now_unix());
+        ex.secret_hash = Some("rotated-hash".into());
+        assert!(b.store.update_grant_if_present(&ex).unwrap());
+        let patch = crate::store::GrantPatch {
+            read_only: Some(false),
+            expires_at: Some(r.expires_at + 5),
+            label: Some(Some("late".into())),
+            snapshot: crate::store::GrantSnapshot::default(),
+        };
+        let now = now_unix();
+        let out = b.store.patch_grant_fields(&r.id, &alice, now, &patch).unwrap().expect("patched");
+        assert_eq!(out.label.as_deref(), Some("late"), "[{n}]");
+        let g = stored(&b.store, &r.id).unwrap();
+        assert!(!g.read_only && g.expires_at == r.expires_at + 5 && g.label.as_deref() == Some("late"), "[{n}] own fields applied");
+        assert_eq!(g.secret_hash.as_deref(), Some("rotated-hash"), "[{n}] a PATCH must not undo a secret rotation");
+        assert!(g.last_used_at.is_some() && g.exchanged_at.is_some(), "[{n}] exchange fields survive a PATCH");
+        // Not the subject's, expired, and absent: None, nothing written.
+        assert!(b.store.patch_grant_fields(&r.id, "mallory", now, &patch).unwrap().is_none(), "[{n}] not yours");
+        assert!(b.store.patch_grant_fields(&r.id, &alice, g.expires_at + 1, &patch).unwrap().is_none(), "[{n}] expired");
+        b.store.delete_grant(&r.id).unwrap();
+        assert!(b.store.patch_grant_fields(&r.id, &alice, now, &patch).unwrap().is_none(), "[{n}] revoked");
+        assert!(stored(&b.store, &r.id).is_none(), "[{n}] never resurrected");
     }
 }

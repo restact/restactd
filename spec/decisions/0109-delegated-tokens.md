@@ -427,8 +427,9 @@ this, delegated permission passes on in two steps:
 2. with its own bearer, it mints sub-tokens or grants over that object.
 
 The consumer's agent principals need neither. Reading, listing and revoking its own grants stay
-allowed. The rule binds any principal named as an actor, so a person acting for another person
-also cannot create grants or mint sub-tokens of their own while that grant lives.
+allowed. The rule binds any principal that has exchanged a live grant naming it (amendment of
+2026-10-07, E1; being named binds no one), so a person acting for another person also cannot
+create grants or mint sub-tokens of their own while that grant lives and they have exchanged it.
 
 **The claim, stated exactly.** Neither a delegated request nor the actor of a live grant it has exchanged can mint
 or extend a credential. What can survive is **access**:
@@ -757,7 +758,7 @@ unimplemented, the draft correctly describes a server without the features.
   as its subject, bounded by the grant. Those bounds follow every frame the request causes, and
   code installed under a delegation stays bound by it, whoever triggers it (D6).
 - **Draft §Path-scoped sub-tokens**, enforcement rule 2: a sub-token is refused `403` on the
-  grants API and the exchange, and the actor of a live grant may not mint one (D7).
+  grants API and the exchange, and the actor of a live grant it has exchanged may not mint one (D7).
 - **Draft §Caller Identity.** The paragraph ending in ADR-0084's sentence is amended to this text
   (verbatim proposal):
 

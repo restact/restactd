@@ -1000,9 +1000,22 @@ pub trait Store: Send + Sync {
     ) -> io::Result<Option<usize>>;
     /// Replace an EXISTING grant, atomically: `Ok(false)` and nothing written when
     /// the id is no longer stored (a concurrent revocation won). A read-modify-
-    /// write caller (PATCH) MUST use this, never `put_grant`, which upserts and
+    /// write caller MUST use this (or [`Self::patch_grant_fields`], which PATCH uses), never `put_grant`, which upserts and
     /// would bring a just-revoked grant back.
+    #[cfg_attr(not(test), allow(dead_code))] // U2's exchange route is its production caller (whole-record, exchanged_at-preserving)
     fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool>;
+    /// Apply a [`GrantPatch`] to the stored grant `id`, atomically: only when it
+    /// is stored, belongs to `subject` and is live at `now`; otherwise `Ok(None)`
+    /// and nothing is written (a concurrent revocation wins, B1). Every other
+    /// field is read under the same lock or row lock and kept as stored, so a
+    /// PATCH never undoes what an exchange wrote (N3). Returns the updated record.
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        patch: &GrantPatch,
+    ) -> io::Result<Option<GrantRecord>>;
     /// Every stored grant record, live or not (liveness is the caller's check,
     /// [`GrantRecord::is_live`]), sorted by id.
     fn grants(&self) -> io::Result<Vec<GrantRecord>>;
@@ -1114,6 +1127,36 @@ pub struct GrantSnapshot {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub claims: std::collections::BTreeMap<String, String>,
+}
+
+/// What `PATCH /v1/tokens/grants/{id}` may change (ADR-0109 D2). A patch writes
+/// ONLY these fields, so a stale PATCH can never write back a field an exchange
+/// owns (`last_used_at`, `secret_hash`, `exchanged_at`): see
+/// [`Store::patch_grant_fields`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GrantPatch {
+    pub read_only: Option<bool>,
+    /// The new absolute `expires_at`, already clamped by the caller.
+    pub expires_at: Option<u64>,
+    /// `Some(None)` clears the label.
+    pub label: Option<Option<String>>,
+    /// Always re-captured from the presenting credential (replace, not merge).
+    pub snapshot: GrantSnapshot,
+}
+
+impl GrantPatch {
+    pub fn apply(&self, g: &mut GrantRecord) {
+        if let Some(r) = self.read_only {
+            g.read_only = r;
+        }
+        if let Some(t) = self.expires_at {
+            g.expires_at = t;
+        }
+        if let Some(l) = &self.label {
+            g.label = l.clone();
+        }
+        g.snapshot = self.snapshot.clone();
+    }
 }
 
 /// A persisted delegation grant (ADR-0109 D1).
@@ -1325,6 +1368,22 @@ impl Store for MemStore {
                 Ok(true)
             }
             None => Ok(false),
+        }
+    }
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        patch: &GrantPatch,
+    ) -> io::Result<Option<GrantRecord>> {
+        let mut map = self.grants.lock_safe();
+        match map.get_mut(id) {
+            Some(g) if g.subject == subject && g.is_live(now) => {
+                patch.apply(g);
+                Ok(Some(g.clone()))
+            }
+            _ => Ok(None),
         }
     }
     fn grants(&self) -> io::Result<Vec<GrantRecord>> {
@@ -1925,6 +1984,28 @@ impl Store for FsStore {
         self.write_grants(&next)?;
         *map = next;
         Ok(true)
+    }
+    fn patch_grant_fields(
+        &self,
+        id: &str,
+        subject: &str,
+        now: u64,
+        patch: &GrantPatch,
+    ) -> io::Result<Option<GrantRecord>> {
+        let mut map = self.grants.lock_safe();
+        if !map.get(id).is_some_and(|g| g.subject == subject && g.is_live(now)) {
+            return Ok(None);
+        }
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let mut next = map.clone();
+        let Some(g) = next.get_mut(id) else {
+            return Ok(None);
+        };
+        patch.apply(g);
+        let out = g.clone();
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(Some(out))
     }
     fn grants(&self) -> io::Result<Vec<GrantRecord>> {
         let mut v: Vec<GrantRecord> = self.grants.lock_safe().values().cloned().collect();

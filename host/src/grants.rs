@@ -590,25 +590,15 @@ async fn patch_grant(
     let who = subject.clone();
     let updated = blocking(move || {
         let now = now_unix();
-        let Some(mut g) = own_live(&st, &who, &id, now)? else {
-            return Ok(None);
+        let patch = crate::store::GrantPatch {
+            read_only: common.read_only,
+            expires_at: common.ttl.map(|t| now.saturating_add(t)),
+            label: common.label,
+            snapshot,
         };
-        if let Some(r) = common.read_only {
-            g.read_only = r;
-        }
-        if let Some(t) = common.ttl {
-            g.expires_at = now.saturating_add(t);
-        }
-        if let Some(l) = common.label {
-            g.label = l;
-        }
-        g.snapshot = snapshot;
-        // Conditional on the grant still being stored: a DELETE that landed
-        // between the read above and this write must win (B1), never be undone.
-        if !st.store.update_grant_if_present(&g)? {
-            return Ok(None);
-        }
-        Ok(Some(g))
+        // One conditional write of ONLY these fields (B1, N3): a DELETE that landed
+        // first wins, and a stale read can never write back an exchange's fields.
+        st.store.patch_grant_fields(&id, &who, now, &patch)
     })
     .await;
     match updated {
