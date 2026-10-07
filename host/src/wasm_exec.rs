@@ -299,6 +299,14 @@ impl ExecCtx {
         self.secrets_mount_pattern.as_deref()
     }
 
+    /// Is `object_path` under the configured secrets mount (ADR-0087 D3)? Always
+    /// `false` when no mount is configured.
+    pub(crate) fn is_secret_mount_path(&self, object_path: &str) -> bool {
+        self.secrets_mount_pattern
+            .as_deref()
+            .is_some_and(|pat| crate::secrets::mount_matches(pat, object_path))
+    }
+
     /// The mediated mount's backend handle (ADR-0087 D4) — `Some` only once
     /// `serve()` has boot-verified it (`set_secrets_backend`); `None` in a
     /// `RESTACT_ISOLATION=process` worker's own `ExecCtx`, which is moot for
@@ -791,6 +799,23 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             match ctx.store.get_attrs(&d.object_path) {
                 Ok(mut fresh) => {
                     let created = fresh.is_empty();
+                    // ADR-0087 (fix round 1, F1): a buffered bound `set` never
+                    // CREATES a secrets-mount object. A secret is born only through
+                    // the mediated PUT or a stamped, manage-gated write
+                    // (`write_object_props_pre`); this path can do neither (it holds
+                    // no `$policy` and writes no `$owner`), so a create here would
+                    // leave a policy-less, ownerless slot inheriting the workspace
+                    // grant. Drop the write, best-effort like the other commit-time
+                    // refusals. Re-checked HERE under the lock, on the fresh reload.
+                    if ctx.is_secret_mount_path(&d.object_path) && !fresh.contains_key("$owner") {
+                        let object_path_esc = crate::egress::escape_field(&d.object_path);
+                        tracing::warn!(
+                            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                            "warning: dropped bound object.set create of '{}' (a secrets-mount object is born only through the mediated PUT)",
+                            object_path_esc
+                        );
+                        return Ok(());
+                    }
                     // Governed-tree creation admission (ADR-0062 rule 5, extended by
                     // ADR-0085): if this bound `set` is creating the object under a
                     // marked anchor, the runs-as-caller must be admitted by the
@@ -1034,6 +1059,19 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 .filter_map(|n| p.src.get(n).map(|v| (n.clone(), v.clone())))
                 .collect();
             if let Some(op) = p.object_path {
+                // ADR-0087 (fix round 1, F1): a buffered write never CREATES a
+                // secrets-mount object (bound `set` or foreign `set-at`): it can
+                // neither stamp the birth policy nor clear the manage gate, so the
+                // whole write set is discarded. Re-checked under the lock.
+                if ctx.is_secret_mount_path(op) && !merged.contains_key("$owner") {
+                    let key_esc = crate::egress::escape_field(&p.key);
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: atomic-invocation commit DISCARDED ('{}' is a secrets-mount object; it is born only through the mediated PUT)",
+                        key_esc
+                    );
+                    return Err(InvokeError::Trap("atomic-invocation write inadmissible".into()));
+                }
                 // Creation-admission for a governed tree (ADR-0062 rule 5, extended
                 // by ADR-0085): a verb's foreign first write under a marked anchor
                 // needs the anchor's `write` policy to admit the runs-as-caller;

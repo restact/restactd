@@ -415,3 +415,35 @@ resolve *from*), so the egress ADR would have to carry both halves at once.
 - Consumer records (tabularasa): `docs/notes/secrets-external-backend-proposal.md` (the
   adopted design this ADR transcribes; its §4.2 is R1–R7's source), ADR-0026 decision 5 (the
   panel, grant flow, and two-write approval ordering that consume this surface).
+
+## Amendment 2026-10-07 — value-less slots are born owner-only (R1/D6)
+
+R1 said a body WITHOUT `value` on a mount path is an ordinary object write. That left a
+secret "slot" created by `PUT {}` with `$owner` and no `$policy`, so it inherited the
+workspace grant, and the first `value` write was then classed a rotate (it checks `$owner`),
+never reaching the birth stamp. An ungranted editor could read the slot's metadata and
+replace its value. The spec already requires a secret to be born owner-only in its creating
+write; this amendment makes the host conform. No spec text changes.
+
+1. **Birth stamp on every creating write.** A NEW object under the mount (creation = `$owner`
+   absent, the one notion `check_creation_gate`, `secret_mount_put` and
+   `write_object_props_pre` all share) is stamped with the birth policy in its creating
+   write, whatever the body: value-less `{}`, other members, `If-Match`, or verb-tier
+   `set-at`. A creating write carrying its OWN `$policy` stands (alone or beside other
+   members). The stamp is inserted before the creation-admission and manage gates, so a
+   value-less create is exactly as gated as a value-bearing one.
+2. **Editor value-less creation under a governed anchor is refused**, like the
+   value-bearing create (D6.2): only the anchor's owner may create a secret.
+3. **Legacy stamp (rule 2).** A mediated `value` write onto an existing mount object with NO
+   own `$policy` stamps the birth policy in the same write, but only when the writer IS the
+   slot's `$owner`; any other writer is refused with nothing written. Otherwise a planter
+   would lock the real owner out while keeping the power to substitute the value. Its audit
+   line stays `op=rotate` (it is not a birth) and carries `restamped=true`, so operators can
+   list slots that had been exposed. A slot with its own explicit `$policy` is never
+   clobbered.
+4. **Verb tier.** Synchronous `object.set-at` / `set-at-if` creating a mount object take the
+   stamp (item 1) and its gates. A BUFFERED verb write (bound `object.set`, or the
+   atomic-invocation foreign `set-at`) can neither stamp nor clear the manage gate, so it
+   never creates a mount object: the commit re-checks under the lock and drops (bound set) or
+   discards (atomic) the write. A secret is born only through the mediated PUT or a stamped,
+   gated data-plane/`set-at` write.
