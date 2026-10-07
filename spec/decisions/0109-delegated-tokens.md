@@ -1,15 +1,16 @@
 # ADR-0109 — Delegated tokens: a user's grant, exchanged by an agent, carrying both identities
 
 - Status: proposed (becomes accepted when the implementing PRs merge)
-- Date: 2026-10-06. Revised three times the same day: after the consumer's owner ruled on the
+- Date: 2026-10-06. Revised four times the same day: after the consumer's owner ruled on the
   first draft's nine open questions and an adversarial security review of that draft, after he
-  ruled on the revision's three, and after a re-review of that revision.
+  ruled on the revision's three, and after each of two re-reviews of that revision.
 - Feature tokens: `delegated-tokens`, `delegated-client-actors`, `identity-actor`, `object-provenance`
 - Approval: this is a change to the standard. Its text needs the consumer's owner's approval before
   any implementation starts. His rulings of 2026-10-06 settled every question this record raised:
   items 13 to 16 answered the first draft's nine, and items 17 to 20 answered the revision's three
-  and accepted the cost of D6's stamp. The decisions below follow them, and
-  [none remains open](#questions-for-chris-all-ruled).
+  and accepted the cost of D6's stamp. The decisions below follow them. One later addition awaits
+  his approval: D6 c's owner-only rule for hook code, which changes the base standard for every
+  caller ([question 13](#questions-for-chris)).
 
 ## Context
 
@@ -50,7 +51,8 @@
     subscriptions;
   - (item 16) the draft's other recommendations stand;
   - (item 17) code the agent installs that runs as the user pauses when its grant ends or turns
-    read-only, until the user re-saves it;
+    read-only (under read-only, stamped actions and hooks only: D6 c, item 14), until the user
+    re-saves it;
   - (items 18 to 20) no separate sharing setting on a grant, no agent-side spend ceiling under
     delegation, and no stamp on ordinary verbs. Each is an honest limit.
 - **Prior art.** RFC 8693 (OAuth 2.0 Token Exchange) defines delegation as distinct from
@@ -375,10 +377,21 @@ anonymous `GET` of a public function, or a hook.
   is a hook, re-applies that entry's grant as the stamp. The exception is a rollback made with a
   non-delegated credential of that grant's subject: the user choosing that version is her "keep
   this". Without this rule, any other non-delegated rollback would re-install the agent's code
-  unstamped, to run as its owner with no actor. A `runs_as=owner` verb can be rolled back only by
-  its owner (draft §Deployment history), but a hook can be rolled back by anyone with write on it,
-  including the agent's own principal through a write share it gave itself (limit 18). The draft
-  exempts rollback from strict binding's ancestor rule, so that does not stop it either.
+  unstamped, to run as its owner with no actor. With the hook rule below, only a verb's owner may
+  roll back an elevated verb or a hook, so the rule reaches the case where the owner is not the
+  grant's subject: for example, an ordinary verb a write grantee's agent deployed, which its owner
+  later made elevated and then rolled back to. It also keeps the stamp from resting on who may roll
+  back.
+- **Hook code is the owner's to replace (a change to the base standard).** The draft already says
+  that replacing the code of a `runs_as=owner` verb "MUST be performed by the owner" (§Verb
+  declaration). This record extends that rule: replacing the code of a lifecycle hook, which runs
+  under its owner's authority, MUST be performed by the owner. A rollback is authorized
+  identically to a code replacement (draft §Deployment history), so a hook's rollback becomes
+  owner-only too. Without it, a write share on a user's hook, including one the agent gave its own
+  principal (limit 18), would let the agent's own bearer install new code that runs as the user,
+  with no stamp, no pause and no actor. The user's "keep this" re-save would keep the share, so the
+  agent could do it again at any time. The rule applies to every caller, not only to delegated
+  ones (Consequences).
 - **Visible trace.** While a verb is stamped, its `meta` property carries `boundVia: <actor id>`.
   It shows the actor only, never the grant id (D10's rule). A `policy` write is not a history
   entry, so this is how a user finds what an agent has elevated.
@@ -478,7 +491,8 @@ host-assigned id. It is never the only thing that names the client.
   the client MUST keep the secret there. Where it offers none, the client MUST tell the user at
   sign-in that the agent's own tools may be able to read the secret. It MAY then keep the secret in
   a file readable only by its operating-system user. The Linux Secret Service, for one, has no
-  per-program access list, so this fallback is the common case on Linux.
+  per-program access list, so this fallback is the common case on Linux. It MUST NOT put the
+  secret in an environment variable that tools the agent runs inherit.
 
 **The actor id is random, so it does not reveal the user.** For principal actors, the actor id is
 the principal's subject. An actor id SHOULD NOT encode the delegating subject, because D9 to D11
@@ -765,6 +779,12 @@ unimplemented, the draft correctly describes a server without the features.
 - **Draft §Deployment history**: a history entry made under delegation SHOULD record the actor
   beside the deployer (D9).
 - **Draft §Verb properties**: `meta` MAY carry `boundVia` (D6 c).
+- **Draft §Verb declaration (deployment profile).** The owner-only rule for code replacement gains
+  a sentence, for every server advertising `lifecycle-hooks` and not gated on any delegation
+  token: "Replacing the code of a lifecycle hook, which runs under its owner's authority, MUST be
+  performed by the owner." §Deployment history's existing rule, that a rollback is authorized
+  identically to `PUT …:verb/code`, then makes a hook's rollback owner-only without further text.
+  This sentence awaits approval (question 13).
 - **Draft §Events**: the auto-published payload MAY carry an `actor` member. It MUST carry one
   for a mutation made under delegation on a server advertising `delegated-tokens` and
   `targeted-invalidation`, within D9's scope.
@@ -804,6 +824,11 @@ unimplemented, the draft correctly describes a server without the features.
   and purely a denial. But the agent could then build no elevated verb and no hook at all. Every
   such act would need a channel-parity exception whose path back is the user's own click, at build
   time. The stamp (D6 c) lets the agent build them and asks the user only when the grant ends.
+- **Leaving hook code replaceable by any writer, stated as an honest limit.** It would have kept
+  the base standard unchanged. But a write share on a hook, which the agent can give its own
+  principal under a write grant, would let the agent's own bearer install code that runs as the
+  hook's owner, with no stamp. Removing the share would be the only remedy, and the user's "keep
+  this" re-save would not remove it. The owner-only rule (D6 c) closes this for every caller.
 - **Accepting a workspace list in v1 and enforcing it only at the request's target.** One
   deployment escapes it: a verb inside the list that writes outside it, run as the user. Ruling 13
   defers the list; until then it is refused, never accepted unenforced (D1).
@@ -849,6 +874,10 @@ unimplemented, the draft correctly describes a server without the features.
   grant ended (honest limit 19).
 
 ## Consequences
+
+**A change beyond delegation.** D6 c's hook rule narrows who may replace or roll back a lifecycle
+hook's code, from anyone with write on it to its owner. It applies to every caller, not only to
+delegated ones, on every server advertising `lifecycle-hooks`.
 
 ### Honest limits
 
@@ -1005,6 +1034,7 @@ What a consumer must build or decide to use this record safely. In the consumer,
 | `sub_tokens.rs:240` (the mint refusal); the new grants handlers | the D7 refusals, including the actor-of-a-live-grant rule |
 | `mcp_facet.rs:416` | the D7 refusal |
 | `management.rs` verb writes (`runs_as` at `:576`, the owner-only rule at `:764-773`, `deployed_by` at `:659` and `:1121`), rollback, `policy` and property writes | stamping and clearing (D6 c), including the re-stamp on a rollback to an entry deployed under a grant; `deployedVia` and `boundVia` (D9) |
+| `management.rs` owner-only replacement rule (`:764-784`), `PUT …:verb/code` and rollback | extended to lifecycle hooks: a non-owner code replacement or rollback of an `on…` verb is refused, for every caller (D6 c) |
 | `wasm_exec.rs` authority switch (`:2410-2420`) | the stamp check (D6 c); the stamp's actor onto the frame (PR 3) |
 | `wasm_exec.rs` hook firing (`:440-460`) | the stamp check; the actor carried onward (PR 3) |
 | `wasm_exec.rs` `invoke_core` / `run_tree` | the delegation record on the frame beside `invoker`, unchanged across a switch (PR 3) |
@@ -1039,6 +1069,8 @@ PR 3.
    - Registrations under delegation (D6 b).
    - The stamp: setting it, clearing it, and checking it at switches, hook firings and firings
      (D6 c).
+   - The owner-only rule for hook code (D6 c). It applies to every caller and is not gated on
+     delegation's tokens, so it may land ahead of the rest.
    - The edge traces: `$owner`, history `deployedVia`, `meta` `boundVia`, the event `actor` for
      the request's own writes, and telemetry (D9).
    - It advertises `delegated-tokens` and `delegated-client-actors`.
@@ -1115,10 +1147,11 @@ The review checked the first draft's design. These are its notes; none blocks v1
   as stated above.
 - [ADR-0027](0027-caller-identity-capability.md)'s interface gains a method.
 
-## Questions for Chris (all ruled)
+## Questions for Chris
 
-**Ruled on 2026-10-06.** Items 13 to 16 answered the first draft's nine questions, and items 17 to
-20 answered the revision's three. None remains open. Each is recorded so the reasoning is not lost.
+**Questions 1 to 12 were ruled on 2026-10-06.** Items 13 to 16 answered the first draft's nine
+questions, and items 17 to 20 answered the revision's three. Each is recorded so the reasoning is
+not lost. Question 13 is new and awaits approval.
 
 1. **The workspace list.** Not in v1. It is reserved and refused (D1), and a later amendment adds
    it (see the amendment notes). The first draft called it "the main bound", but the review showed
@@ -1157,6 +1190,14 @@ installed pauses until the user re-saves it. A switch to read-only pauses the st
 hooks only: stamped functions keep running, which matches item 14 (honest limit 15). So a consumer
 needs a "keep what the AI built" step ([Consequences for consumers](#consequences-for-consumers)).
 
+13. **NEW, for approval: only a hook's owner may replace its code.** The consumer's coordinator
+    adopted this after the second re-review (D6 c, Spec changes). It is a change beyond
+    delegation: today anyone with write on a lifecycle hook may replace or roll back its code, and
+    afterwards only its owner may, whoever the caller. The reason is that otherwise the agent's own
+    principal, through a write share it gave itself, could install code that runs as the user with
+    no stamp and no pause. The alternative, stating it as an honest limit instead, is under
+    Alternatives rejected.
+
 ## Conformance cases
 
 These are proposed for `conformance/src/main.rs`. Every case is gated by
@@ -1189,7 +1230,8 @@ advertised `revocationLatencySeconds` first.
 | `AUTHZ/DELEG-REGISTRATION` | a subscription and a schedule registered under the grant both fire while it is live; both are skipped after `PATCH read_only:true` when the target is an action, and after `DELETE` | same, plus `verb-subscriptions` and schedules |
 | `AUTHZ/DELEG-ELEVATED-DOOR` | under a write grant, the delegated token deploys a `runs_as=owner` action whose execute admits bob, and an `onChange` hook that writes a marker. Bob's own bearer registers a schedule targeting the action. While the grant is live, bob's own bearer invokes the action (`200`). After `PATCH read_only:true`, and again after `DELETE`: bob's own invocation gets `403` `delegation-bound`; alice's own write does not fire the hook (no marker); bob's schedule is skipped. After alice re-saves the action's policy unchanged with her own bearer, bob's own invocation is `200` again, and bob's schedule stays skipped. `meta` shows `boundVia` = bob until the re-save. | same, plus `runs-as-owner`, `lifecycle-hooks` and schedules |
 | `AUTHZ/DELEG-ELEVATED-DOOR-POLICY` | alice deploys a `runs_as=owner` action with her own bearer, whose execute does not admit bob. Under a write grant, the delegated token writes only the verb's `policy`, to admit bob (no deploy). `meta` shows `boundVia` = bob. While the grant is live, bob's own invocation is `200`. After `DELETE`, bob's own invocation gets `403` `delegation-bound`. After alice re-saves that policy unchanged with her own bearer, bob's own invocation is `200` and `boundVia` is gone. | same, plus `runs-as-owner` |
-| `AUTHZ/DELEG-ROLLBACK-RESTAMP` | alice deploys version 1 of an `onChange` hook that writes no marker. Under a write grant, the delegated token gives bob's principal write on the hook, then deploys version 2, which writes a marker. Alice deploys version 3, with no marker, using her own bearer, and `boundVia` is gone. After `DELETE`, bob's own bearer rolls back to version 2: the rollback succeeds, `meta` shows `boundVia` = bob, and alice's own write fires no hook (no marker). Alice then rolls back to version 2 with her own bearer: `boundVia` is gone, and her next write leaves the marker. No history or `meta` representation carries a grant id. | same, plus `lifecycle-hooks` and `verb-history` |
+| `AUTHZ/DELEG-ROLLBACK-RESTAMP` | alice deploys version 1 of an ordinary action whose execute admits bob, and gives the groups principal write on it. Under the groups principal's write grant to bob, the delegated token deploys version 2, an ordinary verb, so no stamp is set. Alice, with her own bearer, deploys version 3 with `runs_as=owner`. After the grant is deleted, alice rolls back to version 2 with her own bearer: the rollback succeeds and keeps `runs_as=owner`, `meta` shows `boundVia` = bob, and bob's own invocation gets `403` `delegation-bound`, since alice is not that grant's subject. After alice re-saves the policy unchanged, `boundVia` is gone and bob's own invocation is `200`. No history or `meta` representation carries a grant id. Skipped under a coupled object-binding mode ([ADR-0030](0030-object-binding-modes.md)), where the groups principal could not deploy version 2. | same, plus `runs-as-owner` and `verb-history` |
+| `AUTHZ/HOOK-CODE-OWNER-ONLY` | alice deploys an `onChange` hook and gives bob's principal write on it. Bob's own bearer gets `403` on `PUT …:verb/code` and on `POST …:verb/rollback`, and the hook's code is unchanged. Alice's own replacement and rollback succeed. | `lifecycle-hooks`, plus `verb-history` for the rollback leg |
 | `AUTHZ/DELEG-REFUSED-SURFACES` | SSE subscribe, the MCP facet, and (on the reference host) an embedder custom route and `/admin/checkpoint` each get `403` | same, plus `event-subscriptions` and the MCP facet's token |
 | `AUTHZ/DELEG-TRACES` | `$owner` of a delegated create is alice; the history entry has `deployedVia` = bob and no grant id; the event payload of a delegated data-plane write carries `actor` = bob | same, plus `verb-history` and `targeted-invalidation` |
 | `AUTHZ/DELEG-CLIENT` | code plus verifier gives a secret once; a second redeem fails; a wrong verifier consumes the code; a never-valid secret for the live grant gets `401` with a body identical to the `401` causes in `DELEG-EXCHANGE-MISMATCH` (D3 steps 4 and 5); the secret exchanges and returns a new secret; the old secret afterwards gets `401` and revokes the grant (the new secret then fails too) | `delegated-client-actors` |
@@ -1267,6 +1309,10 @@ consumer's coordinator ruled the fixes the same day:
 - D8's storage rule has a disclosed fallback;
 - two conformance cases were added;
 - a rollback re-applies the stamp.
+
+A second re-review found that a write share still let its grantee replace a hook's code. The
+coordinator adopted the owner-only rule for hook code (D6 c), which awaits the owner's approval
+(question 13).
 
 The consumer records this standard change in its `docs/spec-changes.md` (proposed until approved),
 and the host change in its `docs/host-changes.md` at the pin bump.
