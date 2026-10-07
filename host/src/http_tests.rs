@@ -12383,6 +12383,381 @@ async fn secret_mount_grant_flow_policy_put_after_creation_keeps_working() {
     assert!(!body.contains("value"), "still metadata only: {body}");
 }
 
+// ---- Secret slots are born owner-only, whatever the creating write carries ----
+//
+// Defect: a value-less `PUT ws/<id>/secrets/<name> {}` is an ORDINARY object
+// write (R1), which sets `$owner` and NO `$policy`; the slot then inherits the
+// workspace anchor's grant (editors read+write), and the first `value` write is
+// classed a rotate (`$owner` present) so the born-owner-only stamp never lands.
+// Spec: "A reference created this way MUST be born with an explicit owner-only
+// `$policy` established in its creating write, so it is never world-readable
+// for an instant" (draft-byrd-restact-protocol-00.md, secrets-management).
+
+/// A mount + inheritance state, with `ws/w1` an inherited anchor whose grant
+/// admits `bob` as an EDITOR (read+write, never delete) — the workspace shape
+/// a stackumi editor gets. Alice owns the anchor and everything she creates.
+async fn secrets_editor_state() -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String) {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_policy_inheritance(true);
+    let backend = TestSecretsBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    {
+        let m = Arc::get_mut(&mut st).expect("sole owner");
+        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
+        m.policy_inheritance = true;
+    }
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let anchor = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::NO_CONTENT);
+    (st, backend, alice, bob)
+}
+
+/// The editor sees nothing of the slot: 404 on read, 403 on a `value` write
+/// (and the refused write never reaches the backend), absent from the listing.
+async fn assert_slot_owner_only_for_editor(
+    st: &Arc<AppState>,
+    backend: &TestSecretsBackend,
+    bob: &str,
+    what: &str,
+) {
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let (rs, rb) = get_as(st, &uri, bob).await;
+    assert_eq!(rs, StatusCode::NOT_FOUND, "{what}: an ungranted editor must not read the slot: {rb}");
+    let before = backend.versions.lock().unwrap().get(MOUNT_PATH).copied();
+    let ws = put_json_as(st, &uri, bob, br#"{"value":"sk_editor_substitution"}"#).await;
+    assert_eq!(ws, StatusCode::FORBIDDEN, "{what}: an ungranted editor must not write the slot's value");
+    assert_eq!(
+        backend.versions.lock().unwrap().get(MOUNT_PATH).copied(),
+        before,
+        "{what}: a refused write must never reach the backend"
+    );
+    let (ls, lb) = get_as(st, "/v1", bob).await;
+    assert_eq!(ls, StatusCode::OK, "{lb}");
+    assert!(!lb.contains(MOUNT_PATH), "{what}: the slot must be absent from the editor's listing: {lb}");
+}
+
+/// `PUT {}` alone: the slot is owner-only BEFORE any value exists.
+#[tokio::test]
+async fn secret_slot_valueless_put_is_born_owner_only() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
+    assert_slot_owner_only_for_editor(&st, &backend, &bob, "value-less create").await;
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the owner still reads her own slot");
+}
+
+/// `PUT {}` then `PUT {value}`: still owner-only after the value lands.
+#[tokio::test]
+async fn secret_slot_valueless_put_then_value_stays_owner_only() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::NO_CONTENT);
+    assert_slot_owner_only_for_editor(&st, &backend, &bob, "create-then-fill").await;
+    let (s, b) = get_as(&st, &uri, &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("\"version\":\"1\""), "the owner's fill is the first version: {b}");
+}
+
+/// The credential-substitution case, stated directly: an editor's `PUT {value}`
+/// on an owner's EMPTY slot is refused, and the owner's later value stands.
+#[tokio::test]
+async fn secret_slot_editor_cannot_substitute_value_into_owners_empty_slot() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, b"{}").await, StatusCode::NO_CONTENT);
+    let status = put_json_as(&st, &uri, &bob, br#"{"value":"sk_attacker_chosen"}"#).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "editor substitution into an empty slot must be refused");
+    assert!(
+        !backend.versions.lock().unwrap().contains_key(MOUNT_PATH),
+        "the refused substitution must never have reached the backend"
+    );
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_owner"}"#).await, StatusCode::NO_CONTENT);
+    let (_, b) = get_as(&st, &uri, &alice).await;
+    assert!(b.contains("\"version\":\"1\""), "only the owner's write ever reached the backend: {b}");
+}
+
+/// A value-less create carrying OTHER (non-`$`) members is born owner-only too.
+#[tokio::test]
+async fn secret_slot_create_with_other_members_is_born_owner_only() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"notes":"prod key"}"#).await, StatusCode::NO_CONTENT);
+    assert_slot_owner_only_for_editor(&st, &backend, &bob, "create with notes").await;
+}
+
+/// One-shot `PUT {value}`: unchanged, owner-only (regression guard — passes
+/// today by design; it must keep passing).
+#[tokio::test]
+async fn secret_slot_one_shot_value_put_stays_owner_only() {
+    let (st, backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_live_x"}"#).await, StatusCode::NO_CONTENT);
+    assert_slot_owner_only_for_editor(&st, &backend, &bob, "one-shot create").await;
+}
+
+/// A creating write carrying its OWN `$policy` keeps it: the explicit policy
+/// stands, the host does not overwrite it with the birth policy. (Today's
+/// behaviour; the fix must preserve it.)
+#[tokio::test]
+async fn secret_slot_creating_write_with_explicit_policy_keeps_it() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let explicit = br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, &uri, &alice, explicit).await, StatusCode::NO_CONTENT);
+    let (s, b) = get_as(&st, &uri, &bob).await;
+    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
+    assert_eq!(
+        put_json_as(&st, &uri, &bob, br#"{"value":"sk_x"}"#).await,
+        StatusCode::FORBIDDEN,
+        "the explicit policy withholds write from bob"
+    );
+}
+
+/// An explicit `$policy` alongside other members in a creating value-less PUT
+/// also stands (the exception is "carries its own `$policy`", not "`$policy` only").
+#[tokio::test]
+async fn secret_slot_creating_write_with_explicit_policy_and_other_members_keeps_it() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let body = br#"{"notes":"shared","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::NO_CONTENT);
+    let (s, b) = get_as(&st, &uri, &bob).await;
+    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
+}
+
+// ---- Fix round 1: the reviewer's probes, kept as pins (F1/F2, M6/M8) ----
+
+/// Build the editor state (inherit anchor ws/w1: alice owns, bob read+write) with
+/// native verbs registered, optionally in atomic-invocation mode.
+async fn secret_slot_probe_state(atomic: bool) -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String) {
+    let (st, b, a, bb, _store) = secret_slot_probe_state_s(atomic).await;
+    (st, b, a, bb)
+}
+async fn secret_slot_probe_state_s(atomic: bool) -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String, Arc<MemStore>) {
+    let store = Arc::new(MemStore::new());
+    let keep = store.clone();
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_policy_inheritance(true);
+    exec.set_atomic_invocation(atomic);
+    let backend = TestSecretsBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    // A verb bound ON the mount that writes ordinary instance data (bound object.set).
+    let touch: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+        ctx.set("notes", "touched")?;
+        Ok(b"ok".to_vec())
+    });
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("alice"),
+    );
+    spec.granted_data = true;
+    exec.register_native_verb("ws/{ws}/secrets/{name}:touch", spec, touch);
+    // A verb elsewhere that does a FOREIGN set-at onto the mount path.
+    let plant: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+        ctx.set_at("ws/w1/secrets/stripe-key", "notes", "planted")?;
+        Ok(b"ok".to_vec())
+    });
+    let mut spec2 = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("alice"),
+    );
+    spec2.granted_data = true;
+    exec.register_native_verb("ws/{ws}/pages/{id}:plant", spec2, plant);
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    {
+        let m = Arc::get_mut(&mut st).expect("sole owner");
+        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
+        m.policy_inheritance = true;
+    }
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let anchor = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::NO_CONTENT);
+    (st, backend, alice, bob, keep)
+}
+
+/// PROBE A (conditional mode): a bound `object.set` from a verb bound on the mount
+/// creates the slot. Desired: born owner-only (bob 404).
+#[tokio::test]
+async fn secret_slot_probe_a_bound_object_set_create_is_born_owner_only() {
+    let (st, _b, _alice, bob) = secret_slot_probe_state(false).await;
+    let r = st.exec.invoke("ws/w1/secrets/stripe-key:touch", Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new());
+    assert!(r.is_err(), "a bound set creating a mount object must error at the call: {r:?}");
+    let (s, b) = get_as(&st, &format!("/v1/{MOUNT_PATH}"), &bob).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "bound object.set create must be born owner-only: {b}");
+}
+
+/// PROBE A2 (conditional mode): the chain — bound set leaves an OWNERLESS slot; an
+/// editor's value-less PUT then claims `$owner` WITHOUT a stamp (write_object_props_pre's
+/// was_created is fresh.is_empty()); the anchor owner then fills it.
+#[tokio::test]
+async fn secret_slot_probe_a2_ownerless_slot_claimed_by_editor_then_filled() {
+    let (st, backend, alice, bob) = secret_slot_probe_state(false).await;
+    // The bound set can no longer leave an ownerless slot behind (F1)...
+    st.exec.invoke("ws/w1/secrets/stripe-key:touch", Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new()).unwrap_err();
+    let uri = format!("/v1/{MOUNT_PATH}");
+    // ...so an editor's claim is a governed CREATE and is refused (F2).
+    assert_eq!(put_json_as(&st, &uri, &bob, br#"{"notes":"mine"}"#).await, StatusCode::FORBIDDEN);
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "the real owner keeps her slot");
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+    let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
+    assert_eq!(sub, StatusCode::FORBIDDEN, "an editor must never be able to substitute the owner's value");
+    assert!(backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
+}
+
+/// PROBE B (atomic-invocation mode): bob's verb plants the slot via a buffered
+/// foreign set-at; alice then fills it.
+#[tokio::test]
+async fn secret_slot_probe_b_atomic_foreign_set_at_plant() {
+    let (st, _backend, alice, bob) = secret_slot_probe_state(true).await;
+    let r = st.exec.invoke("ws/w1/pages/p1:plant", Some(crate::wasm_exec::VerbKind::Action), &subj("bob"), Vec::new());
+    assert!(r.is_err(), "a buffered foreign set-at creating a mount object must error at the call: {r:?}");
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::NOT_FOUND, "nothing was planted");
+    assert_eq!(put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+    let sub = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob_substituted"}"#).await;
+    assert_eq!(sub, StatusCode::FORBIDDEN, "an editor must never be able to substitute the owner's value");
+}
+
+/// PROBE B-control (conditional mode): the same plant via a SYNCHRONOUS set-at is refused.
+#[tokio::test]
+async fn secret_slot_probe_b_control_conditional_foreign_set_at_plant_refused() {
+    let (st, _backend, _alice, _bob) = secret_slot_probe_state(false).await;
+    let r = st.exec.invoke("ws/w1/pages/p1:plant", Some(crate::wasm_exec::VerbKind::Action), &subj("bob"), Vec::new());
+    assert!(r.is_err(), "sync set-at plant by an editor must be refused");
+}
+
+/// PROBE C: an editor's VALUE-LESS create under a governed anchor is refused (the
+/// implementer's claim) and leaves nothing behind.
+#[tokio::test]
+async fn secret_slot_probe_c_editor_valueless_create_refused() {
+    let (st, _backend, _alice, bob) = secret_slot_probe_state(false).await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    assert_eq!(put_json_as(&st, &uri, &bob, b"{}").await, StatusCode::FORBIDDEN);
+    assert_eq!(put_json_as(&st, &uri, &bob, br#"{"notes":"x"}"#).await, StatusCode::FORBIDDEN);
+    assert_eq!(put_json_as(&st, &uri, &bob, br#"{"value":"x"}"#).await, StatusCode::FORBIDDEN);
+    let (s, b) = get_as(&st, &uri, &bob).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+}
+
+/// PROBE D: bob FIRST onto a legacy policy-less slot (alice owns) is refused — the
+/// legacy-order substitution. Legacy shape seeded through the store.
+#[tokio::test]
+async fn secret_slot_probe_d_editor_first_value_write_onto_legacy_slot_refused() {
+    let (st, backend, _alice, bob, store) = secret_slot_probe_state_s(false).await;
+    // Seed the legacy shape: $owner only, no $policy (what pre-fix PUT {} left).
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("$owner".to_string(), "alice".to_string());
+    store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let w = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob"}"#).await;
+    assert_eq!(w, StatusCode::FORBIDDEN, "editor's value write onto a legacy slot must be refused");
+    assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH));
+}
+
+
+// ---- Fix round 2: re-review probes, kept as pins (I1, m7) ----
+async fn rv2_state(atomic: bool) -> (Arc<AppState>, Arc<TestSecretsBackend>, String, String, Arc<MemStore>) {
+    let store = Arc::new(MemStore::new());
+    let keep = store.clone();
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_secrets_mount_pattern(Some(MOUNT_PATTERN.to_string()));
+    exec.set_policy_inheritance(true);
+    exec.set_atomic_invocation(atomic);
+    let backend = TestSecretsBackend::new();
+    exec.set_secrets_backend(backend.clone());
+    let plant2: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+        ctx.set_at("ws/w1/pages/other", "notes", "kept")?;
+        ctx.set_at("ws/w1/secrets/stripe-key", "notes", "planted")?;
+        Ok(b"ok".to_vec())
+    });
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("alice"),
+    );
+    spec.granted_data = true;
+    exec.register_native_verb("ws/{ws}/pages/{id}:plant2", spec, plant2);
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    {
+        let m = Arc::get_mut(&mut st).expect("sole owner");
+        m.secrets_mount = Some(MOUNT_PATTERN.to_string());
+        m.policy_inheritance = true;
+    }
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    let anchor = br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, "/v1/ws/w1", &alice, anchor).await, StatusCode::NO_CONTENT);
+    (st, backend, alice, bob, keep)
+}
+
+/// RV2-P1 (atomic): the ANCHOR OWNER's verb writes an unrelated page and a mount slot.
+/// The mount create is refused AT THE CALL (the invoke errors), never silently
+/// discarding the unrelated write at commit while reporting success.
+#[tokio::test]
+async fn secret_slot_rv2_p1_atomic_owner_plant_errors_at_the_call() {
+    let (st, _b, _alice, _bob, _s) = rv2_state(true).await;
+    let r = st.exec.invoke("ws/w1/pages/p1:plant2", Some(crate::wasm_exec::VerbKind::Action), &subj("alice"), Vec::new());
+    assert!(r.is_err(), "a mount create in a verb must error, not report success: {r:?}");
+}
+
+/// RV2-P3: a legacy slot OWNED BY THE EDITOR (bob) under alice's governed anchor.
+#[tokio::test]
+async fn secret_slot_rv2_p3_editor_owned_legacy_slot() {
+    let (st, backend, alice, bob, store) = rv2_state(false).await;
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("$owner".to_string(), "bob".to_string());
+    store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let bob_fill = put_json_as(&st, &uri, &bob, br#"{"value":"sk_bob"}"#).await;
+    assert_eq!(bob_fill, StatusCode::FORBIDDEN, "slot owner but not anchor owner: the manage gate must refuse the restamp");
+    assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend untouched");
+    // The anchor owner is not locked out of (or unable to remove) the slot.
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert_eq!(delete_as(&st, &uri, &alice).await, StatusCode::NO_CONTENT);
+}
+
+/// RV2-P4: an OWNERLESS non-empty legacy slot (what a pre-fix bound set left).
+#[tokio::test]
+async fn secret_slot_rv2_p4_ownerless_nonempty_legacy_slot() {
+    let (st, _backend, alice, bob, store) = rv2_state(false).await;
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("notes".to_string(), "touched".to_string());
+    store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let bob_claim = put_json_as(&st, &uri, &bob, br#"{"notes":"mine"}"#).await;
+    assert_eq!(bob_claim, StatusCode::FORBIDDEN, "an editor's claim of an ownerless slot is a governed create");
+    let alice_fill = put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await;
+    assert_eq!(alice_fill, StatusCode::NO_CONTENT);
+    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+}
+
+/// RV2-P6: GOVERNED anchor; legacy slot owned by bob (editor); the ANCHOR OWNER
+/// fills it. The rule-2 owner check is the only thing that refuses this (the
+/// manage gate authorizes the anchor owner).
+#[tokio::test]
+async fn secret_slot_rv2_p6_anchor_owner_fill_of_editor_owned_legacy_slot_refused() {
+    let (st, backend, alice, _bob, store) = rv2_state(false).await;
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("$owner".to_string(), "bob".to_string());
+    store.put_attrs(MOUNT_PATH, &attrs).unwrap();
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let alice_fill = put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await;
+    assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK, "alice keeps read of the slot");
+    assert_eq!(alice_fill, StatusCode::FORBIDDEN, "the planter must never end up owning the anchor owner's value");
+    assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend untouched");
+}
+
+
 /// R5: DELETE purges the backend then removes the reference.
 #[tokio::test]
 async fn secret_mount_delete_over_http() {

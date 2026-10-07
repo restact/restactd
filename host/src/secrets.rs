@@ -835,6 +835,18 @@ pub(crate) fn audit(op: &str, object_path: &str, principal: &str, outcome: &str)
     );
 }
 
+/// [`audit`] for a value write that re-governed a legacy policy-less slot (still
+/// `op=rotate`: not a birth): the marker rides right after `outcome=ok`
+/// (`outcome=ok restamped=true`), so operators can list the slots that had been
+/// exposed while the one pinned `audit` format string stays byte-identical.
+pub(crate) fn audit_restamp(op: &str, object_path: &str, principal: &str, outcome: &str, restamped: bool) {
+    if restamped {
+        audit(op, object_path, principal, &format!("{outcome} restamped=true"));
+    } else {
+        audit(op, object_path, principal, outcome);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // D2b: the shared backend-conformance suite. Written once against the trait;
 // tranche (b) calls `conformance::run` again over the OpenBao adapter (under the

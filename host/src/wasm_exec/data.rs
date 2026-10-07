@@ -539,8 +539,8 @@ impl WasmtimeExecutor {
     /// claim) — reused, not reimplemented.
     ///
     /// Authorization is decided against a PLACEHOLDER incoming map carrying the
-    /// real key NAMES (`version`, `$create_time`, `$update_time`, and — only on
-    /// a genuine creation — `$policy`) but not yet the real backend-derived
+    /// real key NAMES (`version`, `$create_time`, `$update_time`, and — on a
+    /// creation OR a legacy policy-less slot (rule 2) — `$policy`) but not yet the real backend-derived
     /// VALUES: `check_object_write` decides purely on names, never values, so
     /// this is exactly the decision the real map would produce, without
     /// forwarding `value` to the backend until the write is known to be
@@ -565,6 +565,7 @@ impl WasmtimeExecutor {
         })?;
         let caller = principal.label().to_string();
         let mut was_created = false;
+        let mut restamp_done = false;
         let result = self.ctx.coordinator.with_locks(&[object_path], &mut || {
             let mut fresh = self
                 .ctx
@@ -572,6 +573,19 @@ impl WasmtimeExecutor {
                 .get_attrs(object_path)
                 .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
             was_created = !fresh.contains_key("$owner");
+            restamp_done = false;
+            // A slot with NO own `$policy` is stamped owner-only by this write
+            // whether it is a birth or not: a slot created before value-less
+            // creates were born owner-only (`$owner`, no `$policy`) still
+            // inherits the workspace grant, so the first mediated value write
+            // closes it. The audit op stays `rotate` for such a write (it is
+            // not a birth); an explicit own `$policy` is never clobbered.
+            let stamp_policy = was_created || !fresh.contains_key("$policy");
+            // Rule 2 is the OWNER's act: only the slot's own `$owner` may stamp a
+            // legacy policy-less slot. Otherwise the stamp would lock the real
+            // owner out while a planter keeps the power to substitute the value.
+            // (The anchor owner can still delete a policy-less slot and recreate it.)
+            let restamp = stamp_policy && !was_created;
 
             // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an
             // ordinary PUT: a mediated creation self-anchors (D6.1) because it
@@ -583,10 +597,11 @@ impl WasmtimeExecutor {
             // `$policy`-bearing PUT would clear — under a marked anchor this
             // makes the creation a manage act reserved to the ANCHOR's owner.
             // Evaluated BEFORE any backend I/O so a refused create never
-            // rotates the backend. Never runs on a rotation (`was_created`
-            // false): R2/D6.3 — post-birth, `$`-member writes stay off the
+            // rotates the backend. Runs only when this write stamps `$policy` (a
+            // birth, or a legacy policy-less slot, rule 2); a later rotation never
+            // does: R2/D6.3 — post-birth, `$`-member writes stay off the
             // mediated PUT path entirely.
-            let policy_write_authorized = if was_created {
+            let policy_write_authorized = if stamp_policy {
                 let governed_descendant =
                     self.ctx.authorize_governed_policy_write(object_path, principal)?;
                 let marked_self =
@@ -599,7 +614,7 @@ impl WasmtimeExecutor {
 
             let mut probe = other.clone();
             probe.insert("version".to_string(), String::new());
-            if was_created {
+            if stamp_policy {
                 probe.insert("$policy".to_string(), String::new());
             }
             let effective = self.ctx.effective_object_policy(object_path, &fresh);
@@ -614,6 +629,15 @@ impl WasmtimeExecutor {
             )?;
             drop(effective);
 
+            // Rule 2's owner check runs AFTER the ordinary write gate, so a caller
+            // who cannot even write the slot gets that gate's ordinary refusal and
+            // never text revealing the slot's unprotected state.
+            if restamp && fresh.get("$owner").map(String::as_str) != Some(caller.as_str()) {
+                return Err(InvokeError::Forbidden(
+                    "only the owner of an unprotected secret slot may fill it".into(),
+                ));
+            }
+
             // Authorized — now forward `value` to the backend (D1/R1).
             let m = backend.put(object_path, &value).map_err(|e| {
                 InvokeError::Unavailable(format!(
@@ -625,7 +649,7 @@ impl WasmtimeExecutor {
             incoming.insert("version".to_string(), m.version.to_string());
             incoming.insert("$create_time".to_string(), crate::secrets::rfc3339_utc(m.created_at_unix));
             incoming.insert("$update_time".to_string(), crate::secrets::rfc3339_utc(m.updated_at_unix));
-            if was_created {
+            if stamp_policy {
                 incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
             }
             for (name, val) in &incoming {
@@ -636,17 +660,23 @@ impl WasmtimeExecutor {
             self.ctx
                 .store
                 .put_attrs(object_path, &fresh)
-                .map_err(|e| InvokeError::Trap(e.to_string()))
+                .map_err(|e| InvokeError::Trap(e.to_string()))?;
+            restamp_done = restamp;
+            Ok(())
         });
         // D8: every mediated operation — including denials — gets a
         // metadata-only audit record (never a value, never a value length).
         // The operation label distinguishes a genuine authorization/backend
         // denial from a plain host fault (`Trap`), so the record is honest
         // about WHAT happened without ever naming the material involved.
+        // A value write that re-governed a legacy policy-less slot stays
+        // `op=rotate` (not a birth) but carries `restamped=true`, so operators
+        // can list the slots that had been exposed.
         let op = if was_created { "create" } else { "rotate" };
+        let restamped = restamp_done;
         match &result {
-            Ok(()) => crate::secrets::audit(op, object_path, &caller, "ok"),
-            Err(e) => crate::secrets::audit(op, object_path, &caller, audit_outcome(e)),
+            Ok(()) => crate::secrets::audit_restamp(op, object_path, &caller, "ok", restamped),
+            Err(e) => crate::secrets::audit_restamp(op, object_path, &caller, audit_outcome(e), false),
         }
         result?;
         // The lock is released BEFORE firing hooks — the same ordering
@@ -1191,6 +1221,26 @@ impl ExecCtx {
                 .get_attrs(object_path)
                 .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
             was_created = fresh.is_empty();
+            // ADR-0087 / spec secrets: a NEW object under the secrets mount is
+            // born owner-only in its creating write, whatever the body — a
+            // value-less `PUT {}` included, which would otherwise leave an
+            // `$owner`-only slot inheriting the workspace grant (editors could
+            // read its metadata and substitute its value). A creating write
+            // carrying its OWN `$policy` stands. Stamped here, UNDER the lock and
+            // BEFORE the gates below, so creation-admission (self-anchoring) and
+            // the manage-tightening gate see exactly what the mediated
+            // value-bearing create (`secret_mount_put`) presents.
+            let mut incoming = incoming.clone();
+            // "Creation" here is `$owner` absent — the SAME test as
+            // `check_creation_gate` and `secret_mount_put` — NOT `fresh.is_empty()`
+            // (`was_created`, kept for the lifecycle hook): an ownerless object
+            // holding other attributes would otherwise be claimed unstamped.
+            if !fresh.contains_key("$owner")
+                && !incoming.contains_key("$policy")
+                && self.is_secret_mount_path(object_path)
+            {
+                incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
+            }
             // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
             // reloaded committed state UNDER this lock — so an `If-Match` / `set-at-if`
             // CAS check and the write it guards are one indivisible compare-and-swap,
@@ -1766,6 +1816,16 @@ impl ExecCtx {
                 "'{name}' is reserved on the secrets mount at '{object_path}' (ADR-0087)"
             )));
         }
+        // ADR-0087 (fix round 2, I1): a buffered write never CREATES a secrets-mount
+        // object — refused HERE, at the call, so the verb sees the error instead of
+        // losing the write at commit (the commit-time recheck stays as the race
+        // backstop). Only an OWNED mount object (born through the mediated PUT or
+        // a stamped write) may be written by a bound `set`.
+        if self.is_secret_mount_path(object_path) && !instance_attrs.contains_key("$owner") {
+            return Err(Deny::Forbidden(format!(
+                "'{object_path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"
+            )));
+        }
         match self.registry.resolve_property(object_path, name) {
             Some((p, decl_owner, p_def_path)) => {
                 if p.scope == PropScope::Shared && p_def_path != def_path {
@@ -2209,9 +2269,10 @@ impl ExecCtx {
     /// object's pre-merge attrs (empty/unowned on a genuine first write).
     /// `incoming_has_policy` is whether the creating write's OWN incoming attrs
     /// (not `current`) contain a `$policy` key — the self-anchoring test ADR-0085
-    /// adds; every verb-tier call site passes `false` (verbs can never write
-    /// `$policy`, ADR-0062 R2), so this parameter only ever matters at a
-    /// data-plane PUT / `object.set-at` call site.
+    /// adds; a verb can never write `$policy` (ADR-0062 R2), so a verb-tier
+    /// call site passes `false` — except a `set-at` that CREATES a secrets-mount
+    /// object, whose host-written birth `$policy` makes it `true` (and a buffered
+    /// verb write never creates one at all: it is refused at commit).
     ///
     /// A no-op — `Ok(())` — when the object already exists (owned). When NO
     /// marked anchor governs the path: with `RESTACT_GOVERNED_CREATION` off (the
@@ -4854,6 +4915,128 @@ mod tests {
         exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
             .expect("D6.2: the anchor owner may create");
         assert_eq!(exec.object_owner(MOUNT_PATH).as_deref(), Some("alice"));
+    }
+
+    /// Slots born BEFORE the fix: a policy-less object with `$owner` (what a
+    /// value-less `PUT {}` used to leave behind) must be stamped owner-only by
+    /// the first mediated `value` write, so the editor's inherited access ends
+    /// there. Seeded straight into the store (the old state cannot be produced
+    /// through the fixed write path).
+    #[test]
+    fn secret_mount_put_value_onto_a_policyless_preexisting_slot_stamps_birth_policy() {
+        let (mut exec, _backend) = exec_secrets();
+        exec.set_policy_inheritance(true);
+        seed(
+            &exec,
+            "ws/w1",
+            "alice",
+            &[("$policy", &policy_json(true, &["owner", "sub:bob"], &["owner", "sub:bob"], &["owner"]))],
+        );
+        seed(&exec, MOUNT_PATH, "alice", &[]); // the legacy empty slot: owner, no $policy
+        let created = exec
+            .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("owner fills her own slot");
+        assert!(!created, "the object already existed: not a creation");
+        let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
+        let rec: crate::store::ObjectPolicyRecord = serde_json::from_str(
+            attrs.get("$policy").expect("rule 2: a value write onto a policy-less slot must stamp the birth policy"),
+        )
+        .unwrap();
+        assert_eq!(rec.read, vec!["owner".to_string()]);
+        assert_eq!(rec.write, vec!["owner".to_string()]);
+        assert!(!rec.inherit, "unmarked, like every birth policy");
+        let err = exec
+            .secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new())
+            .unwrap_err();
+        assert!(matches!(err, InvokeError::Forbidden(_)), "the editor is out after the stamp, got {err:?}");
+    }
+
+    /// Rule 2 is the OWNER's act: a writer who is not the slot's `$owner` is
+    /// refused (no stamp, backend untouched), so a planter can never lock the
+    /// real owner out of a legacy slot; and the owner's stamping write keeps
+    /// `op=rotate` but carries `restamped=true` in its audit line.
+    #[test]
+    fn secret_mount_put_rule2_stamp_is_refused_for_a_non_owner_and_audited_restamped_for_the_owner() {
+        let lines = capture_audit_lines(2, || {
+            let (exec, backend) = exec_secrets();
+            seed(&exec, MOUNT_PATH, "bob", &[]); // legacy slot planted by bob
+            let err = exec
+                .secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+                .unwrap_err();
+            assert!(matches!(err, InvokeError::Forbidden(_)), "got {err:?}");
+            assert!(!exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().contains_key("$policy"), "no stamp for a non-owner");
+            assert!(backend.versions.lock().unwrap().is_empty(), "backend untouched");
+            exec.secret_mount_put(MOUNT_PATH, &bob(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+                .expect("the slot's own owner fills it");
+            assert!(exec.ctx.store.get_attrs(MOUNT_PATH).unwrap().contains_key("$policy"));
+        });
+        let ok: Vec<&String> = lines.iter().filter(|l| l.contains("outcome=ok")).collect();
+        assert_eq!(ok.len(), 1, "{lines:?}");
+        assert!(ok[0].contains("op=rotate") && ok[0].contains("restamped=true"), "{}", ok[0]);
+    }
+
+    /// Rule 2 must not clobber an explicit policy a pre-existing slot already
+    /// carries (the grant flow): only a POLICY-LESS slot is stamped.
+    #[test]
+    fn secret_mount_put_value_keeps_a_preexisting_explicit_policy() {
+        let (exec, _backend) = exec_secrets();
+        let explicit = policy_json(false, &["owner", "sub:bob"], &["owner"], &["owner"]);
+        seed(&exec, MOUNT_PATH, "alice", &[("$policy", &explicit)]);
+        exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+            .expect("owner rotates");
+        let attrs = exec.ctx.store.get_attrs(MOUNT_PATH).unwrap();
+        assert_eq!(attrs.get("$policy"), Some(&explicit), "an explicit policy is never replaced");
+    }
+
+    /// Run `f` (which builds its OWN fresh executor) under a scoped capture and
+    /// return every `secrets-audit:` line. `tracing`'s callsite-interest cache is
+    /// process-global, and a test thread racing another test's subscriber setup
+    /// can see a callsite cached `never`, dropping ALL events of that attempt (a
+    /// measured ~2-3% flake). An attempt that captured NO audit line at all is
+    /// therefore not evidence of anything and is retried (bounded) until at least
+    /// `expected` lines arrive; the caller then asserts the lines EXACTLY, so a
+    /// deterministic bug (wrong or extra lines) is never hidden.
+    fn capture_audit_lines(expected: usize, f: impl Fn()) -> Vec<String> {
+        use tracing_subscriber::layer::SubscriberExt;
+        let mut last = Vec::new();
+        for _ in 0..50 {
+            let layer = crate::telemetry::test_capture::CaptureLayer::new();
+            let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+            tracing::callsite::rebuild_interest_cache();
+            f();
+            drop(guard);
+            let lines: Vec<String> = layer
+                .events()
+                .iter()
+                .filter_map(|e| e.fields.get("message").cloned())
+                .filter(|m| m.starts_with("secrets-audit:"))
+                .collect();
+            // A PARTIAL capture (fewer lines than the deterministic run emits) is
+            // the same dropped-event race as an empty one, and is retried too.
+            if lines.len() >= expected {
+                return lines;
+            }
+            last = lines;
+        }
+        last
+    }
+
+    /// Rule 3: the audit line stays honest about birth vs rotate. A value write
+    /// onto an existing slot is `op=rotate`; only the creating write is
+    /// `op=create`.
+    #[test]
+    fn secret_mount_put_audit_op_is_create_for_birth_and_rotate_after() {
+        let lines = capture_audit_lines(2, || {
+            let (exec, _backend) = exec_secrets();
+            exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
+                .expect("create");
+            exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v2".to_vec()), BTreeMap::new())
+                .expect("rotate");
+        });
+        let ops: Vec<String> =
+            lines.iter().map(|m| m.split_whitespace().nth(1).unwrap_or("").to_string()).collect();
+        assert_eq!(ops, vec!["op=create".to_string(), "op=rotate".to_string()], "{ops:?}");
+        assert!(lines.iter().all(|l| !l.contains("restamped")), "no restamp on a birth or a rotation: {lines:?}");
     }
 
     // ---- R1: verb-tier refusal (both the bound-`set` and foreign paths) ----
