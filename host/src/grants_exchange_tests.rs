@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use crate::app_state::AppState;
-use crate::grants_tests::{backends, call, code, create, mark_exchanged, rec, state_on, stored, token, token_with, uniq, Resp, SECRET};
+use crate::grants_tests::{backends, backends_exclusive, call, code, create, mark_exchanged, rec, state_on, stored, token, token_with, uniq, Resp, SECRET};
 use crate::store::{now_unix, GrantActor, GrantPatch, GrantRecord, GrantSnapshot, Store};
 
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
@@ -197,6 +197,8 @@ struct HookStore {
 enum Hook {
     Revoke,
     Narrow,
+    /// Narrow `read_only` AND shorten `expires_at` to 60 s from now.
+    NarrowExpiry,
 }
 
 impl HookStore {
@@ -211,10 +213,10 @@ impl HookStore {
         if let Some((h, id, subject)) = taken {
             match h {
                 Hook::Revoke => self.inner.delete_grant(&id).expect("hook revoke"),
-                Hook::Narrow => {
+                Hook::Narrow | Hook::NarrowExpiry => {
                     let p = GrantPatch {
                         read_only: Some(true),
-                        expires_at: None,
+                        expires_at: matches!(h, Hook::NarrowExpiry).then(|| now_unix() + 60),
                         label: Some(Some("narrowed".into())),
                         snapshot: GrantSnapshot::default(),
                     };
@@ -253,10 +255,12 @@ impl Store for HookStore {
         self.chk()?;
         self.inner.create_grant_record(r, now, prune, cap)
     }
-    fn update_grant_if_present(&self, r: &GrantRecord) -> std::io::Result<bool> {
+    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<GrantRecord>> {
         self.chk()?;
-        self.inner.update_grant_if_present(r)
+        self.inner.record_exchange(id, now, r)
     }
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<GrantRecord>> { self.chk()?; self.inner.consume_client_code(h) }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.chk()?; self.inner.set_initial_secret(id, now, h) }
     fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> std::io::Result<Option<GrantRecord>> {
         self.chk()?;
         self.inner.patch_grant_fields(id, subject, now, p)
@@ -369,8 +373,7 @@ async fn deleg_ttl_clamp() {
 /// Step 1: ANY `Authorization` header is `400` `invalid_request`, even with every
 /// other part valid, and it precedes step 4 (an unknown grant is still `400`).
 /// The actor is proven only by `actor_token`. A sub-token or delegated token in
-/// the header is `400` or `403` (the ADR's step 1 and conformance
-/// SUBTOKEN-NOT-A-PATH-IN disagree on which; see the report) and issues nothing.
+/// the header is the same `400` (ruling 33: step 1 first), and issues nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_exchange_mismatch_step1_authorization_header() {
     for b in backends() {
@@ -387,14 +390,12 @@ async fn deleg_exchange_mismatch_step1_authorization_header() {
         let unknown = base("no-such-grant", &bt, ACCESS_TYPE);
         let r = status(xchg_raw(&st, &unknown, Some(&bt), fresh_source()).await, StatusCode::BAD_REQUEST);
         assert_eq!(oauth_error(&r), "invalid_request", "[{n}] step 1 precedes step 4: {}", r.text);
-        // A confined credential in the header: 400 or 403, and no token.
+        // A confined credential in the header: step 1 comes first (ruling 33), so it
+        // is the same strict 400, and no token.
         let sub = sub_token_of(&st, &token(&alice)).await;
         for bearer in [sub, delegated_looking_token(&bob)] {
-            let r = xchg_raw(&st, &f, Some(&bearer), fresh_source()).await;
-            assert!(
-                r.status == StatusCode::BAD_REQUEST || r.status == StatusCode::FORBIDDEN,
-                "[{n}] {}: {}", r.status, r.text
-            );
+            let r = status(xchg_raw(&st, &f, Some(&bearer), fresh_source()).await, StatusCode::BAD_REQUEST);
+            assert_eq!(oauth_error(&r), "invalid_request", "[{n}] {}", r.text);
             assert!(!r.text.contains("access_token"), "[{n}] no token: {}", r.text);
         }
         assert!(stored(&b.store, &id).unwrap().exchanged_at.is_none(), "[{n}] a refused exchange records nothing");
@@ -581,7 +582,7 @@ async fn e1_exchanged_at_is_set_once_by_success_only() {
         let first = now_unix() - 1000;
         g.exchanged_at = Some(first);
         g.last_used_at = Some(first);
-        assert!(b.store.update_grant_if_present(&g).unwrap());
+        b.store.put_grant(&g).unwrap();
         ok(xchg(&st, &id, &token(&bob), ACCESS_TYPE).await);
         let g = stored(&b.store, &id).unwrap();
         assert_eq!(g.exchanged_at, Some(first), "[{n}] set once, never moved by a later exchange");
@@ -634,6 +635,83 @@ async fn n3_an_exchange_does_not_undo_a_concurrent_patch() {
         assert!(g.read_only, "[{n}] the PATCH's narrowing survives the exchange");
         assert_eq!(g.label.as_deref(), Some("narrowed"), "[{n}]");
         assert!(g.exchanged_at.is_some(), "[{n}] and the exchange still recorded itself");
+    }
+}
+
+/// X1: the exchange writes ONLY `exchanged_at`, `last_used_at` and (client
+/// actors) the secret fields. A PATCH that narrows `read_only` AND shortens
+/// `expires_at` between the exchange's read and its write survives: the stored
+/// grant keeps both narrowings, and the token it issued does not outlive the
+/// NARROWED expiry. Kills: a whole-record read-modify-write, and a token whose
+/// `exp` comes from the stale read.
+#[tokio::test(flavor = "multi_thread")]
+async fn x1_a_patch_narrowing_read_only_and_expiry_survives_the_exchange() {
+    for b in backends() {
+        let n = b.name;
+        let hs = HookStore::new(b.store.clone());
+        let st = state_on(hs.clone());
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let id = create(&st, &token(&alice), &bob, json!({"read_only": false, "ttl_seconds": 3000})).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        hs.arm(Hook::NarrowExpiry, &id, &alice);
+        let before = now_unix();
+        let r = ok(xchg(&st, &id, &token(&bob), ACCESS_TYPE).await);
+        let g = stored(&b.store, &id).unwrap();
+        assert!(g.read_only, "[{n}] the narrowed read_only survives the exchange");
+        assert!(g.expires_at <= before + 61, "[{n}] the shortened expires_at survives: {}", g.expires_at);
+        assert!(g.exchanged_at.is_some() && g.last_used_at.is_some(), "[{n}] and the exchange recorded itself");
+        let (_, c) = jwt(r.json["access_token"].as_str().unwrap());
+        assert!(c["exp"].as_u64().unwrap() <= g.expires_at, "[{n}] the token never outlives the narrowed grant: {c}");
+        assert!(r.json["expires_in"].as_u64().unwrap() <= 61, "[{n}] {}", r.text);
+    }
+}
+
+/// The store contract behind X1, on every backend. `record_exchange` is
+/// conditional: an expired or `prefixes`-carrying grant is refused and nothing is
+/// written (the grant can lapse between the exchange's check and its write); a
+/// rotation whose `expected_hash` is not the stored one is refused and nothing is
+/// written (two exchanges presenting one secret cannot both win); a good rotation
+/// swaps the hash and remembers the old one; a missing grant is `None`. Kills: a
+/// write that skips the liveness condition, a rotation without compare-and-swap.
+#[test]
+fn x1_record_exchange_is_conditional_on_liveness_and_the_presented_secret() {
+    use crate::store::SecretRotation;
+    for b in backends() {
+        let n = b.name;
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let now = now_unix();
+
+        let mut expired = rec(&alice, &bob);
+        expired.expires_at = now - 1;
+        let mut prefixed = rec(&alice, &bob);
+        prefixed.prefixes = Some(json!([]));
+        for g in [&expired, &prefixed] {
+            b.store.put_grant(g).unwrap();
+            assert!(b.store.record_exchange(&g.id, now, None).unwrap().is_none(), "[{n}] not live: refused");
+            let after = stored(&b.store, &g.id).unwrap();
+            assert!(after.exchanged_at.is_none() && after.last_used_at.is_none(), "[{n}] and nothing written");
+        }
+        assert!(b.store.record_exchange("no-such-grant", now, None).unwrap().is_none(), "[{n}] absent");
+
+        let mut client = rec(&alice, &bob);
+        client.actor = GrantActor::Client { id: format!("client:{}", uniq("c")), label: "c".into() };
+        client.secret_hash = Some("h0".into());
+        b.store.put_grant(&client).unwrap();
+        let wrong = SecretRotation { expected_hash: "not-h0".into(), new_hash: "h1".into() };
+        assert!(b.store.record_exchange(&client.id, now, Some(&wrong)).unwrap().is_none(), "[{n}] stale secret: refused");
+        let g = stored(&b.store, &client.id).unwrap();
+        assert!(g.secret_hash.as_deref() == Some("h0") && g.exchanged_at.is_none(), "[{n}] and nothing written");
+        let good = SecretRotation { expected_hash: "h0".into(), new_hash: "h1".into() };
+        let out = b.store.record_exchange(&client.id, now, Some(&good)).unwrap().expect("rotated");
+        assert_eq!(out.secret_hash.as_deref(), Some("h1"), "[{n}]");
+        let g = stored(&b.store, &client.id).unwrap();
+        assert_eq!(g.secret_hash.as_deref(), Some("h1"), "[{n}]");
+        assert_eq!(g.superseded_secrets, vec!["h0".to_string()], "[{n}] the old hash is remembered");
+        assert!(g.exchanged_at.is_some() && g.last_used_at.is_some(), "[{n}]");
+        // The same secret again (two racing exchanges) loses.
+        assert!(b.store.record_exchange(&client.id, now, Some(&good)).unwrap().is_none(), "[{n}] a replayed rotation loses");
     }
 }
 
@@ -1172,7 +1250,7 @@ fn seed_every_kind_of_grant(store: &Arc<dyn Store>, alice: &str, bob: &str) -> V
 #[tokio::test(flavor = "multi_thread")]
 async fn restact_delegation_off_boot_revokes_everything_and_on_revives_nothing() {
     let _g = client_lock().await;
-    for b in backends() {
+    for b in backends_exclusive() {
         let n = b.name;
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let ids = seed_every_kind_of_grant(&b.store, &alice, &bob);

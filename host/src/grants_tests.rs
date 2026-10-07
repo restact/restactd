@@ -49,19 +49,49 @@ pub(crate) struct Backend {
     pub(crate) name: &'static str,
     pub(crate) store: Arc<dyn Store>,
     _dir: Option<tempfile::TempDir>,
+    #[cfg(feature = "postgres")]
+    _pg: Option<PgGuard>,
 }
 
+/// The PostgreSQL leg shares ONE database across concurrently running tests, and
+/// the off-switch boot revokes every stored grant (`delete_all_grants`). So each
+/// test holds this lock shared while it uses the PostgreSQL backend, and the
+/// off-boot test holds it exclusively: it can never delete another test's rows.
+#[cfg(feature = "postgres")]
+#[allow(dead_code)]
+enum PgGuard {
+    Shared(std::sync::RwLockReadGuard<'static, ()>),
+    Exclusive(std::sync::RwLockWriteGuard<'static, ()>),
+}
+#[cfg(feature = "postgres")]
+static PG_SHARED: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 pub(crate) fn backends() -> Vec<Backend> {
-    let mut v = vec![Backend { name: "mem", store: Arc::new(MemStore::new()), _dir: None }];
+    backends_with(false)
+}
+
+/// As [`backends`], but the PostgreSQL backend is held exclusively (for a test
+/// that does something database-wide, such as an off-switch boot).
+pub(crate) fn backends_exclusive() -> Vec<Backend> {
+    backends_with(true)
+}
+
+fn backends_with(#[cfg_attr(not(feature = "postgres"), allow(unused_variables))] exclusive: bool) -> Vec<Backend> {
+    let mut v = vec![Backend { name: "mem", store: Arc::new(MemStore::new()), _dir: None, #[cfg(feature = "postgres")] _pg: None }];
     let dir = tempfile::tempdir().expect("tempdir");
     let fs = FsStore::open(dir.path()).expect("open FsStore");
-    v.push(Backend { name: "fs", store: Arc::new(fs), _dir: Some(dir) });
+    v.push(Backend { name: "fs", store: Arc::new(fs), _dir: Some(dir), #[cfg(feature = "postgres")] _pg: None });
     #[cfg(feature = "postgres")]
     {
         match std::env::var("RESTACT_DATABASE_URL") {
             Ok(url) if !url.is_empty() => {
+                let guard = if exclusive {
+                    PgGuard::Exclusive(PG_SHARED.write().unwrap_or_else(|e| e.into_inner()))
+                } else {
+                    PgGuard::Shared(PG_SHARED.read().unwrap_or_else(|e| e.into_inner()))
+                };
                 let pg = crate::pg::connect(&url).expect("connect the PostgreSQL test backend");
-                v.push(Backend { name: "postgres", store: pg.store, _dir: None });
+                v.push(Backend { name: "postgres", store: pg.store, _dir: None, _pg: Some(guard) });
             }
             _ => {
                 assert!(
@@ -203,6 +233,8 @@ pub(crate) fn rec(subject: &str, actor: &str) -> GrantRecord {
         last_used_at: None,
         secret_hash: None,
         exchanged_at: None,
+        pending_code: None,
+        superseded_secrets: Vec::new(),
         prefixes: None,
     }
 }
@@ -213,7 +245,7 @@ pub(crate) fn rec(subject: &str, actor: &str) -> GrantRecord {
 pub(crate) fn mark_exchanged(store: &Arc<dyn Store>, id: &str) {
     let mut g = stored(store, id).expect("grant to mark exchanged");
     g.exchanged_at = Some(now_unix());
-    assert!(store.update_grant_if_present(&g).expect("mark exchanged"));
+    store.put_grant(&g).expect("mark exchanged");
 }
 
 /// For the PR 1 router tests: store the grant so the strongest form of the
@@ -880,35 +912,35 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
 // Fix round 1 (task-1-review): B1, I1, S2, M1, M3
 // =========================================================================
 
-/// B1: a PATCH that read a grant, lost the race to a DELETE, and then writes
+/// B1: an exchange that read a grant, lost the race to a DELETE, and then writes
 /// must NOT bring the revoked grant back. The interleaving is driven at the
 /// store layer (deterministic): read, delete, conditional write. On every
 /// backend the conditional write reports "absent" and recreates nothing; and on
-/// a present grant it replaces in place.
+/// a present grant it updates in place.
 #[test]
-fn b1_update_if_present_never_resurrects_a_deleted_grant_on_every_backend() {
+fn b1_record_exchange_never_resurrects_a_deleted_grant_on_every_backend() {
     for b in backends() {
         let n = b.name;
         let r = rec(&uniq("alice"), &uniq("bob"));
         b.store.put_grant(&r).unwrap_or_else(|e| panic!("[{n}] put: {e}"));
 
-        // The PATCH's read...
-        let mut widened = stored(&b.store, &r.id).expect("present");
-        widened.read_only = false;
+        // The exchange's read...
+        assert!(stored(&b.store, &r.id).is_some(), "[{n}] present");
         // ...the racing DELETE (the revocation)...
         b.store.delete_grant(&r.id).unwrap_or_else(|e| panic!("[{n}] delete: {e}"));
-        // ...and the PATCH's write.
+        // ...and the exchange's write.
         let wrote = b
             .store
-            .update_grant_if_present(&widened)
-            .unwrap_or_else(|e| panic!("[{n}] update_grant_if_present: {e}"));
-        assert!(!wrote, "[{n}] a write that lost the race to a DELETE must report absent");
+            .record_exchange(&r.id, now_unix(), None)
+            .unwrap_or_else(|e| panic!("[{n}] record_exchange: {e}"));
+        assert!(wrote.is_none(), "[{n}] a write that lost the race to a DELETE must report absent");
         assert!(stored(&b.store, &r.id).is_none(), "[{n}] a revoked grant must stay revoked");
 
-        // A present grant is replaced in place.
+        // A present grant is updated in place.
         b.store.put_grant(&r).unwrap_or_else(|e| panic!("[{n}] re-put: {e}"));
-        assert!(b.store.update_grant_if_present(&widened).unwrap_or_else(|e| panic!("[{n}] {e}")), "[{n}]");
-        assert_eq!(stored(&b.store, &r.id).map(|g| g.read_only), Some(false), "[{n}] updated in place");
+        assert!(b.store.record_exchange(&r.id, now_unix(), None).unwrap_or_else(|e| panic!("[{n}] {e}")).is_some(), "[{n}]");
+        let g = stored(&b.store, &r.id).expect("present");
+        assert!(g.last_used_at.is_some() && g.exchanged_at.is_some(), "[{n}] updated in place");
         b.store.delete_grant(&r.id).ok();
     }
 }
@@ -1035,17 +1067,18 @@ fn m3_grant_record_debug_redacts_secrets() {
     assert!(d.contains("alice"), "Debug still names the grant: {d}");
 }
 
-/// B1 call-site guard: the handlers write back a read grant ONLY through
-/// `update_grant_if_present` (a `put_grant` upsert would resurrect a grant a
-/// concurrent DELETE just revoked), and creation goes through
+/// B1 call-site guard: the handlers write a stored grant ONLY through the
+/// field-scoped conditional updates (a `put_grant` upsert would resurrect a grant
+/// a concurrent DELETE just revoked), and creation goes through
 /// `create_grant_record`. The racing interleaving itself is pinned at the store
 /// layer above; this pins that the handler uses it.
 #[test]
 fn b1_handlers_never_upsert_a_grant() {
     let src = include_str!("grants.rs");
-    assert!(!src.contains(".put_grant("), "grants.rs must not upsert: use update_grant_if_present / create_grant_record");
+    assert!(!src.contains(".put_grant("), "grants.rs must not upsert: use the field-scoped updates / create_grant_record");
     assert!(src.contains(".patch_grant_fields("), "PATCH must write only its own fields, conditionally");
-    assert!(!src.contains(".update_grant_if_present("), "PATCH must not write back a whole record (N3)");
+    assert!(!src.contains("update_grant_if_present"), "no whole-record read-modify-write exists (N3, X1)");
+    assert!(src.contains(".record_exchange("), "the exchange must write only its own fields, conditionally (X1)");
     assert!(src.contains(".create_grant_record("), "POST must create (and prune) through the store");
 }
 
@@ -1124,7 +1157,7 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
         assert_eq!(b.store.grants_for_actor(&bob).unwrap().len(), 1, "[{n}] named is still stored");
         let mut x = named.clone();
         x.exchanged_at = Some(now);
-        assert!(b.store.update_grant_if_present(&x).unwrap());
+        b.store.put_grant(&x).unwrap();
         assert!(crate::grants::is_bound_actor(b.store.as_ref(), &bob, now).unwrap(), "[{n}] live and exchanged");
         assert!(!crate::grants::is_bound_actor(b.store.as_ref(), &bob, x.expires_at + 1).unwrap(), "[{n}] expired releases");
         b.store.delete_grant(&named.id).unwrap();
@@ -1132,20 +1165,23 @@ fn e1_the_shared_predicate_needs_live_and_exchanged() {
     }
 }
 
-/// E1: `exchanged_at` is set once and never cleared: a conditional write whose
-/// record lacks it (a PATCH that read the grant before the exchange) keeps the
-/// stored value, on every backend.
+/// E1: `exchanged_at` is set once and never cleared: a PATCH that read the grant
+/// before the exchange keeps the stored value, on every backend.
 #[test]
-fn e1_update_never_clears_exchanged_at() {
+fn e1_patch_never_clears_exchanged_at() {
     for b in backends() {
         let n = b.name;
         let r = rec(&uniq("alice"), &uniq("bob"));
         b.store.put_grant(&r).unwrap();
         let stale = stored(&b.store, &r.id).unwrap(); // read before the exchange
         mark_exchanged(&b.store, &r.id);
-        let mut patched = stale.clone();
-        patched.label = Some("late".into());
-        assert!(b.store.update_grant_if_present(&patched).unwrap(), "[{n}]");
+        let patch = crate::store::GrantPatch {
+            read_only: None,
+            expires_at: None,
+            label: Some(Some("late".into())),
+            snapshot: stale.snapshot.clone(),
+        };
+        assert!(b.store.patch_grant_fields(&r.id, &stale.subject, now_unix(), &patch).unwrap().is_some(), "[{n}]");
         let now_stored = stored(&b.store, &r.id).unwrap();
         assert!(now_stored.exchanged_at.is_some(), "[{n}] a stale PATCH must not clear exchanged_at");
         assert_eq!(now_stored.label.as_deref(), Some("late"), "[{n}] the rest of the update applies");
@@ -1212,7 +1248,7 @@ fn n3_patch_writes_only_its_own_fields_and_never_resurrects() {
         ex.exchanged_at = Some(now_unix());
         ex.last_used_at = Some(now_unix());
         ex.secret_hash = Some("rotated-hash".into());
-        assert!(b.store.update_grant_if_present(&ex).unwrap());
+        b.store.put_grant(&ex).unwrap();
         let patch = crate::store::GrantPatch {
             read_only: Some(false),
             expires_at: Some(r.expires_at + 5),

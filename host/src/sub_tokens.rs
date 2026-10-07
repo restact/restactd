@@ -240,6 +240,36 @@ pub(crate) async fn mint_sub_token(
     if let Some(resp) = deny_unscoped(&principal, ROUTE) {
         return resp;
     }
+    // ADR-0109 D7: the actor of a live grant it has EXCHANGED may not mint a
+    // sub-token, even with its own bearer. The one predicate the grants API uses
+    // (`grants::is_bound_actor`); being named binds no one (E1, ruling 32).
+    if let Some(who) = principal.subject.clone() {
+        let st = state.clone();
+        let bound = tokio::task::spawn_blocking(move || {
+            crate::grants::is_bound_actor(st.store.as_ref(), &who, crate::store::now_unix())
+        })
+        .await;
+        match bound {
+            Ok(Ok(false)) => {}
+            Ok(Ok(true)) => {
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "delegation-bound",
+                    "a principal that is the actor of a live grant it has exchanged may not mint sub-tokens".into(),
+                    ROUTE,
+                )
+            }
+            // Fail closed: a store that cannot answer is not a licence to mint.
+            Ok(Err(_)) | Err(_) => {
+                return problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "host-error",
+                    "grant store unavailable".into(),
+                    ROUTE,
+                )
+            }
+        }
+    }
     let req: MintRequest = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {

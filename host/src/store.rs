@@ -979,9 +979,13 @@ pub trait Store: Send + Sync {
     ///
     /// An UPSERT: it would bring a just-revoked grant back, so no production
     /// read-modify-write may use it (B1). Production creates through
-    /// [`create_grant_record`](Self::create_grant_record) and renews through
-    /// [`update_grant_if_present`](Self::update_grant_if_present); this stays for
-    /// tests that seed records directly.
+    /// [`create_grant_record`](Self::create_grant_record) and writes a stored
+    /// grant only through the field-scoped updates
+    /// ([`patch_grant_fields`](Self::patch_grant_fields),
+    /// [`record_exchange`](Self::record_exchange),
+    /// [`set_initial_secret`](Self::set_initial_secret),
+    /// [`consume_client_code`](Self::consume_client_code)); this stays for tests
+    /// that seed records directly.
     #[cfg_attr(not(test), allow(dead_code))]
     fn put_grant(&self, rec: &GrantRecord) -> io::Result<()>;
     /// Insert a NEW grant and, in the same write, remove up to `prune_limit` of
@@ -998,12 +1002,6 @@ pub trait Store: Send + Sync {
         prune_limit: usize,
         cap: usize,
     ) -> io::Result<Option<usize>>;
-    /// Replace an EXISTING grant, atomically: `Ok(false)` and nothing written when
-    /// the id is no longer stored (a concurrent revocation won). A read-modify-
-    /// write caller MUST use this (or [`Self::patch_grant_fields`], which PATCH uses), never `put_grant`, which upserts and
-    /// would bring a just-revoked grant back.
-    #[cfg_attr(not(test), allow(dead_code))] // U2's exchange route is its production caller (whole-record, exchanged_at-preserving)
-    fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool>;
     /// Apply a [`GrantPatch`] to the stored grant `id`, atomically: only when it
     /// is stored, belongs to `subject` and is live at `now`; otherwise `Ok(None)`
     /// and nothing is written (a concurrent revocation wins, B1). Every other
@@ -1016,6 +1014,48 @@ pub trait Store: Send + Sync {
         now: u64,
         patch: &GrantPatch,
     ) -> io::Result<Option<GrantRecord>>;
+    /// Record a successful EXCHANGE on the stored grant `id` (ADR-0109 D3, E1),
+    /// atomically and field by field: sets `last_used_at` = `now`, sets
+    /// `exchanged_at` = `now` only when it is unset, and, for a client actor
+    /// (`rotation`), swaps `secret_hash` from `rotation.expected_hash` to
+    /// `rotation.new_hash`, remembering the old hash as superseded. Every other
+    /// field is read under the same lock or row lock and kept as stored, so a
+    /// PATCH that landed after the caller's read is never undone (X1).
+    ///
+    /// `Ok(None)` and nothing written when the grant is no longer stored, is not
+    /// live at `now`, or (rotation) no longer holds `expected_hash`: a concurrent
+    /// revocation or rotation won, and the caller issues no token. Returns the
+    /// record as written.
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        rotation: Option<&SecretRotation>,
+    ) -> io::Result<Option<GrantRecord>>;
+    /// The pending sign-in code of a client grant, consumed (D8 "single use"):
+    /// finds the grant whose `pending_code.hash` is `code_hash`, atomically
+    /// clears `pending_code`, and returns the record AS IT WAS (so the caller
+    /// checks the verifier and the expiry against what was stored). `None` when
+    /// no grant holds that code, i.e. it is unknown or already consumed.
+    fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>>;
+    /// Install a client grant's FIRST secret (redeem, D8): only when the grant is
+    /// stored, a client actor's, live at `now`, and has no secret yet. `false`
+    /// and nothing written otherwise.
+    fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool>;
+    /// One stored grant by id, live or not. The default filters
+    /// [`grants`](Self::grants); every shipped backend overrides it.
+    fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
+        Ok(self.grants()?.into_iter().find(|g| g.id == id))
+    }
+    /// Revoke EVERY stored grant (the off boot, D12). The default deletes one by
+    /// one; shipped backends do it in one write. An error means the revocation
+    /// was not committed.
+    fn delete_all_grants(&self) -> io::Result<()> {
+        for g in self.grants()? {
+            self.delete_grant(&g.id)?;
+        }
+        Ok(())
+    }
     /// Every stored grant record, live or not (liveness is the caller's check,
     /// [`GrantRecord::is_live`]), sorted by id.
     fn grants(&self) -> io::Result<Vec<GrantRecord>>;
@@ -1187,6 +1227,16 @@ pub struct GrantRecord {
     /// exchange route: nothing sets it but tests; U2's exchange writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchanged_at: Option<u64>,
+    /// A client grant's pending sign-in (D8): the hashed one-time code, the PKCE
+    /// challenge and the code's deadline. Cleared by the first redeem attempt,
+    /// successful or not. Never on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_code: Option<PendingCode>,
+    /// Hashes of this client grant's SUPERSEDED secrets, oldest first, capped at
+    /// [`SUPERSEDED_SECRETS_MAX`] (D3 step 5, D8: presenting one revokes the
+    /// grant). Never on the wire.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_secrets: Vec<String>,
     /// RESERVED (D1, ruling 13). A stored grant carrying this member is NOT
     /// LIVE while `delegated-prefixes` is unadvertised (a downgrade or restore
     /// can produce one). Any value, including `[]`, makes the grant not live.
@@ -1211,9 +1261,38 @@ impl std::fmt::Debug for GrantRecord {
             .field("last_used_at", &self.last_used_at)
             .field("secret_hash", &self.secret_hash.as_ref().map(|_| "<redacted>"))
             .field("exchanged_at", &self.exchanged_at)
+            .field("pending_code", &self.pending_code.as_ref().map(|_| "<redacted>"))
+            .field("superseded_secrets", &self.superseded_secrets.len())
             .field("prefixes", &self.prefixes)
             .finish()
     }
+}
+
+/// A client grant's pending sign-in (ADR-0109 D8 steps 3 and 6).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCode {
+    /// Hex SHA-256 of the one-time code. The code itself is never stored.
+    pub hash: String,
+    /// The PKCE S256 challenge the redeem's `code_verifier` must hash to.
+    pub challenge: String,
+    /// Unix seconds: the code is dead from this instant (created + 120 s).
+    pub expires_at: u64,
+}
+
+/// How many superseded secret hashes one client grant remembers. A secret older
+/// than the window is an ordinary mismatch (`401`) rather than a revocation: the
+/// record stays bounded however long the grant lives and however often it
+/// refreshes. A stolen secret more than this many exchanges old is also long
+/// dead by every other measure (256 refreshes at the 15-minute token ceiling is
+/// 64 hours).
+pub const SUPERSEDED_SECRETS_MAX: usize = 256;
+
+/// The secret swap of a client actor's exchange (D8): the hash it presented
+/// (which must still be the stored one) and the hash of its replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretRotation {
+    pub expected_hash: String,
+    pub new_hash: String,
 }
 
 /// The ids to prune when `subject` writes a new grant: that subject's expired
@@ -1258,6 +1337,42 @@ impl GrantRecord {
     /// definition; [`crate::grants::is_bound_actor`] and every D7 refusal use it.
     pub fn binds_its_actor(&self, now: u64) -> bool {
         self.is_live(now) && self.exchanged_at.is_some()
+    }
+
+    /// The field-scoped exchange write ([`Store::record_exchange`]'s one
+    /// definition, shared by every backend). `false` and no change when the
+    /// grant is not live at `now` or a rotation's `expected_hash` is not the
+    /// stored one.
+    pub fn apply_exchange(&mut self, now: u64, rotation: Option<&SecretRotation>) -> bool {
+        if !self.is_live(now) {
+            return false;
+        }
+        if let Some(r) = rotation {
+            if self.secret_hash.as_deref() != Some(r.expected_hash.as_str()) {
+                return false;
+            }
+            self.superseded_secrets.push(r.expected_hash.clone());
+            let over = self.superseded_secrets.len().saturating_sub(SUPERSEDED_SECRETS_MAX);
+            self.superseded_secrets.drain(..over);
+            self.secret_hash = Some(r.new_hash.clone());
+        }
+        self.last_used_at = Some(now);
+        if self.exchanged_at.is_none() {
+            self.exchanged_at = Some(now);
+        }
+        true
+    }
+
+    /// The first-secret write ([`Store::set_initial_secret`]'s one definition).
+    pub fn apply_initial_secret(&mut self, now: u64, secret_hash: &str) -> bool {
+        if !self.is_live(now)
+            || !matches!(self.actor, GrantActor::Client { .. })
+            || self.secret_hash.is_some()
+        {
+            return false;
+        }
+        self.secret_hash = Some(secret_hash.to_string());
+        true
     }
 }
 
@@ -1358,17 +1473,38 @@ impl Store for MemStore {
         map.insert(rec.id.clone(), rec.clone());
         Ok(Some(dead.len()))
     }
-    fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool> {
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        rotation: Option<&SecretRotation>,
+    ) -> io::Result<Option<GrantRecord>> {
         let mut map = self.grants.lock_safe();
-        match map.get_mut(&rec.id) {
-            Some(slot) => {
-                let kept = slot.exchanged_at.or(rec.exchanged_at);
-                *slot = rec.clone();
-                slot.exchanged_at = kept;
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        Ok(map
+            .get_mut(id)
+            .and_then(|g| g.apply_exchange(now, rotation).then(|| g.clone())))
+    }
+    fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> {
+        let mut map = self.grants.lock_safe();
+        Ok(map
+            .values_mut()
+            .find(|g| g.pending_code.as_ref().is_some_and(|c| c.hash == code_hash))
+            .map(|g| {
+                let before = g.clone();
+                g.pending_code = None;
+                before
+            }))
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool> {
+        let mut map = self.grants.lock_safe();
+        Ok(map.get_mut(id).is_some_and(|g| g.apply_initial_secret(now, secret_hash)))
+    }
+    fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
+        Ok(self.grants.lock_safe().get(id).cloned())
+    }
+    fn delete_all_grants(&self) -> io::Result<()> {
+        self.grants.lock_safe().clear();
+        Ok(())
     }
     fn patch_grant_fields(
         &self,
@@ -1970,20 +2106,77 @@ impl Store for FsStore {
         *map = next;
         Ok(Some(dead.len()))
     }
-    fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool> {
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        rotation: Option<&SecretRotation>,
+    ) -> io::Result<Option<GrantRecord>> {
         // The check and the write happen under the same lock `delete_grant` takes.
         let mut map = self.grants.lock_safe();
-        if !map.contains_key(&rec.id) {
+        if !map.contains_key(id) {
+            return Ok(None);
+        }
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let mut next = map.clone();
+        let Some(g) = next.get_mut(id) else {
+            return Ok(None);
+        };
+        if !g.apply_exchange(now, rotation) {
+            return Ok(None);
+        }
+        let out = g.clone();
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(Some(out))
+    }
+    fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> {
+        let mut map = self.grants.lock_safe();
+        let Some(id) = map
+            .values()
+            .find(|g| g.pending_code.as_ref().is_some_and(|c| c.hash == code_hash))
+            .map(|g| g.id.clone())
+        else {
+            return Ok(None);
+        };
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let mut next = map.clone();
+        let Some(g) = next.get_mut(&id) else {
+            return Ok(None);
+        };
+        let before = g.clone();
+        g.pending_code = None;
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(Some(before))
+    }
+    fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool> {
+        let mut map = self.grants.lock_safe();
+        if !map.contains_key(id) {
             return Ok(false);
         }
         read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
         let mut next = map.clone();
-        let mut kept = rec.clone();
-        kept.exchanged_at = map.get(&rec.id).and_then(|g| g.exchanged_at).or(rec.exchanged_at);
-        next.insert(rec.id.clone(), kept);
+        let Some(g) = next.get_mut(id) else {
+            return Ok(false);
+        };
+        if !g.apply_initial_secret(now, secret_hash) {
+            return Ok(false);
+        }
         self.write_grants(&next)?;
         *map = next;
         Ok(true)
+    }
+    fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
+        Ok(self.grants.lock_safe().get(id).cloned())
+    }
+    fn delete_all_grants(&self) -> io::Result<()> {
+        let mut map = self.grants.lock_safe();
+        read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants")?;
+        let next = HashMap::new();
+        self.write_grants(&next)?;
+        *map = next;
+        Ok(())
     }
     fn patch_grant_fields(
         &self,
@@ -2531,6 +2724,8 @@ mod tests {
             last_used_at: None,
             secret_hash: None,
             exchanged_at: None,
+            pending_code: None,
+            superseded_secrets: Vec::new(),
             prefixes: None,
         }
     }

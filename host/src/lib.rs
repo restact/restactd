@@ -1084,6 +1084,22 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         event_transport,
         listeners,
     } = open_backends(pg_url.as_deref(), data_dir.as_deref());
+    // ADR-0109 D12: `RESTACT_DELEGATION` fails closed. A bad value refuses boot;
+    // `off` revokes every stored grant (in the shared store on a multi-node
+    // backend) BEFORE the first request, and a revocation that cannot be
+    // committed refuses boot. Parent-only, like the other boot interlocks: a
+    // `RESTACT_WORKER` re-exec returns before `serve`.
+    match grants::boot_delegation_switch_from_env(store.as_ref()) {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "delegation: switched off by RESTACT_DELEGATION; every stored grant was revoked, and switching it back on revives none"
+        ),
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    }
     // The coordinator + quota ledger are shared (ADR-0050): the executor uses them for
     // write locks / metering, and the schedule loop (via AppState) claims through the
     // same coordinator — all over one backend. `shared` (idempotency + async ops) is
@@ -1531,8 +1547,13 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // every `RESTACT_BIND` it sets is an IP literal.
     let bound_addr = listener.local_addr()?;
     println!("REST/ACT host (spike) on http://{bound_addr}");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    // Connect info: the delegation token endpoints rate-limit per source address
+    // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
         .await?;
     println!("shutdown complete");
     Ok(())

@@ -261,6 +261,8 @@ own principal does not admit a delegated request.
 - Liveness is checked once, when the request is authenticated, and a request already in flight
   completes.
 - A server MAY cache grant state, for at most the advertised `revocationLatencySeconds` (D12).
+  A cached copy that shows no exchange is never trusted: it is re-read before a refusal for that
+  reason and before the actor rule applies (amendment of 2026-10-07).
 - On a multi-node backend ([ADR-0050](0050-postgres-active-active-backend.md)), grants live in
   the shared store.
 
@@ -417,7 +419,8 @@ for:
 - sub-token minting (`POST /v1/tokens/sub`).
 
 Draft §Path-scoped sub-tokens' rule 2 gains the converse: a sub-token is refused `403` on the
-grants API and the exchange.
+grants API, and as the exchange's `actor_token`. A sub-token or delegated token in the exchange's
+`Authorization` header is the D3 step 1 `400`, which comes first (amendment of 2026-10-07).
 
 **The actor of a live grant it has exchanged may not mint, with any credential.** A principal that is the actor of
 any live grant it has exchanged is refused `403` `delegation-bound` when it creates or renews a grant (`POST` or
@@ -1231,7 +1234,7 @@ advertised `revocationLatencySeconds` first.
 | `AUTHZ/DELEG-NO-REDELEGATION` | a delegated token as `actor_token`, on the grants API, on `POST /v1/tokens/sub` or on redeem gets `403` `delegation-bound` | same |
 | `AUTHZ/DELEG-ACTOR-NO-MINT` | bob has exchanged alice's grant; while it is live, bob's **own** bearer gets `403` `delegation-bound` on `POST /v1/tokens/grants`, on `PATCH` of a grant bob made earlier, and on `POST /v1/tokens/sub`; its `GET` and `DELETE` of its own grants succeed; the stranger mints normally | same, plus `path-scoped-tokens` for the sub-token leg |
 | `AUTHZ/DELEG-ACTOR-NAMED-NOT-BOUND` | while alice's grant naming bob is live and unexchanged, bob's own bearer creates a grant (`201`), renews it (`200`) and mints a sub-token (`200`); after bob exchanges alice's grant all three get `403` `delegation-bound`; after alice revokes, all three succeed again | same, plus `path-scoped-tokens` for the sub-token leg |
-| `AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN` | a sub-token on the grants API or the exchange gets `403` | same, plus `path-scoped-tokens` |
+| `AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN` | a sub-token on the grants API, or as the exchange's `actor_token`, gets `403` | same, plus `path-scoped-tokens` |
 | `AUTHZ/DELEG-REVOKE` / `-EXPIRE` | an unexpired token is `401` on its next request after `DELETE`, or after grant expiry | `delegated-tokens` |
 | `AUTHZ/DELEG-CEILING` | an object only bob may read is `403` through alice's grant to bob (the actor adds nothing); alice's own object is `200`; through a grant whose subject is the groups principal, an object gated on its group is `200`; through alice's grant to the groups principal, the same object is `403` (the actor's groups never join the snapshot) | same |
 | `AUTHZ/DELEG-READONLY` | `PUT`, `DELETE`, a `$policy` write, a verb deploy, a rollback, an action `POST`, and a schedule or subscription creation each get `403` `delegation-bound`; a function `GET` is `200`; after `PATCH read_only:false`, the same token's next `PUT` succeeds | `delegated-tokens` (each leg also gated on its own feature) |
@@ -1396,3 +1399,24 @@ exchange, the exchange is its consent: no one else can bind a principal.
 - *Exchanging is accepting.* An actor that exchanges a grant id it did not expect is bound until
   that grant ends, and its subject can renew it without limit. D3's `subject` check comes after the
   exchange, so an actor exchanges only grant ids that the user it serves gave it.
+
+## Amendment (2026-10-07) — the exchange's write, and the order of its first refusals
+
+Two rulings from implementing U1's token endpoints (stackumi program rulings 32 and 33, and the
+review's X1). Neither changes a behaviour the ADR approved; each states one the text left open.
+
+- **The exchange writes fields, never the record (X1).** A successful exchange sets `exchanged_at`
+  (if unset), `last_used_at` and, for a client actor, swaps `secret_hash` and remembers the old
+  one as superseded. It writes only those, in one conditional write, and keeps every other field
+  from the stored row. A `PATCH` that narrows `read_only` or `expires_at` between the exchange's
+  read and its write therefore survives, and the token's `exp` comes from the grant as written.
+  A write that finds the grant revoked, or the presented secret already replaced, issues no token;
+  the exchange then re-reads the grant and answers as a fresh request would, so a secret replaced
+  by a concurrent exchange is a reuse and revokes the grant (D8).
+- **Step 1 is first (ruling 33).** An `Authorization` header of any kind, a sub-token or a delegated
+  token included, is the D3 step 1 `400` `invalid_request`. A sub-token or delegated token as the
+  `actor_token` is the D3 step 3 `403` `delegation-bound`. A sub-token as the bearer of a grants API
+  call is `403`. The conformance case `AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN` reads accordingly.
+- **Codes and secrets in the store.** A client grant's one-time code is stored as a hash with its
+  PKCE challenge and deadline, and the first redeem attempt clears it. Superseded secrets are kept
+  as hashes, the most recent 256. An older one is an ordinary `401`, not a revocation.

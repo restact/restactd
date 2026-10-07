@@ -278,6 +278,14 @@ pub fn authenticate(
     })
 }
 
+/// Is `token` a DELEGATED token (ADR-0109 D4) whose signature and expiry verify
+/// under `secret`? Only a token that verifies is classified, so an unverified
+/// claim of delegation is never read (D3 step 3).
+pub(crate) fn is_verified_delegated(token: &str, secret: &[u8], now: u64) -> bool {
+    verify_hs256(token.trim(), secret, now)
+        .is_ok_and(|(c, _)| c.aud.as_ref().is_some_and(|a| a.contains(DELEGATED_AUD)))
+}
+
 /// Build a CONFINED [`Principal`] from a validated sub-token's claims (ADR-0092
 /// D3). `prefix` MUST be present — a sub-token minted by this host always sets
 /// it ([`crate::sub_tokens::mint_sub_token`]); a malformed/foreign token

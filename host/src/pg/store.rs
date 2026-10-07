@@ -608,35 +608,147 @@ impl Store for PgStore {
         })
     }
 
-    fn update_grant_if_present(&self, rec: &GrantRecord) -> io::Result<bool> {
+    fn record_exchange(
+        &self,
+        id: &str,
+        now: u64,
+        rotation: Option<&crate::store::SecretRotation>,
+    ) -> io::Result<Option<GrantRecord>> {
         let pool = self.backend.pool();
-        let id = rec.id.clone();
-        let exchanged_at = rec.exchanged_at.map(|v| v as i64);
-        let record = serde_json::to_value(rec).map_err(to_io)?;
+        let (id, rotation) = (id.to_string(), rotation.cloned());
         self.backend.block(async move {
-            // One statement: a row a concurrent DELETE removed affects zero rows,
-            // so a lost race can never recreate the grant.
-            // The `exchanged_at` COLUMN is the source of truth: set once (the first
-            // non-NULL value wins) and never cleared, so an update that read the
-            // grant before the exchange cannot undo it. The stored record is
-            // overlaid with the column.
-            let n = sqlx::query(
-                "UPDATE grants SET \
-                   exchanged_at = COALESCE(exchanged_at, $3::bigint), \
-                   record = CASE WHEN COALESCE(exchanged_at, $3::bigint) IS NULL \
-                                 THEN $2::jsonb - 'exchanged_at' \
-                                 ELSE $2::jsonb || jsonb_build_object( \
-                                        'exchanged_at', COALESCE(exchanged_at, $3::bigint)) END \
-                 WHERE id = $1",
+            // The row lock serializes this read-modify-write with every other
+            // writer of the row (a PATCH, a revocation, another exchange): every
+            // field the exchange does not own is taken from the LOCKED row, never
+            // from the caller's earlier read (X1). The `exchanged_at` COLUMN is the
+            // source of truth and is set once.
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            let row: Option<(serde_json::Value, Option<i64>)> = sqlx::query_as(
+                "SELECT record, exchanged_at FROM grants WHERE id = $1 FOR UPDATE",
             )
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            let Some((value, exchanged_at)) = row else {
+                return Ok(None);
+            };
+            let mut g: GrantRecord =
+                serde_json::from_value(value).map_err(|e| map_stored_row_err(e, "grant"))?;
+            g.exchanged_at = exchanged_at.map(|v| v as u64);
+            if !g.apply_exchange(now, rotation.as_ref()) {
+                return Ok(None);
+            }
+            let record = serde_json::to_value(&g).map_err(to_io)?;
+            let column = g.exchanged_at.map(|v| v as i64);
+            sqlx::query("UPDATE grants SET record = $2, exchanged_at = $3 WHERE id = $1")
                 .bind(&id)
                 .bind(&record)
-                .bind(exchanged_at)
+                .bind(column)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
+            Ok(Some(g))
+        })
+    }
+
+    fn consume_client_code(&self, code_hash: &str) -> io::Result<Option<GrantRecord>> {
+        let pool = self.backend.pool();
+        let code_hash = code_hash.to_string();
+        self.backend.block(async move {
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            // `FOR UPDATE` makes two concurrent redeems of one code serialize: the
+            // second finds the code already cleared.
+            let row: Option<(String, serde_json::Value, Option<i64>)> = sqlx::query_as(
+                "SELECT id, record, exchanged_at FROM grants \
+                 WHERE record->'pending_code'->>'hash' = $1 FOR UPDATE",
+            )
+            .bind(&code_hash)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            let Some((id, value, exchanged_at)) = row else {
+                return Ok(None);
+            };
+            let before: GrantRecord =
+                serde_json::from_value(value).map_err(|e| map_stored_row_err(e, "grant"))?;
+            let mut after = before.clone();
+            after.exchanged_at = exchanged_at.map(|v| v as u64);
+            after.pending_code = None;
+            let record = serde_json::to_value(&after).map_err(to_io)?;
+            sqlx::query("UPDATE grants SET record = $2 WHERE id = $1")
+                .bind(&id)
+                .bind(&record)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
+            Ok(Some(before))
+        })
+    }
+
+    fn set_initial_secret(&self, id: &str, now: u64, secret_hash: &str) -> io::Result<bool> {
+        let pool = self.backend.pool();
+        let (id, secret_hash) = (id.to_string(), secret_hash.to_string());
+        self.backend.block(async move {
+            let mut tx = pool.begin().await.map_err(to_io)?;
+            let row: Option<(serde_json::Value, Option<i64>)> = sqlx::query_as(
+                "SELECT record, exchanged_at FROM grants WHERE id = $1 FOR UPDATE",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(to_io)?;
+            let Some((value, exchanged_at)) = row else {
+                return Ok(false);
+            };
+            let mut g: GrantRecord =
+                serde_json::from_value(value).map_err(|e| map_stored_row_err(e, "grant"))?;
+            g.exchanged_at = exchanged_at.map(|v| v as u64);
+            if !g.apply_initial_secret(now, &secret_hash) {
+                return Ok(false);
+            }
+            let record = serde_json::to_value(&g).map_err(to_io)?;
+            sqlx::query("UPDATE grants SET record = $2 WHERE id = $1")
+                .bind(&id)
+                .bind(&record)
+                .execute(&mut *tx)
+                .await
+                .map_err(to_io)?;
+            tx.commit().await.map_err(to_io)?;
+            Ok(true)
+        })
+    }
+
+    fn grant(&self, id: &str) -> io::Result<Option<GrantRecord>> {
+        let pool = self.backend.pool();
+        let id = id.to_string();
+        self.backend.block(async move {
+            let row: Option<(serde_json::Value, Option<i64>)> =
+                sqlx::query_as("SELECT record, exchanged_at FROM grants WHERE id = $1")
+                    .bind(&id)
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(to_io)?;
+            row.map(|(v, ex)| {
+                let mut g: GrantRecord =
+                    serde_json::from_value(v).map_err(|e| map_stored_row_err(e, "grant"))?;
+                g.exchanged_at = ex.map(|v| v as u64);
+                Ok(g)
+            })
+            .transpose()
+        })
+    }
+
+    fn delete_all_grants(&self) -> io::Result<()> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            sqlx::query("DELETE FROM grants")
                 .execute(&pool)
                 .await
-                .map_err(to_io)?
-                .rows_affected();
-            Ok(n > 0)
+                .map_err(to_io)?;
+            Ok(())
         })
     }
 
@@ -1081,7 +1193,7 @@ mod tests {
                 }
                 "get_attrs" | "query" => ("map_stored_row_err", &[], &["\"object\""]),
                 "registrations" => ("map_stored_row_err", &[], &["\"registration\""]),
-                "grants" | "grants_of_subject" | "grants_for_actor" | "exchanged_grants_for_actor" | "patch_grant_fields" => {
+                "grants" | "grant" | "grants_of_subject" | "grants_for_actor" | "exchanged_grants_for_actor" | "patch_grant_fields" | "record_exchange" | "consume_client_code" | "set_initial_secret" => {
                     ("map_stored_row_err", &["\"object\"", "\"registration\""], &["\"grant\""])
                 }
                 other => panic!(

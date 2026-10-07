@@ -11010,7 +11010,7 @@ async fn object_binding_autocreate_materializes_object() {
 /// still deploys (201), and a sibling path (`tokens/grantsx`) still auto-creates.
 #[tokio::test]
 async fn n4_autocreate_never_materializes_reserved_delegation_objects() {
-    let demo = require!(read_artifact(DEMO), "demo.wasm");
+    let demo = require_demo_adr0108!();
     let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
     deploy_demo(&st, "verb=tokens/grants:do&kind=action", &demo).await;
     deploy_demo(&st, "verb=tokens/grants/a:do&kind=action", &demo).await;

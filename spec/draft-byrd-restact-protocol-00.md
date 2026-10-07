@@ -1327,8 +1327,8 @@ ever turn an `allow` into a `deny`, never the reverse:
    independent of what the underlying `$policy` or verb policy would otherwise permit. Minting a
    FURTHER sub-token from a sub-token MUST likewise be refused `403` (a non-read action against
    `POST /v1/tokens/sub` itself), foreclosing scope-laundering and unbounded delegation depth. A sub-token MUST likewise be refused
-   `403` `delegation-bound` on the grants API and the exchange ({{delegated-tokens}}), and a principal
-   that is the actor of a live grant it has exchanged MUST NOT mint one.
+   `403` `delegation-bound` on the grants API, and as the exchange's `actor_token`
+   ({{delegated-tokens}}), and a principal that is the actor of a live grant it has exchanged MUST NOT mint one.
 3. A read within `prefix` is authorized exactly as the minting principal's own read would be
    (subject to the narrowing in "Recognizing a sub-token" above) — no NEW grant is created.
 
@@ -1496,7 +1496,8 @@ fresh exchange.
   own principal does not admit a delegated request.
 * Liveness is checked once, when the request is authenticated; a request already in flight
   completes. A server MAY cache grant state for at most the advertised
-  `revocationLatencySeconds`.
+  `revocationLatencySeconds`. A cached copy that shows no exchange is never trusted: the server
+  re-reads the grant before it refuses for that reason, and before it applies the actor rule.
 
 **The bounds: additional denials only.** Like a sub-token's, the bounds can turn an allow into a
 deny, never the reverse. A request the delegated principal could not make is refused exactly as the

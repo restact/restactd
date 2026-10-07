@@ -20,18 +20,21 @@
 
 use std::sync::{Arc, LazyLock};
 
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{ConnectInfo, Path, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::app_state::AppState;
 use crate::auth::Principal;
 use crate::http_util::{json_response, options_response, problem};
-use crate::store::{now_unix, GrantActor, GrantRecord, GrantSnapshot};
+use crate::store::{
+    now_unix, GrantActor, GrantRecord, GrantSnapshot, PendingCode, SecretRotation,
+};
 
 /// `grantTtl.defaultSeconds` (D12 reference value): one hour.
 pub(crate) const GRANT_TTL_DEFAULT_SECS: u64 = 3600;
@@ -80,10 +83,10 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
                 .delete(delete_grant)
                 .options(options_item),
         )
-        // T2 stub: the exchange (D3) and the client-actor redeem (D8). `404`
-        // until the implementer replaces these handlers.
-        .route("/v1/tokens/exchange", any(crate::site::not_found))
-        .route("/v1/tokens/grants/redeem", any(crate::site::not_found))
+        // The exchange (D3) and the client-actor redeem (D8). The static
+        // `redeem` segment wins over `{id}`.
+        .route("/v1/tokens/exchange", post(exchange).options(options_post))
+        .route("/v1/tokens/grants/redeem", post(redeem).options(options_post))
         // The framework's own 405 / 413 / path-rejection responses are `no-store`
         // too (D2: every response).
         .layer(axum::middleware::map_response(|r: Response| async move {
@@ -126,16 +129,13 @@ pub(crate) fn dark_routes() -> axum::Router<Arc<AppState>> {
 }
 
 /// How long a client actor's one-time `code` lives (D8 step 3).
-#[allow(dead_code)] // T2 stub: the redeem handler is its production caller
 pub(crate) const CLIENT_CODE_TTL_SECS: u64 = 120;
 
-/// T2 stub. The redeem's code-expiry check, and ONLY that check, reads "now"
-/// through this function, so a test can move the code clock without sleeping
-/// 120 s. The implementer keeps `now_unix()` + the test skew here.
+/// The redeem's code-expiry check, and ONLY that check, reads "now" through this
+/// function, so a test can move the code clock without sleeping 120 s.
 #[cfg(test)]
 pub(crate) static CODE_CLOCK_SKEW_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-#[allow(dead_code)] // T2 stub: the redeem handler is its caller
 pub(crate) fn code_clock_now() -> u64 {
     let skew = {
         #[cfg(test)]
@@ -150,22 +150,48 @@ pub(crate) fn code_clock_now() -> u64 {
     now_unix() + skew
 }
 
-/// T2 stub: parse `RESTACT_DELEGATION` (D12). `Ok(true)` enabled, `Ok(false)`
-/// off, `Err(message naming the variable)` for anything else.
-#[allow(dead_code)] // T2 stub
-pub(crate) fn parse_delegation_switch(_raw: Option<&str>) -> Result<bool, String> {
-    Ok(true)
+/// Parse `RESTACT_DELEGATION` (D12): an exact recognised set. Unset or `on`
+/// (trimmed, any case) is `Ok(true)`; `off` is `Ok(false)`; anything else,
+/// the empty string, `0`, `false` and `no` included, is `Err` naming the variable.
+pub(crate) fn parse_delegation_switch(raw: Option<&str>) -> Result<bool, String> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(other) => Err(format!(
+            "RESTACT_DELEGATION={other:?} is not recognised: set it to `on` or `off`, or leave it unset"
+        )),
+    }
 }
 
-/// T2 stub: the boot-time step (D12): parse the switch, and when it is off
-/// revoke EVERY stored grant before returning. `Err` refuses boot (a bad value,
-/// or a revocation the store could not commit).
-#[allow(dead_code)] // T2 stub
+/// The boot-time step (D12): parse the switch, and when it is off revoke EVERY
+/// stored grant before returning. `Err` refuses boot (a bad value, or a
+/// revocation the store could not commit). An on boot never touches the store,
+/// so booting on again revives nothing an off boot revoked.
 pub(crate) fn boot_delegation_switch(
-    _store: &dyn crate::store::Store,
-    _raw: Option<&str>,
+    store: &dyn crate::store::Store,
+    raw: Option<&str>,
 ) -> Result<bool, String> {
-    Ok(true)
+    let enabled = parse_delegation_switch(raw)?;
+    if !enabled {
+        store.delete_all_grants().map_err(|e| {
+            format!("RESTACT_DELEGATION=off: could not revoke the stored grants: {e}")
+        })?;
+    }
+    Ok(enabled)
+}
+
+/// [`boot_delegation_switch`] over the process environment. A value that is not
+/// valid Unicode refuses boot like any other unrecognised one.
+pub(crate) fn boot_delegation_switch_from_env(
+    store: &dyn crate::store::Store,
+) -> Result<bool, String> {
+    match std::env::var("RESTACT_DELEGATION") {
+        Ok(v) => boot_delegation_switch(store, Some(&v)),
+        Err(std::env::VarError::NotPresent) => boot_delegation_switch(store, None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("RESTACT_DELEGATION is not valid Unicode: set it to `on` or `off`".into())
+        }
+    }
 }
 
 /// A router with the grants routes LIVE over `state.store`, for the host tests.
@@ -390,9 +416,31 @@ fn parse_common(m: &Map<String, Value>) -> Result<Common, Response> {
 /// identifier, not a credential. A failing CSPRNG is an error, never a
 /// predictable id (so no zero-filled fallback, unlike an op-id suffix).
 fn new_grant_id() -> std::io::Result<String> {
-    let mut b = [0u8; 24];
+    random_b64::<24>()
+}
+
+/// `N` random bytes from the CSPRNG, URL-safe base64 without padding.
+fn random_b64<const N: usize>() -> std::io::Result<String> {
+    let mut b = [0u8; N];
     getrandom::fill(&mut b).map_err(|e| std::io::Error::other(format!("csprng: {e}")))?;
     Ok(URL_SAFE_NO_PAD.encode(b))
+}
+
+/// Hex SHA-256: how a one-time code and a grant secret are stored.
+fn sha256_hex(s: &str) -> String {
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut acc, b| {
+            use std::fmt::Write;
+            let _ = write!(acc, "{b:02x}");
+            acc
+        })
+}
+
+/// Compare two equal-purpose digests without an early exit.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn rate_limited(subject: &str) -> Option<Response> {
@@ -430,19 +478,25 @@ async fn create_grant(
         Ok(c) => c,
         Err(r) => return r,
     };
-    // D8's client actor is a different token (`delegated-client-actors`),
-    // unadvertised here: refuse it rather than ignore it.
-    if m.contains_key("client") {
-        return bad("client actors are not supported by this server");
-    }
-    let actor = match m.get("actor") {
-        Some(Value::String(a)) if !a.is_empty() && a.chars().count() <= ACTOR_MAX_CHARS => {
-            a.clone()
+    // D8: a client actor ("client": {...}) or a principal actor ("actor": ...),
+    // never both.
+    let client = match (m.get("client"), m.contains_key("actor")) {
+        (Some(_), true) => return bad("'actor' and 'client' are mutually exclusive"),
+        (Some(c), false) => match parse_client(c) {
+            Ok(c) => Some(c),
+            Err(r) => return r,
+        },
+        (None, _) => None,
+    };
+    let actor = match (&client, m.get("actor")) {
+        (Some(_), _) => None,
+        (None, Some(Value::String(a))) if !a.is_empty() && a.chars().count() <= ACTOR_MAX_CHARS => {
+            Some(a.clone())
         }
         _ => return bad("'actor' (a non-empty subject string) is required"),
     };
     // D1: an actor equal to the subject is refused.
-    if actor == subject {
+    if actor.as_deref() == Some(subject.as_str()) {
         return bad("the actor of a grant may not be its subject");
     }
     if let Some(r) = rate_limited(&subject) {
@@ -453,10 +507,32 @@ async fn create_grant(
         Ok(id) => id,
         Err(e) => return host_error("id", e),
     };
+    // A client actor gets a host-assigned random id and a one-time code (D8
+    // step 3); only the code's hash is stored.
+    let (grant_actor, pending, code) = match (actor, client) {
+        (Some(sub), _) => (GrantActor::Principal { sub }, None, None),
+        (None, Some(c)) => {
+            let (cid, code) = match (random_b64::<16>(), random_b64::<32>()) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => return host_error("random", e),
+            };
+            let pending = PendingCode {
+                hash: sha256_hex(&code),
+                challenge: c.challenge,
+                expires_at: now.saturating_add(CLIENT_CODE_TTL_SECS),
+            };
+            (
+                GrantActor::Client { id: format!("client:{cid}"), label: c.label },
+                Some(pending),
+                Some(code),
+            )
+        }
+        (None, None) => return bad("'actor' (a non-empty subject string) is required"),
+    };
     let rec = GrantRecord {
         id,
         subject: subject.clone(),
-        actor: GrantActor::Principal { sub: actor },
+        actor: grant_actor,
         read_only: common.read_only.unwrap_or(true),
         snapshot: snapshot_of(&principal),
         created_at: now,
@@ -465,6 +541,8 @@ async fn create_grant(
         last_used_at: None,
         secret_hash: None,
         exchanged_at: None,
+        pending_code: pending,
+        superseded_secrets: Vec::new(),
         prefixes: None,
     };
     let st = state.clone();
@@ -480,7 +558,12 @@ async fn create_grant(
     match made {
         Ok(true) => {
             crate::access_log("POST", "/v1/tokens/grants", &subject, StatusCode::CREATED);
-            ok_json(StatusCode::CREATED, wire(&rec))
+            let mut body = wire(&rec);
+            if let (Some(code), Some(o)) = (code, body.as_object_mut()) {
+                // Shown once, here; the list and the read never carry it.
+                o.insert("code".into(), json!(code));
+            }
+            ok_json(StatusCode::CREATED, body)
         }
         Ok(false) => ns(problem(
             StatusCode::TOO_MANY_REQUESTS,
@@ -692,6 +775,509 @@ async fn delete_grant(
         Ok(false) => not_found(),
         Err(r) => r,
     }
+}
+
+// ---- client actors: creation (D8 steps 2-3) --------------------------------------
+
+/// The validated `client` member of a grant creation.
+struct ClientSpec {
+    label: String,
+    /// The PKCE S256 challenge, exactly as the program sent it.
+    challenge: String,
+}
+
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+fn parse_client(v: &Value) -> Result<ClientSpec, Response> {
+    let Value::Object(c) = v else {
+        return Err(bad("'client' must be an object"));
+    };
+    let label = match c.get("label") {
+        Some(Value::String(l)) if !l.is_empty() && l.chars().count() <= LABEL_MAX_CHARS => {
+            l.clone()
+        }
+        _ => {
+            return Err(bad(format!(
+                "'client.label' is required, at most {LABEL_MAX_CHARS} characters"
+            )))
+        }
+    };
+    if c.get("code_challenge_method").and_then(Value::as_str) != Some("S256") {
+        return Err(bad("'client' needs a PKCE method of \"S256\""));
+    }
+    // An S256 challenge is the unpadded base64url of a 32-byte digest: 43 chars.
+    let challenge = match c.get("code_challenge") {
+        Some(Value::String(ch))
+            if ch.len() == 43 && URL_SAFE_NO_PAD.decode(ch).is_ok_and(|b| b.len() == 32) =>
+        {
+            ch.clone()
+        }
+        _ => {
+            return Err(bad("'client' needs the unpadded base64url SHA-256 of the PKCE verifier"))
+        }
+    };
+    Ok(ClientSpec { label, challenge })
+}
+
+// ---- the token endpoints (D3, D8): shared plumbing ---------------------------------
+
+const TOKEN_ROUTE: &str = "tokens/exchange";
+/// `tokenTtl.maxSeconds` (D12 reference value): a delegated token lives at most
+/// this long, and never past its grant.
+pub(crate) const TOKEN_TTL_MAX_SECS: u64 = 900;
+const GRANT_TYPE_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const SUBJECT_TOKEN_TYPE_GRANT: &str = "urn:restact:params:oauth:token-type:grant";
+const ACTOR_TYPE_ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
+const ACTOR_TYPE_SECRET: &str = "urn:restact:params:oauth:token-type:grant-secret";
+/// A request body larger than this is not an exchange or a redeem.
+const TOKEN_BODY_MAX: usize = 16 * 1024;
+
+/// Failure budgets (D3 "Rate limits"): per source and per verified actor, per
+/// [`FAIL_WINDOW`]. Only FAILED proofs count, so a legitimate actor refreshing
+/// every few minutes never spends them, and the grant is never a key: a party
+/// that learns a grant id cannot exhaust its actor's refreshes.
+const FAILS_PER_SOURCE: u32 = 60;
+const FAILS_PER_ACTOR: u32 = 20;
+const FAIL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+/// Past this many tracked keys, expired windows are swept; still full, a NEW key
+/// is simply not tracked, so memory stays bounded under a flood of distinct keys.
+const FAIL_MAP_MAX: usize = 10_000;
+
+/// A fixed-window counter of failures, `limited` before the work and `record`
+/// after a failure.
+struct FailLimiter {
+    limit: u32,
+    map: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>,
+}
+
+impl FailLimiter {
+    fn new(limit: u32) -> Self {
+        Self { limit, map: std::sync::Mutex::new(std::collections::HashMap::new()) }
+    }
+    /// Has `key` used up its failures in the current window? Fails CLOSED on a
+    /// poisoned lock.
+    fn limited(&self, key: &str) -> bool {
+        let Ok(map) = self.map.lock() else {
+            return true;
+        };
+        map.get(key)
+            .is_some_and(|(start, n)| start.elapsed() < FAIL_WINDOW && *n >= self.limit)
+    }
+    fn record(&self, key: &str) {
+        let Ok(mut map) = self.map.lock() else {
+            return;
+        };
+        if !map.contains_key(key) && map.len() >= FAIL_MAP_MAX {
+            map.retain(|_, (start, _)| start.elapsed() < FAIL_WINDOW);
+            if map.len() >= FAIL_MAP_MAX {
+                return;
+            }
+        }
+        let slot = map.entry(key.to_string()).or_insert((std::time::Instant::now(), 0));
+        if slot.0.elapsed() >= FAIL_WINDOW {
+            *slot = (std::time::Instant::now(), 0);
+        }
+        slot.1 = slot.1.saturating_add(1);
+    }
+}
+
+static EXCHANGE_SOURCE_FAILS: LazyLock<FailLimiter> =
+    LazyLock::new(|| FailLimiter::new(FAILS_PER_SOURCE));
+static EXCHANGE_ACTOR_FAILS: LazyLock<FailLimiter> =
+    LazyLock::new(|| FailLimiter::new(FAILS_PER_ACTOR));
+static REDEEM_SOURCE_FAILS: LazyLock<FailLimiter> =
+    LazyLock::new(|| FailLimiter::new(FAILS_PER_SOURCE));
+
+/// The request's source (D3): the TCP peer's address, from `ConnectInfo`
+/// (`serve()` starts the server with it). `X-Forwarded-For` is never read: it is
+/// the caller's own claim. An IPv6 peer is keyed by its /64. Absent, every
+/// request shares one `unknown` source.
+fn source_of(req: &axum::extract::Request) -> String {
+    match req.extensions().get::<ConnectInfo<std::net::SocketAddr>>() {
+        Some(ConnectInfo(a)) => match a.ip() {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        None => "unknown".into(),
+    }
+}
+
+/// A Problem Details response with the RFC 6749 §5.2 `error` member added (D3).
+fn oauth_problem(status: StatusCode, code: &str, error: &str, detail: &str) -> Response {
+    let mut body = crate::http_util::problem_value(status, code, detail.to_string(), TOKEN_ROUTE);
+    if let Some(o) = body.as_object_mut() {
+        o.insert("error".into(), json!(error));
+    }
+    let mut resp = problem(status, code, detail.to_string(), TOKEN_ROUTE);
+    *resp.body_mut() = axum::body::Body::from(serde_json::to_vec(&body).unwrap_or_default());
+    ns(resp)
+}
+
+fn invalid_request(detail: &str) -> Response {
+    oauth_problem(StatusCode::BAD_REQUEST, "invalid-input", "invalid_request", detail)
+}
+
+/// Steps 3, 4 and 5 (and every redeem failure) answer with exactly this: the
+/// causes are indistinguishable on purpose, so the body is a constant.
+fn invalid_grant() -> Response {
+    oauth_problem(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "invalid_grant",
+        "the grant could not be exchanged with this proof",
+    )
+}
+
+fn quota_exceeded() -> Response {
+    let mut resp = oauth_problem(
+        StatusCode::TOO_MANY_REQUESTS,
+        "quota",
+        "invalid_request",
+        "too many failed attempts; wait for the window to roll over",
+    );
+    resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    resp
+}
+
+/// How a bearer presented where a PRINCIPAL's own bearer is wanted classifies.
+enum Bearer {
+    /// Verified, ordinary, with a subject.
+    Ordinary(String),
+    /// Verified, and a path-scoped sub-token or a delegated token (PX-3, D7).
+    Confined,
+    /// Not verified, expired, anonymous, or without a subject.
+    Invalid,
+}
+
+/// Verify `token` through the ordinary bearer verification FIRST, and only a
+/// token that verifies is classified (D3 step 3): unverified claims are never
+/// read, so a forgery learns nothing beyond `Invalid`.
+///
+/// Not `authenticate` alone: that refuses a delegated token `401` (D12), which
+/// is indistinguishable from a forgery. The delegated test is the verified
+/// signature and expiry, then `aud`.
+async fn classify_bearer(state: &Arc<AppState>, token: &str) -> Bearer {
+    if let Some(secret) = state.jwt_secret.as_deref() {
+        if crate::auth::is_verified_delegated(token, secret, now_unix()) {
+            return Bearer::Confined;
+        }
+    }
+    let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) else {
+        return Bearer::Invalid;
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, value);
+    match crate::authenticate_in_span(state, &headers).await {
+        Ok(p) if p.sub_scope.is_some() => Bearer::Confined,
+        Ok(p) => p.subject.map_or(Bearer::Invalid, Bearer::Ordinary),
+        Err(_) => Bearer::Invalid,
+    }
+}
+
+/// The bearer token of an `Authorization` header, if it is a `Bearer` one.
+fn bearer_of(headers: &HeaderMap) -> Option<&str> {
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, rest) = v.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(rest.trim())
+}
+
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+async fn read_body(req: axum::extract::Request) -> Result<(HeaderMap, axum::body::Bytes), Response> {
+    let (parts, body) = req.into_parts();
+    match axum::body::to_bytes(body, TOKEN_BODY_MAX).await {
+        Ok(b) => Ok((parts.headers, b)),
+        Err(_) => Err(invalid_request("the request body is unreadable or too large")),
+    }
+}
+
+// ---- the exchange (D3) ------------------------------------------------------------------
+
+/// What the actor presented as proof.
+enum Proof {
+    /// A verified ordinary bearer's subject.
+    Bearer(String),
+    /// A grant secret, as the actor presented it.
+    Secret(String),
+}
+
+/// `POST /v1/tokens/exchange` (D3): RFC 8693 token exchange for a delegated
+/// token. The refusal order is the ADR's: (1) any `Authorization` header, (2)
+/// `resource`/`audience`/`scope`/`requested_token_type`, (3) verify, then
+/// classify, the actor's bearer, (4) load the grant, (5) check the proof against
+/// the GRANT's `actor.kind`. Steps 4 and 5 answer identically.
+async fn exchange(State(state): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
+    let source = source_of(&req);
+    // The limiter refuses before the proof is looked at, so a limited source is
+    // refused even a valid exchange.
+    if EXCHANGE_SOURCE_FAILS.limited(&source) {
+        return quota_exceeded();
+    }
+    // Step 1: the actor is proven only by `actor_token`.
+    if req.headers().contains_key(header::AUTHORIZATION) {
+        return invalid_request("an exchange carries no Authorization header; the actor is proven by actor_token");
+    }
+    let form_encoded = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("application/x-www-form-urlencoded"));
+    if !form_encoded {
+        return invalid_request("the exchange body is application/x-www-form-urlencoded");
+    }
+    let (_, body) = match read_body(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let mut form: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (k, v) in url::form_urlencoded::parse(&body) {
+        // RFC 6749 §3.2: a parameter MUST NOT repeat.
+        if form.insert(k.into_owned(), v.into_owned()).is_some() {
+            return invalid_request("a parameter is repeated");
+        }
+    }
+    // Step 2: narrowing lives on the grant, never on the exchange.
+    for banned in ["resource", "audience", "scope"] {
+        if form.contains_key(banned) {
+            return invalid_request(&format!("'{banned}' is not accepted; narrowing lives on the grant"));
+        }
+    }
+    if form.get("requested_token_type").is_some_and(|t| t != ACTOR_TYPE_ACCESS) {
+        return invalid_request("'requested_token_type' must be the access-token type");
+    }
+    let get = |k: &str| form.get(k).map(String::as_str).filter(|v| !v.is_empty());
+    if get("grant_type") != Some(GRANT_TYPE_EXCHANGE) {
+        return invalid_request("'grant_type' must be the token-exchange grant type");
+    }
+    if get("subject_token_type") != Some(SUBJECT_TOKEN_TYPE_GRANT) {
+        return invalid_request("'subject_token_type' must be the grant type");
+    }
+    let (Some(grant_id), Some(actor_token), Some(actor_type)) =
+        (get("subject_token"), get("actor_token"), get("actor_token_type"))
+    else {
+        return invalid_request("'subject_token', 'actor_token' and 'actor_token_type' are required");
+    };
+    let by_secret = match actor_type {
+        ACTOR_TYPE_ACCESS => false,
+        ACTOR_TYPE_SECRET => true,
+        _ => return invalid_request("'actor_token_type' is not a type this server accepts"),
+    };
+    let Some(signing_key) = state.jwt_secret.clone() else {
+        return ns(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "no HS256 issuer configured; delegated tokens cannot be minted".into(),
+            TOKEN_ROUTE,
+        ));
+    };
+
+    // Step 3: verify the bearer, then classify it.
+    let proof = if by_secret {
+        Proof::Secret(actor_token.to_string())
+    } else {
+        match classify_bearer(&state, actor_token).await {
+            Bearer::Ordinary(sub) => Proof::Bearer(sub),
+            Bearer::Confined => {
+                EXCHANGE_SOURCE_FAILS.record(&source);
+                return delegation_bound(
+                    "a delegated token or a path-scoped sub-token may not be the actor of an exchange",
+                );
+            }
+            Bearer::Invalid => {
+                EXCHANGE_SOURCE_FAILS.record(&source);
+                return invalid_grant();
+            }
+        }
+    };
+    let actor_key = match &proof {
+        Proof::Bearer(sub) => Some(sub.clone()),
+        Proof::Secret(_) => None,
+    };
+    if actor_key.as_deref().is_some_and(|a| EXCHANGE_ACTOR_FAILS.limited(a)) {
+        return quota_exceeded();
+    }
+    let fail = || {
+        EXCHANGE_SOURCE_FAILS.record(&source);
+        if let Some(a) = &actor_key {
+            EXCHANGE_ACTOR_FAILS.record(a);
+        }
+        invalid_grant()
+    };
+
+    // Steps 4 and 5, then the field-scoped write. A write that finds the grant
+    // gone (revoked) or its secret already rotated by a concurrent exchange
+    // answers `None`: read again, so that case is classified exactly as a fresh
+    // request would be (a reused secret then revokes), and no token is issued.
+    for _ in 0..2 {
+        let (st, gid) = (state.clone(), grant_id.to_string());
+        let loaded = match blocking(move || st.store.grant(&gid)).await {
+            Ok(g) => g,
+            Err(r) => return r,
+        };
+        let now = now_unix();
+        let Some(grant) = loaded.filter(|g| g.is_live(now)) else {
+            return fail();
+        };
+        let mut new_secret = None;
+        let rotation = match (&grant.actor, &proof) {
+            (GrantActor::Principal { sub }, Proof::Bearer(who)) if sub == who => None,
+            (GrantActor::Client { .. }, Proof::Secret(presented)) => {
+                let presented = sha256_hex(presented);
+                match grant.secret_hash.as_deref() {
+                    Some(current) if ct_eq(current, &presented) => {
+                        let fresh = match random_b64::<32>() {
+                            Ok(s) => s,
+                            Err(e) => return host_error("secret", e),
+                        };
+                        let rot = SecretRotation {
+                            expected_hash: presented,
+                            new_hash: sha256_hex(&fresh),
+                        };
+                        new_secret = Some(fresh);
+                        Some(rot)
+                    }
+                    _ if grant.superseded_secrets.iter().any(|h| ct_eq(h, &presented)) => {
+                        // D8 reuse detection: a superseded secret was presented, so
+                        // a copy of it exists somewhere it should not. Revoke.
+                        let (st, gid) = (state.clone(), grant.id.clone());
+                        if let Err(r) = blocking(move || st.store.delete_grant(&gid)).await {
+                            return r;
+                        }
+                        return fail();
+                    }
+                    _ => return fail(),
+                }
+            }
+            _ => return fail(),
+        };
+        let (st, gid, rot) = (state.clone(), grant.id.clone(), rotation);
+        let written = match blocking(move || st.store.record_exchange(&gid, now, rot.as_ref())).await {
+            Ok(w) => w,
+            Err(r) => return r,
+        };
+        let Some(rec) = written else {
+            continue;
+        };
+        let actor_id = match &rec.actor {
+            GrantActor::Principal { sub } => sub.clone(),
+            GrantActor::Client { id, .. } => id.clone(),
+        };
+        let exp = now.saturating_add(TOKEN_TTL_MAX_SECS).min(rec.expires_at);
+        let claims = json!({
+            "sub": rec.subject,
+            "aud": crate::auth::DELEGATED_AUD,
+            "act": {"sub": actor_id},
+            "grant": rec.id,
+            "iat": now,
+            "exp": exp,
+        });
+        let mut out = json!({
+            "access_token": crate::auth::mint_hs256(&claims, &signing_key),
+            "issued_token_type": ACTOR_TYPE_ACCESS,
+            "token_type": "Bearer",
+            "expires_in": exp.saturating_sub(now),
+            "subject": rec.subject,
+        });
+        if let (Some(s), Some(o)) = (new_secret, out.as_object_mut()) {
+            o.insert("grant_secret".into(), json!(s));
+        }
+        crate::access_log("POST", "/v1/tokens/exchange", &actor_id, StatusCode::OK);
+        return ok_json(StatusCode::OK, out);
+    }
+    fail()
+}
+
+// ---- redeem (D8 steps 5-6) -----------------------------------------------------------------
+
+/// RFC 7636 §4.1: a code verifier is 43 to 128 unreserved characters.
+fn is_pkce_verifier(v: &str) -> bool {
+    (43..=128).contains(&v.len())
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// `POST /v1/tokens/grants/redeem` (D8): unauthenticated JSON `{code,
+/// code_verifier}` answers `{grant_id, grant_secret, actor}` once. The code is
+/// consumed by its first attempt, successful or not, so a verifier cannot be
+/// guessed online; every failure past that is the same `401`.
+async fn redeem(State(state): State<Arc<AppState>>, req: axum::extract::Request) -> Response {
+    let source = source_of(&req);
+    if REDEEM_SOURCE_FAILS.limited(&source) {
+        return quota_exceeded();
+    }
+    // A sub-token or a delegated token on the request is refused (D7). This is
+    // BEFORE the code is touched, so the refusal does not spend it.
+    if let Some(tok) = bearer_of(req.headers()) {
+        if matches!(classify_bearer(&state, tok).await, Bearer::Confined) {
+            return delegation_bound(
+                "a delegated token or a path-scoped sub-token may not redeem a client sign-in",
+            );
+        }
+    }
+    let (_, body) = match read_body(req).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (code, verifier) = match serde_json::from_slice::<Value>(&body) {
+        Ok(Value::Object(m)) => match (
+            m.get("code").and_then(Value::as_str),
+            m.get("code_verifier").and_then(Value::as_str),
+        ) {
+            (Some(c), Some(v)) if !c.is_empty() => (c.to_string(), v.to_string()),
+            _ => return invalid_request("'code' and 'code_verifier' are required strings"),
+        },
+        _ => return invalid_request("the redeem body must be a JSON object"),
+    };
+    let fail = || {
+        REDEEM_SOURCE_FAILS.record(&source);
+        invalid_grant()
+    };
+    // Consumed first: whatever follows, this code is dead.
+    let (st, hash) = (state.clone(), sha256_hex(&code));
+    let consumed = match blocking(move || st.store.consume_client_code(&hash)).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let Some(grant) = consumed else {
+        return fail();
+    };
+    let Some(pending) = &grant.pending_code else {
+        return fail();
+    };
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    if code_clock_now() >= pending.expires_at
+        || !grant.is_live(now_unix())
+        || !is_pkce_verifier(&verifier)
+        || !ct_eq(&challenge, &pending.challenge)
+    {
+        return fail();
+    }
+    let GrantActor::Client { id: client_id, label } = &grant.actor else {
+        return fail();
+    };
+    let secret = match random_b64::<32>() {
+        Ok(s) => s,
+        Err(e) => return host_error("secret", e),
+    };
+    let (st, gid, h) = (state.clone(), grant.id.clone(), sha256_hex(&secret));
+    match blocking(move || st.store.set_initial_secret(&gid, now_unix(), &h)).await {
+        Ok(true) => {}
+        Ok(false) => return fail(),
+        Err(r) => return r,
+    }
+    crate::access_log("POST", "/v1/tokens/grants/redeem", client_id, StatusCode::OK);
+    ok_json(
+        StatusCode::OK,
+        json!({
+            "grant_id": grant.id,
+            "grant_secret": secret,
+            "actor": {"kind": "client", "id": client_id, "label": label},
+        }),
+    )
+}
+
+async fn options_post() -> Response {
+    ns(options_response(&["POST", "OPTIONS"]))
 }
 
 async fn options_collection() -> Response {
