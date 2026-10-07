@@ -12518,6 +12518,18 @@ async fn secret_slot_creating_write_with_explicit_policy_keeps_it() {
     );
 }
 
+/// An explicit `$policy` alongside other members in a creating value-less PUT
+/// also stands (the exception is "carries its own `$policy`", not "`$policy` only").
+#[tokio::test]
+async fn secret_slot_creating_write_with_explicit_policy_and_other_members_keeps_it() {
+    let (st, _backend, alice, bob) = secrets_editor_state().await;
+    let uri = format!("/v1/{MOUNT_PATH}");
+    let body = br#"{"notes":"shared","$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#;
+    assert_eq!(put_json_as(&st, &uri, &alice, body).await, StatusCode::NO_CONTENT);
+    let (s, b) = get_as(&st, &uri, &bob).await;
+    assert_eq!(s, StatusCode::OK, "the explicit policy grants bob read and must stand: {b}");
+}
+
 /// R5: DELETE purges the backend then removes the reference.
 #[tokio::test]
 async fn secret_mount_delete_over_http() {

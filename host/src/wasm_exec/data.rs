@@ -572,6 +572,13 @@ impl WasmtimeExecutor {
                 .get_attrs(object_path)
                 .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
             was_created = !fresh.contains_key("$owner");
+            // A slot with NO own `$policy` is stamped owner-only by this write
+            // whether it is a birth or not: a slot created before value-less
+            // creates were born owner-only (`$owner`, no `$policy`) still
+            // inherits the workspace grant, so the first mediated value write
+            // closes it. The audit op stays `rotate` for such a write (it is
+            // not a birth); an explicit own `$policy` is never clobbered.
+            let stamp_policy = was_created || !fresh.contains_key("$policy");
 
             // Creation-admission (ADR-0062 rule 5 / ADR-0085), exactly as an
             // ordinary PUT: a mediated creation self-anchors (D6.1) because it
@@ -586,7 +593,7 @@ impl WasmtimeExecutor {
             // rotates the backend. Never runs on a rotation (`was_created`
             // false): R2/D6.3 — post-birth, `$`-member writes stay off the
             // mediated PUT path entirely.
-            let policy_write_authorized = if was_created {
+            let policy_write_authorized = if stamp_policy {
                 let governed_descendant =
                     self.ctx.authorize_governed_policy_write(object_path, principal)?;
                 let marked_self =
@@ -599,7 +606,7 @@ impl WasmtimeExecutor {
 
             let mut probe = other.clone();
             probe.insert("version".to_string(), String::new());
-            if was_created {
+            if stamp_policy {
                 probe.insert("$policy".to_string(), String::new());
             }
             let effective = self.ctx.effective_object_policy(object_path, &fresh);
@@ -625,7 +632,7 @@ impl WasmtimeExecutor {
             incoming.insert("version".to_string(), m.version.to_string());
             incoming.insert("$create_time".to_string(), crate::secrets::rfc3339_utc(m.created_at_unix));
             incoming.insert("$update_time".to_string(), crate::secrets::rfc3339_utc(m.updated_at_unix));
-            if was_created {
+            if stamp_policy {
                 incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
             }
             for (name, val) in &incoming {
@@ -1191,6 +1198,25 @@ impl ExecCtx {
                 .get_attrs(object_path)
                 .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
             was_created = fresh.is_empty();
+            // ADR-0087 / spec secrets: a NEW object under the secrets mount is
+            // born owner-only in its creating write, whatever the body — a
+            // value-less `PUT {}` included, which would otherwise leave an
+            // `$owner`-only slot inheriting the workspace grant (editors could
+            // read its metadata and substitute its value). A creating write
+            // carrying its OWN `$policy` stands. Stamped here, UNDER the lock and
+            // BEFORE the gates below, so creation-admission (self-anchoring) and
+            // the manage-tightening gate see exactly what the mediated
+            // value-bearing create (`secret_mount_put`) presents.
+            let mut incoming = incoming.clone();
+            if was_created
+                && !incoming.contains_key("$policy")
+                && self
+                    .secrets_mount_pattern
+                    .as_deref()
+                    .is_some_and(|pat| crate::secrets::mount_matches(pat, object_path))
+            {
+                incoming.insert("$policy".to_string(), crate::secrets::birth_policy_json());
+            }
             // Atomic precondition (ADR-0061 CAS): evaluated against the freshly-
             // reloaded committed state UNDER this lock — so an `If-Match` / `set-at-if`
             // CAS check and the write it guards are one indivisible compare-and-swap,
