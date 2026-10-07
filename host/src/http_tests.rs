@@ -2943,11 +2943,12 @@ async fn rollback_runs_as_owner_verb_only_owner_may_roll_back() {
 // `--features postgres` with `RESTACT_DATABASE_URL` set (else that variant skips).
 // =========================================================================
 
-/// A fixture these cases cannot run without. Unlike `require!` this never turns a
-/// missing artifact into a silent pass: these tests are a security pin, and a
-/// skipped pin is no pin.
-fn require_fixture(rel: &str) -> Vec<u8> {
-    read_artifact(rel).unwrap_or_else(|| panic!("{rel} is not built; build the example fixtures"))
+/// Two distinct, valid, deployable components built in-process from WAT, so these
+/// security pins need no example artifact (hosted CI's unit-test jobs build none)
+/// and can never skip. They have different hashes, which is all the cases need.
+fn hook_fixture(variant: u8) -> Vec<u8> {
+    let src = if variant == 0 { "(component)" } else { "(component (core module))" };
+    wat::parse_str(src).expect("valid WAT component")
 }
 
 /// Fixture for one case: alice owns a lifecycle hook (`kind` = hook) or a plain
@@ -2966,8 +2967,8 @@ struct HookCase {
 
 impl HookCase {
     async fn new(st: Arc<AppState>, tag: &str, hook: bool) -> Self {
-        let demo = require_fixture(DEMO);
-        let wc = require_fixture(WC);
+        let demo = hook_fixture(0);
+        let wc = hook_fixture(1);
         let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
         let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
         let (uri, query) = if hook {
