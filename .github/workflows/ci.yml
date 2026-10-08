@@ -371,7 +371,7 @@ jobs:
       # black-box coverage of the egress surface.
       - name: mediated egress (ADR-0094) black-box suite
         run: bash scripts/egress-test.sh
-      # verbsmith (the MCP bridge, vendored at mcp/): eight milestone black-box suites
+      # verbsmith (the MCP bridge, vendored at mcp/): thirteen milestone black-box suites (m0..m10)
       # driving the bridge as an MCP client over stdio against a real host. Needs the
       # JS runner (already built above) since every suite deploys JavaScript verbs;
       # jq is preinstalled on ubuntu-latest.

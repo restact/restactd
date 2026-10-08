@@ -1704,8 +1704,8 @@ entry) through verbatim; the bridge neither reads nor reshapes them. Only the to
 changed, so a model knows to look for them.
 
 A `403` whose `restact_code` is `delegation-bound` becomes a tool error that says the permission
-this session acts under does not allow this and to ask the user, with the host's detail appended and
-its problem JSON still the `structuredContent`. It sits in `Problem::into_tool_error`, the one
+this session acts under does not allow this and to ask the user, with the host's detail appended (omitted
+when the host sent none) and its problem JSON still the `structuredContent`. It sits in `Problem::into_tool_error`, the one
 place every tool's host refusal passes, so the object and verb writes all get it. Any other 403, or
 another code, keeps the generic rendering. The wording is deliberately not "you may not": the
 refusal is the delegated session's ceiling, not a verdict on the user.
