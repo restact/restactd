@@ -692,8 +692,11 @@ async fn prov_a_registration_firing_carries_the_actor() {
         let (_g, dt) = w.grant(&at, &bob, false).await;
         w.schedule(&at, &format!("{own_a}:run")).await;
         w.schedule(&dt, &format!("{dg_a}:run")).await;
+        // The setup `PUT`s above published their own `onCreate` events (alice's, no
+        // actor); only the firings' writes are under test, so count past them.
+        let (b_own, b_dg) = (p.write_count(&own_t), p.write_count(&dg_t));
         w.sweep().await;
-        let (own, dg) = (p.writes_after(&own_t, 0), p.writes_after(&dg_t, 0));
+        let (own, dg) = (p.writes_after(&own_t, b_own), p.writes_after(&dg_t, b_dg));
         assert!(!own.is_empty() && !dg.is_empty(), "[{n}] both schedules fire: {own:?} / {dg:?}");
         for e in &own {
             assert_eq!(e["subject"], alice.as_str(), "[{n}] {e}");

@@ -294,12 +294,17 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // (`grants::delegation_live`) decides the stock router's mounting and
     // recognition, so the advertisement, the routes and the authentication
     // path are all on or all off. `delegated-prefixes` is never advertised;
-    // `identity-actor` and `object-provenance` belong to a later PR.
+    // `identity-actor` belongs to the next task of this PR (the WIT method).
     let delegation_on = crate::grants::delegation_live(state);
     if delegation_on {
         features.push("delegated-tokens");
         features.push("delegated-client-actors");
     }
+    // The provenance facet (ADR-0109 D10): `GET /v1/<obj>?meta=provenance` is
+    // served by every host of this build and needs no delegation, signing key or
+    // switch ("usable without delegation", D12) -- so the token is advertised
+    // unconditionally, exactly like the other always-on data-plane tokens.
+    features.push("object-provenance");
     // Remote MCP facet (ADR-0093 D5): advertised ONLY when the facet is
     // actually mounted — `state.mcp_enabled` is the SAME `RESTACT_MCP` source
     // `build_router`'s mount decision (`mcp_facet::mount`) reads, so this

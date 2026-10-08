@@ -518,11 +518,11 @@ impl RestactMcpServer {
                 body,
                 None,
                 header_vec,
-                deleg.is_some(),
+                deleg.as_ref().map(|d| d.actor.clone()),
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.is_some()).await
+            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone())).await
         };
         Ok(response_to_tool_result(resp).await)
     }

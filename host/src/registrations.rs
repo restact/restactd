@@ -689,6 +689,13 @@ async fn fire(
             return None;
         }
     }
+    // D6 b: a firing carries the actor of the grant it follows. The grant was just
+    // judged live above, so its record is readable; a read that fails after that
+    // (a race with a revocation) leaves the firing without an actor only if the
+    // grant is gone, in which case the next sweep skips it.
+    let actor = rec.grant.as_ref().and_then(|g| {
+        state.store.grant(g).ok().flatten().map(|r| r.actor_id().to_string())
+    });
     let registrant = registrant_principal(&rec.owner);
     if state.exec.quota_exceeded(&rec.owner).is_some() {
         // ADR-0100 ruling 9 (2026-09-24, P-1): `rec.owner` is a registrant-
@@ -704,7 +711,9 @@ async fn fire(
     let exec = state.exec.clone();
     let route = rec.target.clone();
     let res = run_wasm_blocking(&state.wasm_limiter, move || {
-        exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
+        crate::delegation::with_invoke_actor(actor, || {
+            exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
+        })
     })
     .await;
     match res {

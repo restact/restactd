@@ -219,14 +219,17 @@ async fn d12_signing_and_switch_on_advertises_both_tokens_and_the_delegation_con
             json!(0),
             "[{n}] D12 revocationLatencySeconds: {doc}"
         );
-        // The tokens a client might wrongly infer are NOT advertised by this PR:
-        // identity-actor is PR 3's, object-provenance PR 3's.
-        for later in ["identity-actor", "object-provenance"] {
-            assert!(
-                !f.contains(&later.to_string()),
-                "[{n}] `{later}` belongs to a later PR: {f:?}"
-            );
-        }
+        // `identity-actor` is not advertised yet (it needs the WIT method).
+        assert!(
+            !f.contains(&"identity-actor".to_string()),
+            "[{n}] `identity-actor` belongs to the identity.actor() task: {f:?}"
+        );
+        // `object-provenance` is advertised once the facet exists (ADR-0109 D12:
+        // usable without delegation).
+        assert!(
+            f.contains(&"object-provenance".to_string()),
+            "[{n}] `object-provenance`: {f:?}"
+        );
     }
 }
 
@@ -252,6 +255,13 @@ async fn d12_without_signing_nothing_is_advertised() {
         assert!(
             !f.contains(&"path-scoped-tokens".to_string()),
             "[{n}] control: {f:?}"
+        );
+        // D12: `object-provenance` is usable without delegation, so its
+        // advertisement does NOT depend on signing (ruling 48 Q2). Kills: an
+        // advertisement keyed on `delegation_live`.
+        assert!(
+            f.contains(&"object-provenance".to_string()),
+            "[{n}] `object-provenance` is independent of delegation: {f:?}"
         );
     }
 }

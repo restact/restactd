@@ -41,6 +41,13 @@ pub struct WireRequest {
     pub groups: Vec<String>,
     #[serde(default)]
     pub claims: std::collections::BTreeMap<String, String>,
+    /// ADR-0109 D6 a: the delegation record of the root frame -- the actor whose
+    /// grant bounds the work, or absent. The worker puts it on its root frame
+    /// exactly as the in-process executor does. Never a grant id (the stamp and
+    /// registration checks read the shared store themselves). An older payload
+    /// without it is an undelegated request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -274,6 +281,7 @@ impl ProcessExecutor {
             roles: principal.roles.clone(),
             groups: principal.groups.clone(),
             claims: principal.claims.clone(),
+            actor: crate::delegation::invoke_actor(),
         };
         let req_json = match serde_json::to_vec(&req) {
             Ok(j) => j,
@@ -802,6 +810,9 @@ impl Executor for ProcessExecutor {
     ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
         self.inner.object_policy(object_path, principal, raw)
     }
+    fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
+        self.inner.object_provenance(object_path, principal)
+    }
     fn object_delete(
         &self,
         object_path: &str,
@@ -982,6 +993,7 @@ mod tests {
             roles: vec!["editor".to_string()],
             groups: vec!["platform".to_string(), "oncall".to_string()],
             claims,
+            actor: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();

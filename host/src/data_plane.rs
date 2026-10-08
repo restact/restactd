@@ -579,10 +579,21 @@ pub(crate) fn meta_op(
                 object_path,
             ),
         },
+        // ADR-0109 D10: read-gated by the object's own `read`; a denial answers
+        // exactly as a `GET` of the object does (the same `404` `not-found`).
+        "provenance" => match state.exec.object_provenance(object_path, principal) {
+            Some(body) => json_response(StatusCode::OK, body),
+            None => problem(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("no object data at /v1/{object_path}"),
+                object_path,
+            ),
+        },
         other => problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            format!("unknown meta facet '{other}' (try 'policy')"),
+            format!("unknown meta facet '{other}' (try 'policy' or 'provenance')"),
             object_path,
         ),
     }

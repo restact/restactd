@@ -150,8 +150,10 @@ thread_local! {
 /// whose request it is. ADR-0109 D9: the lifecycle events that write
 /// auto-publishes gain an optional `actor` member beside `subject`. The delegation
 /// record is never a field of `Principal` (D4 step 4), so it reaches the event
-/// publisher on this thread, scoped to the one write and restored on exit; the
-/// frame-carried record of the later PR replaces it for writes made in frames.
+/// publisher and the provenance stamp on this thread, scoped to the one write and
+/// restored on exit. For a write made in a frame, the frame's record
+/// (`HostState::actor`) is the source: each frame write site re-scopes this to the
+/// FRAME's actor, so it can never be inherited from the thread (D6 a).
 pub(crate) fn with_request_actor<R>(actor: Option<String>, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<String>);
     impl Drop for Restore {
@@ -187,6 +189,38 @@ pub(crate) fn with_invoke_delegated<R>(delegated: bool, f: impl FnOnce() -> R) -
 /// Is the invoke running on this thread a delegated request's?
 pub(crate) fn invoke_delegated() -> bool {
     INVOKE_DELEGATED.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The delegation actor of the ROOT frame the next `Executor::invoke` on this
+    /// thread starts (ADR-0109 D6 a).
+    static INVOKE_ACTOR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` (a synchronous `Executor::invoke`) so that the root frame it starts
+/// carries `actor`. The `Executor` trait takes a `Principal` only and the
+/// delegation record is never a field of it (D4 step 4), so the record reaches
+/// the executor on this thread, scoped to the one invoke and restored on exit.
+/// This is the ONLY hand-off: `run_tree` reads it once into the root frame's
+/// `HostState`, and every later frame, hook, async continuation and worker gets
+/// the record from the frame it descends from, never from this thread-local.
+/// Distinct from [`with_invoke_delegated`], which only labels telemetry: a
+/// registration firing carries an actor but is not a delegated REQUEST (G9).
+pub(crate) fn with_invoke_actor<R>(actor: Option<String>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INVOKE_ACTOR.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(INVOKE_ACTOR.with(|c| c.replace(actor)));
+    f()
+}
+
+/// The actor the root frame of the invoke now starting on this thread carries.
+pub(crate) fn invoke_actor() -> Option<String> {
+    INVOKE_ACTOR.with(|c| c.borrow().clone())
 }
 
 /// The actor of the request whose own write is running on this thread, if it ran

@@ -95,7 +95,8 @@ pub(crate) async fn invoke_op(
     body: Bytes,
     if_none_match: Option<String>,
     headers: Vec<(String, String)>,
-    delegated: bool,
+    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
+    actor: Option<String>,
 ) -> Response {
     let input = body.to_vec();
     let st = state.clone();
@@ -114,8 +115,10 @@ pub(crate) async fn invoke_op(
     let requesting_principal = principal.clone();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         crate::request::with_request(reqctx2, || {
-            crate::delegation::with_invoke_delegated(delegated, || {
-                st.exec.invoke(&route2, Some(required), &principal, input)
+            crate::delegation::with_invoke_delegated(actor.is_some(), || {
+                crate::delegation::with_invoke_actor(actor, || {
+                    st.exec.invoke(&route2, Some(required), &principal, input)
+                })
             })
         })
     })
@@ -211,14 +214,15 @@ pub(crate) async fn invoke_action(
     idem: Option<String>,
     body: Bytes,
     headers: Vec<(String, String)>,
-    delegated: bool,
+    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
+    actor: Option<String>,
 ) -> Response {
     // M3: idempotency replay needs a STABLE identity, which an anonymous caller
     // does not have — every unauthenticated request shares the label "anonymous", so
     // honoring an anonymous Idempotency-Key would let one anonymous caller replay or
     // skip another's action. So an anonymous request ignores the key and just runs.
     let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
-        return invoke_op(state, route, VerbKind::Action, principal, body, None, headers, delegated).await;
+        return invoke_op(state, route, VerbKind::Action, principal, body, None, headers, actor).await;
     };
     // Scope the cache entry to (principal, route, key), not just (principal,
     // key): a key reused against a *different* route then re-executes instead of
@@ -261,9 +265,11 @@ pub(crate) async fn invoke_action(
     let requesting_principal = principal.clone();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         crate::request::with_request(reqctx2, || {
-            crate::delegation::with_invoke_delegated(delegated, || {
-                st.exec
-                    .invoke(&route2, Some(VerbKind::Action), &principal, input)
+            crate::delegation::with_invoke_delegated(actor.is_some(), || {
+                crate::delegation::with_invoke_actor(actor, || {
+                    st.exec
+                        .invoke(&route2, Some(VerbKind::Action), &principal, input)
+                })
             })
         })
     })
@@ -300,7 +306,8 @@ pub(crate) fn start_async(
     route: &str,
     principal: Principal,
     body: Bytes,
-    delegated: bool,
+    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
+    actor: Option<String>,
 ) -> Response {
     // Quota pre-check (mirrors the data-plane write path): refuse to register an
     // operation a tenant has no budget to run, rather than accepting it and only
@@ -342,10 +349,15 @@ pub(crate) fn start_async(
             let st_inner = st.clone();
             let r = route_s.clone();
             let result = run_wasm_blocking(&st.wasm_limiter, move || {
-                crate::delegation::with_invoke_delegated(delegated, || {
-                    st_inner
-                        .exec
-                        .invoke(&r, Some(VerbKind::Action), &principal, input)
+                // The actor is captured at start and moves into the continuation
+                // (D6 a): the operation completes under the bounds it started
+                // with and carries the same actor, whatever the grant does later.
+                crate::delegation::with_invoke_delegated(actor.is_some(), || {
+                    crate::delegation::with_invoke_actor(actor, || {
+                        st_inner
+                            .exec
+                            .invoke(&r, Some(VerbKind::Action), &principal, input)
+                    })
                 })
             })
             .await;

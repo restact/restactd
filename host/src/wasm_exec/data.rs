@@ -226,6 +226,15 @@ impl WasmtimeExecutor {
         self.ctx.object_set_at_if(path, name, value, expected, principal)
     }
 
+    /// ADR-0109 D10: see [`crate::executors::Executor::object_provenance`].
+    pub fn object_provenance(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<serde_json::Value> {
+        self.ctx.object_provenance(object_path, principal)
+    }
+
     /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`
     /// when it has none — see the trait doc on
     /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
@@ -657,6 +666,9 @@ impl WasmtimeExecutor {
             }
             fresh.entry("$owner".to_string()).or_insert_with(|| caller.clone());
             check_object_size(&fresh)?;
+            // ADR-0109 D10: the mediated secrets-mount write is a committed
+            // mutation too; stamped into the very map `put_attrs` writes.
+            crate::provenance::stamp(&mut fresh, &caller, crate::delegation::request_actor().as_deref(), was_created);
             self.ctx
                 .store
                 .put_attrs(object_path, &fresh)
@@ -1210,6 +1222,7 @@ impl ExecCtx {
         // race a concurrent first PUT (a pre-read outside the lock could mis-fire
         // `onCreate` twice).
         let mut was_created = false;
+        let actor = crate::delegation::request_actor();
         // The whole reload→validate→merge→persist runs under the object's write lock
         // (ADR-0050: a per-process mutex today, a cross-node `pg_advisory_lock` on the
         // PostgreSQL backend — so two nodes incrementing one object can't lose an
@@ -1316,6 +1329,11 @@ impl ExecCtx {
                 .entry("$owner".to_string())
                 .or_insert_with(|| caller.to_string());
             check_object_size(&fresh)?;
+            // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
+            // writes below, so it commits atomically with the write it describes,
+            // on every backend; a refusal above returned before this line. The
+            // actor is the delegation record of the write's frame or request.
+            crate::provenance::stamp(&mut fresh, caller, actor.as_deref(), was_created);
             // ADR-0100 D4: `restact.store.op` wraps the actual store write —
             // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
             // the verb-tier `object.set-at`/`object.set-at-if`, so one wiring site
@@ -1386,6 +1404,7 @@ impl ExecCtx {
             content_type.to_string()
         };
         let mut created = false;
+        let actor = crate::delegation::request_actor();
         self.coordinator.with_locks(&[path], &mut || {
             let mut attrs = self
                 .store
@@ -1454,6 +1473,9 @@ impl ExecCtx {
             attrs.insert("$blob-type".to_string(), ct.clone());
             attrs.insert("$blob-size".to_string(), bytes.len().to_string());
             attrs.entry("$owner".to_string()).or_insert(owner);
+            // ADR-0109 D10: a blob write is a committed mutation (no lifecycle
+            // event, but provenance), stamped into the map written below.
+            crate::provenance::stamp(&mut attrs, &caller, actor.as_deref(), created);
             self.store
                 .put_attrs(path, &attrs)
                 .map_err(|e| InvokeError::Trap(e.to_string()))
@@ -1503,6 +1525,24 @@ impl ExecCtx {
     /// branches on `$blob`, and applies the SAME gate each path applied — the
     /// object-level `$policy.read` for a blob (as `object_get_blob`), the per-property
     /// ACL for JSON (as `read_object_from_attrs`). One security implementation, one read.
+    pub(crate) fn object_provenance(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> Option<serde_json::Value> {
+        if !is_addressable_object_path(path) {
+            return None;
+        }
+        let attrs = self.store.get_attrs(path).ok()?;
+        // Existence and the object-level read gate, the very test a JSON or a
+        // binary GET of this object applies first: a stranger gets what a GET
+        // gets, and the facet is no existence or authorization oracle.
+        if attrs.is_empty() || !self.object_read_allowed(path, &attrs, principal) {
+            return None;
+        }
+        Some(crate::provenance::body(&attrs))
+    }
+
     pub(crate) fn object_get_repr(
         &self,
         path: &str,
