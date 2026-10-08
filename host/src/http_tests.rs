@@ -125,6 +125,7 @@ fn mk_state_bound(
 ) -> Arc<AppState> {
     Arc::new(AppState {
         delegation_recognised: std::sync::atomic::AtomicBool::new(false),
+        delegation_enabled: true, // T6 stub
         exec,
         jwt_secret: jwt,
         trusted_headers,
@@ -545,6 +546,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
     let event_bus = exec.event_bus();
     Arc::new(AppState {
         delegation_recognised: std::sync::atomic::AtomicBool::new(false),
+        delegation_enabled: true, // T6 stub
         exec: Arc::new(exec),
         jwt_secret: None,
         trusted_headers: Default::default(),
@@ -9661,6 +9663,7 @@ fn oidc_state() -> Arc<AppState> {
     let verifier = Arc::new(crate::oidc::OidcVerifier::new(&cfg, provider));
     Arc::new(AppState {
         delegation_recognised: std::sync::atomic::AtomicBool::new(false),
+        delegation_enabled: true, // T6 stub
         exec: Arc::new(exec),
         jwt_secret: Some(TEST_SECRET.to_vec()),
         trusted_headers: Default::default(),

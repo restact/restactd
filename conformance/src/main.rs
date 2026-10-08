@@ -46,7 +46,14 @@ impl Runner {
     fn run(&mut self, id: &'static str, draft: &'static str, level: Level, f: impl FnOnce(&Client) -> Result<(), String>) {
         let outcome = match level {
             Level::Optional(tok) if !self.features.contains(tok) => {
-                Outcome::Skip(format!("feature '{tok}' not advertised"))
+                // T6: `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns "a feature a
+                // harness REQUIRES is not advertised" from a SKIP into a FAIL, so a
+                // case written ahead of its implementation cannot pass by skipping.
+                if require_features().iter().any(|t| t == tok) {
+                    Outcome::Fail(format!("feature '{tok}' is required by RESTACT_CONFORMANCE_REQUIRE_FEATURES but not advertised"))
+                } else {
+                    Outcome::Skip(format!("feature '{tok}' not advertised"))
+                }
             }
             Level::Should => match f(&self.c) {
                 Ok(()) => Outcome::Pass,
@@ -63,6 +70,15 @@ impl Runner {
     fn skip(&mut self, id: &'static str, draft: &'static str, reason: &str) {
         self.records.push(Record { id, draft, outcome: Outcome::Skip(reason.to_string()) });
     }
+}
+
+fn require_features() -> Vec<String> {
+    std::env::var("RESTACT_CONFORMANCE_REQUIRE_FEATURES")
+        .unwrap_or_default()
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 // ---- assertion helpers ----------------------------------------------------
@@ -2042,6 +2058,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
 
     sub_read_gate_checks(r, &ah, &bh, has_js);
     deleg_grant_checks(r, &ah, &bh, latency_secs);
+    deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
 }
 
 // ---- ADR-0110: verb subscriptions are read-gated ---------------------------
@@ -2417,6 +2434,797 @@ fn deleg_grant_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64) {
         }
         Ok(())
     });
+}
+
+// ---- ADR-0109 delegated tokens: exchange, bind-on-first-use, client actors, D6 c -------
+//
+// Task 6 (U2 part 3). Every case is `Level::Optional("delegated-tokens")` (or the
+// stricter pair named at the case), so each SKIPs on a host that does not advertise;
+// run with `RESTACT_CONFORMANCE_REQUIRE_FEATURES=delegated-tokens` to make "not
+// advertised" a FAIL. Principals as above: alice = the subject, bob = the actor,
+// gina (`RESTACT_TOKEN_GROUPS`) = the stranger / the role-bearing subject.
+
+const EXCHANGE: &str = "/v1/tokens/exchange";
+const REDEEM: &str = "/v1/tokens/grants/redeem";
+const GT_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+const TT_GRANT: &str = "urn:restact:params:oauth:token-type:grant";
+const TT_ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
+const TT_SECRET: &str = "urn:restact:params:oauth:token-type:grant-secret";
+// RFC 7636 appendix B: the S256 challenge of this verifier (so no hash is needed here).
+const PKCE_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const PKCE_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+fn form_enc(v: &str) -> String {
+    v.chars()
+        .map(|ch| match ch {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => ch.to_string(),
+            other => other
+                .to_string()
+                .bytes()
+                .map(|b| format!("%{b:02X}"))
+                .collect(),
+        })
+        .collect()
+}
+
+fn raw_token(bearer: &str) -> &str {
+    bearer.strip_prefix("Bearer ").unwrap_or(bearer)
+}
+
+/// `POST /v1/tokens/exchange`, form-encoded, with NO credentials of its own.
+fn exchange_raw(
+    c: &Client,
+    grant: &str,
+    actor_tok: &str,
+    actor_type: &str,
+    auth: Option<&str>,
+) -> Result<Resp, String> {
+    let body = format!(
+        "grant_type={}&subject_token={}&subject_token_type={}&actor_token={}&actor_token_type={}",
+        form_enc(GT_EXCHANGE),
+        form_enc(grant),
+        form_enc(TT_GRANT),
+        form_enc(actor_tok),
+        form_enc(actor_type)
+    );
+    let mut h = vec![("content-type", "application/x-www-form-urlencoded")];
+    if let Some(a) = auth {
+        h.push(("authorization", a));
+    }
+    c.anonymous()
+        .send("POST", EXCHANGE, &h, Some(body.as_bytes()))
+}
+
+fn json_of(r: &Resp) -> serde_json::Value {
+    serde_json::from_str(&r.body).unwrap_or(serde_json::Value::Null)
+}
+
+/// The grants this case made, so a failing case does not leave a live grant that
+/// binds `bob` for the cases after it.
+struct Reap(std::cell::RefCell<Vec<(String, String)>>);
+impl Reap {
+    fn new() -> Self {
+        Reap(std::cell::RefCell::new(Vec::new()))
+    }
+    fn add(&self, owner_auth: &str, id: &str) {
+        self.0
+            .borrow_mut()
+            .push((owner_auth.to_string(), id.to_string()));
+    }
+    fn reap(&self, c: &Client) {
+        for (a, id) in self.0.borrow().iter() {
+            let _ = grants_req(
+                c,
+                "DELETE",
+                &format!("/v1/tokens/grants/{id}"),
+                Some(a),
+                None,
+            );
+        }
+    }
+}
+
+/// alice (`subject_auth`) grants `actor` (a subject name), exchanged by `actor_auth`.
+/// Returns (grant id, `Bearer <delegated token>`, exchange body).
+fn grant_and_exchange(
+    c: &Client,
+    reap: &Reap,
+    subject_auth: &str,
+    actor: &str,
+    actor_auth: &str,
+    extra: &str,
+) -> Result<(String, String, serde_json::Value), String> {
+    let created = grants_req(
+        c,
+        "POST",
+        "/v1/tokens/grants",
+        Some(subject_auth),
+        Some(&format!(r#"{{"actor":"{actor}"{extra}}}"#)),
+    )?;
+    grants_status(&created, 201)?;
+    let gid = grant_id(&created)?;
+    reap.add(subject_auth, &gid);
+    let x = exchange_raw(c, &gid, raw_token(actor_auth), TT_ACCESS, None)?;
+    status(&x, 200)?;
+    let v = json_of(&x);
+    let tok = v["access_token"]
+        .as_str()
+        .ok_or_else(|| format!("no access_token in {}", truncate(&x.body)))?;
+    Ok((gid, format!("Bearer {tok}"), v))
+}
+
+fn advertised_token_max(c: &Client) -> u64 {
+    c.send("GET", "/.well-known/restact", &[], None)
+        .ok()
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d.body).ok())
+        .and_then(|v| v["service"]["delegation"]["tokenTtl"]["maxSeconds"].as_u64())
+        .unwrap_or(900)
+}
+
+fn is_delegation_bound(r: &Resp) -> Result<(), String> {
+    status(r, 403)?;
+    if problem_code(r) != "delegation-bound" {
+        return Err(format!(
+            "expected restact_code delegation-bound: {}",
+            truncate(&r.body)
+        ));
+    }
+    Ok(())
+}
+
+fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_js: bool) {
+    const D: &str = "§Delegated tokens";
+    const GRANTS: &str = "/v1/tokens/grants";
+    let opt = Level::Optional("delegated-tokens");
+    let wait = || std::thread::sleep(std::time::Duration::from_secs(latency_secs));
+    let groups = std::env::var("RESTACT_TOKEN_GROUPS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|g| format!("Bearer {g}"));
+    let has_psc = r.features.contains("path-scoped-tokens");
+    let has_client = r.features.contains("delegated-client-actors");
+
+    r.run("AUTHZ/DELEG-EXCHANGE", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            put_obj_as(
+                c,
+                ah,
+                "dgx/priv",
+                r#"{"s":"v","$policy":{"read":["owner"],"write":["owner"]}}"#,
+            )?;
+            let (_g, dt, v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+            if v["subject"] != "alice" {
+                return Err(format!(
+                    "the exchange's subject must be alice: {}",
+                    truncate(&v.to_string())
+                ));
+            }
+            if v["issued_token_type"] != TT_ACCESS {
+                return Err(format!("issued_token_type: {v}"));
+            }
+            let h = [("authorization", dt.as_str())];
+            status(&c.anonymous().send("GET", "/v1/dgx/priv", &h, None)?, 200)?;
+            // The actor adds nothing: bob's own bearer is refused alice's owner-only object.
+            let own = c
+                .anonymous()
+                .send("GET", "/v1/dgx/priv", &[("authorization", bh)], None)?;
+            if own.status == 200 {
+                return Err("bob's own bearer read alice's owner-only object".into());
+            }
+            // The default grant is read-only (D1): a write is delegation-bound.
+            let hj = [
+                ("authorization", dt.as_str()),
+                ("content-type", "application/json"),
+            ];
+            is_delegation_bound(&c.anonymous().send(
+                "PUT",
+                "/v1/dgx/priv",
+                &hj,
+                Some(br#"{"s":"x"}"#),
+            )?)
+        })();
+        reap.reap(c);
+        res
+    });
+
+    r.run("AUTHZ/DELEG-EXCHANGE-MISMATCH", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            let created = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob"}"#))?;
+            grants_status(&created, 201)?;
+            let gid = grant_id(&created)?;
+            reap.add(ah, &gid);
+            let bt = raw_token(bh);
+            // An Authorization header of any kind is a malformed request (D3 step 1).
+            status(&exchange_raw(c, &gid, bt, TT_ACCESS, Some(ah))?, 400)?;
+            // The refusals that name no cause: identical bodies, all 401.
+            let unknown = exchange_raw(c, "00000000000000000000000000000000", bt, TT_ACCESS, None)?;
+            status(&unknown, 401)?;
+            let forged = exchange_raw(c, &gid, "not.a.jwt", TT_ACCESS, None)?;
+            status(&forged, 401)?;
+            if let Some(g) = &groups {
+                let stranger = exchange_raw(c, &gid, raw_token(g), TT_ACCESS, None)?;
+                status(&stranger, 401)?;
+                if stranger.body != unknown.body {
+                    return Err(
+                        "a stranger's 401 differs from an unknown grant's: an existence oracle"
+                            .into(),
+                    );
+                }
+            }
+            let gone = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob"}"#))?;
+            let gid2 = grant_id(&gone)?;
+            grants_status(
+                &grants_req(c, "DELETE", &format!("{GRANTS}/{gid2}"), Some(ah), None)?,
+                204,
+            )?;
+            wait();
+            let revoked = exchange_raw(c, &gid2, bt, TT_ACCESS, None)?;
+            status(&revoked, 401)?;
+            if revoked.body != unknown.body {
+                return Err("a revoked grant's 401 differs from an unknown grant's".into());
+            }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
+
+    r.run("AUTHZ/DELEG-TTL-CLAMP", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            let max = advertised_token_max(c);
+            let (_g, _dt, v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","ttl_seconds":30"#)?;
+            let ei = v["expires_in"].as_u64().ok_or("no expires_in")?;
+            if ei == 0 || ei > max || ei > 30 {
+                return Err(format!("expires_in {ei} must be 1..=min(advertised max {max}, the grant's remaining 30)"));
+            }
+            // A TTL past the grant maximum is clamped, never refused.
+            let big = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob","ttl_seconds":99999999999}"#))?;
+            grants_status(&big, 201)?;
+            reap.add(ah, &grant_id(&big)?);
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
+
+    r.run("AUTHZ/DELEG-NO-REDELEGATION", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+            let hj = [
+                ("authorization", dt.as_str()),
+                ("content-type", "application/json"),
+            ];
+            let any = c.anonymous();
+            is_delegation_bound(&any.send("POST", GRANTS, &hj, Some(br#"{"actor":"bob"}"#))?)?;
+            // A delegated token as the exchange's actor_token.
+            let created = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob"}"#))?;
+            let gid = grant_id(&created)?;
+            reap.add(ah, &gid);
+            is_delegation_bound(&exchange_raw(c, &gid, raw_token(&dt), TT_ACCESS, None)?)?;
+            if has_psc {
+                is_delegation_bound(&any.send(
+                    "POST",
+                    "/v1/tokens/sub",
+                    &hj,
+                    Some(br#"{"prefix":"dgx/priv"}"#),
+                )?)?;
+            }
+            if has_client {
+                is_delegation_bound(&any.send(
+                    "POST",
+                    REDEEM,
+                    &hj,
+                    Some(br#"{"code":"x","code_verifier":"y"}"#),
+                )?)?;
+            }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
+
+    // bind-on-first-use (ruling 32): naming bob does not bind him; his first
+    // exchange does; revocation unbinds. `probe` = (create, renew, sub-token mint).
+    let probe = |c: &Client, bg: &str, reap: &Reap| -> Result<[u16; 3], String> {
+        let make = grants_req(c, "POST", GRANTS, Some(bh), Some(r#"{"actor":"alice"}"#))?;
+        if make.status == 201 {
+            reap.add(bh, &grant_id(&make)?);
+        } else if make.status == 403 {
+            is_delegation_bound(&make)?;
+        }
+        let renew = grants_req(
+            c,
+            "PATCH",
+            &format!("{GRANTS}/{bg}"),
+            Some(bh),
+            Some(r#"{"label":"renewed"}"#),
+        )?;
+        let sub = if has_psc {
+            let h = [("authorization", bh), ("content-type", "application/json")];
+            c.anonymous()
+                .send(
+                    "POST",
+                    "/v1/tokens/sub",
+                    &h,
+                    Some(br#"{"prefix":"dgnb/bobs"}"#),
+                )?
+                .status
+        } else {
+            0
+        };
+        Ok([make.status, renew.status, sub])
+    };
+    let sub_ok = |want: u16| if has_psc { want } else { 0 };
+
+    r.run("AUTHZ/DELEG-ACTOR-NAMED-NOT-BOUND", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            put_obj_as(c, bh, "dgnb/bobs", r#"{"s":"v"}"#)?;
+            let bg = grants_req(c, "POST", GRANTS, Some(bh), Some(r#"{"actor":"alice"}"#))?;
+            grants_status(&bg, 201)?;
+            let bg = grant_id(&bg)?;
+            reap.add(bh, &bg);
+            let named = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob"}"#))?;
+            grants_status(&named, 201)?;
+            let g1 = grant_id(&named)?;
+            reap.add(ah, &g1);
+            let before = probe(c, &bg, &reap)?;
+            if before != [201, 200, sub_ok(200)] {
+                return Err(format!(
+                    "named but unexchanged, bob must create/renew/mint freely: {before:?}"
+                ));
+            }
+            status(&exchange_raw(c, &g1, raw_token(bh), TT_ACCESS, None)?, 200)?;
+            let bound = probe(c, &bg, &reap)?;
+            if bound != [403, 403, sub_ok(403)] {
+                return Err(format!(
+                    "after bob's exchange all three must be 403 delegation-bound: {bound:?}"
+                ));
+            }
+            grants_status(
+                &grants_req(c, "DELETE", &format!("{GRANTS}/{g1}"), Some(ah), None)?,
+                204,
+            )?;
+            wait();
+            let after = probe(c, &bg, &reap)?;
+            if after != [201, 200, sub_ok(200)] {
+                return Err(format!(
+                    "after alice revokes, bob is unbound again: {after:?}"
+                ));
+            }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
+
+    r.run("AUTHZ/DELEG-ACTOR-NO-MINT", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            put_obj_as(c, bh, "dgnb/bobs", r#"{"s":"v"}"#)?;
+            let bg = grants_req(c, "POST", GRANTS, Some(bh), Some(r#"{"actor":"alice"}"#))?;
+            grants_status(&bg, 201)?;
+            let bg = grant_id(&bg)?;
+            reap.add(bh, &bg);
+            grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+            let bound = probe(c, &bg, &reap)?;
+            if bound != [403, 403, sub_ok(403)] {
+                return Err(format!(
+                    "a live-grant actor's own bearer must be 403 delegation-bound: {bound:?}"
+                ));
+            }
+            // Revoking and reading are always allowed.
+            grants_status(
+                &grants_req(c, "GET", &format!("{GRANTS}/{bg}"), Some(bh), None)?,
+                200,
+            )?;
+            grants_status(
+                &grants_req(c, "DELETE", &format!("{GRANTS}/{bg}"), Some(bh), None)?,
+                204,
+            )?;
+            if let Some(g) = &groups {
+                let ok = grants_req(c, "POST", GRANTS, Some(g), Some(r#"{"actor":"alice"}"#))?;
+                grants_status(&ok, 201)?;
+                reap.add(g, &grant_id(&ok)?);
+            }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
+
+    if has_psc {
+        r.run("AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN", D, opt, |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                put_obj_as(c, ah, "dgsub/o", r#"{"s":"v"}"#)?;
+                let m = grants_req(
+                    c,
+                    "POST",
+                    "/v1/tokens/sub",
+                    Some(ah),
+                    Some(r#"{"prefix":"dgsub/o"}"#),
+                )?;
+                status(&m, 200)?;
+                let sub = json_of(&m)["token"]
+                    .as_str()
+                    .ok_or("no sub-token")?
+                    .to_string();
+                let subh = format!("Bearer {sub}");
+                status(&grants_req(c, "GET", GRANTS, Some(&subh), None)?, 403)?;
+                status(
+                    &grants_req(c, "POST", GRANTS, Some(&subh), Some(r#"{"actor":"bob"}"#))?,
+                    403,
+                )?;
+                let created = grants_req(c, "POST", GRANTS, Some(ah), Some(r#"{"actor":"bob"}"#))?;
+                let gid = grant_id(&created)?;
+                reap.add(ah, &gid);
+                status(&exchange_raw(c, &gid, &sub, TT_ACCESS, None)?, 403)
+            })();
+            reap.reap(c);
+            res
+        });
+    } else {
+        r.skip(
+            "AUTHZ/DELEG-SUBTOKEN-NOT-A-PATH-IN",
+            D,
+            "path-scoped-tokens not advertised",
+        );
+    }
+
+    // ---- delegated-client-actors (D8): code + PKCE verifier -> a one-time secret ----
+    r.run("AUTHZ/DELEG-CLIENT", D, Level::Optional("delegated-client-actors"), |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            let body = format!(
+                r#"{{"client":{{"label":"conformance","code_challenge":"{PKCE_CHALLENGE}","code_challenge_method":"S256"}},"read_only":true}}"#
+            );
+            let made = grants_req(c, "POST", GRANTS, Some(ah), Some(&body))?;
+            grants_status(&made, 201)?;
+            reap.add(ah, &grant_id(&made)?);
+            let code = json_of(&made)["code"].as_str().ok_or("no one-time `code` on the client grant")?.to_string();
+            let redeem = |code: &str, verifier: &str| -> Result<Resp, String> {
+                let b = format!(r#"{{"code":"{code}","code_verifier":"{verifier}"}}"#);
+                grants_req(c, "POST", REDEEM, None, Some(&b))
+            };
+            // A wrong verifier consumes the code (so it cannot be guessed online).
+            if redeem(&code, "A".repeat(43).as_str())?.status == 200 {
+                return Err("a wrong verifier redeemed".into());
+            }
+            if redeem(&code, PKCE_VERIFIER)?.status == 200 {
+                return Err("the code survived a failed redeem".into());
+            }
+            // A fresh sign-in for the happy path.
+            let made = grants_req(c, "POST", GRANTS, Some(ah), Some(&body))?;
+            grants_status(&made, 201)?;
+            let gid = grant_id(&made)?;
+            reap.add(ah, &gid);
+            let code = json_of(&made)["code"].as_str().ok_or("no code")?.to_string();
+            let ok = redeem(&code, PKCE_VERIFIER)?;
+            status(&ok, 200)?;
+            let v = json_of(&ok);
+            let secret = v["grant_secret"].as_str().ok_or("no grant_secret")?.to_string();
+            if v["grant_id"] != gid.as_str() {
+                return Err(format!("redeem returned another grant: {}", truncate(&ok.body)));
+            }
+            if redeem(&code, PKCE_VERIFIER)?.status == 200 {
+                return Err("a second redeem of the same code succeeded".into());
+            }
+            // The secret exchanges and rotates.
+            let x = exchange_raw(c, &gid, &secret, TT_SECRET, None)?;
+            status(&x, 200)?;
+            let new_secret = json_of(&x)["grant_secret"].as_str().ok_or("exchange returned no new secret")?.to_string();
+            if new_secret == secret {
+                return Err("the grant secret did not rotate".into());
+            }
+            // The superseded secret is a reuse: 401, and it revokes the grant.
+            status(&exchange_raw(c, &gid, &secret, TT_SECRET, None)?, 401)?;
+            wait();
+            status(&exchange_raw(c, &gid, &new_secret, TT_SECRET, None)?, 401)
+        })();
+        reap.reap(c);
+        res
+    });
+
+    // ---- D6 c: the stamp --------------------------------------------------------------
+    let stamp_ids = [
+        "AUTHZ/DELEG-ELEVATED-DOOR",
+        "AUTHZ/DELEG-ELEVATED-DOOR-POLICY",
+        "AUTHZ/DELEG-ROLLBACK-RESTAMP",
+    ];
+    if !has_js || !r.features.contains("runs-as-owner") {
+        for id in stamp_ids {
+            r.skip(id, D, "needs a JS source tier and runs-as-owner");
+        }
+        return;
+    }
+    const PLAIN_SRC: &[u8] = br#"function invoke(i){ return "plain"; }"#;
+    let meta_bound_via = |c: &Client, auth: &str, route: &str| -> Result<Option<String>, String> {
+        let m = c.anonymous().send(
+            "GET",
+            &format!("/v1/{route}/meta"),
+            &[("authorization", auth)],
+            None,
+        )?;
+        status(&m, 200)?;
+        Ok(json_of(&m)["verb"]["boundVia"].as_str().map(String::from))
+    };
+    let hit = |c: &Client, auth: &str, route: &str| {
+        c.anonymous().send(
+            "POST",
+            &format!("/v1/{route}"),
+            &[("authorization", auth)],
+            Some(b"x"),
+        )
+    };
+    let patch_ro = |c: &Client, gid: &str, ro: bool| -> Result<(), String> {
+        grants_status(
+            &grants_req(
+                c,
+                "PATCH",
+                &format!("{GRANTS}/{gid}"),
+                Some(ah),
+                Some(&format!(r#"{{"read_only":{ro}}}"#)),
+            )?,
+            200,
+        )
+    };
+    let resave_policy = |c: &Client, auth: &str, route: &str| -> Result<(), String> {
+        let pol = c.anonymous().send(
+            "GET",
+            &format!("/v1/{route}/policy"),
+            &[("authorization", auth)],
+            None,
+        )?;
+        status(&pol, 200)?;
+        let h = [
+            ("authorization", auth),
+            ("content-type", "application/json"),
+        ];
+        status(
+            &c.anonymous().send(
+                "PUT",
+                &format!("/v1/{route}/policy"),
+                &h,
+                Some(pol.body.as_bytes()),
+            )?,
+            204,
+        )
+    };
+    let deploy =
+        |c: &Client, auth: &str, verb: &str, q: &str, src: &[u8]| -> Result<Resp, String> {
+            let h = [("authorization", auth), ("content-type", "text/javascript")];
+            c.anonymous().send(
+                "POST",
+                &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript{q}"),
+                &h,
+                Some(src),
+            )
+        };
+
+    // The elevated door: a write grant lets the agent leave elevated code behind; it
+    // pauses with the grant, and only the user's own re-save un-pauses it. (The
+    // schedule leg of the ADR's case is not driven here: its firing is time-based.)
+    if r.features.contains("lifecycle-hooks") {
+        r.run("AUTHZ/DELEG-ELEVATED-DOOR", D, opt, |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                put_obj_as(c, ah, "dgdoor/mark", r#"{"s":"v"}"#)?;
+                let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                status(&deploy(c, &dt, "dgdoor:act", "&runs_as=owner&exec=public", PLAIN_SRC)?, 201)?;
+                let hook = br#"function invoke(i){ obj.setAt("dgdoor/mark","saw",obj.path()); return "ok"; }"#;
+                status(&deploy(c, &dt, "dgdoor/%7Bid%7D:onCreate", "", hook)?, 201)?;
+                if meta_bound_via(c, ah, "dgdoor:act")?.as_deref() != Some("bob") {
+                    return Err("meta must show boundVia = bob while the verb is stamped".into());
+                }
+                status(&hit(c, bh, "dgdoor:act")?, 200)?;
+                // Read-only: the stamped action pauses (403 delegation-bound) and the hook is skipped.
+                patch_ro(c, &g, true)?;
+                wait();
+                is_delegation_bound(&hit(c, bh, "dgdoor:act")?)?;
+                put_obj_as(c, ah, "dgdoor/a", r#"{"v":"1"}"#)?;
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let m = c.anonymous().send("GET", "/v1/dgdoor/mark", &[("authorization", ah)], None)?;
+                if m.body.contains("saw") {
+                    return Err(format!("the stamped hook fired under a read-only grant: {}", truncate(&m.body)));
+                }
+                // After the grant ends, the action stays paused until the user's own re-save.
+                grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
+                wait();
+                is_delegation_bound(&hit(c, bh, "dgdoor:act")?)?;
+                resave_policy(c, ah, "dgdoor:act")?;
+                status(&hit(c, bh, "dgdoor:act")?, 200)?;
+                if meta_bound_via(c, ah, "dgdoor:act")?.is_some() {
+                    return Err("boundVia must be gone after the user's re-save".into());
+                }
+                Ok(())
+            })();
+            reap.reap(c);
+            res
+        });
+    } else {
+        r.skip(
+            "AUTHZ/DELEG-ELEVATED-DOOR",
+            D,
+            "lifecycle-hooks not advertised",
+        );
+    }
+
+    r.run("AUTHZ/DELEG-ELEVATED-DOOR-POLICY", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            // alice's own elevated action, execute NOT admitting bob.
+            status(
+                &deploy(c, ah, "dgpol:act", "&runs_as=owner&exec=owner", PLAIN_SRC)?,
+                201,
+            )?;
+            let refused = hit(c, bh, "dgpol:act")?;
+            status(&refused, 403)?;
+            if problem_code(&refused) == "delegation-bound" {
+                return Err(
+                    "control: bob's refusal before any delegation is an ordinary one".into(),
+                );
+            }
+            let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+            let h = [
+                ("authorization", dt.as_str()),
+                ("content-type", "application/json"),
+            ];
+            let admit = br#"{"execute":["owner","sub:bob"]}"#;
+            status(
+                &c.anonymous()
+                    .send("PUT", "/v1/dgpol:act/policy", &h, Some(admit))?,
+                204,
+            )?;
+            if meta_bound_via(c, ah, "dgpol:act")?.as_deref() != Some("bob") {
+                return Err(
+                    "a delegated policy write stamps the elevated verb (boundVia = bob)".into(),
+                );
+            }
+            status(&hit(c, bh, "dgpol:act")?, 200)?;
+            grants_status(
+                &grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?,
+                204,
+            )?;
+            wait();
+            is_delegation_bound(&hit(c, bh, "dgpol:act")?)?;
+            resave_policy(c, ah, "dgpol:act")?;
+            status(&hit(c, bh, "dgpol:act")?, 200)?;
+            if meta_bound_via(c, ah, "dgpol:act")?.is_some() {
+                return Err("boundVia must be gone after the user's re-save".into());
+            }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
+
+    // ROLLBACK-RESTAMP needs verb-history, and the groups principal as the grant subject.
+    match (&groups, r.features.contains("verb-history")) {
+        (Some(g), true) => {
+            let gh = g.clone();
+            r.run("AUTHZ/DELEG-ROLLBACK-RESTAMP", D, opt, move |c| {
+                let reap = Reap::new();
+                let res = (|| {
+                    let ver = |label: &str| format!(r#"function invoke(i){{ return "{label}"; }}"#);
+                    status(
+                        &deploy(c, ah, "dgrr:act", "&exec=public", ver("one").as_bytes())?,
+                        201,
+                    )?;
+                    let h = [("authorization", ah), ("content-type", "application/json")];
+                    status(
+                        &c.anonymous().send(
+                            "PUT",
+                            "/v1/dgrr:act/policy",
+                            &h,
+                            Some(br#"{"write":["owner","sub:gina"]}"#),
+                        )?,
+                        204,
+                    )
+                    .map_err(|e| {
+                        format!("giving the groups principal write (its sub must be `gina`): {e}")
+                    })?;
+                    let (g, dt, _v) =
+                        grant_and_exchange(c, &reap, &gh, "bob", bh, r#","read_only":false"#)?;
+                    status(&deploy(c, &dt, "dgrr:act", "", ver("two").as_bytes())?, 201)?;
+                    if meta_bound_via(c, ah, "dgrr:act")?.is_some() {
+                        return Err("version 2 is an ordinary verb: no stamp".into());
+                    }
+                    status(
+                        &deploy(
+                            c,
+                            ah,
+                            "dgrr:act",
+                            "&runs_as=owner&exec=public",
+                            ver("three").as_bytes(),
+                        )?,
+                        201,
+                    )?;
+                    let hist = c.anonymous().send(
+                        "GET",
+                        "/v1/dgrr:act/history",
+                        &[("authorization", ah)],
+                        None,
+                    )?;
+                    status(&hist, 200)?;
+                    let e = json_of(&hist)["history"][0].clone();
+                    if e["deployedVia"] != "bob" {
+                        return Err(format!(
+                            "the entry for version 2 must record deployedVia = bob: {}",
+                            truncate(&hist.body)
+                        ));
+                    }
+                    grants_status(
+                        &grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(&gh), None)?,
+                        204,
+                    )?;
+                    wait();
+                    let mut rb = serde_json::json!({"sha256": e["sha256"]});
+                    if let Some(s) = e.get("sourceSha256") {
+                        rb["sourceSha256"] = s.clone();
+                        rb["sourceMediaType"] = e["sourceMediaType"].clone();
+                    }
+                    let hj = [("authorization", ah), ("content-type", "application/json")];
+                    status(
+                        &c.anonymous().send(
+                            "POST",
+                            "/v1/dgrr:act/rollback",
+                            &hj,
+                            Some(rb.to_string().as_bytes()),
+                        )?,
+                        204,
+                    )?;
+                    let meta = c.anonymous().send(
+                        "GET",
+                        "/v1/dgrr:act/meta",
+                        &[("authorization", ah)],
+                        None,
+                    )?;
+                    let mv = json_of(&meta);
+                    if mv["verb"]["runsAs"] != "owner" || mv["verb"]["boundVia"] != "bob" {
+                        return Err(format!(
+                            "the rollback keeps runs_as=owner and re-stamps boundVia = bob: {}",
+                            truncate(&meta.body)
+                        ));
+                    }
+                    is_delegation_bound(&hit(c, bh, "dgrr:act")?)?;
+                    let after_hist = c.anonymous().send(
+                        "GET",
+                        "/v1/dgrr:act/history",
+                        &[("authorization", ah)],
+                        None,
+                    )?;
+                    for (what, text) in [("meta", &meta.body), ("history", &after_hist.body)] {
+                        if text.contains(&g) {
+                            return Err(format!("{what} carries a grant id"));
+                        }
+                    }
+                    resave_policy(c, ah, "dgrr:act")?;
+                    status(&hit(c, bh, "dgrr:act")?, 200)?;
+                    if meta_bound_via(c, ah, "dgrr:act")?.is_some() {
+                        return Err("boundVia must be gone after the re-save".into());
+                    }
+                    Ok(())
+                })();
+                reap.reap(c);
+                res
+            });
+        }
+        (None, _) => r.skip(
+            "AUTHZ/DELEG-ROLLBACK-RESTAMP",
+            D,
+            "needs RESTACT_TOKEN_GROUPS",
+        ),
+        (_, false) => r.skip(
+            "AUTHZ/DELEG-ROLLBACK-RESTAMP",
+            D,
+            "verb-history not advertised",
+        ),
+    }
 }
 
 // ---- reporting ------------------------------------------------------------

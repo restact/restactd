@@ -124,6 +124,8 @@ mod delegation_edge_tests;
 #[cfg(test)]
 mod delegation_stamp_tests;
 #[cfg(test)]
+mod delegation_advert_tests;
+#[cfg(test)]
 mod http_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
@@ -1366,6 +1368,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
         delegation_recognised: std::sync::atomic::AtomicBool::new(false),
+        delegation_enabled: true, // T6 stub
         exec,
         jwt_secret,
         trusted_headers,

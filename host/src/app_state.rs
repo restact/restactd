@@ -103,6 +103,16 @@ impl<V> BoundedMap<V> {
 }
 
 pub(crate) struct AppState {
+    /// T6 stub (test-engineer): the operator's `RESTACT_DELEGATION` switch as the
+    /// boot resolved it (`true` = unset or `on`). The tests in
+    /// `delegation_advert_tests.rs` set it; nothing in production reads it yet.
+    /// The implementer wires it: `serve()` sets it from
+    /// `grants::boot_delegation_switch_from_env`, and the advertisement, the
+    /// stock router's mounting and recognition all read it together with
+    /// `jwt_secret` (D12: advertised only when signing is possible and the
+    /// switch is not off).
+    #[allow(dead_code)]
+    pub(crate) delegation_enabled: bool,
     /// ADR-0109 D4: does authentication RECOGNISE a delegated token as a
     /// delegated principal? Set by `build_router_assembled` exactly when it
     /// mounts the grants routes live (stackumi ruling 35): an ordinary
