@@ -197,6 +197,16 @@ jobs:
       # `cargo test --workspace` runs before any runner build, so it never
       # exercises them. `--test-threads=1`: each test spawns its own host on
       # its own ephemeral port; serial keeps this shared-runner box quiet.
+      # ADR-0109 U2 (whole-branch review B1/M1): the N1 no-secret pin spawns the real binary
+      # and deploys a JS verb, and `delegation_stamp_tests` (D6 b/c stamp sites, the b1_/n1_
+      # off-node pins, every process-isolation variant) gate on the built runner, so they
+      # SKIP in lint-test and postgres, which run before any runner exists. Run here with
+      # RESTACT_REQUIRE_JS=1 so a missing runner is a failure, never a vacuous green.
+      - name: ADR-0109 U2 delegation (no-secret pin + stamp tests, JS) — required
+        run: |
+          umask 022
+          RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0109_delegation_nosign -- --test-threads=1
+          RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- delegation_stamp_tests
       - name: ADR-0100 stage A guest-log/access-log (JS, process-level stderr) — required
         run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0100_guestlog_accesslog -- --test-threads=1
       # ADR-0100 B.6 cluster 7b close-out (review-B6-c7b.md m-7): both files
@@ -452,7 +462,11 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: umask 022 && cargo test -p restact-host --features postgres --lib grants
+        # ADR-0109 U2 (review M1): the multi-node delegation tests are filtered BY NAME, not by
+        # `deleg`: restact#255 makes the process-isolation variants fail under
+        # RESTACT_DATABASE_URL. They need no JS runner; a missing URL is a failure here
+        # (RESTACT_TEST_REQUIRE_PG, via backends_exclusive).
+        run: umask 022 && cargo test -p restact-host --features postgres --lib -- grants pg_a_ pg_an_ control_pg_
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component

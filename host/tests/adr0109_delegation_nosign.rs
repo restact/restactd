@@ -121,7 +121,35 @@ fn json_get(body: &str, key: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body).unwrap()[key].as_str().unwrap_or_else(|| panic!("{key} in {body}")).to_string()
 }
 
+/// The JS runner this file's deploys need (`lang=text/javascript`). Without it the
+/// tests SKIP loudly, UNLESS `RESTACT_REQUIRE_JS=1`, where a missing runner is a
+/// HARD FAILURE (the house convention, as `adr0100_guestlog_accesslog.rs`).
+fn runner_available() -> bool {
+    if let Ok(p) = std::env::var("RESTACT_JS_RUNNER_WASM") {
+        // An explicit override governs: the spawned host reads the same variable.
+        if std::path::Path::new(&p).exists() {
+            return true;
+        }
+    } else {
+        let default = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm");
+        if default.exists() {
+            return true;
+        }
+    }
+    let msg = "js_runner.wasm is missing - run `scripts/build-js-runner.sh` once before \
+               `cargo test --test adr0109_delegation_nosign`.";
+    if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+        panic!("RESTACT_REQUIRE_JS=1 but {msg}");
+    }
+    eprintln!("SKIP: {msg}");
+    false
+}
+
 fn run(process: bool) {
+    if !runner_available() {
+        return;
+    }
     let data = tempfile::tempdir().expect("data dir");
     let u = std::process::id();
     let (alice, bob) = (format!("alice{u}"), format!("bob{u}"));
