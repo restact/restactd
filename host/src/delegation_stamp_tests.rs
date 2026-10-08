@@ -2243,6 +2243,82 @@ async fn deleg_an_owner_swap_without_a_resave_does_not_launder_the_stamp() {
     owner_swap_end_state(false).await;
 }
 
+/// D9: only the delegated request's OWN write publishes `actor`. A lifecycle hook
+/// it triggers runs under the registrant's authority, and the writes that hook
+/// makes publish events with `subject` = the registrant and NO `actor`. Kills:
+/// leaking the request's actor into the hook's frame (the request-actor scope not
+/// cleared around `fire_hook`).
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_a_hooks_own_writes_publish_no_actor() {
+    for b in bk() {
+        let n = b.name;
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (alice, at, bob, _bt) = pair();
+        let (p, q, rec) = (uniq("hp"), uniq("hq"), uniq("hrec"));
+        w.obj(&at, &q).await;
+        w.obj(&at, &rec).await;
+        // Hook A (on the delegated PUT's object) writes q; hook B (on q) records
+        // the event payload it receives for that write.
+        w.must_deploy(
+            &at,
+            &format!("{p}/{{id}}:onCreate"),
+            "kind=action",
+            &format!(r#"function invoke(i){{ obj.setAt("{q}","k","1"); return "ok"; }}"#),
+        )
+        .await;
+        w.must_deploy(
+            &at,
+            &format!("{q}:onChange"),
+            "kind=action",
+            &format!(r#"function invoke(i){{ obj.setAt("{rec}","ev",i); return "ok"; }}"#),
+        )
+        .await;
+        // The same for a delegated DELETE: hook C (onDelete) writes q2, hook D records.
+        let (q2, rec2) = (uniq("hq2"), uniq("hrec2"));
+        w.obj(&at, &q2).await;
+        w.obj(&at, &rec2).await;
+        w.must_deploy(
+            &at,
+            &format!("{p}/{{id}}:onDelete"),
+            "kind=action",
+            &format!(r#"function invoke(i){{ obj.setAt("{q2}","k","1"); return "ok"; }}"#),
+        )
+        .await;
+        w.must_deploy(
+            &at,
+            &format!("{q2}:onChange"),
+            "kind=action",
+            &format!(r#"function invoke(i){{ obj.setAt("{rec2}","ev",i); return "ok"; }}"#),
+        )
+        .await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        let r = w
+            .req("PUT", &format!("/v1/{p}/a"), Some(&dt), Some(json!({"v": "1"})))
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+        let r = w
+            .req("DELETE", &format!("/v1/{p}/a"), Some(&dt), None)
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+        let ev2 = w.text(&at, &rec2, "ev").await;
+        assert!(
+            ev2.contains(&alice) && !ev2.contains("actor") && !ev2.contains(&bob),
+            "[{n}] an onDelete hook's own write publishes no actor: {ev2:?}"
+        );
+        let ev = w.text(&at, &rec, "ev").await;
+        assert!(
+            ev.contains(&alice),
+            "[{n}] the hook's write was published and recorded: {ev:?}"
+        );
+        assert!(
+            !ev.contains("actor") && !ev.contains(&bob),
+            "[{n}] a hook's own write publishes no actor: {ev}"
+        );
+    }
+}
+
 // ---- one stamp-setting test per write kind ---------------------------------
 
 /// Write kind: a DEPLOYMENT. A delegated deploy that leaves the verb

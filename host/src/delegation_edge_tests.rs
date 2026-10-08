@@ -849,6 +849,40 @@ async fn d7_mcp_facet_is_refused() {
     }
 }
 
+/// M8 on the MCP facet: the facet is mounted per router, and the tool call runs on
+/// the rmcp session's own task, so the router's recognition flag must be carried
+/// by the mount. On a router that does not recognise delegation (dark), a delegated
+/// token is an ordinary authentication failure (`unauthorized`), never D7's
+/// `delegation-bound`: that router knows no delegated tokens. Kills: a facet that
+/// recognises delegation whatever its router does.
+#[tokio::test(flavor = "multi_thread")]
+async fn m8_mcp_facet_follows_its_routers_recognition() {
+    for b in backends() {
+        let n = b.name;
+        let st = build(b.store.clone(), Cfg { mcp: true, ..Cfg::default() });
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let (_g, dt) = deleg(&st, &token(&alice), &bob, wr()).await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2025-11-25")
+            .header(header::AUTHORIZATION, format!("Bearer {dt}"))
+            .body(Body::from(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_verbs", "arguments": {}}}).to_string()))
+            .unwrap();
+        let r = raw(crate::build_router_assembled(st.clone(), Vec::new(), false, false), req).await;
+        assert_eq!(r.json["result"]["isError"], json!(true), "[{n}] {}", r.text);
+        assert_ne!(
+            r.json["result"]["structuredContent"]["restact_code"],
+            json!("delegation-bound"),
+            "[{n}] a dark router does not recognise the token: {}",
+            r.text
+        );
+    }
+}
+
 /// Embedder custom routes (lib.rs ~1902). The handler never runs under a delegated
 /// token (read-only or write grant): `403` `delegation-bound`. Control: the subject's
 /// own bearer reaches it. Kills: the custom-route guard.
