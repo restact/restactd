@@ -1258,6 +1258,7 @@ advertised `revocationLatencySeconds` first.
 | `AUTHZ/DELEG-TRACES` | `$owner` of a delegated create is alice; the history entry has `deployedVia` = bob and no grant id; the event payload of a delegated data-plane write carries `actor` = bob | same, plus `verb-history` and `targeted-invalidation` |
 | `AUTHZ/DELEG-CLIENT` | code plus verifier gives a secret once; a second redeem fails; a wrong verifier consumes the code; a never-valid secret for the live grant gets `401` with a body identical to the `401` causes in `DELEG-EXCHANGE-MISMATCH` (D3 steps 4 and 5); the secret exchanges and returns a new secret; the old secret afterwards gets `401` and revokes the grant (the new secret then fails too) | `delegated-client-actors` |
 | `AUTHZ/DELEG-CLIENT-SUBJECT` | an ordinary bearer whose subject begins `client:` gets `401` on `GET /v1/tokens/grants` and on a `PUT`, the refused `PUT` creates nothing, and the refusal body does not say the prefix is reserved; alice's own bearer is `200` on the same requests | `delegated-client-actors` |
+| `AUTHZ/DELEG-BOUND-NOT-FORGEABLE` | a verb that throws `delegation-bound` with no refusal in its tree gets `422` and the response does not carry the code; a verb that propagates a real refusal through a composition hop gets `403 delegation-bound`, and the response carries the server's detail even when the verb rewrote the message | `delegated-tokens` |
 | `AUTHZ/DELEG-PROVENANCE` | `created` and `updated` carry subject and actor for a delegated write, and subject only otherwise; no member ever carries a grant id; a stranger gets the object's own refusal | `object-provenance` |
 | `AUTHZ/DELEG-ACTOR` | `actor()` returns bob in a direct call, a composition hop, a switched frame, a hook fired by a delegated write, a firing of a registration made under delegation, an asynchronous operation (where supported), and a stamped verb invoked by bob's own bearer; it returns `none` under bob's own bearer elsewhere and under alice's own | `identity-actor` |
 | `AUTHZ/DELEG-EVENT-ACTOR-FRAMES` | a write inside a verb invoked with the delegated token publishes `actor` = bob | `identity-actor`, plus `targeted-invalidation` |
@@ -1284,6 +1285,11 @@ advertised `revocationLatencySeconds` first.
     token, the MCP facet, and a principal `actor_token`), with the ordinary `unauthorized` problem
     and no mention of the prefix. Off, or with no signing secret, the token is not advertised and
     the prefix is an ordinary subject. Only the exact, case-sensitive prefix is reserved.
+  - **Guest-returned `delegation-bound` (restact#266):** a verb that throws the code with no
+    refusal in its invocation tree gets `422` and the response does not carry the code; a verb that
+    propagates a real refusal through a composition hop gets `403` with the host's detail even when
+    it rewrote the message; both under `RESTACT_ISOLATION=process`. The existing pins that a guest
+    cannot forge `forbidden` and the other reserved codes stay as they are.
   - **Off switch:**
     - booting off revokes every stored grant, and the routes answer `404`;
     - registration firings and stamped switches are refused;
@@ -1473,3 +1479,25 @@ source.**
   construction (the host's own tests) and any future public router API. The routes are still served, not refused at mount: a shared
   budget costs callers a `429` in place of a failure, never a valid proof (ruling 34).
 - `serve()` always supplies connect info, so the stock host is not affected.
+
+## Amendment (2026-10-08) — a guest-returned `delegation-bound` is honoured only on host-recorded propagation (restact#266)
+
+D7 and D6 c answer `403 delegation-bound`, and the host honours a reserved code a guest returns,
+on the premise that the guest is faithfully propagating a sub-invocation's host failure. For this
+code that premise is checkable, and it was not checked: a verb could throw the code itself (the
+host-error tag is public) and the bridge, and any client keying on it, would tell an agent to ask
+the user about a refusal that never happened.
+
+**The rule.** The host records, per invocation tree, the detail of the `delegation-bound` refusal
+it itself delivered (the stamp check at the authority switch, D6 c). A guest-returned
+`delegation-bound` keeps `403` and its code only if the tree holds that record, and then its detail
+is the recorded host detail, never the guest's text. Otherwise it is an ordinary application error:
+`422` `invalid-input`, with the guest's message and without the code. The record lives in host
+state and crosses nothing a guest can write; under `RESTACT_ISOLATION=process` the whole tree runs
+in the worker, which applies the same rule before the answer crosses the wire. Every other reserved
+code keeps today's behaviour. No protocol change: draft-00 §Errors is silent on which codes a guest
+may return.
+
+**Honest limit.** A verb whose tree really was refused, and that caught the refusal and then threw
+the code for another reason, still gets `403` with the host's detail. The words are true: the
+tree's authority was refused. The first refusal of a tree is the one recorded.

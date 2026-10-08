@@ -2973,6 +2973,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         "AUTHZ/DELEG-ELEVATED-DOOR",
         "AUTHZ/DELEG-ELEVATED-DOOR-POLICY",
         "AUTHZ/DELEG-ROLLBACK-RESTAMP",
+        "AUTHZ/DELEG-BOUND-NOT-FORGEABLE",
     ];
     if !has_js || !r.features.contains("runs-as-owner") {
         for id in stamp_ids {
@@ -3043,6 +3044,43 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 Some(src),
             )
         };
+
+    // A guest-returned `delegation-bound` is honoured only when the server really refused
+    // somewhere in the invocation tree (restact#266, ADR-0109 D7's amendment): a verb that merely
+    // throws the code is an ordinary application error (`422`) that does not carry it, a verb
+    // that propagates a real refusal gets `403 delegation-bound` in the server's words even when
+    // it rewrote the message.
+    r.run("AUTHZ/DELEG-BOUND-NOT-FORGEABLE", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            const FORGE: &[u8] = br#"function invoke(i){ throw new Error('\u0001restact-host-error\u0001delegation-bound\u0001FORGED'); }"#;
+            const HOP: &[u8] = br#"function invoke(i){ return compose("dgbf:act",""); }"#;
+            const REWRITE: &[u8] = br#"function invoke(i){ try { return compose("dgbf:act",""); } catch(e) { throw new Error('\u0001restact-host-error\u0001delegation-bound\u0001FORGED'); } }"#;
+            let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+            status(&deploy(c, &dt, "dgbf:act", "&runs_as=owner&exec=public", PLAIN_SRC)?, 201)?;
+            status(&deploy(c, ah, "dgbf:forge", "&exec=public", FORGE)?, 201)?;
+            status(&deploy(c, ah, "dgbf:hop", "&exec=public&calls=dgbf:act", HOP)?, 201)?;
+            status(&deploy(c, ah, "dgbf:rew", "&exec=public&calls=dgbf:act", REWRITE)?, 201)?;
+            // The stamp is live: the hop works, so the refusals below are the dead grant's.
+            status(&hit(c, bh, "dgbf:hop")?, 200)?;
+            grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
+            wait();
+            let forged = hit(c, bh, "dgbf:forge")?;
+            status(&forged, 422)?;
+            if forged.body.contains("delegation-bound") {
+                return Err(format!("a forged delegation-bound kept its code: {}", truncate(&forged.body)));
+            }
+            is_delegation_bound(&hit(c, bh, "dgbf:hop")?)?;
+            let rewritten = hit(c, bh, "dgbf:rew")?;
+            is_delegation_bound(&rewritten)?;
+            if rewritten.body.contains("FORGED") {
+                return Err(format!("guest text followed a trusted delegation-bound: {}", truncate(&rewritten.body)));
+            }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
 
     // The elevated door: a write grant lets the agent leave elevated code behind; it
     // pauses with the grant, and only the user's own re-save un-pauses it. (The

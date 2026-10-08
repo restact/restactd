@@ -1709,3 +1709,6 @@ when the host sent none) and its problem JSON still the `structuredContent`. It 
 place every tool's host refusal passes, so the object and verb writes all get it. Any other 403, or
 another code, keeps the generic rendering. The wording is deliberately not "you may not": the
 refusal is the delegated session's ceiling, not a verdict on the user.
+The host honours a verb-returned `delegation-bound` only when it really refused somewhere in that
+invocation tree, and then in its own words (restact#266), so the wording appears only for a real
+refusal; a verb that merely throws the code is a plain `422`.

@@ -424,6 +424,7 @@ impl WasmtimeExecutor {
             // Throwaway (single validate-only call, never shared) — ADR-0095's
             // per-tree call counter, minted fresh like `pool` just above.
             llm_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            delegation_refusal: Arc::new(Mutex::new(None)),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
