@@ -14,6 +14,9 @@ use serde_json::{json, Value};
 /// huge non-JSON body shouldn't get embedded whole into an `anyhow::Error` either).
 pub(crate) const SYNTHESIZED_DETAIL_LIMIT: usize = 1024;
 
+/// The `restact_code` of a 403 from a bound delegation grant (ADR-0109 D5).
+const DELEGATION_BOUND: &str = "delegation-bound";
+
 // `type` and `restact_verb` are parsed for API completeness (they're normative RFC
 // 9457 / REST/ACT problem members) but `into_tool_error`'s summary line doesn't use
 // them yet — kept for a future, richer error rendering rather than dropped.
@@ -104,7 +107,18 @@ impl Problem {
     /// caller should see, not a JSON-RPC protocol error (see `ServerHandler::call_tool`
     /// doc comment on the two MCP failure modes).
     pub fn into_tool_error(self) -> CallToolResult {
-        let line = format!("REST/ACT problem: {}", self.summary());
+        let bound = self.status == Some(403)
+            && self.restact_code.as_deref() == Some(DELEGATION_BOUND);
+        let line = if bound {
+            // ADR-0109: the session's delegated permission, not the user's, refused this.
+            format!(
+                "REST/ACT problem: delegation-bound (HTTP 403): the permission this session \
+                 acts under does not allow this; ask the user. Host detail: {}",
+                self.detail.as_deref().unwrap_or("")
+            )
+        } else {
+            format!("REST/ACT problem: {}", self.summary())
+        };
 
         let mut result = CallToolResult::structured_error(self.raw);
         result.content.insert(0, ContentBlock::text(line));

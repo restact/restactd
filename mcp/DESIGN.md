@@ -1685,3 +1685,27 @@ through the same checker `invoke_verb` uses; `topic` is a plain object path thro
 own floor); `event` is omitted when absent and refused when present but empty or not a string. An
 `id` is one segment of letters, digits and `-_.~`. A host 4xx/5xx is a tool error carrying the
 problem (`status` included), never a protocol error.
+
+### D28 — provenance reads, delegation stamps and the bound refusal (ADR-0109, M10)
+
+`get_provenance {path}` issues `GET /v1/<path>?meta=provenance` and returns the host's
+`{created, updated}` body verbatim (each `{subject, at}`, `updated` also `actor` when a delegated
+session wrote it). It is a READ tool: no flag, no write gate. It is listed when some host advertises
+`object-provenance` (the host always does; the tool is never tied to `delegated-tokens`) and is
+re-checked against a fresh discovery at call time, where the refusal names the token and sends
+nothing. The path goes through `route::data_path` like every object path (D24), and the body lives
+beside `get_policy` in `verb_admin.rs`, dispatched through `call_admin_tool_impl` like the other
+feature-gated reads. A caller who may not read the object gets the host's own refusal, which for a
+`$policy` object is the 404 `get_object` gets: the bridge adds nothing, so existence is never
+revealed.
+
+`get_verb` and `verb_history` pass the host's `boundVia` (descriptor) and `deployedVia` (per history
+entry) through verbatim; the bridge neither reads nor reshapes them. Only the tool descriptions
+changed, so a model knows to look for them.
+
+A `403` whose `restact_code` is `delegation-bound` becomes a tool error that says the permission
+this session acts under does not allow this and to ask the user, with the host's detail appended and
+its problem JSON still the `structuredContent`. It sits in `Problem::into_tool_error`, the one
+place every tool's host refusal passes, so the object and verb writes all get it. Any other 403, or
+another code, keeps the generic rendering. The wording is deliberately not "you may not": the
+refusal is the delegated session's ceiling, not a verdict on the user.

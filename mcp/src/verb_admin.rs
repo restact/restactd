@@ -65,6 +65,11 @@ struct PropsArgs {
 }
 
 #[derive(Debug, Deserialize)]
+struct PathArgs {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GetPolicyArgs {
     path: String,
     #[serde(default)]
@@ -326,6 +331,33 @@ pub(crate) async fn call(
                 "meta=policy"
             };
             match call.read_object(&format!("{}?{query}", args.path)).await {
+                Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
+                Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
+                Err(err) => tools::host_failure(err),
+            }
+        }
+        crate::admin_tools::GET_PROVENANCE => {
+            let args: PathArgs = deserialize_args(arguments, name)?;
+            crate::forge::require_non_empty("path", &args.path)?;
+            crate::route::data_path("path", &args.path)?;
+            let doc = match VerbsmithServer::discover_for_tool(host, bearer).await? {
+                Ok(doc) => doc,
+                Err(timed_out) => return Ok(timed_out),
+            };
+            if !doc.service.has_feature(crate::host::OBJECT_PROVENANCE) {
+                return Ok(tool_error(
+                    "get_provenance unavailable",
+                    &format!(
+                        "get_provenance needs the host's `{}` feature, which this host \
+                         does not advertise; nothing was sent",
+                        crate::host::OBJECT_PROVENANCE
+                    ),
+                ));
+            }
+            match call
+                .read_object(&format!("{}?meta=provenance", args.path))
+                .await
+            {
                 Ok(Invocation::Ok { body, .. }) => Ok(json_success_result(body)),
                 Ok(Invocation::Problem(problem)) => Ok(problem_result(problem)),
                 Err(err) => tools::host_failure(err),
