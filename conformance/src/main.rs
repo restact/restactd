@@ -2060,6 +2060,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     deleg_grant_checks(r, &ah, &bh, latency_secs);
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
+    deleg_provenance_checks(r, &ah, &bh, has_js);
 }
 
 // ---- ADR-0110: verb subscriptions are read-gated ---------------------------
@@ -3634,6 +3635,168 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 
 const PLAIN_SRC_RO: &[u8] = br#"function invoke(i){ return "plain"; }"#;
 const PLAIN_SRC_RO2: &[u8] = br#"function invoke(i){ return "plain2"; }"#;
+
+// ---- ADR-0109 D9/D10 (U3 Task 7): the provenance facet and the event actor in frames ---------
+//
+// AUTHZ/DELEG-PROVENANCE is gated on `object-provenance` (the facet's own token, D10 "Why a
+// separate token"). AUTHZ/DELEG-EVENT-ACTOR-FRAMES is gated on `identity-actor` (D9: writes in
+// every frame D6 binds carry the actor on a server advertising it), plus `targeted-invalidation`,
+// `lifecycle-hooks` and a JS tier to observe the payload. Both also need `delegated-tokens`.
+
+/// A path component unique to this run, so a persistent server's earlier objects cannot make
+/// "fresh object" assertions lie.
+fn run_uid() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{t:x}")
+}
+
+/// One `created`/`updated` member of a provenance body: only `subject`, `actor`, `at`; the given
+/// subject; the given actor (`None` = absent).
+fn check_prov_member(body: &serde_json::Value, member: &str, subject: &str, actor: Option<&str>) -> Result<(), String> {
+    let m = body[member].as_object().ok_or_else(|| format!("no `{member}` object in {body}"))?;
+    for k in m.keys() {
+        if !matches!(k.as_str(), "subject" | "actor" | "at") {
+            return Err(format!("`{member}` carries `{k}` (only subject, actor, at): {body}"));
+        }
+    }
+    if m.get("subject").and_then(|v| v.as_str()) != Some(subject) {
+        return Err(format!("`{member}.subject` must be {subject}: {body}"));
+    }
+    if m.get("actor").and_then(|v| v.as_str()) != actor {
+        return Err(format!("`{member}.actor` must be {actor:?} (None = absent): {body}"));
+    }
+    let at = m.get("at").and_then(|v| v.as_str()).unwrap_or("");
+    if at.len() != 20 || !at.ends_with('Z') || at.as_bytes()[10] != b'T' {
+        return Err(format!("`{member}.at` must be an RFC 3339 UTC instant: {body}"));
+    }
+    Ok(())
+}
+
+fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
+    const D: &str = "§Delegated tokens";
+    let groups = std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty()).map(|g| format!("Bearer {g}"));
+    let feat = |t: &str| r.features.contains(t);
+    let (has_deleg, has_ti, has_hooks) = (feat("delegated-tokens"), feat("targeted-invalidation"), feat("lifecycle-hooks"));
+    let any = |c: &Client| c.anonymous();
+
+    if has_deleg {
+        r.run("AUTHZ/DELEG-PROVENANCE", D, Level::Optional("object-provenance"), |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                let u = run_uid();
+                let (own, dlg, private) = (format!("dgpv{u}/own"), format!("dgpv{u}/deleg"), format!("dgpv{u}/priv"));
+                let facet = |auth: &str, path: &str| any(c).send("GET", &format!("/v1/{path}?meta=provenance"), &[("authorization", auth)], None);
+                // alice's own write: subject only.
+                put_obj_as(c, ah, &own, r#"{"v":"1"}"#)?;
+                let f = facet(ah, &own)?;
+                status(&f, 200)?;
+                let b = json_of(&f);
+                check_prov_member(&b, "created", "alice", None)?;
+                check_prov_member(&b, "updated", "alice", None)?;
+                // A delegated create and update carry the actor beside the subject.
+                let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
+                status(&any(c).send("PUT", &format!("/v1/{dlg}"), &hj, Some(br#"{"v":"1"}"#))?, 204)?;
+                let f = facet(ah, &dlg)?;
+                status(&f, 200)?;
+                let b = json_of(&f);
+                check_prov_member(&b, "created", "alice", Some("bob"))?;
+                check_prov_member(&b, "updated", "alice", Some("bob"))?;
+                if f.body.contains(&g) {
+                    return Err(format!("a grant id appeared in the facet: {}", truncate(&f.body)));
+                }
+                // A delegated UPDATE of alice's own object: `updated` gains the actor, `created` keeps none.
+                status(&any(c).send("PUT", &format!("/v1/{own}"), &hj, Some(br#"{"v":"2"}"#))?, 204)?;
+                let f = facet(ah, &own)?;
+                status(&f, 200)?;
+                let b = json_of(&f);
+                check_prov_member(&b, "created", "alice", None)?;
+                check_prov_member(&b, "updated", "alice", Some("bob"))?;
+                if f.body.contains(&g) {
+                    return Err(format!("a grant id appeared in the facet: {}", truncate(&f.body)));
+                }
+                // A later ordinary write by alice: the actor does not stick.
+                put_obj_as(c, ah, &own, r#"{"v":"3"}"#)?;
+                let f = facet(ah, &own)?;
+                status(&f, 200)?;
+                check_prov_member(&json_of(&f), "updated", "alice", None)?;
+                // Read-gated exactly like a GET: a stranger gets the object's own refusal.
+                if let Some(stranger) = &groups {
+                    put_obj_as(c, ah, &private, r#"{"v":"1","$policy":{"read":["owner"]}}"#)?;
+                    let get = any(c).send("GET", &format!("/v1/{private}"), &[("authorization", stranger)], None)?;
+                    if get.status == 200 {
+                        return Err("control: the stranger must not read the private object".into());
+                    }
+                    let fct = facet(stranger, &private)?;
+                    if fct.status != get.status || problem_code(&fct) != problem_code(&get) {
+                        return Err(format!("the stranger's facet must answer as GET does ({} {}): {} {}", get.status, problem_code(&get), fct.status, truncate(&fct.body)));
+                    }
+                }
+                Ok(())
+            })();
+            reap.reap(c);
+            res
+        });
+    } else {
+        r.skip("AUTHZ/DELEG-PROVENANCE", D, "needs delegated-tokens");
+    }
+
+    if has_deleg && has_js && has_ti && has_hooks {
+        r.run("AUTHZ/DELEG-EVENT-ACTOR-FRAMES", D, Level::Optional("identity-actor"), |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                let u = run_uid();
+                let (mark, tgt, act) = (format!("dgef{u}/mark"), format!("dgef{u}/tgt"), format!("dgef{u}/act"));
+                put_obj_as(c, ah, &mark, r#"{"s":"v"}"#)?;
+                put_obj_as(c, ah, &tgt, r#"{"v":"1"}"#)?;
+                put_obj_as(c, ah, &act, r#"{"v":"1"}"#)?;
+                // The action writes `tgt` from inside its frame, a different value each call.
+                let writer = format!(
+                    r#"function invoke(i){{ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); obj.setAt("{tgt}","k",String(n)); return String(n); }}"#
+                );
+                status(&deploy_kind(c, ah, &format!("{act}:run"), "action", "", writer.as_bytes())?, 201)?;
+                // The hook on `tgt` records the event payload it receives.
+                let hook = format!(r#"function invoke(i){{ obj.setAt("{mark}","ev",i); return "ok"; }}"#);
+                status(&deploy_kind(c, ah, &format!("{tgt}:onChange"), "action", "", hook.as_bytes())?, 201)?;
+                let ev = |c: &Client| -> serde_json::Value {
+                    let m = any(c).send("GET", &format!("/v1/{mark}"), &[("authorization", ah)], None).ok();
+                    m.and_then(|m| serde_json::from_str::<serde_json::Value>(&m.body).ok())
+                        .and_then(|v| v["ev"].as_str().and_then(|e| serde_json::from_str(e).ok()))
+                        .unwrap_or(serde_json::Value::Null)
+                };
+                // Control: alice's own call publishes no actor.
+                let own = any(c).send("POST", &format!("/v1/{act}:run"), &[("authorization", ah)], Some(b"x"))?;
+                status(&own, 200)?;
+                if !poll_body(c, ah, &mark, "onChange", 15)? {
+                    return Err("control: the hook did not fire for alice's own frame write".into());
+                }
+                let e = ev(c);
+                if e.get("actor").is_some() || e["subject"] != "alice" {
+                    return Err(format!("an ordinary frame write has subject alice and no actor: {e}"));
+                }
+                // Delegated: the same write, inside the verb's frame, carries actor = bob.
+                let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                let called = any(c).send("POST", &format!("/v1/{act}:run"), &[("authorization", dt.as_str())], Some(b"x"))?;
+                status(&called, 200)?;
+                if !poll_body(c, ah, &mark, "bob", 15)? {
+                    return Err(format!("the frame write's event never carried actor=bob; last payload: {}", ev(c)));
+                }
+                let e = ev(c);
+                if e["actor"] != "bob" || e["subject"] != "alice" || e.to_string().contains(&g) {
+                    return Err(format!("the frame write must publish actor=bob beside subject=alice and no grant id: {e}"));
+                }
+                Ok(())
+            })();
+            reap.reap(c);
+            res
+        });
+    } else {
+        r.skip("AUTHZ/DELEG-EVENT-ACTOR-FRAMES", D, "needs delegated-tokens, a JS tier, targeted-invalidation and lifecycle-hooks");
+    }
+}
 
 // ---- reporting ------------------------------------------------------------
 
