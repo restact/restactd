@@ -707,3 +707,87 @@ async fn prov_a_registration_firing_carries_the_actor() {
         stamp(&prov(w, &at, &own_t).await, "updated", &alice, None, &format!("[{n}] control firing"));
     }
 }
+
+// =========================================================================
+// D6 a, last bullet -- asynchronous operations (follow-up commit, ruling 48 Q6)
+// =========================================================================
+
+/// `POST` an action with `Prefer: respond-async`; returns the operation's id.
+async fn start_op(w: &W, tok: &str, route: &str) -> String {
+    let rq = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/{route}"))
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("prefer", "respond-async")
+        .body(Body::from("{}"))
+        .expect("request");
+    let resp = crate::grants::test_router(&w.st).oneshot(rq).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::ACCEPTED, "respond-async start");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let v: Value = serde_json::from_slice(&bytes).expect("202 body");
+    v["callId"].as_str().expect("callId").to_string()
+}
+
+/// Poll `/operations/<id>` as `tok` until `done` (30 s).
+async fn finish_op(w: &W, tok: &str, id: &str) -> Value {
+    for _ in 0..300 {
+        let r = w.req("GET", &format!("/operations/{id}"), Some(tok), None).await;
+        if r.json["done"] == true {
+            return r.json;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("operation {id} never finished");
+}
+
+/// D6 a: "An asynchronous operation started under delegation completes under the bounds
+/// captured when it started, and carries the actor." The operation spins, the grant is
+/// DELETED while it is in flight (before its write), and the write still commits as the
+/// captured subject, publishes `actor` = bob and records the actor in the facet. Control:
+/// an ordinary async operation of alice's publishes and records no actor.
+/// (The race between the revoke and the spin is benign for the assertions: if the spin
+/// finishes first the op simply completed under the live grant; what must hold either way
+/// is success + actor.)
+/// Kills: the continuation dropping the record (`start_async` carrying only a bool);
+/// re-checking liveness at completion; the actor lost between kickoff and continuation.
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_an_async_operation_started_under_delegation_carries_the_actor() {
+    for b in bk() {
+        let Some(p) = Pw::new(b.store.clone()) else {
+            return;
+        };
+        let (n, w) = (b.name, &p.w);
+        let (alice, at, bob, _bt) = pair();
+        let (tgt, act) = (uniq("at"), uniq("aa"));
+        w.obj(&at, &tgt).await;
+        w.obj(&at, &act).await;
+        let src = format!(
+            r#"function invoke(i){{ for(var k=0;k<400000;k++){{}} var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); obj.setAt("{tgt}","k",String(n)); return String(n); }}"#
+        );
+        w.must_deploy(&at, &format!("{act}:run"), "kind=action&exec=public", &src).await;
+
+        // Control: alice's own async operation.
+        let before = p.write_count(&tgt);
+        let id = start_op(w, &at, &format!("{act}:run")).await;
+        let done = finish_op(w, &at, &id).await;
+        assert!(done.get("error").is_none(), "[{n}] control op failed: {done}");
+        let own = p.writes_after(&tgt, before);
+        assert_eq!(own.len(), 1, "[{n}] {own:?}");
+        assert_eq!(own[0]["subject"], alice.as_str(), "[{n}] {own:?}");
+        assert!(own[0].get("actor").is_none(), "[{n}] control: no actor: {own:?}");
+
+        // Delegated: start, revoke mid-flight, complete.
+        let (g, dt) = w.grant(&at, &bob, false).await;
+        let before = p.write_count(&tgt);
+        let id = start_op(w, &dt, &format!("{act}:run")).await;
+        w.kill(&at, &g).await;
+        let done = finish_op(w, &at, &id).await;
+        assert!(done.get("error").is_none(), "[{n}] the op completes under the bounds captured at start: {done}");
+        let ev = p.writes_after(&tgt, before);
+        assert_eq!(ev.len(), 1, "[{n}] {ev:?}");
+        assert_eq!(ev[0]["subject"], alice.as_str(), "[{n}] {ev:?}");
+        assert_eq!(ev[0]["actor"], bob.as_str(), "[{n}] D6 a: the async write carries the actor: {ev:?}");
+        stamp(&prov(w, &at, &tgt).await, "updated", &alice, Some(&bob), &format!("[{n}] async write"));
+    }
+}
