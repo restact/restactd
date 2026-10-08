@@ -1685,6 +1685,179 @@ async fn deleg_rollback_by_the_subject_does_not_restamp() {
     }
 }
 
+// ---- Task 5 mutation-check additions (rust-host-engineer) --------------------
+// Each pins a branch the mutation pass found no original test could see.
+
+/// The actor's-own-registration rule is the ACTOR's only: a THIRD principal's
+/// schedule on a stamped target records no grant, so it fires once alice's
+/// re-save clears the stamp, even though the grant is dead. (While stamped and
+/// dead the switch refuses every caller, so only the post-re-save firing tells
+/// "recorded the grant" from "did not".)
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_a_third_principals_registration_on_a_stamped_target_records_no_grant() {
+    for b in bk() {
+        let n = b.name;
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, _bt) = pair();
+        let carol = uniq("carol");
+        let ct = token(&carol);
+        let tp = uniq("tp");
+        w.obj(&at, &tp).await;
+        let (g, dt) = w.grant(&at, &bob, false).await;
+        w.must_deploy(
+            &dt,
+            &format!("{tp}:act"),
+            "kind=action&runs_as=owner&exec=public",
+            COUNT,
+        )
+        .await;
+        w.schedule(&ct, &format!("{tp}:act")).await;
+        w.kill(&at, &g).await;
+        let pol = w
+            .req("GET", &format!("/v1/{tp}:act/policy"), Some(&at), None)
+            .await;
+        assert_eq!(
+            w.req(
+                "PUT",
+                &format!("/v1/{tp}:act/policy"),
+                Some(&at),
+                Some(pol.json)
+            )
+            .await
+            .status,
+            StatusCode::NO_CONTENT
+        );
+        w.sweep().await;
+        assert_eq!(
+            w.num(&at, &tp, "n").await,
+            1,
+            "[{n}] carol's schedule never followed bob's grant, so it fires"
+        );
+    }
+}
+
+/// A delegated write that leaves the verb NOT elevated keeps the earlier stamp
+/// (a delegated write never clears; it only replaces the stamp when it stamps).
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_a_delegated_non_elevating_write_keeps_the_stamp() {
+    for b in bk() {
+        let n = b.name;
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, _bt) = pair();
+        let k = uniq("ke");
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        w.must_deploy(
+            &dt,
+            &format!("{k}:act"),
+            "kind=action&runs_as=owner&exec=public",
+            &version("one"),
+        )
+        .await;
+        w.must_deploy(&dt, &format!("{k}:act"), "kind=action", &version("two"))
+            .await;
+        assert_eq!(
+            w.bound_via(&at, &format!("{k}:act")).await.as_deref(),
+            Some(bob.as_str()),
+            "[{n}] the later delegated, non-elevating write did not clear it"
+        );
+    }
+}
+
+/// A non-delegated rollback to an entry deployed under a grant stamps ONLY when
+/// the result is elevated or a hook: rolling back to a plain version of a plain
+/// verb leaves it unstamped.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_rollback_to_a_non_elevated_version_does_not_restamp() {
+    for b in bk() {
+        let n = b.name;
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, _bt) = pair();
+        let rn = uniq("rn");
+        w.must_deploy(
+            &at,
+            &format!("{rn}:act"),
+            "kind=action&exec=public",
+            &version("one"),
+        )
+        .await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        w.must_deploy(&dt, &format!("{rn}:act"), "kind=action", &version("two"))
+            .await;
+        w.must_deploy(
+            &at,
+            &format!("{rn}:act"),
+            "kind=action&exec=public",
+            &version("three"),
+        )
+        .await;
+        let (body, _) = head_entry(&w, &at, &format!("{rn}:act"), 0).await;
+        let r = w
+            .req(
+                "POST",
+                &format!("/v1/{rn}:act/rollback"),
+                Some(&at),
+                Some(body),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+        assert_eq!(
+            w.bound_via(&at, &format!("{rn}:act")).await,
+            None,
+            "[{n}] a plain result is never stamped by a rollback"
+        );
+    }
+}
+
+/// A delegated write that leaves the code unchanged (an unchanged policy
+/// re-save) does not claim the code: `deployedVia` stays absent.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_an_unchanged_delegated_policy_write_does_not_claim_the_code() {
+    for b in bk() {
+        let n = b.name;
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, _bt) = pair();
+        let up = uniq("up");
+        w.must_deploy(
+            &at,
+            &format!("{up}:act"),
+            "kind=action&exec=public",
+            &version("one"),
+        )
+        .await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        let pol = w
+            .req("GET", &format!("/v1/{up}:act/policy"), Some(&dt), None)
+            .await;
+        assert_eq!(
+            w.req(
+                "PUT",
+                &format!("/v1/{up}:act/policy"),
+                Some(&dt),
+                Some(pol.json)
+            )
+            .await
+            .status,
+            StatusCode::NO_CONTENT
+        );
+        let h = w
+            .req("GET", &format!("/v1/{up}:act/history"), Some(&at), None)
+            .await;
+        assert!(
+            h.json.get("deployedVia").is_none(),
+            "[{n}] alice's code is not bob's: {}",
+            h.text
+        );
+    }
+}
+
 // ---- one stamp-setting test per write kind ---------------------------------
 
 /// Write kind: a DEPLOYMENT. A delegated deploy that leaves the verb

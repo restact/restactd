@@ -999,6 +999,7 @@ async fn upload_module_inner(
 
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
 /// policy (GET/PUT), meta (GET). Each access is governed by the verb's policy.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn property_op(
     state: &Arc<AppState>,
     route: &str,
@@ -1055,6 +1056,7 @@ pub(crate) fn property_op(
 /// a registration at the concrete key), which is the key a `POST /v1/modules` to
 /// that path locks, so only the exact key serializes the two. A write at an
 /// instance path only READS the definition, so it needs no lock on it.
+#[allow(clippy::too_many_arguments)]
 fn property_op_inner(
     state: &Arc<AppState>,
     route: &str,
@@ -1081,6 +1083,7 @@ fn property_op_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn property_op_locked(
     state: &Arc<AppState>,
     route: &str,
