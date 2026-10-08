@@ -2846,17 +2846,23 @@ impl WasmtimeExecutor {
         &self.store
     }
 
-    /// Override the lifecycle-hook firing kill-switch (ADR-0035/0039). Production
-    /// derives it from `RESTACT_LIFECYCLE_HOOKS` in `new()` (which also covers the
-    /// isolation worker); this test-only seam builds an executor with hooks disabled
-    /// without touching process-global env.
-    /// Set the node's delegation switch (ADR-0109 D12). `serve()` passes the
-    /// validated boot value; `new()` otherwise derives it from the env, which is
-    /// also what a `RESTACT_ISOLATION=process` worker uses.
+    /// Set whether delegation is live on this node (ADR-0109 D12: the switch is
+    /// not off AND the node can sign). `serve()` passes its once-computed value;
+    /// `new()` otherwise derives it from the env, which is what a
+    /// `RESTACT_ISOLATION=process` worker is handed explicitly by its parent.
     pub fn set_delegation_enabled(&mut self, enabled: bool) {
         self.ctx.delegation_enabled = enabled;
     }
 
+    /// Is delegation live on this node (the value the stamp checks read)?
+    pub(crate) fn delegation_live(&self) -> bool {
+        self.ctx.delegation_enabled
+    }
+
+    /// Override the lifecycle-hook firing kill-switch (ADR-0035/0039). Production
+    /// derives it from `RESTACT_LIFECYCLE_HOOKS` in `new()` (which also covers the
+    /// isolation worker); this test-only seam builds an executor with hooks disabled
+    /// without touching process-global env.
     #[cfg(test)]
     pub fn set_hooks_enabled(&mut self, enabled: bool) {
         self.ctx.hooks_enabled = enabled;

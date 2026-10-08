@@ -676,7 +676,7 @@ async fn fire(
     // registration the agent set up for itself.
     if let Some(grant) = &rec.grant {
         if crate::delegation::paused(
-            state.delegation_enabled,
+            crate::grants::delegation_live(state),
             &*state.store,
             grant,
             true,

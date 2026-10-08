@@ -287,6 +287,11 @@ impl ProcessExecutor {
             .env_remove("RESTACT_QUOTA_FUEL")
             .env_remove("RESTACT_QUOTA_CALLS")
             .env_remove("RESTACT_JWT_SECRET")
+            // ADR-0109 D12: the worker cannot see the signing secret (removed
+            // above), so it is told the parent's computed liveness explicitly and
+            // never re-derives it from the switch alone. The `RESTACT_WORKER`
+            // re-exec returns before `serve()`, so it never revokes.
+            .env("RESTACT_DELEGATION", if self.inner.delegation_live() { "on" } else { "off" })
             // ADR-0100 D9 "env_remove extension" (amended 2026-09-22 to list
             // all nine): defence in depth, not the mechanism — the worker
             // never builds an exporter regardless, through the single
@@ -2047,6 +2052,39 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
         f();
         layer.spans_named("restact.invoke")
+    }
+
+    /// Fix round 2 (Minor 2, G10): the isolated site labels a delegated request's
+    /// invoke span `delegated` (and an ordinary one by its principal's shape).
+    #[test]
+    fn the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated() {
+        let Some(js_runner) = js_runner_bytes() else {
+            eprintln!("  (skip) js-runner.wasm unavailable");
+            return;
+        };
+        let Some((pe, _dir)) = process_executor_with_host() else {
+            eprintln!("  (skip) restact-host binary not built");
+            return;
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source(
+            "wrk:kind",
+            b"function invoke(i){ return 'ok'; }",
+            js_opts_with_policy(Policy::default_for("anonymous")),
+        )
+        .expect("deploy js verb");
+        let kind = |delegated: bool| {
+            let spans = capture_invoke_span(|| {
+                crate::delegation::with_invoke_delegated(delegated, || {
+                    pe.invoke("wrk:kind", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                        .expect("invoke");
+                });
+            });
+            assert_eq!(spans.len(), 1);
+            spans[0].fields.get(crate::telemetry::facade::CALLER_KIND).cloned()
+        };
+        assert_eq!(kind(false).as_deref(), Some("anonymous"), "control");
+        assert_eq!(kind(true).as_deref(), Some("delegated"));
     }
 
     /// There was no `RESTACT_ISOLATION=process` test at the HTTP seam (i.e.

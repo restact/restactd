@@ -148,15 +148,17 @@ impl WasmtimeExecutor {
                     crate::events::EventBus::new()
                 },
             ),
-            // Lifecycle-hook firing (ADR-0035/0039), on unless RESTACT_LIFECYCLE_HOOKS
-            // is off/0/false/no. Mirrors the AppState flag the discovery document
-            // advertises, but lives here because firing happens in the engine.
-            // An unrecognised value already refused the parent's boot; a worker
-            // inherits a validated one, so a parse error here reads as on.
+            // ADR-0109 D12: a parent's `serve()` overrides this with its computed
+            // liveness; a `RESTACT_ISOLATION=process` worker gets that value
+            // explicitly as `RESTACT_DELEGATION=on|off` from its parent's spawn.
+            // Fails CLOSED: an unparseable value reads as off.
             delegation_enabled: crate::grants::parse_delegation_switch(
                 std::env::var("RESTACT_DELEGATION").ok().as_deref(),
             )
-            .unwrap_or(true),
+            .unwrap_or(false),
+            // Lifecycle-hook firing (ADR-0035/0039), on unless RESTACT_LIFECYCLE_HOOKS
+            // is off/0/false/no. Mirrors the AppState flag the discovery document
+            // advertises, but lives here because firing happens in the engine.
             hooks_enabled: std::env::var("RESTACT_LIFECYCLE_HOOKS")
                 .ok()
                 .map(|v| {

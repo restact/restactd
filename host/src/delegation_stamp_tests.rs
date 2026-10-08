@@ -3357,3 +3357,140 @@ async fn m4_the_invoke_span_of_a_delegated_request_is_labelled_delegated() {
         assert_eq!(kind_of(&layer).as_deref(), Some("delegated"), "[{}] D9", b.name);
     }
 }
+
+// =========================================================================
+// Fix round 2: N1 (a node that cannot sign pauses), Minor 2 (label pins).
+// =========================================================================
+
+/// N1, site 3 in-crate: a node with NO signing secret (switch unset) over a
+/// peer's live grant skips the registration firing -- D12 liveness is "the
+/// switch is not off AND signing is possible". Site 1 and 2 read the executor's
+/// flag, which `serve()` sets from the same computed value; the real-binary pin
+/// is `host/tests/adr0109_delegation_nosign.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn n1_a_node_without_a_signing_secret_skips_a_peers_live_registration() {
+    for b in bk() {
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, _bt) = pair();
+        let sw = uniq("sw");
+        w.obj(&at, &sw).await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        w.must_deploy(&dt, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
+            .await;
+        let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
+        let exec = WasmtimeExecutor::new(w.store.clone()).expect("executor");
+        let st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+        let c = W::from(finish(st, &w.store), w.store.clone(), None);
+        // Counts are read through the signing node: node C cannot verify alice's token.
+        let before = w.num(&at, &sw, "n").await;
+        c.sweep().await;
+        assert_eq!(
+            w.num(&at, &sw, "n").await,
+            before,
+            "[{}] a node that cannot sign fired a peer's delegated registration",
+            b.name
+        );
+        w.sweep().await;
+        assert!(w.num(&at, &sw, "n").await > before, "[{}] control: the signing node fires it", b.name);
+    }
+}
+
+/// Minor 2 / G9: the delegated flag must not outlive its invoke on the blocking
+/// thread. 40 cycles of a delegated invoke followed by a schedule firing (a path
+/// that never enters the scope): every schedule invoke span says `user`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m4_the_delegated_label_does_not_leak_onto_a_schedule_firing() {
+    let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
+    let Some(w) = W::new(store) else {
+        return;
+    };
+    let (_alice, at, bob, _bt) = pair();
+    let (cnt, sc) = (uniq("cnt"), uniq("sc"));
+    w.obj(&at, &cnt).await;
+    w.obj(&at, &sc).await;
+    w.must_deploy(&at, &format!("{cnt}:act"), "kind=action", COUNT).await;
+    w.must_deploy(&at, &format!("{sc}:act"), "kind=action", COUNT).await;
+    let _sid = w.schedule(&at, &format!("{sc}:act")).await;
+    let (_g, dt) = w.grant(&at, &bob, false).await;
+    let (layer, _g1) = crate::spans_tests::install_capture();
+    for _ in 0..40 {
+        is_ok(&w.hit(&dt, &format!("{cnt}:act")).await, "delegated");
+        w.sweep().await;
+    }
+    let fired: Vec<_> = layer
+        .spans_named(crate::telemetry::facade::SPAN_INVOKE)
+        .into_iter()
+        .filter(|s| s.fields.values().any(|v| v.contains(&sc)))
+        .collect();
+    assert!(!fired.is_empty(), "the schedule fired: {:?}", layer.spans());
+    for s in fired {
+        assert_eq!(
+            s.fields.get(crate::telemetry::facade::CALLER_KIND).map(String::as_str),
+            Some("user"),
+            "a schedule firing inherited a delegated label: {:?}",
+            s.fields
+        );
+    }
+}
+
+/// Minor 2 / G11: a composition hop of a delegated request is `delegated` too.
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_a_composed_hop_of_a_delegated_request_is_labelled_delegated() {
+    let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
+    let Some(w) = W::new(store) else {
+        return;
+    };
+    let (_alice, at, bob, _bt) = pair();
+    let (f, hop) = (uniq("fn"), uniq("hop"));
+    w.must_deploy(&at, &format!("{f}:who"), "kind=function&exec=public", WHO).await;
+    let hop_src = format!(r#"function invoke(i){{ return compose("{f}:who",""); }}"#);
+    w.must_deploy(&at, &format!("{hop}:run"), &format!("kind=action&exec=public&calls={f}:who"), &hop_src)
+        .await;
+    let (_g, dt) = w.grant(&at, &bob, false).await;
+    let (layer, _g1) = crate::spans_tests::install_capture();
+    is_ok(&w.hit(&dt, &format!("{hop}:run")).await, "delegated hop");
+    let spans = layer.spans_named(crate::telemetry::facade::SPAN_INVOKE);
+    assert!(spans.len() >= 2, "root + hop: {:?}", layer.spans());
+    for s in &spans {
+        assert_eq!(
+            s.fields.get(crate::telemetry::facade::CALLER_KIND).map(String::as_str),
+            Some("delegated"),
+            "{:?}",
+            s.fields
+        );
+    }
+}
+
+/// Minor 2 / G13: a deploy under delegation records the lifecycle metric with
+/// `delegated`; an ordinary deploy records `user`.
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_a_delegated_deploy_records_the_lifecycle_metric_as_delegated() {
+    let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
+    let Some(w) = W::new(store) else {
+        return;
+    };
+    let (_alice, at, bob, _bt) = pair();
+    let o = uniq("o");
+    w.obj(&at, &o).await;
+    let (_g, dt) = w.grant(&at, &bob, false).await;
+    // Records for this test's unique object, in order.
+    let kinds = |verb: &str| -> Vec<&'static str> {
+        crate::telemetry::facade::LIFECYCLE_CALLERS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(route, _)| route.contains(verb))
+            .map(|(_, k)| *k)
+            .collect()
+    };
+    w.must_deploy(&at, &format!("{o}:a"), "kind=action", PLAIN).await;
+    assert_eq!(kinds(&format!("{o}:a")), vec!["user"], "control");
+    w.must_deploy(&dt, &format!("{o}:b"), "kind=action", PLAIN).await;
+    assert_eq!(kinds(&format!("{o}:b")), vec!["delegated"]);
+    // The property-op site (a code replace here) carries it too.
+    let r = w.src("PUT", &format!("/v1/{o}:b/code"), &dt, PLAIN).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    assert_eq!(kinds(&format!("{o}:b")), vec!["delegated", "delegated"], "property-op lifecycle site");
+}

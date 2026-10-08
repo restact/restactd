@@ -1096,7 +1096,13 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // backend) BEFORE the first request, and a revocation that cannot be
     // committed refuses boot. Parent-only, like the other boot interlocks: a
     // `RESTACT_WORKER` re-exec returns before `serve`.
-    let delegation_enabled = match grants::boot_delegation_switch_from_env(store.as_ref()) {
+    // The signing secret is read ONCE, here, because delegation's liveness needs it:
+    // `delegation_enabled` below is "the switch is not off AND the node can sign".
+    let jwt_secret = std::env::var("RESTACT_JWT_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(String::into_bytes);
+    let delegation_switch_on = match grants::boot_delegation_switch_from_env(store.as_ref()) {
         Ok(on) => {
             if !on {
                 tracing::warn!(
@@ -1111,6 +1117,21 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
+    // ADR-0109 D12: delegation is live when the switch is not off AND signing is
+    // possible ("enabled, when signing is possible"). Computed once; the
+    // advertisement, the routes, recognition, the executor's stamp checks, the
+    // registration firings and the worker processes all read this one value. A
+    // node that cannot sign PAUSES delegated code (grants are untouched and live
+    // again when it can sign); only the explicit `off` revokes.
+    let delegation_enabled = delegation_switch_on && jwt_secret.is_some();
+    // Quiet by default (an anonymous node is the common case); loud only when the
+    // operator set the switch explicitly.
+    if delegation_switch_on && !delegation_enabled && std::env::var_os("RESTACT_DELEGATION").is_some() {
+        tracing::warn!(
+            target: telemetry::facade::TARGET_BOOT,
+            "delegation: no RESTACT_JWT_SECRET, so delegated tokens cannot be signed; delegated code is paused (stored grants are kept)"
+        );
+    }
     // The coordinator + quota ledger are shared (ADR-0050): the executor uses them for
     // write locks / metering, and the schedule loop (via AppState) claims through the
     // same coordinator — all over one backend. `shared` (idempotency + async ops) is
@@ -1200,10 +1221,6 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
 
     // Auth: a configured HS256 secret enables bearer-JWT validation; otherwise
     // the host is anonymous-only (open), preserving the spike's behavior.
-    let jwt_secret = std::env::var("RESTACT_JWT_SECRET")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(String::into_bytes);
     println!(
         "auth: {}",
         if jwt_secret.is_some() {
@@ -1372,9 +1389,8 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
-        // ADR-0109 D12: the boot's resolved switch. Discovery, the stock
-        // router's mounting and recognition all read it with `jwt_secret`
-        // (`grants::delegation_live`), so they are all on or all off.
+        // ADR-0109 D12: the boot's resolved liveness (switch not off AND able to
+        // sign), the same value the executor and the workers were given.
         delegation_enabled,
         exec,
         jwt_secret,

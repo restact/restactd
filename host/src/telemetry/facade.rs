@@ -1314,6 +1314,11 @@ pub(crate) fn property_lifecycle_op(prop: &str, method: &axum::http::Method) -> 
 /// recorded (review B1) — never the caller's raw route text, which an
 /// unauthenticated caller can set to anything up to the URI cap.
 pub(crate) fn record_lifecycle(op: LifecycleOp, outcome_ok: bool, caller_kind: &'static str, route_pattern: &str) {
+    #[cfg(test)]
+    LIFECYCLE_CALLERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((route_pattern.to_string(), caller_kind));
     let a = [
         (LIFECYCLE_OP, op.as_str().to_string()),
         (LIFECYCLE_OUTCOME, if outcome_ok { "ok".to_string() } else { "error".to_string() }),
@@ -1322,6 +1327,14 @@ pub(crate) fn record_lifecycle(op: LifecycleOp, outcome_ok: bool, caller_kind: &
     ];
     crate::telemetry::metrics::add_counter(M_VERB_LIFECYCLE, 1, &a);
 }
+
+/// Test seam: `(route pattern, caller_kind)` of every [`record_lifecycle`] in the
+/// process (the metric itself is not capturable in default-feature lib tests; a
+/// property op records on a blocking thread, so this is not thread-local). A test
+/// filters by its own unique route.
+#[cfg(test)]
+pub(crate) static LIFECYCLE_CALLERS: std::sync::Mutex<Vec<(String, &'static str)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// `restact.egress.calls`/`.duration` (`restact.connector` REMOVED from
 /// both — 2026-09 orchestrator ruling: it is a caller-mintable object path,
