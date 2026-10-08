@@ -45,10 +45,12 @@ mint_with() {
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"
 }
-ALICE=""; BOB=""; GINA=""
+ALICE=""; BOB=""; GINA=""; CLIENT=""
 if command -v openssl >/dev/null 2>&1; then
   ALICE="$(mint alice)"; BOB="$(mint bob)"
   GINA="$(mint_with gina '"groups":["builders"]')"
+  # An ordinary bearer whose subject begins `client:` (ADR-0109 D8's reservation: AUTHZ/DELEG-CLIENT-SUBJECT).
+  CLIENT="$(mint client:conformance)"
 fi
 # M3: a host with auth configured refuses ANONYMOUS mutations (so an unauthenticated
 # attacker can't seize anonymously-owned resources). So enable host auth ONLY when we
@@ -108,8 +110,8 @@ run_against() {
   RESTACT_FIX_DEMO="$DEMO" RESTACT_FIX_WC="$WC" RESTACT_FIX_NET="$NET" \
     RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
-    RESTACT_TOKEN_GROUPS="$GINA" \
-    RESTACT_CONFORMANCE_REQUIRE_FEATURES="$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,identity-actor,object-provenance')" \
+    RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance')" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
     RESTACT_BASE_URL="http://127.0.0.1:8080" \
     ./target/debug/restact-conformance || RC=1

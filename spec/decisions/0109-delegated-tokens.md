@@ -1226,6 +1226,7 @@ These are proposed for `conformance/src/main.rs`. Every case is gated by
 **Principals.**
 - `RESTACT_TOKEN_ALICE`: the subject.
 - `RESTACT_TOKEN_BOB`: a principal actor.
+- `RESTACT_TOKEN_CLIENT`: an ordinary bearer whose subject begins `client:`, used only by `AUTHZ/DELEG-CLIENT-SUBJECT`, which skips without it.
 - `RESTACT_TOKEN_GROUPS`: a principal holding groups, used as a role-bearing subject or actor, and
   otherwise as a stranger.
 
@@ -1256,6 +1257,7 @@ advertised `revocationLatencySeconds` first.
 | `AUTHZ/DELEG-REFUSED-SURFACES` | SSE subscribe, the MCP facet, and (on the reference host) an embedder custom route and `/admin/checkpoint` each get `403` | same, plus `event-subscriptions` and the MCP facet's token |
 | `AUTHZ/DELEG-TRACES` | `$owner` of a delegated create is alice; the history entry has `deployedVia` = bob and no grant id; the event payload of a delegated data-plane write carries `actor` = bob | same, plus `verb-history` and `targeted-invalidation` |
 | `AUTHZ/DELEG-CLIENT` | code plus verifier gives a secret once; a second redeem fails; a wrong verifier consumes the code; a never-valid secret for the live grant gets `401` with a body identical to the `401` causes in `DELEG-EXCHANGE-MISMATCH` (D3 steps 4 and 5); the secret exchanges and returns a new secret; the old secret afterwards gets `401` and revokes the grant (the new secret then fails too) | `delegated-client-actors` |
+| `AUTHZ/DELEG-CLIENT-SUBJECT` | an ordinary bearer whose subject begins `client:` gets `401` on `GET /v1/tokens/grants` and on a `PUT`, the refused `PUT` creates nothing, and the refusal body does not say the prefix is reserved; alice's own bearer is `200` on the same requests | `delegated-client-actors` |
 | `AUTHZ/DELEG-PROVENANCE` | `created` and `updated` carry subject and actor for a delegated write, and subject only otherwise; no member ever carries a grant id; a stranger gets the object's own refusal | `object-provenance` |
 | `AUTHZ/DELEG-ACTOR` | `actor()` returns bob in a direct call, a composition hop, a switched frame, a hook fired by a delegated write, a firing of a registration made under delegation, an asynchronous operation (where supported), and a stamped verb invoked by bob's own bearer; it returns `none` under bob's own bearer elsewhere and under alice's own | `identity-actor` |
 | `AUTHZ/DELEG-EVENT-ACTOR-FRAMES` | a write inside a verb invoked with the delegated token publishes `actor` = bob | `identity-actor`, plus `targeted-invalidation` |
@@ -1276,6 +1278,12 @@ advertised `revocationLatencySeconds` first.
   - Every conformance row above, as a host test.
   - **Trusted header:** a request carrying a trusted identity header and a delegated bearer gets
     `401`, and the same header with an ordinary bearer behaves as today.
+  - **Client-subject reservation (D8):** on a server advertising `delegated-client-actors`, an
+    ordinary credential whose subject begins `client:` gets `401` on every ordinary authentication
+    path (the HS256 bearer, a path-scoped sub-token, the trusted identity header, an OIDC-verified
+    token, the MCP facet, and a principal `actor_token`), with the ordinary `unauthorized` problem
+    and no mention of the prefix. Off, or with no signing secret, the token is not advertised and
+    the prefix is an ordinary subject. Only the exact, case-sensitive prefix is reserved.
   - **Off switch:**
     - booting off revokes every stored grant, and the routes answer `404`;
     - registration firings and stamped switches are refused;

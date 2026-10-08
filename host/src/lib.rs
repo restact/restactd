@@ -127,6 +127,8 @@ mod delegation_stamp_tests;
 #[cfg(test)]
 mod delegation_advert_tests;
 #[cfg(test)]
+mod delegation_client_subject_tests;
+#[cfg(test)]
 mod http_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
@@ -2684,7 +2686,7 @@ async fn authenticate_request_inner(
                 "",
             ));
         }
-        return Ok((p, Some("trusted-header"), None));
+        return reserve_client_subject(p).map(|p| (p, Some("trusted-header"), None));
     }
     if let Some(verifier) = &state.oidc {
         if let Some(token) = verifier.extract_bearer(headers) {
@@ -2693,7 +2695,7 @@ async fn authenticate_request_inner(
             // The verify is sync + may block on a JWKS fetch — run it off the
             // async reactor.
             match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
-                Ok(Ok(p)) => return Ok((p, Some("oidc"), None)),
+                Ok(Ok(p)) => return reserve_client_subject(p).map(|p| (p, Some("oidc"), None)),
                 Ok(Err(e)) => {
                     // MOD-A1: fail CLOSED. A token that WAS an OIDC token but failed
                     // verification (bad signature, expired, wrong audience, unknown
@@ -2741,7 +2743,7 @@ async fn authenticate_request_inner(
         }
     }
     match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
-        Ok(p) => Ok((p, mechanism, None)),
+        Ok(p) => reserve_client_subject(p).map(|p| (p, mechanism, None)),
         Err(AuthError::InvalidToken(m)) => Err(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -2749,6 +2751,29 @@ async fn authenticate_request_inner(
             "",
         )),
     }
+}
+
+/// ADR-0109 D8: "On a server advertising this token, no ordinary credential whose
+/// subject begins with `client:` authenticates (`401`)", so that no principal can
+/// pose as a client actor in `actor()` and provenance. Applied to the principal of
+/// every ORDINARY authentication path (trusted header, OIDC, HS256 bearer including
+/// the path-scoped sub-token), and never to the delegated principal, whose subject is
+/// the grant's and whose client actor is carried beside it. "Advertising" is
+/// `delegation_recognised()`: the router's recognition is the same predicate
+/// (`grants::delegation_live`) that advertises `delegated-client-actors`. The refusal
+/// is the ordinary unauthenticated problem and does not say why, so the reserved
+/// prefix is not an oracle.
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+fn reserve_client_subject(p: Principal) -> Result<Principal, Response> {
+    if delegation_recognised() && p.subject.as_deref().is_some_and(|s| s.starts_with("client:")) {
+        return Err(problem(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "invalid bearer token: the credential is not accepted".into(),
+            "",
+        ));
+    }
+    Ok(p)
 }
 
 /// The bearer token of an `Authorization` header (MIN-5: the `Bearer` auth-scheme

@@ -2933,6 +2933,41 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         res
     });
 
+    // ---- delegated-client-actors (D8): the `client:` subject reservation ----
+    // `RESTACT_TOKEN_CLIENT` is an ordinary bearer whose subject begins `client:` (the harness
+    // signs it with the host's secret; the suite never holds the secret). A server advertising the
+    // token refuses it `401` everywhere, so a principal cannot pose as a client actor in `actor()`
+    // and provenance. Alice's own bearer is the control, so a red run names the missing rule.
+    match std::env::var("RESTACT_TOKEN_CLIENT").ok().filter(|s| !s.is_empty()) {
+        Some(ct) => {
+            let ct = format!("Bearer {ct}");
+            r.run("AUTHZ/DELEG-CLIENT-SUBJECT", D, Level::Optional("delegated-client-actors"), |c| {
+                let obj = format!("dgcs{}/probe", run_uid());
+                let get = |auth: &str, path: &str| c.anonymous().send("GET", path, &[("authorization", auth)], None);
+                status(&get(ah, GRANTS)?, 200)?;
+                put_obj_as(c, ah, &obj, r#"{"v":"1"}"#)?;
+                status(&get(ah, &format!("/v1/{obj}"))?, 200)?;
+                let refused = get(&ct, GRANTS)?;
+                status(&refused, 401)?;
+                let put = c.anonymous().send(
+                    "PUT",
+                    &format!("/v1/{obj}-by-client"),
+                    &[("authorization", ct.as_str()), ("content-type", "application/json")],
+                    Some(br#"{"v":"1"}"#),
+                )?;
+                status(&put, 401)?;
+                // The refusal is the ordinary unauthenticated problem: it does not say why.
+                let low = refused.body.to_lowercase();
+                if low.contains("reserved") || low.contains("client:") {
+                    return Err(format!("the refusal reveals the reservation: {}", truncate(&refused.body)));
+                }
+                // A refused write has no effect.
+                status(&get(ah, &format!("/v1/{obj}-by-client"))?, 404)
+            });
+        }
+        None => r.skip("AUTHZ/DELEG-CLIENT-SUBJECT", D, "needs RESTACT_TOKEN_CLIENT"),
+    }
+
     // ---- D6 c: the stamp --------------------------------------------------------------
     let stamp_ids = [
         "AUTHZ/DELEG-ELEVATED-DOOR",
