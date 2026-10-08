@@ -32,6 +32,8 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"$policy":{"write":["owner","group:builders"]}}' "$BASE/v1/rooms/lobby"
 # read the effective policy back (gated on manage authority):
 curl -gsS "$BASE/v1/rooms/lobby?meta=policy"        # add &raw=1 for only-explicit
+# who created / last wrote it (read-gated like a GET; needs `object-provenance`):
+curl -gsS "$BASE/v1/rooms/lobby?meta=provenance"    # {created,updated}:{subject,actor?,at}; never a grant id
 # ownership TRANSFER (owner-only, irreversible, subject not validated):
 curl -gsS -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"$owner":"bob"}' "$BASE/v1/rooms/lobby"

@@ -104,6 +104,13 @@ Boundaries (ADR-0023):
     current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
     `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
     `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty).
+  - `GET /v1/<obj>?meta=provenance` (feature `object-provenance`, ADR-0109 D10) returns
+    `{created, updated}`, each `{subject, actor?, at}` — who created and last wrote the object
+    (every committed mutation, `$policy`/`$owner` and blob writes included), `actor` only for a
+    write made under delegation, **never a grant id**; `at` is RFC 3339 UTC to the second. It is
+    read-gated by the object's own `read` (a denied or missing object answers as a `GET` does,
+    `404`), never part of the representation, and `{}` for an object last written before the
+    feature existed.
   - `$owner` — ownership **transfer**: `PUT /v1/<obj> {"$owner":"<subject>"}` reassigns the owner,
     permitted **owner-only** (the current owner; a delegated write-manager cannot seize it — *grant*
     authority via `$policy.write`, *transfer* via `$owner`). An empty subject is `400`. **Transfer is
