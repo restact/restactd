@@ -139,7 +139,7 @@ a real ~215-record book library.
 ### Local test prerequisites
 
 The black-box milestone suites (`make mcp-black-box` from the repo root, or the individual
-`mcp/scripts/m0-bridge.sh` … `m8-invoke.sh`) are shell scripts that assert over MCP, so
+`mcp/scripts/m0-bridge.sh` … `m10-provenance.sh`) are shell scripts that assert over MCP, so
 they additionally need `jq` and `shellcheck` on `PATH`, plus a locally built REST/ACT host and its
 JS runner, built once from the workspace root. (`cargo test -p verbsmith` runs only the crate's
 unit tests and needs none of that.)
@@ -253,7 +253,7 @@ This crate lives at `mcp/` in the restact Cargo workspace (vendored, not a sibli
 |---|---|
 | `mcp/src/` | the bridge (Rust; matches the REST/ACT family's pure-Rust, strict-lint posture) |
 | `mcp/tests/` | unit tests + `fixtures/` (suite-owned OpenAPI fixtures) |
-| `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m8-invoke.sh`) + `fixtures/` |
+| `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m10-provenance.sh`) + `fixtures/` |
 | `mcp/DESIGN.md` | design rationale, per milestone |
 | `mcp/SPEC-GAPS.md` | tracked gaps in the REST/ACT standard the bridge surfaced |
 | `mcp/Cargo.toml` | crate manifest (workspace member; `verbsmith` binary) |
