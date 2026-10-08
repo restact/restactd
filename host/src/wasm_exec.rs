@@ -165,6 +165,12 @@ pub(crate) struct ExecCtx {
     /// (`RESTACT_LIFECYCLE_HOOKS=off`), the host never fires `on<Event>` hook verbs
     /// — closing the denial-of-wallet / amplification surface. Default on.
     hooks_enabled: bool,
+    /// `RESTACT_DELEGATION` (ADR-0109 D12): false when this node runs with
+    /// delegation switched off. The D6 b/c stamp checks treat every grant as not
+    /// live then, even one another node created after boot. Read from the env
+    /// like `hooks_enabled`, so a `RESTACT_ISOLATION=process` worker (which
+    /// inherits it and never revokes) agrees with its parent.
+    delegation_enabled: bool,
     /// Event auto-publish kill-switch (ADR-0039). When false
     /// (`RESTACT_DISABLE_EVENTS=1`), the host does not auto-publish lifecycle events
     /// to the bus (the SSE route + discovery token are withheld in parallel). The
@@ -447,7 +453,7 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     // its grant is live and write (hooks are actions, so a read-only grant
     // pauses them too). The skip is final -- not redelivered -- and logged.
     if let Some(stamp) = &dv.elevated {
-        if crate::delegation::paused(&*ctx.store, &stamp.grant, true) {
+        if crate::delegation::paused(ctx.delegation_enabled, &*ctx.store, &stamp.grant, true) {
             let object_path = crate::egress::escape_field(object_path);
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
@@ -1412,12 +1418,13 @@ impl HostState {
         // `restact.invoke.duration`/`.fuel` (D5's route view) need the same
         // labels the span above already resolves — captured here so they
         // survive past the span's own borrow, for use after `invoke_core`.
+        let hop_caller_kind = crate::telemetry::facade::caller_kind_in_request(&self.principal);
         let metric_labels = resolved.as_ref().map(|(dv, _def_path, route)| {
             (
                 route.clone(),
                 dv.kind.as_str(),
                 crate::telemetry::facade::verb_tier(&dv.source_media_type),
-                crate::telemetry::facade::caller_kind(&self.principal),
+                hop_caller_kind,
             )
         });
         let span = resolved.map(|(dv, _def_path, route)| {
@@ -1434,7 +1441,7 @@ impl HostState {
                 // itself now lives in `verb_tier` (the facade), not here.
                 crate::telemetry::facade::verb_tier(&dv.source_media_type),
                 depth,
-                crate::telemetry::facade::caller_kind(&self.principal),
+                hop_caller_kind,
             )
         });
         let _entered = span.as_ref().map(tracing::Span::enter);
@@ -2498,7 +2505,12 @@ fn invoke_core(
         // a public function). Refused BEFORE the switch, so no owner authority
         // is ever lent to code a dead (or, for an action, read-only) grant left.
         if let Some(stamp) = &dv.elevated {
-            if crate::delegation::paused(&*ctx.store, &stamp.grant, dv.kind == VerbKind::Action) {
+            if crate::delegation::paused(
+                ctx.delegation_enabled,
+                &*ctx.store,
+                &stamp.grant,
+                dv.kind == VerbKind::Action,
+            ) {
                 return Err(InvokeError::Refused {
                     code: "delegation-bound".to_string(),
                     detail: format!(
@@ -2838,6 +2850,13 @@ impl WasmtimeExecutor {
     /// derives it from `RESTACT_LIFECYCLE_HOOKS` in `new()` (which also covers the
     /// isolation worker); this test-only seam builds an executor with hooks disabled
     /// without touching process-global env.
+    /// Set the node's delegation switch (ADR-0109 D12). `serve()` passes the
+    /// validated boot value; `new()` otherwise derives it from the env, which is
+    /// also what a `RESTACT_ISOLATION=process` worker uses.
+    pub fn set_delegation_enabled(&mut self, enabled: bool) {
+        self.ctx.delegation_enabled = enabled;
+    }
+
     #[cfg(test)]
     pub fn set_hooks_enabled(&mut self, enabled: bool) {
         self.ctx.hooks_enabled = enabled;
@@ -3000,6 +3019,9 @@ impl WasmtimeExecutor {
         // it up as parent; the actual `Err` (if denied) still comes from
         // `invoke_core`, so `restact.invoke.outcome` is unaffected.
         let policy_span = crate::telemetry::facade::policy_span();
+        // One label for the span AND the duration metric, so a test of the span
+        // pins the metric's value too.
+        let caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
         let span = {
             let _policy_entered = policy_span.enter();
             let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
@@ -3019,14 +3041,13 @@ impl WasmtimeExecutor {
                 dv.kind.as_str(),
                 crate::telemetry::facade::verb_tier(&dv.source_media_type),
                 0,
-                crate::telemetry::facade::caller_kind(principal),
+                caller_kind,
             )
         };
         let _entered = span.enter();
         let metric_start = std::time::Instant::now();
         let verb_kind = dv.kind.as_str();
         let verb_tier = crate::telemetry::facade::verb_tier(&dv.source_media_type);
-        let caller_kind = crate::telemetry::facade::caller_kind(principal);
         let record_outcome = |result: &std::result::Result<Vec<u8>, InvokeError>| {
             let outcome = crate::telemetry::facade::invoke_outcome(result);
             crate::telemetry::facade::record_invoke_outcome(&span, outcome);

@@ -151,6 +151,12 @@ impl WasmtimeExecutor {
             // Lifecycle-hook firing (ADR-0035/0039), on unless RESTACT_LIFECYCLE_HOOKS
             // is off/0/false/no. Mirrors the AppState flag the discovery document
             // advertises, but lives here because firing happens in the engine.
+            // An unrecognised value already refused the parent's boot; a worker
+            // inherits a validated one, so a parse error here reads as on.
+            delegation_enabled: crate::grants::parse_delegation_switch(
+                std::env::var("RESTACT_DELEGATION").ok().as_deref(),
+            )
+            .unwrap_or(true),
             hooks_enabled: std::env::var("RESTACT_LIFECYCLE_HOOKS")
                 .ok()
                 .map(|v| {

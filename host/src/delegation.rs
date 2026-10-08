@@ -91,7 +91,18 @@ pub(crate) enum GrantState {
     Write,
 }
 
-pub(crate) fn grant_state(store: &dyn crate::store::Store, grant: &str) -> GrantState {
+pub(crate) fn grant_state(
+    node_live: bool,
+    store: &dyn crate::store::Store,
+    grant: &str,
+) -> GrantState {
+    // ADR-0109 D12 "what off means" + multi-node: a node running with the switch
+    // off treats EVERY grant as not live, even one another node created after
+    // this node booted. This is the one seam the three D6 b/c sites share, so
+    // mixed settings fail closed at all of them.
+    if !node_live {
+        return GrantState::Dead;
+    }
     match store.grant(grant) {
         Ok(Some(g)) if g.binds_its_actor(crate::store::now_unix()) => {
             if g.read_only {
@@ -114,8 +125,13 @@ pub(crate) fn grant_state(store: &dyn crate::store::Store, grant: &str) -> Grant
 /// Is code that follows `grant` paused right now? A dead grant pauses everything;
 /// a read-only grant pauses actions (hooks and registration firings are actions)
 /// and lets a function run (D6 b/c, ruling 14: read-only blocks changes only).
-pub(crate) fn paused(store: &dyn crate::store::Store, grant: &str, is_action: bool) -> bool {
-    match grant_state(store, grant) {
+pub(crate) fn paused(
+    node_live: bool,
+    store: &dyn crate::store::Store,
+    grant: &str,
+    is_action: bool,
+) -> bool {
+    match grant_state(node_live, store, grant) {
         GrantState::Dead => true,
         GrantState::ReadOnly => is_action,
         GrantState::Write => false,
@@ -145,6 +161,32 @@ pub(crate) fn with_request_actor<R>(actor: Option<String>, f: impl FnOnce() -> R
     }
     let _restore = Restore(REQUEST_ACTOR.with(|c| c.replace(actor)));
     f()
+}
+
+thread_local! {
+    /// Is the invocation now running on this thread made under a delegation?
+    static INVOKE_DELEGATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` (a synchronous invoke on the blocking pool) as a delegated request
+/// or not. ADR-0109 D9: `restact.caller.kind` is `delegated` on the invoke span
+/// and metrics too. The executor has only the `Principal` (the record is never a
+/// field of it, D4 step 4), so the request path states it here, scoped to the one
+/// invoke and restored on exit. It reads a label, never an identity or a grant.
+pub(crate) fn with_invoke_delegated<R>(delegated: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INVOKE_DELEGATED.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(INVOKE_DELEGATED.with(|c| c.replace(delegated)));
+    f()
+}
+
+/// Is the invoke running on this thread a delegated request's?
+pub(crate) fn invoke_delegated() -> bool {
+    INVOKE_DELEGATED.with(std::cell::Cell::get)
 }
 
 /// The actor of the request whose own write is running on this thread, if it ran

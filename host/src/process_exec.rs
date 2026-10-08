@@ -873,12 +873,13 @@ impl Executor for ProcessExecutor {
                 );
             }
         }
+        let isolated_caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
         let metric_labels = info.as_ref().map(|i| {
             (
                 i.route.clone(),
                 i.kind.as_str(),
                 crate::telemetry::facade::verb_tier(&i.source_media_type),
-                crate::telemetry::facade::caller_kind(principal),
+                isolated_caller_kind,
             )
         });
         let span = info.as_ref().map(|i| {
@@ -887,7 +888,7 @@ impl Executor for ProcessExecutor {
                 i.kind.as_str(),
                 crate::telemetry::facade::verb_tier(&i.source_media_type),
                 0,
-                crate::telemetry::facade::caller_kind(principal),
+                isolated_caller_kind,
             )
         });
         drop(_policy_entered);

@@ -518,10 +518,11 @@ impl RestactMcpServer {
                 body,
                 None,
                 header_vec,
+                deleg.is_some(),
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, header_vec).await
+            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.is_some()).await
         };
         Ok(response_to_tool_result(resp).await)
     }

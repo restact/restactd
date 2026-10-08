@@ -471,7 +471,7 @@ pub(crate) async fn upload_module(
         // against); every other outcome records the fixed
         // `UNRESOLVED_ROUTE` sentinel instead.
         let route_pattern = p.verb.clone();
-        let caller_kind = crate::telemetry::facade::caller_kind(&principal);
+        let caller_kind = crate::telemetry::facade::caller_kind_for(&principal, deleg.as_ref());
         let resp = upload_module_inner(state, p, raw_query, headers, body, principal, deleg)
             .instrument(deploy_span)
             .await;
@@ -898,6 +898,9 @@ async fn upload_module_inner(
                 detail: "per-tenant quota exhausted".to_string(),
             });
         }
+        // ADR-0109 D9: the auto-created object's `onCreate` is a write the delegated
+        // request itself made, so it carries the actor like any data-plane write.
+        let req_actor = opts.stamp.via.as_ref().map(|v| v.actor.clone());
         let info = (if want_wasm {
             exec.deploy(&verb, &bytes, opts)
         } else {
@@ -905,7 +908,10 @@ async fn upload_module_inner(
         })
         .map_err(GateOrDeploy::Deploy)?;
         if let Some(obj) = auto_obj {
-            if let Err(e) = exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None) {
+            let put = crate::delegation::with_request_actor(req_actor, || {
+                exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None)
+            });
+            if let Err(e) = put {
                 // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix B-2(a)):
                 // `obj` is the DEPLOYER's own route's object path
                 // (`RESTACT_OBJECT_BINDING=auto-create`) -- can carry a raw
@@ -1042,7 +1048,7 @@ pub(crate) fn property_op(
         crate::telemetry::facade::record_lifecycle(
             op,
             resp.status().is_success(),
-            crate::telemetry::facade::caller_kind(principal),
+            crate::telemetry::facade::caller_kind_for(principal, deleg.as_ref()),
             route_pattern.as_deref().unwrap_or(crate::telemetry::facade::UNRESOLVED_ROUTE),
         );
     }

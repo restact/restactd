@@ -1453,10 +1453,12 @@ review's X1). Neither changes a behaviour the ADR approved; each states one the 
   the answer changes to `429`. It tells well-behaved callers to back off but does not protect the
   host's CPU or store from a flood, which is the operator's proxy to handle.
 
-**Honest limit 22. An embedder that serves the router without connect info rate-limits every
-caller as one source.**
-- The exchange and redeem limiters key on the TCP peer (limit 21). An embedder that serves
-  `build_router` without `into_make_service_with_connect_info` supplies none, so every caller
-  shares the one `unknown` bucket. The routes are still served, not refused at mount: a shared
+**Honest limit 22. A router served without connect info rate-limits every caller as one
+source.**
+- The exchange and redeem limiters key on the TCP peer (limit 21). A router built in-crate and
+  served without `into_make_service_with_connect_info` supplies none, so every caller shares
+  the one `unknown` bucket. No public API builds such a router today (`build_router*` are
+  `pub(crate)`; `run`/`run_default` always supply connect info), so this bites only in-crate
+  construction (the host's own tests) and any future public router API. The routes are still served, not refused at mount: a shared
   budget costs callers a `429` in place of a failure, never a valid proof (ruling 34).
 - `serve()` always supplies connect info, so the stock host is not affected.

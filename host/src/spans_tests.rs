@@ -249,7 +249,7 @@ async fn deploy_js_hdr(state: &Arc<AppState>, query: &str, hdr: (&str, &str), sr
 /// stand-in. Every span this facade mints is `tracing::info_span!` (INFO)
 /// and targeted at the facade module, so this filter still changes nothing
 /// any currently-pinned span/event assertion reads.
-fn install_capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
+pub(crate) fn install_capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
     let layer = CaptureLayer::new();
     let filtered = layer.clone().with_filter(crate::telemetry::export_filter());
     let subscriber = tracing_subscriber::registry().with(filtered);

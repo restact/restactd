@@ -675,7 +675,12 @@ async fn fire(
     // registration's OWN recorded grant, so re-saving the target never revives a
     // registration the agent set up for itself.
     if let Some(grant) = &rec.grant {
-        if crate::delegation::paused(&*state.store, grant, true) {
+        if crate::delegation::paused(
+            state.delegation_enabled,
+            &*state.store,
+            grant,
+            true,
+        ) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_REGISTRATIONS,
                 "[{} {}] not fired: its delegation (ADR-0109 D6 b) no longer allows it",

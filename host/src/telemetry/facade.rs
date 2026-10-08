@@ -45,7 +45,7 @@ pub(crate) const ENDUSER_ID: &str = "enduser.id";
 
 const AUTH_MECHANISM: &str = "restact.auth.mechanism";
 const AUTH_OUTCOME: &str = "restact.auth.outcome";
-const CALLER_KIND: &str = "restact.caller.kind";
+pub(crate) const CALLER_KIND: &str = "restact.caller.kind";
 /// ADR-0109 D9: the delegated actor and the grant id on the auth span (and the
 /// log appender's carried copy). Operator telemetry only; NEVER a metric
 /// attribute (cardinality), which `adr0100_deleg_attrs_not_metric.rs` pins.
@@ -160,6 +160,17 @@ pub(crate) fn caller_kind_for(
     deleg: Option<&crate::delegation::Delegation>,
 ) -> &'static str {
     if deleg.is_some() {
+        "delegated"
+    } else {
+        caller_kind(principal)
+    }
+}
+
+/// [`caller_kind`] for an invoke inside a request: `delegated` when the request
+/// path marked this invocation delegated (`delegation::with_invoke_delegated`),
+/// else the principal's shape. Composed hops of a delegated request share it.
+pub(crate) fn caller_kind_in_request(principal: &Principal) -> &'static str {
+    if crate::delegation::invoke_delegated() {
         "delegated"
     } else {
         caller_kind(principal)

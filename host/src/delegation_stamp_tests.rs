@@ -3119,3 +3119,241 @@ fn host_binary() -> Option<PathBuf> {
         })
         .clone()
 }
+
+// =========================================================================
+// ADR-0109 D12 multi-node: "A node running off treats every grant as not live,
+// even one another node created after that node booted. Mixed settings fail
+// closed." One test per D6 b/c site (fix round 1, B1).
+// =========================================================================
+
+/// Node A: the SAME store as `on`, delegation switched OFF -- booted off before
+/// the grant existed, so the boot revocation never saw it.
+fn off_node(store: &Arc<dyn Store>) -> W {
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    exec.set_delegation_enabled(false);
+    let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+    let st = finish(st, store);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("shared"));
+    st.delegation_enabled = false;
+    W::from(Arc::new(st), store.clone(), None)
+}
+
+/// Site 1: the authority switch into a stamped `runs_as=owner` verb. The
+/// stamp's grant is live in the shared store, written by node B.
+#[tokio::test(flavor = "multi_thread")]
+async fn b1_an_off_node_refuses_the_authority_switch_for_a_peers_live_grant() {
+    for b in bk() {
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, bt) = pair();
+        let sw = uniq("sw");
+        w.obj(&at, &sw).await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        w.must_deploy(
+            &dt,
+            &format!("{sw}:act"),
+            "kind=action&runs_as=owner&exec=public",
+            COUNT,
+        )
+        .await;
+        is_ok(&w.hit(&bt, &format!("{sw}:act")).await, "node B (on): live");
+        let a = off_node(&w.store);
+        bound(
+            &a.hit(&bt, &format!("{sw}:act")).await,
+            &format!("[{}] node A (off)", b.name),
+        );
+        // Control: node B is still serving it, so the refusal is the switch.
+        is_ok(&w.hit(&bt, &format!("{sw}:act")).await, "node B still live");
+    }
+}
+
+/// Site 3: a registration firing.
+#[tokio::test(flavor = "multi_thread")]
+async fn b1_an_off_node_skips_a_peers_live_registration() {
+    for b in bk() {
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, _bt) = pair();
+        let sw = uniq("sw");
+        w.obj(&at, &sw).await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        w.must_deploy(&dt, &format!("{sw}:act"), "kind=action&exec=public", COUNT)
+            .await;
+        let _sid = w.schedule(&dt, &format!("{sw}:act")).await;
+        let a = off_node(&w.store);
+        let before = a.num(&at, &sw, "n").await;
+        a.sweep().await;
+        assert_eq!(
+            a.num(&at, &sw, "n").await,
+            before,
+            "[{}] node A (off) fired a registration a peer's live grant made",
+            b.name
+        );
+        // Control: node B's sweep fires the very same registration.
+        w.sweep().await;
+        assert!(
+            w.num(&at, &sw, "n").await > before,
+            "[{}] control: node B (on) must fire it",
+            b.name
+        );
+    }
+}
+
+/// Site 2: a stamped hook firing.
+#[tokio::test(flavor = "multi_thread")]
+async fn b1_an_off_node_does_not_fire_a_peers_stamped_hook() {
+    for b in bk() {
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, _bt) = pair();
+        let (hk, hm) = (uniq("hk"), uniq("hm"));
+        w.obj(&at, &hk).await;
+        w.obj(&at, &hm).await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        w.must_deploy(
+            &dt,
+            &format!("{hk}:onChange"),
+            "kind=action",
+            &hook_src(&hm),
+        )
+        .await;
+        assert!(w.bound_via(&at, &format!("{hk}:onChange")).await.is_some());
+        let a = off_node(&w.store);
+        let r = a
+            .req("PUT", &format!("/v1/{hk}"), Some(&at), Some(json!({"seed": "2"})))
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+        assert_eq!(
+            a.text(&at, &hm, "saw").await,
+            "",
+            "[{}] node A (off) fired a stamped hook of a peer's live grant",
+            b.name
+        );
+        // Control: the same write on node B fires it.
+        let r = w
+            .req("PUT", &format!("/v1/{hk}"), Some(&at), Some(json!({"seed": "3"})))
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+        assert!(
+            !w.text(&at, &hm, "saw").await.is_empty(),
+            "[{}] control: node B (on) must fire the hook",
+            b.name
+        );
+    }
+}
+
+// =========================================================================
+// Fix round 1: M1 (the actor restore guard), M3 (auto-create), M4 (invoke-level
+// `restact.caller.kind`).
+// =========================================================================
+
+/// M1: a FAILED delegated write must not leave its actor on the blocking thread
+/// for a later write that never enters `with_request_actor` (an owner's
+/// verb-frame write). Alternates a failing delegated write with alice's own
+/// action, whose frame write publishes an event; no event may carry an actor.
+/// Mutation: `mem::forget(Restore(..))` in `with_request_actor` leaks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m1_verb_frame_writes_never_inherit_a_failed_delegated_writes_actor() {
+    for b in bk() {
+        if !have_runner() {
+            return;
+        }
+        let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
+        let bus = exec.event_bus();
+        let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let w = W::from(finish(st, &b.store), b.store.clone(), None);
+        let (_alice, at, bob, _bt) = pair();
+        let cnt = uniq("cnt");
+        w.obj(&at, &cnt).await;
+        w.must_deploy(&at, &format!("{cnt}:act"), "kind=action", COUNT).await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        let router = crate::build_router(w.st.clone(), Vec::new());
+        for _ in 0..40 {
+            let rq = Request::builder()
+                .method("PUT")
+                .uri(format!("/v1/{}", uniq("bad")))
+                .header(header::AUTHORIZATION, format!("Bearer {dt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::IF_MATCH, "\"nope\"")
+                .body(Body::from("{\"k\":\"v\"}"))
+                .unwrap();
+            let r = router.clone().oneshot(rq).await.unwrap();
+            assert_ne!(r.status(), StatusCode::NO_CONTENT);
+            let r = w.hit(&at, &format!("{cnt}:act")).await;
+            is_ok(&r, "alice's own action");
+        }
+        let (replay, _rx) = bus.subscribe(&cnt, 0);
+        assert!(!replay.is_empty(), "[{}] the frame writes publish events", b.name);
+        for e in replay.iter() {
+            let p: Value = serde_json::from_str(&e.data).unwrap_or(Value::Null);
+            assert!(
+                p.get("actor").is_none(),
+                "[{}] an alice verb-frame write carried a delegated actor: {p}",
+                b.name
+            );
+        }
+    }
+}
+
+/// M3: the `onCreate` of an object a delegated deploy auto-creates carries the
+/// request's actor like any other write the delegated request makes (D9).
+#[tokio::test(flavor = "multi_thread")]
+async fn m3_an_auto_created_object_of_a_delegated_deploy_publishes_the_actor() {
+    let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
+    if !have_runner() {
+        return;
+    }
+    let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+    let bus = exec.event_bus();
+    let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+    let st = finish(st, &store);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("shared"));
+    st.object_binding = crate::policy::ObjectBinding::AutoCreate;
+    let w = W::from(Arc::new(st), store.clone(), None);
+    let (alice, at, bob, _bt) = pair();
+    let (_g, dt) = w.grant(&at, &bob, false).await;
+    let ac = uniq("ac");
+    let r = w.deploy(&dt, &format!("{ac}:act"), "kind=action", PLAIN).await;
+    assert!(r.status.is_success(), "{} {}", r.status, r.text);
+    let (replay, _rx) = bus.subscribe(&ac, 0);
+    let creates: Vec<Value> = replay
+        .iter()
+        .filter_map(|e| serde_json::from_str::<Value>(&e.data).ok())
+        .filter(|p| p["event"] == "onCreate")
+        .collect();
+    assert_eq!(creates.len(), 1, "one onCreate for the auto-created object: {creates:?}");
+    assert_eq!(creates[0]["subject"], alice.as_str(), "{creates:?}");
+    assert_eq!(creates[0]["actor"], bob.as_str(), "D9: the actor rides the create: {creates:?}");
+}
+
+/// M4: `restact.caller.kind` is `delegated` on the INVOKE span of a delegated
+/// request (and, since span and duration metric share one label, on the metric),
+/// `user` for the same call on an ordinary bearer. Never an id.
+#[tokio::test(flavor = "multi_thread")]
+async fn m4_the_invoke_span_of_a_delegated_request_is_labelled_delegated() {
+    for b in bk() {
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, _bt) = pair();
+        let cnt = uniq("cnt");
+        w.obj(&at, &cnt).await;
+        w.must_deploy(&at, &format!("{cnt}:act"), "kind=action", COUNT).await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        let kind_of = |layer: &crate::telemetry::test_capture::CaptureLayer| {
+            let v = layer.spans_named(crate::telemetry::facade::SPAN_INVOKE);
+            assert_eq!(v.len(), 1, "one invoke span: {:?}", layer.spans());
+            v[0].fields.get(crate::telemetry::facade::CALLER_KIND).cloned()
+        };
+        let (layer, _g1) = crate::spans_tests::install_capture();
+        is_ok(&w.hit(&at, &format!("{cnt}:act")).await, "ordinary");
+        assert_eq!(kind_of(&layer).as_deref(), Some("user"), "control");
+        drop(_g1);
+        let (layer, _g2) = crate::spans_tests::install_capture();
+        is_ok(&w.hit(&dt, &format!("{cnt}:act")).await, "delegated");
+        assert_eq!(kind_of(&layer).as_deref(), Some("delegated"), "[{}] D9", b.name);
+    }
+}

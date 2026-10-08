@@ -1120,6 +1120,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
     quotas.log_config();
     let mut wexec = WasmtimeExecutor::with_backends(store.clone(), coordinator.clone(), quotas)?;
+    wexec.set_delegation_enabled(delegation_enabled);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
     // this (`build_worker_executor` never calls it; a worker never serves the
@@ -3532,7 +3533,7 @@ async fn handle_v1_inner(
                                     body
                                 };
                                 let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
-                                invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg))
+                                invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg), deleg.is_some())
                                     .await
                             }
                             VerbKind::Action => {
@@ -3540,7 +3541,7 @@ async fn handle_v1_inner(
                                     .get("idempotency-key")
                                     .and_then(|v| v.to_str().ok())
                                     .map(String::from);
-                                invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg)).await
+                                invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.is_some()).await
                             }
                         };
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
@@ -3698,7 +3699,7 @@ async fn handle_v1_inner(
                 // into `invoke_op` below, so a `RESTACT_ACCESS_LOG_INVOCATIONS`
                 // access line can still name who made the call.
                 let who = principal.label().to_string();
-                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg)).await;
+                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg), deleg.is_some()).await;
                 log_invocation_access("GET", &route, &who, resp.status());
                 resp
             }
@@ -3716,7 +3717,7 @@ async fn handle_v1_inner(
                     // carrying the RESPONSE the caller received (202, or a
                     // quota/saturation refusal), same as a synchronous call.
                     let who = principal.label().to_string();
-                    let resp = start_async(&state, &route, principal, body);
+                    let resp = start_async(&state, &route, principal, body, deleg.is_some());
                     log_invocation_access("POST", &route, &who, resp.status());
                     return resp;
                 }
@@ -3726,7 +3727,7 @@ async fn handle_v1_inner(
                     .and_then(|v| v.to_str().ok())
                     .map(String::from);
                 let who = principal.label().to_string();
-                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg)).await;
+                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.is_some()).await;
                 log_invocation_access("POST", &route, &who, resp.status());
                 resp
             }
