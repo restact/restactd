@@ -441,7 +441,7 @@ impl RestactMcpServer {
         crate::access_log("MCP", name, principal.label(), StatusCode::OK);
         let args = params.arguments.unwrap_or_default();
         match name {
-            INVOKE_VERB_TOOL => self.invoke_verb(args, principal, headers).await,
+            INVOKE_VERB_TOOL => self.invoke_verb(args, principal, headers, deleg).await,
             LIST_VERBS_TOOL => Ok(self.list_verbs()),
             LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal).await),
             GET_OBJECT_TOOL => Ok(self.get_object(args, &principal).await),
@@ -457,6 +457,7 @@ impl RestactMcpServer {
         args: JsonObject,
         principal: Principal,
         headers: axum::http::HeaderMap,
+        deleg: Option<crate::delegation::Delegation>,
     ) -> Result<CallToolResult, McpError> {
         let Some(route) = args
             .get("route")
@@ -493,7 +494,10 @@ impl RestactMcpServer {
             Some(v) => Bytes::from(serde_json::to_vec(v).unwrap_or_default()),
             None => Bytes::new(),
         };
-        let header_vec = crate::collect_request_headers(&headers, &None);
+        let header_vec = // `deleg` is always `None` here today (D7 refuses the facet under delegation
+        // above); it is threaded so that relaxing that refusal (#265, the single
+        // /mcp program) cannot hand a native verb the raw delegated bearer.
+        crate::collect_request_headers(&headers, &deleg);
         let resp = if kind == VerbKind::Function {
             invoke_op(
                 &self.state,

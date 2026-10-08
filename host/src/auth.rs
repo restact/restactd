@@ -422,6 +422,12 @@ pub(crate) fn scalar_claims_from_value(v: &serde_json::Value) -> BTreeMap<String
     let mut out = BTreeMap::new();
     if let serde_json::Value::Object(map) = v {
         for (k, val) in map {
+            // ADR-0109 D4: "An `act` claim on any other credential is ignored: it
+            // is not matchable and not recorded." Only the delegated principal's
+            // `act` is ever read, and only by `verified_delegated_claims`.
+            if k == "act" {
+                continue;
+            }
             let s = match val {
                 serde_json::Value::String(s) => s.clone(),
                 serde_json::Value::Number(n) => n.to_string(),

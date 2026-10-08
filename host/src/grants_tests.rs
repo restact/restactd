@@ -884,6 +884,10 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let live = rec(&alice, &bob);
         put_if_supported(&b.store, &live);
+        // Exchanged, so the 401 below is the ORDINARY router's refusal (ruling 35:
+        // recognition is on only for a router with the grants routes live), not the
+        // D4 no-recorded-exchange 401.
+        mark_exchanged(&b.store, &live.id);
         let at = token(&alice);
         let obj = uniq("ws");
         let put = send(crate::build_router(st.clone(), Vec::new()), "PUT", &format!("/v1/{obj}"), Some(&at), Some(json!({"name": "x"}))).await;
@@ -903,6 +907,10 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
             for method in ["GET", "HEAD"] {
                 let r = send(crate::build_router(st.clone(), Vec::new()), method, &format!("/v1/{obj}"), Some(&delegated), None).await;
                 assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] PR 1: a delegated token (aud={aud}) is refused 401, never served as alice: {}", r.text);
+                // Positive control: the very same token IS recognised, as alice, by a
+                // router assembled with the grants routes live.
+                let live_r = send(crate::grants::test_router(&st), method, &format!("/v1/{obj}"), Some(&delegated), None).await;
+                assert_eq!(live_r.status, StatusCode::OK, "[{n}] ruling 35 control: recognised on the live router (aud={aud}): {}", live_r.text);
             }
         }
     }

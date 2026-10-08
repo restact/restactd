@@ -70,6 +70,21 @@ fn native_probes(exec: &WasmtimeExecutor) {
     let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous"));
     spec.produces = Some("application/json".into());
     exec.register_native_verb("probe:poke", spec, poke);
+    // Header reporters on the other paths a request reaches a native verb by: an
+    // action on the verb arm, and the accessor `:get` (function) / `:update`
+    // (action) of the bare object `acc`.
+    for (route, kind) in [
+        ("probe:peekact", VerbKind::Action),
+        ("acc:get", VerbKind::Function),
+        ("acc:update", VerbKind::Action),
+    ] {
+        let h: NativeHandler = Arc::new(|ctx| {
+            Ok(json!({"auth": ctx.header("authorization").is_some()}).to_string().into_bytes())
+        });
+        let mut spec = NativeVerbSpec::new(kind, Policy::default_for("anonymous"));
+        spec.produces = Some("application/json".into());
+        exec.register_native_verb(route, spec, h);
+    }
 }
 
 fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
@@ -252,6 +267,27 @@ async fn d4_a_delegated_token_acts_as_the_subject() {
     }
 }
 
+/// M5: the same, for a CLIENT actor (D8): the token's `act.sub` is the client id,
+/// which `GrantRecord::actor_id` must match. Kills: a client-actor id that never
+/// matches (every client-actor delegated token 401).
+#[tokio::test(flavor = "multi_thread")]
+async fn d4_a_client_actor_delegated_token_acts_as_the_subject() {
+    let _g = crate::grants_exchange_tests::client_lock().await;
+    for b in backends() {
+        let n = b.name;
+        let st = st_of(&b.store);
+        let alice = uniq("alice");
+        let obj = mine(&st, &token(&alice)).await;
+        let (gid, secret, _cid) = crate::grants_exchange_tests::signed_in(&st, &token(&alice)).await;
+        assert!(matches!(stored(&b.store, &gid).expect("stored").actor, GrantActor::Client { .. }), "[{n}] a client grant");
+        let r = ok(xchg(&st, &gid, &secret, crate::grants_exchange_tests::SECRET_TYPE).await);
+        let dt = r.json["access_token"].as_str().expect("access_token").to_string();
+        let r = call(&st, "GET", &format!("/v1/{obj}"), Some(&dt), None).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] client-actor token acts as the subject: {}", r.text);
+        assert_eq!(r.json["k"], json!("v"), "[{n}] {}", r.text);
+    }
+}
+
 /// DELEG-REVOKE: an unexpired token is `401` on its NEXT request after `DELETE`
 /// of the grant. No cache (reference `revocationLatencySeconds` = 0). Kills: a
 /// token trusted without a grant lookup; a cached live state.
@@ -415,6 +451,16 @@ async fn d4_an_act_claim_on_any_other_credential_is_ignored() {
         // An ordinary bearer: a write is fine (it would be `delegation-bound` under the RO grant).
         let r = call(&st, "PUT", &format!("/v1/{obj}"), Some(&t), Some(json!({"k": "v"}))).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+        // D4: an `act` claim on any other credential is "not matchable", whatever
+        // its shape. A STRING `act` would be flattened to `claim:act=` by the scalar
+        // claim flattening; the `dept` claim on the same token proves the matcher
+        // path works (control).
+        let dave = uniq("dave");
+        let by_act = readable_by(&st, &token(&dave), &[&format!("claim:act={bob}")]).await;
+        let by_dept = readable_by(&st, &token(&dave), &["claim:dept=eng"]).await;
+        let s = token_with(&alice, json!({"act": bob, "dept": "eng"}));
+        assert_eq!(call(&st, "GET", &format!("/v1/{by_dept}"), Some(&s), None).await.status, StatusCode::OK, "[{n}] control: a scalar claim matches");
+        denied_by_policy(&call(&st, "GET", &format!("/v1/{by_act}"), Some(&s), None).await, &format!("[{n}] claim:act= must match nothing"));
     }
 }
 
@@ -839,6 +885,18 @@ async fn d7_embedder_custom_routes_are_refused() {
             bound(&get(dt).await, &format!("[{n}] {label} custom route"));
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1, "[{n}] the handler never ran under delegation");
+        // A delegated token whose authentication FAILS (revoked here; lapsed and
+        // never-exchanged alike) is refused too, never run as anonymous.
+        let (gid, dt) = deleg(&st, &token(&alice), &bob, wr()).await;
+        assert_eq!(call(&st, "DELETE", &format!("/v1/tokens/grants/{gid}"), Some(&token(&alice)), None).await.status, StatusCode::NO_CONTENT, "[{n}] revoke");
+        bound(&get(dt).await, &format!("[{n}] revoked delegated token on a custom route"));
+        let forged = forge(&alice, &bob, "no-such-grant");
+        bound(&get(forged).await, &format!("[{n}] unknown-grant delegated token on a custom route"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "[{n}] the handler never ran for a failing delegated token");
+        // Control: an ordinary token that fails authentication still reaches the
+        // handler as anonymous, as before.
+        let c = get("not-a-token".to_string()).await;
+        assert_eq!(c.status, StatusCode::OK, "[{n}] an invalid ordinary bearer is unchanged: {}", c.text);
     }
 }
 
@@ -994,6 +1052,25 @@ async fn d7_native_header_withholds_authorization_under_delegation() {
             assert_eq!(r.json["auth"], json!(false), "[{n}] {label}: a native verb is never handed the raw delegated bearer: {}", r.text);
             assert!(!r.text.contains(&dt), "[{n}] {label}");
         }
+        // The other three call sites of the header filter (D7 holds on every path
+        // a native verb is reached by): a verb-arm ACTION, and the accessor
+        // FUNCTION and ACTION. Controls first (the ordinary bearer's header is
+        // delivered on each), then the write grant (a read-only grant refuses the
+        // two actions before they run).
+        let paths: [(&str, &str, Option<Value>); 3] = [
+            ("POST", "/v1/probe:peekact", Some(json!({}))),
+            ("GET", "/v1/acc", None),
+            ("PUT", "/v1/acc", Some(json!({}))),
+        ];
+        let (_g, dw) = deleg(&st, &token(&alice), &bob, wr()).await;
+        for (m, uri, body) in paths {
+            let c = call(&st, m, uri, Some(&token(&alice)), body.clone()).await;
+            assert_eq!(c.status, StatusCode::OK, "[{n}] control {m} {uri}: {}", c.text);
+            assert_eq!(c.json["auth"], json!(true), "[{n}] control {m} {uri}: {}", c.text);
+            let r = call(&st, m, uri, Some(&dw), body).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] WR {m} {uri}: {}", r.text);
+            assert_eq!(r.json["auth"], json!(false), "[{n}] WR {m} {uri}: the raw delegated bearer is withheld: {}", r.text);
+        }
     }
 }
 
@@ -1042,6 +1119,9 @@ async fn d4_trusted_header_with_a_delegated_bearer_is_401() {
         // bearer is refused too (it can only refuse).
         let forged = crate::auth::mint_hs256(&json!({"sub": alice, "aud": crate::auth::DELEGATED_AUD, "exp": 9_999_999_999u64}), b"not-the-key");
         unauth(&send_h(&st, "GET", &uri, Some(&forged), &[("x-auth-user", &hdr)], None).await, &format!("[{n}] unverifiable delegated aud + header"));
+        // The array form of `aud` (RFC 7519 §4.1.3) names the audience too.
+        let forged_arr = crate::auth::mint_hs256(&json!({"sub": alice, "aud": ["other", crate::auth::DELEGATED_AUD], "exp": 9_999_999_999u64}), b"not-the-key");
+        unauth(&send_h(&st, "GET", &uri, Some(&forged_arr), &[("x-auth-user", &hdr)], None).await, &format!("[{n}] array-aud delegated bearer + header"));
 
     }
 }

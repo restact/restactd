@@ -44,7 +44,7 @@ use crate::store::{now_unix, GrantActor, GrantPatch, GrantRecord, GrantSnapshot,
 
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const SUBJECT_TYPE: &str = "urn:restact:params:oauth:token-type:grant";
-const SECRET_TYPE: &str = "urn:restact:params:oauth:token-type:grant-secret";
+pub(crate) const SECRET_TYPE: &str = "urn:restact:params:oauth:token-type:grant-secret";
 pub(crate) const ACCESS_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 const EXCHANGE: &str = "/v1/tokens/exchange";
 const REDEEM: &str = "/v1/tokens/grants/redeem";
@@ -947,7 +947,7 @@ static CLIENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Serialises the tests that touch the redeem clock, so the one test that skews
 /// it cannot expire another test's code.
-async fn client_lock() -> tokio::sync::MutexGuard<'static, ()> {
+pub(crate) async fn client_lock() -> tokio::sync::MutexGuard<'static, ()> {
     CLIENT_LOCK.lock().await
 }
 
@@ -992,7 +992,7 @@ async fn redeem(st: &Arc<AppState>, code: &str, verifier: &str) -> Resp {
 }
 
 /// Redeem the whole way: returns (grant id, first secret, actor id).
-async fn signed_in(st: &Arc<AppState>, owner_tok: &str) -> (String, String, String) {
+pub(crate) async fn signed_in(st: &Arc<AppState>, owner_tok: &str) -> (String, String, String) {
     let (g, v) = client_grant(st, owner_tok, json!({})).await;
     let r = ok(redeem(st, g["code"].as_str().unwrap(), &v).await);
     (

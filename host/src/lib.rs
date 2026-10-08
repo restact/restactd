@@ -1942,9 +1942,24 @@ fn custom_route_handler(
                 // wrong secret, ...) still reaches the handler exactly as
                 // before — it just carries the anonymous principal, which the
                 // mediated call refuses.
-                let (principal, deleg) = authenticate_in_span(&state, &parts.headers)
-                    .await
-                    .unwrap_or_else(|_| (Principal::anonymous(), None));
+                let (principal, deleg) = match authenticate_in_span(&state, &parts.headers).await {
+                    Ok(x) => x,
+                    Err(_) => {
+                        // A bearer that names the delegated audience is refused here,
+                        // whatever made authentication fail (revoked, lapsed, never
+                        // exchanged, a failing grant store): D7 refuses custom routes
+                        // under delegation, and the handler would otherwise run as
+                        // anonymous and still be handed the bearer. Refusal-only use
+                        // of the unverified `aud`, as in the trusted-header branch.
+                        if bearer_token(&parts.headers).is_some_and(auth::names_delegated_aud) {
+                            return delegation::bound(
+                                parts.uri.path(),
+                                "a delegated token may not use this surface (ADR-0109 D7)",
+                            );
+                        }
+                        (Principal::anonymous(), None)
+                    }
+                };
                 // ADR-0100 C.8 (D8 (iv)): this IS the authorizing resolution
                 // for every custom route (the doc comment above) — an
                 // adopted-or-linked traceparent here covers the whole D8
@@ -2590,13 +2605,7 @@ async fn authenticate_request_inner(
     // The HS256 bearer token, if the `Authorization` header carries one. MIN-5:
     // the `Bearer` auth-scheme is case-insensitive (RFC 9110 §11.1), so match it
     // that way rather than only `Bearer `/`bearer `.
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            let (scheme, rest) = s.split_once(' ')?;
-            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
-        });
+    let token = bearer_token(headers);
     if let Some(p) = auth::principal_from_trusted_headers(headers, &state.trusted_headers) {
         // ADR-0109 D4: a trusted identity header together with a bearer that
         // names the delegated audience is refused. Otherwise the proxy's
@@ -2675,6 +2684,18 @@ async fn authenticate_request_inner(
             "",
         )),
     }
+}
+
+/// The bearer token of an `Authorization` header (MIN-5: the `Bearer` auth-scheme
+/// is case-insensitive, RFC 9110 §11.1).
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            let (scheme, rest) = s.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
+        })
 }
 
 /// ADR-0109 D4, per request: load the grant the verified delegated token names,
