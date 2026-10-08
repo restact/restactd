@@ -52,6 +52,20 @@ impl Pw {
     /// As [`Pw::with_atomic`], running `setup` on the executor before it is shared (to
     /// register a native verb).
     fn with_setup(store: Arc<dyn Store>, atomic: bool, setup: impl FnOnce(&WasmtimeExecutor)) -> Option<Pw> {
+        Pw::build(store, atomic, Some(SECRET.to_vec()), setup)
+    }
+
+    /// A host with no signing secret (anonymous mode: unauthenticated callers may write).
+    fn anonymous_mode(store: Arc<dyn Store>) -> Option<Pw> {
+        Pw::build(store, false, None, |_| {})
+    }
+
+    fn build(
+        store: Arc<dyn Store>,
+        atomic: bool,
+        secret: Option<Vec<u8>>,
+        setup: impl FnOnce(&WasmtimeExecutor),
+    ) -> Option<Pw> {
         if !have_runner() {
             return None;
         }
@@ -59,7 +73,7 @@ impl Pw {
         exec.set_atomic_invocation(atomic);
         setup(&exec);
         let bus = exec.event_bus();
-        let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let st = crate::http_tests::mk_state(Arc::new(exec), secret, Default::default());
         Some(Pw { w: W::from(finish(st, &store), store, None), bus })
     }
 
@@ -959,5 +973,270 @@ async fn prov_a_native_verbs_writes_carry_the_actor() {
         let r = w.hit(&dt, &route).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
         stamp(&prov(w, &at, &nat).await, "updated", &alice, Some(&bob), &format!("[{n}] native verb's write"));
+    }
+}
+
+// =========================================================================
+// Fix round 1 (B1): the host-owned record never counts against the object caps
+// =========================================================================
+
+/// An object of `1023` properties (`p0..p1022`) plus `$owner`: exactly the key cap as a
+/// user counts it. Returns after asserting the first write landed.
+async fn at_key_cap(w: &W, tok: &str, name: &str) {
+    at_key_cap_n(w, tok, name, 1023).await;
+}
+
+async fn at_key_cap_n(w: &W, tok: &str, name: &str, props: usize) {
+    let body: serde_json::Map<String, Value> = (0..props).map(|i| (format!("p{i}"), json!("v"))).collect();
+    let r = w.req("PUT", &format!("/v1/{name}"), Some(tok), Some(Value::Object(body))).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{name} at the key cap: {}", r.text);
+}
+
+const REWRITER: &str = r#"function invoke(i){ obj.set("p0", String(i)); return "ok"; }"#;
+
+/// B1: an object at the documented key cap stays writable, by every write kind. Before
+/// the fix the first write stored 1025 keys (the record added after the check) and every
+/// later write was refused 413. Each step writes TWICE.
+/// Kills: the record counted by `check_object_size`.
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_an_object_at_the_key_cap_stays_writable() {
+    for atomic in [false, true] {
+        for b in bk() {
+            let Some(p) = Pw::with_atomic(b.store.clone(), atomic) else {
+                return;
+            };
+            let n = format!("{}{}", b.name, if atomic { "+atomic" } else { "" });
+            let w = &p.w;
+            let (_alice, at, _bob, _bt) = pair();
+            let (dp, bound, foreign, drv) = (uniq("cd"), uniq("cb"), uniq("cf"), uniq("cv"));
+            for o in [&dp, &bound, &foreign] {
+                at_key_cap(w, &at, o).await;
+            }
+            // Data-plane PUT of an existing key, twice.
+            for k in 0..2 {
+                let r = w.req("PUT", &format!("/v1/{dp}"), Some(&at), Some(json!({"p0": format!("w{k}")}))).await;
+                assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] data-plane write {k} at the cap: {}", r.text);
+            }
+            // The bound instance's own `object.set` (buffered, or the atomic batch), twice.
+            w.must_deploy(&at, &format!("{bound}:run"), "kind=action&exec=public", REWRITER).await;
+            for k in 0..2 {
+                let r = w.hit(&at, &format!("{bound}:run")).await;
+                assert_eq!(r.status, StatusCode::OK, "[{n}] bound object.set {k} at the cap: {}", r.text);
+            }
+            // A foreign `set-at`, twice.
+            w.obj(&at, &drv).await;
+            w.must_deploy(
+                &at,
+                &format!("{drv}:run"),
+                "kind=action&exec=public",
+                &format!(r#"function invoke(i){{ obj.setAt("{foreign}","p0","x"); return "ok"; }}"#),
+            )
+            .await;
+            for k in 0..2 {
+                let r = w.hit(&at, &format!("{drv}:run")).await;
+                assert_eq!(r.status, StatusCode::OK, "[{n}] set-at {k} at the cap: {}", r.text);
+            }
+            // A `$policy` write by the owner, twice (the policy is itself a user-visible key:
+            // 1022 properties + `$owner` + `$policy` = the cap).
+            let pol = uniq("cp");
+            at_key_cap_n(w, &at, &pol, 1022).await;
+            for k in 0..3 {
+                let r = w
+                    .req("PUT", &format!("/v1/{pol}"), Some(&at), Some(json!({"$policy": {"write": ["owner"], "read": ["owner"]}, "p1": format!("{k}")})))
+                    .await;
+                assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] $policy write {k} at the cap: {}", r.text);
+            }
+            // Over the cap by one USER key is still refused (the cap did not move).
+            let r = w.req("PUT", &format!("/v1/{dp}"), Some(&at), Some(json!({"extra": "x"}))).await;
+            assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "[{n}] the documented cap still binds: {}", r.text);
+        }
+    }
+}
+
+/// B1, bytes: one property sized just under the byte cap; a rewrite must still land.
+/// Kills: the record counted by the byte cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_an_object_at_the_byte_cap_stays_writable() {
+    for b in bk() {
+        let Some(p) = Pw::new(b.store.clone()) else {
+            return;
+        };
+        let (n, w) = (b.name, &p.w);
+        let (alice, at, _bob, _bt) = pair();
+        let o = uniq("cy");
+        // What a user counts: `$owner` + the subject, `small` + its 1-byte value, `big` +
+        // its value. Size `big` so the total sits 20 bytes under the cap -- far less than
+        // the record's own size, so a count that included it would refuse the rewrite.
+        let used = "$owner".len() + alice.len() + "small".len() + 1 + "big".len();
+        let big = "x".repeat(1024 * 1024 - 20 - used);
+        for k in 0..2 {
+            let r = w.req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"big": big.clone(), "small": format!("{k}")}))).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] write {k} just under the byte cap: {}", r.text);
+        }
+    }
+}
+
+/// B1: the record never surfaces to a user -- not in the representation, not to a verb's
+/// `obj.get`, not in the event payload -- which is what makes excluding it from the caps
+/// safe.
+/// Kills: the record leaking into a representation / a verb's view.
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_the_record_never_surfaces_outside_the_facet() {
+    for b in bk() {
+        let Some(p) = Pw::new(b.store.clone()) else {
+            return;
+        };
+        let (n, w) = (b.name, &p.w);
+        let (_alice, at, _bob, _bt) = pair();
+        let (o, v) = (uniq("sf"), uniq("sv"));
+        let r = w.req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"k": "1"}))).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+        let g = w.req("GET", &format!("/v1/{o}"), Some(&at), None).await;
+        assert!(!g.text.contains("provenance"), "[{n}] representation: {}", g.text);
+        w.obj(&at, &v).await;
+        w.must_deploy(
+            &at,
+            &format!("{v}:peek"),
+            "kind=action&exec=public",
+            &format!(r#"function invoke(i){{ var x = obj.getAt("{o}","$provenance"); return x === null || x === undefined ? "none" : "leak:"+x; }}"#),
+        )
+        .await;
+        let r = w.hit(&at, &format!("{v}:peek")).await;
+        assert!(!r.text.contains("leak:"), "[{n}] a verb read the record: {}", r.text);
+        for e in p.events(&o) {
+            assert!(!e.to_string().contains("provenance"), "[{n}] event payload: {e}");
+        }
+    }
+}
+
+/// M3 / D10: `subject` has the event payload's meaning -- the member is OMITTED for an
+/// anonymous write (the event's `subject` is null), and a principal whose subject is
+/// literally `anonymous` is told apart from it.
+/// Kills: recording `principal.label()` (which renders both as "anonymous").
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_does() {
+    for b in bk() {
+        let (Some(p), Some(pn)) = (Pw::anonymous_mode(b.store.clone()), Pw::new(b.store.clone())) else {
+            return;
+        };
+        let (n, w, wn) = (b.name, &p.w, &pn.w);
+        let (anon, named) = (uniq("an"), uniq("nm"));
+        let r = w.req("PUT", &format!("/v1/{anon}"), None, Some(json!({"k": "1"}))).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] anonymous create: {}", r.text);
+        let f = facet(w, None, &anon).await;
+        assert_eq!(f.status, StatusCode::OK, "[{n}] {}", f.text);
+        for m in ["created", "updated"] {
+            let mem = f.json[m].as_object().unwrap_or_else(|| panic!("[{n}] {m} is an object: {}", f.text));
+            assert!(!mem.contains_key("subject"), "[{n}] an anonymous write has no subject: {}", f.text);
+            assert!(mem.contains_key("at"), "[{n}] {}", f.text);
+        }
+        // A principal whose subject is literally "anonymous".
+        let tok = token("anonymous");
+        let r = wn.req("PUT", &format!("/v1/{named}"), Some(&tok), Some(json!({"k": "1"}))).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] named-anonymous create: {}", r.text);
+        let rec = prov(wn, &tok, &named).await;
+        stamp(&rec, "created", "anonymous", None, &format!("[{n}] a user named anonymous"));
+    }
+}
+
+/// M2 / D6 b: liveness and the actor a firing carries come from ONE read of the grant, so
+/// a store error can never produce a live firing with no actor: the firing is skipped
+/// (fail closed, as the switch check is), and when the grant reads again it fires WITH
+/// its actor.
+/// Kills: a second, error-swallowing read of the grant for the actor.
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_a_firing_never_runs_without_its_actor() {
+    use crate::grants_exchange_tests::HookStore;
+    use std::sync::atomic::Ordering as O;
+    for b in bk() {
+        if !have_runner() {
+            return;
+        }
+        let hs = HookStore::new(b.store.clone());
+        let store: Arc<dyn Store> = hs.clone();
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let bus = exec.event_bus();
+        let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let p = Pw { w: W::from(finish(st, &store), store, None), bus };
+        let (n, w) = (b.name, &p.w);
+        let (alice, at, bob, _bt) = pair();
+        let (t, a) = (uniq("ft"), uniq("fa"));
+        w.obj(&at, &t).await;
+        w.obj(&at, &a).await;
+        w.must_deploy(&at, &format!("{a}:run"), "kind=action&exec=public", &writer_src(&t)).await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        w.schedule(&dt, &format!("{a}:run")).await;
+        let before = p.write_count(&t);
+        hs.fail.store(true, O::SeqCst);
+        w.sweep().await;
+        hs.fail.store(false, O::SeqCst);
+        assert_eq!(p.write_count(&t), before, "[{n}] an unreadable grant: the firing is skipped, not run without its actor");
+        w.sweep().await;
+        let evs = p.writes_after(&t, before);
+        assert!(!evs.is_empty(), "[{n}] readable again: it fires");
+        for e in &evs {
+            assert_eq!(e["subject"], alice.as_str(), "[{n}] {e}");
+            assert_eq!(e["actor"], bob.as_str(), "[{n}] the firing carries its actor: {e}");
+        }
+    }
+}
+
+/// M1 / D6 a: the actor a frame's write records is the FRAME's, restored on exit -- an
+/// outer frame's own write made AFTER a stamped inner hop returns must not inherit the
+/// stamp's actor (the thread-local scope's restore), and concurrent requests on the
+/// blocking pool must not leak an actor to each other or to later requests on a reused
+/// thread. Each round runs three requests at once on fresh targets: alice's own verb
+/// composing a stamped elevated verb then writing its own target (no actor expected),
+/// bob's delegated writer (actor bob), and alice's own writer (no actor).
+/// Kills: the `REQUEST_ACTOR` restore becoming a no-op; the frame write scope reading a
+/// stale thread value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prov_a_frames_actor_is_restored_after_a_stamped_hop_and_never_leaks() {
+    for b in bk() {
+        let Some(p) = Pw::new(b.store.clone()) else {
+            return;
+        };
+        let (n, w) = (b.name, &p.w);
+        let (alice, at, bob, _bt) = pair();
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        for round in 0..6 {
+            let (door_t, outer_t, dg_t, own_t) = (uniq("rd"), uniq("ro"), uniq("rg"), uniq("rw"));
+            let (door, outer, dgv, ownv) = (uniq("rdv"), uniq("rov"), uniq("rgv"), uniq("rwv"));
+            for o in [&door_t, &outer_t, &dg_t, &own_t, &door, &outer, &dgv, &ownv] {
+                w.obj(&at, o).await;
+            }
+            // The stamped elevated verb: deployed under delegation (actor bob).
+            w.must_deploy(&dt, &format!("{door}:run"), "kind=action&runs_as=owner&exec=public", &writer_src(&door_t)).await;
+            // Alice's own verb: compose the stamped one, THEN write its own target.
+            let outer_src = format!(
+                r#"function invoke(i){{ compose("{door}:run",""); obj.setAt("{outer_t}","k","after"); return "ok"; }}"#
+            );
+            w.must_deploy(&at, &format!("{outer}:run"), &format!("kind=action&exec=public&calls={door}:run"), &outer_src).await;
+            w.must_deploy(&at, &format!("{dgv}:run"), "kind=action&exec=public", &writer_src(&dg_t)).await;
+            w.must_deploy(&at, &format!("{ownv}:run"), "kind=action&exec=public", &writer_src(&own_t)).await;
+            let (c0, c1, c2) = (p.write_count(&outer_t), p.write_count(&dg_t), p.write_count(&own_t));
+            let (ro, rg, rw) = (format!("{outer}:run"), format!("{dgv}:run"), format!("{ownv}:run"));
+            let (r0, r1, r2) = tokio::join!(w.hit(&at, &ro), w.hit(&dt, &rg), w.hit(&at, &rw));
+            for (r, what) in [(&r0, "outer"), (&r1, "delegated"), (&r2, "own")] {
+                assert_eq!(r.status, StatusCode::OK, "[{n}] round {round} {what}: {}", r.text);
+            }
+            // Alice's outer frame: no actor on its own write, in the event or the record.
+            let ev = p.writes_after(&outer_t, c0);
+            assert!(!ev.is_empty(), "[{n}] round {round}: outer wrote");
+            for e in &ev {
+                assert!(e.get("actor").is_none(), "[{n}] round {round}: the outer frame inherited the inner hop's actor: {e}");
+            }
+            stamp(&prov(w, &at, &outer_t).await, "updated", &alice, None, &format!("[{n}] round {round} outer"));
+            // The stamped hop itself carried bob.
+            stamp(&prov(w, &at, &door_t).await, "updated", &alice, Some(&bob), &format!("[{n}] round {round} door"));
+            // The siblings: bob's carries bob, alice's carries nothing.
+            for e in p.writes_after(&dg_t, c1) {
+                assert_eq!(e["actor"], bob.as_str(), "[{n}] round {round}: {e}");
+            }
+            for e in p.writes_after(&own_t, c2) {
+                assert!(e.get("actor").is_none(), "[{n}] round {round}: an ordinary request picked up an actor: {e}");
+            }
+            stamp(&prov(w, &at, &own_t).await, "updated", &alice, None, &format!("[{n}] round {round} own"));
+        }
     }
 }

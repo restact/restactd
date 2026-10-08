@@ -21,9 +21,13 @@ use serde_json::{json, Map, Value};
 /// (`400`, "reserved system field").
 pub(crate) const ATTR: &str = "$provenance";
 
-fn member(subject: &str, actor: Option<&str>) -> Value {
+fn member(subject: Option<&str>, actor: Option<&str>) -> Value {
     let mut m = Map::new();
-    m.insert("subject".into(), json!(subject));
+    // The event payload's `subject` (D10: "the same meaning"): absent for an anonymous
+    // write, so a principal literally named `anonymous` stays distinguishable.
+    if let Some(s) = subject {
+        m.insert("subject".into(), json!(s));
+    }
     if let Some(a) = actor {
         m.insert("actor".into(), json!(a));
     }
@@ -35,13 +39,14 @@ fn member(subject: &str, actor: Option<&str>) -> Value {
 }
 
 /// Record a committed mutation into `attrs` (the map about to be written back).
-/// `subject` is the principal the write ran as; `actor` is the delegation actor
+/// `subject` is the principal's subject (`None` for an anonymous write, which omits the
+/// member, exactly as the event payload's `subject` is null); `actor` is the delegation actor
 /// when the write ran under one, else `None`. `created` is true when the write
 /// brought the object into existence: only then is `created` set (it is written
 /// once and never moves); `updated` is set on every write.
 pub(crate) fn stamp(
     attrs: &mut BTreeMap<String, String>,
-    subject: &str,
+    subject: Option<&str>,
     actor: Option<&str>,
     created: bool,
 ) {

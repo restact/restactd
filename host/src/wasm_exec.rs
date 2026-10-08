@@ -972,7 +972,7 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 // the bound object; stamped into the map written just below.
                 crate::provenance::stamp(
                     &mut fresh,
-                    principal.label(),
+                    principal.subject.as_deref(),
                     crate::delegation::request_actor().as_deref(),
                     created,
                 );
@@ -1198,7 +1198,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 // ADR-0109 D10: committed with the batch below, in the same map.
                 crate::provenance::stamp(
                     &mut merged,
-                    principal.label(),
+                    principal.subject.as_deref(),
                     crate::delegation::request_actor().as_deref(),
                     created,
                 );

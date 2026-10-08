@@ -668,7 +668,7 @@ impl WasmtimeExecutor {
             check_object_size(&fresh)?;
             // ADR-0109 D10: the mediated secrets-mount write is a committed
             // mutation too; stamped into the very map `put_attrs` writes.
-            crate::provenance::stamp(&mut fresh, &caller, crate::delegation::request_actor().as_deref(), was_created);
+            crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), crate::delegation::request_actor().as_deref(), was_created);
             self.ctx
                 .store
                 .put_attrs(object_path, &fresh)
@@ -1333,7 +1333,7 @@ impl ExecCtx {
             // writes below, so it commits atomically with the write it describes,
             // on every backend; a refusal above returned before this line. The
             // actor is the delegation record of the write's frame or request.
-            crate::provenance::stamp(&mut fresh, caller, actor.as_deref(), was_created);
+            crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), actor.as_deref(), was_created);
             // ADR-0100 D4: `restact.store.op` wraps the actual store write —
             // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
             // the verb-tier `object.set-at`/`object.set-at-if`, so one wiring site
@@ -1475,7 +1475,7 @@ impl ExecCtx {
             attrs.entry("$owner".to_string()).or_insert(owner);
             // ADR-0109 D10: a blob write is a committed mutation (no lifecycle
             // event, but provenance), stamped into the map written below.
-            crate::provenance::stamp(&mut attrs, &caller, actor.as_deref(), created);
+            crate::provenance::stamp(&mut attrs, principal.subject.as_deref(), actor.as_deref(), created);
             self.store
                 .put_attrs(path, &attrs)
                 .map_err(|e| InvokeError::Trap(e.to_string()))
@@ -1519,12 +1519,12 @@ impl ExecCtx {
         Some((ct, bytes))
     }
 
-    /// Read a bare object's representation in a SINGLE `get_attrs` (review Perf-M1): the
-    /// data plane previously called `object_get_blob` (a read that returns `None` for
-    /// every JSON object) then `object_get` (a second read). This reads attrs once,
-    /// branches on `$blob`, and applies the SAME gate each path applied — the
-    /// object-level `$policy.read` for a blob (as `object_get_blob`), the per-property
-    /// ACL for JSON (as `read_object_from_attrs`). One security implementation, one read.
+    /// ADR-0109 D10: the provenance record of an object, or `None` when it is absent or
+    /// `principal` fails the object-level read gate (`object_read_allowed`: the object's
+    /// own `$policy.read`, or the governing anchor's under ADR-0062) -- the very first
+    /// test a `GET` applies, so a denial and an absent object are indistinguishable.
+    /// A per-property ACL that hides every VALUE does not hide the record, as on a `GET`
+    /// (which answers `200` there too).
     pub(crate) fn object_provenance(
         &self,
         path: &str,
@@ -1543,6 +1543,12 @@ impl ExecCtx {
         Some(crate::provenance::body(&attrs))
     }
 
+    /// Read a bare object's representation in a SINGLE `get_attrs` (review Perf-M1): the
+    /// data plane previously called `object_get_blob` (a read that returns `None` for
+    /// every JSON object) then `object_get` (a second read). This reads attrs once,
+    /// branches on `$blob`, and applies the SAME gate each path applied — the
+    /// object-level `$policy.read` for a blob (as `object_get_blob`), the per-property
+    /// ACL for JSON (as `read_object_from_attrs`). One security implementation, one read.
     pub(crate) fn object_get_repr(
         &self,
         path: &str,
@@ -2647,16 +2653,28 @@ fn max_blob_bytes() -> usize {
         .unwrap_or(8 * 1024 * 1024)
 }
 
+/// The object-size caps (keys and bytes) over the attribute map about to be stored.
+/// The host-owned provenance record (ADR-0109 D10) is excluded from BOTH counts: it is
+/// stamped after this check at every write site, so counting it here would let one write
+/// store an object whose NEXT write is refused (the stored map would already exceed the
+/// cap the check sees). It is a facet only, never part of a representation, so the cap
+/// users see stays the documented one; the record itself is bounded (two members of two
+/// ids and a timestamp).
 pub(crate) fn check_object_size(
     merged: &BTreeMap<String, String>,
 ) -> std::result::Result<(), InvokeError> {
-    if merged.len() > MAX_OBJECT_KEYS {
+    let host_owned = |k: &String| k.as_str() == crate::provenance::ATTR;
+    let keys = merged.keys().filter(|k| !host_owned(k)).count();
+    if keys > MAX_OBJECT_KEYS {
         return Err(InvokeError::TooLarge(format!(
-            "object would have {} properties; limit is {MAX_OBJECT_KEYS}",
-            merged.len()
+            "object would have {keys} properties; limit is {MAX_OBJECT_KEYS}"
         )));
     }
-    let bytes: usize = merged.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let bytes: usize = merged
+        .iter()
+        .filter(|(k, _)| !host_owned(k))
+        .map(|(k, v)| k.len() + v.len())
+        .sum();
     if bytes > MAX_OBJECT_BYTES {
         return Err(InvokeError::TooLarge(format!(
             "object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}"

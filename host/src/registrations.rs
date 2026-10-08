@@ -674,13 +674,17 @@ async fn fire(
     // registration itself remains for the subject to delete. Decided from the
     // registration's OWN recorded grant, so re-saving the target never revives a
     // registration the agent set up for itself.
+    // One read judges liveness AND yields the actor the firing carries (D6 b); a failed
+    // read is a dead grant (fail closed), so a firing never runs without its actor.
+    let mut actor: Option<String> = None;
     if let Some(grant) = &rec.grant {
-        if crate::delegation::paused(
+        let (gs, a) = crate::delegation::grant_state_and_actor(
             crate::grants::delegation_live(state),
             &*state.store,
             grant,
-            true,
-        ) {
+        );
+        actor = a;
+        if matches!(gs, crate::delegation::GrantState::Dead | crate::delegation::GrantState::ReadOnly) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_REGISTRATIONS,
                 "[{} {}] not fired: its delegation (ADR-0109 D6 b) no longer allows it",
@@ -689,13 +693,6 @@ async fn fire(
             return None;
         }
     }
-    // D6 b: a firing carries the actor of the grant it follows. The grant was just
-    // judged live above, so its record is readable; a read that fails after that
-    // (a race with a revocation) leaves the firing without an actor only if the
-    // grant is gone, in which case the next sweep skips it.
-    let actor = rec.grant.as_ref().and_then(|g| {
-        state.store.grant(g).ok().flatten().map(|r| r.actor_id().to_string())
-    });
     let registrant = registrant_principal(&rec.owner);
     if state.exec.quota_exceeded(&rec.owner).is_some() {
         // ADR-0100 ruling 9 (2026-09-24, P-1): `rec.owner` is a registrant-

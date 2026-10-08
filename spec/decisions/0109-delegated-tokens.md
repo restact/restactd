@@ -984,6 +984,9 @@ delegated ones, on every server advertising `lifecycle-hooks`.
 16. **The actor is disclosed widely.** It reaches the object's readers, the verb's writers and
     `meta` readers, the topic's subscribers, and every verb a delegated tree reaches, other owners'
     included (D10, Spec changes). The consumer's actor ids name a workspace.
+    The provenance facet is gated only by the object-level read test a `GET` applies, so a reader
+    whose per-property ACL hides every value still gets the record (who wrote last, when, and the
+    actor). This is a reference-host note, not a normative change.
 17. **PX-5 is host-enforced for grants only.** Under a write grant the agent can register standing
     work. It stops with the grant, but starting it is not refused (D7).
 18. **Shares and give-aways outlive the grant, and the plugin has no host brake on sharing (item

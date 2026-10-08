@@ -96,28 +96,41 @@ pub(crate) fn grant_state(
     store: &dyn crate::store::Store,
     grant: &str,
 ) -> GrantState {
+    grant_state_and_actor(node_live, store, grant).0
+}
+
+/// [`grant_state`] and, from the SAME store read, the grant's actor id when the grant is
+/// live (`Write` or `ReadOnly`). One read means the liveness verdict and the actor a
+/// firing carries (D6 b) can never disagree, and a failed read is `Dead` -- never a live
+/// grant with a missing actor.
+pub(crate) fn grant_state_and_actor(
+    node_live: bool,
+    store: &dyn crate::store::Store,
+    grant: &str,
+) -> (GrantState, Option<String>) {
     // ADR-0109 D12 "what off means" + multi-node: a node running with the switch
     // off treats EVERY grant as not live, even one another node created after
     // this node booted. This is the one seam the three D6 b/c sites share, so
     // mixed settings fail closed at all of them.
     if !node_live {
-        return GrantState::Dead;
+        return (GrantState::Dead, None);
     }
     match store.grant(grant) {
         Ok(Some(g)) if g.binds_its_actor(crate::store::now_unix()) => {
+            let actor = Some(g.actor_id().to_string());
             if g.read_only {
-                GrantState::ReadOnly
+                (GrantState::ReadOnly, actor)
             } else {
-                GrantState::Write
+                (GrantState::Write, actor)
             }
         }
-        Ok(_) => GrantState::Dead,
+        Ok(_) => (GrantState::Dead, None),
         Err(e) => {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_STORE,
                 "delegation: grant read failed, treating the grant as dead: {e}"
             );
-            GrantState::Dead
+            (GrantState::Dead, None)
         }
     }
 }
