@@ -384,7 +384,9 @@ impl WasmtimeExecutor {
             ))));
         }
         rec.data_properties = props;
-        // ADR-0109 D6 c: any verb-property write is a stamping write.
+        // ADR-0109 D6 c: any verb-property write is a stamping write. A props
+        // write never changes the owner, so `rec.owner` is the owner at the
+        // time of the write.
         let (_, verb_name) = split_route(route);
         rec.delegation.stamp = crate::store::next_stamp(
             rec.delegation.stamp.as_ref(),

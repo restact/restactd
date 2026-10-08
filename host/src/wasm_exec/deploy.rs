@@ -207,7 +207,11 @@ fn apply_stamp(
     let elevated = rec.runs_as_owner || is_lifecycle_hook(verb);
     rec.delegation.stamp = crate::store::next_stamp(
         prior.and_then(|p| p.delegation.stamp.as_ref()),
-        &rec.owner,
+        // The owner AT THE TIME OF THE WRITE (the pre-write record's), not the
+        // post-write one: "a non-delegated credential of the verb's owner makes
+        // any stamping write" (D6 c) -- the writer is the owner when writing,
+        // even if the write gives the verb away. A first deploy has no prior.
+        prior.map_or(rec.owner.as_str(), |p| p.owner.as_str()),
         writer.unwrap_or("anonymous"),
         elevated,
         ctx,

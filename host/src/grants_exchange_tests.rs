@@ -187,10 +187,10 @@ fn delegated_looking_token(sub: &str) -> String {
 /// grants (any reader), either revoke the grant or narrow it by a concurrent
 /// PATCH (the read the caller holds is then stale), and a switch that makes every
 /// grant write/read fail.
-struct HookStore {
+pub(crate) struct HookStore {
     inner: Arc<dyn Store>,
     hook: Mutex<Option<(Hook, String, String)>>,
-    fail: AtomicBool,
+    pub(crate) fail: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -202,7 +202,7 @@ enum Hook {
 }
 
 impl HookStore {
-    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+    pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
         Arc::new(Self { inner, hook: Mutex::new(None), fail: AtomicBool::new(false) })
     }
     fn arm(&self, h: Hook, grant_id: &str, subject: &str) {

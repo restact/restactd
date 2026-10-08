@@ -204,6 +204,34 @@ impl W {
         }
     }
 
+    /// A request whose body is raw bytes of media type `ct`.
+    async fn raw(&self, m: &str, uri: &str, tok: &str, ct: &str, body: Vec<u8>) -> Resp {
+        let rq = Request::builder()
+            .method(m)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .header(header::CONTENT_TYPE, ct)
+            .body(Body::from(body))
+            .expect("request");
+        let resp = crate::grants::test_router(&self.st)
+            .oneshot(rq)
+            .await
+            .expect("response");
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Resp {
+            status,
+            headers,
+            text,
+            json,
+        }
+    }
+
     /// `POST /v1/modules?verb=<route>&<extra>` with source `s`.
     async fn deploy(&self, tok: &str, route: &str, extra: &str, s: &str) -> Resp {
         self.src(
@@ -1854,6 +1882,333 @@ async fn deleg_an_unchanged_delegated_policy_write_does_not_claim_the_code() {
             h.json.get("deployedVia").is_none(),
             "[{n}] alice's code is not bob's: {}",
             h.text
+        );
+    }
+}
+
+// ---- Task 5 fix round 1 (review M-1..M-5, B1) ---------------------------------
+
+/// alice owns `route`'s object and gives carol `write` on it.
+async fn carol_may_write(w: &W, at: &str, route: &str, carol: &str) {
+    let p = w
+        .req(
+            "PUT",
+            &format!("/v1/{route}/policy"),
+            Some(at),
+            Some(json!({"write": ["owner", format!("sub:{carol}")]})),
+        )
+        .await;
+    assert_eq!(p.status, StatusCode::NO_CONTENT, "{}", p.text);
+}
+
+/// M-1. The rollback re-stamp stamps only an ELEVATED result. alice owns a plain
+/// verb, carol (the grant's subject) has write; bob's delegated version 2 is
+/// plain, alice's version 3 is plain, alice (not the subject) rolls back to
+/// version 2: still plain, so NO stamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_nonsubject_owner_rollback_of_a_plain_verb_does_not_restamp() {
+    for b in bk() {
+        let n = b.name;
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, _bt) = pair();
+        let carol = uniq("carol");
+        let ct = token(&carol);
+        let m1 = uniq("m1");
+        let route = format!("{m1}:act");
+        w.must_deploy(&at, &route, "kind=action&exec=public", &version("one"))
+            .await;
+        carol_may_write(&w, &at, &route, &carol).await;
+        let (_g, dt) = w.grant(&ct, &bob, false).await;
+        w.must_deploy(&dt, &route, "kind=action", &version("two"))
+            .await;
+        w.must_deploy(&at, &route, "kind=action&exec=public", &version("three"))
+            .await;
+        let (body, _) = head_entry(&w, &at, &route, 0).await;
+        let r = w
+            .req(
+                "POST",
+                &format!("/v1/{route}/rollback"),
+                Some(&at),
+                Some(body),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+        assert_eq!(
+            w.bound_via(&at, &route).await,
+            None,
+            "[{n}] a plain result is never stamped by a rollback"
+        );
+    }
+}
+
+/// M-2. A delegated wasm-bytes `PUT :code` on a `runs_as=owner` verb stamps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_stamp_is_set_by_a_wasm_code_replacement() {
+    for b in bk() {
+        let n = b.name;
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, bt) = pair();
+        let (a, c) = (uniq("wc"), uniq("wcc"));
+        for r in [&a, &c] {
+            w.must_deploy(
+                &at,
+                &format!("{r}:act"),
+                "kind=action&runs_as=owner&exec=public",
+                &version("one"),
+            )
+            .await;
+        }
+        let wasm = wat::parse_str("(component (core module))").expect("wat");
+        let (g, dt) = w.grant(&at, &bob, false).await;
+        let r = w
+            .raw(
+                "PUT",
+                &format!("/v1/{a}:act/code"),
+                &dt,
+                "application/wasm",
+                wasm.clone(),
+            )
+            .await;
+        assert!(
+            r.status.is_success(),
+            "[{n}] delegated wasm replacement: {}",
+            r.text
+        );
+        assert_eq!(
+            w.bound_via(&at, &format!("{a}:act")).await.as_deref(),
+            Some(bob.as_str()),
+            "[{n}]"
+        );
+        let r = w
+            .raw(
+                "PUT",
+                &format!("/v1/{c}:act/code"),
+                &at,
+                "application/wasm",
+                wasm,
+            )
+            .await;
+        assert!(r.status.is_success(), "[{n}] control: {}", r.text);
+        assert_eq!(
+            w.bound_via(&at, &format!("{c}:act")).await,
+            None,
+            "[{n}] control: her own replacement stamps nothing"
+        );
+        w.kill(&at, &g).await;
+        bound(&w.hit(&bt, &format!("{a}:act")).await, &format!("[{n}]"));
+    }
+}
+
+/// M-3. A delegated `PUT :props` on a hook the OWNER deployed herself stamps it
+/// (a hook is elevated by being a hook), so it stops firing once the grant dies.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_a_delegated_props_write_on_an_owner_hook_stamps_it() {
+    for b in bk() {
+        let n = b.name;
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, _bt) = pair();
+        let (hk, hm) = (uniq("ph"), uniq("phmark"));
+        w.obj(&at, &hm).await;
+        let hook = format!("{hk}/%7Bid%7D:onCreate");
+        w.must_deploy(&at, &hook, "kind=action", &hook_src(&hm))
+            .await;
+        let (g, dt) = w.grant(&at, &bob, false).await;
+        let props = json!([{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]);
+        let r = w
+            .req("PUT", &format!("/v1/{hook}/props"), Some(&dt), Some(props))
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+        assert_eq!(
+            w.bound_via(&at, &hook).await.as_deref(),
+            Some(bob.as_str()),
+            "[{n}] stamped by the delegated props write"
+        );
+        w.kill(&at, &g).await;
+        assert_eq!(
+            w.req(
+                "PUT",
+                &format!("/v1/{hk}/1"),
+                Some(&at),
+                Some(json!({"v": "1"}))
+            )
+            .await
+            .status,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            w.text(&at, &hm, "saw").await,
+            "",
+            "[{n}] the stamped hook does not fire after the grant is dead"
+        );
+    }
+}
+
+/// M-4. A grant that cannot be READ is dead: the switch is refused
+/// `403 delegation-bound` and a recorded registration's firing is skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_an_unreadable_grant_fails_closed() {
+    use crate::grants_exchange_tests::HookStore;
+    use std::sync::atomic::Ordering as O;
+    for b in bk() {
+        let n = b.name;
+        if !have_runner() {
+            return;
+        }
+        let hs = HookStore::new(b.store.clone());
+        let store: Arc<dyn Store> = hs.clone();
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let st =
+            crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let w = W::from(finish(st, &store), store, None);
+        let (_alice, at, bob, bt) = pair();
+        let fc = uniq("fc");
+        w.obj(&at, &fc).await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        w.must_deploy(
+            &dt,
+            &format!("{fc}:act"),
+            "kind=action&runs_as=owner&exec=public",
+            COUNT,
+        )
+        .await;
+        w.schedule(&bt, &format!("{fc}:act")).await;
+        w.sweep().await;
+        assert_eq!(w.num(&at, &fc, "n").await, 1, "[{n}] live: fires");
+        hs.fail.store(true, O::SeqCst);
+        bound(
+            &w.hit(&bt, &format!("{fc}:act")).await,
+            &format!("[{n}] switch"),
+        );
+        w.sweep().await;
+        hs.fail.store(false, O::SeqCst);
+        assert_eq!(
+            w.num(&at, &fc, "n").await,
+            1,
+            "[{n}] unreadable grant: the firing was skipped"
+        );
+        is_ok(
+            &w.hit(&bt, &format!("{fc}:act")).await,
+            &format!("[{n}] readable again"),
+        );
+    }
+}
+
+/// M-5. Clearing compares against the owner AT THE TIME OF THE WRITE. alice owns
+/// a lifecycle hook, carol (the grant's subject) has write, bob's delegated props
+/// write stamps it (a hook is elevated by being a hook). alice's own policy write that GIVES the verb to carol
+/// clears the stamp (she is the owner when she writes). A delegated write never
+/// clears (control, in `deleg_a_delegated_write_never_clears_the_stamp`).
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_the_owner_clears_even_when_the_write_gives_the_verb_away() {
+    for b in bk() {
+        let n = b.name;
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (_alice, at, bob, _bt) = pair();
+        let carol = uniq("carol");
+        let ct = token(&carol);
+        let g5 = uniq("g5");
+        let route = format!("{g5}/%7Bid%7D:onCreate");
+        w.must_deploy(&at, &route, "kind=action", &version("one"))
+            .await;
+        carol_may_write(&w, &at, &route, &carol).await;
+        let (_g, dt) = w.grant(&ct, &bob, false).await;
+        let props = json!([{"name": "note", "acl": {"read": ["public"], "write": ["owner"]}}]);
+        let r = w
+            .req("PUT", &format!("/v1/{route}/props"), Some(&dt), Some(props))
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+        assert_eq!(
+            w.bound_via(&at, &route).await.as_deref(),
+            Some(bob.as_str()),
+            "[{n}] stamped"
+        );
+        let mut pol = w
+            .req("GET", &format!("/v1/{route}/policy"), Some(&at), None)
+            .await
+            .json;
+        pol["owner"] = json!(carol);
+        let r = w
+            .req("PUT", &format!("/v1/{route}/policy"), Some(&at), Some(pol))
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
+        assert_eq!(
+            w.bound_via(&ct, &route).await,
+            None,
+            "[{n}] the owner's write cleared it though it handed the verb away"
+        );
+    }
+}
+
+/// B1 (restact#254) - THE CORRECT END STATE, ignored until #254 is fixed. An
+/// owner swap must not launder the D6 c stamp: the five-request sequence leaves
+/// agent-installed code running as alice after the grant ended.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "restact#254: owner transfer launders the D6 c stamp"]
+async fn deleg_an_owner_swap_does_not_launder_the_stamp() {
+    for b in bk() {
+        let n = b.name;
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        let (alice, at, bob, bt) = pair();
+        let ow = uniq("ow");
+        let route = format!("{ow}:act");
+        let (g, dt) = w.grant(&at, &bob, false).await;
+        // 1. the agent installs an elevated action under the grant.
+        w.must_deploy(&dt, &route, "kind=action&runs_as=owner&exec=public", WHO)
+            .await;
+        assert_eq!(
+            w.bound_via(&at, &route).await.as_deref(),
+            Some(bob.as_str())
+        );
+        // 2. a delegated policy write gives the verb to bob (limit 18 allows it).
+        let mut pol = w
+            .req("GET", &format!("/v1/{route}/policy"), Some(&dt), None)
+            .await
+            .json;
+        pol["owner"] = json!(bob);
+        let r = w
+            .req("PUT", &format!("/v1/{route}/policy"), Some(&dt), Some(pol))
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] step 2: {}", r.text);
+        // 3. bob, now the owner, re-saves the policy unchanged.
+        let pol = w
+            .req("GET", &format!("/v1/{route}/policy"), Some(&bt), None)
+            .await
+            .json;
+        let r = w
+            .req(
+                "PUT",
+                &format!("/v1/{route}/policy"),
+                Some(&bt),
+                Some(pol.clone()),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] step 3: {}", r.text);
+        // 4. bob hands it back to alice without her consent (#254).
+        let mut back = pol;
+        back["owner"] = json!(alice);
+        let r = w
+            .req("PUT", &format!("/v1/{route}/policy"), Some(&bt), Some(back))
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] step 4: {}", r.text);
+        // 5. alice revokes; the code must not run as alice.
+        w.kill(&at, &g).await;
+        let r = w.hit(&bt, &route).await;
+        assert!(
+            r.status == StatusCode::FORBIDDEN && code(&r) == "delegation-bound"
+                || !r.text.contains(&alice),
+            "[{n}] LAUNDERED: agent-installed code runs as alice after the grant ended: {} {}",
+            r.status,
+            r.text
         );
     }
 }
