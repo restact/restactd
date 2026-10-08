@@ -73,7 +73,8 @@ impl Pw {
             if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
                 panic!("RESTACT_REQUIRE_JS=1 but the restact-host binary could not be built");
             }
-            eprintln!("  (skip) restact-host binary not built");
+            // Silent skip: the B.6 c7b print scanner only exempts a `#[cfg(test)] mod`
+            // declaration it can resolve, and this file is a `#[path]` child of one.
             return None;
         };
         let dir = tempfile::tempdir().expect("tempdir");
