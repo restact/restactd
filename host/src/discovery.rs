@@ -289,6 +289,17 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if sub_tokens_available {
         features.push("path-scoped-tokens");
     }
+    // Delegated tokens (ADR-0109 D12): advertised ONLY when the host can sign
+    // and the operator has not switched delegation off. The SAME predicate
+    // (`grants::delegation_live`) decides the stock router's mounting and
+    // recognition, so the advertisement, the routes and the authentication
+    // path are all on or all off. `delegated-prefixes` is never advertised;
+    // `identity-actor` and `object-provenance` belong to a later PR.
+    let delegation_on = crate::grants::delegation_live(state);
+    if delegation_on {
+        features.push("delegated-tokens");
+        features.push("delegated-client-actors");
+    }
     // Remote MCP facet (ADR-0093 D5): advertised ONLY when the facet is
     // actually mounted — `state.mcp_enabled` is the SAME `RESTACT_MCP` source
     // `build_router`'s mount decision (`mcp_facet::mount`) reads, so this
@@ -364,6 +375,28 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
                 serde_json::json!({
                     "defaultSeconds": crate::sub_tokens::DEFAULT_TTL_SECS,
                     "maxSeconds": crate::sub_tokens::MAX_TTL_SECS,
+                }),
+            );
+        }
+    }
+    // ADR-0109 D12: `serviceConfig.delegation`, present only with the token.
+    // The values are the constants the grants and exchange handlers clamp
+    // against, so the advertisement cannot drift from the behavior.
+    if delegation_on {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert(
+                "delegation".to_string(),
+                serde_json::json!({
+                    "tokenTtl": {
+                        "defaultSeconds": crate::grants::TOKEN_TTL_MAX_SECS,
+                        "maxSeconds": crate::grants::TOKEN_TTL_MAX_SECS,
+                    },
+                    "grantTtl": {
+                        "defaultSeconds": crate::grants::GRANT_TTL_DEFAULT_SECS,
+                        "maxSeconds": crate::grants::GRANT_TTL_MAX_SECS,
+                    },
+                    // Nothing is cached (`delegated_principal` loads the grant per request).
+                    "revocationLatencySeconds": 0,
                 }),
             );
         }

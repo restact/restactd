@@ -194,6 +194,15 @@ pub(crate) fn boot_delegation_switch_from_env(
     }
 }
 
+/// ADR-0109 D12: is delegation live on this host? It can sign
+/// (`RESTACT_JWT_SECRET`, the live-state rule `path-scoped-tokens` follows) and
+/// the operator has not switched it off. Discovery's two tokens, the stock
+/// router's mounting of the grants API, exchange and redeem, and recognition of
+/// delegated tokens all read this one predicate.
+pub(crate) fn delegation_live(state: &AppState) -> bool {
+    state.jwt_secret.is_some() && state.delegation_enabled
+}
+
 /// A router with the grants routes LIVE over `state.store`, for the host tests.
 /// PR 1's state is that no ordinary router serves them.
 #[cfg(test)]

@@ -2148,11 +2148,12 @@ async fn deleg_the_owner_clears_even_when_the_write_gives_the_verb_away() {
 }
 
 /// B1 (restact#254) - THE CORRECT END STATE, ignored until #254 is fixed. An
-/// owner swap must not launder the D6 c stamp: the five-request sequence leaves
-/// agent-installed code running as alice after the grant ended.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "restact#254: owner transfer launders the D6 c stamp"]
-async fn deleg_an_owner_swap_does_not_launder_the_stamp() {
+/// owner swap must not launder the D6 c stamp, however the host closes the hole.
+/// The test asserts ONLY the end state: after the revoke, the agent-installed
+/// action does not run as alice. A refusal (403/409) at any of the transfer
+/// steps (a fix that refuses the transfer itself) leaves the stamp in place, so it
+/// counts as closed. A #254 fix can therefore un-ignore this as written.
+async fn owner_swap_end_state(resave: bool) {
     for b in bk() {
         let n = b.name;
         let Some(w) = W::new(b.store.clone()) else {
@@ -2165,52 +2166,81 @@ async fn deleg_an_owner_swap_does_not_launder_the_stamp() {
         // 1. the agent installs an elevated action under the grant.
         w.must_deploy(&dt, &route, "kind=action&runs_as=owner&exec=public", WHO)
             .await;
-        assert_eq!(
-            w.bound_via(&at, &route).await.as_deref(),
-            Some(bob.as_str())
-        );
+        let refused = |r: &Resp| matches!(r.status.as_u16(), 403 | 409);
+        let policy_of = |tok: String| {
+            let (w, route) = (&w, route.clone());
+            async move {
+                w.req("GET", &format!("/v1/{route}/policy"), Some(&tok), None)
+                    .await
+                    .json
+            }
+        };
+        let mut closed = false;
         // 2. a delegated policy write gives the verb to bob (limit 18 allows it).
-        let mut pol = w
-            .req("GET", &format!("/v1/{route}/policy"), Some(&dt), None)
-            .await
-            .json;
+        let mut pol = policy_of(dt.clone()).await;
         pol["owner"] = json!(bob);
         let r = w
             .req("PUT", &format!("/v1/{route}/policy"), Some(&dt), Some(pol))
             .await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] step 2: {}", r.text);
-        // 3. bob, now the owner, re-saves the policy unchanged.
-        let pol = w
-            .req("GET", &format!("/v1/{route}/policy"), Some(&bt), None)
-            .await
-            .json;
-        let r = w
-            .req(
-                "PUT",
-                &format!("/v1/{route}/policy"),
-                Some(&bt),
-                Some(pol.clone()),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] step 3: {}", r.text);
-        // 4. bob hands it back to alice without her consent (#254).
-        let mut back = pol;
-        back["owner"] = json!(alice);
-        let r = w
-            .req("PUT", &format!("/v1/{route}/policy"), Some(&bt), Some(back))
-            .await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] step 4: {}", r.text);
-        // 5. alice revokes; the code must not run as alice.
+        if refused(&r) {
+            closed = true;
+        } else {
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] step 2: {}", r.text);
+            // 3. (the five-request variant) bob, now the owner, re-saves the
+            //    policy unchanged.
+            if resave {
+                let pol = policy_of(bt.clone()).await;
+                let r = w
+                    .req("PUT", &format!("/v1/{route}/policy"), Some(&bt), Some(pol))
+                    .await;
+                if refused(&r) {
+                    closed = true;
+                } else {
+                    assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] step 3: {}", r.text);
+                }
+            }
+            // 4. bob hands it back to alice without her consent (#254).
+            if !closed {
+                let mut back = policy_of(bt.clone()).await;
+                back["owner"] = json!(alice);
+                let r = w
+                    .req("PUT", &format!("/v1/{route}/policy"), Some(&bt), Some(back))
+                    .await;
+                if refused(&r) {
+                    closed = true;
+                } else {
+                    assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] step 4: {}", r.text);
+                }
+            }
+        }
+        // 5. alice revokes; whatever the transfer did, the code must not run as alice.
         w.kill(&at, &g).await;
         let r = w.hit(&bt, &route).await;
         assert!(
             r.status == StatusCode::FORBIDDEN && code(&r) == "delegation-bound"
                 || !r.text.contains(&alice),
-            "[{n}] LAUNDERED: agent-installed code runs as alice after the grant ended: {} {}",
+            "[{n}] LAUNDERED (transfer refused: {closed}): agent-installed code runs as alice \
+             after the grant ended: {} {}",
             r.status,
             r.text
         );
     }
+}
+
+/// B1, the five-request sequence: install, give to bob, bob re-saves, bob hands
+/// back, revoke.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "restact#254: owner transfer launders the D6 c stamp"]
+async fn deleg_an_owner_swap_does_not_launder_the_stamp() {
+    owner_swap_end_state(true).await;
+}
+
+/// B1, the four-request variant: under the pre-write-owner rule (ADR-0109 honest
+/// limit 20) the hand-back alone clears the stamp, so the re-save is not needed.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "restact#254: owner transfer launders the D6 c stamp"]
+async fn deleg_an_owner_swap_without_a_resave_does_not_launder_the_stamp() {
+    owner_swap_end_state(false).await;
 }
 
 // ---- one stamp-setting test per write kind ---------------------------------

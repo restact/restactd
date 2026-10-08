@@ -1465,7 +1465,7 @@ async fn restact_delegation_off_boot_revokes_everything_and_on_revives_nothing()
 #[tokio::test(flavor = "multi_thread")]
 async fn off_state_exchange_and_redeem_are_404_on_the_ordinary_router() {
     let b = backends().into_iter().next().expect("a backend");
-    let st = state_on(b.store.clone());
+    let st = crate::grants_tests::state_off(b.store.clone());
     for (uri, body) in [(EXCHANGE, "grant_type=x"), (REDEEM, "{}")] {
         let req = Request::builder().method("POST").uri(uri).body(Body::from(body)).unwrap();
         let r = resp_of(crate::build_router_with(st.clone(), vec![], false).oneshot(req).await.unwrap()).await;

@@ -1033,7 +1033,7 @@ async fn i1_post_removes_expired_records_over_http() {
 async fn s2_reserved_namespace_refuses_writes_on_the_ordinary_router() {
     for b in backends().into_iter().filter(|b| b.name != "postgres") {
         let n = b.name;
-        let st = state_on(b.store.clone());
+        let st = state_off(b.store.clone());
         let at = token(&uniq("alice"));
         for p in [
             "tokens/grants/a/b",

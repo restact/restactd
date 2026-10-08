@@ -121,3 +121,34 @@ pub(crate) fn paused(store: &dyn crate::store::Store, grant: &str, is_action: bo
         GrantState::Write => false,
     }
 }
+
+// ---- the request's own writes: the `actor` of lifecycle events (D9) ---------
+
+thread_local! {
+    /// The delegated actor of the data-plane write now running on this thread.
+    static REQUEST_ACTOR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` (a synchronous data-plane write) with `actor` as the delegated actor
+/// whose request it is. ADR-0109 D9: the lifecycle events that write
+/// auto-publishes gain an optional `actor` member beside `subject`. The delegation
+/// record is never a field of `Principal` (D4 step 4), so it reaches the event
+/// publisher on this thread, scoped to the one write and restored on exit; the
+/// frame-carried record of the later PR replaces it for writes made in frames.
+pub(crate) fn with_request_actor<R>(actor: Option<String>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST_ACTOR.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(REQUEST_ACTOR.with(|c| c.replace(actor)));
+    f()
+}
+
+/// The actor of the request whose own write is running on this thread, if it ran
+/// under delegation.
+pub(crate) fn request_actor() -> Option<String> {
+    REQUEST_ACTOR.with(|c| c.borrow().clone())
+}

@@ -575,12 +575,16 @@ pub(crate) fn registrant_principal(owner: &str) -> Principal {
 /// into the host.
 fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Option<&str>) {
     let kind = if created { "onCreate" } else { "onChange" };
-    let payload = serde_json::json!({ "event": kind, "object": object_path, "subject": subject });
+    let payload = with_actor(
+        serde_json::json!({ "event": kind, "object": object_path, "subject": subject }),
+    );
     if ctx.events_enabled {
         ctx.event_bus
             .publish(object_path, kind, &payload.to_string());
     }
-    fire_hook(ctx, object_path, kind, payload);
+    // A hook runs under the registrant's authority, not as this request: it never
+    // inherits the request's actor.
+    crate::delegation::with_request_actor(None, || fire_hook(ctx, object_path, kind, payload));
 }
 
 /// React to a successful object DELETE (ADR-0035/0039): auto-publish `onDelete` to
@@ -602,8 +606,9 @@ fn on_object_delete(
     subject: Option<&str>,
     pre_delete_attrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
 ) {
-    let payload =
-        serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject });
+    let payload = with_actor(
+        serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
+    );
     if ctx.events_enabled {
         ctx.event_bus.publish_delete(
             object_path,
@@ -612,7 +617,18 @@ fn on_object_delete(
             pre_delete_attrs,
         );
     }
-    fire_hook(ctx, object_path, "onDelete", payload);
+    crate::delegation::with_request_actor(None, || fire_hook(ctx, object_path, "onDelete", payload));
+}
+
+/// ADR-0109 D9: add the optional `actor` member when the write is a delegated
+/// request's own. Event names and `subject` are unchanged; an ordinary write has
+/// no `actor` member at all.
+fn with_actor(mut payload: serde_json::Value) -> serde_json::Value {
+    if let (Some(actor), Some(obj)) = (crate::delegation::request_actor(), payload.as_object_mut())
+    {
+        obj.insert("actor".to_string(), serde_json::Value::String(actor));
+    }
+    payload
 }
 
 /// Per-`Store` host state.

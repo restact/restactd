@@ -88,6 +88,7 @@ pub(crate) const GET_OBJECT_TOOL: &str = "get_object";
 pub(crate) fn mount(
     router: axum::Router<Arc<AppState>>,
     state: &Arc<AppState>,
+    recognises_delegation: bool,
 ) -> axum::Router<Arc<AppState>> {
     if !state.mcp_enabled {
         return router;
@@ -126,6 +127,7 @@ pub(crate) fn mount(
         move || {
             Ok(RestactMcpServer {
                 state: factory_state.clone(),
+                recognises_delegation,
             })
         },
         Arc::new(LocalSessionManager::default()),
@@ -327,6 +329,10 @@ fn tool_catalog() -> Vec<Tool> {
 /// interior mutable state to reason about at all.
 struct RestactMcpServer {
     state: Arc<AppState>,
+    /// ADR-0109 M8: whether the router this facet is mounted on recognises
+    /// delegated tokens. The rmcp session runs the tool call on its own task, so
+    /// the router's per-request flag does not reach it; the mount carries it.
+    recognises_delegation: bool,
 }
 
 impl ServerHandler for RestactMcpServer {
@@ -405,7 +411,12 @@ impl RestactMcpServer {
         // D3: the SAME identity chain the HTTP plane uses, run per call — an
         // invalid bearer refuses here, before any tool-specific logic, exactly
         // as it would on any `/v1` request.
-        let (principal, deleg) = match crate::authenticate_request(&self.state, &headers).await {
+        let (principal, deleg) = match crate::with_delegation_recognised(
+            self.recognises_delegation,
+            crate::authenticate_request(&self.state, &headers),
+        )
+        .await
+        {
             Ok(p) => p,
             Err(resp) => return Ok(response_to_tool_result(resp).await),
         };
@@ -494,10 +505,10 @@ impl RestactMcpServer {
             Some(v) => Bytes::from(serde_json::to_vec(v).unwrap_or_default()),
             None => Bytes::new(),
         };
-        let header_vec = // `deleg` is always `None` here today (D7 refuses the facet under delegation
+        // `deleg` is always `None` here today (D7 refuses the facet under delegation
         // above); it is threaded so that relaxing that refusal (#265, the single
         // /mcp program) cannot hand a native verb the raw delegated bearer.
-        crate::collect_request_headers(&headers, &deleg);
+        let header_vec = crate::collect_request_headers(&headers, &deleg);
         let resp = if kind == VerbKind::Function {
             invoke_op(
                 &self.state,

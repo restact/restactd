@@ -1096,17 +1096,21 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // backend) BEFORE the first request, and a revocation that cannot be
     // committed refuses boot. Parent-only, like the other boot interlocks: a
     // `RESTACT_WORKER` re-exec returns before `serve`.
-    match grants::boot_delegation_switch_from_env(store.as_ref()) {
-        Ok(true) => {}
-        Ok(false) => tracing::warn!(
-            target: telemetry::facade::TARGET_BOOT,
-            "delegation: switched off by RESTACT_DELEGATION; every stored grant was revoked, and switching it back on revives none"
-        ),
+    let delegation_enabled = match grants::boot_delegation_switch_from_env(store.as_ref()) {
+        Ok(on) => {
+            if !on {
+                tracing::warn!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "delegation: switched off by RESTACT_DELEGATION; every stored grant was revoked, and switching it back on revives none"
+                );
+            }
+            on
+        }
         Err(e) => {
             tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
             std::process::exit(1);
         }
-    }
+    };
     // The coordinator + quota ledger are shared (ADR-0050): the executor uses them for
     // write locks / metering, and the schedule loop (via AppState) claims through the
     // same coordinator — all over one backend. `shared` (idempotency + async ops) is
@@ -1367,8 +1371,10 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
-        delegation_recognised: std::sync::atomic::AtomicBool::new(false),
-        delegation_enabled: true, // T6 stub
+        // ADR-0109 D12: the boot's resolved switch. Discovery, the stock
+        // router's mounting and recognition all read it with `jwt_secret`
+        // (`grants::delegation_live`), so they are all on or all off.
+        delegation_enabled,
         exec,
         jwt_secret,
         trusted_headers,
@@ -1612,10 +1618,12 @@ pub(crate) fn build_router_with(
     custom_routes: Vec<RouteSpec>,
     builtin_site: bool,
 ) -> axum::Router {
-    // ADR-0109 D12: until a server advertises `delegated-tokens` (U2), the
-    // grants routes are dark. `false` here is that state; the test-only
-    // `grants::test_router` is the one caller that passes `true`.
-    build_router_assembled(state, custom_routes, builtin_site, false)
+    // ADR-0109 D12: the grants API, the exchange and recognition are mounted
+    // exactly when the host advertises `delegated-tokens` (it can sign and the
+    // operator has not switched delegation off): one predicate, so the
+    // advertisement, the routes and authentication cannot disagree.
+    let grants_live = grants::delegation_live(&state);
+    build_router_assembled(state, custom_routes, builtin_site, grants_live)
 }
 
 /// [`build_router_with`] plus the one switch the delegation PRs move: whether
@@ -1626,12 +1634,6 @@ pub(crate) fn build_router_assembled(
     builtin_site: bool,
     grants_live: bool,
 ) -> axum::Router {
-    // ADR-0109 D4 / ruling 35: delegated tokens are recognised exactly when the
-    // grants routes are live. The state is shared, so this is set before any
-    // request is served.
-    state
-        .delegation_recognised
-        .store(grants_live, std::sync::atomic::Ordering::Relaxed);
     let mut router = axum::Router::new()
         .route("/healthz", get(healthz))
         // Readiness (ADR-0050 / review 4B-H3): liveness `/healthz` answers OK while the
@@ -1756,7 +1758,7 @@ pub(crate) fn build_router_assembled(
     // is false (the default) — added at the same point as the custom routes
     // above, for the same reason (before the body-limit layer + before state is
     // baked in, so it sees the same limits and the shared `AppState`).
-    router = mcp_facet::mount(router, &state);
+    router = mcp_facet::mount(router, &state, grants_live);
     router
         // ADR-0100 D4: `http.server` is ROUTER-WIDE — "one
         // trace per inbound HTTP request" — applied here at the outermost
@@ -1772,6 +1774,12 @@ pub(crate) fn build_router_assembled(
         // this exact `Router::layer` position — so it's visible here despite
         // sitting outside any single `.route()` call).
         .layer(axum::middleware::from_fn(http_server_span_middleware))
+        // ADR-0109 D4 / ruling 35 / M8: recognition is a property of THIS router,
+        // carried on the request's task and never on the shared `AppState`, so
+        // two routers built from one state keep their own.
+        .layer(axum::middleware::from_fn(move |req, next: axum::middleware::Next| {
+            DELEGATION_RECOGNISED.scope(grants_live, next.run(req))
+        }))
         // Allow request bodies up to the module cap (axum defaults to 2 MiB),
         // so the explicit MAX_MODULE_BYTES check is the effective gate and
         // legitimate multi-MiB modules upload + oversized ones get a clean 413.
@@ -1779,6 +1787,27 @@ pub(crate) fn build_router_assembled(
             MAX_MODULE_BYTES + 2 * 1024 * 1024,
         ))
         .with_state(state)
+}
+
+tokio::task_local! {
+    /// ADR-0109 M8: whether the router serving this request recognises delegated
+    /// tokens. Set by [`build_router_assembled`]'s layer; absent (outside any
+    /// router, e.g. a direct call) reads as `false`, the refusing default.
+    static DELEGATION_RECOGNISED: bool;
+}
+
+/// Does the router serving the current request recognise delegated tokens?
+pub(crate) fn delegation_recognised() -> bool {
+    DELEGATION_RECOGNISED.try_with(|v| *v).unwrap_or(false)
+}
+
+/// Run `fut` as a request served by a router whose recognition is `recognised`
+/// (for a facet whose handler runs on a task of its own, such as `/mcp`).
+pub(crate) async fn with_delegation_recognised<F: std::future::Future>(
+    recognised: bool,
+    fut: F,
+) -> F::Output {
+    DELEGATION_RECOGNISED.scope(recognised, fut).await
 }
 
 /// The production default: the built-in site off (ADR-0106 D1). Kept as its
@@ -1949,7 +1978,7 @@ fn custom_route_handler(
                 // mediated call refuses.
                 let (principal, deleg) = match authenticate_in_span(&state, &parts.headers).await {
                     Ok(x) => x,
-                    Err(_) => {
+                    Err(refusal) => {
                         // A bearer that names the delegated audience is refused here,
                         // whatever made authentication fail (revoked, lapsed, never
                         // exchanged, a failing grant store): D7 refuses custom routes
@@ -1957,10 +1986,18 @@ fn custom_route_handler(
                         // anonymous and still be handed the bearer. Refusal-only use
                         // of the unverified `aud`, as in the trusted-header branch.
                         if bearer_token(&parts.headers).is_some_and(auth::names_delegated_aud) {
-                            return delegation::bound(
-                                parts.uri.path(),
-                                "a delegated token may not use this surface (ADR-0109 D7)",
-                            );
+                            // A router that recognises delegation answers D7's 403.
+                            // One that does not (switched off, no signing; D12,
+                            // N1) answers the authentication refusal itself, `401`:
+                            // it knows no delegated tokens, and the handler must not
+                            // run as anonymous holding the bearer.
+                            if delegation_recognised() {
+                                return delegation::bound(
+                                    parts.uri.path(),
+                                    "a delegated token may not use this surface (ADR-0109 D7)",
+                                );
+                            }
+                            return refusal;
                         }
                         (Principal::anonymous(), None)
                     }
@@ -2536,8 +2573,8 @@ async fn authenticate_request(
     let result = authenticate_request_inner(state, headers).await;
     let span = tracing::Span::current();
     match &result {
-        Ok((principal, mechanism, _)) => {
-            telemetry::facade::record_auth_success(&span, principal, *mechanism);
+        Ok((principal, mechanism, deleg)) => {
+            telemetry::facade::record_auth_success(&span, principal, *mechanism, deleg.as_ref());
             // D4/D8 (orchestrator ruling): `restact.agent.turn_id` from
             // `X-Restact-Turn-Id`, non-anonymous principals only.
             let raw = headers
@@ -2672,7 +2709,7 @@ async fn authenticate_request_inner(
     // credential, recognised only where the host has delegation live (ruling 35).
     // Everything else, including a delegated token on a host without it, takes
     // the ordinary path, which refuses the delegated audience `401`.
-    if state.delegation_recognised.load(std::sync::atomic::Ordering::Relaxed) {
+    if delegation_recognised() {
         if let (Some(tok), Some(secret)) = (token, state.jwt_secret.as_deref()) {
             if let Some(dc) = auth::verified_delegated_claims(tok, secret, store::now_unix()) {
                 let (p, d) = delegated_principal(state, dc).await?;
@@ -3526,12 +3563,16 @@ async fn handle_v1_inner(
             // (a write itself is cheap; over-acquiring a permit for it is harmless).
             let st = state.clone();
             let delegated = deleg.is_some();
+            let actor = deleg.as_ref().map(|d| d.actor.clone());
             let (p2, m2) = (path.clone(), method.clone());
             let if_match = header_str(&headers, IF_MATCH).map(String::from);
             let if_none_match = header_str(&headers, IF_NONE_MATCH).map(String::from);
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
-                data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match, content_type, delegated)
+                // ADR-0109 D9: the write's lifecycle events carry the actor.
+                delegation::with_request_actor(actor, || {
+                    data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match, content_type, delegated)
+                })
             })
             .await
             .unwrap_or_else(|j| {

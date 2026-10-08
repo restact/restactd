@@ -46,6 +46,11 @@ pub(crate) const ENDUSER_ID: &str = "enduser.id";
 const AUTH_MECHANISM: &str = "restact.auth.mechanism";
 const AUTH_OUTCOME: &str = "restact.auth.outcome";
 const CALLER_KIND: &str = "restact.caller.kind";
+/// ADR-0109 D9: the delegated actor and the grant id on the auth span (and the
+/// log appender's carried copy). Operator telemetry only; NEVER a metric
+/// attribute (cardinality), which `adr0100_deleg_attrs_not_metric.rs` pins.
+pub(crate) const AUTH_ACTOR: &str = "restact.auth.actor";
+pub(crate) const AUTH_GRANT_ID: &str = "restact.auth.grant_id";
 /// Widened to `pub(crate)` for the same reason as [`HTTP_ROUTE`] above.
 pub(crate) const VERB_ROUTE: &str = "restact.verb.route";
 const VERB_KIND: &str = "restact.verb.kind";
@@ -144,6 +149,20 @@ pub(crate) fn caller_kind(principal: &Principal) -> &'static str {
         "sub-token"
     } else {
         "user"
+    }
+}
+
+/// [`caller_kind`] for an authenticated request: `delegated` (ADR-0109 D9,
+/// amending ADR-0100 D4's closed list) when the request ran under a delegation
+/// record, else the principal's shape. Derived from the record, never the id.
+pub(crate) fn caller_kind_for(
+    principal: &Principal,
+    deleg: Option<&crate::delegation::Delegation>,
+) -> &'static str {
+    if deleg.is_some() {
+        "delegated"
+    } else {
+        caller_kind(principal)
     }
 }
 
@@ -467,6 +486,8 @@ pub(crate) fn auth_span() -> tracing::Span {
         { ENDUSER_ID } = tracing::field::Empty,
         { AUTH_OUTCOME } = tracing::field::Empty,
         { AGENT_TURN_ID } = tracing::field::Empty,
+        { AUTH_ACTOR } = tracing::field::Empty,
+        { AUTH_GRANT_ID } = tracing::field::Empty,
     )
 }
 
@@ -479,6 +500,7 @@ pub(crate) fn record_auth_success(
     span: &tracing::Span,
     principal: &Principal,
     mechanism: Option<&'static str>,
+    deleg: Option<&crate::delegation::Delegation>,
 ) {
     // `restact.caller.kind` is ALSO a declared field of
     // `restact.invoke` (`invoke_span` above). This function writes onto
@@ -528,9 +550,15 @@ pub(crate) fn record_auth_success(
     if let Some(m) = mechanism {
         span.record(AUTH_MECHANISM, m);
     }
-    span.record(CALLER_KIND, caller_kind(principal));
+    span.record(CALLER_KIND, caller_kind_for(principal, deleg));
     if let Some(id) = enduser_id(principal) {
         span.record(ENDUSER_ID, id);
+    }
+    // ADR-0109 D9: the delegated actor and the grant id. Auth span only: the
+    // span-level fields never become a metric attribute.
+    if let Some(d) = deleg {
+        span.record(AUTH_ACTOR, d.actor.as_str());
+        span.record(AUTH_GRANT_ID, d.grant.as_str());
     }
     span.record(AUTH_OUTCOME, "ok");
 }
