@@ -4207,4 +4207,109 @@ mod tests {
             assert!(has, "{tool}");
         }
     }
+
+    // --- ADR-0109 (Task 9 / U4): get_provenance, listed on `object-provenance` only ---------
+
+    /// `get_provenance` is a READ tool: it follows the host's `object-provenance` token and no
+    /// flag, and never the `delegated-tokens` token (the facet is usable without delegation).
+    #[test]
+    fn get_provenance_is_listed_exactly_when_object_provenance_is_advertised() {
+        for gates in [all_closed(), all_open()] {
+            let with = names_for(&["data-plane", "object-provenance"], &gates);
+            assert!(
+                with.iter().any(|n| n == "get_provenance"),
+                "get_provenance must be listed on object-provenance, flags or not: {with:?}"
+            );
+            for absent in [
+                vec!["data-plane"],
+                vec!["data-plane", "delegated-tokens"],
+                vec![],
+            ] {
+                let have = names_for(&absent, &gates);
+                assert!(
+                    !have.iter().any(|n| n == "get_provenance"),
+                    "{absent:?}: get_provenance must be absent without object-provenance: {have:?}"
+                );
+            }
+        }
+    }
+
+    fn prov_catalog(multi: bool) -> Catalog {
+        let doc = doc_with_features(&["data-plane", "object-provenance"]);
+        if multi {
+            let docs = [hd(0, "alpha", &doc), hd(1, "beta", &doc)];
+            build_catalog_with_gates(&docs, true, &all_closed())
+        } else {
+            build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_closed())
+        }
+    }
+
+    #[test]
+    fn get_provenance_schema_requires_path_only_and_forbids_extras() {
+        let catalog = prov_catalog(false);
+        let t = find_tool(&catalog, "get_provenance");
+        assert_eq!(
+            t.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false))
+        );
+        let props = t
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, vec!["path"], "no flag, no if_match, no host (single host)");
+        assert_eq!(props["path"]["type"], "string");
+        let required: Vec<&str> = t
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert_eq!(required, vec!["path"]);
+    }
+
+    #[test]
+    fn get_provenance_is_read_only_and_idempotent_and_multi_host_gains_host() {
+        let catalog = prov_catalog(false);
+        let a = find_tool(&catalog, "get_provenance").annotations.clone();
+        assert_eq!(a.as_ref().and_then(|a| a.read_only_hint), Some(true));
+        assert_eq!(a.as_ref().and_then(|a| a.idempotent_hint), Some(true));
+        let multi = prov_catalog(true);
+        let has_host = find_tool(&multi, "get_provenance")
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key("host"));
+        assert!(has_host, "a multi-host catalog gives every built-in a host property");
+    }
+
+    #[test]
+    fn get_provenance_description_names_the_facet_and_what_it_answers() {
+        let catalog = prov_catalog(false);
+        let d = find_tool(&catalog, "get_provenance")
+            .description
+            .clone()
+            .unwrap_or_default();
+        assert!(d.contains("meta=provenance"), "{d}");
+        assert!(d.contains("created") && d.contains("updated"), "{d}");
+        assert!(d.contains("actor"), "names the actor field: {d}");
+    }
+
+    /// The tool descriptions name the stamp fields an agent should look for.
+    #[test]
+    fn get_verb_and_verb_history_descriptions_name_the_delegation_stamps() {
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_open());
+        let desc = |n: &str| find_tool(&catalog, n).description.clone().unwrap_or_default();
+        let gv = desc("get_verb");
+        assert!(gv.contains("boundVia"), "get_verb must name boundVia: {gv}");
+        let vh = desc("verb_history");
+        assert!(
+            vh.contains("deployedVia"),
+            "verb_history must name deployedVia: {vh}"
+        );
+    }
 }
