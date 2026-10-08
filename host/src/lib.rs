@@ -49,6 +49,7 @@ mod budget;
 mod checkpoint;
 mod coordinator;
 mod data_plane;
+mod delegation;
 mod discovery;
 // ADR-0094: the mediated outbound call — the `RouteContext::mediated_call`
 // surface, connector-record validation, and the D8 boot interlock/config.
@@ -1362,6 +1363,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
+        delegation_recognised: std::sync::atomic::AtomicBool::new(false),
         exec,
         jwt_secret,
         trusted_headers,
@@ -1619,6 +1621,12 @@ pub(crate) fn build_router_assembled(
     builtin_site: bool,
     grants_live: bool,
 ) -> axum::Router {
+    // ADR-0109 D4 / ruling 35: delegated tokens are recognised exactly when the
+    // grants routes are live. The state is shared, so this is set before any
+    // request is served.
+    state
+        .delegation_recognised
+        .store(grants_live, std::sync::atomic::Ordering::Relaxed);
     let mut router = axum::Router::new()
         .route("/healthz", get(healthz))
         // Readiness (ADR-0050 / review 4B-H3): liveness `/healthz` answers OK while the
@@ -1934,9 +1942,9 @@ fn custom_route_handler(
                 // wrong secret, ...) still reaches the handler exactly as
                 // before — it just carries the anonymous principal, which the
                 // mediated call refuses.
-                let principal = authenticate_in_span(&state, &parts.headers)
+                let (principal, deleg) = authenticate_in_span(&state, &parts.headers)
                     .await
-                    .unwrap_or_else(|_| Principal::anonymous());
+                    .unwrap_or_else(|_| (Principal::anonymous(), None));
                 // ADR-0100 C.8 (D8 (iv)): this IS the authorizing resolution
                 // for every custom route (the doc comment above) — an
                 // adopted-or-linked traceparent here covers the whole D8
@@ -1948,6 +1956,14 @@ fn custom_route_handler(
                     !principal.is_anonymous(),
                 );
                 if let Some(resp) = sub_tokens::deny_unscoped(&principal, parts.uri.path()) {
+                    return resp;
+                }
+                // ADR-0109 D7: embedder custom routes are refused under delegation.
+                // The host cannot know what a handler touches. The refusal keys on
+                // the delegation record, never on the principal: an authentication
+                // error above becomes an anonymous principal (and no record), so
+                // the principal alone could not tell a delegated caller.
+                if let Some(resp) = delegation::deny_surface(&deleg, parts.uri.path()) {
                     return resp;
                 }
                 // Bound the body read; an oversized body is a clean 413, not a silently
@@ -2496,11 +2512,11 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
 async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<Principal, Response> {
+) -> Result<(Principal, Option<delegation::Delegation>), Response> {
     let result = authenticate_request_inner(state, headers).await;
     let span = tracing::Span::current();
     match &result {
-        Ok((principal, mechanism)) => {
+        Ok((principal, mechanism, _)) => {
             telemetry::facade::record_auth_success(&span, principal, *mechanism);
             // D4/D8 (orchestrator ruling): `restact.agent.turn_id` from
             // `X-Restact-Turn-Id`, non-anonymous principals only.
@@ -2525,7 +2541,7 @@ async fn authenticate_request(
             telemetry::facade::record_auth_decision(None, "rejected");
         }
     }
-    result.map(|(p, _)| p)
+    result.map(|(p, _, d)| (p, d))
 }
 
 /// ADR-0100 D4: the ONE facade helper for a call site
@@ -2553,7 +2569,7 @@ async fn authenticate_request(
 async fn authenticate_in_span(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<Principal, Response> {
+) -> Result<(Principal, Option<delegation::Delegation>), Response> {
     use tracing::Instrument as _;
     let auth_span = telemetry::facade::auth_span();
     async { authenticate_request(state, headers).await }
@@ -2570,9 +2586,31 @@ async fn authenticate_in_span(
 async fn authenticate_request_inner(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<(Principal, Option<&'static str>), Response> {
+) -> Result<(Principal, Option<&'static str>, Option<delegation::Delegation>), Response> {
+    // The HS256 bearer token, if the `Authorization` header carries one. MIN-5:
+    // the `Bearer` auth-scheme is case-insensitive (RFC 9110 §11.1), so match it
+    // that way rather than only `Bearer `/`bearer `.
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            let (scheme, rest) = s.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
+        });
     if let Some(p) = auth::principal_from_trusted_headers(headers, &state.trusted_headers) {
-        return Ok((p, Some("trusted-header")));
+        // ADR-0109 D4: a trusted identity header together with a bearer that
+        // names the delegated audience is refused. Otherwise the proxy's
+        // identity would win and the request would run with none of the grant's
+        // bounds, silently. Reading `aud` unverified is safe: it only refuses.
+        if token.is_some_and(auth::names_delegated_aud) {
+            return Err(problem(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "a delegated token may not accompany a trusted identity header".into(),
+                "",
+            ));
+        }
+        return Ok((p, Some("trusted-header"), None));
     }
     if let Some(verifier) = &state.oidc {
         if let Some(token) = verifier.extract_bearer(headers) {
@@ -2581,7 +2619,7 @@ async fn authenticate_request_inner(
             // The verify is sync + may block on a JWKS fetch — run it off the
             // async reactor.
             match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
-                Ok(Ok(p)) => return Ok((p, Some("oidc"))),
+                Ok(Ok(p)) => return Ok((p, Some("oidc"), None)),
                 Ok(Err(e)) => {
                     // MOD-A1: fail CLOSED. A token that WAS an OIDC token but failed
                     // verification (bad signature, expired, wrong audience, unknown
@@ -2615,18 +2653,21 @@ async fn authenticate_request_inner(
             }
         }
     }
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        // MIN-5: the `Bearer` auth-scheme is case-insensitive (RFC 9110 §11.1), so
-        // match it that way rather than only `Bearer `/`bearer `.
-        .and_then(|s| {
-            let (scheme, rest) = s.split_once(' ')?;
-            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
-        });
     let mechanism = token.is_some().then_some("hs256");
+    // ADR-0109 D4: a token this host issued through the exchange is a delegated
+    // credential, recognised only where the host has delegation live (ruling 35).
+    // Everything else, including a delegated token on a host without it, takes
+    // the ordinary path, which refuses the delegated audience `401`.
+    if state.delegation_recognised.load(std::sync::atomic::Ordering::Relaxed) {
+        if let (Some(tok), Some(secret)) = (token, state.jwt_secret.as_deref()) {
+            if let Some(dc) = auth::verified_delegated_claims(tok, secret, store::now_unix()) {
+                let (p, d) = delegated_principal(state, dc).await?;
+                return Ok((p, mechanism, Some(d)));
+            }
+        }
+    }
     match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
-        Ok(p) => Ok((p, mechanism)),
+        Ok(p) => Ok((p, mechanism, None)),
         Err(AuthError::InvalidToken(m)) => Err(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -2634,6 +2675,71 @@ async fn authenticate_request_inner(
             "",
         )),
     }
+}
+
+/// ADR-0109 D4, per request: load the grant the verified delegated token names,
+/// check that it is live with a recorded exchange and that its subject and actor
+/// are the token's, and build the delegated principal from the stored snapshot.
+/// Every refusal is the same `401 unauthorized`. Nothing is cached, so a revoke,
+/// an expiry, a `PATCH` or a lost exchange record is visible on the next request
+/// (`revocationLatencySeconds` is 0), and the token's own claims never reach a
+/// matcher.
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+async fn delegated_principal(
+    state: &AppState,
+    dc: auth::DelegatedClaims,
+) -> Result<(Principal, delegation::Delegation), Response> {
+    let unauthorized = || {
+        problem(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "invalid bearer token: the delegation is not valid".into(),
+            "",
+        )
+    };
+    let (Some(sub), Some(act), Some(gid)) = (dc.sub, dc.act_sub, dc.grant) else {
+        return Err(unauthorized());
+    };
+    let store = state.store.clone();
+    let loaded = tokio::task::spawn_blocking(move || store.grant(&gid))
+        .await
+        .map_err(|e| {
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "host-error",
+                format!("auth task failed: {e}"),
+                "",
+            )
+        })?
+        .map_err(|e| {
+            tracing::warn!(target: telemetry::facade::TARGET_STORE, "delegation: grant read: {e}");
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "host-error",
+                "grant store unavailable".into(),
+                "",
+            )
+        })?;
+    let Some(g) = loaded else {
+        return Err(unauthorized());
+    };
+    if !g.binds_its_actor(store::now_unix()) || g.subject != sub || g.actor_id() != act {
+        return Err(unauthorized());
+    }
+    let principal = Principal {
+        subject: Some(g.subject.clone()),
+        scopes: g.snapshot.scopes.clone(),
+        roles: g.snapshot.roles.clone(),
+        groups: g.snapshot.groups.clone(),
+        claims: g.snapshot.claims.clone(),
+        sub_scope: None,
+    };
+    let d = delegation::Delegation {
+        actor: act,
+        grant: g.id.clone(),
+        read_only: g.read_only,
+    };
+    Ok((principal, d))
 }
 
 /// M3: on a server with authentication configured, an ANONYMOUS caller may not
@@ -2691,7 +2797,8 @@ async fn list_objects_handler_inner(
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate_request(&state, &headers).await {
+    // ADR-0109 D5: the listing is a read, allowed to a read-only grant (ruling 36).
+    let (principal, _) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -3200,7 +3307,7 @@ async fn handle_v1_inner(
             if method == Method::OPTIONS {
                 return options_data_plane(&state, &path);
             }
-            let principal = match authenticate_request(&state, &headers).await {
+            let (principal, deleg) = match authenticate_request(&state, &headers).await {
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
@@ -3231,6 +3338,19 @@ async fn handle_v1_inner(
                 &path,
             ) {
                 return resp;
+            }
+            // ADR-0109 D5: a read-only grant admits only `GET`/`HEAD` here, decided
+            // from the method and the grant alone, before policy, existence or the
+            // anonymous-mutation rule, so the refusal is no existence oracle.
+            if let Some(resp) = delegation::deny_change(&deleg, &method, &path) {
+                return resp;
+            }
+            // ADR-0109 D7: a stream outlives revocation and its read gate runs once,
+            // at subscribe, so SSE is refused under delegation whatever the grant.
+            if wants_sse {
+                if let Some(resp) = delegation::deny_surface(&deleg, &path) {
+                    return resp;
+                }
             }
             // M3: when auth is configured, an anonymous caller may not mutate.
             if let Some(resp) = deny_anonymous_mutation(&state, &principal, &method) {
@@ -3349,7 +3469,7 @@ async fn handle_v1_inner(
                                     body
                                 };
                                 let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
-                                invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers))
+                                invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg))
                                     .await
                             }
                             VerbKind::Action => {
@@ -3357,7 +3477,7 @@ async fn handle_v1_inner(
                                     .get("idempotency-key")
                                     .and_then(|v| v.to_str().ok())
                                     .map(String::from);
-                                invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers)).await
+                                invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg)).await
                             }
                         };
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
@@ -3379,12 +3499,13 @@ async fn handle_v1_inner(
             // verb (wasm), so the permit bounds that work alongside the invoke paths
             // (a write itself is cheap; over-acquiring a permit for it is harmless).
             let st = state.clone();
+            let delegated = deleg.is_some();
             let (p2, m2) = (path.clone(), method.clone());
             let if_match = header_str(&headers, IF_MATCH).map(String::from);
             let if_none_match = header_str(&headers, IF_NONE_MATCH).map(String::from);
             let content_type = header_str(&headers, CONTENT_TYPE).map(String::from);
             let resp = run_wasm_blocking(&state.wasm_limiter, move || {
-                data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match, content_type)
+                data_plane_op(&st, &p2, &m2, &principal, body, if_match, if_none_match, content_type, delegated)
             })
             .await
             .unwrap_or_else(|j| {
@@ -3417,7 +3538,7 @@ async fn handle_v1_inner(
         return options_for(&state, &route, property.as_deref());
     }
 
-    let principal = match authenticate_request(&state, &headers).await {
+    let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -3437,6 +3558,13 @@ async fn handle_v1_inner(
     // itself in scope and the method is GET (closes C1/H3/L13/L14 — see
     // `sub_tokens`'s module doc for the full reasoning).
     if let Some(resp) = sub_tokens::deny_unscoped(&principal, &route) {
+        return resp;
+    }
+    // ADR-0109 D5: a read-only grant admits only `GET` (HEAD arrives here as GET)
+    // on this arm: a function invocation or a management-plane read. An action,
+    // a `:verb/code|policy|props` write and a rollback are changes. Decided from
+    // the method and the grant alone, before policy or existence.
+    if let Some(resp) = delegation::deny_change(&deleg, &method, &route) {
         return resp;
     }
 
@@ -3502,7 +3630,7 @@ async fn handle_v1_inner(
                 // into `invoke_op` below, so a `RESTACT_ACCESS_LOG_INVOCATIONS`
                 // access line can still name who made the call.
                 let who = principal.label().to_string();
-                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers)).await;
+                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg)).await;
                 log_invocation_access("GET", &route, &who, resp.status());
                 resp
             }
@@ -3530,7 +3658,7 @@ async fn handle_v1_inner(
                     .and_then(|v| v.to_str().ok())
                     .map(String::from);
                 let who = principal.label().to_string();
-                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers)).await;
+                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg)).await;
                 log_invocation_access("POST", &route, &who, resp.status());
                 resp
             }
@@ -3551,9 +3679,16 @@ fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Opti
 /// Snapshot the request headers (names lowercased) for the verb request context
 /// (ADR-0052/0053): a native verb reads `Accept` for negotiation and, e.g.,
 /// `Signature`/`Digest`/`Date` for federation. Non-UTF-8 header values are dropped.
-fn collect_request_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+fn collect_request_headers(
+    headers: &HeaderMap,
+    deleg: &Option<delegation::Delegation>,
+) -> Vec<(String, String)> {
     headers
         .iter()
+        // ADR-0109 D7: under delegation a verb is never handed the raw delegated
+        // bearer to replay, so `Authorization` is withheld from the request
+        // context (a native verb's `NativeCtx::header` reads only this).
+        .filter(|(k, _)| deleg.is_none() || !delegation::withheld_header(k.as_str()))
         .filter_map(|(k, v)| {
             v.to_str().ok().map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
         })

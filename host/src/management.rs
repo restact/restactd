@@ -440,7 +440,7 @@ pub(crate) async fn upload_module(
     // `auth_span`, then enter `deploy_span` only for the post-auth work.
     async move {
         // The uploader becomes the verb's owner (anonymous if unauthenticated).
-        let principal = match authenticate_request(&state, &headers).await {
+        let (principal, deleg) = match authenticate_request(&state, &headers).await {
             Ok(p) => p,
             Err(resp) => return resp,
         };
@@ -458,7 +458,7 @@ pub(crate) async fn upload_module(
         // `UNRESOLVED_ROUTE` sentinel instead.
         let route_pattern = p.verb.clone();
         let caller_kind = crate::telemetry::facade::caller_kind(&principal);
-        let resp = upload_module_inner(state, p, raw_query, headers, body, principal)
+        let resp = upload_module_inner(state, p, raw_query, headers, body, principal, deleg)
             .instrument(deploy_span)
             .await;
         let success = resp.status().is_success();
@@ -483,9 +483,15 @@ async fn upload_module_inner(
     headers: HeaderMap,
     body: Bytes,
     principal: Principal,
+    deleg: Option<crate::delegation::Delegation>,
 ) -> Response {
     // ADR-0092 D4: verb deployment is never permitted for a sub-token.
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &p.verb) {
+        return resp;
+    }
+    // ADR-0109 D5: a deployment is a change, refused to a read-only grant before
+    // policy or existence is consulted.
+    if let Some(resp) = crate::delegation::deny_change(&deleg, &axum::http::Method::POST, &p.verb) {
         return resp;
     }
     // M3: on a server with auth configured, an anonymous caller may not deploy —

@@ -1,0 +1,75 @@
+//! ADR-0109 D4/D5/D7: the delegation record that rides BESIDE a delegated
+//! principal, and the two refusals every edge draws from it.
+//!
+//! The record is never a field of [`crate::auth::Principal`] (D4): a switch or a
+//! hook synthesizes a fresh principal with `..Default::default()`, which would
+//! drop such a field silently. `authenticate_request` returns it beside the
+//! principal and each edge decides with one of the two helpers here:
+//!
+//! - [`deny_surface`]: a surface refused under delegation outright (D7), for a
+//!   read-only AND a write grant;
+//! - [`deny_change`]: a request that is a change, refused for a read-only grant
+//!   (D5), decided from the method and the grant alone, before policy or
+//!   existence, so it is no existence oracle.
+//!
+//! Both answer `403` with the `delegation-bound` code.
+
+use axum::http::{Method, StatusCode};
+use axum::response::Response;
+
+use crate::http_util::problem;
+
+/// What the request was authenticated as the instrument of (D4 step 4): the
+/// actor, the grant, and the grant's `read_only` as stored NOW (per request, so
+/// a `PATCH` takes effect on the next request).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Delegation {
+    pub(crate) actor: String,
+    pub(crate) grant: String,
+    pub(crate) read_only: bool,
+}
+
+/// The one `403 delegation-bound` answer.
+pub(crate) fn bound(route_for_problem: &str, detail: &str) -> Response {
+    problem(
+        StatusCode::FORBIDDEN,
+        "delegation-bound",
+        detail.into(),
+        route_for_problem,
+    )
+}
+
+/// A surface refused under delegation outright (D7): SSE, the MCP facet,
+/// embedder custom routes, the administrative routes, the grants API and the
+/// sub-token mint. `None` for a request that is not delegated.
+pub(crate) fn deny_surface(d: &Option<Delegation>, route_for_problem: &str) -> Option<Response> {
+    d.as_ref().map(|_| {
+        bound(
+            route_for_problem,
+            "a delegated token may not use this surface (ADR-0109 D7)",
+        )
+    })
+}
+
+/// A change refused to a read-only grant (D5): everything except `GET` (and
+/// `HEAD`, which every dispatcher normalizes to `GET` or admits explicitly).
+pub(crate) fn deny_change(
+    d: &Option<Delegation>,
+    method: &Method,
+    route_for_problem: &str,
+) -> Option<Response> {
+    let d = d.as_ref()?;
+    if d.read_only && !matches!(*method, Method::GET | Method::HEAD) {
+        return Some(bound(
+            route_for_problem,
+            "this delegation grant is read-only (ADR-0109 D5)",
+        ));
+    }
+    None
+}
+
+/// The header names withheld from a verb under delegation (D7): a native verb is
+/// never handed the raw delegated bearer to replay.
+pub(crate) fn withheld_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+}

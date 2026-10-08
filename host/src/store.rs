@@ -1339,6 +1339,15 @@ impl GrantRecord {
         self.is_live(now) && self.exchanged_at.is_some()
     }
 
+    /// The actor's id as a delegated token's `act.sub` names it: the principal's
+    /// subject, or the client actor's id.
+    pub fn actor_id(&self) -> &str {
+        match &self.actor {
+            GrantActor::Principal { sub } => sub,
+            GrantActor::Client { id, .. } => id,
+        }
+    }
+
     /// The field-scoped exchange write ([`Store::record_exchange`]'s one
     /// definition, shared by every backend). `false` and no change when the
     /// grant is not live at `now` or a rotation's `expected_hash` is not the

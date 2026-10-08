@@ -275,7 +275,7 @@ async fn create_registration(
     } else {
         "subscriptions"
     };
-    let principal = match crate::authenticate_in_span(&state, &headers).await {
+    let (principal, deleg) = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -285,6 +285,11 @@ async fn create_registration(
     // (`registrant_principal` reconstructs from just the stored owner subject,
     // with no scope memory), defeating the credential's attenuation entirely.
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, noun) {
+        return resp;
+    }
+    // ADR-0109 D5: registering standing work is a change, refused to a read-only
+    // grant. Under a write grant it is not refused (PX-5: that is the consumer's).
+    if let Some(resp) = crate::delegation::deny_change(&deleg, &Method::POST, noun) {
         return resp;
     }
     if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &Method::POST) {
@@ -483,7 +488,7 @@ async fn list_registrations(
     } else {
         "subscriptions"
     };
-    let principal = match crate::authenticate_in_span(&state, &headers).await {
+    let (principal, _) = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -519,13 +524,18 @@ async fn registration_item(
     } else {
         "subscriptions"
     };
-    let principal = match crate::authenticate_in_span(&state, &headers).await {
+    let (principal, deleg) = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
     // ADR-0092 D4: no per-object prefix to confine a sub-token to — see the
     // module doc / the `create_registration` gate above for the same rule.
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, noun) {
+        return resp;
+    }
+    // ADR-0109 D5: deleting a registration is a change; reading one is not
+    // (stackumi ruling 36).
+    if let Some(resp) = crate::delegation::deny_change(&deleg, &method, noun) {
         return resp;
     }
     if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &method) {

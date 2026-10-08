@@ -405,10 +405,17 @@ impl RestactMcpServer {
         // D3: the SAME identity chain the HTTP plane uses, run per call — an
         // invalid bearer refuses here, before any tool-specific logic, exactly
         // as it would on any `/v1` request.
-        let principal = match crate::authenticate_request(&self.state, &headers).await {
+        let (principal, deleg) = match crate::authenticate_request(&self.state, &headers).await {
             Ok(p) => p,
             Err(resp) => return Ok(response_to_tool_result(resp).await),
         };
+
+        // ADR-0109 D7: the remote MCP facet is refused under delegation, for
+        // every tool, whatever the grant (the consumer's agents use the
+        // verbsmith bridge over HTTP instead).
+        if let Some(resp) = crate::delegation::deny_surface(&deleg, "") {
+            return Ok(response_to_tool_result(resp).await);
+        }
 
         // D3/D6: a path-scoped sub-token (ADR-0092) is refused centrally, for
         // EVERY tool, before any dispatch — never re-derived per tool the way
@@ -486,7 +493,7 @@ impl RestactMcpServer {
             Some(v) => Bytes::from(serde_json::to_vec(v).unwrap_or_default()),
             None => Bytes::new(),
         };
-        let header_vec = crate::collect_request_headers(&headers);
+        let header_vec = crate::collect_request_headers(&headers, &None);
         let resp = if kind == VerbKind::Function {
             invoke_op(
                 &self.state,
@@ -568,6 +575,7 @@ impl RestactMcpServer {
             None,
             None,
             None,
+            false,
         );
         response_to_tool_result(resp).await
     }

@@ -222,7 +222,7 @@ pub(crate) async fn mint_sub_token(
     // (D2: minting buys an anonymous caller nothing an anonymous read couldn't
     // already do, and would collapse the per-principal rate limit into one
     // shared anonymous bucket).
-    let principal = match crate::authenticate_in_span(&state, &headers).await {
+    let (principal, deleg) = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -233,6 +233,10 @@ pub(crate) async fn mint_sub_token(
             "authentication required to mint a sub-token".into(),
             ROUTE,
         );
+    }
+    // ADR-0109 D7: a delegated principal never mints a credential (PX-3).
+    if let Some(resp) = crate::delegation::deny_surface(&deleg, ROUTE) {
+        return resp;
     }
     // D5: a sub-token may not mint a further sub-token (scope-laundering /
     // depth-attack foreclosure) — the mint is a non-read action, so this is

@@ -103,6 +103,12 @@ impl<V> BoundedMap<V> {
 }
 
 pub(crate) struct AppState {
+    /// ADR-0109 D4: does authentication RECOGNISE a delegated token as a
+    /// delegated principal? Set by `build_router_assembled` exactly when it
+    /// mounts the grants routes live (stackumi ruling 35): an ordinary
+    /// `build_router` keeps refusing every delegated token `401` until the
+    /// host advertises `delegated-tokens`.
+    pub(crate) delegation_recognised: std::sync::atomic::AtomicBool,
     /// The execution backend, behind the `Executor` seam (G-1).
     pub(crate) exec: Arc<dyn Executor>,
     /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).

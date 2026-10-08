@@ -296,7 +296,7 @@ async fn gate(
     headers: &HeaderMap,
     mutating: bool,
 ) -> Result<(Principal, String), Response> {
-    let principal = crate::authenticate_in_span(state, headers)
+    let (principal, deleg) = crate::authenticate_in_span(state, headers)
         .await
         .map_err(ns)?;
     let Some(subject) = principal.subject.clone() else {
@@ -307,8 +307,11 @@ async fn gate(
             ROUTE,
         )));
     };
+    // A delegated token is bound (D7, PX-3): every method of the grants API.
+    if let Some(resp) = crate::delegation::deny_surface(&deleg, ROUTE) {
+        return Err(ns(resp));
+    }
     // A path-scoped sub-token is bound (D7): it may not manage grants at all.
-    // (A delegated token cannot reach here before U2: authentication refuses it.)
     if principal.sub_scope.is_some() {
         return Err(delegation_bound(
             "a path-scoped sub-token may not manage delegation grants",
@@ -1002,8 +1005,8 @@ async fn classify_bearer(state: &Arc<AppState>, token: &str) -> Bearer {
     let mut headers = HeaderMap::new();
     headers.insert(header::AUTHORIZATION, value);
     match crate::authenticate_in_span(state, &headers).await {
-        Ok(p) if p.sub_scope.is_some() => Bearer::Confined(p.subject),
-        Ok(p) => p.subject.map_or(Bearer::Invalid, Bearer::Ordinary),
+        Ok((p, _)) if p.sub_scope.is_some() => Bearer::Confined(p.subject),
+        Ok((p, _)) => p.subject.map_or(Bearer::Invalid, Bearer::Ordinary),
         Err(_) => Bearer::Invalid,
     }
 }

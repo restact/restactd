@@ -847,7 +847,9 @@ async fn d7_embedder_custom_routes_are_refused() {
 /// and NOTHING is wiped (the grant is still stored). Kills: the admin-reset guard.
 #[tokio::test(flavor = "multi_thread")]
 async fn d7_admin_reset_is_refused() {
-    for b in backends() {
+    // The control wipes the store, which on PostgreSQL is database-wide: hold the
+    // backend exclusively so it cannot erase another test's grants mid-flight.
+    for b in crate::grants_tests::backends_exclusive() {
         let n = b.name;
         let st = build(b.store.clone(), Cfg { reset: true, ..Cfg::default() });
         let (alice, bob) = (uniq("alice"), uniq("bob"));
@@ -873,9 +875,18 @@ async fn d7_admin_checkpoint_is_refused() {
         let st = build(b.store.clone(), Cfg { checkpoint: Some(dir.path().to_path_buf()), ..Cfg::default() });
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let c = call(&st, "POST", "/admin/checkpoint", Some(&token(&alice)), Some(json!({}))).await;
-        assert_eq!(c.status, StatusCode::OK, "[{n}] control: the policy admits the subject's own bearer: {}", c.text);
+        // PostgreSQL has no host checkpoint (the backend's own tooling is the
+        // way): its control is the ordinary 500 "not supported" AFTER the policy
+        // admitted the caller, so the control still proves the route is reached.
+        let pg = n == "postgres";
+        if pg {
+            assert_eq!(c.status, StatusCode::INTERNAL_SERVER_ERROR, "[{n}] control: {}", c.text);
+            assert!(c.text.contains("not supported for the postgresql backend"), "[{n}] control: {}", c.text);
+        } else {
+            assert_eq!(c.status, StatusCode::OK, "[{n}] control: the policy admits the subject's own bearer: {}", c.text);
+        }
         let baseline = std::fs::read_dir(dir.path()).map(|d| d.count()).unwrap_or(0);
-        assert!(baseline > 0, "[{n}] control wrote a snapshot");
+        assert!(pg || baseline > 0, "[{n}] control wrote a snapshot");
         for (label, extra) in [("RO", ro()), ("WR", wr())] {
             let (_g, dt) = deleg(&st, &token(&alice), &bob, extra).await;
             bound(&call(&st, "POST", "/admin/checkpoint", Some(&dt), Some(json!({}))).await, &format!("[{n}] {label} checkpoint"));
@@ -1046,4 +1057,26 @@ async fn d4_trusted_header_with_a_delegated_bearer_is_401() {
 #[test]
 fn d4_principal_carries_no_delegation_field() {
     let crate::auth::Principal { subject: _, scopes: _, roles: _, groups: _, claims: _, sub_scope: _ } = crate::auth::Principal::anonymous();
+}
+
+/// A deployment (`POST /v1/modules`, management.rs `upload_module_inner`) is a
+/// change (D5): `403` `delegation-bound` under a read-only grant, before the body
+/// or the verb name is looked at. A write grant is not refused with the code (the
+/// ordinary validation answers). Added by the implementer: the Task 4 list had no
+/// test for this one site.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_readonly_deployment_is_a_change() {
+    for b in backends() {
+        let n = b.name;
+        let st = st_of(&b.store);
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let uri = format!("/v1/modules?verb={}:v", uniq("dep"));
+        let r = call(&st, "POST", &uri, Some(&token(&alice)), Some(json!({}))).await;
+        assert_ne!(code(&r), "delegation-bound", "[{n}] control, ordinary bearer: {}", r.text);
+        let (_g, dt) = deleg(&st, &token(&alice), &bob, ro()).await;
+        bound(&call(&st, "POST", &uri, Some(&dt), Some(json!({}))).await, &format!("[{n}] deploy, RO"));
+        let (_g2, dw) = deleg(&st, &token(&alice), &bob, wr()).await;
+        let r = call(&st, "POST", &uri, Some(&dw), Some(json!({}))).await;
+        assert_ne!(code(&r), "delegation-bound", "[{n}] deploy, write grant: {}", r.text);
+    }
 }

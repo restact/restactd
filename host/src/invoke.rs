@@ -397,7 +397,7 @@ async fn list_operations_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate_request(&state, &headers).await {
+    let (principal, _) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -433,7 +433,7 @@ async fn get_operation_inner(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authenticate_request(&state, &headers).await {
+    let (principal, _) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -473,13 +473,19 @@ async fn cancel_operation_inner(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authenticate_request(&state, &headers).await {
+    let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
     // ADR-0092 D4: async operations have no per-object prefix to confine a
     // sub-token to — refused outright (see `sub_tokens`'s module doc).
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &id) {
+        return resp;
+    }
+    // ADR-0109 D5: cancelling an operation is a change, refused to a read-only
+    // grant before the operation's existence is consulted. Listing and polling
+    // are reads (stackumi ruling 36).
+    if let Some(resp) = crate::delegation::deny_change(&deleg, &axum::http::Method::DELETE, &id) {
         return resp;
     }
     match state.shared.op_cancel(&id, principal.label()) {
