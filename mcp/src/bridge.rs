@@ -81,6 +81,14 @@ fn spec_read_result(uri: &str, doc: &LoadedDoc) -> ReadResourceResult {
     ReadResourceResult::new(vec![contents])
 }
 
+/// SEP-2549: protocol `2026-07-28` makes `ttlMs` and `cacheScope` REQUIRED on every list and
+/// read result (rmcp models both as `Option` only to also carry older versions; the fields
+/// skip serialization when unset, and older peers ignore them when set). Strict clients
+/// (Claude Code) reject a result without them. Never cacheable: the tool list depends on the
+/// caller's bearer and the host's live discovery, so `0` / `private`.
+const CACHE_TTL_MS: u64 = 0;
+const CACHE_SCOPE: rmcp::model::CacheScope = rmcp::model::CacheScope::Private;
+
 pub struct VerbsmithServer {
     hosts: Vec<HostClient>,
     // Parallel to `hosts` (same index) — every configured host's name, in
@@ -1207,7 +1215,9 @@ impl ServerHandler for VerbsmithServer {
             .as_ref()
             .map(|catalog| catalog.tools.clone())
             .unwrap_or_default();
-        Ok(ListToolsResult::with_all_items(tools))
+        Ok(ListToolsResult::with_all_items(tools)
+            .with_ttl_ms(CACHE_TTL_MS)
+            .with_cache_scope(CACHE_SCOPE))
     }
 
     // rmcp 3 widened the `call_tool` return to the `CallToolResponse` ENUM
@@ -1328,7 +1338,13 @@ impl ServerHandler for VerbsmithServer {
     ) -> Result<ListResourcesResult, McpError> {
         let cursor = request.and_then(|r| r.cursor);
         let bearer = host::bearer_override(&context.extensions);
-        self.list_resources_impl(cursor, bearer.as_deref()).await
+        self.list_resources_impl(cursor, bearer.as_deref())
+            .await
+            .map(|result| {
+                result
+                    .with_ttl_ms(CACHE_TTL_MS)
+                    .with_cache_scope(CACHE_SCOPE)
+            })
     }
 
     /// M5: one `restact-object` resource template (RFC 6570) per host advertising
@@ -1344,7 +1360,9 @@ impl ServerHandler for VerbsmithServer {
     ) -> Result<ListResourceTemplatesResult, McpError> {
         let bearer = host::bearer_override(&context.extensions);
         let templates = self.list_resource_templates_impl(bearer.as_deref()).await;
-        Ok(ListResourceTemplatesResult::with_all_items(templates))
+        Ok(ListResourceTemplatesResult::with_all_items(templates)
+            .with_ttl_ms(CACHE_TTL_MS)
+            .with_cache_scope(CACHE_SCOPE))
     }
 
     /// M1: read one object's caller-readable properties via the data plane. See
@@ -1361,7 +1379,12 @@ impl ServerHandler for VerbsmithServer {
         let bearer = host::bearer_override(&context.extensions);
         self.read_resource_impl(&request.uri, bearer.as_deref())
             .await
-            .map(Into::into)
+            .map(|result| {
+                result
+                    .with_ttl_ms(CACHE_TTL_MS)
+                    .with_cache_scope(CACHE_SCOPE)
+                    .into()
+            })
     }
 }
 
