@@ -3604,11 +3604,12 @@ async fn handle_v1_inner(
             // validation on PUT :code) and synchronous FsStore I/O; run it off the
             // async runtime thread like the data plane / invoke handlers (perf-F5).
             let st = state.clone();
-            let (r2, pr, h2, m2) = (
+            let (r2, pr, h2, m2, dg) = (
                 route.clone(),
                 principal.clone(),
                 headers.clone(),
                 method.clone(),
+                deleg.clone(),
             );
             // ADR-0100 D4 "the one non-obvious wiring step" (see `invoke.rs`'s
             // `run_wasm_blocking` doc comment): carry both the span and the dispatch
@@ -3620,7 +3621,7 @@ async fn handle_v1_inner(
             tokio::task::spawn_blocking(move || {
                 tracing::dispatcher::with_default(&carry_dispatch, || {
                     let _entered = carry_span.enter();
-                    property_op(&st, &r2, &prop, &m2, &pr, &h2, body)
+                    property_op(&st, &r2, &prop, &m2, &pr, &dg, &h2, body)
                 })
             })
                 .await

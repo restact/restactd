@@ -409,6 +409,20 @@ fn current_code_etag(state: &Arc<AppState>, route: &str) -> Option<String> {
         .map(|sha| format!("\"{sha}\""))
 }
 
+/// ADR-0109 D6 c: the delegation a management write is made under -- the grant,
+/// its actor, and the grant's subject (the authenticated principal of a delegated
+/// request) -- or `None` for a non-delegated credential.
+fn delegated_write(
+    deleg: &Option<crate::delegation::Delegation>,
+    principal: &Principal,
+) -> Option<store::DelegatedWrite> {
+    deleg.as_ref().map(|d| store::DelegatedWrite {
+        grant: d.grant.clone(),
+        actor: d.actor.clone(),
+        subject: principal.label().to_string(),
+    })
+}
+
 /// Management plane: upload + register a verb component.
 ///
 /// ADR-0100 B3: `POST /v1/modules` is a standalone route (not
@@ -686,6 +700,9 @@ async fn upload_module_inner(
         runs_as_owner,
         invoker_grant,
         deployed_by,
+        // ADR-0109 D6 c: a deployment under delegation stamps (when it leaves
+        // the verb elevated) and records its provenance.
+        stamp: crate::store::StampCtx { via: delegated_write(&deleg, &principal), rollback_of: None },
     };
     // `application/wasm` is a component, deployed directly. Any other media type
     // is SOURCE for a language the host interprets via a shared runtime
@@ -988,6 +1005,7 @@ pub(crate) fn property_op(
     prop: &str,
     method: &Method,
     principal: &Principal,
+    deleg: &Option<crate::delegation::Delegation>,
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1018,7 +1036,7 @@ pub(crate) fn property_op(
             .map(|i| i.route)
             .unwrap_or_else(|| crate::telemetry::facade::UNRESOLVED_ROUTE.to_string())
     });
-    let resp = property_op_inner(state, route, prop, method, principal, headers, body);
+    let resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body);
     if let Some(op) = lifecycle_op {
         crate::telemetry::facade::record_lifecycle(
             op,
@@ -1043,6 +1061,7 @@ fn property_op_inner(
     prop: &str,
     method: &Method,
     principal: &Principal,
+    deleg: &Option<crate::delegation::Delegation>,
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1055,9 +1074,11 @@ fn property_op_inner(
             | ("rollback", &Method::POST)
     );
     if !mutates {
-        return property_op_locked(state, route, prop, method, principal, headers, body);
+        return property_op_locked(state, route, prop, method, principal, deleg, headers, body);
     }
-    with_verb_key(route, || property_op_locked(state, route, prop, method, principal, headers, body))
+    with_verb_key(route, || {
+        property_op_locked(state, route, prop, method, principal, deleg, headers, body)
+    })
 }
 
 fn property_op_locked(
@@ -1066,6 +1087,7 @@ fn property_op_locked(
     prop: &str,
     method: &Method,
     principal: &Principal,
+    deleg: &Option<crate::delegation::Delegation>,
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1148,6 +1170,8 @@ fn property_op_locked(
     // `deploy_source` discard it on a call that doesn't change the effective
     // hash triple (see `DeploymentRecord::apply_history`).
     let deployed_by = if principal.is_anonymous() { None } else { Some(principal.label().to_string()) };
+    // ADR-0109 D6 c: the delegation this write is made under, if any.
+    let via = delegated_write(deleg, principal);
 
     match (prop, method) {
         ("code", &Method::GET) => {
@@ -1279,9 +1303,9 @@ fn property_op_locked(
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
             let put_result = if is_wasm {
-                state.exec.replace_code(route, &body, deployed_by.clone())
+                state.exec.replace_code(route, &body, deployed_by.clone(), via.clone())
             } else {
-                state.exec.replace_source(route, &body, media, deployed_by.clone())
+                state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone())
             };
             if matches!(put_result, Some(Ok(_))) {
                 state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
@@ -1396,7 +1420,7 @@ fn property_op_locked(
                 Ok(p) => p,
                 Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
             };
-            match state.exec.set_policy(route, np.clone(), deployed_by.clone()) {
+            match state.exec.set_policy(route, np.clone(), deployed_by.clone(), via.clone()) {
                 Some(Ok(())) => {
                     // Read back, so the tag equals the next GET's.
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
@@ -1411,10 +1435,18 @@ fn property_op_locked(
                 return r;
             }
             match state.exec.verb_info(route) {
-                Some(info) => json_response(
-                    StatusCode::OK,
-                    serde_json::json!({ "route": info.route, "verb": verb_descriptor_json(state, &info) }),
-                ),
+                Some(info) => {
+                    let mut verb = verb_descriptor_json(state, &info);
+                    // ADR-0109 D6 c: the stamp's visible trace -- the ACTOR only,
+                    // never the grant id (D10's rule); omitted when unstamped.
+                    if let Some(st) = &info.elevated {
+                        verb["boundVia"] = serde_json::Value::String(st.actor.clone());
+                    }
+                    json_response(
+                        StatusCode::OK,
+                        serde_json::json!({ "route": info.route, "verb": verb }),
+                    )
+                }
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -1469,7 +1501,7 @@ fn property_op_locked(
                     route,
                 );
             }
-            match state.exec.set_properties(route, props) {
+            match state.exec.set_properties(route, props, deployed_by.clone(), via.clone()) {
                 Some(Ok(())) => {
                     // The new validator is read back from the store, so it equals the
                     // next GET's even if the host normalizes the declarations.
@@ -1565,6 +1597,7 @@ fn property_op_locked(
                 target.source_sha256.as_deref(),
                 target.source_media_type.as_deref(),
                 deployed_by.clone(),
+                via.clone(),
             );
             if matches!(rollback_result, Some(Ok(_))) {
                 state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
@@ -1888,6 +1921,11 @@ fn deployment_history_json(rec: &store::DeploymentRecord) -> serde_json::Value {
     if let Some(by) = &rec.deployed_by {
         v["deployedBy"] = serde_json::Value::String(by.clone());
     }
+    // ADR-0109 D9: the actor of the delegated credential that deployed the
+    // current code, beside `deployedBy` (the subject). Never a grant id.
+    if let Some(via) = &rec.delegation.prov.via {
+        v["deployedVia"] = serde_json::Value::String(via.clone());
+    }
     if let Some(t) = rec.first_deployed_at_unix {
         v["firstDeployedAtUnix"] = serde_json::Value::Number(t.into());
     }
@@ -1913,6 +1951,9 @@ fn history_entry_json(e: &store::DeploymentHistoryEntry) -> serde_json::Value {
     }
     if let Some(by) = &e.deployed_by {
         v["deployedBy"] = serde_json::Value::String(by.clone());
+    }
+    if let Some(via) = &e.delegation.via {
+        v["deployedVia"] = serde_json::Value::String(via.clone());
     }
     if let Some(t) = e.code_deployed_at_unix {
         v["codeDeployedAtUnix"] = serde_json::Value::Number(t.into());
@@ -1950,6 +1991,7 @@ mod store_error_tests {
             runs_as_owner: false,
             invoker_grant: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -1984,6 +2026,7 @@ mod store_error_tests {
             "code",
             &Method::DELETE,
             &Principal::anonymous(),
+            &None,
             &HeaderMap::new(),
             Bytes::new(),
         );

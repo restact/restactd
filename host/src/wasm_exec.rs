@@ -443,6 +443,19 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
         Some(x) => x,
         None => return,
     };
+    // ADR-0109 D6 c, stamp-check site 2 of 3: a stamped hook fires only while
+    // its grant is live and write (hooks are actions, so a read-only grant
+    // pauses them too). The skip is final -- not redelivered -- and logged.
+    if let Some(stamp) = &dv.elevated {
+        if crate::delegation::paused(&*ctx.store, &stamp.grant, true) {
+            let object_path = crate::egress::escape_field(object_path);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "[hook {object_path}:{hook}] not fired: its delegation (ADR-0109 D6 c) no longer allows it"
+            );
+            return;
+        }
+    }
     // ADR-0100 ruling 9 (2026-09-24, P-1): `object_path` is the CALLER's
     // written path -- a raw newline/space in it would otherwise start a
     // second, attacker-authored stderr line (or shadow a following field) on
@@ -2463,6 +2476,22 @@ fn invoke_core(
     // lifecycle hooks: subject only, no roles/scopes/groups/claims.
     let owner_authority;
     let principal: &Principal = if dv.runs_as_owner {
+        // ADR-0109 D6 c, stamp-check site 1 of 3: every authority switch into a
+        // stamped verb, whoever the caller and whatever the path (a direct
+        // request, a composition hop, a registration firing, an anonymous GET of
+        // a public function). Refused BEFORE the switch, so no owner authority
+        // is ever lent to code a dead (or, for an action, read-only) grant left.
+        if let Some(stamp) = &dv.elevated {
+            if crate::delegation::paused(&*ctx.store, &stamp.grant, dv.kind == VerbKind::Action) {
+                return Err(InvokeError::Refused {
+                    code: "delegation-bound".to_string(),
+                    detail: format!(
+                        "'{route}' was installed under a delegation that no longer allows it to \
+                         run as its owner (ADR-0109 D6 c); its owner re-saving it ends the pause"
+                    ),
+                });
+            }
+        }
         owner_authority = registrant_principal(&dv.policy.owner);
         &owner_authority
     } else {

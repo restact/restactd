@@ -75,6 +75,11 @@ pub struct DeployedVerb {
     /// returns none in every frame this verb runs in, regardless of whether an
     /// ancestor frame switched authority.
     pub invoker_grant: bool,
+    /// ADR-0109 D6 c: the elevated-code stamp (`elevatedUnderGrant`) -- the
+    /// delegation under which this verb was last written while running as its
+    /// owner (or as a lifecycle hook). Checked at every authority switch into
+    /// it and every firing of it as a hook. `None` for an unstamped verb.
+    pub elevated: Option<crate::store::DelegatedWrite>,
     /// Native (host-implemented) verb (ADR-0052): when set, the verb is dispatched
     /// to this host Rust function instead of compiling/instantiating wasm — but
     /// still resolves, composes, ACL-gates, and bills like any verb. `None` for an
@@ -132,6 +137,10 @@ pub struct VerbInfo {
     pub runs_as_owner: bool,
     /// The invoker grant (ADR-0084), surfaced in discovery as `invoker: true`.
     pub invoker_grant: bool,
+    /// ADR-0109 D6 c: the elevated-code stamp, whole -- server-side use only
+    /// (registration recording); the wire shows `elevated.actor` as `boundVia`
+    /// on `meta` and never the grant id.
+    pub elevated: Option<crate::store::DelegatedWrite>,
 }
 
 struct Entry {
@@ -447,6 +456,7 @@ impl Registry {
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
                     invoker_grant: e.dv.invoker_grant,
+                    elevated: e.dv.elevated.clone(),
                 });
             }
         }
@@ -480,6 +490,7 @@ impl Registry {
                     data_properties: e.dv.data_properties.clone(),
                     runs_as_owner: e.dv.runs_as_owner,
                     invoker_grant: e.dv.invoker_grant,
+                    elevated: e.dv.elevated.clone(),
                 }
             })
             .collect();
@@ -619,6 +630,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            elevated: None,
             native: None,
         }
     }

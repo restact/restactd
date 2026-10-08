@@ -74,6 +74,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
             runs_as_owner: false,
             invoker_grant: false,
             deployed_by: None,
+            stamp: Default::default(),
         },
     )?;
     ensure_backing_object(state, "demo:other");
@@ -95,6 +96,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
             runs_as_owner: false,
             invoker_grant: false,
             deployed_by: None,
+            stamp: Default::default(),
         },
     )?;
     println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
@@ -209,6 +211,7 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
                 // (ADR-0089): `deployed_by` stays absent, same as an anonymous
                 // deploy.
                 deployed_by: None,
+                stamp: Default::default(),
             },
         ) {
             Ok(_) => done.push(*route),
@@ -263,6 +266,7 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
                 // (ADR-0089): `deployed_by` stays absent, same as an anonymous
                 // deploy.
                 deployed_by: None,
+                stamp: Default::default(),
             },
         ) {
             Ok(_) => done.push(*route),
@@ -324,6 +328,7 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
                 // (ADR-0089): `deployed_by` stays absent, same as an anonymous
                 // deploy.
                 deployed_by: None,
+                stamp: Default::default(),
             },
         ) {
             Ok(_) => true,

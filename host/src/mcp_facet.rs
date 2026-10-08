@@ -848,6 +848,7 @@ mod tests {
             runs_as_owner: false,
             invoker_grant: false,
             deployed_by: None,
+            stamp: Default::default(),
         };
         exec.deploy("mcp:roll", &wat::parse_str("(component)").unwrap(), opts)
             .expect("deploy mcp:roll with a description");

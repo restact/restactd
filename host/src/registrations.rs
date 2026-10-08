@@ -433,6 +433,20 @@ async fn create_registration(
         );
     }
 
+    // ADR-0109 D6 b: a registration follows its grant -- the grant of a
+    // delegated request, or (D6 c, "the actor's own registrations") the grant
+    // that stamps the target when the registrant IS that grant's actor acting
+    // with its own credential. Server-side only; it is never in the
+    // representation.
+    let grant = match &deleg {
+        Some(d) => Some(d.grant.clone()),
+        None => state
+            .exec
+            .verb_info(&target)
+            .and_then(|i| i.elevated)
+            .filter(|st| st.actor == principal.label())
+            .map(|st| st.grant),
+    };
     let rec = RegistrationRecord {
         id: state.regs.next_id(kind),
         kind: kind.to_string(),
@@ -445,6 +459,7 @@ async fn create_registration(
         // A schedule's first firing is one interval AFTER registration (not
         // immediately), so registering is never itself an invocation.
         last_fired_unix: now_unix(),
+        grant,
     };
     if let Err(e) = state.regs.store.put_registration(&rec) {
         // R3-I1 (review-F2.md round 3): route through the same generic-body
@@ -652,6 +667,23 @@ async fn fire(
     input: Vec<u8>,
 ) -> Option<crate::telemetry::facade::ScheduleOutcome> {
     use crate::telemetry::facade::ScheduleOutcome;
+    // ADR-0109 D6 b / D6 c (stamp-check site 3 of 3): a registration that
+    // follows a grant fires only while that grant is live, and -- a target is
+    // always an action -- only while it is not read-only. The skip is final
+    // (never redelivered; the next interval or event is judged afresh), and the
+    // registration itself remains for the subject to delete. Decided from the
+    // registration's OWN recorded grant, so re-saving the target never revives a
+    // registration the agent set up for itself.
+    if let Some(grant) = &rec.grant {
+        if crate::delegation::paused(&*state.store, grant, true) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                "[{} {}] not fired: its delegation (ADR-0109 D6 b) no longer allows it",
+                rec.kind, rec.id
+            );
+            return None;
+        }
+    }
     let registrant = registrant_principal(&rec.owner);
     if state.exec.quota_exceeded(&rec.owner).is_some() {
         // ADR-0100 ruling 9 (2026-09-24, P-1): `rec.owner` is a registrant-
@@ -998,6 +1030,7 @@ mod r3_i1_tests {
             runs_as_owner: false,
             invoker_grant: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 

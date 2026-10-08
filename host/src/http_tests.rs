@@ -6707,6 +6707,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         runs_as_owner: false,
         invoker_grant: false,
         deployed_by: None,
+        stamp: Default::default(),
     };
     let n = 10_000_000u64;
 
@@ -11768,6 +11769,7 @@ async fn admin_reset_clears_registrations_through_their_own_store() {
         event: None,
         created_at_unix: 0,
         last_fired_unix: 0,
+        grant: None,
     };
     st.regs.store.put_registration(&rec).unwrap();
     st.regs.live.write_safe().insert(rec.id.clone(), rec);
@@ -15568,6 +15570,7 @@ fn rg_insert_pre_gate(
         event: event.map(String::from),
         created_at_unix: crate::store::now_unix(),
         last_fired_unix: crate::store::now_unix(),
+        grant: None,
     };
     st.regs.live.write().unwrap().insert(id.into(), rec);
 }

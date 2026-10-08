@@ -73,3 +73,51 @@ pub(crate) fn deny_change(
 pub(crate) fn withheld_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization")
 }
+
+/// What a recorded grant allows RIGHT NOW (ADR-0109 D6 b/c): the one reading of
+/// "is this grant live, and is it read-only" every stamp and registration check
+/// shares. Read from the durable store on every call -- there is no cache, so a
+/// revocation or a `read_only` flip is seen by the very next check, in the
+/// parent and in a process-isolation worker alike (which has its own handle on
+/// the same store). The liveness predicate is the one Task 4 uses for a
+/// delegated request (`GrantRecord::binds_its_actor`), never a second one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrantState {
+    /// Expired, revoked (no record), never exchanged, or unreadable. A store
+    /// error fails CLOSED: the code stays paused rather than running as its
+    /// owner on a grant nobody could confirm.
+    Dead,
+    ReadOnly,
+    Write,
+}
+
+pub(crate) fn grant_state(store: &dyn crate::store::Store, grant: &str) -> GrantState {
+    match store.grant(grant) {
+        Ok(Some(g)) if g.binds_its_actor(crate::store::now_unix()) => {
+            if g.read_only {
+                GrantState::ReadOnly
+            } else {
+                GrantState::Write
+            }
+        }
+        Ok(_) => GrantState::Dead,
+        Err(e) => {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "delegation: grant read failed, treating the grant as dead: {e}"
+            );
+            GrantState::Dead
+        }
+    }
+}
+
+/// Is code that follows `grant` paused right now? A dead grant pauses everything;
+/// a read-only grant pauses actions (hooks and registration firings are actions)
+/// and lets a function run (D6 b/c, ruling 14: read-only blocks changes only).
+pub(crate) fn paused(store: &dyn crate::store::Store, grant: &str, is_action: bool) -> bool {
+    match grant_state(store, grant) {
+        GrantState::Dead => true,
+        GrantState::ReadOnly => is_action,
+        GrantState::Write => false,
+    }
+}

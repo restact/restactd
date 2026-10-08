@@ -690,6 +690,7 @@ mod tests {
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
+            elevated: None,
         };
         let state = fresh_state();
         let desc = super::verb_descriptor_json(&state, &vi);
@@ -758,6 +759,7 @@ mod tests {
             runs_as_owner: false,
             invoker_grant: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -860,6 +862,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            elevated: None,
         }
     }
 
