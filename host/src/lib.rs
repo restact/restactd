@@ -122,6 +122,8 @@ mod grants_exchange_tests;
 #[cfg(test)]
 mod delegation_edge_tests;
 #[cfg(test)]
+mod delegation_stamp_tests;
+#[cfg(test)]
 mod http_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
