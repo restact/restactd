@@ -188,7 +188,7 @@ pub(crate) fn tools_for(
     let mut out = vec![
         read_tool(
             GET_VERB,
-            "Reads a verb: its descriptor (GET <object>:<verb>/meta; it carries `boundVia`, the acting session's subject, when the verb's elevated binding was made by a delegated session, passed through verbatim) and its policy (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error). With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to VERBSMITH_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document. When the host advertises `verb-conditional-requests` it also returns `etags` {code, policy, props} (a facet whose read carried no ETag is omitted): pass the matching value as `if_match` to delete_verb / rollback_verb (code), set_verb_policy (policy) or set_verb_props (props).",
+            "Reads a verb: its descriptor (GET <object>:<verb>/meta; it carries `boundVia`, the actor id (the delegated session that acted; never a grant id), when the verb's elevated binding was made by a delegated session, passed through verbatim) and its policy (owner and the read/execute/write audiences; a policy this caller may not read is reported as not readable, not an error). With `source: true` it also returns the verb's source TEXT (GET <object>:<verb>/code), up to VERBSMITH_MAX_SOURCE_BYTES (default 256 KiB; larger is an error, never a truncation). The route must be listed by the host's discovery document. When the host advertises `verb-conditional-requests` it also returns `etags` {code, policy, props} (a facet whose read carried no ETag is omitted): pass the matching value as `if_match` to delete_verb / rollback_verb (code), set_verb_policy (policy) or set_verb_props (props).",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
@@ -200,7 +200,7 @@ pub(crate) fn tools_for(
         ),
         read_tool(
             VERB_HISTORY,
-            "Lists a verb's deploy history, newest first, with the current hash (GET <object>:<verb>/history). Each entry's sha256, sourceSha256 and sourceMediaType are what rollback_verb takes. An entry carries `deployedVia` (the acting session's subject) when a delegated session deployed it on someone's behalf; it is absent otherwise.",
+            "Lists a verb's deploy history, newest first, with the current hash (GET <object>:<verb>/history). Each entry's sha256, sourceSha256 and sourceMediaType are what rollback_verb takes. An entry carries `deployedVia`, the actor id (the delegated session that acted; never a grant id), when a delegated session deployed it on someone's behalf; it is absent otherwise.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),
@@ -248,7 +248,7 @@ pub(crate) fn tools_for(
     if any_host(crate::host::OBJECT_PROVENANCE) {
         out.push(read_tool(
             GET_PROVENANCE,
-            "Reads who last changed an object and when (GET /v1/<path>?meta=provenance): `{created, updated}`, each `{subject, at}`, and `updated` may carry `actor` when a delegated session wrote it on someone's behalf (subject is the person, actor the session that acted). There is no grant id. Read-gated like get_object: a caller who may not read the object gets the same refusal. Needs the host's `object-provenance` feature.",
+            "Reads who last changed an object and when (GET /v1/<path>?meta=provenance): `{created, updated}`, each `{subject, at}`, and either may carry `actor` when a delegated session wrote it on someone's behalf (subject is the person, actor the session that acted). There is no grant id. Read-gated like get_object: a caller who may not read the object gets the same refusal. Needs the host's `object-provenance` feature.",
             props(&[("path", string("The object's path."))]),
             &["path"],
             multi_host,

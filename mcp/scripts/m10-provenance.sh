@@ -12,8 +12,8 @@
 # Port/kill discipline: own ports, killed only by the PID recorded (`stop_host`, STUB_PID).
 set -u
 cd "$(dirname "$0")/.." || exit 1
-M10_PORT="${M10_PORT:-28192}"
-M10_STUB_PORT="${M10_STUB_PORT:-28193}"
+M10_PORT="${M10_PORT:-18195}"
+M10_STUB_PORT="${M10_STUB_PORT:-18196}"
 BASE="http://127.0.0.1:$M10_PORT"
 # shellcheck source=SCRIPTDIR/lib.sh
 . scripts/lib.sh
@@ -72,13 +72,58 @@ run_listing_gate_round() {
   mcp_stop
   stop_host
 
-  # a host that does not advertise the token: a stub serving only discovery + healthz
-  python3 - "$M10_STUB_PORT" <<'PY' &
+  # a host that does not advertise the token: a stub serving only discovery + healthz, which
+  # records every request path so "nothing was sent" is asserted black-box
+  STUB_LOG=$(mktemp)
+  start_stub "\"data-plane\""
+  mcp_start VERBSMITH_HOST_URL="http://127.0.0.1:$M10_STUB_PORT"
+  mcp_req tools/list '{}'
+  if has_tool get_provenance; then
+    bad "get_provenance must be absent against a host without object-provenance"
+  elif has_tool get_object; then
+    ok "against a host without object-provenance, get_provenance is absent (get_object remains)"
+  else
+    bad "the stub round is broken (no get_object either): $(printf '%s' "$BODY" | head -c 300)"
+  fi
+  call get_provenance '{"path":"rooms/lobby"}'
+  refused_call && ok "calling get_provenance anyway is refused" || bad "get_provenance on an unadvertising host was accepted: $BODY"
+  if printf '%s' "$BODY" | grep -q "object-provenance" && ! grep -q "meta=provenance" "$STUB_LOG"; then
+    ok "...the refusal names object-provenance and no provenance request reached the host"
+  else
+    bad "refusal did not name the token, or a request was sent: $(head -c 300 "$STUB_LOG") / $BODY"
+  fi
+  mcp_stop
+  stop_stub
+
+  # a recording stub that DOES advertise it: unsafe paths are refused with nothing sent, and a
+  # safe path (positive control) does reach the host
+  : >"$STUB_LOG"
+  start_stub "\"data-plane\", \"object-provenance\""
+  mcp_start VERBSMITH_HOST_URL="http://127.0.0.1:$M10_STUB_PORT"
+  call get_provenance '{"path":"rooms/../lobby"}'
+  refused_call && ! grep -q "meta=provenance" "$STUB_LOG" \
+    && ok "an unsafe path is refused and nothing was sent" \
+    || bad "unsafe path accepted or sent: $BODY / $(head -c 300 "$STUB_LOG")"
+  call get_provenance '{"path":"rooms/lobby"}'
+  grep -q "GET /v1/rooms/lobby?meta=provenance" "$STUB_LOG" \
+    && ok "positive control: a safe path does reach the host" \
+    || bad "safe path never reached the stub: $(head -c 300 "$STUB_LOG")"
+  mcp_stop
+  stop_stub
+  rm -f "$STUB_LOG"
+}
+
+# start_stub <feature-token-list-as-json-array-items>: sets STUB_PID; logs "METHOD path" to $STUB_LOG.
+start_stub() {
+  python3 - "$M10_STUB_PORT" "$STUB_LOG" "[$1]" <<'PY' &
 import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-DOC = json.dumps({"service": {"features": ["data-plane"]}, "verbs": []}).encode()
+DOC = json.dumps({"service": {"features": json.loads(sys.argv[3])}, "verbs": []}).encode()
+LOG = sys.argv[2]
 class H(BaseHTTPRequestHandler):
     def do_GET(self):
+        with open(LOG, "a") as f:
+            f.write("GET " + self.path + "\n")
         if self.path.startswith("/.well-known/restact"):
             body, ct = DOC, "application/json"
         elif self.path.startswith("/healthz"):
@@ -95,18 +140,8 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
   STUB_PID=$!
   for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$M10_STUB_PORT/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
-  mcp_start VERBSMITH_HOST_URL="http://127.0.0.1:$M10_STUB_PORT"
-  mcp_req tools/list '{}'
-  if has_tool get_provenance; then
-    bad "get_provenance must be absent against a host without object-provenance"
-  elif has_tool get_object; then
-    ok "against a host without object-provenance, get_provenance is absent (get_object remains)"
-  else
-    bad "the stub round is broken (no get_object either): $(printf '%s' "$BODY" | head -c 300)"
-  fi
-  call get_provenance '{"path":"rooms/lobby"}'
-  refused_call && ok "calling get_provenance anyway is refused" || bad "get_provenance on an unadvertising host was accepted: $BODY"
-  mcp_stop
+}
+stop_stub() {
   kill "$STUB_PID" 2>/dev/null
   wait "$STUB_PID" 2>/dev/null
 }
@@ -150,9 +185,7 @@ run_provenance_round() {
   call get_provenance '{"path":"rooms/lobby"}'
   [ "$(tool_text)" = "$PLAIN" ] && ok "the refusal text is exactly get_object's" || bad "refusal text differs: [$(tool_text)] vs [$PLAIN]"
   [ -n "$(tool_text)" ] || bad "the stranger's refusal carries no text"
-  printf '%s' "$(tool_text)" | grep -qi "ask the user" && bad "a stranger's 403 must not use the delegation wording" || ok "...and it is not the delegation wording"
-  call get_provenance '{"path":"rooms/../lobby"}'
-  refused_call && ok "an unsafe path is refused before any request" || bad "unsafe path accepted: $BODY"
+  printf '%s' "$(tool_text)" | grep -qi "ask the user" && bad "a stranger's refusal (a 404) must not use the delegation wording" || ok "...and it is not the delegation wording"
   mcp_stop
   stop_host
 }
@@ -212,8 +245,9 @@ run_delegation_round() {
   # an ordinary (non-delegation) 403 keeps the generic rendering
   mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_BEARER="$CAROL"
   call put_object '{"path":"vault/note","value":{"s":"x"}}'
-  if tool_err && ! tool_text | grep -qi "ask the user"; then
-    ok "an ordinary 403 (carol is not allowed) does not get the delegation wording"
+  if tool_err && ! tool_text | grep -qi "ask the user" \
+     && printf '%s' "$BODY" | jq -e '.result.structuredContent | (.status == 403) and (.restact_code != "delegation-bound")' >/dev/null 2>&1; then
+    ok "an ordinary 403 (carol is not allowed) is a real 403 and does not get the delegation wording"
   else
     bad "ordinary 403 mis-rendered: $(tool_text)"
   fi

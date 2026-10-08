@@ -1689,8 +1689,8 @@ problem (`status` included), never a protocol error.
 ### D28 — provenance reads, delegation stamps and the bound refusal (ADR-0109, M10)
 
 `get_provenance {path}` issues `GET /v1/<path>?meta=provenance` and returns the host's
-`{created, updated}` body verbatim (each `{subject, at}`, `updated` also `actor` when a delegated
-session wrote it). It is a READ tool: no flag, no write gate. It is listed when some host advertises
+`{created, updated}` body verbatim (each `{subject, at}`; either stamp also carries `actor` when a
+delegated session wrote it). It is a READ tool: no flag, no write gate. It is listed when some host advertises
 `object-provenance` (the host always does; the tool is never tied to `delegated-tokens`) and is
 re-checked against a fresh discovery at call time, where the refusal names the token and sends
 nothing. The path goes through `route::data_path` like every object path (D24), and the body lives

@@ -111,10 +111,15 @@ impl Problem {
             && self.restact_code.as_deref() == Some(DELEGATION_BOUND);
         let line = if bound {
             // ADR-0109: the session's delegated permission, not the user's, refused this.
+            let detail = self.detail.as_deref().unwrap_or("");
+            let suffix = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" Host detail: {detail}")
+            };
             format!(
                 "REST/ACT problem: delegation-bound (HTTP 403): the permission this session \
-                 acts under does not allow this; ask the user. Host detail: {}",
-                self.detail.as_deref().unwrap_or("")
+                 acts under does not allow this; ask the user.{suffix}"
             )
         } else {
             format!("REST/ACT problem: {}", self.summary())
@@ -207,5 +212,46 @@ mod tests {
             "expected a content line naming the code and status, got {:?}",
             result.content
         );
+    }
+
+    fn bound_problem(status: u16, detail: Option<&str>) -> CallToolResult {
+        let mut body = json!({"status": status, "restact_code": "delegation-bound"});
+        if let Some(d) = detail {
+            body["detail"] = json!(d);
+        }
+        Problem::from_http(
+            status,
+            Some("application/problem+json"),
+            body.to_string().as_bytes(),
+        )
+        .into_tool_error()
+    }
+
+    fn first_text(result: &CallToolResult) -> String {
+        result
+            .content
+            .first()
+            .and_then(|b| b.as_text())
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn delegation_wording_needs_the_403_status() {
+        let line = first_text(&bound_problem(409, Some("x")));
+        assert!(!line.contains("ask the user"), "{line}");
+        let line = first_text(&bound_problem(403, Some("x")));
+        assert!(line.contains("ask the user"), "{line}");
+    }
+
+    #[test]
+    fn delegation_wording_appends_the_host_detail_and_omits_an_empty_one() {
+        let line = first_text(&bound_problem(403, Some("grant is read-only")));
+        assert!(line.ends_with("Host detail: grant is read-only"), "{line}");
+        for none in [None, Some("")] {
+            let line = first_text(&bound_problem(403, none));
+            assert!(line.contains("ask the user"), "{line}");
+            assert!(!line.contains("Host detail"), "{line}");
+        }
     }
 }

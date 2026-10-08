@@ -621,9 +621,10 @@ pub struct RequestOptions {
 
 /// The feature token for `If-Match` on the data plane (and, historically, the only one the
 /// bridge looked at).
-/// ADR-0109: the `?meta=provenance` facet (`get_provenance`).
-pub const OBJECT_PROVENANCE: &str = "object-provenance";
 pub const CONDITIONAL_REQUESTS: &str = "conditional-requests";
+/// ADR-0109: the feature token for the `?meta=provenance` facet (`get_provenance`); the host
+/// always advertises it, and it is never tied to `delegated-tokens`.
+pub const OBJECT_PROVENANCE: &str = "object-provenance";
 /// ADR-0108 D12: `If-Match` on every verb-management write and `If-None-Match: *` on
 /// `POST /v1/modules`.
 pub const VERB_CONDITIONAL_REQUESTS: &str = "verb-conditional-requests";

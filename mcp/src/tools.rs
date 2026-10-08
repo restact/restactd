@@ -4312,4 +4312,29 @@ mod tests {
             "verb_history must name deployedVia: {vh}"
         );
     }
+
+    /// The stamp fields are the ACTOR id, never a grant id and never "the subject".
+    #[test]
+    fn stamp_descriptions_say_actor_id_never_grant_id() {
+        let doc = rich_doc();
+        let catalog = build_catalog_with_gates(&[hd(0, "default", &doc)], false, &all_open());
+        for (tool, field) in [("get_verb", "boundVia"), ("verb_history", "deployedVia")] {
+            let d = find_tool(&catalog, tool).description.clone().unwrap_or_default();
+            assert!(
+                d.contains("the actor id (the delegated session that acted; never a grant id)"),
+                "{tool} must describe {field} as the actor id: {d}"
+            );
+            assert!(!d.contains("acting session's subject"), "{tool}: {d}");
+        }
+    }
+
+    /// Both stamps can carry `actor`, not only `updated`.
+    #[test]
+    fn get_provenance_description_says_both_stamps_can_carry_actor() {
+        let d = find_tool(&prov_catalog(false), "get_provenance")
+            .description
+            .clone()
+            .unwrap_or_default();
+        assert!(d.contains("either may carry `actor`"), "{d}");
+    }
 }

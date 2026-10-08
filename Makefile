@@ -271,7 +271,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## verbsmith MCP bridge black-box suites (mcp/scripts/m0-bridge.sh … m9-admin.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## verbsmith MCP bridge black-box suites (mcp/scripts/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
 	cargo build -p verbsmith
 	@for s in $(MCP_SUITES); do echo "== mcp/$$s =="; bash mcp/scripts/$$s.sh || exit 1; done
 
