@@ -2059,6 +2059,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     sub_read_gate_checks(r, &ah, &bh, has_js);
     deleg_grant_checks(r, &ah, &bh, latency_secs);
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
+    deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
 }
 
 // ---- ADR-0110: verb subscriptions are read-gated ---------------------------
@@ -3022,6 +3023,12 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                     return Err("meta must show boundVia = bob while the verb is stamped".into());
                 }
                 status(&hit(c, bh, "dgdoor:act")?, 200)?;
+                // Live control: the stamped hook fires while the grant is live (so the
+                // "skipped" check below cannot pass vacuously).
+                put_obj_as(c, ah, "dgdoor/live", r#"{"v":"1"}"#)?;
+                if !poll_body(c, ah, "dgdoor/mark", "\"saw\":\"dgdoor/live\"", 15)? {
+                    return Err("the stamped hook did not fire while the grant was live".into());
+                }
                 // Read-only: the stamped action pauses (403 delegation-bound) and the hook is skipped.
                 patch_ro(c, &g, true)?;
                 wait();
@@ -3029,7 +3036,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 put_obj_as(c, ah, "dgdoor/a", r#"{"v":"1"}"#)?;
                 std::thread::sleep(std::time::Duration::from_millis(1500));
                 let m = c.anonymous().send("GET", "/v1/dgdoor/mark", &[("authorization", ah)], None)?;
-                if m.body.contains("saw") {
+                if m.body.contains("dgdoor/a") {
                     return Err(format!("the stamped hook fired under a read-only grant: {}", truncate(&m.body)));
                 }
                 // After the grant ends, the action stays paused until the user's own re-save.
@@ -3226,6 +3233,407 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         ),
     }
 }
+
+// ---- ADR-0109 §Conformance, the remaining U2 cases (Task 6 follow-up) ---------------------
+//
+// REVOKE, EXPIRE, CEILING, READONLY, REFUSED-SURFACES, REGISTRATION, TRACES, SECRET-VALUE
+// and the schedule leg of the elevated door. Deferred to later PRs (they need `identity-actor`
+// or `object-provenance`, which U2 does not advertise): AUTHZ/DELEG-ACTOR and
+// AUTHZ/DELEG-EVENT-ACTOR-FRAMES (U3, identity.actor()), AUTHZ/DELEG-PROVENANCE (U3,
+// ?meta=provenance).
+
+const COUNT_SRC: &[u8] = br#"function invoke(i){ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); return String(n); }"#;
+
+fn deploy_kind(c: &Client, auth: &str, verb: &str, kind: &str, q: &str, src: &[u8]) -> Result<Resp, String> {
+    let h = [("authorization", auth), ("content-type", "text/javascript")];
+    c.anonymous().send("POST", &format!("/v1/modules?verb={verb}&kind={kind}&lang=text/javascript{q}"), &h, Some(src))
+}
+
+/// The numeric member `n` of object `path` as `auth` (0 when absent).
+fn read_n(c: &Client, auth: &str, path: &str) -> u64 {
+    c.anonymous()
+        .send("GET", &format!("/v1/{path}"), &[("authorization", auth)], None)
+        .ok()
+        .and_then(|r| serde_json::from_str::<serde_json::Value>(&r.body).ok())
+        .and_then(|v| v["n"].as_str().and_then(|s| s.parse::<u64>().ok()))
+        .unwrap_or(0)
+}
+
+/// Poll until `read_n` reaches `want` (up to `secs`).
+fn wait_n(c: &Client, auth: &str, path: &str, want: u64, secs: u64) -> bool {
+    for _ in 0..(secs * 5) {
+        if read_n(c, auth, path) >= want {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    false
+}
+
+/// The grant routes allow 30 writes per principal per minute (ADR-0109 D2); the long cases
+/// below start in a fresh window so the suite's earlier grant traffic cannot 429 them.
+fn fresh_grant_window() {
+    std::thread::sleep(std::time::Duration::from_secs(61));
+}
+
+fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_js: bool) {
+    const D: &str = "§Delegated tokens";
+    const GRANTS: &str = "/v1/tokens/grants";
+    let opt = Level::Optional("delegated-tokens");
+    let wait = || std::thread::sleep(std::time::Duration::from_secs(latency_secs));
+    let groups = std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty()).map(|g| format!("Bearer {g}"));
+    let feat = |t: &str| r.features.contains(t);
+    let (has_hist, has_sched, has_subs, has_sse, has_mcp, has_hooks, has_ti, has_secrets, has_ro) = (
+        feat("verb-history"),
+        feat("schedules"),
+        feat("verb-subscriptions"),
+        feat("event-subscriptions"),
+        feat("mcp-facet"),
+        feat("lifecycle-hooks"),
+        feat("targeted-invalidation"),
+        feat("secrets-management"),
+        feat("runs-as-owner"),
+    );
+    let any = |c: &Client| c.anonymous();
+
+    r.run("AUTHZ/DELEG-REVOKE", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            put_obj_as(c, ah, "dgrv/o", r#"{"s":"v","$policy":{"read":["owner"]}}"#)?;
+            let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+            let h = [("authorization", dt.as_str())];
+            status(&any(c).send("GET", "/v1/dgrv/o", &h, None)?, 200)?;
+            grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
+            wait();
+            // Not a cached success: the very next request is 401, and so is a fresh exchange.
+            status(&any(c).send("GET", "/v1/dgrv/o", &h, None)?, 401)?;
+            status(&exchange_raw(c, &g, raw_token(bh), TT_ACCESS, None)?, 401)
+        })();
+        reap.reap(c);
+        res
+    });
+
+    r.run("AUTHZ/DELEG-EXPIRE", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            put_obj_as(c, ah, "dgex/o", r#"{"s":"v","$policy":{"read":["owner"]}}"#)?;
+            let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","ttl_seconds":2"#)?;
+            let h = [("authorization", dt.as_str())];
+            status(&any(c).send("GET", "/v1/dgex/o", &h, None)?, 200)?;
+            std::thread::sleep(std::time::Duration::from_secs(5 + latency_secs));
+            status(&any(c).send("GET", "/v1/dgex/o", &h, None)?, 401)
+        })();
+        reap.reap(c);
+        res
+    });
+
+    r.run("AUTHZ/DELEG-CEILING", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            put_obj_as(c, ah, "dgce/alices", r#"{"s":"a","$policy":{"read":["owner"]}}"#)?;
+            put_obj_as(c, bh, "dgce/bobs", r#"{"s":"b","$policy":{"read":["owner"]}}"#)?;
+            let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+            let h = [("authorization", dt.as_str())];
+            status(&any(c).send("GET", "/v1/dgce/alices", &h, None)?, 200)?;
+            // The actor adds nothing: an object only bob may read is refused through alice's grant.
+            let bobs = any(c).send("GET", "/v1/dgce/bobs", &h, None)?;
+            if bobs.status == 200 {
+                return Err("alice's delegated token read an object only bob may read".into());
+            }
+            status(&any(c).send("GET", "/v1/dgce/bobs", &[("authorization", bh)], None)?, 200)?;
+            if let Some(g) = &groups {
+                put_obj_as(c, bh, "dgce/grp", r#"{"s":"g","$policy":{"read":["group:builders"]}}"#)?;
+                // Through a grant whose SUBJECT is the groups principal, the group-gated object is readable.
+                let (_g2, dt2, _v2) = grant_and_exchange(c, &reap, g, "bob", bh, "")?;
+                status(&any(c).send("GET", "/v1/dgce/grp", &[("authorization", dt2.as_str())], None)?, 200)?;
+                // Through alice's grant to the groups principal, it is not: the actor's groups never join the snapshot.
+                let (_g3, dt3, _v3) = grant_and_exchange(c, &reap, ah, "gina", g, "")?;
+                let res = any(c).send("GET", "/v1/dgce/grp", &[("authorization", dt3.as_str())], None)?;
+                if res.status == 200 {
+                    return Err("the actor's groups joined the delegated snapshot".into());
+                }
+            }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
+
+    if has_js {
+        r.run("AUTHZ/DELEG-READONLY", D, opt, |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                put_obj_as(c, ah, "dgro/o", r#"{"s":"v"}"#)?;
+                status(&deploy_kind(c, ah, "dgro:act", "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
+                status(&deploy_kind(c, ah, "dgro:fn", "function", "&exec=public", PLAIN_SRC_RO)?, 201)?;
+                let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, "")?;
+                let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
+                let hs = [("authorization", dt.as_str())];
+                let hjs = [("authorization", dt.as_str()), ("content-type", "text/javascript")];
+                // The same token reads and runs a function (200).
+                status(&any(c).send("GET", "/v1/dgro:fn", &hs, None)?, 200)?;
+                is_delegation_bound(&any(c).send("PUT", "/v1/dgro/o", &hj, Some(br#"{"s":"x"}"#))?)?;
+                is_delegation_bound(&any(c).send("DELETE", "/v1/dgro/o", &hs, None)?)?;
+                is_delegation_bound(&any(c).send("PUT", "/v1/dgro:act/policy", &hj, Some(br#"{"execute":["public"]}"#))?)?;
+                is_delegation_bound(&any(c).send(
+                    "POST",
+                    "/v1/modules?verb=dgro:new&kind=action&lang=text/javascript",
+                    &hjs,
+                    Some(PLAIN_SRC_RO),
+                )?)?;
+                is_delegation_bound(&any(c).send("POST", "/v1/dgro:act", &hs, Some(b"x"))?)?;
+                if has_hist {
+                    // A second version so there is something to roll back to.
+                    status(&deploy_kind(c, ah, "dgro:act", "action", "&exec=public", PLAIN_SRC_RO2)?, 201)?;
+                    let hist = any(c).send("GET", "/v1/dgro:act/history", &[("authorization", ah)], None)?;
+                    status(&hist, 200)?;
+                    let sha = json_of(&hist)["history"][0]["sha256"].as_str().ok_or("no rollback target")?.to_string();
+                    let body = format!(r#"{{"sha256":"{sha}"}}"#);
+                    is_delegation_bound(&any(c).send("POST", "/v1/dgro:act/rollback", &hj, Some(body.as_bytes()))?)?;
+                }
+                if has_sched {
+                    is_delegation_bound(&any(c).send("POST", "/v1/schedules", &hj, Some(br#"{"target":"dgro:act","intervalSeconds":3600}"#))?)?;
+                }
+                if has_subs {
+                    is_delegation_bound(&any(c).send("POST", "/v1/subscriptions", &hj, Some(br#"{"topic":"dgro/o","target":"dgro:act"}"#))?)?;
+                }
+                // Nothing above changed anything; and after PATCH read_only:false the same token's PUT works.
+                grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":false}"#))?, 200)?;
+                wait();
+                status(&any(c).send("PUT", "/v1/dgro/o", &hj, Some(br#"{"s":"after"}"#))?, 204)
+            })();
+            reap.reap(c);
+            res
+        });
+    } else {
+        r.skip("AUTHZ/DELEG-READONLY", D, "needs a JS source tier");
+    }
+
+    r.run("AUTHZ/DELEG-REFUSED-SURFACES", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            put_obj_as(c, ah, "dgrs/o", r#"{"s":"v"}"#)?;
+            let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+            let mut checked = 0;
+            if has_sse {
+                // Control: alice's own bearer is not refused (status before any stream is the gate).
+                let h = [("authorization", dt.as_str()), ("accept", "text/event-stream")];
+                status(&any(c).send("GET", "/v1/dgrs/o", &h, None)?, 403)?;
+                checked += 1;
+            }
+            if has_mcp {
+                let h = [
+                    ("authorization", dt.as_str()),
+                    ("content-type", "application/json"),
+                    ("accept", "application/json, text/event-stream"),
+                ];
+                let init = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+                status(&any(c).send("POST", "/mcp", &h, Some(init))?, 403)?;
+                checked += 1;
+            }
+            // The reference host's operator route, when it exists at all.
+            let own = any(c).send("POST", "/admin/checkpoint", &[("authorization", ah)], None)?;
+            if own.status != 404 {
+                status(&any(c).send("POST", "/admin/checkpoint", &[("authorization", dt.as_str())], None)?, 403)?;
+                checked += 1;
+            }
+            if checked == 0 {
+                return Err("no refused surface is exposed by this server to check".into());
+            }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
+
+    // AUTHZ/DELEG-SECRET-VALUE needs the secrets mount's path, which discovery does not
+    // advertise: the harness names a path under it in RESTACT_CONFORMANCE_SECRETS_PATH.
+    match std::env::var("RESTACT_CONFORMANCE_SECRETS_PATH").ok().filter(|p| !p.is_empty()) {
+        Some(path) if has_secrets => {
+            r.run("AUTHZ/DELEG-SECRET-VALUE", D, opt, |c| {
+                let reap = Reap::new();
+                let res = (|| {
+                    let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                    let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
+                    is_delegation_bound(&any(c).send("PUT", &format!("/v1/{path}"), &hj, Some(br#"{"value":"s3cret"}"#))?)?;
+                    // A metadata-only create is allowed.
+                    status(&any(c).send("PUT", &format!("/v1/{path}-meta"), &hj, Some(br#"{"label":"x"}"#))?, 204)
+                })();
+                reap.reap(c);
+                res
+            });
+        }
+        _ => r.skip("AUTHZ/DELEG-SECRET-VALUE", D, "needs secrets-management and RESTACT_CONFORMANCE_SECRETS_PATH"),
+    }
+
+    // TRACES: $owner is the subject; the history entry names the actor (deployedVia) and no
+    // grant; the event payload of a delegated data-plane write carries `actor`. The payload is
+    // observed through an onCreate hook, which receives it as its input.
+    if has_js && has_hist && has_ti && has_hooks {
+        r.run("AUTHZ/DELEG-TRACES", D, opt, |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                put_obj_as(c, ah, "dgtrm/mark", r#"{"s":"v"}"#)?;
+                let hook = br#"function invoke(i){ obj.setAt("dgtrm/mark","ev",i); return "ok"; }"#;
+                status(&deploy_kind(c, ah, "dgtr/%7Bid%7D:onCreate", "action", "", hook)?, 201)?;
+                // Control: alice's own create publishes no actor.
+                put_obj_as(c, ah, "dgtr/own", r#"{"v":"1"}"#)?;
+                if !poll_body(c, ah, "dgtrm/mark", "dgtr/own", 15)? {
+                    return Err("control: alice's own hook did not fire".into());
+                }
+                let ev = |c: &Client| -> serde_json::Value {
+                    let m = any(c).send("GET", "/v1/dgtrm/mark", &[("authorization", ah)], None).ok();
+                    m.and_then(|m| serde_json::from_str::<serde_json::Value>(&m.body).ok())
+                        .and_then(|v| v["ev"].as_str().and_then(|e| serde_json::from_str(e).ok()))
+                        .unwrap_or(serde_json::Value::Null)
+                };
+                let own = ev(c);
+                if own.get("actor").is_some() || own["subject"] != "alice" {
+                    return Err(format!("an ordinary write's event has subject alice and no actor: {own}"));
+                }
+                let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
+                status(&any(c).send("PUT", "/v1/dgtr/deleg", &hj, Some(br#"{"v":"1"}"#))?, 204)?;
+                if !poll_body(c, ah, "dgtrm/mark", "dgtr/deleg", 15)? {
+                    return Err("the hook did not fire for the delegated create".into());
+                }
+                let e = ev(c);
+                if e["actor"] != "bob" || e["subject"] != "alice" || e.to_string().contains(&g) {
+                    return Err(format!("the delegated write's event must carry actor=bob beside subject=alice and no grant id: {e}"));
+                }
+                // $owner of the delegated create is alice.
+                let pol = any(c).send("GET", "/v1/dgtr/deleg?meta=policy", &[("authorization", ah)], None)?;
+                status(&pol, 200)?;
+                if json_of(&pol)["owner"] != "alice" {
+                    return Err(format!("$owner of a delegated create must be the subject: {}", truncate(&pol.body)));
+                }
+                // The history entry of a delegated deploy: deployedVia = bob, no grant id.
+                status(&deploy_kind(c, &dt, "dgtr:act", "action", "&exec=public", PLAIN_SRC_RO)?, 201)?;
+                // A second delegated deploy, so the first version lands in the history.
+                status(&deploy_kind(c, &dt, "dgtr:act", "action", "&exec=public", PLAIN_SRC_RO2)?, 201)?;
+                let hist = any(c).send("GET", "/v1/dgtr:act/history", &[("authorization", ah)], None)?;
+                status(&hist, 200)?;
+                if json_of(&hist)["history"][0]["deployedVia"] != "bob" || hist.body.contains(&g) {
+                    return Err(format!("history: deployedVia = bob and no grant id: {}", truncate(&hist.body)));
+                }
+                Ok(())
+            })();
+            reap.reap(c);
+            res
+        });
+    } else {
+        r.skip("AUTHZ/DELEG-TRACES", D, "needs a JS tier, verb-history, targeted-invalidation and lifecycle-hooks");
+    }
+
+    // REGISTRATION: a subscription and a schedule registered under the grant fire while it is
+    // live and are skipped once the grant is read-only (target is an action) and after DELETE.
+    // Timing: the schedule floor is 10 s, so this case takes about a minute.
+    if has_js && has_sched && has_subs {
+        r.run("AUTHZ/DELEG-REGISTRATION", D, opt, |c| {
+            fresh_grant_window();
+            let reap = Reap::new();
+            let res = (|| {
+                put_obj_as(c, ah, "dgrg/topic", r#"{"x":"0"}"#)?;
+                status(&deploy_kind(c, ah, "dgrgs:tick", "action", "&exec=public", COUNT_SRC)?, 201)?;
+                status(&deploy_kind(c, ah, "dgrgb:onev", "action", "&exec=public", COUNT_SRC)?, 201)?;
+                let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
+                let sched = any(c).send("POST", "/v1/schedules", &hj, Some(br#"{"target":"dgrgs:tick","intervalSeconds":10}"#))?;
+                status(&sched, 201)?;
+                let sub = any(c).send("POST", "/v1/subscriptions", &hj, Some(br#"{"topic":"dgrg/topic","target":"dgrgb:onev"}"#))?;
+                status(&sub, 201)?;
+                let bump = |c: &Client, v: &str| put_obj_as(c, ah, "dgrg/topic", &format!(r#"{{"x":"{v}"}}"#));
+                // Live: both fire.
+                bump(c, "1")?;
+                if !wait_n(c, ah, "dgrgb", 1, 10) {
+                    return Err("the subscription did not fire while the grant was live".into());
+                }
+                if !wait_n(c, ah, "dgrgs", 1, 25) {
+                    return Err("the schedule did not fire while the grant was live".into());
+                }
+                // Read-only: both are skipped.
+                grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":true}"#))?, 200)?;
+                wait();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let (sn, bn) = (read_n(c, ah, "dgrgs"), read_n(c, ah, "dgrgb"));
+                bump(c, "2")?;
+                std::thread::sleep(std::time::Duration::from_secs(13));
+                if read_n(c, ah, "dgrgs") != sn || read_n(c, ah, "dgrgb") != bn {
+                    return Err("a registration fired under a read-only grant (target is an action)".into());
+                }
+                // Deleted: both are skipped for good.
+                grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":false}"#))?, 200)?;
+                grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
+                wait();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let (sn, bn) = (read_n(c, ah, "dgrgs"), read_n(c, ah, "dgrgb"));
+                bump(c, "3")?;
+                std::thread::sleep(std::time::Duration::from_secs(13));
+                if read_n(c, ah, "dgrgs") != sn || read_n(c, ah, "dgrgb") != bn {
+                    return Err("a registration fired after its grant was deleted".into());
+                }
+                Ok(())
+            })();
+            reap.reap(c);
+            res
+        });
+    } else {
+        r.skip("AUTHZ/DELEG-REGISTRATION", D, "needs a JS tier, schedules and verb-subscriptions");
+    }
+
+    // ELEVATED-DOOR, schedule leg: bob's own schedule targeting the stamped action stops with
+    // the grant and STAYS stopped after alice's re-save (it recorded the grant).
+    if has_js && has_sched && has_ro {
+        r.run("AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE", D, opt, |c| {
+            fresh_grant_window();
+            let reap = Reap::new();
+            let res = (|| {
+                let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                status(&deploy_kind(c, &dt, "dgds:act", "action", "&runs_as=owner&exec=public", COUNT_SRC)?, 201)?;
+                let hb = [("authorization", bh), ("content-type", "application/json")];
+                status(&any(c).send("POST", "/v1/schedules", &hb, Some(br#"{"target":"dgds:act","intervalSeconds":10}"#))?, 201)?;
+                if !wait_n(c, ah, "dgds", 1, 25) {
+                    return Err("bob's schedule did not fire while the grant was live".into());
+                }
+                // Read-only: skipped.
+                grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":true}"#))?, 200)?;
+                wait();
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let n1 = read_n(c, ah, "dgds");
+                std::thread::sleep(std::time::Duration::from_secs(13));
+                if read_n(c, ah, "dgds") != n1 {
+                    return Err("bob's schedule fired against a stamped action under a read-only grant".into());
+                }
+                // Deleted: still skipped.
+                grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
+                wait();
+                std::thread::sleep(std::time::Duration::from_secs(13));
+                if read_n(c, ah, "dgds") != n1 {
+                    return Err("bob's schedule fired after the grant was deleted".into());
+                }
+                // alice's re-save un-pauses bob's own invocation, but the schedule stays skipped.
+                let pol = any(c).send("GET", "/v1/dgds:act/policy", &[("authorization", ah)], None)?;
+                status(&pol, 200)?;
+                let ha = [("authorization", ah), ("content-type", "application/json")];
+                status(&any(c).send("PUT", "/v1/dgds:act/policy", &ha, Some(pol.body.as_bytes()))?, 204)?;
+                status(&any(c).send("POST", "/v1/dgds:act", &[("authorization", bh)], Some(b"x"))?, 200)?;
+                let n2 = read_n(c, ah, "dgds");
+                std::thread::sleep(std::time::Duration::from_secs(13));
+                if read_n(c, ah, "dgds") != n2 {
+                    return Err("bob's schedule resumed after alice's re-save (it recorded the grant)".into());
+                }
+                Ok(())
+            })();
+            reap.reap(c);
+            res
+        });
+    } else {
+        r.skip("AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE", D, "needs a JS tier, schedules and runs-as-owner");
+    }
+}
+
+const PLAIN_SRC_RO: &[u8] = br#"function invoke(i){ return "plain"; }"#;
+const PLAIN_SRC_RO2: &[u8] = br#"function invoke(i){ return "plain2"; }"#;
 
 // ---- reporting ------------------------------------------------------------
 
