@@ -1392,6 +1392,13 @@ impl rest_act::plugin::identity::Host for HostState {
         }
         self.invoker.subject.clone()
     }
+    // actor() — ADR-0109 D11, AMBIENT (no deploy grant: its main consumer is a
+    // refusal, and a forgotten flag would read `none`, the same answer as "not
+    // delegated"). Reads this frame's record (`HostState.actor`, re-scoped per
+    // frame by `invoke_core`); never re-derives it.
+    fn actor(&mut self) -> Option<String> {
+        self.actor.clone()
+    }
 }
 
 // compose.invoke — gated, budgeted, deny-by-default composition. NOT linked via

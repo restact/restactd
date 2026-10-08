@@ -42,6 +42,7 @@ way (declared `calls`, property ACLs, grants, policy) regardless of language:
 | `caller.isAnonymous()` | `true` when unauthenticated |
 | `caller.roles()` / `caller.scopes()` / `caller.groups()` | string arrays (may be empty) |
 | `caller.claim(name)` | a single scalar claim value, or `null` |
+| `caller.actor()` | feature `identity-actor`: the delegation actor's id when a delegated token bounds this frame, else `null` |
 
 ### Gotchas
 

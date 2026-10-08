@@ -497,6 +497,69 @@ pub mod rest_act {
                     result6
                 }
             }
+            #[allow(unused_unsafe, clippy::all)]
+            /// The delegation actor (ADR-0109 D11): the identifier of the actor whose
+            /// grant bounds this frame, or none when no delegation bounds it.
+            /// Host-asserted, never derived from request input. Threaded through
+            /// composition, authority-switched frames, hooks fired by a delegated
+            /// write, firings of registrations made under delegation, and
+            /// asynchronous operations started under one; and present in any frame of
+            /// code installed under a delegation, whoever triggered it. None under the
+            /// actor's own bearer elsewhere. Discloses the actor id only (a principal
+            /// actor's subject, or `client:<random>`): never the delegating subject.
+            /// Ambient: no deploy-time grant. Advertised as the `identity-actor`
+            /// feature.
+            pub fn actor() -> Option<_rt::String> {
+                unsafe {
+                    #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                    #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                    struct RetArea(
+                        [::core::mem::MaybeUninit<
+                            u8,
+                        >; 3 * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let mut ret_area = RetArea(
+                        [::core::mem::MaybeUninit::uninit(); 3
+                            * ::core::mem::size_of::<*const u8>()],
+                    );
+                    let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                    #[cfg(target_arch = "wasm32")]
+                    #[link(wasm_import_module = "rest-act:plugin/identity@0.1.0")]
+                    unsafe extern "C" {
+                        #[link_name = "actor"]
+                        fn wit_import1(_: *mut u8);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    unsafe extern "C" fn wit_import1(_: *mut u8) {
+                        unreachable!()
+                    }
+                    unsafe { wit_import1(ptr0) };
+                    let l2 = i32::from(*ptr0.add(0).cast::<u8>());
+                    let result6 = match l2 {
+                        0 => None,
+                        1 => {
+                            let e = {
+                                let l3 = *ptr0
+                                    .add(::core::mem::size_of::<*const u8>())
+                                    .cast::<*mut u8>();
+                                let l4 = *ptr0
+                                    .add(2 * ::core::mem::size_of::<*const u8>())
+                                    .cast::<usize>();
+                                let len5 = l4;
+                                let bytes5 = _rt::Vec::from_raw_parts(
+                                    l3.cast(),
+                                    len5,
+                                    len5,
+                                );
+                                _rt::string_lift(bytes5)
+                            };
+                            Some(e)
+                        }
+                        _ => _rt::invalid_enum_discriminant(),
+                    };
+                    result6
+                }
+            }
         }
         /// Types shared across the host/guest boundary.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
@@ -687,22 +750,22 @@ pub(crate) use __export_plugin_identity_impl as export;
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 666] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x94\x04\x01A\x02\x01\
-A\x0e\x01B\x0d\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0ci\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 676] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x9e\x04\x01A\x02\x01\
+A\x0e\x01B\x0e\x01ks\x01@\0\0\0\x04\0\x07subject\x01\x01\x01@\0\0\x7f\x04\0\x0ci\
 s-anonymous\x01\x02\x01ps\x01@\0\0\x03\x04\0\x05roles\x01\x04\x04\0\x06scopes\x01\
 \x04\x04\0\x06groups\x01\x04\x01@\x01\x04names\0\0\x04\0\x05claim\x01\x05\x04\0\x07\
-invoker\x01\x01\x03\0\x1erest-act:plugin/identity@0.1.0\x05\0\x01B\x06\x01m\x05\x05\
-trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-level\x03\0\0\x01r\x02\x04c\
-odes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01p}\x04\0\x07payload\x03\0\
-\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\x01\x02\x03\0\x01\x07payload\x03\0\
-\x07payload\x03\0\x02\x02\x03\0\x01\x10invocation-error\x03\0\x10invocation-erro\
-r\x03\0\x04\x02\x03\0\x01\x09log-level\x01B\x04\x02\x03\x02\x01\x06\x04\0\x09log\
--level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\x03log\x01\x02\x03\0\
-\x1arest-act:plugin/host@0.1.0\x05\x07\x01j\x01\x03\x01\x05\x01@\x01\x05input\x03\
-\0\x08\x04\0\x06invoke\x01\x09\x04\0%rest-act:plugin/plugin-identity@0.1.0\x04\0\
-\x0b\x15\x01\0\x0fplugin-identity\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\
-\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
+invoker\x01\x01\x04\0\x05actor\x01\x01\x03\0\x1erest-act:plugin/identity@0.1.0\x05\
+\0\x01B\x06\x01m\x05\x05trace\x05debug\x04info\x04warn\x05error\x04\0\x09log-lev\
+el\x03\0\0\x01r\x02\x04codes\x07messages\x04\0\x10invocation-error\x03\0\x02\x01\
+p}\x04\0\x07payload\x03\0\x04\x03\0\x1brest-act:plugin/types@0.1.0\x05\x01\x02\x03\
+\0\x01\x07payload\x03\0\x07payload\x03\0\x02\x02\x03\0\x01\x10invocation-error\x03\
+\0\x10invocation-error\x03\0\x04\x02\x03\0\x01\x09log-level\x01B\x04\x02\x03\x02\
+\x01\x06\x04\0\x09log-level\x03\0\0\x01@\x02\x05level\x01\x07messages\x01\0\x04\0\
+\x03log\x01\x02\x03\0\x1arest-act:plugin/host@0.1.0\x05\x07\x01j\x01\x03\x01\x05\
+\x01@\x01\x05input\x03\0\x08\x04\0\x06invoke\x01\x09\x04\0%rest-act:plugin/plugi\
+n-identity@0.1.0\x04\0\x0b\x15\x01\0\x0fplugin-identity\x03\0\0\0G\x09producers\x01\
+\x0cprocessed-by\x02\x0dwit-component\x070.227.1\x10wit-bindgen-rust\x060.41.0";
 #[inline(never)]
 #[doc(hidden)]
 pub fn __link_custom_section_describing_imports() {

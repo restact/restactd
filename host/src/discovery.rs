@@ -293,12 +293,15 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // and the operator has not switched delegation off. The SAME predicate
     // (`grants::delegation_live`) decides the stock router's mounting and
     // recognition, so the advertisement, the routes and the authentication
-    // path are all on or all off. `delegated-prefixes` is never advertised;
-    // `identity-actor` belongs to the next task of this PR (the WIT method).
+    // path are all on or all off. `delegated-prefixes` is never advertised.
+    // `identity-actor` (D11, D12) rides the same predicate: the actor exists
+    // only where delegation does, so it is advertised exactly alongside
+    // `delegated-tokens`.
     let delegation_on = crate::grants::delegation_live(state);
     if delegation_on {
         features.push("delegated-tokens");
         features.push("delegated-client-actors");
+        features.push("identity-actor");
     }
     // The provenance facet (ADR-0109 D10): `GET /v1/<obj>?meta=provenance` is
     // served by every host of this build and needs no delegation, signing key or

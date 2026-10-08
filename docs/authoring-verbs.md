@@ -268,6 +268,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.isAnonymous()` | `identity.is-anonymous` | `true` when unauthenticated |
 | `caller.roles()`, `caller.scopes()` | `identity.roles`/`scopes` | string arrays (may be empty) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `null` |
+| `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the delegation actor's id (ADR-0109) when a delegation bounds this frame, else `null` |
 
 Deploy the source the same way as a component — the `Content-Type` / `lang` declares the language:
 
