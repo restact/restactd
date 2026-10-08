@@ -932,6 +932,9 @@ async fn prov_a_keyed_action_carries_the_actor() {
 #[tokio::test(flavor = "multi_thread")]
 async fn prov_a_native_verbs_writes_carry_the_actor() {
     for b in bk() {
+        // A unique object per run: the PostgreSQL store outlives the test.
+        let nat = uniq("natw");
+        let route = format!("{nat}:write");
         let setup = |exec: &WasmtimeExecutor| {
             let h: crate::wasm_exec::NativeHandler = Arc::new(|ctx| {
                 ctx.set("n", "1")?;
@@ -943,17 +946,17 @@ async fn prov_a_native_verbs_writes_carry_the_actor() {
             );
             spec.produces = Some("text/plain".into());
             spec.granted_data = true;
-            exec.register_native_verb("natw:write", spec, h);
+            exec.register_native_verb(&route, spec, h);
         };
         let Some(p) = Pw::with_setup(b.store.clone(), false, setup) else {
             return;
         };
         let (n, w) = (b.name, &p.w);
         let (alice, at, bob, _bt) = pair();
-        w.obj(&at, "natw").await;
+        w.obj(&at, &nat).await;
         let (_g, dt) = w.grant(&at, &bob, false).await;
-        let r = w.hit(&dt, "natw:write").await;
+        let r = w.hit(&dt, &route).await;
         assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
-        stamp(&prov(w, &at, "natw").await, "updated", &alice, Some(&bob), &format!("[{n}] native verb's write"));
+        stamp(&prov(w, &at, &nat).await, "updated", &alice, Some(&bob), &format!("[{n}] native verb's write"));
     }
 }
