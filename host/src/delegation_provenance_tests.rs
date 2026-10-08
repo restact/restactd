@@ -40,10 +40,24 @@ struct Pw {
 
 impl Pw {
     fn new(store: Arc<dyn Store>) -> Option<Pw> {
+        Pw::with_atomic(store, false)
+    }
+
+    /// As [`Pw::new`], with `RESTACT_CONSISTENCY=atomic-invocation` set or not on the
+    /// executor (so the bound instance's write set commits through `persist_atomic`).
+    fn with_atomic(store: Arc<dyn Store>, atomic: bool) -> Option<Pw> {
+        Pw::with_setup(store, atomic, |_| {})
+    }
+
+    /// As [`Pw::with_atomic`], running `setup` on the executor before it is shared (to
+    /// register a native verb).
+    fn with_setup(store: Arc<dyn Store>, atomic: bool, setup: impl FnOnce(&WasmtimeExecutor)) -> Option<Pw> {
         if !have_runner() {
             return None;
         }
-        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        let mut exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        exec.set_atomic_invocation(atomic);
+        setup(&exec);
         let bus = exec.event_bus();
         let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
         Some(Pw { w: W::from(finish(st, &store), store, None), bus })
@@ -792,5 +806,154 @@ async fn prov_an_async_operation_started_under_delegation_carries_the_actor() {
         assert_eq!(ev[0]["subject"], alice.as_str(), "[{n}] {ev:?}");
         assert_eq!(ev[0]["actor"], bob.as_str(), "[{n}] D6 a: the async write carries the actor: {ev:?}");
         stamp(&prov(w, &at, &tgt).await, "updated", &alice, Some(&bob), &format!("[{n}] async write"));
+    }
+}
+
+// =========================================================================
+// Gaps found by mutation (Task 7): paths no test above reached
+// =========================================================================
+
+/// D10: the bound instance's OWN write -- the buffered `object.set` commit
+/// (`persist_object_data`, default) and the atomic-invocation batch
+/// (`persist_atomic`) -- is a committed mutation and records subject and actor.
+/// Kills: dropping the stamp from either commit path.
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_a_verbs_own_bound_write_records_subject_and_actor() {
+    for atomic in [false, true] {
+        for b in bk() {
+            let Some(p) = Pw::with_atomic(b.store.clone(), atomic) else {
+                return;
+            };
+            let n = format!("{}{}", b.name, if atomic { "+atomic" } else { "" });
+            let w = &p.w;
+            let (alice, at, bob, _bt) = pair();
+            let (a, tgt) = (uniq("ba"), uniq("bt"));
+            w.obj(&at, &a).await;
+            w.obj(&at, &tgt).await;
+            w.must_deploy(&at, &format!("{a}:run"), "kind=action&exec=public", &writer_src(&tgt)).await;
+            let (_g, dt) = w.grant(&at, &bob, false).await;
+
+            // Control: an ordinary invocation records the subject and no actor.
+            let r = w.hit(&at, &format!("{a}:run")).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+            stamp(&prov(w, &at, &a).await, "updated", &alice, None, &format!("[{n}] control: bound write"));
+
+            // Delegated: the subject is alice, the actor bob.
+            let r = w.hit(&dt, &format!("{a}:run")).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+            stamp(&prov(w, &at, &a).await, "updated", &alice, Some(&bob), &format!("[{n}] delegated bound write"));
+            stamp(&prov(w, &at, &tgt).await, "updated", &alice, Some(&bob), &format!("[{n}] delegated foreign write"));
+        }
+    }
+}
+
+/// D6 a: a hook DEPLOYED under delegation is stamped; when it fires for an ORDINARY
+/// write (no actor on the writer) its frame still carries the stamp's actor.
+/// Kills: `fire_hook` not taking the live stamp's actor.
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_a_stamped_hook_carries_the_stamps_actor_for_an_ordinary_write() {
+    for b in bk() {
+        let Some(p) = Pw::new(b.store.clone()) else {
+            return;
+        };
+        let (n, w) = (b.name, &p.w);
+        let (alice, at, bob, _bt) = pair();
+        let (c, mark) = (uniq("sh"), uniq("sm"));
+        w.obj(&at, &mark).await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        w.must_deploy(&dt, &format!("{c}/{{id}}:onCreate"), "kind=action", &hook_src(&mark)).await;
+        let before = p.write_count(&mark);
+        let r = w.req("PUT", &format!("/v1/{c}/a"), Some(&at), Some(json!({"v": "1"}))).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text);
+        let evs = p.writes_after(&mark, before);
+        assert!(!evs.is_empty(), "[{n}] the stamped hook fires");
+        for e in &evs {
+            assert_eq!(e["subject"], alice.as_str(), "[{n}] {e}");
+            assert_eq!(e["actor"], bob.as_str(), "[{n}] a stamped hook carries the stamp's actor: {e}");
+        }
+        stamp(&prov(w, &at, &mark).await, "updated", &alice, Some(&bob), &format!("[{n}] stamped hook's object"));
+    }
+}
+
+/// D10: the record is system-owned -- a client write of `$provenance` is refused as
+/// any reserved field, and a refused write moves nothing.
+/// Kills: admitting `$provenance` through the data plane.
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_a_client_cannot_write_the_record() {
+    for b in bk() {
+        let Some(p) = Pw::new(b.store.clone()) else {
+            return;
+        };
+        let (n, w) = (b.name, &p.w);
+        let (alice, at, _bob, _bt) = pair();
+        let o = uniq("cw");
+        w.obj(&at, &o).await;
+        let r = w
+            .req("PUT", &format!("/v1/{o}"), Some(&at), Some(json!({"$provenance": "{\"updated\":{\"subject\":\"mallory\"}}"})))
+            .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{n}] {}", r.text);
+        stamp(&prov(w, &at, &o).await, "updated", &alice, None, &format!("[{n}] unmoved"));
+    }
+}
+
+/// D6 a: a delegated POST carrying an `Idempotency-Key` takes the replay-guarded edge
+/// (`invoke_action`'s keyed branch); its frame carries the actor all the same.
+/// Kills: that branch building its executor call without the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_a_keyed_action_carries_the_actor() {
+    for b in bk() {
+        let Some(p) = Pw::new(b.store.clone()) else {
+            return;
+        };
+        let (n, w) = (b.name, &p.w);
+        let (alice, at, bob, _bt) = pair();
+        let (a, tgt) = (uniq("ka"), uniq("kt"));
+        w.obj(&at, &a).await;
+        w.obj(&at, &tgt).await;
+        w.must_deploy(&at, &format!("{a}:run"), "kind=action&exec=public", &writer_src(&tgt)).await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        let rq = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/{a}:run"))
+            .header(header::AUTHORIZATION, format!("Bearer {dt}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("Idempotency-Key", uniq("idem"))
+            .body(Body::from("{}"))
+            .expect("request");
+        let resp = crate::grants::test_router(&w.st).oneshot(rq).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK, "[{n}]");
+        stamp(&prov(w, &at, &tgt).await, "updated", &alice, Some(&bob), &format!("[{n}] keyed delegated action"));
+    }
+}
+
+/// D6 a: a NATIVE (host-implemented) verb's frame carries the record, so its writes
+/// record the actor too.
+/// Kills: `invoke_native` running its handler outside the frame's write scope.
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_a_native_verbs_writes_carry_the_actor() {
+    for b in bk() {
+        let setup = |exec: &WasmtimeExecutor| {
+            let h: crate::wasm_exec::NativeHandler = Arc::new(|ctx| {
+                ctx.set("n", "1")?;
+                Ok(b"ok".to_vec())
+            });
+            let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Action,
+                crate::policy::Policy::default_for("anonymous"),
+            );
+            spec.produces = Some("text/plain".into());
+            spec.granted_data = true;
+            exec.register_native_verb("natw:write", spec, h);
+        };
+        let Some(p) = Pw::with_setup(b.store.clone(), false, setup) else {
+            return;
+        };
+        let (n, w) = (b.name, &p.w);
+        let (alice, at, bob, _bt) = pair();
+        w.obj(&at, "natw").await;
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        let r = w.hit(&dt, "natw:write").await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+        stamp(&prov(w, &at, "natw").await, "updated", &alice, Some(&bob), &format!("[{n}] native verb's write"));
     }
 }
