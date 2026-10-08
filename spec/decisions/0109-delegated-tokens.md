@@ -1001,10 +1001,9 @@ delegated ones, on every server advertising `lifecycle-hooks`.
     user removes the agent's code.
 20. **D6 c assumes ownership cannot be handed to a principal without that principal's consent.**
     Until restact#254 is fixed, an owner transfer can carry agent-installed code to the user
-    unstamped: the agent gives the verb to its own principal, that principal re-saves it (clearing
-    the stamp as the new owner) and hands it back (see #254). This records reality and does not
-    change behaviour. `deleg_an_owner_swap_does_not_launder_the_stamp` is the ignored regression
-    test.
+    unstamped: the agent gives the verb to its own principal, and that principal, now the owner,
+    hands it back with a non-delegated write, which clears the stamp (see #254).
+    `deleg_an_owner_swap_does_not_launder_the_stamp` is the ignored regression test.
 
 ### Consequences for consumers
 
