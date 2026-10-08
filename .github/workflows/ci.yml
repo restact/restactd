@@ -241,8 +241,12 @@ jobs:
       # them silently (the ruling-46 failure), so they are selected here with
       # RESTACT_REQUIRE_JS=1. `deleg_a_hooks_own_writes_carry_the_actor` is U2's hook-actor
       # pin, rewritten by Task 7. umask 022: the runner image's ambient umask is 002.
+      # ADR-0109 U3 Task 8 (D11 identity.actor()): the `idactor_` lib tests (JS verbs reading
+      # caller.actor(), both executor backends) and the native-verb test (it re-execs its own test
+      # binary as an embedder host) deploy JS verbs, so they are selected here with
+      # RESTACT_REQUIRE_JS=1 too (ruling 46).
       - name: ADR-0109 U3 provenance + frame actor (JS, worker wire) — required
-        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- prov_ deleg_a_hooks_own_writes_carry_the_actor && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0109_delegation_frames_worker
+        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- prov_ idactor_ deleg_a_hooks_own_writes_carry_the_actor && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0109_delegation_frames_worker --test adr0109_actor_native -- --test-threads=1
       # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
       # monty git dep), so a broken pin fails here with a clear message.
       - name: Build Python runner (TCB) — required
@@ -492,7 +496,7 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features postgres --lib -- prov_ --skip prov_frames_under_process_isolation
+        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features postgres --lib -- prov_ idactor_ --skip prov_frames_under_process_isolation --skip idactor_frames_under_process_isolation
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove

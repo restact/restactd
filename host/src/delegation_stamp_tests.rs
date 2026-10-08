@@ -3499,3 +3499,7 @@ async fn m4_a_delegated_deploy_records_the_lifecycle_metric_as_delegated() {
 // ADR-0109 U3 Task 7: D6 a / D9 frames / D10 provenance tests (child module).
 #[path = "delegation_provenance_tests.rs"]
 mod prov;
+
+// ADR-0109 U3 Task 8: D11 `identity.actor()` tests (child module).
+#[path = "delegation_actor_tests.rs"]
+mod act;
