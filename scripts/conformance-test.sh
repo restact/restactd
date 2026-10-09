@@ -18,6 +18,9 @@ WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
 COUNTER=site/examples/counter.js  # JavaScript counter fixture (source) for data-properties
 LOG="${TMPDIR:-/tmp}/restact-conformance.log"
+# The port the host under test binds (loopback). Default 8080 keeps CI unchanged; on a shared
+# box where 8080 belongs to something else, set RESTACT_CONFORMANCE_PORT to a free port.
+PORT="${RESTACT_CONFORMANCE_PORT:-8080}"
 HOST=
 SECRET="conf-secret-$$"
 
@@ -92,18 +95,19 @@ RC=0
 run_against() {
   local label="$1"; shift
   say "Backend: $label"
-  # Defensive: a leftover foreign host on :8080 (from an interrupted prior run) would
-  # taint this run's assertions. Bracket trick (hos[t]) so the pattern doesn't
-  # self-match this invocation's own command line.
-  pkill -f 'target/debug/restact-hos[t]' 2>/dev/null || true
-  sleep 0.2
-  ( "$@" ) >"$LOG" 2>&1 &
+  # A host already answering on this port is not ours: refuse rather than taint the run's
+  # assertions, and NEVER kill it (this script only ever kills the PID it started itself;
+  # a by-name `pkill` would take down every other restact host on the machine).
+  if curl -sf "localhost:$PORT/healthz" >/dev/null 2>&1; then
+    echo "something already answers on localhost:$PORT; stop it or set RESTACT_CONFORMANCE_PORT"; exit 2
+  fi
+  RESTACT_BIND="127.0.0.1:$PORT" "$@" >"$LOG" 2>&1 &
   HOST=$!
   # Generous window for a cold CI runner: the host AOT-compiles the JS runner +
   # the larger (~3.5 MB) monty Python runner + examples + docs renderer at
   # bootstrap before binding (minutes cold on a debug host). Breaks early when ready.
-  for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
-  if ! curl -sf localhost:8080/healthz >/dev/null 2>&1; then
+  for _ in $(seq 1 3000); do curl -sf localhost:$PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+  if ! curl -sf localhost:$PORT/healthz >/dev/null 2>&1; then
     echo "host ($label) did not start within 300s; log follows:"; cat "$LOG" 2>/dev/null
     kill "$HOST" 2>/dev/null; exit 2
   fi
@@ -113,7 +117,7 @@ run_against() {
     RESTACT_TOKEN_GROUPS="$GINA" RESTACT_TOKEN_CLIENT="$CLIENT" \
     RESTACT_CONFORMANCE_REQUIRE_FEATURES="$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,delegated-client-actors,identity-actor,object-provenance')" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
-    RESTACT_BASE_URL="http://127.0.0.1:8080" \
+    RESTACT_BASE_URL="http://127.0.0.1:$PORT" \
     ./target/debug/restact-conformance || RC=1
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=
 }

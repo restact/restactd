@@ -312,9 +312,11 @@ async fn d8cs_exchange_actor_token_with_client_subject_is_refused() {
         let alice = token(&uniq("alice"));
         let actor = "client:abc123";
         let g = req(&st, "POST", "/v1/tokens/grants", Some(&alice), &[], Some(json!({"actor": actor, "read_only": true}))).await;
-        // Whether the grant naming a `client:` principal actor is created is not this
-        // rule's business; only that the actor's bearer cannot prove it.
-        let Some(gid) = g.json["id"].as_str() else { continue };
+        // Ruling 79 (m-1): naming a `client:` principal actor stays accepted (it is
+        // unusable, since its bearer is refused). Assert that, so the loop body can
+        // never pass vacuously by skipping every iteration.
+        assert_eq!(g.status, StatusCode::CREATED, "[{n}] a grant naming a client: principal actor is still created: {}", g.text);
+        let gid = g.json["id"].as_str().unwrap_or_else(|| panic!("[{n}] the created grant has an id: {}", g.text));
         let form = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs([
                 ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
@@ -335,6 +337,71 @@ async fn d8cs_exchange_actor_token_with_client_subject_is_refused() {
             resp.status()
         };
         assert_eq!(r, StatusCode::UNAUTHORIZED, "[{n}] a client: bearer proved a principal actor");
+    }
+}
+
+// =========================================================================
+// the refusal is no oracle (m-2) and fails closed outside the router (m-7)
+// =========================================================================
+
+/// m-2: on every path that has a forged or invalid-credential `401`, the D8 refusal is
+/// byte-identical to it, so the `detail` is no oracle for the reservation. On the
+/// trusted-header path, where no bearer is sent, no `401` says "bearer".
+#[tokio::test(flavor = "multi_thread")]
+async fn d8cs_refusal_body_is_byte_identical_to_the_forged_credential_401() {
+    for b in backends() {
+        let n = b.name;
+        // HS256: a forged signature (alice's claims signed with another secret).
+        let st = build(b.store.clone(), Cfg::default());
+        let now = crate::store::now_unix();
+        let forged = crate::auth::mint_hs256(&json!({"sub": "alice", "exp": now + 600}), b"not-the-host-secret-0123456789abcdef");
+        let ordinary = req(&st, "GET", "/v1/tokens/grants", Some(&forged), &[], None).await;
+        assert_eq!(ordinary.status, StatusCode::UNAUTHORIZED, "[{n}] control: {}", ordinary.text);
+        assert!(ordinary.text.contains("signature mismatch"), "[{n}] control is a forged-signature 401: {}", ordinary.text);
+        let r = req(&st, "GET", "/v1/tokens/grants", Some(&client_sub_token("client:abc123")), &[], None).await;
+        assert_eq!(r.text, ordinary.text, "[{n}] hs256 refusal body differs from the forged-signature 401");
+
+        // OIDC: a token whose signature was damaged.
+        let st = build(b.store.clone(), Cfg { oidc: true, ..Cfg::default() });
+        let mut damaged = OIDC_ALICE_TOKEN.to_string();
+        let last = damaged.pop().unwrap();
+        damaged.push(if last == 'A' { 'B' } else { 'A' });
+        let ordinary = req(&st, "GET", "/v1/tokens/grants", Some(&damaged), &[], None).await;
+        assert_eq!(ordinary.status, StatusCode::UNAUTHORIZED, "[{n}] oidc control: {}", ordinary.text);
+        let r = req(&st, "GET", "/v1/tokens/grants", Some(OIDC_CLIENT_TOKEN), &[], None).await;
+        assert_eq!(r.text, ordinary.text, "[{n}] oidc refusal body differs from the invalid-token 401");
+
+        // Trusted header: no bearer was sent, so no refusal may speak of one.
+        let st = build(b.store.clone(), Cfg { trusted: trusted_x_user(), ..Cfg::default() });
+        let r = req(&st, "GET", "/v1/tokens/grants", None, &[("X-Forwarded-User", "client:abc123")], None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] {}", r.text);
+        assert!(!r.text.to_lowercase().contains("bearer"), "[{n}] the trusted-header refusal mentions a bearer: {}", r.text);
+    }
+}
+
+/// m-7: the reservation fails CLOSED when the task-local is absent (an authenticating
+/// call on a task spawned outside the router layer), where recognising a delegated token
+/// stays refusing. A `client:` bearer is refused outside any scope; inside a scope of a
+/// host that does not recognise delegation it is an ordinary subject; alice is served in
+/// both.
+#[tokio::test(flavor = "multi_thread")]
+async fn d8cs_reservation_fails_closed_outside_the_router_task_local() {
+    use axum::http::HeaderMap;
+    for b in backends() {
+        let n = b.name;
+        let st = build(b.store.clone(), Cfg::default());
+        let hdr = |sub: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::AUTHORIZATION, format!("Bearer {}", token(sub)).parse().unwrap());
+            h
+        };
+        assert!(crate::authenticate_request_inner(&st, &hdr("alice")).await.is_ok(), "[{n}] control: alice outside the scope");
+        let outside = crate::authenticate_request_inner(&st, &hdr("client:abc123")).await;
+        assert_eq!(outside.err().map(|r| r.status()), Some(StatusCode::UNAUTHORIZED), "[{n}] a client: bearer authenticated outside the task-local");
+        let off = crate::with_delegation_recognised(false, crate::authenticate_request_inner(&st, &hdr("client:abc123"))).await;
+        assert!(off.is_ok(), "[{n}] inside a non-recognising router the prefix is an ordinary subject");
+        let on = crate::with_delegation_recognised(true, crate::authenticate_request_inner(&st, &hdr("client:abc123"))).await;
+        assert!(on.is_err(), "[{n}] inside a recognising router it is refused");
     }
 }
 

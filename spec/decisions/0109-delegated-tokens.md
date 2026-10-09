@@ -510,7 +510,8 @@ host-assigned id. It is never the only thing that names the client.
 the principal's subject. An actor id SHOULD NOT encode the delegating subject, because D9 to D11
 show it wherever the subject is not shown. On a server advertising this token, no ordinary
 credential whose subject begins with `client:` authenticates (`401`). That keeps a principal from
-posing as a client actor in `actor()` and provenance.
+posing as a client actor in `actor()` and provenance. The reservation covers credentials only
+(honest limit 23, 2026-10-08 amendment).
 
 ### D9 — Traces (part of `delegated-tokens`)
 
@@ -1226,7 +1227,7 @@ These are proposed for `conformance/src/main.rs`. Every case is gated by
 **Principals.**
 - `RESTACT_TOKEN_ALICE`: the subject.
 - `RESTACT_TOKEN_BOB`: a principal actor.
-- `RESTACT_TOKEN_CLIENT`: an ordinary bearer whose subject begins `client:`, used only by `AUTHZ/DELEG-CLIENT-SUBJECT`, which skips without it.
+- `RESTACT_TOKEN_CLIENT`: an ordinary bearer whose subject begins `client:`, used only by `AUTHZ/DELEG-CLIENT-SUBJECT`, which skips without it unless `delegated-client-actors` is in `RESTACT_CONFORMANCE_REQUIRE_FEATURES`, when it fails.
 - `RESTACT_TOKEN_GROUPS`: a principal holding groups, used as a role-bearing subject or actor, and
   otherwise as a stranger.
 
@@ -1283,7 +1284,7 @@ advertised `revocationLatencySeconds` first.
     ordinary credential whose subject begins `client:` gets `401` on every ordinary authentication
     path (the HS256 bearer, a path-scoped sub-token, the trusted identity header, an OIDC-verified
     token, the MCP facet, and a principal `actor_token`), with the ordinary `unauthorized` problem
-    and no mention of the prefix. Off, or with no signing secret, the token is not advertised and
+    and no mention of the prefix (the `detail` is byte-identical to the invalid-credential `401` of the same path, so it is no oracle; the check fails closed when no router scope is present). Off, or with no signing secret, the token is not advertised and
     the prefix is an ordinary subject. Only the exact, case-sensitive prefix is reserved.
   - **Guest-returned `delegation-bound` (restact#266):** a verb that throws the code with no
     refusal in its invocation tree gets `422` and the response does not carry the code; a verb that
@@ -1501,3 +1502,35 @@ may return.
 **Honest limit.** A verb whose tree really was refused, and that caught the refusal and then threw
 the code for another reason, still gets `403` with the host's detail. The words are true: the
 tree's authority was refused. The first refusal of a tree is the one recorded.
+
+## Amendment (2026-10-08) — D8's reservation covers credentials only (review of c69947a, Ruling 79)
+
+D8 refuses an ordinary credential whose subject begins `client:`. It does not rewrite subjects that
+the host stores. The reservation's purpose is that `actor()` and the provenance `actor` member can
+be trusted to name a client, and that holds: the actor slot cannot be spoofed by a principal.
+
+**Honest limit 23. A `client:` string can still appear in a stored subject slot.**
+- The owner of a verb can set its policy `owner` to `client:abc123` (`PUT <route>/policy`), and an
+  object's `$owner` can be transferred to it, exactly as either can be set to any other subject.
+  `runs_as=owner` frames and the provenance `subject` then read `client:abc123`. `caller.actor()` is
+  still null and provenance carries no `actor` member in that case. This is the ownership-transfer
+  question tracked in restact#254, not a new hole, and the host does not refuse one prefix at those
+  write sites.
+- **Consumers MUST identify a client only by the `actor` member (`kind:"client"`) of provenance or
+  `actor()`, never by a subject's prefix.**
+- Lookalike prefixes (a Cyrillic `с` in `сlient:`, `Client:`, full-width forms) are not reserved.
+  They are ordinary subjects, and a consumer MUST NOT read them as clients either, nor rely on how
+  a raw id looks.
+- The reservation applies per node and over time. Data written while delegation was off (or the
+  signing secret absent: trusted header, OIDC) keeps its subjects after delegation is turned on, and
+  a mixed-posture cluster on a shared store can hold and serve them.
+- On an embedder's custom routes, an authentication error (including this refusal) degrades to the
+  anonymous principal rather than `401`. An embedder that re-verifies bearers itself, from the raw
+  header, MUST apply the same rule.
+
+**Refusal detail.** Each refusal's `detail` is byte-identical to the invalid-credential `401` on the
+same path (the forged-signature `401` for an HS256 bearer, the verification failure for OIDC), so it
+is no oracle. The trusted-header path has no such `401`, because the proxy's value is taken at face
+value and no bearer was sent, so it answers a plain detail that mentions no bearer. The reservation
+fails closed where no router scope is present (an authenticating call on a task spawned outside the
+router layer), where recognising a delegated token keeps its refusing default.

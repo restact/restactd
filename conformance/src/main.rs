@@ -67,6 +67,10 @@ impl Runner {
         self.records.push(Record { id, draft, outcome });
     }
 
+    fn fail(&mut self, id: &'static str, draft: &'static str, reason: &str) {
+        self.records.push(Record { id, draft, outcome: Outcome::Fail(reason.to_string()) });
+    }
+
     fn skip(&mut self, id: &'static str, draft: &'static str, reason: &str) {
         self.records.push(Record { id, draft, outcome: Outcome::Skip(reason.to_string()) });
     }
@@ -2965,6 +2969,13 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&get(ah, &format!("/v1/{obj}-by-client"))?, 404)
             });
         }
+        // m-3: mirror `Runner::run`'s T6 rule. A harness that REQUIRES the feature must not
+        // let a missing token hide a regression of the reservation behind a SKIP.
+        None if require_features().iter().any(|t| t == "delegated-client-actors") => r.fail(
+            "AUTHZ/DELEG-CLIENT-SUBJECT",
+            D,
+            "feature 'delegated-client-actors' is required by RESTACT_CONFORMANCE_REQUIRE_FEATURES but RESTACT_TOKEN_CLIENT is not set",
+        ),
         None => r.skip("AUTHZ/DELEG-CLIENT-SUBJECT", D, "needs RESTACT_TOKEN_CLIENT"),
     }
 
@@ -3345,6 +3356,39 @@ fn wait_n(c: &Client, auth: &str, path: &str, want: u64, secs: u64) -> bool {
     false
 }
 
+/// How long the counter must hold still before a "no firing after the revoke" check takes its
+/// baseline. A firing that passed the grant gate JUST before the revoke is legitimately still
+/// running afterwards, and under `RESTACT_ISOLATION=process` a debug worker takes ~1 to 5 s per
+/// invocation (measured, 40 runs: median 2.7 s, max 4.9 s), so a fixed 2 s settle read its
+/// baseline too early and counted that finishing firing as a new one (the intermittent
+/// `AUTHZ/DELEG-REGISTRATION` and `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE` failures).
+const QUIESCE_SECS: u64 = 8;
+/// The quiet window in which an illegal firing would have to show: one 10 s schedule interval
+/// plus the longest invocation.
+const QUIET_WINDOW_SECS: u64 = 16;
+
+/// Wait until every counter in `paths` has held still for [`QUIESCE_SECS`] (at most 60 s) and
+/// return the settled values. A firing claimed after the revoke is skipped by the host, so
+/// only a firing already in flight can still move a counter here.
+fn settled_counts(c: &Client, auth: &str, paths: &[&str]) -> Vec<u64> {
+    let mut last: Vec<u64> = paths.iter().map(|p| read_n(c, auth, p)).collect();
+    let mut still = 0;
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let now: Vec<u64> = paths.iter().map(|p| read_n(c, auth, p)).collect();
+        if now == last {
+            still += 1;
+            if still >= QUIESCE_SECS {
+                break;
+            }
+        } else {
+            still = 0;
+            last = now;
+        }
+    }
+    last
+}
+
 /// The grant routes allow 30 writes per principal per minute (ADR-0109 D2); the long cases
 /// below start in a fresh window so the suite's earlier grant traffic cannot 429 them.
 fn fresh_grant_window() {
@@ -3629,10 +3673,12 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 // Read-only: both are skipped.
                 grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":true}"#))?, 200)?;
                 wait();
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let (sn, bn) = (read_n(c, ah, "dgrgs"), read_n(c, ah, "dgrgb"));
+                let (sn, bn) = match settled_counts(c, ah, &["dgrgs", "dgrgb"])[..] {
+                    [s, b] => (s, b),
+                    _ => unreachable!(),
+                };
                 bump(c, "2")?;
-                std::thread::sleep(std::time::Duration::from_secs(13));
+                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
                 if read_n(c, ah, "dgrgs") != sn || read_n(c, ah, "dgrgb") != bn {
                     return Err("a registration fired under a read-only grant (target is an action)".into());
                 }
@@ -3640,10 +3686,12 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":false}"#))?, 200)?;
                 grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
                 wait();
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let (sn, bn) = (read_n(c, ah, "dgrgs"), read_n(c, ah, "dgrgb"));
+                let (sn, bn) = match settled_counts(c, ah, &["dgrgs", "dgrgb"])[..] {
+                    [s, b] => (s, b),
+                    _ => unreachable!(),
+                };
                 bump(c, "3")?;
-                std::thread::sleep(std::time::Duration::from_secs(13));
+                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
                 if read_n(c, ah, "dgrgs") != sn || read_n(c, ah, "dgrgb") != bn {
                     return Err("a registration fired after its grant was deleted".into());
                 }
@@ -3673,16 +3721,15 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 // Read-only: skipped.
                 grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":true}"#))?, 200)?;
                 wait();
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let n1 = read_n(c, ah, "dgds");
-                std::thread::sleep(std::time::Duration::from_secs(13));
+                let n1 = settled_counts(c, ah, &["dgds"])[0];
+                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
                 if read_n(c, ah, "dgds") != n1 {
                     return Err("bob's schedule fired against a stamped action under a read-only grant".into());
                 }
                 // Deleted: still skipped.
                 grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
                 wait();
-                std::thread::sleep(std::time::Duration::from_secs(13));
+                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
                 if read_n(c, ah, "dgds") != n1 {
                     return Err("bob's schedule fired after the grant was deleted".into());
                 }
@@ -3693,7 +3740,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&any(c).send("PUT", "/v1/dgds:act/policy", &ha, Some(pol.body.as_bytes()))?, 204)?;
                 status(&any(c).send("POST", "/v1/dgds:act", &[("authorization", bh)], Some(b"x"))?, 200)?;
                 let n2 = read_n(c, ah, "dgds");
-                std::thread::sleep(std::time::Duration::from_secs(13));
+                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
                 if read_n(c, ah, "dgds") != n2 {
                     return Err("bob's schedule resumed after alice's re-save (it recorded the grant)".into());
                 }
