@@ -560,8 +560,8 @@ Whole call:
 
 ## Follow-ups (GitHub issues, not rows)
 
-- stackumi/restact: an operator path to remove a departed principal's registrations and secret
-  slots (`enhancement`, `area:host`), filed with ADR-0111.
+- [restact#271](https://github.com/stackumi/restact/issues/271): an operator path to remove a
+  departed principal's registrations and secret slots (filed with ADR-0111, sub-issue of #254).
 - stackumi (orchestrator, at the pin bump that carries this): the `docs/spec-changes.md` and
   `docs/host-changes.md` rows; close stackumi/stackumi#566 as superseded; file a Verbs-panel
   `paused` follow-up only if stackumi enables reown.

@@ -313,7 +313,7 @@ its provenance `updated.subject` is the operator and it carries no `actor` (D8).
   (ADR-0045). Moving them would make `to`'s authority back standing work that `from` set up, which
   is the #254 hazard again. A departed registrant's firings can be stopped by reowning the *target*
   verb and narrowing its `execute` policy, or deleting it. Removing the registration itself has no
-  operator path short of `/admin/reset` (residual risk 2; follow-up issue).
+  operator path short of `/admin/reset` (residual risk 2; restact#271).
 - **Grants and sub-tokens** (ADR-0109, ADR-0092) are the subject's own credentials. They are
   evaluated live against current ownership, so a grant from `from` covers nothing that has moved,
   and they expire.
@@ -533,9 +533,9 @@ The runner gains `RESTACT_TOKEN_OPERATOR`. The script mints it and starts both b
    lends access, never the owner identity.
 2. **A departed registrant's schedules and subscriptions keep firing as it.** Reown does not stop
    them. The partial recovery is reowning the target and narrowing its `execute` policy, or deleting
-   it. Removing the registration itself needs `/admin/reset`. Follow-up issue.
+   it. Removing the registration itself needs `/admin/reset`. Follow-up: restact#271.
 3. **A departed owner's secret slots stay frozen**, except through `/admin/reset`. A moved connector
-   cannot splice them until rewired. Same follow-up issue.
+   cannot splice them until rewired. Same follow-up, restact#271.
 4. **Reown is not atomic across items.** A failure part-way leaves a partial move; the response's
    counts say how far it got, and a retry completes it. No item is ever half-moved.
 5. **No size bound.** A large subtree is one long request. `dryRun` first is the guidance.
@@ -580,8 +580,9 @@ It names every test. In summary:
 
 ## Follow-up
 
-- An operator path to remove a departed principal's registrations and secret slots: a GitHub issue
-  in `stackumi/restact` (`enhancement`, `area:host`), filed with this ADR. It is not designed here.
+- An operator path to remove a departed principal's registrations and secret slots:
+  [restact#271](https://github.com/stackumi/restact/issues/271), a sub-issue of #254. It is not
+  designed here.
 
 ## Open questions (for Chris; each has a stated default that this ADR implements)
 
