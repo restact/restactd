@@ -2,6 +2,10 @@
 
 - Status: accepted
 - Date: 2026-06-11
+- Amended: 2026-10-08 — the "Verb-ownership transfer transfers the authority" consequence is
+  **withdrawn** by [ADR-0111](0111-ownership-is-fixed-admin-reown.md) (restact#254): a verb's owner
+  is fixed, so the owner who opted in is the owner the verb runs as; an operator reown clears
+  `runs_as=owner` and the new owner re-opts in at re-registration.
 
 ## Context
 
