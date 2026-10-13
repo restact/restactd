@@ -1451,6 +1451,28 @@ async fn management_plane_code_policy_meta_lifecycle() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+/// A `$`-prefixed name is reserved (it is never a client or verb data property), so a props
+/// declaration naming one is refused (restact#254 F5): declaring a `final` `$owner` would
+/// otherwise make the owner's own restatement of it a 409. Nothing is stored.
+#[tokio::test]
+async fn management_props_refuses_a_dollar_prefixed_name() {
+    let demo = require_demo_adr0108!();
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:dollar&kind=function", &demo).await;
+    for body in [
+        &br#"[{"name":"$owner"}]"#[..],
+        &br#"[{"name":"ok"},{"name":"$policy","final":true}]"#[..],
+        &br#"{"dataProperties":[{"name":"$x"}]}"#[..],
+    ] {
+        let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(body));
+    }
+    let (_, b) = get(&st, "/v1/propz:dollar/props").await;
+    assert!(!b.contains("$owner") && !b.contains("$policy") && !b.contains("\"ok\""), "{b}");
+    let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", br#"[{"name":"ok"}]"#)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
 #[tokio::test]
 async fn management_props_get_put_and_errors() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
