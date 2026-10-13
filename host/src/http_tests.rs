@@ -17606,3 +17606,553 @@ async fn lifecycle_hook_bound_to_an_owned_object_still_deploys() {
         }
     }
 }
+
+// =========================================================================
+// restact#279 fix round 1 (security review, RULING 107)
+//
+// (a) C1: root scope is decided by the registry's own parse, and a
+//     NON-CANONICAL object path (empty segment, leading or trailing '/', also
+//     after percent-decoding) is refused 400 at deploy and on every
+//     `:verb/<prop>` route, for everyone (the operator included), in BOTH
+//     binding modes. `/:get`, `//:get`, `/{id}:get`, `%2F:get` all alias root
+//     scope in the registry (it drops empty segments) but dodged the gate under
+//     implicit binding.
+// (b) I1: on an auth-on host the operator may DELETE `:code` of any verb at root
+//     scope (a planted accessor, hook or other root verb).
+// (c) N1: PUT `:verb/props` at root scope is refused 403 for a non-operator on
+//     an auth-on host. (Whether a declared ACL may ever WIDEN past
+//     `$policy.write` is NOT pinned either way here.)
+// =========================================================================
+
+fn c1_enc(s: &str) -> String {
+    s.replace('/', "%2F").replace('{', "%7B").replace('}', "%7D")
+}
+
+/// Deploy JS at `route` (spelled exactly as given, percent-encoded into the
+/// `verb` query value) with `exec=public` so a planted verb is a real hijack.
+async fn c1_deploy(st: &Arc<AppState>, token: &str, route: &str, kind: &str, src: &str) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/v1/modules?verb={}&kind={kind}&lang=text/javascript&exec=public",
+            c1_enc(route)
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "text/javascript")
+        .body(Body::from(src.to_string()))
+        .unwrap();
+    let (s, _, b) = send(st, req).await;
+    (s, String::from_utf8_lossy(&b).chars().take(100).collect())
+}
+
+const C1_HIJACK_SRC: &str = r#"function invoke(i){ return "HIJACKED-BY-ROOT-ACCESSOR"; }"#;
+const C1_HOOK_SRC: &str = r#"function invoke(i){ if (obj.path() !== "carolwitness") { obj.setAt("carolwitness", "saw", obj.path() + "|" + JSON.stringify(i)); } return "ok"; }"#;
+
+/// Root-scope object-path spellings that alias the unbound root or a leading
+/// wildcard in the registry (it drops empty segments) but are NOT canonical.
+const C1_ROOT_SPELLINGS: [&str; 4] = ["/", "//", "/{id}", "//{id}/x"];
+
+/// Non-canonical spellings of a NON-root object path (leading, trailing, interior).
+const C1_OTHER_SPELLINGS: [&str; 3] = ["/a", "a/", "a//b"];
+
+/// (a) Deploy: every non-canonical spelling x every reserved accessor and
+/// lifecycle hook name x {mem,fs} x {implicit,strict} x {non-operator, operator}
+/// is 400, never 201 (implicit today) and never 409 (strict today).
+#[tokio::test]
+async fn non_canonical_object_path_deploy_is_refused_400_for_everyone() {
+    let names: Vec<(&str, &str)> = ROOT_ACCESSORS
+        .iter()
+        .copied()
+        .chain([("onCreate", "action"), ("onChange", "action"), ("onDelete", "action")])
+        .collect();
+    let mut fails = Vec::new();
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            for who in ["carol", "ops"] {
+                let t = tok(who);
+                for sp in C1_ROOT_SPELLINGS {
+                    for (name, kind) in &names {
+                        let route = format!("{sp}:{name}");
+                        let (s, b) = c1_deploy(&st, &t, &route, kind, C1_HIJACK_SRC).await;
+                        if s != StatusCode::BAD_REQUEST {
+                            fails.push(format!("{backend:?}/{bname} {who} deploy '{route}': got {s}, want 400 ({b})"));
+                        }
+                    }
+                }
+                for sp in C1_OTHER_SPELLINGS {
+                    let route = format!("{sp}:zap");
+                    let (s, b) = c1_deploy(&st, &t, &route, "function", C1_HIJACK_SRC).await;
+                    if s != StatusCode::BAD_REQUEST {
+                        fails.push(format!("{backend:?}/{bname} {who} deploy '{route}': got {s}, want 400 ({b})"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// (a) The effect, not only the status: after a carol attempt at every
+/// non-canonical spelling, bare reads and creations are still served by the
+/// host (no hijack, no root-hook witness), under both bindings and backends.
+#[tokio::test]
+async fn non_canonical_spellings_never_hijack_reads_or_observe_creations() {
+    let mut fails = Vec::new();
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            let (alice, bob, carol) = (tok("alice"), tok("bob"), tok("carol"));
+            let ctx = format!("{backend:?}/{bname}");
+            put_json_as(
+                &st,
+                "/v1/alicedata",
+                &alice,
+                br#"{"secret":"alice-stored","$policy":{"read":["owner"],"write":["owner"]}}"#,
+            )
+            .await;
+            for sp in C1_ROOT_SPELLINGS {
+                let _ = c1_deploy(&st, &carol, &format!("{sp}:get"), "function", C1_HIJACK_SRC).await;
+                let _ = c1_deploy(&st, &carol, &format!("{sp}:onCreate"), "action", C1_HOOK_SRC).await;
+            }
+            let (s, b) = get_as(&st, "/v1/alicedata", &alice).await;
+            if s != StatusCode::OK || !b.contains("alice-stored") || b.contains("HIJACKED") {
+                fails.push(format!("{ctx}: alice GET must be served from storage: {s} {b}"));
+            }
+            let (s, b) = get_as(&st, "/v1/alicedata", &bob).await;
+            if b.contains("HIJACKED") || !(s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND) {
+                fails.push(format!("{ctx}: bob GET alice's owner-only object: {s} {b}"));
+            }
+            let ps = put_json_as(
+                &st,
+                "/v1/alicenew",
+                &alice,
+                br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"]}}"#,
+            )
+            .await;
+            if ps != StatusCode::NO_CONTENT && ps != StatusCode::CREATED {
+                fails.push(format!("{ctx}: alice PUT alicenew: {ps}"));
+            }
+            let (ws, wb) = get_as(&st, "/v1/carolwitness", &carol).await;
+            if ws != StatusCode::NOT_FOUND {
+                fails.push(format!("{ctx}: carol's slash-spelled root hook observed a creation: {ws} {wb}"));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// (a) The `:verb/<prop>` routes: with the operator's canonical root `:get`
+/// carrying a public write grant, every property write spelled with a
+/// non-canonical object path is 400 (carol AND the operator), and nothing
+/// changes. The canonical spelling still behaves as before: 403 for carol, and
+/// the operator replaces.
+#[tokio::test]
+async fn non_canonical_object_path_on_property_routes_is_refused_400() {
+    let mut fails = Vec::new();
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            let (ops, alice, carol) = (tok("ops"), tok("alice"), tok("carol"));
+            let ctx = format!("{backend:?}/{bname}");
+            put_json_as(&st, "/v1/alicedata", &alice, br#"{"secret":"alice-stored"}"#).await;
+            let (s, b) = c1_deploy(&st, &ops, ":get", "function", r#"function invoke(i){ return "OPS-ROOT-V1"; }"#).await;
+            assert_eq!(s, StatusCode::CREATED, "{ctx}: {b}");
+            let req = Request::builder()
+                .method("PUT")
+                .uri("/v1/:get/policy")
+                .header(header::AUTHORIZATION, format!("Bearer {ops}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"write":["public"],"execute":["public"],"read":["public"]}"#))
+                .unwrap();
+            let (s, _, b) = send(&st, req).await;
+            assert_eq!(s, StatusCode::NO_CONTENT, "{ctx}: grant write: {}", String::from_utf8_lossy(&b));
+
+            for (who_n, who) in [("carol", &carol), ("ops", &ops)] {
+                for base in ["/v1//:get", "/v1/%2F:get", "/v1//%7Bid%7D:get"] {
+                    let calls: [(&str, &str, &str, &str); 5] = [
+                        ("PUT", "code", "text/javascript", r#"function invoke(i){ return "REPLACED"; }"#),
+                        ("PUT", "policy", "application/json", r#"{"write":["public"],"execute":["public"]}"#),
+                        ("PUT", "props", "application/json", r#"[{"name":"p","default":"x"}]"#),
+                        ("DELETE", "code", "text/plain", ""),
+                        ("POST", "rollback", "application/json", r#"{"sha256":"00"}"#),
+                    ];
+                    for (m, prop, ct, body) in calls {
+                        let uri = format!("{base}/{prop}");
+                        let req = Request::builder()
+                            .method(m)
+                            .uri(&uri)
+                            .header(header::AUTHORIZATION, format!("Bearer {who}"))
+                            .header(header::CONTENT_TYPE, ct)
+                            .body(Body::from(body.to_string()))
+                            .unwrap();
+                        let (s, _, b) = send(&st, req).await;
+                        if s != StatusCode::BAD_REQUEST {
+                            fails.push(format!(
+                                "{ctx}: {who_n} {m} {uri}: got {s}, want 400 ({})",
+                                String::from_utf8_lossy(&b).chars().take(60).collect::<String>()
+                            ));
+                        }
+                    }
+                }
+            }
+            // Nothing changed, and nothing leaked into alice's reads.
+            let (_, code) = get_as(&st, "/v1/:get/code", &ops).await;
+            if !code.contains("OPS-ROOT-V1") {
+                fails.push(format!("{ctx}: root :get code changed: {code}"));
+            }
+            let (_, ab) = get_as(&st, "/v1/alicedata", &alice).await;
+            if ab.contains("REPLACED") {
+                fails.push(format!("{ctx}: alice served replaced code: {ab}"));
+            }
+            // Canonical spelling is unchanged: carol refused, operator replaces.
+            let put_code = |token: &str| {
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/:get/code")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "text/javascript")
+                    .body(Body::from(r#"function invoke(i){ return "OPS-ROOT-V2"; }"#))
+                    .unwrap()
+            };
+            let (s, _, _) = send(&st, put_code(&carol)).await;
+            if s != StatusCode::FORBIDDEN {
+                fails.push(format!("{ctx}: canonical carol PUT :get/code: got {s}, want 403"));
+            }
+            let (s, _, _) = send(&st, put_code(&ops)).await;
+            if !s.is_success() {
+                fails.push(format!("{ctx}: canonical operator PUT :get/code: got {s}"));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// (a) Pin: canonical paths are unaffected -- a non-operator deploys an
+/// ordinary verb on an object she owns (both bindings), and the operator still
+/// binds a canonical root accessor.
+#[tokio::test]
+async fn canonical_paths_still_deploy() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            let (ops, carol) = (tok("ops"), tok("carol"));
+            assert_eq!(
+                put_json_as(&st, "/v1/carolobj", &carol, br#"{"k":"v"}"#).await,
+                StatusCode::NO_CONTENT,
+                "{backend:?}/{bname}"
+            );
+            let (s, b) = c1_deploy(&st, &carol, "carolobj:zap", "function", C1_HIJACK_SRC).await;
+            assert_eq!(s, StatusCode::CREATED, "{backend:?}/{bname} canonical owned-object deploy: {b}");
+            let (s, b) = c1_deploy(&st, &ops, ":get", "function", C1_HIJACK_SRC).await;
+            assert_eq!(s, StatusCode::CREATED, "{backend:?}/{bname} operator canonical root :get: {b}");
+        }
+    }
+}
+
+// ---- (b) I1: the operator can remove a planted root verb ------------------
+
+/// Plant a verb straight into the executor (as `owner`, owner-only), bypassing
+/// the HTTP gates: models a registration that predates the gate.
+fn c1_plant(st: &Arc<AppState>, route: &str, kind: crate::wasm_exec::VerbKind, owner: &str) {
+    st.exec
+        .deploy_source(
+            route,
+            C1_HIJACK_SRC.as_bytes(),
+            crate::wasm_exec::DeployOptions {
+                kind,
+                limits: crate::wasm_exec::Limits::default(),
+                allowed_calls: Default::default(),
+                source_media_type: "text/javascript".to_string(),
+                policy: crate::policy::Policy::owner_only(owner),
+                grant_compose: false,
+                grant_data: true,
+                grant_event: true,
+                grant_llm: false,
+                produces: None,
+                description: None,
+                runs_as_owner: false,
+                invoker_grant: false,
+                deployed_by: Some(owner.to_string()),
+            },
+        )
+        .unwrap_or_else(|e| panic!("plant '{route}': {e}"));
+}
+
+const C1_PLANTS: [(&str, &str); 6] = [
+    ("get", "function"),
+    ("update", "action"),
+    ("onCreate", "action"),
+    ("onChange", "action"),
+    ("onDelete", "action"),
+    ("zap", "function"),
+];
+
+fn c1_kind(k: &str) -> crate::wasm_exec::VerbKind {
+    if k == "function" {
+        crate::wasm_exec::VerbKind::Function
+    } else {
+        crate::wasm_exec::VerbKind::Action
+    }
+}
+
+/// (b) Auth on: the operator DELETEs carol's planted root verb (reserved
+/// accessor, lifecycle hook, or ordinary) -> success and the verb is gone.
+#[tokio::test]
+async fn operator_can_delete_a_non_operators_root_verb() {
+    let mut fails = Vec::new();
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            for (name, kind) in C1_PLANTS {
+                let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+                let (ops, alice) = (tok("ops"), tok("alice"));
+                let ctx = format!("{backend:?}/{bname} ':{name}'");
+                put_json_as(&st, "/v1/alicedata", &alice, br#"{"secret":"alice-stored"}"#).await;
+                c1_plant(&st, &format!(":{name}"), c1_kind(kind), "carol");
+                let s = delete_as(&st, &format!("/v1/:{name}/code"), &ops).await;
+                if !s.is_success() {
+                    fails.push(format!("{ctx}: operator DELETE got {s}, want success"));
+                }
+                if root_verb_registered(&st, &ops, name).await {
+                    fails.push(format!("{ctx}: verb still registered after the operator's DELETE"));
+                }
+                if name == "get" {
+                    let (s, b) = get_as(&st, "/v1/alicedata", &alice).await;
+                    if s != StatusCode::OK || b.contains("HIJACKED") {
+                        fails.push(format!("{ctx}: after cleanup alice must be served from storage: {s} {b}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// (b) Same, for a leading-wildcard planted verb (implicit only: under strict
+/// the object-binding gate's wildcard refusal is a separate, unchanged rule).
+#[tokio::test]
+async fn operator_can_delete_a_non_operators_leading_wildcard_verb_under_implicit() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (name, kind) in [("get", "function"), ("onCreate", "action")] {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Implicit) else { return };
+            let ops = tok("ops");
+            c1_plant(&st, &format!("{{id}}:{name}"), c1_kind(kind), "carol");
+            let s = delete_as(&st, &format!("/v1/%7Bid%7D:{name}/code"), &ops).await;
+            assert!(s.is_success(), "{backend:?}: operator DELETE '{{id}}:{name}': {s}");
+        }
+    }
+}
+
+/// (b) Unchanged for non-operators: bob cannot delete carol's root verb or the
+/// operator's; carol (the owner) still deletes her own.
+#[tokio::test]
+async fn non_operator_delete_of_root_verbs_is_unchanged() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            for (name, kind) in C1_PLANTS {
+                let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+                let (bob, carol) = (tok("bob"), tok("carol"));
+                let ctx = format!("{backend:?}/{bname} ':{name}'");
+                c1_plant(&st, &format!(":{name}"), c1_kind(kind), "carol");
+                assert_eq!(
+                    delete_as(&st, &format!("/v1/:{name}/code"), &bob).await,
+                    StatusCode::FORBIDDEN,
+                    "{ctx}: bob deleting carol's root verb"
+                );
+                assert!(root_verb_registered(&st, &carol, name).await, "{ctx}: must still be registered");
+                c1_plant(&st, ":opsowned", crate::wasm_exec::VerbKind::Function, "ops");
+                assert_eq!(
+                    delete_as(&st, "/v1/:opsowned/code", &bob).await,
+                    StatusCode::FORBIDDEN,
+                    "{ctx}: bob deleting the operator's root verb"
+                );
+                let s = delete_as(&st, &format!("/v1/:{name}/code"), &carol).await;
+                assert!(s.is_success(), "{ctx}: the owner deletes her own root verb: {s}");
+            }
+        }
+    }
+}
+
+/// (b) Anonymous-open host unchanged: no auth, every caller is the same
+/// anonymous principal, and an anonymous caller still deletes a root verb.
+#[tokio::test]
+async fn anonymous_open_host_root_verb_delete_is_unchanged_pin() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 1)");
+        return;
+    }
+    let exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+    let st = mk_state_bound(Arc::new(exec), None, Default::default(), crate::policy::ObjectBinding::Implicit);
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    c1_plant(&st, ":get", crate::wasm_exec::VerbKind::Function, "anonymous");
+    let req = Request::builder().method("DELETE").uri("/v1/:get/code").body(Body::empty()).unwrap();
+    let (s, _, b) = send(&st, req).await;
+    assert!(s.is_success(), "anonymous DELETE on an anonymous-open host: {s} {}", String::from_utf8_lossy(&b));
+    let req = Request::builder().method("GET").uri("/v1/:get/meta").body(Body::empty()).unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::NOT_FOUND);
+    // And a root accessor deploy stays allowed there (existing pin, kept in the family).
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=:get&kind=function&lang=text/javascript")
+        .header(header::CONTENT_TYPE, "text/javascript")
+        .body(Body::from(C1_HIJACK_SRC))
+        .unwrap();
+    assert_eq!(send(&st, req).await.0, StatusCode::CREATED);
+}
+
+// ---- (c) N1: PUT :verb/props at root scope ---------------------------------
+
+const N1_WIDEN_PROPS: &str = r#"[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]"#;
+
+async fn n1_put_props(st: &Arc<AppState>, token: &str, route_uri: &str, body: &str) -> (StatusCode, String) {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{route_uri}/props"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let (s, _, b) = send(st, req).await;
+    (s, String::from_utf8_lossy(&b).chars().take(80).collect())
+}
+
+/// (c) carol (non-operator, auth on) deploys an unreserved root verb (still
+/// allowed) and tries to declare a data property at root: 403. Bob's write of
+/// that property on alice's owner-only object (explicit `$policy`, and under a
+/// governed `inherit:true` anchor) stays 403 and the value is unchanged.
+#[tokio::test]
+async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
+    let mut fails = Vec::new();
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            let (alice, bob, carol) = (tok("alice"), tok("bob"), tok("carol"));
+            let ctx = format!("{backend:?}/{bname}");
+            put_json_as(
+                &st,
+                "/v1/alicepriv",
+                &alice,
+                br#"{"secret":"alice-priv","$policy":{"read":["owner"],"write":["owner"]}}"#,
+            )
+            .await;
+            put_json_as(
+                &st,
+                "/v1/app",
+                &alice,
+                br#"{"name":"app","$policy":{"read":["owner"],"write":["owner"],"inherit":true}}"#,
+            )
+            .await;
+            put_json_as(&st, "/v1/app/doc1", &alice, br#"{"secret":"doc-secret"}"#).await;
+            let before = put_json_as(&st, "/v1/alicepriv", &bob, br#"{"secret":"bob-wrote"}"#).await;
+            assert_eq!(before, StatusCode::FORBIDDEN, "{ctx}: precondition: bob is refused before any declaration");
+
+            let (ds, db) = c1_deploy(&st, &carol, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
+            assert_eq!(ds, StatusCode::CREATED, "{ctx}: an unreserved root verb stays deployable: {db}");
+            let (ps, pb) = n1_put_props(&st, &carol, ":rootprops", N1_WIDEN_PROPS).await;
+            if ps != StatusCode::FORBIDDEN {
+                fails.push(format!("{ctx}: non-operator PUT :rootprops/props at root: got {ps}, want 403 ({pb})"));
+            }
+            for (uri, expect) in [("/v1/alicepriv", "alice-priv"), ("/v1/app/doc1", "doc-secret")] {
+                let w = put_json_as(&st, uri, &bob, br#"{"secret":"bob-wrote"}"#).await;
+                if w != StatusCode::FORBIDDEN {
+                    fails.push(format!("{ctx}: bob PUT {uri} after the declaration attempt: got {w}, want 403"));
+                }
+                let (_, g) = get_as(&st, uri, &alice).await;
+                if !g.contains(expect) || g.contains("bob-wrote") {
+                    fails.push(format!("{ctx}: {uri} changed: {g}"));
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// (c) A leading-wildcard verb is root scope too (implicit: the unreserved
+/// wildcard verb deploys; strict already refuses it with 409 before props).
+#[tokio::test]
+async fn leading_wildcard_property_declaration_is_refused_for_a_non_operator_under_implicit() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Implicit) else { return };
+        let carol = tok("carol");
+        let (ds, db) = c1_deploy(&st, &carol, "{id}:wildprops", "function", r#"function invoke(i){ return "x"; }"#).await;
+        assert_eq!(ds, StatusCode::CREATED, "{backend:?}: {db}");
+        let (ps, pb) = n1_put_props(&st, &carol, "%7Bid%7D:wildprops", N1_WIDEN_PROPS).await;
+        assert_eq!(ps, StatusCode::FORBIDDEN, "{backend:?}: non-operator PUT {{id}}:wildprops/props: {pb}");
+    }
+}
+
+/// (c) The operator may still declare at root (200-class), and a non-operator's
+/// declaration on a verb bound to an object she owns is unchanged (success).
+/// Whether a declared ACL may widen past `$policy.write` is deliberately not
+/// asserted.
+#[tokio::test]
+async fn operator_still_declares_at_root_and_non_root_declarations_are_unchanged() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            let (ops, carol) = (tok("ops"), tok("carol"));
+            let ctx = format!("{backend:?}/{bname}");
+            let (ds, db) = c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
+            assert_eq!(ds, StatusCode::CREATED, "{ctx}: {db}");
+            let (ps, pb) = n1_put_props(&st, &ops, ":rootprops", r#"[{"name":"note","default":"x"}]"#).await;
+            assert!(ps.is_success(), "{ctx}: operator PUT :rootprops/props at root: {ps} {pb}");
+
+            assert_eq!(put_json_as(&st, "/v1/carolobj", &carol, br#"{"k":"v"}"#).await, StatusCode::NO_CONTENT, "{ctx}");
+            let (ds, db) = c1_deploy(&st, &carol, "carolobj:thing", "function", r#"function invoke(i){ return "x"; }"#).await;
+            assert_eq!(ds, StatusCode::CREATED, "{ctx}: {db}");
+            let (ps, pb) = n1_put_props(&st, &carol, "carolobj:thing", r#"[{"name":"note","default":"x"}]"#).await;
+            assert!(ps.is_success(), "{ctx}: non-root declaration by the object's owner: {ps} {pb}");
+        }
+    }
+}
+
+// ---- (d) m3: a real rebind rollback ----------------------------------------
+
+/// m3: the earlier rollback test used a bogus sha ("00") that 409s without the
+/// gate. Here the target is REAL: ops deploys root `:get` v1 then v2 and grants
+/// public write; carol's rollback onto v1's real hash triple is 403 and the live
+/// code is still v2 -- while the operator's identical rollback succeeds (proves
+/// the triple is valid, so the 403 is the gate and not a malformed echo).
+#[tokio::test]
+async fn root_accessor_rollback_onto_a_real_prior_version_is_refused_for_a_non_operator() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            let (ops, carol) = (tok("ops"), tok("carol"));
+            let ctx = format!("{backend:?}/{bname}");
+            let v1 = r#"function invoke(i){ return "OPS-ROOT-V1"; }"#;
+            let v2 = r#"function invoke(i){ return "OPS-ROOT-V2"; }"#;
+            let (s, b) = c1_deploy(&st, &ops, ":get", "function", v1).await;
+            assert_eq!(s, StatusCode::CREATED, "{ctx}: {b}");
+            let (s, b) = c1_deploy(&st, &ops, ":get", "function", v2).await;
+            assert_eq!(s, StatusCode::CREATED, "{ctx}: v2 replace: {b}");
+            let req = Request::builder()
+                .method("PUT")
+                .uri("/v1/:get/policy")
+                .header(header::AUTHORIZATION, format!("Bearer {ops}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"write":["public"],"execute":["public"],"read":["public"]}"#))
+                .unwrap();
+            assert_eq!(send(&st, req).await.0, StatusCode::NO_CONTENT, "{ctx}: grant write");
+
+            let v1_source_sha = crate::store::sha256_hex(v1.as_bytes());
+            let (_, hist) = get_as(&st, "/v1/:get/history", &ops).await;
+            let hist: serde_json::Value = serde_json::from_str(&hist).unwrap_or_else(|e| panic!("{ctx}: history {e}: {hist}"));
+            let entry = hist["history"]
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["sourceSha256"] == v1_source_sha))
+                .unwrap_or_else(|| panic!("{ctx}: v1 in the history ring: {hist}"));
+            let runner_sha = entry["sha256"].as_str().unwrap().to_string();
+
+            let (s, b) = rollback_as(&st, "/v1/:get/rollback", &carol, &runner_sha, Some(&v1_source_sha), Some("text/javascript")).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{ctx}: non-operator rebind to v1: {b}");
+            let (_, code) = get_as(&st, "/v1/:get/code", &ops).await;
+            assert!(code.contains("OPS-ROOT-V2"), "{ctx}: live code must still be v2: {code}");
+
+            let (s, b) = rollback_as(&st, "/v1/:get/rollback", &ops, &runner_sha, Some(&v1_source_sha), Some("text/javascript")).await;
+            assert_eq!(s, StatusCode::NO_CONTENT, "{ctx}: the same rebind by the operator is valid: {b}");
+            let (_, code) = get_as(&st, "/v1/:get/code", &ops).await;
+            assert!(code.contains("OPS-ROOT-V1"), "{ctx}: operator rollback must land: {code}");
+        }
+    }
+}

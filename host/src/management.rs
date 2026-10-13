@@ -2090,3 +2090,55 @@ mod store_error_tests {
         assert!(msg.contains("thing:poke"), "the log line must name the route: {msg}");
     }
 }
+
+/// restact#279 fix round 1 (review m1): pin the root-scope predicate DIRECTLY.
+/// The sub-token clause of the operator test is unreachable over HTTP today
+/// (sub-tokens are refused earlier in `authenticate`/the management handlers), so
+/// a mutation dropping it (`principal.sub_scope.is_none()` -> `true`) leaves every
+/// HTTP test green. A path-scoped sub-token whose subject matches the operator
+/// matcher must still be refused: it is a confined, read-only credential, never
+/// the operator. If `root_scope_decision`'s signature is reshaped, keep this
+/// contract: (auth on, operator matcher matches the subject, sub_scope present)
+/// => refused at root scope.
+#[cfg(test)]
+mod root_scope_predicate_tests {
+    use super::*;
+    use crate::auth::SubScope;
+
+    fn operator() -> Vec<Subject> {
+        crate::policy::parse_subjects(&["sub:ops".to_string()])
+    }
+
+    fn principal(sub: &str, scope: Option<SubScope>) -> Principal {
+        Principal { subject: Some(sub.to_string()), sub_scope: scope, ..Principal::default() }
+    }
+
+    fn is_refused(d: Option<GateDecision>) -> bool {
+        matches!(d, Some(GateDecision::Reject { status, .. }) if status == StatusCode::FORBIDDEN)
+    }
+
+    #[test]
+    fn a_sub_token_whose_subject_matches_the_operator_is_still_refused_at_root_scope() {
+        let op = operator();
+        let sub = principal("ops", Some(SubScope { prefix: "ws/1".into(), read_only: true }));
+        for route in [":get", ":onCreate", "{id}:get", "{id}/x:onCreate"] {
+            assert!(
+                is_refused(root_scope_decision(true, Some(&op), &sub, route)),
+                "sub-token carrying the operator's subject must be refused at '{route}'"
+            );
+        }
+    }
+
+    #[test]
+    fn positive_control_the_same_subject_without_a_sub_scope_is_the_operator() {
+        let op = operator();
+        let plain = principal("ops", None);
+        for route in [":get", ":onCreate", "{id}:get", "{id}/x:onCreate"] {
+            assert!(
+                root_scope_decision(true, Some(&op), &plain, route).is_none(),
+                "the operator proper must pass at '{route}'"
+            );
+        }
+        assert!(is_refused(root_scope_decision(true, Some(&op), &principal("carol", None), ":get")));
+    }
+}
