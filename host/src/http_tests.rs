@@ -18839,3 +18839,135 @@ async fn canonicalisation_does_not_over_collapse_and_is_idempotent() {
     }
     assert!(fails.is_empty(), "no over-collapse:\n{}", fails.join("\n"));
 }
+
+// restact#279 fix round 5 (fix4 re-review m1, m2; RULING 128).
+
+const R5_ACL: &[u8] = br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["sub:alice"]}}]"#;
+
+/// The production server boot: `with_backends(.., StoreRole::Server)` (lib.rs `serve`).
+/// `rv3_state` builds the Worker-role `WasmtimeExecutor::new`, so it cannot pin this.
+fn r5_server_exec(store: Arc<dyn crate::store::Store>) -> anyhow::Result<WasmtimeExecutor> {
+    let coordinator: Arc<dyn crate::coordinator::Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+    let quotas = Arc::new(crate::quota::Quotas::from_env());
+    WasmtimeExecutor::with_backends(store, coordinator, quotas, crate::wasm_exec::StoreRole::Server)
+}
+
+fn r5_server_state(store: Arc<dyn crate::store::Store>) -> Arc<AppState> {
+    let exec = r5_server_exec(store).expect("server exec");
+    let st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), crate::policy::ObjectBinding::Implicit);
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    with_reset_policy(st, &["sub:ops"])
+}
+
+/// Seed a verb `vault/{id}:go` with a property ACL and a guarded `sec` property, then move
+/// its stored row to the legacy raw spelling `vault/{x}:go` (what a pre-#279 host left).
+async fn r5_seed_legacy(store: &Arc<dyn crate::store::Store>) {
+    let alice = tok("alice");
+    let st = rv3_state(store.clone(), crate::policy::ObjectBinding::Implicit);
+    let (d, _) = c1_deploy(&st, &alice, "vault/{id}:go", "function", r#"function invoke(i){ return "V1"; }"#).await;
+    assert!(d.is_success(), "seed deploy: {d}");
+    assert_eq!(put_json_as(&st, "/v1/vault/%7Bid%7D:go/props", &alice, R5_ACL).await, StatusCode::NO_CONTENT);
+    let w = put_json_as(&st, "/v1/vault/1", &alice, br#"{"pub":"p","sec":"SECRET1"}"#).await;
+    assert!(w.is_success(), "seed write: {w}");
+    let mut rec = store.deployments().unwrap().into_iter().find(|r| r.route == "vault/{id}:go").expect("seeded row");
+    assert!(!rec.data_properties.is_empty(), "seed row carries the props");
+    store.delete_deployment("vault/{id}:go").unwrap();
+    rec.route = "vault/{x}:go".to_string();
+    store.put_deployment(&rec).unwrap();
+    assert!(store.deployments().unwrap().iter().any(|r| r.route == "vault/{x}:go"), "raw legacy key present");
+}
+
+/// m1: the SERVER-role boot re-keys a legacy `{x}` row to its canonical key, so the
+/// deployer's props survive and a policy PUT does not expose a guarded property. A
+/// Worker-role boot (every other test host) never writes, so only this test pins it.
+#[tokio::test]
+async fn server_boot_rekeys_legacy_row_and_policy_put_keeps_property_acl() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 5)");
+        return;
+    }
+    for fs in [true, false] {
+        let tag = if fs { "fs" } else { "mem" };
+        let (store, _g) = rv3_store(fs);
+        r5_seed_legacy(&store).await;
+        let (alice, bob) = (tok("alice"), tok("bob"));
+        let st = r5_server_state(store.clone());
+        let rows = r279_routes(&store);
+        assert!(rows.iter().any(|r| r == "vault/{id}:go"), "{tag}: boot re-keyed to the canonical key: {rows:?}");
+        assert!(!rows.iter().any(|r| r == "vault/{x}:go"), "{tag}: the raw legacy key is gone: {rows:?}");
+        let canon = store.deployments().unwrap().into_iter().find(|r| r.route == "vault/{id}:go").unwrap();
+        assert!(!canon.data_properties.is_empty(), "{tag}: re-key kept the property declarations");
+        let (_, b0) = get_as(&st, "/v1/vault/1", &bob).await;
+        assert!(!b0.contains("SECRET1"), "{tag}: bob cannot read sec after boot: {b0}");
+        let p = put_json_as(&st, "/v1/vault/%7Bx%7D:go/props", &alice, R5_ACL).await;
+        assert_eq!(p, StatusCode::NO_CONTENT, "{tag}: props writable through the legacy spelling");
+        let pol = put_json_as(&st, "/v1/vault/%7Bx%7D:go/policy", &alice, br#"{"execute":["public"]}"#).await;
+        assert_eq!(pol, StatusCode::NO_CONTENT, "{tag}: policy PUT through the legacy spelling");
+        let (_, b1) = get_as(&st, "/v1/vault/1", &bob).await;
+        assert!(!b1.contains("SECRET1"), "{tag}: a policy PUT must not expose sec to bob: {b1}");
+        let (_, ia) = get_as(&st, "/v1/vault/1:go", &alice).await;
+        assert!(ia.contains("V1"), "{tag}: the verb still serves: {ia}");
+    }
+}
+
+/// A store whose `put_deployment` always fails (a transient write fault at boot).
+struct R5FailPut {
+    inner: Arc<dyn crate::store::Store>,
+}
+
+impl crate::store::Store for R5FailPut {
+    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
+    fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> {
+        let _ = r;
+        Err(std::io::Error::other("injected put failure"))
+    }
+    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
+        self.inner.deployments()
+    }
+    fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
+    fn label(&self) -> &'static str { self.inner.label() }
+    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
+    fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
+    fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
+    fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
+    fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
+    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
+    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
+    fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
+    fn put_grant(&self, r: &crate::store::GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
+    fn create_grant_record(&self, r: &crate::store::GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
+        self.inner.create_grant_record(r, now, prune, cap)
+    }
+    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<crate::store::GrantRecord>> {
+        self.inner.record_exchange(id, now, r)
+    }
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<crate::store::GrantRecord>> { self.inner.consume_client_code(h) }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &crate::store::GrantPatch) -> std::io::Result<Option<crate::store::GrantRecord>> {
+        self.inner.patch_grant_fields(id, subject, now, p)
+    }
+    fn grants(&self) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants() }
+    fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.inner.delete_grant(id) }
+    fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+}
+
+/// m2: a boot re-key whose store write fails must REFUSE TO BOOT. Booting on with the
+/// legacy row kept under its raw key re-opens the canonical-key hole (a policy PUT then
+/// exposes a guarded property) and the next boot drops the props for good.
+#[tokio::test]
+async fn server_boot_refuses_when_rekey_put_fails() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 5)");
+        return;
+    }
+    let inner: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    r5_seed_legacy(&inner).await;
+    let before = r279_routes(&inner);
+    let failing: Arc<dyn crate::store::Store> = Arc::new(R5FailPut { inner: inner.clone() });
+    match r5_server_exec(failing) {
+        Err(_) => {}
+        Ok(_) => panic!("a failed boot re-key put must refuse to boot, but the server executor was built (store rows {before:?})"),
+    }
+}
