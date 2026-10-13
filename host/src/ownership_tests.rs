@@ -487,3 +487,211 @@ async fn own_p2_core_owned_runs_as_verb_cannot_change_hands() {
         assert!(b.contains("bob") && !b.contains("alice"), "[{}] bw runs as bob: {b}", be.name);
     }
 }
+
+// ---- F1: a verb-created object has an owner; an ownerless one is never claimed -----
+//
+// restact#254 F1 (Task B review): a verb's bound `obj.set` creates an object with no
+// `$owner`, and the next writer's merge then recorded THEM as owner. ADR-0111 D1 says no
+// write changes ownership and an unowned object is owned by the anonymous identity, so
+// (1) a verb-created object records an owner exactly as a foreign `set-at` does for the
+// same frame, and (2) no write ever records an owner on an EXISTING ownerless object.
+//
+// Each test runs the verb-plane legs in both consistency modes (`atomic-invocation` off
+// and on): the two commit paths are separate code (`persist_object_data` and
+// `persist_atomic`). Legacy ownerless data is seeded straight into the store, since after
+// the fix no request can produce it.
+
+/// As `js_state_on`, with the executor's atomic-invocation mode chosen.
+fn js_state_atomic(store: Arc<dyn Store>, atomic: bool) -> Arc<AppState> {
+    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
+    exec.set_atomic_invocation(atomic);
+    let st = crate::http_tests::mk_state(Arc::new(exec), Some(crate::grants_tests::SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    let st = Arc::new(st);
+    crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
+    st
+}
+
+const TOUCH_JS: &str = r#"function invoke(i){ obj.set("k", "v"); return "ok"; }"#;
+
+/// The stored `$owner` of `path`, read from the store (not the API), or None.
+fn stored_owner(st: &Arc<AppState>, path: &str) -> Option<String> {
+    st.store.get_attrs(path).expect("get_attrs").get("$owner").cloned()
+}
+
+/// Seed `path` as legacy data: attributes but no `$owner`.
+fn seed_ownerless(st: &Arc<AppState>, path: &str) {
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("k".to_string(), "legacy".to_string());
+    st.store.put_attrs(path, &m).expect("seed ownerless");
+    assert_eq!(stored_owner(st, path), None, "fixture must be ownerless");
+}
+
+async fn invoke_as(st: &Arc<AppState>, route: &str, tok: &str) -> (StatusCode, String) {
+    raw(st, "POST", &format!("/v1/{route}"), tok, "").await
+}
+
+/// 17. An object CREATED by a verb's bound `obj.set` records the caller as owner, the
+/// same principal a foreign `set-at` records for the same frame. Red on `main`: the bound
+/// create stores no `$owner`.
+#[tokio::test]
+async fn f1_bound_set_create_records_the_caller_as_owner() {
+    if !have_runner() {
+        return;
+    }
+    for be in backends() {
+        for atomic in [false, true] {
+            let tag = format!("{} atomic={atomic}", be.name);
+            let st = js_state_atomic(be.store.clone(), atomic);
+            let (alice, bob) = (token("alice"), token("bob"));
+            deploy_js(&st, "verb=nn/1:touch&kind=action&exec=public", &alice, TOUCH_JS).await;
+            deploy_js(
+                &st,
+                "verb=sa/1:touch&kind=action&exec=public",
+                &alice,
+                r#"function invoke(i){ obj.setAt("nn/2", "k", "v"); return "ok"; }"#,
+            )
+            .await;
+            assert_eq!(invoke_as(&st, "nn/1:touch", &bob).await.0, StatusCode::OK, "[{tag}] bound");
+            assert_eq!(invoke_as(&st, "sa/1:touch", &bob).await.0, StatusCode::OK, "[{tag}] set-at");
+            // Vacuity guard: both objects exist.
+            assert!(!st.store.get_attrs("nn/1").unwrap().is_empty(), "[{tag}] bound create stored nothing");
+            assert!(!st.store.get_attrs("nn/2").unwrap().is_empty(), "[{tag}] set-at create stored nothing");
+            assert_eq!(stored_owner(&st, "nn/2").as_deref(), Some("bob"), "[{tag}] set-at parity baseline");
+            assert_eq!(stored_owner(&st, "nn/1").as_deref(), Some("bob"), "[{tag}] bound create must record the caller");
+        }
+    }
+}
+
+/// 18. Under `runs_as=owner` the frame's principal is the deployer, so both a bound create
+/// and a foreign `set-at` record the DEPLOYER, never the invoker. Red on `main`: the bound
+/// create records nobody.
+#[tokio::test]
+async fn f1_bound_set_create_under_runs_as_owner_records_the_deployer() {
+    if !have_runner() {
+        return;
+    }
+    for be in backends() {
+        for atomic in [false, true] {
+            let tag = format!("{} atomic={atomic}", be.name);
+            let st = js_state_atomic(be.store.clone(), atomic);
+            let (alice, bob) = (token("alice"), token("bob"));
+            deploy_js(&st, "verb=nn/1:touch&kind=action&runs_as=owner&exec=public", &alice, TOUCH_JS).await;
+            deploy_js(
+                &st,
+                "verb=sa/1:touch&kind=action&runs_as=owner&exec=public",
+                &alice,
+                r#"function invoke(i){ obj.setAt("nn/2", "k", "v"); return "ok"; }"#,
+            )
+            .await;
+            assert_eq!(invoke_as(&st, "nn/1:touch", &bob).await.0, StatusCode::OK, "[{tag}] bound");
+            assert_eq!(invoke_as(&st, "sa/1:touch", &bob).await.0, StatusCode::OK, "[{tag}] set-at");
+            assert!(!st.store.get_attrs("nn/1").unwrap().is_empty(), "[{tag}] bound create stored nothing");
+            assert_eq!(stored_owner(&st, "nn/2").as_deref(), Some("alice"), "[{tag}] set-at parity baseline");
+            assert_eq!(stored_owner(&st, "nn/1").as_deref(), Some("alice"), "[{tag}] bound create must record the deployer");
+        }
+    }
+}
+
+/// 19. A plain `PUT` to an EXISTING ownerless object never records the writer as owner
+/// (the review's `rv_ownerless_object_claimed_by_plain_write`), and a later invoke of the
+/// object's own verb by another principal still works. Red on `main`: Carol becomes owner.
+#[tokio::test]
+async fn f1_plain_put_on_existing_ownerless_object_never_records_an_owner() {
+    if !have_runner() {
+        return;
+    }
+    for be in backends() {
+        for atomic in [false, true] {
+            let tag = format!("{} atomic={atomic}", be.name);
+            let st = js_state_atomic(be.store.clone(), atomic);
+            let (alice, bob, carol) = (token("alice"), token("bob"), token("carol"));
+            deploy_js(&st, "verb=nn/3:touch&kind=action&exec=public", &alice, TOUCH_JS).await;
+            seed_ownerless(&st, "nn/3");
+            // The give-away is still refused (unchanged behavior).
+            let r = call(&st, "PUT", "/v1/nn/3", Some(&carol), Some(json!({"$owner": "carol"}))).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "[{tag}] {}", r.text);
+            // The plain write may or may not be admitted, but it must not be a server error
+            // and must not record an owner.
+            let r = call(&st, "PUT", "/v1/nn/3", Some(&carol), Some(json!({"k": "mine"}))).await;
+            assert!(!r.status.is_server_error(), "[{tag}] plain PUT: {} {}", r.status, r.text);
+            assert_eq!(stored_owner(&st, "nn/3"), None, "[{tag}] carol's plain PUT must not claim the object");
+            let (s, b) = invoke_as(&st, "nn/3:touch", &bob).await;
+            assert_eq!(s, StatusCode::OK, "[{tag}] bob must still invoke alice's verb: {b}");
+            assert_eq!(object_k(&st, "/v1/nn/3", &bob).await, "v", "[{tag}] the verb's write must land");
+            assert_eq!(stored_owner(&st, "nn/3"), None, "[{tag}] the verb's write must not claim it either");
+        }
+    }
+}
+
+/// 20. A verb's foreign `set-at` onto an EXISTING ownerless object never records the verb's
+/// principal (the review's `rv_ownerless_object_claimed_by_verb_set_at`); neither does a
+/// bound `obj.set` onto one. Red on `main`: the foreign write stamps Carol.
+#[tokio::test]
+async fn f1_verb_writes_on_existing_ownerless_object_never_record_an_owner() {
+    if !have_runner() {
+        return;
+    }
+    for be in backends() {
+        for atomic in [false, true] {
+            let tag = format!("{} atomic={atomic}", be.name);
+            let st = js_state_atomic(be.store.clone(), atomic);
+            let (alice, bob, carol) = (token("alice"), token("bob"), token("carol"));
+            deploy_js(&st, "verb=nn/4:touch&kind=action&exec=public", &alice, TOUCH_JS).await;
+            deploy_js(
+                &st,
+                "verb=cm/1:claim&kind=action&exec=public",
+                &carol,
+                r#"function invoke(i){ obj.setAt("nn/4", "k", "mine"); return "ok"; }"#,
+            )
+            .await;
+            seed_ownerless(&st, "nn/4");
+            let (s, b) = invoke_as(&st, "cm/1:claim", &carol).await;
+            assert_eq!(s, StatusCode::OK, "[{tag}] carol's verb: {b}");
+            // Vacuity guard: the foreign write actually landed.
+            assert_eq!(st.store.get_attrs("nn/4").unwrap().get("k").map(String::as_str), Some("mine"), "[{tag}]");
+            assert_eq!(stored_owner(&st, "nn/4"), None, "[{tag}] carol's set-at must not claim the object");
+            let (s, b) = invoke_as(&st, "nn/4:touch", &bob).await;
+            assert_eq!(s, StatusCode::OK, "[{tag}] bob must still invoke alice's verb: {b}");
+            assert_eq!(st.store.get_attrs("nn/4").unwrap().get("k").map(String::as_str), Some("v"), "[{tag}]");
+            assert_eq!(stored_owner(&st, "nn/4"), None, "[{tag}] a bound write must not claim it either");
+        }
+    }
+}
+
+/// 21. The review's sequence end to end on a fresh object: Bob's invoke creates `nn/1` (Bob
+/// owns it); Carol can neither seize it with a plain `PUT` nor with her own verb's `set-at`;
+/// and Bob can still invoke Alice's verb afterwards. Red on `main`: Carol's writes succeed
+/// and the object ends up Carol's.
+#[tokio::test]
+async fn f1_review_seize_sequence_fails_on_a_verb_created_object() {
+    if !have_runner() {
+        return;
+    }
+    for be in backends() {
+        for atomic in [false, true] {
+            let tag = format!("{} atomic={atomic}", be.name);
+            let st = js_state_atomic(be.store.clone(), atomic);
+            let (alice, bob, carol) = (token("alice"), token("bob"), token("carol"));
+            deploy_js(&st, "verb=nn/1:touch&kind=action&exec=public", &alice, TOUCH_JS).await;
+            deploy_js(
+                &st,
+                "verb=cm/1:claim&kind=action&exec=public",
+                &carol,
+                r#"function invoke(i){ obj.setAt("nn/1", "k", "mine"); return "ok"; }"#,
+            )
+            .await;
+            assert_eq!(invoke_as(&st, "nn/1:touch", &bob).await.0, StatusCode::OK, "[{tag}]");
+            assert!(!st.store.get_attrs("nn/1").unwrap().is_empty(), "[{tag}] vacuity: object created");
+            let r = call(&st, "PUT", "/v1/nn/1", Some(&carol), Some(json!({"k": "mine"}))).await;
+            assert!(r.status.is_client_error(), "[{tag}] carol's plain PUT must be refused: {} {}", r.status, r.text);
+            let (s, b) = invoke_as(&st, "cm/1:claim", &carol).await;
+            assert_ne!(s, StatusCode::OK, "[{tag}] carol's set-at must be refused: {b}");
+            assert_eq!(st.store.get_attrs("nn/1").unwrap().get("k").map(String::as_str), Some("v"), "[{tag}]");
+            assert_ne!(stored_owner(&st, "nn/1").as_deref(), Some("carol"), "[{tag}] carol must not own it");
+            let (s, b) = invoke_as(&st, "nn/1:touch", &bob).await;
+            assert_eq!(s, StatusCode::OK, "[{tag}] bob must still invoke alice's verb: {b}");
+        }
+    }
+}
