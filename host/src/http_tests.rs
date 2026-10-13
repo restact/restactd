@@ -19300,3 +19300,126 @@ async fn narrow_http_verb_plane_set_at_atomic_invocation() {
     let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
     hb_narrow_verb_plane(&hb_atomic_auth_state(), &obj, false).await;
 }
+
+// ======================================================================
+// Hardening batch (restact#261): `obj.query` must not leak through ordering.
+// ======================================================================
+
+const HB_QUERY_SRC: &str = r#"function invoke(i){ var o = JSON.parse(i); return JSON.stringify(obj.query(o)); }"#;
+
+/// A JS auth state plus the deployed `ordq:run` query verb (public execute), and
+/// three public-read objects `ordq/1..3` written by `writer`, each carrying a
+/// read-hidden `secret` member (declared `read:[sub:alice]`) and a distinctive policy.
+async fn hb_query_fixture(writer: &str) -> Option<Arc<AppState>> {
+    let st = js_auth_state()?;
+    let alice = tok("alice");
+    let w = tok(writer);
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=ordq:run&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        HB_QUERY_SRC,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=ordq/{id}:decl&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "x"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ordq/{id}:decl/props",
+            &alice,
+            br#"[{"name":"secret","acl":{"read":["sub:alice"],"write":["public"]}}]"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    // The root object must exist and be readable for the verb to bind under strict/implicit.
+    for (id, sec) in [("1", "bbb"), ("2", "aaa"), ("3", "ccc")] {
+        let body = format!(
+            r#"{{"secret":"{sec}","note":"n","$policy":{{"read":["public"],"write":["owner","sub:zedmarker"],"delete":["owner"]}}}}"#
+        );
+        let s = put_json_as(&st, &format!("/v1/ordq/{id}"), &w, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "seed ordq/{id}");
+    }
+    Some(st)
+}
+
+/// #261: `orderBy:"$policy"` handed a non-manager the raw policy of every row in
+/// `orderValue`. A reserved `$`-key must be refused (or order without returning the
+/// value); in no case may the raw policy reach bob. RED today.
+#[tokio::test]
+async fn query_order_by_policy_does_not_leak_raw_policy() {
+    let Some(st) = hb_query_fixture("alice").await else { return };
+    let bob = tok("bob");
+    let (s, body) = post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"$policy"}"#).await;
+    assert!(
+        !body.contains("zedmarker"),
+        "orderBy:$policy leaked the raw policy to a non-manager ({s}): {body}"
+    );
+}
+
+/// #261: `orderBy:"$provenance"` leaks who wrote each row and when. RED today.
+#[tokio::test]
+async fn query_order_by_provenance_does_not_leak_provenance() {
+    let Some(st) = hb_query_fixture("zedwriter").await else { return };
+    let bob = tok("bob");
+    let (s, body) =
+        post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"$provenance"}"#).await;
+    assert!(
+        !body.contains("zedwriter"),
+        "orderBy:$provenance leaked the writer to a non-manager ({s}): {body}"
+    );
+}
+
+/// #261: ordering by `$owner` (a reserved key) returns every row's owner. RED today.
+#[tokio::test]
+async fn query_order_by_owner_does_not_leak_owner() {
+    let Some(st) = hb_query_fixture("zedwriter").await else { return };
+    let bob = tok("bob");
+    let (s, body) = post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"$owner"}"#).await;
+    assert!(
+        !body.contains("zedwriter"),
+        "orderBy:$owner leaked the owner to a non-manager ({s}): {body}"
+    );
+}
+
+/// #261: a member hidden by a property read ACL orders as ABSENT and never appears
+/// in `orderValue`. bob cannot read `secret` (declared `read:[sub:alice]`); raw order
+/// would be 2 (aaa), 1 (bbb), 3 (ccc) with the values exposed. Expected: no value in
+/// the body and the rows in path order (all absent -> tied). RED today. The control
+/// asserts alice, who CAN read it, still gets the real ordering.
+#[tokio::test]
+async fn query_order_by_read_hidden_member_orders_as_absent() {
+    let Some(st) = hb_query_fixture("alice").await else { return };
+    let bob = tok("bob");
+    let (s, body) = post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"secret"}"#).await;
+    assert_eq!(s, StatusCode::OK, "ordering by a hidden member is not an error: {body}");
+    for v in ["aaa", "bbb", "ccc"] {
+        assert!(!body.contains(v), "hidden value {v} leaked via orderValue: {body}");
+    }
+    let p1 = body.find("ordq/1").expect("row 1");
+    let p2 = body.find("ordq/2").expect("row 2");
+    let p3 = body.find("ordq/3").expect("row 3");
+    assert!(
+        p1 < p2 && p2 < p3,
+        "all rows are tied (member absent for bob), so they come back in path order, not hidden-value order: {body}"
+    );
+    // Control: the reader of the member keeps the real ordering and value.
+    let alice = tok("alice");
+    let (s, body) = post_as(&st, "/v1/ordq:run", &alice, br#"{"prefix":"ordq/","orderBy":"secret"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("aaa"), "alice reads secret: {body}");
+    assert!(
+        body.find("ordq/2").unwrap() < body.find("ordq/1").unwrap(),
+        "alice's order follows the member: {body}"
+    );
+}
