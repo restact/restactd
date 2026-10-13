@@ -18186,3 +18186,250 @@ async fn root_accessor_rollback_onto_a_real_prior_version_is_refused_for_a_non_o
         }
     }
 }
+
+// restact#279 fix round 2 (re-review I-A, m-A; RULING 116): the operator's
+// clean-up of a record planted under a NON-canonical spelling must survive a
+// restart. Records are stored under the raw route string; boot reload used to
+// re-insert them through the lossy registry key, so a deleted alias came back.
+
+fn rv3_plant(st: &Arc<AppState>, route: &str, kind: crate::wasm_exec::VerbKind, owner: &str, src: &str) {
+    st.exec
+        .deploy_source(
+            route,
+            src.as_bytes(),
+            crate::wasm_exec::DeployOptions {
+                kind,
+                limits: crate::wasm_exec::Limits::default(),
+                allowed_calls: Default::default(),
+                source_media_type: "text/javascript".to_string(),
+                policy: crate::policy::Policy {
+                    owner: owner.to_string(),
+                    read: vec![crate::policy::Subject::Owner],
+                    execute: vec![crate::policy::Subject::Public],
+                    write: vec![crate::policy::Subject::Owner],
+                },
+                grant_compose: false,
+                grant_data: true,
+                grant_event: true,
+                grant_llm: false,
+                produces: None,
+                description: None,
+                runs_as_owner: false,
+                invoker_grant: false,
+                deployed_by: Some(owner.to_string()),
+            },
+        )
+        .unwrap_or_else(|e| panic!("plant '{route}': {e}"));
+}
+
+/// A host over `store` (a "restart" is a fresh state over the same store).
+fn rv3_state(store: Arc<dyn crate::store::Store>, binding: crate::policy::ObjectBinding) -> Arc<AppState> {
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), binding);
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    with_reset_policy(st, &["sub:ops"])
+}
+
+/// Both backends; `Fs` keeps its tempdir alive in the returned guard.
+fn rv3_store(fs: bool) -> (Arc<dyn crate::store::Store>, Option<tempfile::TempDir>) {
+    if fs {
+        let dir = tempfile::tempdir().unwrap();
+        (Arc::new(crate::store::FsStore::open(dir.path()).unwrap()), Some(dir))
+    } else {
+        (Arc::new(MemStore::new()), None)
+    }
+}
+
+/// 1. Each stored non-canonical plant: restart, operator DELETEs the CANONICAL
+/// route (204), restart again: not hijacked, hook silent, props write refused.
+#[tokio::test]
+async fn operator_cleanup_of_noncanonical_plant_survives_restart() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 2)");
+        return;
+    }
+    let verbs: [(&str, &str); 5] = [
+        ("/:get", "/v1/:get/code"),
+        ("//:get", "/v1/:get/code"),
+        ("/{id}:get", "/v1/%7Bid%7D:get/code"),
+        ("{zz}:get", "/v1/%7Bid%7D:get/code"),
+        ("{id}:get", "/v1/%7Bid%7D:get/code"),
+    ];
+    let mut fails: Vec<String> = Vec::new();
+    for fs in [true, false] {
+        for (binding, bname) in EXT_BINDINGS {
+            if matches!(binding, crate::policy::ObjectBinding::Strict) {
+                continue; // pre-fix strict refused these spellings (409): nothing to plant
+            }
+            let (alice, ops, bob, carol) = (tok("alice"), tok("ops"), tok("bob"), tok("carol"));
+            // --- verbs ---
+            for (raw, canon_uri) in verbs {
+                let ctx = format!("{} {bname} '{raw}'", if fs { "fs" } else { "mem" });
+                let (store, _g) = rv3_store(fs);
+                {
+                    let st = rv3_state(store.clone(), binding);
+                    put_json_as(&st, "/v1/alicedata", &alice, br#"{"secret":"alice-stored","$policy":{"read":["owner"],"write":["owner"]}}"#).await;
+                    rv3_plant(&st, raw, crate::wasm_exec::VerbKind::Function, "carol", C1_HIJACK_SRC);
+                }
+                {
+                    let st = rv3_state(store.clone(), binding); // restart 1
+                    let s = delete_as(&st, canon_uri, &ops).await;
+                    if s != StatusCode::NO_CONTENT {
+                        fails.push(format!("{ctx}: operator DELETE {canon_uri} -> {s}"));
+                    }
+                }
+                let st = rv3_state(store.clone(), binding); // restart 2
+                let (s, b) = get_as(&st, "/v1/alicedata", &alice).await;
+                if b.contains("HIJACKED") || s != StatusCode::OK || !b.contains("alice-stored") {
+                    fails.push(format!("{ctx}: after restart alice GET is hijacked/unserved: {s} {b}"));
+                }
+            }
+            // --- hook ---
+            {
+                let ctx = format!("{} {bname} '/:onCreate'", if fs { "fs" } else { "mem" });
+                let (store, _g) = rv3_store(fs);
+                {
+                    let st = rv3_state(store.clone(), binding);
+                    rv3_plant(&st, "/:onCreate", crate::wasm_exec::VerbKind::Action, "carol", C1_HOOK_SRC);
+                }
+                {
+                    let st = rv3_state(store.clone(), binding);
+                    let s = delete_as(&st, "/v1/:onCreate/code", &ops).await;
+                    if s != StatusCode::NO_CONTENT {
+                        fails.push(format!("{ctx}: operator DELETE -> {s}"));
+                    }
+                }
+                let st = rv3_state(store.clone(), binding);
+                put_json_as(&st, "/v1/alicenew2", &alice, br#"{"k":"v","$policy":{"read":["owner"],"write":["owner"]}}"#).await;
+                let (s, b) = get_as(&st, "/v1/carolwitness", &carol).await;
+                if s == StatusCode::OK {
+                    fails.push(format!("{ctx}: hook fired after restart: {b}"));
+                }
+            }
+            // --- root props (N1) ---
+            {
+                let ctx = format!("{} {bname} '/:rootprops'", if fs { "fs" } else { "mem" });
+                let (store, _g) = rv3_store(fs);
+                {
+                    let st = rv3_state(store.clone(), binding);
+                    put_json_as(&st, "/v1/alicepriv", &alice, br#"{"secret":"alice-priv","$policy":{"read":["owner"],"write":["owner"]}}"#).await;
+                    rv3_plant(&st, "/:rootprops", crate::wasm_exec::VerbKind::Function, "carol", r#"function invoke(i){ return "x"; }"#);
+                    let recs: Vec<crate::store::PropertyDefRecord> =
+                        serde_json::from_str(r#"[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]"#).unwrap();
+                    st.exec.set_properties("/:rootprops", recs).expect("record exists").expect("props set");
+                }
+                {
+                    let st = rv3_state(store.clone(), binding);
+                    let s = delete_as(&st, "/v1/:rootprops/code", &ops).await;
+                    if s != StatusCode::NO_CONTENT {
+                        fails.push(format!("{ctx}: operator DELETE -> {s}"));
+                    }
+                }
+                let st = rv3_state(store.clone(), binding);
+                let b2 = put_json_as(&st, "/v1/alicepriv", &bob, br#"{"secret":"bob-after-restart"}"#).await;
+                let (_, ag) = get_as(&st, "/v1/alicepriv", &alice).await;
+                if b2 != StatusCode::FORBIDDEN || ag.contains("bob-after-restart") {
+                    fails.push(format!("{ctx}: bob's props write after restart: {b2}, alice sees {ag}"));
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "non-canonical plants survive the operator clean-up:\n{}", fails.join("\n"));
+}
+
+/// 2. A legitimate pre-fix aliased verb with no canonical twin keeps answering
+/// at its canonical route after a restart (RULING 116 (2): no silent loss).
+#[tokio::test]
+async fn legit_aliased_verb_still_answers_at_canonical_route_after_restart() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 2)");
+        return;
+    }
+    for fs in [true, false] {
+        let (store, _g) = rv3_store(fs);
+        {
+            let st = rv3_state(store.clone(), crate::policy::ObjectBinding::Implicit);
+            rv3_plant(&st, "a//b:go", crate::wasm_exec::VerbKind::Function, "carol", r#"function invoke(i){ return "LEGIT-ALIASED"; }"#);
+        }
+        for round in 0..2 {
+            let st = rv3_state(store.clone(), crate::policy::ObjectBinding::Implicit);
+            let (s, b) = get_as(&st, "/v1/a/b:go", &tok("alice")).await;
+            assert!(
+                s == StatusCode::OK && b.contains("LEGIT-ALIASED"),
+                "fs={fs} restart {round}: aliased verb lost at its canonical route: {s} {b}"
+            );
+        }
+    }
+}
+
+/// 3. Stored canonical `:get` (operator's) + stored alias `/:get` (carol's):
+/// after a restart the canonical record answers, whatever the insertion order
+/// and whatever the manifest's iteration order.
+#[tokio::test]
+async fn canonical_record_beats_stored_alias_deterministically() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 2)");
+        return;
+    }
+    let canon_src = r#"function invoke(i){ return "CANONICAL-OPS"; }"#;
+    let alias_src = r#"function invoke(i){ return "ALIAS-CAROL"; }"#;
+    // Pairs (canonical key, alias spelling). The alias must sort AFTER the
+    // canonical key in a route-ordered manifest for one pair, and before for
+    // the other, so neither "last wins" nor "first wins" can pass by accident.
+    let pairs: [(&str, &str); 2] = [(":get", "/:get"), ("{id}:get", "{zz}:get")];
+    for (canon_route, alias_route) in pairs {
+        for fs in [true, false] {
+            for alias_first in [true, false] {
+                for attempt in 0..6 {
+                    let ctx = format!("canon='{canon_route}' alias='{alias_route}' fs={fs} alias_first={alias_first} attempt={attempt}");
+                    let (store, _g) = rv3_store(fs);
+                    {
+                        let st = rv3_state(store.clone(), crate::policy::ObjectBinding::Implicit);
+                        let f = crate::wasm_exec::VerbKind::Function;
+                        if alias_first {
+                            rv3_plant(&st, alias_route, f, "carol", alias_src);
+                            rv3_plant(&st, canon_route, f, "ops", canon_src);
+                        } else {
+                            rv3_plant(&st, canon_route, f, "ops", canon_src);
+                            rv3_plant(&st, alias_route, f, "carol", alias_src);
+                        }
+                    }
+                    let st = rv3_state(store.clone(), crate::policy::ObjectBinding::Implicit);
+                    let (s, b) = get_as(&st, "/v1/anything", &tok("alice")).await;
+                    assert!(b.contains("CANONICAL-OPS"), "{ctx}: the canonical record must win after restart: {s} {b}");
+                }
+            }
+        }
+    }
+}
+
+/// 4. m-A: the operator's DELETE bypass is bounded to root scope. A non-root
+/// verb the operator does not own is refused (mutation: drop `is_root_scope`).
+#[tokio::test]
+async fn operator_delete_of_non_root_verb_it_does_not_own_is_403() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 2)");
+        return;
+    }
+    for (binding, bname) in EXT_BINDINGS {
+        for fs in [true, false] {
+            let (store, _g) = rv3_store(fs);
+            let st = rv3_state(store, binding);
+            let (alice, ops) = (tok("alice"), tok("ops"));
+            put_json_as(&st, "/v1/alicedata", &alice, br#"{"secret":"a","$policy":{"read":["owner"],"write":["owner"]}}"#).await;
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/modules?verb=alicedata:peek&kind=function&lang=text/javascript&exec=public")
+                .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+                .header(header::CONTENT_TYPE, "text/javascript")
+                .body(Body::from(r#"function invoke(i){ return "peek"; }"#))
+                .unwrap();
+            let (d, _, _) = send(&st, req).await;
+            assert_eq!(d, StatusCode::CREATED, "{bname} fs={fs}: alice deploys her own verb");
+            let x = delete_as(&st, "/v1/alicedata:peek/code", &ops).await;
+            assert_eq!(x, StatusCode::FORBIDDEN, "{bname} fs={fs}: operator DELETE of a non-root verb it does not own");
+            let (m, _) = get_as(&st, "/v1/alicedata:peek/meta", &alice).await;
+            assert_eq!(m, StatusCode::OK, "{bname} fs={fs}: the verb is still there");
+        }
+    }
+}
