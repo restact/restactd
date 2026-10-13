@@ -241,10 +241,12 @@ impl Fx {
         self.policy(who, route).await["owner"].as_str().unwrap_or("<none>").to_string()
     }
 
+    /// The real recorded `$owner` (absent means `anonymous`), read from the store directly so
+    /// it is independent of who may read the policy over HTTP.
     async fn obj_owner(&self, path: &str) -> String {
-        let r = raw(&self.st, "GET", &format!("/v1/{path}?meta=policy"), Some(&self.carol), None, "").await;
-        assert_eq!(r.status, StatusCode::OK, "{path}?meta=policy: {}", r.text);
-        r.json["owner"].as_str().unwrap_or("<none>").to_string()
+        let attrs = self.st.store.get_attrs(path).expect("store read");
+        assert!(!attrs.is_empty(), "{path} does not exist");
+        attrs.get("$owner").cloned().unwrap_or_else(|| "anonymous".to_string())
     }
 
     /// Carol creates `path`, which fires the `onCreate` hook if one resolves and is not paused.
@@ -255,7 +257,7 @@ impl Fx {
     /// Did the marker `label` run as `who` for `object`? (Reads `who`'s own hits object.)
     async fn fired(&self, who: &str, label: &str, object: &str) -> bool {
         let r = raw(&self.st, "GET", &format!("/v1/mk{}s{who}/hits", self.tag), Some(self.tok(who)), None, "").await;
-        r.text.contains(&format!("{label}_{}", sanitize(object)))
+        r.text.contains(&format!("\"{label}_{}\"", sanitize(object)))
     }
 
     async fn invoke(&self, who: &str, route: &str) -> Resp {
@@ -903,6 +905,25 @@ async fn reown_object_move_fires_no_hook() {
         // NOTE: "publishes no event" (ADR-0111 D3) is NOT pinned here. A data-plane PUT publishes
         // no event on this base (events come from verbs' `publish` and from deletes, through the
         // executor's own bus), so there is no control that proves an observer would see one.
+    });
+}
+
+// 25b
+/// ADR-0111 D3: an object reown publishes no event (`$owner` is not part of the representation).
+#[tokio::test]
+async fn reown_publishes_no_event() {
+    each_backend!(fx, {
+        fx.seed().await;
+        let mut rx = fx.st.event_bus.tap_subscribe();
+        // Control: the tap observes a publish on the shared bus (the one a reown would use).
+        let x = format!("{}/x", fx.acme);
+        fx.st.event_bus.publish(&x, "onChange", "{}");
+        assert!(rx.try_recv().is_ok(), "control: the tap observes a published event");
+        while rx.try_recv().is_ok() {}
+        let resp = fx.op_ok(&fx.acme, true).await;
+        assert_eq!(resp["objects"], json!(2), "precondition: objects moved: {resp}");
+        assert_eq!(fx.obj_owner(&x).await, "alice");
+        assert!(rx.try_recv().is_err(), "a reown must publish no event");
     });
 }
 
