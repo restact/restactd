@@ -307,17 +307,20 @@ pub(crate) async fn admin_reown(
 
     // The audit line is emitted INSIDE the blocking closure: the move runs to completion on the
     // blocking pool even if this future is dropped (a client or proxy timeout), so its record
-    // must not depend on the response path. The tracing dispatch is carried across the hop, as
-    // `invoke.rs` does.
+    // must not depend on the response path. Both the tracing dispatch and the request span cross
+    // the hop (ADR-0100 D4), so the audit event keeps the `http.server` ancestry; a panic in the
+    // move is audited as part-way and then resumed.
     let st = state.clone();
     let operator = principal.subject.clone().unwrap_or_default();
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let span = tracing::Span::current();
     let joined = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&dispatch, || {
+            let _entered = span.enter();
             let mut prog = Progress::default();
-            let res = reown_blocking(&st, &req, &mut prog);
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reown_blocking(&st, &req, &mut prog)));
             if !req.dry_run {
-                let part_way = if res.is_err() { " (stopped part-way)" } else { "" };
+                let part_way = if matches!(ran, Ok(Ok(()))) { "" } else { " (stopped part-way)" };
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_MGMT,
                     "warning: admin reown by '{}': '{}' -> '{}' at '{}' (subtree={}): {} verbs, {} objects, {} secret slots skipped{}",
@@ -332,7 +335,10 @@ pub(crate) async fn admin_reown(
                     part_way,
                 );
             }
-            (req, prog, res)
+            match ran {
+                Ok(res) => (req, prog, res),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
         })
     })
     .await;

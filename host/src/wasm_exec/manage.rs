@@ -434,13 +434,18 @@ impl WasmtimeExecutor {
         rec.runs_as_owner = false;
         rec.invoker_grant = false;
         rec.paused = outcome.paused;
+        // Once the write has been attempted, ANY failure leaves the outcome uncertain (a store may
+        // commit and then error, e.g. a lost COMMIT ack). Reload this node's registry from the
+        // store and tell peers, so the registry and the store agree and a retry moves the verb.
+        // (`reload_route` is best-effort: it keeps the old entry if the store read fails.)
         if let Err(e) = self.store.put_deployment(&rec) {
+            self.reload_route(route);
+            self.ctx.coordinator.notify_registry_change(route);
             return Some(Err(DeployError::Io(e.to_string())));
         }
         if let Err(e) = self.index_record(&rec, &bytes) {
-            // The store now holds the new owner; make the registry follow it so this node can
-            // never keep the old owner (and its manage/elevation) after the write.
             self.reload_route(route);
+            self.ctx.coordinator.notify_registry_change(route);
             return Some(Err(e));
         }
         // Tell peer nodes to reload this route (ADR-0050).

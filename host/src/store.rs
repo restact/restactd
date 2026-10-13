@@ -2030,8 +2030,13 @@ impl Store for FsStore {
         // Checked BEFORE mutating `map` so a refusal leaves the in-memory
         // cache exactly as it was — never insert-then-fail-to-persist.
         read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments")?;
-        map.insert(rec.route.clone(), rec.clone());
-        self.write_manifest(&map)
+        // Write first, cache after: a refused write must never leave the cache
+        // holding a record the disk does not (the F-2 cache-coherence rule).
+        let mut next = map.clone();
+        next.insert(rec.route.clone(), rec.clone());
+        self.write_manifest(&next)?;
+        *map = next;
+        Ok(())
     }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
         // Sorted by route: a deterministic order so the rebuilt registry is
@@ -2048,8 +2053,11 @@ impl Store for FsStore {
         }
         // Same tripwire as `put_deployment`, checked before removing from `map`.
         read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments")?;
-        map.remove(route);
-        self.write_manifest(&map)
+        let mut next = map.clone();
+        next.remove(route);
+        self.write_manifest(&next)?;
+        *map = next;
+        Ok(())
     }
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
         let mut map = self.regs.lock_safe();
