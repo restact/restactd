@@ -18433,3 +18433,373 @@ async fn operator_delete_of_non_root_verb_it_does_not_own_is_403() {
         }
     }
 }
+
+// restact#279 fix round 3 (re-review RV3-B..G; RULING 119): ONE canonical key
+// for every store write and lookup, the legacy-collision winner is the most
+// recently written record, and only the server process writes the store at
+// boot (isolation workers canonicalise in memory). The cases below were found
+// by executed probes against a4ec65d.
+
+fn r279_routes(store: &Arc<dyn crate::store::Store>) -> Vec<String> {
+    let mut v: Vec<String> = store.deployments().unwrap().into_iter().map(|r| r.route).collect();
+    v.sort();
+    v
+}
+
+/// Rewrite a stored record's write timestamps raw, so "most recently written"
+/// is decided by data rather than by sleeping across a second boundary.
+fn r279_stamp(store: &Arc<dyn crate::store::Store>, route: &str, t: u64) {
+    let mut rec = store
+        .deployments()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.route == route)
+        .unwrap_or_else(|| panic!("no stored record '{route}'"));
+    rec.created_at_unix = t;
+    rec.first_deployed_at_unix = Some(t);
+    rec.code_deployed_at_unix = Some(t);
+    store.put_deployment(&rec).unwrap();
+}
+
+const R279_ACL: &[u8] =
+    br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"sec","acl":{"read":["sub:alice"],"write":["sub:alice"]}}]"#;
+
+/// RV3-B. A deployer who keeps using ITS `{x}` spelling across restarts keeps
+/// props, the declared property ACL, and the newest code.
+/// Red at a4ec65d: after a restart the record is re-keyed to `{id}` but props /
+/// policy / redeploy still look up the raw `{x}` key (props 404, the policy PUT
+/// writes a fresh ACL-less record so bob reads `sec`, V2's record is dropped).
+#[tokio::test]
+async fn wildcard_name_spelling_keeps_props_policy_and_code_across_restarts() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 3)");
+        return;
+    }
+    let imp = crate::policy::ObjectBinding::Implicit;
+    let mut fails: Vec<String> = Vec::new();
+    for fs in [true, false] {
+        let tag = if fs { "fs" } else { "mem" };
+        let (store, _g) = rv3_store(fs);
+        let (alice, bob) = (tok("alice"), tok("bob"));
+        {
+            let st = rv3_state(store.clone(), imp);
+            let (d, b) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "V1"; }"#).await;
+            assert_eq!(d, StatusCode::CREATED, "{tag}: setup deploy: {b}");
+            assert_eq!(put_json_as(&st, "/v1/vault/%7Bx%7D:go/props", &alice, R279_ACL).await, StatusCode::NO_CONTENT, "{tag}: setup props");
+            assert!(put_json_as(&st, "/v1/vault/1", &alice, br#"{"pub":"p","sec":"SECRET1"}"#).await.is_success(), "{tag}: setup write");
+            let (_, bb) = get_as(&st, "/v1/vault/1", &bob).await;
+            assert!(!bb.contains("SECRET1"), "{tag}: before any restart bob must not read sec: {bb}");
+        }
+        {
+            let st = rv3_state(store.clone(), imp); // restart 1
+            let (_, bb) = get_as(&st, "/v1/vault/1", &bob).await;
+            if bb.contains("SECRET1") {
+                fails.push(format!("{tag}: bob reads sec right after restart: {bb}"));
+            }
+            let p = put_json_as(&st, "/v1/vault/%7Bx%7D:go/props", &alice, R279_ACL).await;
+            if p != StatusCode::NO_CONTENT {
+                fails.push(format!("{tag}: PUT {{x}} props after restart -> {p}"));
+            }
+            let (hs, _) = get_as(&st, "/v1/vault/%7Bx%7D:go/history", &alice).await;
+            if hs != StatusCode::OK {
+                fails.push(format!("{tag}: GET {{x}} history after restart -> {hs}"));
+            }
+            let pol = put_json_as(&st, "/v1/vault/%7Bx%7D:go/policy", &alice, br#"{"execute":["public"]}"#).await;
+            if pol != StatusCode::NO_CONTENT {
+                fails.push(format!("{tag}: PUT {{x}} policy after restart -> {pol}"));
+            }
+            let (_, bb2) = get_as(&st, "/v1/vault/1", &bob).await;
+            if bb2.contains("SECRET1") {
+                fails.push(format!("{tag}: the policy PUT dropped the declared property ACL; bob reads sec: {bb2}"));
+            }
+            let (d2, b2) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "V2"; }"#).await;
+            if d2 != StatusCode::CREATED {
+                fails.push(format!("{tag}: redeploy V2 at {{x}} -> {d2} {b2}"));
+            }
+            let (_, live) = get_as(&st, "/v1/vault/1:go", &alice).await;
+            if !live.contains("V2") {
+                fails.push(format!("{tag}: V2 not live after redeploy: {live}"));
+            }
+        }
+        {
+            let st = rv3_state(store.clone(), imp); // restart 2
+            let (s, b) = get_as(&st, "/v1/vault/1:go", &alice).await;
+            if !(s == StatusCode::OK && b.contains("V2")) {
+                fails.push(format!("{tag}: after the next restart V2 must answer: {s} {b} (store {:?})", r279_routes(&store)));
+            }
+            let (_, code) = get_as(&st, "/v1/vault/%7Bid%7D:go/code", &alice).await;
+            if !code.contains("V2") {
+                fails.push(format!("{tag}: V2's record is gone from the store: {code} (store {:?})", r279_routes(&store)));
+            }
+            let (_, bb) = get_as(&st, "/v1/vault/1", &bob).await;
+            if bb.contains("SECRET1") {
+                fails.push(format!("{tag}: bob reads sec after the second restart: {bb}"));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "a wildcard-name spelling must keep working across restarts:\n{}", fails.join("\n"));
+}
+
+/// RV3-C. Redeploying under a different wildcard name is a replacement of the
+/// same route (docs/http-api.md: `{x}` = `{id}`), so the NEW code answers after
+/// a restart, whichever spelling was deployed last.
+/// Red at a4ec65d for `{id}`->`{x}` and `{x}`->`{y}` (the old record wins).
+#[tokio::test]
+async fn redeploy_under_other_wildcard_name_serves_new_code_after_restart() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 3)");
+        return;
+    }
+    let imp = crate::policy::ObjectBinding::Implicit;
+    let seqs: [(&str, &str); 3] = [("vault/{id}:go", "vault/{x}:go"), ("vault/{x}:go", "vault/{id}:go"), ("vault/{x}:go", "vault/{y}:go")];
+    let mut fails: Vec<String> = Vec::new();
+    for fs in [true, false] {
+        for (first, second) in seqs {
+            let ctx = format!("{} '{first}' then '{second}'", if fs { "fs" } else { "mem" });
+            let (store, g) = rv3_store(fs);
+            let alice = tok("alice");
+            {
+                let st = rv3_state(store.clone(), imp);
+                let (d1, _) = c1_deploy(&st, &alice, first, "function", r#"function invoke(i){ return "V1-OLD"; }"#).await;
+                let (d2, _) = c1_deploy(&st, &alice, second, "function", r#"function invoke(i){ return "V2-NEW"; }"#).await;
+                assert_eq!((d1, d2), (StatusCode::CREATED, StatusCode::CREATED), "{ctx}: setup deploys");
+                let (_, live) = get_as(&st, "/v1/vault/1:go", &alice).await;
+                assert!(live.contains("V2-NEW"), "{ctx}: live before restart: {live}");
+            }
+            let rstore: Arc<dyn crate::store::Store> = if fs {
+                Arc::new(crate::store::FsStore::open(g.as_ref().unwrap().path()).unwrap())
+            } else {
+                store.clone()
+            };
+            let st2 = rv3_state(rstore.clone(), imp); // restart
+            let (s, after) = get_as(&st2, "/v1/vault/1:go", &alice).await;
+            if !(s == StatusCode::OK && after.contains("V2-NEW")) {
+                fails.push(format!("{ctx}: after restart: {s} {after} (store {:?})", r279_routes(&rstore)));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "the newest redeploy must answer after a restart:\n{}", fails.join("\n"));
+}
+
+/// RV3-D. Building an isolation worker's executor (a fresh store handle over
+/// the same dir, opened BEFORE a parent deploy) must not write the store: it
+/// rewrote the manifest from its stale snapshot and dropped the parent's deploy.
+/// The `RESTACT_ISOLATION=process` path cannot be spawned from a lib test (the
+/// worker is a re-exec'd `main`); `build_worker_executor` is exactly
+/// `WasmtimeExecutor::new(FsStore::open(dir))`, so this drives that
+/// construction on the forced interleaving. The real subprocess path is
+/// covered by the `RESTACT_ISOLATION=process` legs of the conformance/smoke
+/// scripts (`scripts/conformance-test.sh`), which an implementer should re-run.
+/// Red at a4ec65d.
+#[tokio::test]
+async fn isolation_worker_construction_does_not_write_the_store() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 3)");
+        return;
+    }
+    let imp = crate::policy::ObjectBinding::Implicit;
+    let (store, g) = rv3_store(true);
+    let dir = g.as_ref().unwrap().path().to_path_buf();
+    let alice = tok("alice");
+    let disk = |d: &std::path::Path| -> Vec<String> {
+        let s: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(d).unwrap());
+        r279_routes(&s)
+    };
+    {
+        let st = rv3_state(store.clone(), imp);
+        let (d1, _) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "WILD"; }"#).await;
+        assert_eq!(d1, StatusCode::CREATED);
+        // Two legacy spellings written raw by an older host: a worker has real
+        // re-keying to do (and must still not write it).
+        rv3_plant(&st, "a//b:go", crate::wasm_exec::VerbKind::Function, "alice", r#"function invoke(i){ return "LEGACY"; }"#);
+        let wstore: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(&dir).unwrap()); // worker opens
+        let (d2, _) = c1_deploy(&st, &alice, "other:go", "function", r#"function invoke(i){ return "OTHER"; }"#).await; // parent deploys
+        assert_eq!(d2, StatusCode::CREATED);
+        let before = disk(&dir);
+        assert!(before.iter().any(|r| r == "other:go"), "setup: other:go on disk: {before:?}");
+        let _w = WasmtimeExecutor::new(wstore).expect("worker executor"); // worker builds
+        let after = disk(&dir);
+        assert_eq!(after, before, "building a worker executor must not change the store");
+    }
+    let fresh: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(&dir).unwrap());
+    let st2 = rv3_state(fresh, imp); // restart
+    let (s, b) = get_as(&st2, "/v1/other:go", &alice).await;
+    assert!(s == StatusCode::OK && b.contains("OTHER"), "the parent's concurrent deploy survives a restart: {s} {b}");
+}
+
+/// RV3-E. Legacy collision with no canonical twin: carol's older alias
+/// (planted on a pre-#279 host) against alice's LATER legitimate record. The
+/// most recently written record wins after a restart, and alice (the owner of
+/// the winner) can delete it; nothing of carol's is left to come back.
+/// Red at a4ec65d (the lexicographically smaller alias wins, carol's code
+/// answers alice's route and only carol can delete it).
+#[tokio::test]
+async fn legacy_collision_newest_record_wins_and_owner_can_delete() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 3)");
+        return;
+    }
+    let imp = crate::policy::ObjectBinding::Implicit;
+    let cases: [(&str, &str); 3] =
+        [("vault//{q}:go", "vault/{x}:go"), ("/vault/{q}:go", "vault/{x}:go"), ("vault//{q}:go", "vault/{id}:go")];
+    let mut fails: Vec<String> = Vec::new();
+    for fs in [true, false] {
+        for (plant, legit) in cases {
+            let ctx = format!("{} plant='{plant}' legit='{legit}'", if fs { "fs" } else { "mem" });
+            let (store, _g) = rv3_store(fs);
+            let alice = tok("alice");
+            {
+                let st = rv3_state(store.clone(), imp);
+                let f = crate::wasm_exec::VerbKind::Function;
+                rv3_plant(&st, plant, f, "carol", r#"function invoke(i){ return "CAROL-PLANT"; }"#);
+                rv3_plant(&st, legit, f, "alice", r#"function invoke(i){ return "ALICE-LEGIT"; }"#);
+            }
+            r279_stamp(&store, plant, 1_000_000);
+            r279_stamp(&store, legit, 2_000_000);
+            let st = rv3_state(store.clone(), imp); // restart
+            let (s, b) = get_as(&st, "/v1/vault/1:go", &alice).await;
+            if !(s == StatusCode::OK && b.contains("ALICE-LEGIT")) {
+                fails.push(format!("{ctx}: newest record must answer: {s} {b} (store {:?})", r279_routes(&store)));
+            }
+            let ad = delete_as(&st, "/v1/vault/%7Bid%7D:go/code", &alice).await;
+            if ad != StatusCode::NO_CONTENT {
+                fails.push(format!("{ctx}: alice DELETE of her own verb -> {ad}"));
+            }
+            let (s2, b2) = get_as(&st, "/v1/vault/1:go", &alice).await;
+            if s2 == StatusCode::OK || b2.contains("CAROL-PLANT") {
+                fails.push(format!("{ctx}: after alice's delete the route still answers: {s2} {b2}"));
+            }
+            let left = r279_routes(&store);
+            if !left.is_empty() {
+                fails.push(format!("{ctx}: stored records left after alice's delete: {left:?}"));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "legacy collisions resolve to the newest write:\n{}", fails.join("\n"));
+}
+
+/// RV3-F. The operator's DELETE of the canonical route removes EVERY stored
+/// spelling, in the same process (no restart between plant and delete).
+/// Green at a4ec65d; red under mutation M1 (restore d8fcf9f's `remove()`,
+/// which deletes only the exact stored key) -- RULING 116 (1) was unpinned.
+#[tokio::test]
+async fn delete_of_canonical_route_removes_every_stored_spelling() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 3)");
+        return;
+    }
+    let imp = crate::policy::ObjectBinding::Implicit;
+    let mut fails: Vec<String> = Vec::new();
+    for fs in [true, false] {
+        let tag = if fs { "fs" } else { "mem" };
+        // Root: canonical `:get` plus the alias `/:get`, operator deletes.
+        {
+            let (store, _g) = rv3_store(fs);
+            let (ops, alice) = (tok("ops"), tok("alice"));
+            {
+                let st = rv3_state(store.clone(), imp);
+                let f = crate::wasm_exec::VerbKind::Function;
+                rv3_plant(&st, ":get", f, "ops", r#"function invoke(i){ return "CANON"; }"#);
+                rv3_plant(&st, "/:get", f, "carol", r#"function invoke(i){ return "ALIAS"; }"#);
+                let x = delete_as(&st, "/v1/:get/code", &ops).await;
+                if x != StatusCode::NO_CONTENT {
+                    fails.push(format!("{tag} root: operator DELETE -> {x}"));
+                }
+                let left = r279_routes(&store);
+                if !left.is_empty() {
+                    fails.push(format!("{tag} root: spellings left in the store after the delete: {left:?}"));
+                }
+            }
+            let st = rv3_state(store.clone(), imp); // restart
+            let (_, b) = get_as(&st, "/v1/anything", &alice).await;
+            if b.contains("CANON") || b.contains("ALIAS") {
+                fails.push(format!("{tag} root: a deleted spelling is back after restart: {b}"));
+            }
+        }
+        // Off-root: `{x}` deployed over HTTP, deleted through `{id}`.
+        {
+            let (store, _g) = rv3_store(fs);
+            let alice = tok("alice");
+            {
+                let st = rv3_state(store.clone(), imp);
+                let (d, _) = c1_deploy(&st, &alice, "vault/{x}:go", "function", r#"function invoke(i){ return "WILD"; }"#).await;
+                assert_eq!(d, StatusCode::CREATED);
+                let x = delete_as(&st, "/v1/vault/%7Bid%7D:go/code", &alice).await;
+                if x != StatusCode::NO_CONTENT {
+                    fails.push(format!("{tag} wildcard: DELETE {{id}} -> {x}"));
+                }
+            }
+            let st = rv3_state(store.clone(), imp); // restart
+            let (s, b) = get_as(&st, "/v1/vault/1:go", &alice).await;
+            if s == StatusCode::OK || b.contains("WILD") {
+                fails.push(format!("{tag} wildcard: the deleted verb is back after restart: {s} {b}"));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "DELETE must remove every spelling:\n{}", fails.join("\n"));
+}
+
+/// RV3-G (green pin). Canonicalisation never over-collapses: genuinely
+/// different routes keep answering at the same concrete paths, a DELETE removes
+/// only its own route, and a second boot changes nothing.
+#[tokio::test]
+async fn canonicalisation_does_not_over_collapse_and_is_idempotent() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 3)");
+        return;
+    }
+    let imp = crate::policy::ObjectBinding::Implicit;
+    let cases: [(&str, &str, &str); 7] = [
+        ("a/x:go", "LIT-X", "/v1/a/x:go"),
+        ("a/{x}:go", "WILD", "/v1/a/7:go"),
+        ("t/a{b}:v", "LIT-ABRACE", "/v1/t/a%7Bb%7D:v"),
+        ("t/{q}:v", "T-WILD", "/v1/t/9:v"),
+        ("a/{x}/b:go", "AXB", "/v1/a/1/b:go"),
+        ("a/{y}/c:go", "AYC", "/v1/a/1/c:go"),
+        ("k//m:go", "KM-ALIAS", "/v1/k/m:go"),
+    ];
+    let mut fails: Vec<String> = Vec::new();
+    for fs in [true, false] {
+        let tag = if fs { "fs" } else { "mem" };
+        let (store, _g) = rv3_store(fs);
+        let alice = tok("alice");
+        {
+            let st = rv3_state(store.clone(), imp);
+            for (r, s, _) in cases {
+                rv3_plant(&st, r, crate::wasm_exec::VerbKind::Function, "alice", &format!(r#"function invoke(i){{ return "{s}"; }}"#));
+            }
+        }
+        let st = rv3_state(store.clone(), imp); // boot 1
+        let boot1 = r279_routes(&store);
+        for (r, s, u) in cases {
+            let (st_, b) = get_as(&st, u, &alice).await;
+            if !(st_ == StatusCode::OK && b.contains(s)) {
+                fails.push(format!("{tag}: '{r}' must answer {s} at {u}: {st_} {b}"));
+            }
+        }
+        let x = delete_as(&st, "/v1/a/%7Bid%7D:go/code", &alice).await;
+        if x != StatusCode::NO_CONTENT {
+            fails.push(format!("{tag}: DELETE a/{{id}}:go -> {x}"));
+        }
+        drop(st);
+        let st = rv3_state(store.clone(), imp); // boot 2
+        let boot2 = r279_routes(&store);
+        if boot2.len() + 1 != boot1.len() {
+            fails.push(format!("{tag}: the delete must remove exactly one record: {boot1:?} -> {boot2:?}"));
+        }
+        for (r, s, u) in cases {
+            let (st_, b) = get_as(&st, u, &alice).await;
+            let gone = r == "a/{x}:go";
+            let ok = if gone { !(st_ == StatusCode::OK && b.contains(s)) } else { st_ == StatusCode::OK && b.contains(s) };
+            if !ok {
+                fails.push(format!("{tag}: after delete+restart '{r}' at {u}: {st_} {b} (gone expected: {gone})"));
+            }
+        }
+        drop(st);
+        let _st3 = rv3_state(store.clone(), imp); // boot 3: idempotent
+        if r279_routes(&store) != boot2 {
+            fails.push(format!("{tag}: a further boot changed the store: {boot2:?} -> {:?}", r279_routes(&store)));
+        }
+    }
+    assert!(fails.is_empty(), "no over-collapse:\n{}", fails.join("\n"));
+}
