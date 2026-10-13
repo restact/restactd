@@ -9,7 +9,7 @@
 #                  so a missing/unbuildable runner FAILS instead of silently
 #                  skipping. conformance runs against both executor backends.
 #                  Also runs the verbsmith MCP bridge's black-box suites
-#                  (mcp/scripts/m0..m7, `make mcp-black-box`).
+#                  (mcp/scripts/m0..m10, `make mcp-black-box`).
 #   supply-chain — cargo-deny over the workspace AND the (workspace-excluded)
 #                  runner, whose rquickjs/QuickJS tree is the real TCB.
 #
@@ -371,11 +371,11 @@ jobs:
       # black-box coverage of the egress surface.
       - name: mediated egress (ADR-0094) black-box suite
         run: bash scripts/egress-test.sh
-      # verbsmith (the MCP bridge, vendored at mcp/): eight milestone black-box suites
+      # verbsmith (the MCP bridge, vendored at mcp/): thirteen milestone black-box suites (m0..m10)
       # driving the bridge as an MCP client over stdio against a real host. Needs the
       # JS runner (already built above) since every suite deploys JavaScript verbs;
       # jq is preinstalled on ubuntu-latest.
-      - name: mcp bridge black-box suites (mcp/scripts/m0..m7)
+      - name: mcp bridge black-box suites (mcp/scripts/m0..m10)
         run: make mcp-black-box
 
   # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).

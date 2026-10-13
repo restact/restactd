@@ -3573,3 +3573,7 @@ mod prov;
 // ADR-0109 U3 Task 8: D11 `identity.actor()` tests (child module).
 #[path = "delegation_actor_tests.rs"]
 mod act;
+
+// restact#266 (ruling 61): a guest-returned `delegation-bound` needs a host-recorded refusal.
+#[path = "delegation_bound_gate_tests.rs"]
+mod d266;

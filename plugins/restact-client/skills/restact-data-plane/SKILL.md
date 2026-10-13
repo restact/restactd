@@ -15,7 +15,8 @@ description: Read and write object data on a REST/ACT (restact) server — the n
 > HTTP workflow below is the fallback for Codex/Cursor, other MCP-less
 > environments, or a bridge with data writes disabled. The object tools refuse
 > a path with `?`, `#` or `:` (a verb facet or `?meta=policy`); use
-> `get_policy` for an object's policy and `get_verb`/`invoke_verb` for verbs.
+> `get_policy` for an object's policy, `get_provenance` for who last changed it
+> and when (needs `object-provenance`), and `get_verb`/`invoke_verb` for verbs.
 > Binary values: `put_blob`/`get_blob` (only when `VERBSMITH_FILE_ROOT` is set; see
 > `references/objects.md`).
 

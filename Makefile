@@ -20,7 +20,7 @@ PY_MANIFEST := examples/py-runner/Cargo.toml
 SDK_MANIFEST := sdk/rust/Cargo.toml
 # The verbsmith MCP bridge's black-box milestone suites (mcp/scripts/m<N>-*.sh, one per
 # landed milestone — mirrors the old standalone repo's Makefile SUITES list).
-MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations
+MCP_SUITES := m0-bridge m1-resources m2-forge m3-demo m4-transport m5-affordances m6-advertised-openapi m7-data-tools m8-invoke m9-admin m9-blobs m9-registrations m10-provenance
 
 .DEFAULT_GOAL := help
 SHELL := /usr/bin/env bash
@@ -271,7 +271,7 @@ binary-test: build ## Binary/blob object values + object.get-bytes, both backend
 	./scripts/binary-test.sh
 
 .PHONY: mcp-black-box
-mcp-black-box: build ## verbsmith MCP bridge black-box suites (mcp/scripts/m0-bridge.sh … m9-admin.sh); needs the JS runner (make build-js-runner)
+mcp-black-box: build ## verbsmith MCP bridge black-box suites (mcp/scripts/m0-bridge.sh … m10-provenance.sh); needs the JS runner (make build-js-runner)
 	cargo build -p verbsmith
 	@for s in $(MCP_SUITES); do echo "== mcp/$$s =="; bash mcp/scripts/$$s.sh || exit 1; done
 

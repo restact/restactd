@@ -15,7 +15,9 @@ description: Authenticate to a REST/ACT (restact) server. Use when a restact req
 > and other MCP-less environments. To inspect who may do what without curl,
 > use `mcp__restact__get_verb` (a verb's owner and read/execute/write) and
 > `mcp__restact__get_policy` (an object's policy, `raw: true` for the stored
-> one; needs the host's `object-policy-read` feature); `set_verb_policy`
+> one; needs the host's `object-policy-read` feature) and
+> `mcp__restact__get_provenance` (who last changed an object and when, with the
+> delegated `actor` when a session acted on someone's behalf); `set_verb_policy`
 > changes a verb's policy (never its owner).
 
 > **Iron rule: discover first.** Fetch `GET <base>/.well-known/restact` and gate

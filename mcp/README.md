@@ -116,6 +116,7 @@ the reference host
 | ✅ M9 — blobs (task 4) | `put_blob`/`get_blob` confined to `VERBSMITH_FILE_ROOT` (whole-path resolver: no `..`, absolute path or symlink escape; writes never follow a link, never create directories, land via temp file + rename), `VERBSMITH_MAX_BLOB_BYTES` (default 25 MiB), `inline` base64 for at most 64 KiB (DESIGN.md D26) |
 | ✅ M9 — `deploy_verb` options (task 2) | limits, `description`, withholds (`compose`/`object_data`/`event`/`llm`), admin-gated `runs_as`/`invoker`/`exec`; options apply to new verbs, and to an existing one on a host advertising `verb-private-default` (one request carrying the unnamed declarations over; refused otherwise); a code redeploy keeps the verb's media type; `created` flag; the D12 `llm` spend-policy warning (DESIGN.md D23) |
 | ✅ M9 — registrations and operations (task 5) | `create_schedule`, `create_subscription` (gated on `verb-subscriptions`, never the SSE `event-subscriptions` token), `list_registrations`, `delete_registration` (`kind` required, never inferred from the id) and `get_operation`; the three writes need `VERBSMITH_ALLOW_REGISTRATIONS`; targets and topics go through the safe route builder, ids are one plain segment (DESIGN.md D27) |
+| ✅ M10 — provenance and delegation (ADR-0109, U4) | `get_provenance` (`GET /v1/<path>?meta=provenance`, listed on `object-provenance`, a read tool with no flag); `get_verb`/`verb_history` pass `boundVia`/`deployedVia` through; a `delegation-bound` 403 becomes the tool error "the permission this session acts under does not allow this; ask the user" (DESIGN.md D28) |
 
 ## Build & test
 
@@ -138,7 +139,7 @@ a real ~215-record book library.
 ### Local test prerequisites
 
 The black-box milestone suites (`make mcp-black-box` from the repo root, or the individual
-`mcp/scripts/m0-bridge.sh` … `m8-invoke.sh`) are shell scripts that assert over MCP, so
+`mcp/scripts/m0-bridge.sh` … `m10-provenance.sh`) are shell scripts that assert over MCP, so
 they additionally need `jq` and `shellcheck` on `PATH`, plus a locally built REST/ACT host and its
 JS runner, built once from the workspace root. (`cargo test -p verbsmith` runs only the crate's
 unit tests and needs none of that.)
@@ -252,7 +253,7 @@ This crate lives at `mcp/` in the restact Cargo workspace (vendored, not a sibli
 |---|---|
 | `mcp/src/` | the bridge (Rust; matches the REST/ACT family's pure-Rust, strict-lint posture) |
 | `mcp/tests/` | unit tests + `fixtures/` (suite-owned OpenAPI fixtures) |
-| `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m8-invoke.sh`) + `fixtures/` |
+| `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m10-provenance.sh`) + `fixtures/` |
 | `mcp/DESIGN.md` | design rationale, per milestone |
 | `mcp/SPEC-GAPS.md` | tracked gaps in the REST/ACT standard the bridge surfaced |
 | `mcp/Cargo.toml` | crate manifest (workspace member; `verbsmith` binary) |

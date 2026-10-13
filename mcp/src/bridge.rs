@@ -7461,3 +7461,348 @@ mod verb_conditional_tests {
         assert_eq!(sc["source"], json!("function invoke(i){return 1}"), "{sc}");
     }
 }
+
+/// ADR-0109 (Task 9 / U4): `get_provenance`, the pass-through of the delegation stamps
+/// (`boundVia`, `deployedVia`), and the `delegation-bound` refusal's tool-error wording.
+/// Written BEFORE the implementation (TDD).
+#[cfg(test)]
+mod m10_provenance_tests {
+    use super::*;
+    use crate::host::mock::{bounded, json_reply, mock_router, MockHost};
+    use serde_json::{json, Value};
+
+    const DISCOVERY: &str = "/.well-known/restact";
+    /// What the bridge must say for a bound-delegation refusal, never "you may not".
+    const BOUND_WORDING: &str =
+        "the permission this session acts under does not allow this; ask the user";
+
+    fn server(url: &str) -> VerbsmithServer {
+        let host = HostClient::new(url, None).unwrap();
+        VerbsmithServer::new(
+            vec![host],
+            vec!["default".to_string()],
+            false,
+            true,
+            true,
+            None,
+            vec![None],
+            vec![true],
+        )
+        .with_opt_in(true, false, false)
+    }
+
+    fn args(value: Value) -> Option<rmcp::model::JsonObject> {
+        match value {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|c| c.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn problem(status: u16, code: Option<&str>, detail: &str) -> crate::host::mock::Reply {
+        let mut body = json!({"status": status, "detail": detail});
+        if let Some(c) = code {
+            body["restact_code"] = json!(c);
+        }
+        (
+            status,
+            "content-type: application/problem+json\r\n".to_string(),
+            body.to_string().into_bytes(),
+        )
+    }
+
+    const PROV: &str = "/v1/rooms/lobby";
+
+    /// A host advertising `object-provenance` whose `rooms/lobby` provenance is `prov`
+    /// (U2's shape: `{created, updated}` of `{subject, actor?, at}`), whose `rooms/secret`
+    /// refuses a stranger exactly as a plain GET does, and whose every write is a
+    /// `delegation-bound` refusal.
+    async fn prov_host(features: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| {
+            let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+            match (req.method.as_str(), path) {
+                ("GET", p) if p == DISCOVERY => {
+                    json_reply(200, &json!({"service": {"features": features}, "verbs": []}))
+                }
+                ("GET", p) if p == PROV && query == "meta=provenance" => json_reply(
+                    200,
+                    &json!({
+                        "created": {"subject": "sub:wiz", "at": "2026-10-01T00:00:00Z"},
+                        "updated": {"subject": "sub:wiz", "actor": "sub:bob",
+                                    "at": "2026-10-02T00:00:00Z"}
+                    }),
+                ),
+                ("GET", "/v1/rooms/secret") => problem(403, None, "may not read this object"),
+                ("PUT" | "DELETE", _) => problem(
+                    403,
+                    Some("delegation-bound"),
+                    "this token's grant is read-only",
+                ),
+                _ => problem(404, None, "no such object in the mock"),
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn get_provenance_reads_the_facet_and_returns_the_body_verbatim() {
+        let host = prov_host(&["data-plane", "object-provenance"]).await;
+        let srv = server(&host.url);
+        let result = bounded(srv.call_admin_tool_impl(
+            "get_provenance",
+            args(json!({"path": "rooms/lobby"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let body = result.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(body["created"]["subject"], json!("sub:wiz"), "{body}");
+        assert_eq!(body["updated"]["actor"], json!("sub:bob"), "{body}");
+        let sent = host.requests();
+        let r = sent
+            .iter()
+            .find(|r| r.method == "GET" && r.path.starts_with(PROV))
+            .unwrap_or_else(|| panic!("no provenance request: {:?}", host.requests().len()));
+        assert_eq!(r.path, "/v1/rooms/lobby?meta=provenance");
+    }
+
+    #[tokio::test]
+    async fn get_provenance_is_refused_at_call_time_without_the_token_and_sends_nothing() {
+        let host = prov_host(&["data-plane"]).await;
+        let srv = server(&host.url);
+        let result = bounded(srv.call_admin_tool_impl(
+            "get_provenance",
+            args(json!({"path": "rooms/lobby"})),
+            None,
+        ))
+        .await;
+        let refused = match &result {
+            Err(_) => true,
+            Ok(r) => r.is_error == Some(true),
+        };
+        assert!(refused, "unadvertised facet must be refused: {result:?}");
+        let said = match &result {
+            Err(e) => e.message.to_string(),
+            Ok(r) => text(r),
+        };
+        assert!(
+            said.contains("object-provenance"),
+            "the refusal must name the missing feature token: {said}"
+        );
+        assert!(
+            host.requests().iter().all(|r| !r.path.contains("meta=provenance")),
+            "no provenance request may be sent to a host that does not advertise it"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_provenance_for_a_stranger_is_the_hosts_refusal_as_a_tool_error() {
+        let host = prov_host(&["data-plane", "object-provenance"]).await;
+        let srv = server(&host.url);
+        let result = bounded(srv.call_admin_tool_impl(
+            "get_provenance",
+            args(json!({"path": "rooms/secret"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            text(&result).contains("may not read this object"),
+            "the host's own refusal detail must reach the model: {}",
+            text(&result)
+        );
+        assert!(
+            !text(&result).to_lowercase().contains("ask the user"),
+            "a plain 403 is not a delegation refusal: {}",
+            text(&result)
+        );
+    }
+
+    #[tokio::test]
+    async fn get_provenance_refuses_unsafe_paths_without_a_request() {
+        // positive control: a safe path works, so the refusals below are the safe builder's
+        {
+            let host = prov_host(&["data-plane", "object-provenance"]).await;
+            let ok = bounded(server(&host.url).call_admin_tool_impl(
+                "get_provenance",
+                args(json!({"path": "rooms/lobby"})),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_ne!(ok.is_error, Some(true), "{}", text(&ok));
+        }
+        for path in ["rooms/../lobby", "rooms/lobby?meta=policy", "rooms/%2e%2e/x", "", " rooms/lobby"] {
+            let host = prov_host(&["data-plane", "object-provenance"]).await;
+            let srv = server(&host.url);
+            let result = bounded(srv.call_admin_tool_impl(
+                "get_provenance",
+                args(json!({"path": path})),
+                None,
+            ))
+            .await;
+            let refused = match &result {
+                Err(_) => true,
+                Ok(r) => r.is_error == Some(true),
+            };
+            assert!(refused, "{path:?} must be refused: {result:?}");
+            assert!(
+                host.requests().iter().all(|r| !r.path.contains("meta=provenance")),
+                "{path:?}: nothing may reach the host"
+            );
+        }
+    }
+
+    /// A `delegation-bound` 403 is the permission the session acts under, not the
+    /// user's own: the tool error must say so, on every tool that can meet it.
+    #[tokio::test]
+    async fn a_delegation_bound_403_becomes_the_ask_the_user_tool_error() {
+        let host = prov_host(&["data-plane", "object-provenance"]).await;
+        let srv = server(&host.url);
+        for (tool, a) in [
+            (tools::PUT_OBJECT_TOOL_NAME, json!({"path": "rooms/lobby", "value": {"k": "v"}})),
+            (tools::DELETE_OBJECT_TOOL_NAME, json!({"path": "rooms/lobby"})),
+        ] {
+            let result = bounded(srv.call_builtin_data_tool_impl(tool, args(a), None))
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true), "{tool}");
+            let said = text(&result).to_lowercase();
+            assert!(said.contains(BOUND_WORDING), "{tool}: {said}");
+            assert!(!said.contains("you may not"), "{tool}: never 'you may not': {said}");
+            let structured = result.structured_content.clone().unwrap_or(Value::Null);
+            assert_eq!(
+                structured["restact_code"],
+                json!("delegation-bound"),
+                "{tool}: the host's problem rides along: {structured}"
+            );
+        }
+    }
+
+    /// The same wording through the verb-management plane (a bound token's `PUT :policy`).
+    #[tokio::test]
+    async fn a_delegation_bound_403_on_a_verb_write_says_the_same() {
+        let host = mock_router(|req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path) {
+                ("GET", p) if p == DISCOVERY => json_reply(
+                    200,
+                    &json!({"service": {"features": ["object-policy-read"]},
+                            "verbs": [{"route": "demo:shout",
+                                       "verb": {"name": "shout", "kind": "function"}}]}),
+                ),
+                ("PUT", _) => problem(403, Some("delegation-bound"), "read-only grant"),
+                _ => json_reply(200, &json!({})),
+            }
+        })
+        .await;
+        let srv = server(&host.url);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::SET_VERB_POLICY,
+            args(json!({"object": "demo", "verb": "shout",
+                        "policy": {"read": "public", "execute": ["owner"], "write": ["owner"]}})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(text(&result).to_lowercase().contains(BOUND_WORDING), "{}", text(&result));
+    }
+
+    /// A 403 without that code, or a different code, keeps the generic rendering.
+    #[tokio::test]
+    async fn other_403s_do_not_get_the_delegation_wording() {
+        let host = mock_router(|req| {
+            if req.method == "PUT" {
+                problem(403, Some("forbidden"), "you are not the owner")
+            } else {
+                json_reply(200, &json!({}))
+            }
+        })
+        .await;
+        let srv = server(&host.url);
+        let result = bounded(srv.call_builtin_data_tool_impl(
+            tools::PUT_OBJECT_TOOL_NAME,
+            args(json!({"path": "rooms/lobby", "value": {"k": "v"}})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(!text(&result).to_lowercase().contains("ask the user"), "{}", text(&result));
+    }
+
+    // --- stamps pass through verbatim (green by design: pins the pass-through) ---------------
+
+    async fn stamped_host() -> MockHost {
+        mock_router(|req| {
+            let (path, _) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+            match (req.method.as_str(), path) {
+                ("GET", p) if p == DISCOVERY => json_reply(
+                    200,
+                    &json!({"service": {"features": ["object-policy-read"]},
+                            "verbs": [{"route": "demo:shout",
+                                       "verb": {"name": "shout", "kind": "function"}}]}),
+                ),
+                ("GET", "/v1/demo:shout/meta") => json_reply(
+                    200,
+                    &json!({"route": "demo:shout",
+                            "verb": {"name": "shout", "kind": "function",
+                                     "runsAs": "owner", "boundVia": "bob"}}),
+                ),
+                ("GET", "/v1/demo:shout/policy") => json_reply(200, &json!({"owner": "sub:wiz"})),
+                ("GET", "/v1/demo:shout/history") => json_reply(
+                    200,
+                    &json!({"route": "demo:shout", "history": [
+                        {"sha256": "sha-v1", "supersededAtUnix": 200, "deployedVia": "bob"},
+                        {"sha256": "sha-v0", "supersededAtUnix": 100}]}),
+                ),
+                _ => problem(404, None, "nope"),
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn get_verb_passes_bound_via_through_verbatim() {
+        let host = stamped_host().await;
+        let srv = server(&host.url);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::GET_VERB,
+            args(json!({"object": "demo", "verb": "shout"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let body = result.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(body["verb"]["boundVia"], json!("bob"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn verb_history_passes_deployed_via_through_per_entry() {
+        let host = stamped_host().await;
+        let srv = server(&host.url);
+        let result = bounded(srv.call_admin_tool_impl(
+            admin_tools::VERB_HISTORY,
+            args(json!({"object": "demo", "verb": "shout"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let body = result.structured_content.clone().unwrap_or(Value::Null);
+        assert_eq!(body["history"][0]["deployedVia"], json!("bob"), "{body}");
+        assert!(body["history"][1].get("deployedVia").is_none(), "{body}");
+    }
+}
