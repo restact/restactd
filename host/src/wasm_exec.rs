@@ -812,10 +812,10 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     // ADR-0087 (fix round 1, F1): a buffered bound `set` never
                     // CREATES a secrets-mount object. A secret is born only through
                     // the mediated PUT or a stamped, manage-gated write
-                    // (`write_object_props_pre`); this path can do neither (it holds
-                    // no `$policy` and writes no `$owner`), so a create here would
-                    // leave a policy-less, ownerless slot inheriting the workspace
-                    // grant. Drop the write, best-effort like the other commit-time
+                    // (`write_object_props_pre`); this path carries no birth
+                    // `$policy` (it does stamp `$owner` on a create, but an owned,
+                    // policy-less slot would still inherit the workspace grant), so
+                    // a create here would be born with no secret-grade policy. Drop the write, best-effort like the other commit-time
                     // refusals. Re-checked HERE under the lock, on the fresh reload.
                     if ctx.is_secret_mount_path(&d.object_path) && !fresh.contains_key("$owner") {
                         let object_path_esc = crate::egress::escape_field(&d.object_path);

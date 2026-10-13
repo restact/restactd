@@ -540,8 +540,9 @@ async fn f1_bound_set_create_records_the_caller_as_owner() {
     if !have_runner() {
         return;
     }
-    for be in backends() {
-        for atomic in [false, true] {
+    // A fresh store per (backend, mode) leg: the atomic leg must CREATE its objects.
+    for atomic in [false, true] {
+        for be in backends() {
             let tag = format!("{} atomic={atomic}", be.name);
             let st = js_state_atomic(be.store.clone(), atomic);
             let (alice, bob) = (token("alice"), token("bob"));
@@ -572,8 +573,9 @@ async fn f1_bound_set_create_under_runs_as_owner_records_the_deployer() {
     if !have_runner() {
         return;
     }
-    for be in backends() {
-        for atomic in [false, true] {
+    // A fresh store per (backend, mode) leg: the atomic leg must CREATE its objects.
+    for atomic in [false, true] {
+        for be in backends() {
             let tag = format!("{} atomic={atomic}", be.name);
             let st = js_state_atomic(be.store.clone(), atomic);
             let (alice, bob) = (token("alice"), token("bob"));
@@ -669,8 +671,9 @@ async fn f1_review_seize_sequence_fails_on_a_verb_created_object() {
     if !have_runner() {
         return;
     }
-    for be in backends() {
-        for atomic in [false, true] {
+    // A fresh store per (backend, mode) leg: the atomic leg must CREATE its objects.
+    for atomic in [false, true] {
+        for be in backends() {
             let tag = format!("{} atomic={atomic}", be.name);
             let st = js_state_atomic(be.store.clone(), atomic);
             let (alice, bob, carol) = (token("alice"), token("bob"), token("carol"));
@@ -745,5 +748,47 @@ async fn f1_policy_write_on_ownerless_object_is_admitted_for_the_anonymous_calle
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.text);
         assert!(st.store.get_attrs("nn/8").unwrap().contains_key("$policy"), "[{}] policy recorded", be.name);
         assert_eq!(stored_owner(&st, "nn/8"), None, "[{}] and still no owner recorded", be.name);
+    }
+}
+
+/// 24. A BINARY `PUT` by a named caller on an EXISTING ownerless object lands the blob and
+/// records no owner (the review's I2; restact#254 F1, orchestrator ruling 90). Red when the
+/// blob path stamps the caller on an existing ownerless object.
+#[tokio::test]
+async fn f1_blob_put_on_existing_ownerless_object_never_records_an_owner() {
+    for be in backends() {
+        let st = state_on(be.store.clone());
+        let carol = token("carol");
+        seed_ownerless(&st, "nn/9");
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/nn/9")
+            .header(header::AUTHORIZATION, format!("Bearer {carol}"))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from(vec![1u8, 2, 3]))
+            .unwrap();
+        let resp = router(&st).oneshot(req).await.expect("response");
+        assert!(resp.status().is_success(), "[{}] blob PUT: {}", be.name, resp.status());
+        let attrs = st.store.get_attrs("nn/9").unwrap();
+        assert!(attrs.contains_key("$blob"), "[{}] the blob must land (vacuity): {attrs:?}", be.name);
+        assert_eq!(stored_owner(&st, "nn/9"), None, "[{}] carol's blob PUT must not claim the object", be.name);
+    }
+}
+
+/// 25. M6 (restact#254 F1 review): does a bearer whose `sub` is literally "anonymous" verify,
+/// and does the owner-equality that ruling 84 relies on then let it re-policy an ownerless
+/// object? Determined by execution (2026-10-12): YES. Such a token verifies and its `$policy`
+/// write on an ownerless object is admitted (204), because an absent owner resolves to the
+/// subject "anonymous". This pins the CURRENT behavior so a fix flips it deliberately; it is a
+/// pre-existing alias, not fixed in this PR.
+#[tokio::test]
+async fn f1_m6_bearer_with_sub_anonymous_probe() {
+    for be in backends() {
+        let st = state_on(be.store.clone());
+        let tok = token("anonymous");
+        seed_ownerless(&st, "nn/10");
+        let r = call(&st, "PUT", "/v1/nn/10", Some(&tok), Some(json!({"$policy": {"write": ["owner"]}}))).await;
+        eprintln!("M6 [{}] sub=anonymous $policy write -> {} {}", be.name, r.status, r.text);
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.text);
     }
 }

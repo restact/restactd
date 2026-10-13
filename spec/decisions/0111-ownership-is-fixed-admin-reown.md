@@ -123,6 +123,13 @@ Consequences of the rule as stated:
 - On a secrets mount, a `value`-bearing `PUT` already refuses every `$`-member (`400`,
   ADR-0087). A `PUT` there without `value` takes the ordinary path and this rule.
 - Verbs still cannot write `$owner`: `object.set`/`set-at` refuse every reserved name (ADR-0033).
+- A bound `object.set` that **creates** an object records the frame principal as its owner, as
+  `set-at` does for the same frame: the invoker, or the deployer under `runs_as=owner`.
+- **No write records an owner on an existing ownerless object.** Ownerless legacy data stays
+  ownerless whoever writes it, so a later writer can never claim it.
+- An ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it: a
+  named caller is refused `403`. Data-member writes to it keep their first-writer semantics
+  (admitted, and they claim nothing).
 
 **Verb plane.** `PUT …:verb/policy` keeps its `manage` gate (owner only, ADR-0060 D3) and its
 `If-Match` handling. Once the body parses, its `owner` member is read like this:
@@ -475,6 +482,10 @@ The runner gains `RESTACT_TOKEN_OPERATOR`. The script mints it and starts both b
 
 ## Consequences
 
+- **Behavior change for public instance verbs.** A public verb that is not `runs_as=owner`, on a
+  path with no `$policy`, now admits only the first creator's later writes: the first invoker's
+  bound `set` creates the object and owns it, and a second invoker is refused `403`. Before, the
+  object stayed ownerless and every caller could write it.
 - **Host.**
   - `wasm_exec/data.rs` `check_object_write`'s `$owner` block gains the value-equality condition.
   - `management.rs`'s policy `PUT` gains the `owner` table in D1.

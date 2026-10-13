@@ -1204,8 +1204,8 @@ impl ExecCtx {
         // Was-created (ADR-0035): true iff the object had NO stored data before this
         // write — the same notion of existence the object listing (`GET /v1`) uses, so
         // a `PUT` to an object that already exists (however it was first written —
-        // data-plane PUT, `object.set-at`, OR the buffered `object.set`, which does
-        // NOT stamp `$owner`) is correctly an `onChange`, not an `onCreate`. Decided
+        // data-plane PUT, `object.set-at`, OR the buffered `object.set`, which stamps
+        // `$owner` only when it creates) is correctly an `onChange`, not an `onCreate`. Decided
         // UNDER the write lock that serializes the write, so the classification can't
         // race a concurrent first PUT (a pre-read outside the lock could mis-fire
         // `onCreate` twice).
