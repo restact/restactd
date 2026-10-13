@@ -17,14 +17,14 @@ DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
 COUNTER=site/examples/counter.js  # JavaScript counter fixture (source) for data-properties
-LOG="${TMPDIR:-/tmp}/restact-conformance.log"
+LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX.log")"
 # The port the host under test binds (loopback). Default 8080 keeps CI unchanged; on a shared
 # box where 8080 belongs to something else, set RESTACT_CONFORMANCE_PORT to a free port.
 PORT="${RESTACT_CONFORMANCE_PORT:-8080}"
 HOST=
 SECRET="conf-secret-$$"
 
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; }
+cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -f "$LOG"; }
 trap cleanup EXIT
 
 # Mint HS256 test tokens (so the suite can exercise authorization). If openssl
@@ -106,7 +106,11 @@ run_against() {
   # Generous window for a cold CI runner: the host AOT-compiles the JS runner +
   # the larger (~3.5 MB) monty Python runner + examples + docs renderer at
   # bootstrap before binding (minutes cold on a debug host). Breaks early when ready.
-  for _ in $(seq 1 3000); do curl -sf localhost:$PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+  for _ in $(seq 1 3000); do
+    curl -sf localhost:$PORT/healthz >/dev/null 2>&1 && break
+    kill -0 "$HOST" 2>/dev/null || { echo "host ($label) exited before it was ready; log follows:"; cat "$LOG" 2>/dev/null; exit 2; }
+    sleep 0.1
+  done
   if ! curl -sf localhost:$PORT/healthz >/dev/null 2>&1; then
     echo "host ($label) did not start within 300s; log follows:"; cat "$LOG" 2>/dev/null
     kill "$HOST" 2>/dev/null; exit 2

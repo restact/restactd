@@ -1510,14 +1510,19 @@ the host stores. The reservation's purpose is that `actor()` and the provenance 
 be trusted to name a client, and that holds: the actor slot cannot be spoofed by a principal.
 
 **Honest limit 23. A `client:` string can still appear in a stored subject slot.**
-- The owner of a verb can set its policy `owner` to `client:abc123` (`PUT <route>/policy`), and an
-  object's `$owner` can be transferred to it, exactly as either can be set to any other subject.
-  `runs_as=owner` frames and the provenance `subject` then read `client:abc123`. `caller.actor()` is
-  still null and provenance carries no `actor` member in that case. This is the ownership-transfer
-  question tracked in restact#254, not a new hole, and the host does not refuse one prefix at those
-  write sites.
-- **Consumers MUST identify a client only by the `actor` member (`kind:"client"`) of provenance or
-  `actor()`, never by a subject's prefix.**
+- Until restact#254 lands (ownership is to become fixed), the owner of a verb can set its policy
+  `owner` to `client:abc123` (`PUT <route>/policy`), and an object's `$owner` can be transferred to
+  it, exactly as either can be set to any other subject. `runs_as=owner` frames and the provenance
+  `subject` then read `client:abc123`. `caller.actor()` is null in that case unless a delegation
+  bounds the frame, and then it is that delegation's real actor; the slot is not spoofed. This is the
+  ownership-transfer question tracked in restact#254, not a new hole, and the host does not refuse
+  one prefix at those write sites. Data written before #254 keeps its subjects.
+- **Consumers MUST identify a client only by the `actor` value, never by a subject's prefix.** The
+  provenance `actor` member, event-payload `actor` and `actor()` are bare id strings (no `kind`): a
+  value there names a client exactly when it begins with the bytes `client:`. That is safe because
+  D8 refuses every credential carrying that prefix at exchange, so a principal actor can never take
+  such an id. In the grants API (not provenance) use the grant's `actor.kind == "client"`. Never
+  read a `subject` member's prefix.
 - Lookalike prefixes (a Cyrillic `с` in `сlient:`, `Client:`, full-width forms) are not reserved.
   They are ordinary subjects, and a consumer MUST NOT read them as clients either, nor rely on how
   a raw id looks.

@@ -2766,6 +2766,12 @@ async fn authenticate_request_inner(
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
 fn reserve_client_subject(p: Principal, detail: &str) -> Result<Principal, Response> {
     if client_subjects_reserved() && p.subject.as_deref().is_some_and(|s| s.starts_with("client:")) {
+        // One operator-visible line (like the OIDC rejection above); it names neither the
+        // subject nor any token byte, so the log is no oracle either.
+        tracing::warn!(
+            target: telemetry::facade::TARGET_AUTH,
+            "auth: refused a credential whose subject uses the reserved `client:` prefix (ADR-0109 D8)"
+        );
         return Err(problem(StatusCode::UNAUTHORIZED, "unauthorized", detail.into(), ""));
     }
     Ok(p)
