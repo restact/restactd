@@ -217,6 +217,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.reset_policy.is_some() {
         features.push("admin-reset");
     }
+    // Operator reown (ADR-0111 D6): `POST /admin/reown`, advertised exactly when
+    // `RESTACT_ADMIN_REOWN` configures it (the route 404s otherwise).
+    if state.reown_policy.is_some() {
+        features.push("admin-reown");
+    }
     // Durable checkpoints (ADR-0048): advertised when the manual endpoint OR
     // the interval loop is configured — either way `@host/checkpoint` carries
     // lifecycle events a world can usefully subscribe to. Suppressed when the
@@ -757,6 +762,7 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         }
     }

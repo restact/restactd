@@ -1568,8 +1568,8 @@ bridge-side, so one rule holds on every path-shaped argument.
   `verb_history` is needed to name one source version.
 - **`set_verb_policy` merges per action**: only the actions named are sent, an absent action keeps
   its value on the host. A non-object policy is `invalid_params`. An `owner` key (any case) is
-  refused with a tool error: the host would reassign ownership, the bridge offers no ownership
-  transfer and the web UI has none, so channel parity holds by omission.
+  refused with a tool error: a verb's owner is fixed on the host (ADR-0111: ownership never changes hands, so there is
+  no ownership transfer) and the web UI has none, so channel parity holds by omission.
 - **`set_verb_props`** takes an ARRAY (the host's body; an object is a 400 there), sent bare.
 - **No `if_match`** on `set_verb_policy`, `set_verb_props`, `rollback_verb`, `delete_verb`: the host
   ignores it on those routes until its PR B, so it is refused at call time (D22) and absent from

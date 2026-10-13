@@ -117,7 +117,7 @@ pub(crate) fn mk_state(
 /// Like `mk_state`, but with an explicit object-binding mode (ADR-0030) so HTTP
 /// tests can exercise the coupled (`auto-create`/`strict`) deploy gate + DELETE
 /// cascade.
-fn mk_state_bound(
+pub(crate) fn mk_state_bound(
     exec: Arc<dyn crate::executors::Executor>,
     jwt: Option<Vec<u8>>,
     trusted_headers: crate::auth::TrustedHeaders,
@@ -162,6 +162,7 @@ fn mk_state_bound(
         // Admin reset (ADR-0047): off by default; reset tests override via
         // `with_reset_policy` before building any request.
         reset_policy: None,
+        reown_policy: None,
         wasm_permits: 256,
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
@@ -271,6 +272,15 @@ fn with_reset_policy(state: Arc<AppState>, tokens: &[&str]) -> Arc<AppState> {
     let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
     let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
     st.reset_policy = Some(crate::policy::parse_subjects(&toks));
+    Arc::new(st)
+}
+
+/// The same state with the admin-reown policy configured (ADR-0111 tests). Call BEFORE any
+/// router/request holds a second `Arc` reference.
+pub(crate) fn with_reown_policy(state: Arc<AppState>, tokens: &[&str]) -> Arc<AppState> {
+    let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.reown_policy = Some(crate::policy::parse_subjects(&toks));
     Arc::new(st)
 }
 
@@ -574,6 +584,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
             1000,
         )),
         reset_policy: None,
+        reown_policy: None,
         wasm_permits: 256,
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
@@ -1449,6 +1460,28 @@ async fn management_plane_code_policy_meta_lifecycle() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = get(&st, "/v1/mgmt:op/code").await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// A `$`-prefixed name is reserved (it is never a client or verb data property), so a props
+/// declaration naming one is refused (restact#254 F5): declaring a `final` `$owner` would
+/// otherwise make the owner's own restatement of it a 409. Nothing is stored.
+#[tokio::test]
+async fn management_props_refuses_a_dollar_prefixed_name() {
+    let demo = require_demo_adr0108!();
+    let st = fresh_state();
+    deploy_demo(&st, "verb=propz:dollar&kind=function", &demo).await;
+    for body in [
+        &br#"[{"name":"$owner"}]"#[..],
+        &br#"[{"name":"ok"},{"name":"$policy","final":true}]"#[..],
+        &br#"{"dataProperties":[{"name":"$x"}]}"#[..],
+    ] {
+        let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(body));
+    }
+    let (_, b) = get(&st, "/v1/propz:dollar/props").await;
+    assert!(!b.contains("$owner") && !b.contains("$policy") && !b.contains("\"ok\""), "{b}");
+    let (s, _, _) = send(&st, put_json("/v1/propz:dollar/props", br#"[{"name":"ok"}]"#)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]
@@ -4606,10 +4639,10 @@ async fn object_policy_read_back_gated_by_manage_authority() {
 }
 
 #[tokio::test]
-async fn object_ownership_transfer_owner_only() {
-    // ADR-0034: the CURRENT owner may transfer `$owner` via the data plane; a mere
-    // write-manager (delegated via `$policy.write`) may NOT seize ownership; after a
-    // transfer the new owner gains authority and the old owner loses it.
+async fn object_ownership_is_fixed() {
+    // ADR-0111 D1 (supersedes ADR-0034's transfer): `$owner` is fixed at creation. A
+    // write-manager may not seize it, the owner may not give it away, and the owner may
+    // restate it (a no-op).
     let st = auth_state();
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
@@ -4626,8 +4659,7 @@ async fn object_ownership_transfer_owner_only() {
         .await,
         StatusCode::NO_CONTENT
     );
-    // bob is a write-manager but NOT the owner → may not transfer ownership; carol
-    // (no authority) certainly cannot.
+    // bob is a write-manager but NOT the owner; carol has no authority.
     assert_eq!(
         put_json_as(&st, "/v1/proj", &bob, br#"{"$owner":"bob"}"#).await,
         StatusCode::FORBIDDEN
@@ -4636,33 +4668,29 @@ async fn object_ownership_transfer_owner_only() {
         put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"carol"}"#).await,
         StatusCode::FORBIDDEN
     );
-    // An empty subject is a malformed value → 400 (caught at input validation).
+    // An empty subject is a malformed value -> 400 (caught at input validation).
     assert_eq!(
         put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":""}"#).await,
         StatusCode::BAD_REQUEST
     );
 
-    // alice (the owner) transfers ownership to carol.
+    // The owner cannot give ownership away.
     assert_eq!(
         put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"carol"}"#).await,
+        StatusCode::FORBIDDEN
+    );
+    // Restating the current owner is a no-op.
+    assert_eq!(
+        put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"alice"}"#).await,
         StatusCode::NO_CONTENT
     );
 
-    // The transfer took effect: carol is now owner (the manage-gated read echoes it),
-    // alice can no longer transfer, and carol can transfer again.
-    let (s, body) = get_as(&st, "/v1/proj?meta=policy", &carol).await;
+    // The owner read-back is unchanged.
+    let (s, body) = get_as(&st, "/v1/proj?meta=policy", &alice).await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert!(
-        body.contains("\"owner\":\"carol\""),
-        "owner is now carol: {body}"
-    );
-    assert_eq!(
-        put_json_as(&st, "/v1/proj", &alice, br#"{"$owner":"alice"}"#).await,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        put_json_as(&st, "/v1/proj", &carol, br#"{"$owner":"alice"}"#).await,
-        StatusCode::NO_CONTENT
+        body.contains("\"owner\":\"alice\""),
+        "owner is still alice: {body}"
     );
 }
 
@@ -6704,6 +6732,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         description: None,
         runs_as_owner: false,
         invoker_grant: false,
+        paused: false,
         deployed_by: None,
     };
     let n = 10_000_000u64;
@@ -9688,6 +9717,7 @@ fn oidc_state() -> Arc<AppState> {
             1000,
         )),
         reset_policy: None,
+        reown_policy: None,
         wasm_permits: 256,
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
@@ -11513,14 +11543,15 @@ async fn object_binding_strict_refuses_wildcard_rooted_verb() {
 #[tokio::test]
 async fn object_binding_delete_cascade_is_fail_closed_on_foreign_verb() {
     // SEC-2: the object-DELETE cascade must NOT remove a verb the caller could not
-    // delete directly. Build a divergence (a verb on Alice's object owned by Bob via
-    // an owner transfer) and confirm Alice's object DELETE is REFUSED rather than
-    // cascading Bob's verb away.
+    // delete directly. Build a divergence (a verb on Alice's object owned by Bob)
+    // WITHOUT an owner transfer (ADR-0111 removed it): seed the owner through the
+    // store, as an operator-side `admin-reown` or a legacy record would leave it, and
+    // confirm Alice's object DELETE is REFUSED rather than cascading Bob's verb away.
     let demo = require!(read_artifact(DEMO), "demo.wasm");
     let store = Arc::new(MemStore::new());
-    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let exec = Arc::new(WasmtimeExecutor::new(store.clone()).expect("exec"));
     let st = mk_state_bound(
-        Arc::new(exec),
+        exec.clone(),
         Some(TEST_SECRET.to_vec()),
         Default::default(),
         crate::policy::ObjectBinding::AutoCreate,
@@ -11534,15 +11565,11 @@ async fn object_binding_delete_cascade_is_fail_closed_on_foreign_verb() {
             .0,
         StatusCode::CREATED
     );
-    // Alice (the object owner) transfers the verb to Bob via PUT :policy.
-    let xfer = Request::builder()
-        .method("PUT")
-        .uri("/v1/proj:v/policy")
-        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(&br#"{"owner":"bob","write":"owner"}"#[..]))
-        .unwrap();
-    assert_eq!(send(&st, xfer).await.0, StatusCode::NO_CONTENT);
+    // Seed the divergence: the verb record on Alice's object is owned by Bob.
+    let mut rec = store.deployment("proj:v").unwrap().expect("record exists");
+    rec.owner = "bob".to_string();
+    store.put_deployment(&rec).unwrap();
+    exec.reload_route("proj:v");
     // A direct verb delete by Alice is now refused (the verb is Bob's)...
     let del_verb = Request::builder()
         .method("DELETE")

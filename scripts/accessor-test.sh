@@ -90,13 +90,13 @@ suite() {
   body "[$m] effective fills write default"       '"write":["owner"]' -X GET "$B/v1/raw/1?meta=policy"
   body "[$m] raw shows write unset (empty)"       '"write":[]' -X GET "$B/v1/raw/1?meta=policy&raw=1"
 
-  say "[$m] Ownership transfer (\$owner, owner-only, ADR-0034)"
-  # write=public keeps anonymous a MANAGER (so it can still read the policy) but the
-  # transfer gate is OWNER-only — a write-manager cannot seize ownership.
+  say "[$m] Ownership is fixed (\$owner may only restate the owner, ADR-0111)"
+  # write=public keeps anonymous a MANAGER (so it can still read the policy). Nobody,
+  # the owner included, can change who owns the object; restating the owner is a no-op.
   code "[$m] PUT own/1 (write=public) -> 204"    204 -X PUT -H "$JA" -d '{"a":"1","$policy":{"write":["public"]}}' "$B/v1/own/1"
-  code "[$m] owner transfers \$owner -> bob 204" 204 -X PUT -H "$JA" -d '{"$owner":"bob"}' "$B/v1/own/1"
-  body "[$m] owner is now bob"                    '"owner":"bob"' -X GET "$B/v1/own/1?meta=policy"
-  code "[$m] write-manager non-owner transfer 403" 403 -X PUT -H "$JA" -d '{"$owner":"anonymous"}' "$B/v1/own/1"
+  code "[$m] owner gives \$owner -> bob 403"      403 -X PUT -H "$JA" -d '{"$owner":"bob"}' "$B/v1/own/1"
+  body "[$m] owner is still anonymous"            '"owner":"anonymous"' -X GET "$B/v1/own/1?meta=policy"
+  code "[$m] owner restating \$owner -> 204"      204 -X PUT -H "$JA" -d '{"$owner":"anonymous"}' "$B/v1/own/1"
   code "[$m] empty \$owner -> 400"                400 -X PUT -H "$JA" -d '{"$owner":""}' "$B/v1/own/1"
 
   say "[$m] Property value inheritance (REST and via a verb)"

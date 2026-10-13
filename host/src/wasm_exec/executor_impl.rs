@@ -73,6 +73,9 @@ impl Executor for WasmtimeExecutor {
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         WasmtimeExecutor::verb_info(self, route)
     }
+    fn verb_paused(&self, route: &str) -> bool {
+        WasmtimeExecutor::verb_paused(self, route)
+    }
     fn replace_code(
         &self,
         route: &str,
@@ -107,6 +110,14 @@ impl Executor for WasmtimeExecutor {
         props: Vec<PropertyDefRecord>,
     ) -> Option<std::result::Result<(), DeployError>> {
         WasmtimeExecutor::set_properties(self, route, props)
+    }
+    fn reown(
+        &self,
+        route: &str,
+        from: &str,
+        to: &str,
+    ) -> Option<std::result::Result<crate::executors::ReownVerbOutcome, DeployError>> {
+        WasmtimeExecutor::reown(self, route, from, to)
     }
     fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
         WasmtimeExecutor::verb_history(self, route)

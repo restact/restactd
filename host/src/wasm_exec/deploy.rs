@@ -204,6 +204,7 @@ impl WasmtimeExecutor {
             description,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by,
         } = opts;
         validate_verb_name(route)?;
@@ -270,7 +271,13 @@ impl WasmtimeExecutor {
         // triple against to decide whether to push a history entry.
         let prior_rec: Option<DeploymentRecord> = self.store.deployment(route).ok().flatten();
         let prior_props: Vec<PropertyDefRecord> =
-            prior_rec.as_ref().map(|r| r.data_properties.clone()).unwrap_or_default();
+            prior_rec
+                .as_ref()
+                .map(|r| {
+                    // ADR-0111 F5: a legacy stored `$`-named declaration stays inert across redeploys.
+                    r.data_properties.iter().filter(|p| !p.name.starts_with('$')).cloned().collect()
+                })
+                .unwrap_or_default();
 
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
@@ -300,6 +307,7 @@ impl WasmtimeExecutor {
             source_sha256: None,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by: None,
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,
@@ -340,6 +348,7 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
+                paused,
                 native: None,
             },
         );
@@ -415,6 +424,7 @@ impl WasmtimeExecutor {
             description,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by,
         } = opts;
         validate_verb_name(route)?;
@@ -493,7 +503,13 @@ impl WasmtimeExecutor {
         // triple comparison below.
         let prior_rec: Option<DeploymentRecord> = self.store.deployment(route).ok().flatten();
         let prior_props: Vec<PropertyDefRecord> =
-            prior_rec.as_ref().map(|r| r.data_properties.clone()).unwrap_or_default();
+            prior_rec
+                .as_ref()
+                .map(|r| {
+                    // ADR-0111 F5: a legacy stored `$`-named declaration stays inert across redeploys.
+                    r.data_properties.iter().filter(|p| !p.name.starts_with('$')).cloned().collect()
+                })
+                .unwrap_or_default();
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
@@ -522,6 +538,7 @@ impl WasmtimeExecutor {
             imports: runtime.imports.clone(),
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by: None,
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,
@@ -552,6 +569,7 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
+                paused,
                 native: None,
             },
         );
@@ -610,6 +628,7 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         }
     }

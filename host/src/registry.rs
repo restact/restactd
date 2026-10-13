@@ -75,6 +75,8 @@ pub struct DeployedVerb {
     /// returns none in every frame this verb runs in, regardless of whether an
     /// ancestor frame switched authority.
     pub invoker_grant: bool,
+    /// ADR-0111 D4: a paused lifecycle hook is not fired. Never in `VerbInfo`.
+    pub paused: bool,
     /// Native (host-implemented) verb (ADR-0052): when set, the verb is dispatched
     /// to this host Rust function instead of compiling/instantiating wasm — but
     /// still resolves, composes, ACL-gates, and bills like any verb. `None` for an
@@ -282,6 +284,11 @@ impl Registry {
         object_path: &str,
         name: &str,
     ) -> Option<(PropertyDef, String, String)> {
+        // `$`-prefixed names are host-reserved (ADR-0111 F5): never declarable, so
+        // never resolved, even if a legacy record or an in-memory insert carries one.
+        if name.starts_with('$') {
+            return None;
+        }
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
@@ -619,6 +626,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             native: None,
         }
     }
@@ -861,6 +869,23 @@ mod tests {
         assert_eq!(names, vec!["theme".to_string()]);
         // A path with no declarations resolves to nothing.
         assert!(r.effective_properties("widgets/9").is_empty());
+    }
+
+    /// ADR-0111 F5 / RULING 113: `$`-prefixed names are host-reserved, so
+    /// `resolve_property` returns None for them even when a verb in the registry
+    /// declares one (a legacy record re-inserted by a redeploy). A non-reserved
+    /// declaration on the same verb still resolves.
+    #[test]
+    fn resolve_property_is_none_for_declared_dollar_names() {
+        let r = Registry::new();
+        r.insert(
+            "docs/{id}",
+            "probe",
+            dv_with_props(VerbKind::Action, vec![pdef("$policy"), pdef("$sys"), pdef("title")]),
+        );
+        assert!(r.resolve_property("docs/1", "$policy").is_none());
+        assert!(r.resolve_property("docs/1", "$sys").is_none());
+        assert!(r.resolve_property("docs/1", "title").is_some(), "control: normal names resolve");
     }
 
     #[test]

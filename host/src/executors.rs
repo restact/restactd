@@ -13,6 +13,26 @@ use crate::policy::Policy;
 use crate::quota::QuotaHit;
 use crate::registry::VerbInfo;
 use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
+/// What a reown changed on one verb (ADR-0111 D3's response entry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReownVerbOutcome {
+    pub runs_as_cleared: bool,
+    pub invoker_cleared: bool,
+    pub paused: bool,
+}
+
+impl ReownVerbOutcome {
+    /// The outcome a reown of `rec` has (also what a `dryRun` reports).
+    pub fn for_record(rec: &crate::store::DeploymentRecord) -> Self {
+        let (_, verb) = crate::wasm_exec::split_route(&rec.route);
+        ReownVerbOutcome {
+            runs_as_cleared: rec.runs_as_owner,
+            invoker_cleared: rec.invoker_grant,
+            paused: crate::wasm_exec::is_lifecycle_hook(verb),
+        }
+    }
+}
+
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind};
 
 /// A bare object's representation for one data-plane GET: its binary value, its
@@ -128,6 +148,9 @@ pub trait Executor: Send + Sync {
 
     /// The resolved verb's descriptor (`meta` property).
     fn verb_info(&self, route: &str) -> Option<VerbInfo>;
+    /// ADR-0111 D4: whether the verb `route` resolves to is a paused lifecycle hook.
+    /// Meta-only; never in `VerbInfo` or discovery.
+    fn verb_paused(&self, route: &str) -> bool;
 
     /// Replace an existing verb's code, preserving its other metadata.
     /// `deployed_by` (ADR-0089) is the identity performing this replace call.
@@ -167,6 +190,12 @@ pub trait Executor: Send + Sync {
         route: &str,
         props: Vec<PropertyDefRecord>,
     ) -> Option<Result<(), DeployError>>;
+
+    /// ADR-0111 D3: move ONE verb's ownership `from` -> `to` as a single deployment-record
+    /// write, clearing `runs_as_owner` and the invoker grant and pausing a lifecycle hook. The
+    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::with_verb_key`).
+    /// `None` when the route has no stored deployment or its owner is no longer `from`.
+    fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>>;
 
     /// The full deployment record at EXACT `route` — current triple, owner,
     /// attribution, and the bounded history ring (ADR-0089 D3). Never blob

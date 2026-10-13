@@ -104,12 +104,18 @@ Boundaries (ADR-0023):
     current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
     `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
     `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty).
-  - `$owner` — ownership **transfer**: `PUT /v1/<obj> {"$owner":"<subject>"}` reassigns the owner,
-    permitted **owner-only** (the current owner; a delegated write-manager cannot seize it — *grant*
-    authority via `$policy.write`, *transfer* via `$owner`). An empty subject is `400`. **Transfer is
-    irreversible by the prior owner** and the subject isn't validated (like POSIX `chown`): a typo
-    leaves the object unmanageable. Under the anonymous-open default any client can transfer an
-    anonymous-owned object away — one more reason to enable auth before exposing a host.
+  - `$owner` — **ownership is fixed** (ADR-0111): no write changes it. `PUT /v1/<obj> {"$owner":"<subject>"}`
+    is admitted only from the object's current owner **and** only when the value equals that owner
+    (after the usual trim), which is a no-op, so a GET-then-PUT keeps working. Any other value, or any
+    other caller, is `403` and the write changes nothing; an empty or non-string `$owner` is `400`.
+    There is no transfer: *grant* access with `$policy` instead (sharing lends access without moving
+    the owner), and copy an object to give someone their own. The one recovery path is the operator's
+    [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown). A creating write by an
+    authenticated caller that carries `$owner` stays `403`, because an absent object's effective
+    owner is `anonymous`. An object a verb creates with a bound `object.set` records the frame
+    principal as its owner, and no write records an owner on an existing ownerless object. An
+    ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it (a named
+    caller is refused unless the object's write policy admits the caller); data-member writes to it are admitted as before and claim nothing.
 - **`shared`-scoped properties are not writable here** (`403`) — they're single-valued on the
   definition object; write them through a verb's `object.set`. They're also excluded from `GET`
   (they aren't part of a concrete object's representation).
@@ -308,9 +314,9 @@ methods. The conventional (RECOMMENDED, not required) names:
 | Property | `GET` | `PUT` | `DELETE` | Notes |
 |---|---|---|---|---|
 | `…/code` | read effective code (`Accept` negotiates source vs. wasm); `ETag` = sha256 of the source (or the component) | upload/replace (`Content-Type` = language) | remove | wrong type → `415`; oversized → `413` |
-| `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`) | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
+| `…/policy` | read the authorization policy (with its own `ETag`†) | set the actions you send (omitted actions keep their value; fail-closed validation → `400`); owner-only (`manage`); the `owner` member can only restate the current owner | — | `{owner, read, execute, write}`; each action is one matcher or an OR-list |
 | `…/meta` | owner, kind, limits, signature, declared caps + call graph | — | — | read-only |
-| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations | — | the data-property profile |
+| `…/props` | declared data properties (with its own `ETag`†) | replace the declarations (a name beginning `$` is reserved → `400`) | — | the data-property profile |
 
 Each policy action (`read`/`execute`/`write`) is an OR-list of **canonical subject matchers** —
 `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (ADR-0007; the
@@ -325,6 +331,18 @@ back as an array. A verb created through `POST /v1/modules` starts owner-only fo
 (feature `verb-private-default`); `exec=public` opens `execute`. An action omitted from a
 `PUT …/policy` keeps its current value (ADR-0108 D14), so `{"execute":"owner"}` narrows `execute`
 and leaves `read` and `write` alone. An unrecognized matcher or an empty list → `400`.
+
+A verb's owner is fixed (ADR-0111). The `owner` member of a `PUT …/policy` body is read like this:
+
+| `owner` member | Result |
+|---|---|
+| absent | the owner is kept |
+| a string exactly equal to the current owner (no trimming, no case folding) | no-op; the rest of the body applies |
+| a string that differs | `403` `forbidden`; nothing in the body is applied |
+| present but not a string | `400` `invalid-input` |
+
+Re-registration, `PUT …/code`, `PUT …/props` and rollback keep the owner too. Ownership never changes
+hands except through the operator's [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown).
 
 † **Conditional management (feature `verb-conditional-requests`, ADR-0108).** `code`, `policy` and
 `props` each carry their own `ETag`, and a policy change never invalidates a code tag (or the
@@ -477,6 +495,7 @@ owner-filtered (feature token `operations-listing`).
 | `GET /healthz` | Liveness probe (`ok`). |
 | `POST /admin/reset` | Operator clean-reset (ADR-0047, opt-in) — see below. |
 | `POST /admin/checkpoint` | Durable checkpoint (ADR-0048, opt-in) — see below. |
+| `POST /admin/reown` | Operator ownership recovery (ADR-0111, opt-in) — see below. |
 | `GET /` and the site pages | The static website + in-browser playground — opt-in, `RESTACT_BUILTIN_SITE=1` ([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)); off by default. |
 | In-repo docs | The host serves curated documentation directories (`spec/`, `openapi/`, `examples/`, `conformance/`, `wit/`, `docs/`) read-only, restricted to documentation file types — the same opt-in switch as the site above (ADR-0106); off by default. |
 
@@ -512,6 +531,65 @@ and the `admin-reset` discovery feature token is omitted. With auth configured, 
 ```sh
 POST /admin/reset              # → 200 {"reset":true}
 ```
+
+Name a **dedicated operator subject** in `RESTACT_ADMIN_RESET` (and in `RESTACT_ADMIN_REOWN`, below),
+one that is used for nothing else. The gate matches the caller's subject, so any full bearer minted
+under that subject carries the same power, for example a user bearer that a plugin minted for it.
+Only delegated and path-scoped tokens are refused.
+
+### Operator ownership recovery (`POST /admin/reown`)
+
+Ownership is fixed ([ADR-0111](../spec/decisions/0111-ownership-is-fixed-admin-reown.md)), so
+nothing an owner has can change hands by an ordinary write. If an owner leaves, their verbs and
+roots would freeze; this route is the one recovery. It moves the verbs and objects that one subject
+owns, under one path, to another subject.
+
+**OFF by default.** Enable with `RESTACT_ADMIN_REOWN=<sub:…,sub:…>`: `sub:` matchers only, none of
+them `sub:anonymous`, and authentication must be configured. Anything else leaves the route off and
+prints a boot `warning:` line. Unconfigured, the route answers `404` (`OPTIONS` too) and discovery
+omits the `admin-reown` feature token. Name a **dedicated operator subject** here: a full bearer
+minted under that subject has the same power (only delegated and path-scoped tokens are refused).
+
+Gate order: off `404` (whatever the body size); then the 64 KiB body cap, `413`, **before
+authentication** (so an anonymous caller or a non-operator also gets `413` for an oversized body);
+then an invalid credential `401`; a path-scoped sub-token `403`; anonymous `401`; a caller matching
+no configured subject `403`; then the body, `400` `invalid-input` when invalid.
+
+```sh
+POST /admin/reown   Content-Type: application/json
+{ "from": "bob", "to": "carol", "path": "ws/acme", "subtree": true, "dryRun": false }
+# → 200 {"from":"bob","to":"carol","path":"ws/acme","subtree":true,"dryRun":false,
+#        "verbs":[{"route":"ws/acme/{id}:onCreate","runsAsCleared":false,"invokerCleared":false,"paused":true}],
+#        "objects":12,"skipped":{"secretSlots":1}}
+```
+
+A body is `400` when it has an unknown member; when `from` or `to` is missing, not a string, empty
+after trimming, has leading or trailing whitespace, or contains a control character; when
+`from == to`; when `to` is `anonymous` or begins `client:`; when `path` is missing or not a
+data-plane object path (no leading `/`, no `v1/` prefix, no `:`, no `@` segment, no `..` or empty
+segment, nothing at or under the reserved delegation paths); or when `subtree` or `dryRun` is not a
+boolean. `from: "anonymous"` is allowed. The request body is limited to about 64 KiB: a larger one is
+`413` (and with the route off, `404`).
+
+What moves, and what does not:
+
+- Selection is literal and owner-filtered: an object whose path equals `path` (or, with `subtree`,
+  lies under it) **and** whose stored owner is `from`, and a stored verb deployment whose route's
+  object part matches the same way **and** whose owner is `from`. Native verbs are never selected.
+- A moved verb takes the new owner, loses `runs_as=owner` and the invoker grant, and, if it is a
+  lifecycle hook (`onCreate`, `onChange`, `onDelete`), is **paused**: it does not fire until its new
+  owner redeploys its code. The new owner re-opts in with their own credential. Policies are kept.
+- A moved object changes only its owner. No hook fires and no event is published.
+- **Not moved:** schedules and subscriptions (they keep firing as their registrant), grants and
+  sub-tokens (the subject's own credentials), and secret-mount slots (skipped and counted in
+  `skipped.secretSlots`).
+- `dryRun: true` validates, selects and reports, and writes nothing.
+- Each item is atomic; the call as a whole is not. A part-way store error is `500` `store-error`
+  carrying the `verbs`, `objects` and `skipped` counts already done, and a retry finishes the move.
+  A `PUT …/policy` that races a reown of the same verb answers `409 conflict`.
+- Each non-dry-run call writes one operator-log line on `restact.mgmt`. A call that stopped part-way
+  (a store error, or a panic in the move) ends its line with ` (stopped part-way)`; a completed call's
+  line never does. The line is written even when the client disconnects mid-call.
 
 ### Durable checkpoint (`POST /admin/checkpoint`)
 

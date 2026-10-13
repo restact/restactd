@@ -679,6 +679,7 @@ async fn upload_module_inner(
         description,
         runs_as_owner,
         invoker_grant,
+        paused: false,
         deployed_by,
     };
     // `application/wasm` is a component, deployed directly. Any other media type
@@ -754,7 +755,7 @@ async fn upload_module_inner(
                 });
             }
             // D2: an authorized non-owner replacement is a CODE grant, never an
-            // ownership transfer, a policy reset, or a loan of the owner's
+            // ownership change, a policy reset, or a loan of the owner's
             // execution authority. The owner branch keeps today's semantics
             // unchanged (including anonymous callers replacing an
             // anonymous-owned verb on a no-auth host).
@@ -1374,7 +1375,8 @@ fn property_op_locked(
             // the host with its own registry (the `policy` property row already
             // reads `read, manage`) and closes the owner-reassignment /
             // owner-lockout hole a `write`-grantee would otherwise have via the
-            // body's `owner` field (`parse_policy_body` below).
+            // body's `owner` field (`parse_policy_body` below, which since ADR-0111 D1
+            // refuses any owner change outright).
             if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
                 return r;
             }
@@ -1388,13 +1390,27 @@ fn property_op_locked(
             }
             let np = match parse_policy_body(&body, &policy) {
                 Ok(p) => p,
-                Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
+                Err(PolicyBodyError::Invalid(m)) => {
+                    return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
+                }
+                // ADR-0111 D1: ownership is fixed; nothing in the body applies.
+                Err(PolicyBodyError::OwnerChange) => {
+                    return problem(
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        format!("the owner of '{route}' cannot be changed (ownership is fixed)"),
+                        route,
+                    )
+                }
             };
             match state.exec.set_policy(route, np.clone(), deployed_by.clone()) {
                 Some(Ok(())) => {
                     // Read back, so the tag equals the next GET's.
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
                     no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
+                }
+                Some(Err(DeployError::Conflict(m))) => {
+                    problem(StatusCode::CONFLICT, "conflict", m, route)
                 }
                 Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
@@ -1405,10 +1421,14 @@ fn property_op_locked(
                 return r;
             }
             match state.exec.verb_info(route) {
-                Some(info) => json_response(
-                    StatusCode::OK,
-                    serde_json::json!({ "route": info.route, "verb": verb_descriptor_json(state, &info) }),
-                ),
+                Some(info) => {
+                    let mut verb = verb_descriptor_json(state, &info);
+                    // ADR-0111 D4: meta-only, present only while paused.
+                    if state.exec.verb_paused(route) {
+                        verb["paused"] = serde_json::Value::Bool(true);
+                    }
+                    json_response(StatusCode::OK, serde_json::json!({ "route": info.route, "verb": verb }))
+                }
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -1794,15 +1814,33 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
         .collect()
 }
 
+/// Why a verb-policy body was refused (ADR-0111 D1).
+enum PolicyBodyError {
+    /// `400` `invalid-input`.
+    Invalid(String),
+    /// `403` `forbidden`: the `owner` member names a different owner.
+    OwnerChange,
+}
+
 /// Parse a verb-policy body; missing action keys keep the current values.
-fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, String> {
-    let v: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid policy JSON: {e}"))?;
+/// `owner` (ADR-0111 D1): absent keeps it, an exactly-equal string is a no-op,
+/// a different string is `OwnerChange`, any other JSON type is invalid.
+fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBodyError> {
+    let v: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| PolicyBodyError::Invalid(format!("invalid policy JSON: {e}")))?;
+    match v.get("owner") {
+        None => {}
+        Some(serde_json::Value::String(o)) if *o == current.owner => {}
+        Some(serde_json::Value::String(_)) => return Err(PolicyBodyError::OwnerChange),
+        Some(_) => {
+            return Err(PolicyBodyError::Invalid("'owner' must be a string".into()));
+        }
+    }
     Ok(Policy {
-        owner: v.get("owner").and_then(|x| x.as_str()).unwrap_or(&current.owner).to_string(),
-        read: parse_action(&v, "read", &current.read)?,
-        execute: parse_action(&v, "execute", &current.execute)?,
-        write: parse_action(&v, "write", &current.write)?,
+        owner: current.owner.clone(),
+        read: parse_action(&v, "read", &current.read).map_err(PolicyBodyError::Invalid)?,
+        execute: parse_action(&v, "execute", &current.execute).map_err(PolicyBodyError::Invalid)?,
+        write: parse_action(&v, "write", &current.write).map_err(PolicyBodyError::Invalid)?,
     })
 }
 
@@ -1822,6 +1860,14 @@ fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String
     // value on its definition object, so `inherit` on it is contradictory — reject
     // it deterministically rather than silently ignore.
     for p in &props {
+        // `$`-prefixed names are reserved (ADR-0111 / restact#254 F5): a declared `final`
+        // `$owner` would make the owner's own restatement of it a 409.
+        if p.name.starts_with('$') {
+            return Err(format!(
+                "property '{}' is reserved: names beginning '$' cannot be declared",
+                p.name
+            ));
+        }
         if p.inherit && p.scope == "shared" {
             return Err(format!(
                 "property '{}' declares inherit on a shared scope; inherit applies only to instance scope",
@@ -1915,6 +1961,31 @@ fn history_entry_json(e: &store::DeploymentHistoryEntry) -> serde_json::Value {
 }
 
 #[cfg(test)]
+mod parse_props_tests {
+    use super::parse_props_body;
+
+    /// restact#254 F5: a `$`-prefixed name is reserved, never a declarable property. Declaring a
+    /// `final` `$owner` would make the owner's own restatement of it a 409.
+    #[test]
+    fn a_dollar_prefixed_name_is_refused() {
+        for body in [
+            &br#"[{"name":"$owner"}]"#[..],
+            &br#"[{"name":"ok"},{"name":"$policy","final":true}]"#[..],
+            &br#"{"dataProperties":[{"name":"$x"}]}"#[..],
+        ] {
+            let err = parse_props_body(body).expect_err(&String::from_utf8_lossy(body));
+            assert!(err.contains('$'), "name the offender: {err}");
+        }
+    }
+
+    #[test]
+    fn ordinary_names_still_parse() {
+        let got = parse_props_body(br#"[{"name":"count","scope":"shared"},{"name":"a$b"}]"#).expect("parse");
+        assert_eq!(got.len(), 2);
+    }
+}
+
+#[cfg(test)]
 mod store_error_tests {
     use super::*;
     use crate::http_tests::mk_state;
@@ -1943,6 +2014,7 @@ mod store_error_tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         }
     }

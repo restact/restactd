@@ -126,7 +126,7 @@ run_anonymous_round() {
   # No JWT is needed for this assertion. Also: the response key is plain `owner`, NOT `$owner` —
   # ADR-0034 says "`?meta=policy` already echoes `owner`" and the live host confirms it
   # (`{"delete":[...],"owner":"anonymous","read":[...],"write":[...]}`); `$owner` is only the
-  # *write-side* member name accepted by `PUT` for ownership transfer, not the read-back key.
+  # write-side member name; since ADR-0111 a `PUT` may only restate the current owner there, and it is not the read-back key.
   mcp_req resources/read "$(jq -nc --arg uri "$BASE/v1/library/book/1?meta=policy" '{uri: $uri}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       (.result.contents[0].mimeType == "application/json")
