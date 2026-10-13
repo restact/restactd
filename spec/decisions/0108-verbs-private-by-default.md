@@ -550,3 +550,12 @@ change, on the same date (ruling 9), and, later that day, the `verb-reference-de
 (D13, ruling 14) and the partial-`PUT …/policy` semantics (D14, ruling 15), both as standard
 changes. The consumer records the standard changes in its `docs/spec-changes.md` and the host change
 in its `docs/host-changes.md`.
+
+## Amendment (restact#279): aliased spellings are refused at the edge
+
+D10 matched existence on the canonical key because the registry drops empty segments, so `cs//{x}:go`
+and `cs/{id}:go` named one key. Those aliased spellings are now refused (`400 invalid-input`, ruling
+110) on `POST /v1/modules` and every `:verb/<prop>` route for every caller: one canonical spelling per
+key. D10 and the D11 lock-key canonicalisation stand for the spellings that can still arrive (a
+differently named wildcard); see ADR-0031's restact#279 amendment for why.
+

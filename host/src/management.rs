@@ -176,11 +176,39 @@ pub(crate) fn root_scope_gate(state: &AppState, principal: &Principal, route: &s
     root_scope_decision(state.auth_configured(), state.reset_policy.as_deref(), principal, route)
 }
 
-/// Root scope: an empty object path (the service root) or a leading `{..}`
-/// wildcard first segment (`{id}:get`, `{id}/x:onCreate`), which matches every
-/// top-level object.
-fn is_root_scope(object_path: &str) -> bool {
-    object_path.is_empty() || object_path.starts_with('{')
+/// Root scope, decided by the registry's OWN parse (`concrete_ancestor`, which
+/// drops empty segments): the unbound service root or a leading `{..}` wildcard
+/// first segment (`{id}:get`, `{id}/x:onCreate`), which matches every top-level
+/// object. Testing the raw string instead let `/:get`, `//:get` and `/{id}:get`
+/// alias root scope past the gate (restact#279 review C1); such spellings are
+/// also refused outright by [`non_canonical_object_path`].
+fn is_root_scope(route: &str) -> bool {
+    crate::registry::concrete_ancestor(route).is_none()
+}
+
+/// The operator: the `RESTACT_ADMIN_RESET` matcher, never a path-scoped sub-token.
+fn is_operator(operator: Option<&[Subject]>, principal: &Principal) -> bool {
+    principal.sub_scope.is_none()
+        && operator.is_some_and(|subs| subs.iter().any(|s| s.matches(principal, "")))
+}
+
+/// restact#279 review C1: a route's object path must be canonical. The registry
+/// ignores empty segments, so `/x`, `x/`, `a//b` and `/` (also after percent
+/// decoding) all alias a different spelling's registration; refuse them on the
+/// verb-defining and verb-property routes, for every caller. The empty object
+/// path (the service root, `:verb`) is canonical.
+fn non_canonical_object_path(route: &str) -> bool {
+    let (object_path, _verb) = crate::wasm_exec::split_route(route);
+    !object_path.is_empty() && object_path.split('/').any(str::is_empty)
+}
+
+fn non_canonical_problem(route: &str) -> Response {
+    problem(
+        StatusCode::BAD_REQUEST,
+        "invalid-input",
+        "the object path must be canonical: no empty segment and no leading or trailing '/'".into(),
+        route,
+    )
 }
 
 fn root_scope_decision(
@@ -189,17 +217,15 @@ fn root_scope_decision(
     principal: &Principal,
     route: &str,
 ) -> Option<GateDecision> {
-    let (object_path, verb) = crate::wasm_exec::split_route(route);
+    let (_object_path, verb) = crate::wasm_exec::split_route(route);
     if !auth_configured
-        || !is_root_scope(object_path)
+        || !is_root_scope(route)
         || !(crate::wasm_exec::accessor_required_kind(verb).is_some()
             || crate::wasm_exec::is_lifecycle_hook(verb))
     {
         return None;
     }
-    let is_operator = principal.sub_scope.is_none()
-        && operator.is_some_and(|subs| subs.iter().any(|s| s.matches(principal, "")));
-    if is_operator {
+    if is_operator(operator, principal) {
         return None;
     }
     Some(GateDecision::Reject {
@@ -211,6 +237,27 @@ fn root_scope_decision(
              no more specific accessor, or observe every creation's path and creator; only the \
              host operator may bind it there (bind it to an object you own instead)"
         ),
+    })
+}
+
+/// restact#279 review N1 (root vector): a declared data property's ACL is
+/// resolved registry-wide, so declaring one on ANY verb at root scope would
+/// reshape every object's reads and writes. On an auth-on host only the operator
+/// may declare properties there.
+fn root_props_decision(state: &AppState, principal: &Principal, route: &str) -> Option<GateDecision> {
+    if !state.auth_configured()
+        || !is_root_scope(route)
+        || is_operator(state.reset_policy.as_deref(), principal)
+    {
+        return None;
+    }
+    Some(GateDecision::Reject {
+        status: StatusCode::FORBIDDEN,
+        code: "forbidden",
+        detail: "data properties may not be declared on a verb bound at root scope (the service \
+                 root or a leading wildcard): the declaration would apply to every object on this \
+                 host; only the host operator may declare them there"
+            .to_string(),
     })
 }
 
@@ -553,6 +600,10 @@ async fn upload_module_inner(
             "authentication required to deploy on this server".into(),
             &p.verb,
         );
+    }
+    // restact#279 review C1: refuse non-canonical object paths for everyone.
+    if non_canonical_object_path(&p.verb) {
+        return non_canonical_problem(&p.verb);
     }
     if body.len() > MAX_MODULE_BYTES {
         return problem(
@@ -1127,6 +1178,11 @@ fn property_op_locked(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    // restact#279 review C1: a non-canonical object path is refused for everyone,
+    // before any lookup, so no spelling can alias another's registration.
+    if non_canonical_object_path(route) {
+        return non_canonical_problem(route);
+    }
     // The verb must exist; its policy governs property access.
     let policy = match state.exec.verb_policy(route) {
         Some(p) => p,
@@ -1185,7 +1241,24 @@ fn property_op_locked(
             return problem(status, code, detail, route);
         }
     }
-    if is_verb_mutation {
+    // restact#279 review N1 (root vector): declaring data properties at root scope.
+    if matches!((prop, method), ("props", &Method::PUT)) {
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_props_decision(state, principal, route)
+        {
+            return problem(status, code, detail, route);
+        }
+    }
+    // restact#279 review I1: on an auth-on host the operator may remove ANY verb
+    // at root scope (a planted accessor, hook or other) -- removal introduces no
+    // code, and it is the only clean-up. Such a delete skips the verb's own
+    // `manage` check and the object-binding gate (which refuses leading-wildcard
+    // routes under a coupled mode). Everyone else is unchanged.
+    let operator_root_delete = matches!((prop, method), ("code", &Method::DELETE))
+        && state.auth_configured()
+        && is_root_scope(route)
+        && is_operator(state.reset_policy.as_deref(), principal);
+    if is_verb_mutation && !operator_root_delete {
         let enforce_ancestor_ownership = prop != "rollback";
         match object_binding_gate(
             state.object_binding,
@@ -1413,8 +1486,10 @@ fn property_op_locked(
             // seizure open (a grantee deletes, then re-`POST`s as a fresh key and
             // becomes the new owner), making D1 pointless against a patient
             // attacker. Owner-only (`manage`).
-            if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
-                return r;
+            if !operator_root_delete {
+                if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
+                    return r;
+                }
             }
             if let Some(im) = match parse_if_match(headers) {
                 Ok(v) => v,

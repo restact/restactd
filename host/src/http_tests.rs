@@ -14714,10 +14714,13 @@ async fn create_only_matches_canonical_key_and_native_defaults() {
     let inm = [("if-none-match", "*")];
     let (s, _, b) = upload_hdr_as(&st, "verb=cs/{id}:go", &alice, &inm, &comp).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    for spelling in ["verb=cs/{other}:go", "verb=cs//{x}:go"] {
-        let (s, _, b) = upload_hdr_as(&st, spelling, &alice, &inm, &comp).await;
-        assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{spelling}: {b}");
-    }
+    // A differently NAMED wildcard still reaches the registry and matches.
+    let (s, _, b) = upload_hdr_as(&st, "verb=cs/{other}:go", &alice, &inm, &comp).await;
+    assert_eq!(s, StatusCode::PRECONDITION_FAILED, "{b}");
+    // restact#279 (ruling 110): the empty-segment spelling is refused at the edge,
+    // so no second spelling of the key can exist; no spelling remains to match on.
+    let (s, _, b) = upload_hdr_as(&st, "verb=cs//{x}:go", &alice, &inm, &comp).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
     let (s, _, b) = upload_hdr_as(&st, "verb=cn:native", &alice, &inm, &comp).await;
     assert_eq!(s, StatusCode::PRECONDITION_FAILED, "native default exists: {b}");
 }
@@ -15247,7 +15250,15 @@ async fn instance_path_policy_put_serializes_with_concurrent_post_to_the_same_ke
 /// key must be canonical, or the two spellings take different locks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lock_key_is_canonical_across_spellings() {
-    instance_path_put_vs_post(|i| format!("pi{i}//7:act")).await;
+    // restact#279 (ruling 110): the empty-segment spelling can no longer reach the
+    // lock -- it is refused at the edge, so there is only one spelling of the key
+    // and no second lock to race. No spelling remains for the original race; the
+    // 400 is the pin (the one-spelling race is the test above).
+    let demo = require_demo_adr0108!();
+    let st = auth_state();
+    let (_, bob) = alice_bob();
+    let (s, _, b) = upload_hdr_as(&st, "verb=pi0//7:act", &bob, &[], &demo).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
 }
 
 /// M2 — an `If-Match`/`If-None-Match` that is not visible ASCII fails closed
@@ -17939,6 +17950,25 @@ async fn operator_can_delete_a_non_operators_leading_wildcard_verb_under_implici
             c1_plant(&st, &format!("{{id}}:{name}"), c1_kind(kind), "carol");
             let s = delete_as(&st, &format!("/v1/%7Bid%7D:{name}/code"), &ops).await;
             assert!(s.is_success(), "{backend:?}: operator DELETE '{{id}}:{name}': {s}");
+        }
+    }
+}
+
+/// (b) Strict binding: the operator clears a planted leading-wildcard verb (the
+/// object-binding gate's wildcard refusal is bypassed for this one case); a
+/// non-operator, even the planter, is still refused.
+#[tokio::test]
+async fn operator_strict_delete_of_planted_wildcard_root_verb_and_non_operator_refused() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (name, kind) in [("get", "function"), ("onCreate", "action")] {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Strict) else { return };
+            let (ops, bob) = (tok("ops"), tok("bob"));
+            c1_plant(&st, &format!("{{id}}:{name}"), c1_kind(kind), "carol");
+            let uri = format!("/v1/%7Bid%7D:{name}/code");
+            let s = delete_as(&st, &uri, &bob).await;
+            assert!(!s.is_success(), "{backend:?}: strict non-operator DELETE '{{id}}:{name}': {s}");
+            let s = delete_as(&st, &uri, &ops).await;
+            assert!(s.is_success(), "{backend:?}: strict operator DELETE '{{id}}:{name}': {s}");
         }
     }
 }

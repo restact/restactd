@@ -221,3 +221,17 @@ sees every creation's path and creator. Same operator rule, every binding mode, 
 deploy, `PUT :verb/code` and rollback. Owned-object hooks (`obj:onCreate`) are unaffected. Not
 covered: non-root ancestors an attacker does not own under `implicit` binding (the implicit-binding
 model itself).
+
+Fix round (security review of the above, restact#284): (a) root scope is decided by
+`registry::concrete_ancestor(route).is_none()`, the registry's own parse, and a non-canonical object
+path (empty segment, leading or trailing `/`, also after percent-decoding) is `400 invalid-input` at
+deploy and on every `:verb/<prop>` route for every caller, because the registry drops empty segments
+and `/:get`, `//:get`, `/{id}:get` otherwise aliased root scope past the gate under `implicit`
+binding. No new problem type: `invalid-input` is the host's existing validation code. (b) The operator
+may `DELETE :code` of any root-scope verb on an auth-on host (the only clean-up for a registration that
+predates the gate; `/admin/reset` is not the remedy); find one with `GET /v1/:onCreate/meta` or
+discovery. (c) `PUT :verb/props` at root scope is operator-only (`403` otherwise): a declared property
+ACL resolves registry-wide and replaces the object-level `$policy.write`, so a root declaration
+reshaped every object. Whether a declared ACL may ever widen past `$policy.write` is an open
+interpretation question tracked in restact#284. `RESTACT_ACCESSOR_DISPATCH=off` does not stop hooks;
+`RESTACT_LIFECYCLE_HOOKS=off` is the hook stopgap. Not covered: restact#282.
