@@ -4628,5 +4628,67 @@ mod tests {
         // error as fatal leaves the revoke unapplied.
         assert!(errs.is_empty(), "{} policy-bearing writes failed: {:?}", errs.len(), &errs[..errs.len().min(3)]);
     }
-}
 
+    // ---- restact#254 C4 fix round 2 (I1-residual a): a failed manifest write changes nothing ----
+
+    /// Make `dir` refuse new files for the duration of `f`; `false` when the process can write
+    /// anyway (root), so the caller skips rather than pass vacuously.
+    fn with_unwritable_dir<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> Option<T> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = std::fs::File::create(dir.join("zz-probe"));
+        let writable = probe.is_ok();
+        let _ = std::fs::remove_file(dir.join("zz-probe"));
+        let out = if writable { None } else { Some(f()) };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        out
+    }
+
+    /// `put_deployment` whose manifest write fails must leave every read exactly as it was: the
+    /// in-memory cache that serves reads may not run ahead of the disk (as `put_grant` already
+    /// guarantees by copy-on-write). Otherwise the caller sees an error while a read returns the
+    /// "failed" value, and a retry decides from that phantom state.
+    #[test]
+    fn fs_put_deployment_write_failure_leaves_reads_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        let mut a = sample_deployment("ws/o:v");
+        a.owner = "bob".into();
+        store.put_deployment(&a).unwrap();
+        let mut b = a.clone();
+        b.owner = "alice".into();
+        let mut fresh = sample_deployment("ws/o:fresh");
+        fresh.owner = "alice".into();
+        let res = with_unwritable_dir(dir.path(), || {
+            (store.put_deployment(&b), store.put_deployment(&fresh))
+        });
+        let Some((r1, r2)) = res else {
+            eprintln!("  (skip) the data dir is writable despite 0555 (running as root)");
+            return;
+        };
+        assert!(r1.is_err() && r2.is_err(), "precondition: both manifest writes fail");
+        assert_eq!(store.deployment("ws/o:v").unwrap().unwrap().owner, "bob", "a failed overwrite leaves the old record readable");
+        assert!(store.deployment("ws/o:fresh").unwrap().is_none(), "a failed insert leaves no record readable");
+        assert_eq!(store.deployments().unwrap().len(), 1, "the listing is unchanged too");
+        // The disk agrees with the reads.
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.deployment("ws/o:v").unwrap().unwrap().owner, "bob");
+    }
+
+    /// `delete_deployment` whose manifest write fails must leave the record readable.
+    #[test]
+    fn fs_delete_deployment_write_failure_leaves_reads_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_deployment(&sample_deployment("ws/o:v")).unwrap();
+        let Some(r) = with_unwritable_dir(dir.path(), || store.delete_deployment("ws/o:v")) else {
+            eprintln!("  (skip) the data dir is writable despite 0555 (running as root)");
+            return;
+        };
+        assert!(r.is_err(), "precondition: the manifest write fails");
+        assert!(store.deployment("ws/o:v").unwrap().is_some(), "a failed delete leaves the record readable");
+        assert_eq!(store.deployments().unwrap().len(), 1);
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert!(reopened.deployment("ws/o:v").unwrap().is_some(), "and the disk still has it");
+    }
+}

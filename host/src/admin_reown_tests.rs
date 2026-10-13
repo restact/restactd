@@ -1193,6 +1193,15 @@ struct ProbeStore {
     gate_armed: std::sync::atomic::AtomicBool,
     gate_started: std::sync::atomic::AtomicBool,
     gate_open: std::sync::atomic::AtomicBool,
+    /// One-shot `put_deployment` fault: 0 off, 1 commit then return an error (a lost COMMIT ack),
+    /// 2 return an error without committing.
+    put_dep_fault: AtomicI64,
+    /// Every `put_attrs` panics (a store bug on the blocking pool).
+    panic_attrs: std::sync::atomic::AtomicBool,
+    /// One-shot: the next point read returns the record as a LEGACY one (no source binding) and
+    /// the next blob read returns bytes that are not a component, so indexing it fails once.
+    legacy_next: std::sync::atomic::AtomicBool,
+    junk_blob_next: std::sync::atomic::AtomicBool,
 }
 
 impl ProbeStore {
@@ -1204,6 +1213,10 @@ impl ProbeStore {
             gate_armed: Default::default(),
             gate_started: Default::default(),
             gate_open: Default::default(),
+            put_dep_fault: AtomicI64::new(0),
+            panic_attrs: Default::default(),
+            legacy_next: Default::default(),
+            junk_blob_next: Default::default(),
         })
     }
     fn dep_read(&self) -> std::io::Result<()> {
@@ -1225,22 +1238,45 @@ impl Store for ProbeStore {
         if self.fail_blob.load(Ordering::SeqCst) {
             return Err(std::io::Error::other("injected blob read failure"));
         }
+        if self.junk_blob_next.swap(false, Ordering::SeqCst) {
+            return Ok(Some(b"not a wasm component".to_vec()));
+        }
         self.inner.get_blob(a)
     }
-    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
+    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> {
+        match self.put_dep_fault.swap(0, Ordering::SeqCst) {
+            1 => {
+                self.inner.put_deployment(r)?;
+                Err(std::io::Error::other("injected: committed, acknowledgement lost"))
+            }
+            2 => Err(std::io::Error::other("injected: write refused")),
+            _ => self.inner.put_deployment(r),
+        }
+    }
     fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
         self.dep_read()?;
         self.inner.deployments()
     }
     fn deployment(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
         self.dep_read()?;
-        self.inner.deployment(route)
+        let mut rec = self.inner.deployment(route)?;
+        if let Some(r) = rec.as_mut() {
+            if self.legacy_next.swap(false, Ordering::SeqCst) {
+                r.source_sha256 = None;
+                r.imports.clear();
+                self.junk_blob_next.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(rec)
     }
     fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
     fn label(&self) -> &'static str { self.inner.label() }
     fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
     fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
     fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> {
+        if self.panic_attrs.load(Ordering::SeqCst) {
+            panic!("injected: the store panicked in put_attrs");
+        }
         if self.gate_armed.swap(false, Ordering::SeqCst) {
             self.gate_started.store(true, Ordering::SeqCst);
             let t0 = std::time::Instant::now();
@@ -1671,4 +1707,197 @@ async fn reown_notifies_the_registry_change_coordinator() {
         assert!(notes.contains(route), "a registry-change notification for {route}: {notes:?}");
     }
     assert!(!notes.contains(&format!("{}:cv", fx.acme)), "carol's verb was not moved, so not notified: {notes:?}");
+}
+
+// ---- C4 fix round 2 (restact#254): the failed-write paths, the panic and the span ---------
+
+/// A state over `ps` whose coordinator records `notify_registry_change`.
+fn rec_state(ps: &Arc<ProbeStore>) -> (Arc<AppState>, Arc<RecCoord>) {
+    let store: Arc<dyn Store> = ps.clone();
+    let coord = RecCoord::new(store.clone());
+    let exec = WasmtimeExecutor::with_backends(store.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env())).expect("executor");
+    (state_with(Arc::new(exec), store, Some(coord.clone())), coord)
+}
+
+/// After a failed reown write of `elev`, store and registry agree, peers were told to reload, and
+/// a retry leaves the verb moved and de-elevated (never a 200 that skips it while bob keeps it).
+async fn assert_failed_write_recovers(fx: &Fx, store: &Arc<dyn Store>, coord: &RecCoord, label: &str) {
+    let elev = fx.elev();
+    let rec = store.deployment(&elev).expect("store read").expect("record");
+    let reg = fx.st.exec.verb_registration_at(&elev).expect("registered");
+    assert_eq!(reg.policy.owner, rec.owner, "[{label}] registry and store agree on the owner (store: {})", rec.owner);
+    assert_eq!(reg.runs_as_owner, rec.runs_as_owner, "[{label}] ... on runs_as");
+    assert_eq!(reg.invoker_grant, rec.invoker_grant, "[{label}] ... on the invoker grant");
+    assert!(coord.notes().contains(&elev), "[{label}] peers are told to reload the route after a write was attempted: {:?}", coord.notes());
+
+    let retry = fx.op_reown(&fx.acme, false, false).await;
+    assert_eq!(retry.status, StatusCode::OK, "[{label}] the retry succeeds: {}", retry.text);
+    assert_eq!(fx.verb_owner("alice", &elev).await, "alice", "[{label}] after the retry alice owns it");
+    let m = fx.meta("alice", &elev).await;
+    assert!(m["verb"].get("runsAs").is_none(), "[{label}] and it is no longer elevated: {m}");
+    let reg = fx.st.exec.verb_registration_at(&elev).expect("registered");
+    assert_eq!(reg.policy.owner, "alice", "[{label}] the registry says alice");
+    assert!(!reg.runs_as_owner && !reg.invoker_grant, "[{label}] and not elevated");
+    let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
+    assert_eq!(put.status, StatusCode::FORBIDDEN, "[{label}] bob is refused manage: {}", put.text);
+    let inv = fx.invoke("carol", &elev).await;
+    assert!(!inv.text.contains("bob"), "[{label}] an invoke does not run as bob: {}", inv.text);
+}
+
+// 41 (I1-residual b, store commits then errors)
+/// `put_deployment` that COMMITS and then reports an error (PostgreSQL's lost COMMIT ack) is a
+/// 500 that must still reload the route and notify peers: the store says alice, so the registry
+/// may not keep bob.
+#[tokio::test]
+async fn reown_put_deployment_committed_then_error_reloads_and_notifies() {
+    let Some(runner) = have_runner() else { return };
+    let ps = ProbeStore::new(Arc::new(MemStore::new()));
+    let (st, coord) = rec_state(&ps);
+    let fx = Fx::with_state(st, &runner, None);
+    fx.seed().await;
+    coord.clear();
+    ps.put_dep_fault.store(1, Ordering::SeqCst);
+    let r = fx.op_reown(&fx.acme, false, false).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
+    let store: Arc<dyn Store> = ps.clone();
+    assert_failed_write_recovers(&fx, &store, &coord, "committed-then-error").await;
+}
+
+// 42 (I1-residual b, store does not commit)
+/// `put_deployment` that errors WITHOUT committing is a 500 that leaves bob owning in both the
+/// store and the registry, still notifies peers (they hold no stale state, but the call is
+/// uniform on any failure after a write was attempted), and a retry moves the verb.
+#[tokio::test]
+async fn reown_put_deployment_error_leaves_agreement_notifies_and_retry_moves() {
+    let Some(runner) = have_runner() else { return };
+    let ps = ProbeStore::new(Arc::new(MemStore::new()));
+    let (st, coord) = rec_state(&ps);
+    let fx = Fx::with_state(st, &runner, None);
+    fx.seed().await;
+    coord.clear();
+    ps.put_dep_fault.store(2, Ordering::SeqCst);
+    let r = fx.op_reown(&fx.acme, false, false).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
+    let store: Arc<dyn Store> = ps.clone();
+    assert_failed_write_recovers(&fx, &store, &coord, "write-refused").await;
+}
+
+// 43 (I1-residual b, the real FsStore)
+/// The same on the default FsStore with the data dir refusing the manifest write: the store's
+/// reads must not run ahead of the disk, so store, disk and registry all still say bob, and a
+/// retry (once the dir is writable) moves the verb instead of answering 200 with it skipped.
+#[tokio::test]
+async fn reown_fs_manifest_write_failure_leaves_agreement_and_retry_moves() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(runner) = have_runner() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let fs: Arc<dyn Store> = Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
+    let ps = ProbeStore::new(fs);
+    let (st, coord) = rec_state(&ps);
+    let fx = Fx::with_state(st, &runner, None);
+    fx.seed().await;
+    let elev = fx.elev();
+    coord.clear();
+
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let refused = std::fs::File::create(dir.path().join("zz-probe")).is_err();
+    let r = if refused { Some(fx.op_reown(&fx.acme, false, false).await) } else { None };
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_file(dir.path().join("zz-probe"));
+    let Some(r) = r else {
+        eprintln!("  (skip) the data dir is writable despite 0555 (running as root)");
+        return;
+    };
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
+
+    let store: Arc<dyn Store> = ps.clone();
+    let rec = store.deployment(&elev).unwrap().unwrap();
+    assert_eq!(rec.owner, "bob", "a failed manifest write leaves the store's reads unchanged");
+    let disk = crate::store::FsStore::open(dir.path()).unwrap();
+    assert_eq!(disk.deployment(&elev).unwrap().unwrap().owner, "bob", "and so does the disk");
+    drop(disk);
+    assert_failed_write_recovers(&fx, &store, &coord, "fs-eacces").await;
+}
+
+// 44 (m-a, the `index_record` failure branch)
+/// A transient indexing failure AFTER the store write (a legacy record whose code fails to compile
+/// once) is a 500, but the store already says alice: the registry must follow it, peers must be
+/// told, and a retry leaves the verb moved. (Removing the reload from this branch survived.)
+#[tokio::test]
+async fn reown_index_failure_after_the_write_reloads_and_notifies() {
+    let Some(runner) = have_runner() else { return };
+    let ps = ProbeStore::new(Arc::new(MemStore::new()));
+    let (st, coord) = rec_state(&ps);
+    let fx = Fx::with_state(st, &runner, None);
+    fx.seed().await;
+    let elev = fx.elev();
+    coord.clear();
+    ps.legacy_next.store(true, Ordering::SeqCst);
+    let r = fx.op_reown(&fx.acme, false, false).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "an indexing failure after the write is a 500: {}", r.text);
+    let store: Arc<dyn Store> = ps.clone();
+    assert_eq!(store.deployment(&elev).unwrap().unwrap().owner, "alice", "precondition: the write landed");
+    let reg = fx.st.exec.verb_registration_at(&elev).expect("registered");
+    assert_eq!(reg.policy.owner, "alice", "the registry follows the store after the failed indexing");
+    assert!(!reg.runs_as_owner && !reg.invoker_grant, "and is no longer elevated");
+    assert!(coord.notes().contains(&elev), "peers are told to reload: {:?}", coord.notes());
+    let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
+    assert_eq!(put.status, StatusCode::FORBIDDEN, "bob is refused manage: {}", put.text);
+    let retry = fx.op_reown(&fx.acme, false, false).await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.text);
+    let inv = fx.invoke("carol", &elev).await;
+    assert!(!inv.text.contains("bob"), "an invoke does not run as bob: {}", inv.text);
+}
+
+// 45 (m-b)
+/// A panic inside the blocking closure still writes exactly one audit line, marked part-way: verbs
+/// may already have moved, so the operator's record must exist.
+#[tokio::test]
+async fn reown_panic_in_the_blocking_closure_still_writes_one_partway_audit_line() {
+    let Some(runner) = have_runner() else { return };
+    let (layer, _guard) = capture();
+    let ps = ProbeStore::new(Arc::new(MemStore::new()));
+    let fx = Fx::on(ps.clone(), &runner, None);
+    fx.seed().await;
+    ps.panic_attrs.store(true, Ordering::SeqCst);
+    let r = fx.op_reown(&fx.acme, true, false).await;
+    ps.panic_attrs.store(false, Ordering::SeqCst);
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
+    assert_eq!(fx.verb_owner("alice", &fx.v()).await, "alice", "precondition: verbs had already moved when the closure panicked");
+    let lines = audit_lines(&layer);
+    assert_eq!(lines.len(), 1, "exactly one audit line for the panicked call: {lines:?}");
+    assert!(lines[0].to_lowercase().contains("part-way"), "marked as stopped part-way: {}", lines[0]);
+}
+
+// 46 (m-c)
+/// The audit event is emitted inside the request's span (the `http.server` span of
+/// `/admin/reown`), so the exported log record keeps its trace and span ids: the span must cross
+/// `spawn_blocking` along with the dispatch.
+#[tokio::test]
+async fn reown_audit_event_carries_the_request_span() {
+    let Some(runner) = have_runner() else { return };
+    let (layer, _guard) = capture();
+    let fx = Fx::on(Arc::new(MemStore::new()), &runner, None);
+    fx.seed().await;
+    let _ = fx.op_ok(&fx.acme, true).await;
+    let spans = layer.spans();
+    let events: Vec<_> = layer
+        .events()
+        .into_iter()
+        .filter(|e| e.fields.get("message").is_some_and(|m| m.contains("admin reown by")))
+        .collect();
+    assert_eq!(events.len(), 1, "one audit event");
+    let by_id = |id: u64| spans.iter().find(|s| s.id == id);
+    let mut cur = events[0].parent_span;
+    assert!(cur.is_some(), "the audit event is inside some span");
+    let mut found = false;
+    while let Some(id) = cur {
+        let Some(sp) = by_id(id) else { break };
+        if sp.name == "http.server" && sp.fields.get("http.route").is_some_and(|v| v.contains("/admin/reown")) {
+            found = true;
+            break;
+        }
+        cur = sp.parent;
+    }
+    assert!(found, "the audit event descends from the `http.server` span of /admin/reown");
 }
