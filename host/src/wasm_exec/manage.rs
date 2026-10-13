@@ -330,8 +330,26 @@ impl WasmtimeExecutor {
         if !self.ctx.registry.exists_exact_uploaded(op, v) {
             return None;
         }
-        if let Err(e) = self.store.delete_deployment(route) {
-            return Some(Err(DeployError::Io(e.to_string())));
+        // restact#279 fix round 2: the registry keys by CANONICAL route, but the store
+        // keys by the raw string a deployer sent. Delete EVERY stored record whose
+        // canonical route equals the target's, or a non-canonically keyed plant
+        // (`/:get`, `{zz}:get`) is removed in memory only and returns at restart.
+        let canon = crate::registry::canonical_route(route);
+        let mut doomed: Vec<String> = match self.store.deployments() {
+            Ok(recs) => recs
+                .into_iter()
+                .filter(|r| crate::registry::canonical_route(&r.route) == canon)
+                .map(|r| r.route)
+                .collect(),
+            Err(e) => return Some(Err(DeployError::Io(e.to_string()))),
+        };
+        if !doomed.iter().any(|r| r == route) {
+            doomed.push(route.to_string());
+        }
+        for r in &doomed {
+            if let Err(e) = self.store.delete_deployment(r) {
+                return Some(Err(DeployError::Io(e.to_string())));
+            }
         }
         self.ctx.registry.remove_exact(op, v);
         // Tell peer nodes to drop this route too (ADR-0050); no-op single-node.

@@ -212,6 +212,7 @@ impl WasmtimeExecutor {
                 return;
             }
         };
+        let recs = self.canonicalise_records(recs);
         let loaded = recs.iter().filter(|rec| self.index_one(rec)).count();
         if loaded > 0 {
             // A `tracing` event on stderr (conditional on `RESTACT_LOG`), never
@@ -221,6 +222,55 @@ impl WasmtimeExecutor {
                 "restored {loaded} verb(s) from {}", self.store.label()
             );
         }
+    }
+
+    /// restact#279 fix round 2: collapse stored records onto their CANONICAL route
+    /// (the registry key; discovery spelling). A non-canonical record with no
+    /// canonical twin is indexed under its canonical route. When several records
+    /// share one canonical route, the one whose stored route already IS the
+    /// canonical spelling wins; if none is, the lexicographically smallest stored
+    /// route wins. The decision never depends on store iteration order. Every
+    /// losing alias is deleted from the store and logged once, so a stale
+    /// non-canonical plant cannot out-live the operator's clean-up or shadow a
+    /// legitimate canonical redeploy.
+    fn canonicalise_records(&self, recs: Vec<DeploymentRecord>) -> Vec<DeploymentRecord> {
+        let mut groups: std::collections::BTreeMap<String, Vec<DeploymentRecord>> =
+            std::collections::BTreeMap::new();
+        for rec in recs {
+            groups.entry(crate::registry::canonical_route(&rec.route)).or_default().push(rec);
+        }
+        let mut out = Vec::with_capacity(groups.len());
+        for (canon, mut group) in groups {
+            group.sort_by(|a, b| {
+                (a.route != canon, &a.route).cmp(&(b.route != canon, &b.route))
+            });
+            let mut it = group.into_iter();
+            let Some(mut winner) = it.next() else { continue };
+            for alias in it {
+                let alias_esc = crate::egress::escape_field(&alias.route);
+                let winner_esc = crate::egress::escape_field(&winner.route);
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                    "warning: dropping stored deployment '{alias_esc}': it aliases the canonical route of '{winner_esc}'"
+                );
+                if let Err(e) = self.store.delete_deployment(&alias.route) {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: could not delete aliased deployment '{alias_esc}': {e}"
+                    );
+                }
+            }
+            if winner.route != canon {
+                // Re-key the lone/winning alias in the store too, so route-keyed
+                // management (props, rollback) and later deletes find it.
+                let old_route = std::mem::replace(&mut winner.route, canon);
+                if self.store.put_deployment(&winner).is_ok() {
+                    let _ = self.store.delete_deployment(&old_route);
+                }
+            }
+            out.push(winner);
+        }
+        out
     }
 
     /// Reload ONE route's registry entry from the durable store (ADR-0050 cross-node
@@ -278,6 +328,7 @@ impl WasmtimeExecutor {
                 return;
             }
         };
+        let recs = self.canonicalise_records(recs);
         let want: HashSet<String> = recs.iter().map(|r| r.route.clone()).collect();
         // Drop entries the store no longer carries (a peer removed them during a gap).
         for d in self.ctx.registry.descriptors() {

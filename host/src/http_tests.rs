@@ -15246,14 +15246,14 @@ async fn instance_path_policy_put_serializes_with_concurrent_post_to_the_same_ke
     instance_path_put_vs_post(|i| format!("pi{i}/7:act")).await;
 }
 
-/// M1e — the same race, the POST naming the key with an empty segment: the lock
-/// key must be canonical, or the two spellings take different locks.
+/// M1e — the original race named the key with an empty segment. That spelling is
+/// now refused at the edge (restact#279), so this pins the 400.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lock_key_is_canonical_across_spellings() {
     // restact#279 (ruling 110): the empty-segment spelling can no longer reach the
-    // lock -- it is refused at the edge, so there is only one spelling of the key
-    // and no second lock to race. No spelling remains for the original race; the
-    // 400 is the pin (the one-spelling race is the test above).
+    // lock -- it is refused at the edge. A differently named wildcard segment still
+    // reaches the registry and maps to the same lock key (`canonical_verb_key`'s
+    // `{name}` -> `{}`); that mapping is not pinned here.
     let demo = require_demo_adr0108!();
     let st = auth_state();
     let (_, bob) = alice_bob();

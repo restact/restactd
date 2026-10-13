@@ -609,8 +609,10 @@ declaration on a root-scope verb would reshape every object's reads and writes (
 likewise any other root-scope route) by a caller matching `RESTACT_ADMIN_RESET` succeeds even when the
 operator does not own the verb; everyone else is unchanged. This is the clean-up for a registration
 planted before these checks; `/admin/reset` wipes the whole host and is not the remedy. To find one,
-`GET /v1/:onCreate/meta` (and the same for `:get`, `:update`, `:onChange`, `:onDelete`, `:props`-bearing
-verbs) or read the verbs listed in discovery. As a stopgap while one is still in force,
+read the verbs listed in discovery (`GET …/meta` answers `403` to the operator on a verb it does not
+own, so it cannot be used for this). A record stored under a non-canonical spelling by an older host is
+re-keyed to its canonical route at boot (a stored alias that collides with a canonical record is dropped
+with a warning), and `DELETE` by the canonical route removes every stored spelling. As a stopgap while one is still in force,
 `RESTACT_ACCESSOR_DISPATCH=off` disables accessor dispatch entirely and `RESTACT_LIFECYCLE_HOOKS=off`
 disables lifecycle hooks (the first does not stop hooks). See restact#282 for what these checks do not
 cover.
