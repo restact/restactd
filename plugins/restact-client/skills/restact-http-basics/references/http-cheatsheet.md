@@ -53,7 +53,7 @@ Rules that bite:
 - **First-writer-owns**: the first writer becomes `$owner`; undeclared
   properties are then owner-writable, public-readable.
 - Client-writable `$` fields: **only** `$policy` (`{read,write,delete}`
-  matcher lists) and `$owner` (ownership TRANSFER, owner-only, irreversible).
+  matcher lists) and `$owner` (fixed: only a restatement of the current owner is accepted, else `403`).
   Any other `$`/`@` field → `400`.
 - `POST`/`DELETE` on a plain data object with no accessor verb → `405`.
 - Per-object caps: ~1024 properties / 1 MiB (`413` beyond).

@@ -1204,8 +1204,8 @@ impl ExecCtx {
         // Was-created (ADR-0035): true iff the object had NO stored data before this
         // write — the same notion of existence the object listing (`GET /v1`) uses, so
         // a `PUT` to an object that already exists (however it was first written —
-        // data-plane PUT, `object.set-at`, OR the buffered `object.set`, which does
-        // NOT stamp `$owner`) is correctly an `onChange`, not an `onCreate`. Decided
+        // data-plane PUT, `object.set-at`, OR the buffered `object.set`, which stamps
+        // `$owner` only when it creates) is correctly an `onChange`, not an `onCreate`. Decided
         // UNDER the write lock that serializes the write, so the classification can't
         // race a concurrent first PUT (a pre-read outside the lock could mis-fire
         // `onCreate` twice).
@@ -1312,9 +1312,14 @@ impl ExecCtx {
             for (name, value) in &incoming {
                 fresh.insert(name.clone(), value.clone());
             }
-            fresh
-                .entry("$owner".to_string())
-                .or_insert_with(|| caller.to_string());
+            // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only. A
+            // write to an existing ownerless (legacy) object never records its writer
+            // as owner -- that object stays owned by the anonymous identity.
+            if was_created {
+                fresh
+                    .entry("$owner".to_string())
+                    .or_insert_with(|| caller.to_string());
+            }
             check_object_size(&fresh)?;
             // ADR-0100 D4: `restact.store.op` wraps the actual store write —
             // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
@@ -1446,14 +1451,18 @@ impl ExecCtx {
                     detail: e.detail,
                 });
             }
-            let owner = owner_existing.unwrap_or_else(|| caller.clone());
+            // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
+            // PUT onto an existing ownerless object never records its writer.
+            let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
             self.store
                 .put_blob(&sha, &bytes)
                 .map_err(|e| InvokeError::Trap(e.to_string()))?;
             attrs.insert("$blob".to_string(), sha.clone());
             attrs.insert("$blob-type".to_string(), ct.clone());
             attrs.insert("$blob-size".to_string(), bytes.len().to_string());
-            attrs.entry("$owner".to_string()).or_insert(owner);
+            if let Some(owner) = owner {
+                attrs.entry("$owner".to_string()).or_insert(owner);
+            }
             self.store
                 .put_attrs(path, &attrs)
                 .map_err(|e| InvokeError::Trap(e.to_string()))
@@ -2553,7 +2562,15 @@ pub(crate) fn check_object_write(
                     // the object's own write-policy self-gate below.
                     if name == "$policy" && policy_write_authorized {
                         // authorized by the caller's manage check — allow.
-                    } else if object_owner.is_some() {
+                    } else if object_owner.is_some()
+                        || (name == "$policy" && !current.is_empty())
+                    {
+                        // ADR-0111: an EXISTING ownerless object is owned by the
+                        // anonymous identity, so a `$policy` write on it runs the same
+                        // owner-gated check (`effective` resolves a missing owner to
+                        // `anonymous`). Data-member writes on it keep first-writer
+                        // semantics (skipped above); a creating write (empty `current`)
+                        // is admitted by the creation gate, not here.
                         // Object-level write gate on the EFFECTIVE policy (own,
                         // inherited, or default; the owner it resolves against is
                         // embedded in `effective`). Owner-only until owned —
@@ -5345,7 +5362,7 @@ mod tests {
         // level bypasses the HTTP object-binding gate, same as
         // `manage::remove_tests`): a first PUT by thing_owner auto-assigns
         // `$owner` to her (no `$owner` supplied — an explicit one on a CREATE
-        // is treated as a transfer attempt and refused, owner-only), so the
+        // is refused, because ownership is fixed, ADR-0111), so the
         // delete-gate and the cascade's write-authority check both admit her.
         let mut attrs = BTreeMap::new();
         attrs.insert("body".to_string(), "hi".to_string());

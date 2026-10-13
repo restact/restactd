@@ -1860,6 +1860,14 @@ fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String
     // value on its definition object, so `inherit` on it is contradictory — reject
     // it deterministically rather than silently ignore.
     for p in &props {
+        // `$`-prefixed names are reserved (ADR-0111 / restact#254 F5): a declared `final`
+        // `$owner` would make the owner's own restatement of it a 409.
+        if p.name.starts_with('$') {
+            return Err(format!(
+                "property '{}' is reserved: names beginning '$' cannot be declared",
+                p.name
+            ));
+        }
         if p.inherit && p.scope == "shared" {
             return Err(format!(
                 "property '{}' declares inherit on a shared scope; inherit applies only to instance scope",
@@ -1950,6 +1958,31 @@ fn history_entry_json(e: &store::DeploymentHistoryEntry) -> serde_json::Value {
         v["codeDeployedAtUnix"] = serde_json::Value::Number(t.into());
     }
     v
+}
+
+#[cfg(test)]
+mod parse_props_tests {
+    use super::parse_props_body;
+
+    /// restact#254 F5: a `$`-prefixed name is reserved, never a declarable property. Declaring a
+    /// `final` `$owner` would make the owner's own restatement of it a 409.
+    #[test]
+    fn a_dollar_prefixed_name_is_refused() {
+        for body in [
+            &br#"[{"name":"$owner"}]"#[..],
+            &br#"[{"name":"ok"},{"name":"$policy","final":true}]"#[..],
+            &br#"{"dataProperties":[{"name":"$x"}]}"#[..],
+        ] {
+            let err = parse_props_body(body).expect_err(&String::from_utf8_lossy(body));
+            assert!(err.contains('$'), "name the offender: {err}");
+        }
+    }
+
+    #[test]
+    fn ordinary_names_still_parse() {
+        let got = parse_props_body(br#"[{"name":"count","scope":"shared"},{"name":"a$b"}]"#).expect("parse");
+        assert_eq!(got.len(), 2);
+    }
 }
 
 #[cfg(test)]
