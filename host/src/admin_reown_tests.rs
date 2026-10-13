@@ -1,0 +1,1147 @@
+//! restact#254 Task C3 (ADR-0111 D3, D5, the reown half of D4): `POST /admin/reown`, the
+//! operator-only recovery path for ownership, which is otherwise fixed.
+//!
+//! Chris approved the plan's defaults on 2026-10-12, and these tests pin all four:
+//! 1. reown ALSO clears the invoker grant (`invokerCleared`);
+//! 2. a delegated owner code act may resume a paused hook (not testable here: it needs the
+//!    unmerged ADR-0109 stack; the owner-act resume is pinned by tests 20 and 21);
+//! 3. there is NO feature token beyond `admin-reown` for the removal itself (D6);
+//! 4. reown SKIPS secret-mount slots and counts them (`skipped.secretSlots`).
+//!
+//! The review notes from Task B also ride here: reown takes the same per-verb critical section
+//! as a policy `PUT` (test 31 races it against one) and a `set_policy` conflict must never
+//! surface as a 500 (test 32); a refused call changes nothing (tests 10 and 6).
+//!
+//! Every HTTP test fails on a host without the route, where `/admin/reown` answers `404`. The
+//! three parser tests fail against the stub `parse_reown_matchers`, which returns an `Err` with
+//! an empty reason: each asserts the error NAMES its reason. Tests 1 (off is 404) and 25's
+//! control are guarded by a precondition that is false without the feature, so they cannot pass
+//! vacuously. The hooks and verbs are JavaScript, so the js-runner artifact is required: a test
+//! skips with a note when it is absent, and panics when `RESTACT_REQUIRE_JS=1`.
+
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use crate::app_state::AppState;
+use crate::grants_tests::{backends, state_on, token, uniq, SECRET};
+use crate::http_tests::{with_reown_policy, with_secrets};
+use crate::store::{MemStore, Store};
+
+const RUNNER_REL: &str = "../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
+
+/// U2's `have_runner()` pattern, copied locally: `None` (skip) when absent, a panic when
+/// `RESTACT_REQUIRE_JS=1`.
+fn have_runner() -> Option<String> {
+    let p = std::env::var("RESTACT_JS_RUNNER_WASM")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(RUNNER_REL));
+    if p.exists() {
+        return Some(p.to_string_lossy().into_owned());
+    }
+    if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+        panic!("RESTACT_REQUIRE_JS=1 but js-runner unavailable at {}", p.display());
+    }
+    eprintln!("  (skip) js-runner unavailable");
+    None
+}
+
+/// Percent-encode the braces of a pattern route for use in a URL path.
+fn enc(route: &str) -> String {
+    route.replace('{', "%7B").replace('}', "%7D")
+}
+
+struct Resp {
+    status: StatusCode,
+    text: String,
+    json: Value,
+}
+
+async fn raw(st: &Arc<AppState>, method: &str, uri: &str, tok: Option<&str>, ctype: Option<&str>, body: &str) -> Resp {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = tok {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    if let Some(c) = ctype {
+        b = b.header(header::CONTENT_TYPE, c);
+    }
+    let resp = crate::grants::test_router(st)
+        .oneshot(b.body(Body::from(body.to_string())).expect("request"))
+        .await
+        .expect("response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Resp { status, text, json }
+}
+
+fn code_of(r: &Resp) -> &str {
+    r.json["restact_code"].as_str().unwrap_or("")
+}
+
+/// A marker action/hook: records `LABEL_<object>` on `mk<tag>s<subject>/hits` (as whoever it runs
+/// as, so WHO ran it is the object's name) and returns `ran:<subject>`. `version` makes the
+/// source (and so its sha) differ between deploys.
+fn marker(tag: &str, label: &str, version: u32) -> String {
+    format!(
+        r#"function invoke(i){{
+  var e = {{}}; try {{ e = JSON.parse(i); }} catch (x) {{}}
+  var o = String(e.object || e.target || "direct").replace(/[^A-Za-z0-9]/g, "_");
+  var s = String(caller.subject()).replace(/[^A-Za-z0-9]/g, "_");
+  try {{ obj.setAt("mk{tag}s" + s + "/hits", "{label}_" + o, "1"); }} catch (x) {{}}
+  return "ran:" + String(caller.subject());
+}}
+// v{version}
+"#
+    )
+}
+
+/// ADR-0084's probe: reports the acting subject and the frame originator.
+const INVOKER_JS: &str =
+    r#"function invoke(i){ return JSON.stringify({subj: caller.subject()||null, inv: caller.invoker()||null}); }"#;
+
+fn sanitize(s: &str) -> String {
+    s.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+}
+
+fn new_tag() -> String {
+    uniq("r").chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase()
+}
+
+// ---- the fixture ------------------------------------------------------------------------
+
+struct Fx {
+    st: Arc<AppState>,
+    runner: String,
+    tag: String,
+    bob: String,
+    alice: String,
+    carol: String,
+    op: String,
+    /// `ws<tag>/acme`: Bob's object. `acmex` is the sibling `ws<tag>/acmeX`.
+    acme: String,
+    acmex: String,
+}
+
+impl Fx {
+    /// A JS-capable auth-on state over `store` with `RESTACT_ADMIN_REOWN=sub:op`.
+    fn on(store: Arc<dyn Store>, runner: &str, tag: Option<&str>) -> Fx {
+        let st = with_reown_policy(state_on(store), &["sub:op"]);
+        Fx::with_state(st, runner, tag)
+    }
+
+    fn with_state(st: Arc<AppState>, runner: &str, tag: Option<&str>) -> Fx {
+        crate::bootstrap::bootstrap_js_runner(&st, runner);
+        let tag = tag.map(str::to_string).unwrap_or_else(new_tag);
+        Fx {
+            st,
+            runner: runner.to_string(),
+            acme: format!("ws{tag}/acme"),
+            acmex: format!("ws{tag}/acmeX"),
+            tag,
+            bob: token("bob"),
+            alice: token("alice"),
+            carol: token("carol"),
+            op: token("op"),
+        }
+    }
+
+    /// A second state (a peer node) over the SAME store, which loads its registry from it.
+    fn peer(&self) -> Fx {
+        Fx::on(self.st.store.clone(), &self.runner, Some(&self.tag))
+    }
+
+    fn tok(&self, who: &str) -> &str {
+        match who {
+            "bob" => &self.bob,
+            "alice" => &self.alice,
+            "carol" => &self.carol,
+            _ => &self.op,
+        }
+    }
+
+    fn hook(&self) -> String {
+        format!("{}/{{id}}:onCreate", self.acme)
+    }
+    fn v(&self) -> String {
+        format!("{}:v", self.acme)
+    }
+    fn elev(&self) -> String {
+        format!("{}:elev", self.acme)
+    }
+
+    async fn put_obj(&self, who: &str, path: &str) -> StatusCode {
+        raw(&self.st, "PUT", &format!("/v1/{path}"), Some(self.tok(who)), Some("application/json"), r#"{"k":"v"}"#)
+            .await
+            .status
+    }
+
+    async fn deploy(&self, who: &str, route: &str, src: &str, extra: &str) -> Resp {
+        let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript{extra}");
+        raw(&self.st, "POST", &format!("/v1/modules?{q}"), Some(self.tok(who)), Some("text/javascript"), src).await
+    }
+
+    async fn deploy_ok(&self, who: &str, route: &str, src: &str, extra: &str) {
+        let r = self.deploy(who, route, src, extra).await;
+        assert_eq!(r.status, StatusCode::CREATED, "deploy {route} as {who}: {}", r.text);
+    }
+
+    /// The usual fixture. Bob owns the object `acme`, `acme/x`, the sibling `acmeX`, and the
+    /// verbs `acme:v`, `acme:elev` (`runs_as=owner&invoker=1`), the hook `acme/{id}:onCreate`
+    /// and `acmeX:v`. Carol owns the object `acme/carols` and the verb `acme:cv`.
+    async fn seed(&self) {
+        for p in [&self.acme, &format!("{}/x", self.acme), &self.acmex] {
+            assert_eq!(self.put_obj("bob", p).await, StatusCode::NO_CONTENT, "bob creates {p}");
+        }
+        let carols = format!("{}/carols", self.acme);
+        assert_eq!(self.put_obj("carol", &carols).await, StatusCode::NO_CONTENT, "carol creates {carols}");
+        self.deploy_ok("bob", &self.v(), &marker(&self.tag, "v", 1), "").await;
+        self.deploy_ok("bob", &self.elev(), INVOKER_JS, "&runs_as=owner&invoker=1&exec=public").await;
+        self.deploy_ok("bob", &self.hook(), &marker(&self.tag, "h", 1), "").await;
+        self.deploy_ok("bob", &format!("{}:v", self.acmex), &marker(&self.tag, "x", 1), "").await;
+        self.deploy_ok("carol", &format!("{}:cv", self.acme), &marker(&self.tag, "c", 1), "").await;
+    }
+
+    async fn reown(&self, tok: Option<&str>, body: &Value) -> Resp {
+        raw(&self.st, "POST", "/admin/reown", tok, Some("application/json"), &body.to_string()).await
+    }
+
+    /// The operator's call: bob -> alice at `path`.
+    async fn op_reown(&self, path: &str, subtree: bool, dry: bool) -> Resp {
+        let body = json!({"from": "bob", "to": "alice", "path": path, "subtree": subtree, "dryRun": dry});
+        self.reown(Some(&self.op), &body).await
+    }
+
+    async fn op_ok(&self, path: &str, subtree: bool) -> Value {
+        let r = self.op_reown(path, subtree, false).await;
+        assert_eq!(r.status, StatusCode::OK, "the operator's reown of {path}: {}", r.text);
+        r.json
+    }
+
+    async fn meta(&self, who: &str, route: &str) -> Value {
+        let r = raw(&self.st, "GET", &format!("/v1/{}/meta", enc(route)), Some(self.tok(who)), None, "").await;
+        assert_eq!(r.status, StatusCode::OK, "meta {route} as {who}: {}", r.text);
+        r.json
+    }
+
+    async fn policy(&self, who: &str, route: &str) -> Value {
+        let r = raw(&self.st, "GET", &format!("/v1/{}/policy", enc(route)), Some(self.tok(who)), None, "").await;
+        assert_eq!(r.status, StatusCode::OK, "policy {route} as {who}: {}", r.text);
+        r.json
+    }
+
+    async fn verb_owner(&self, who: &str, route: &str) -> String {
+        self.policy(who, route).await["owner"].as_str().unwrap_or("<none>").to_string()
+    }
+
+    async fn obj_owner(&self, path: &str) -> String {
+        let r = raw(&self.st, "GET", &format!("/v1/{path}?meta=policy"), Some(&self.carol), None, "").await;
+        assert_eq!(r.status, StatusCode::OK, "{path}?meta=policy: {}", r.text);
+        r.json["owner"].as_str().unwrap_or("<none>").to_string()
+    }
+
+    /// Carol creates `path`, which fires the `onCreate` hook if one resolves and is not paused.
+    async fn create(&self, path: &str) {
+        assert_eq!(self.put_obj("carol", path).await, StatusCode::NO_CONTENT, "carol creates {path}");
+    }
+
+    /// Did the marker `label` run as `who` for `object`? (Reads `who`'s own hits object.)
+    async fn fired(&self, who: &str, label: &str, object: &str) -> bool {
+        let r = raw(&self.st, "GET", &format!("/v1/mk{}s{who}/hits", self.tag), Some(self.tok(who)), None, "").await;
+        r.text.contains(&format!("{label}_{}", sanitize(object)))
+    }
+
+    async fn invoke(&self, who: &str, route: &str) -> Resp {
+        raw(&self.st, "POST", &format!("/v1/{}", enc(route)), Some(self.tok(who)), None, "").await
+    }
+}
+
+fn routes(resp: &Value) -> Vec<String> {
+    resp["verbs"]
+        .as_array()
+        .map(|a| a.iter().map(|e| e["route"].as_str().unwrap_or("").to_string()).collect())
+        .unwrap_or_default()
+}
+
+fn entry<'a>(resp: &'a Value, route: &str) -> &'a Value {
+    resp["verbs"]
+        .as_array()
+        .and_then(|a| a.iter().find(|e| e["route"] == json!(route)))
+        .unwrap_or_else(|| panic!("no verbs entry for {route}: {resp}"))
+}
+
+macro_rules! each_backend {
+    ($fx:ident, $body:block) => {{
+        let Some(runner) = have_runner() else { return };
+        for b in backends() {
+            eprintln!("backend: {}", b.name);
+            let $fx = Fx::on(b.store.clone(), &runner, None);
+            $body
+        }
+    }};
+}
+
+// ---- the gate ---------------------------------------------------------------------------
+
+/// A bare auth-on state (no JS) over `store`, with reown on for `sub:op` or off.
+fn gate_state(store: Arc<dyn Store>, on: bool) -> Arc<AppState> {
+    let st = state_on(store);
+    if on {
+        with_reown_policy(st, &["sub:op"])
+    } else {
+        st
+    }
+}
+
+fn valid_body(path: &str) -> Value {
+    json!({"from": "bob", "to": "alice", "path": path, "subtree": true, "dryRun": true})
+}
+
+// 1
+#[tokio::test]
+async fn reown_off_is_404_including_options() {
+    for b in backends() {
+        let n = b.name;
+        let tag = new_tag();
+        let path = format!("ws{tag}/nothing");
+        // The control: with the route on, the same call is served (a precondition false without
+        // the feature, so the 404s below cannot pass vacuously).
+        let on = gate_state(b.store.clone(), true);
+        let r = raw(&on, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &valid_body(&path).to_string()).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] control: the operator's dry run when the route is on: {}", r.text);
+        let o = raw(&on, "OPTIONS", "/admin/reown", None, None, "").await;
+        assert_ne!(o.status, StatusCode::NOT_FOUND, "[{n}] control: OPTIONS is served when the route is on");
+
+        let off = gate_state(b.store.clone(), false);
+        for (who, tok) in [("operator", Some(token("op"))), ("anonymous", None)] {
+            let r = raw(&off, "POST", "/admin/reown", tok.as_deref(), Some("application/json"), &valid_body(&path).to_string()).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] off: POST as {who}: {}", r.text);
+        }
+        let o = raw(&off, "OPTIONS", "/admin/reown", None, None, "").await;
+        assert_eq!(o.status, StatusCode::NOT_FOUND, "[{n}] off: OPTIONS is 404 too");
+        let d = raw(&off, "GET", "/.well-known/restact", None, None, "").await;
+        assert!(!d.text.contains("admin-reown"), "[{n}] off: discovery must not advertise it");
+    }
+}
+
+// 2
+#[tokio::test]
+async fn reown_on_advertises_the_token() {
+    for b in backends() {
+        let st = gate_state(b.store.clone(), true);
+        let d = raw(&st, "GET", "/.well-known/restact", None, None, "").await;
+        assert_eq!(d.status, StatusCode::OK);
+        assert!(d.text.contains("admin-reown"), "[{}] discovery must advertise admin-reown: {}", b.name, d.text);
+    }
+}
+
+// 3
+#[tokio::test]
+async fn reown_invalid_credential_is_401() {
+    for b in backends() {
+        let st = gate_state(b.store.clone(), true);
+        let r = raw(&st, "POST", "/admin/reown", Some("not.a.jwt"), Some("application/json"), &valid_body("ws/x").to_string()).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{}] {}", b.name, r.text);
+    }
+}
+
+// 4
+#[tokio::test]
+async fn reown_anonymous_is_401() {
+    for b in backends() {
+        let st = gate_state(b.store.clone(), true);
+        let r = raw(&st, "POST", "/admin/reown", None, Some("application/json"), &valid_body("ws/x").to_string()).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{}] auth is configured, so no credential is 401: {}", b.name, r.text);
+    }
+}
+
+// 5
+#[tokio::test]
+async fn reown_sub_token_is_403() {
+    for b in backends() {
+        let st = gate_state(b.store.clone(), true);
+        // Even the operator's own path-scoped sub-token (ADR-0092 D4) is refused on admin routes.
+        let mk = raw(&st, "PUT", "/v1/ws/1", Some(&token("op")), Some("application/json"), r#"{"k":"v"}"#).await;
+        assert_eq!(mk.status, StatusCode::NO_CONTENT, "[{}] the operator owns ws/1: {}", b.name, mk.text);
+        let mint = raw(&st, "POST", "/v1/tokens/sub", Some(&token("op")), Some("application/json"), r#"{"prefix":"ws/1"}"#).await;
+        assert_eq!(mint.status, StatusCode::OK, "[{}] mint the sub-token: {}", b.name, mint.text);
+        let sub = mint.json["token"].as_str().expect("token").to_string();
+        let r = raw(&st, "POST", "/admin/reown", Some(&sub), Some("application/json"), &valid_body("ws/1/a").to_string()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", b.name, r.text);
+    }
+}
+
+// 6
+#[tokio::test]
+async fn reown_non_operator_is_403() {
+    for b in backends() {
+        let st = gate_state(b.store.clone(), true);
+        let r = raw(&st, "POST", "/admin/reown", Some(&token("alice")), Some("application/json"), &valid_body("ws/x").to_string()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", b.name, r.text);
+        assert_eq!(code_of(&r), "forbidden", "[{}] {}", b.name, r.text);
+    }
+}
+
+// 7
+#[test]
+fn parse_reown_matchers_accepts_sub_only() {
+    let subs = crate::policy::parse_reown_matchers(Some("sub:op1, sub:op2"), true).expect("two sub: matchers are accepted");
+    assert_eq!(crate::policy::render_subjects(&subs), vec!["sub:op1".to_string(), "sub:op2".to_string()]);
+}
+
+// 8
+#[test]
+fn parse_reown_matchers_refuses_each_non_sub_token() {
+    // (value, the offending token the error must name)
+    for (raw_value, offender) in [
+        ("public", "public"),
+        ("role:x", "role:x"),
+        ("group:x", "group:x"),
+        ("scope:x", "scope:x"),
+        ("claim:a=b", "claim:a=b"),
+        ("owner", "owner"),
+        ("prop:x", "prop:x"),
+        ("readers:x", "readers:x"),
+        ("sub:op,public", "public"),
+    ] {
+        match crate::policy::parse_reown_matchers(Some(raw_value), true) {
+            Ok(s) => panic!("{raw_value:?} must be refused, got {:?}", crate::policy::render_subjects(&s)),
+            Err(e) => assert!(e.contains(offender), "the refusal of {raw_value:?} must name {offender:?}, got {e:?}"),
+        }
+    }
+}
+
+// 9
+#[test]
+fn parse_reown_matchers_refuses_anonymous_and_authless() {
+    let e = crate::policy::parse_reown_matchers(Some("sub:anonymous"), true).expect_err("sub:anonymous is refused");
+    assert!(e.contains("anonymous"), "must name sub:anonymous, got {e:?}");
+    let e = crate::policy::parse_reown_matchers(Some("sub:op,sub:anonymous"), true).expect_err("anonymous anywhere in the list");
+    assert!(e.contains("anonymous"), "must name sub:anonymous, got {e:?}");
+    let e = crate::policy::parse_reown_matchers(Some("sub:op"), false).expect_err("an open host has one identity");
+    assert!(e.contains("authentication"), "must name the missing authentication, got {e:?}");
+    // Unset: the route is off. Whether the error carries a reason is up to the implementer,
+    // because "unset" prints its own boot line.
+    assert!(crate::policy::parse_reown_matchers(None, true).is_err(), "unset leaves the route off");
+    assert!(crate::policy::parse_reown_matchers(Some(""), true).is_err(), "empty leaves the route off");
+}
+
+// ---- the body ---------------------------------------------------------------------------
+
+// 10
+#[tokio::test]
+async fn reown_body_refusals_are_400_and_change_nothing() {
+    each_backend!(fx, {
+        fx.seed().await;
+        let base = json!({"from": "bob", "to": "alice", "path": fx.acme, "subtree": true});
+        // The control: the valid base is accepted (as a dry run), so each refusal below is
+        // caused by its one mutation and not by the base.
+        let mut ok = base.clone();
+        ok["dryRun"] = json!(true);
+        let r = fx.reown(Some(&fx.op), &ok).await;
+        assert_eq!(r.status, StatusCode::OK, "control: {}", r.text);
+
+        let with = |k: &str, v: Value| {
+            let mut b = base.clone();
+            b[k] = v;
+            b
+        };
+        let without = |k: &str| {
+            let mut b = base.clone();
+            b.as_object_mut().unwrap().remove(k);
+            b
+        };
+        let mut rows: Vec<(String, Value)> = vec![
+            ("unknown member".into(), with("extra", json!(1))),
+            ("from missing".into(), without("from")),
+            ("from not a string".into(), with("from", json!(1))),
+            ("from empty".into(), with("from", json!(""))),
+            ("from blank".into(), with("from", json!("  "))),
+            ("from has a control char".into(), with("from", json!("bo\u{1}b"))),
+            ("from has a newline".into(), with("from", json!("bo\nb"))),
+            ("to missing".into(), without("to")),
+            ("to not a string".into(), with("to", json!(true))),
+            ("to empty".into(), with("to", json!(""))),
+            ("to blank".into(), with("to", json!("\t"))),
+            ("to has a control char".into(), with("to", json!("al\u{7f}ice").clone())),
+            ("from == to".into(), with("to", json!("bob"))),
+            ("to is anonymous".into(), with("to", json!("anonymous"))),
+            ("to is a client actor".into(), with("to", json!("client:abc123"))),
+            ("path missing".into(), without("path")),
+            ("path not a string".into(), with("path", json!(7))),
+            ("path empty".into(), with("path", json!(""))),
+            ("subtree not a bool".into(), with("subtree", json!("yes"))),
+            ("dryRun not a bool".into(), with("dryRun", json!(1))),
+            ("body is an array".into(), json!([])),
+        ];
+        for p in [
+            "/ws", "/v1/ws", "v1/ws", "ws:v", "ws/acme:v", "@x", "ws/@x", "ws/../x", "ws//x", "ws/", "tokens/grants",
+            "tokens/grants/g1", "tokens/exchange", "tokens/exchange/x",
+        ] {
+            rows.push((format!("path {p:?}"), with("path", json!(p))));
+        }
+        for (label, body) in &rows {
+            let r = fx.reown(Some(&fx.op), body).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{label}: {}", r.text);
+            assert_eq!(code_of(&r), "invalid-input", "{label}: {}", r.text);
+        }
+        // A non-JSON content type, with a valid JSON body, and a body that is not JSON at all.
+        let r = raw(&fx.st, "POST", "/admin/reown", Some(&fx.op), Some("text/plain"), &base.to_string()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "content-type text/plain: {}", r.text);
+        assert_eq!(code_of(&r), "invalid-input");
+        let r = raw(&fx.st, "POST", "/admin/reown", Some(&fx.op), None, &base.to_string()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "no content-type: {}", r.text);
+        let r = raw(&fx.st, "POST", "/admin/reown", Some(&fx.op), Some("application/json"), "{not json").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "malformed JSON: {}", r.text);
+
+        // After every row the fixture is unchanged.
+        assert_eq!(fx.obj_owner(&fx.acme).await, "bob");
+        assert_eq!(fx.obj_owner(&format!("{}/x", fx.acme)).await, "bob");
+        assert_eq!(fx.verb_owner("bob", &fx.v()).await, "bob");
+        assert_eq!(fx.verb_owner("bob", &fx.hook()).await, "bob");
+        let m = fx.meta("bob", &fx.elev()).await;
+        assert_eq!(m["verb"]["runsAs"], json!("owner"), "still elevated: {m}");
+        assert!(fx.meta("bob", &fx.hook()).await["verb"].get("paused").is_none(), "still unpaused");
+    });
+}
+
+// 11
+#[tokio::test]
+async fn reown_from_anonymous_is_allowed() {
+    for b in backends() {
+        let tag = new_tag();
+        let path = format!("ws{tag}/anon");
+        // An auth-less host: the creator is `anonymous`.
+        let exec = crate::wasm_exec::WasmtimeExecutor::new(b.store.clone()).expect("executor");
+        let st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.store = b.store.clone();
+        let anon = Arc::new(st);
+        let r = raw(&anon, "PUT", &format!("/v1/{path}"), None, Some("application/json"), r#"{"k":"v"}"#).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] anonymous create: {}", b.name, r.text);
+
+        // The same store, now behind an auth-on host.
+        let st = with_reown_policy(state_on(b.store.clone()), &["sub:op"]);
+        let body = json!({"from": "anonymous", "to": "alice", "path": path, "subtree": false});
+        let r = raw(&st, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body.to_string()).await;
+        assert_eq!(r.status, StatusCode::OK, "[{}] {}", b.name, r.text);
+        assert_eq!(r.json["objects"], json!(1), "[{}] {}", b.name, r.text);
+        let got = raw(&st, "GET", &format!("/v1/{path}?meta=policy"), Some(&token("alice")), None, "").await;
+        assert_eq!(got.json["owner"], json!("alice"), "[{}] the anonymous object is now alice's: {}", b.name, got.text);
+    }
+}
+
+// ---- selection --------------------------------------------------------------------------
+
+// 12
+#[tokio::test]
+async fn reown_exact_path_moves_object_and_verbs_on_it() {
+    each_backend!(fx, {
+        fx.seed().await;
+        let resp = fx.op_ok(&fx.acme, false).await;
+        assert_eq!(resp["from"], json!("bob"));
+        assert_eq!(resp["to"], json!("alice"));
+        assert_eq!(resp["path"], json!(fx.acme));
+        assert_eq!(resp["subtree"], json!(false));
+        assert_eq!(resp["dryRun"], json!(false));
+        assert_eq!(resp["objects"], json!(1), "only the object itself: {resp}");
+        assert_eq!(routes(&resp), vec![fx.elev(), fx.v()], "only the verbs on the object, not the pattern hook: {resp}");
+        assert_eq!(fx.obj_owner(&fx.acme).await, "alice");
+        assert_eq!(fx.verb_owner("alice", &fx.v()).await, "alice");
+        assert_eq!(fx.verb_owner("alice", &fx.elev()).await, "alice");
+        // Not selected with subtree:false.
+        assert_eq!(fx.obj_owner(&format!("{}/x", fx.acme)).await, "bob");
+        assert_eq!(fx.verb_owner("bob", &fx.hook()).await, "bob");
+    });
+}
+
+// 13
+#[tokio::test]
+async fn reown_subtree_moves_descendants_and_pattern_routes() {
+    each_backend!(fx, {
+        fx.seed().await;
+        let resp = fx.op_ok(&fx.acme, true).await;
+        let mut want = vec![fx.hook(), fx.elev(), fx.v()];
+        want.sort();
+        assert_eq!(routes(&resp), want, "the pattern route is under the path as written: {resp}");
+        assert_eq!(resp["objects"], json!(2), "acme and acme/x: {resp}");
+        assert_eq!(fx.obj_owner(&format!("{}/x", fx.acme)).await, "alice");
+        assert_eq!(fx.verb_owner("alice", &fx.hook()).await, "alice");
+        // A sibling that merely shares the prefix is not a descendant.
+        assert_eq!(fx.obj_owner(&fx.acmex).await, "bob");
+        assert_eq!(fx.verb_owner("bob", &format!("{}:v", fx.acmex)).await, "bob");
+    });
+}
+
+// 14
+#[tokio::test]
+async fn reown_leaves_other_owners_untouched_and_unreported() {
+    each_backend!(fx, {
+        fx.seed().await;
+        let resp = fx.op_ok(&fx.acme, true).await;
+        let carols = format!("{}/carols", fx.acme);
+        assert_eq!(fx.obj_owner(&carols).await, "carol", "carol's object is untouched");
+        assert_eq!(fx.verb_owner("carol", &format!("{}:cv", fx.acme)).await, "carol", "carol's verb is untouched");
+        assert_eq!(resp["objects"], json!(2), "carol's object is not counted: {resp}");
+        assert!(!routes(&resp).iter().any(|r| r.ends_with(":cv")), "carol's verb is not reported: {resp}");
+        assert!(!resp.to_string().contains("carol"), "and nothing about carol is reported: {resp}");
+    });
+}
+
+// 15
+#[tokio::test]
+async fn reown_never_selects_native_verbs() {
+    for b in backends() {
+        let n = b.name;
+        let tag = new_tag();
+        let acme = format!("ws{tag}/acme");
+        let route = format!("{acme}:nat");
+        // A native (embedder-registered) verb owned by bob under the mount.
+        let exec = crate::wasm_exec::WasmtimeExecutor::new(b.store.clone()).expect("executor");
+        exec.register_native_verb(
+            &route,
+            crate::wasm_exec::NativeVerbSpec::new(
+                crate::wasm_exec::VerbKind::Function,
+                crate::policy::Policy {
+                    owner: "bob".to_string(),
+                    read: vec![crate::policy::Subject::Public],
+                    execute: vec![crate::policy::Subject::Public],
+                    write: vec![crate::policy::Subject::Owner],
+                },
+            ),
+            Arc::new(|_ctx| Ok(Vec::new())),
+        );
+        let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.store = b.store.clone();
+        let st = with_reown_policy(Arc::new(st), &["sub:op"]);
+        let put = raw(&st, "PUT", &format!("/v1/{acme}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
+        assert_eq!(put.status, StatusCode::NO_CONTENT, "[{n}] {}", put.text);
+        let before = raw(&st, "GET", &format!("/v1/{route}/policy"), Some(&token("bob")), None, "").await;
+        assert_eq!(before.json["owner"], json!("bob"), "[{n}] precondition: the native is bob's: {}", before.text);
+
+        let body = json!({"from": "bob", "to": "alice", "path": acme, "subtree": true});
+        let r = raw(&st, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body.to_string()).await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+        assert_eq!(r.json["objects"], json!(1), "[{n}] the object moved: {}", r.text);
+        assert!(!r.text.contains(":nat"), "[{n}] a native verb is not a stored deployment, so never reported: {}", r.text);
+        let after = raw(&st, "GET", &format!("/v1/{route}/policy"), Some(&token("bob")), None, "").await;
+        assert_eq!(after.json["owner"], json!("bob"), "[{n}] and its policy is unchanged: {}", after.text);
+        assert_eq!(after.json, before.json, "[{n}] byte for byte");
+    }
+}
+
+// 16
+#[tokio::test]
+async fn reown_skips_and_counts_secret_slots() {
+    let tag = new_tag();
+    let ws = format!("ws/s{tag}");
+    let slot = format!("{ws}/secrets/key");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = crate::secrets::FileSecretsBackend::open(dir.path().join("secrets.json")).expect("secrets backend");
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
+    exec.set_secrets_mount_pattern(Some("ws/{ws}/secrets/{name}".to_string()));
+    let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store.clone();
+    let st = with_secrets(Arc::new(st), "ws/{ws}/secrets/{name}", Arc::new(backend));
+    let st = with_reown_policy(st, &["sub:op"]);
+
+    let put = raw(&st, "PUT", &format!("/v1/{ws}"), Some(&token("bob")), Some("application/json"), r#"{"k":"v"}"#).await;
+    assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
+    // Bob's value-less slot under the mount, written as the store holds it.
+    let attrs: std::collections::BTreeMap<String, String> =
+        [("$owner".to_string(), "bob".to_string()), ("version".to_string(), "0".to_string())].into_iter().collect();
+    store.put_attrs(&slot, &attrs).expect("seed the slot");
+
+    let body = json!({"from": "bob", "to": "alice", "path": ws, "subtree": true});
+    let r = raw(&st, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &body.to_string()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.json["skipped"]["secretSlots"], json!(1), "{}", r.text);
+    assert_eq!(r.json["objects"], json!(1), "the workspace object moves, the slot does not: {}", r.text);
+    let after = store.get_attrs(&slot).expect("read the slot");
+    assert_eq!(after.get("$owner").map(String::as_str), Some("bob"), "the slot is still bob's: {after:?}");
+    let ws_after = store.get_attrs(&ws).expect("read the workspace object");
+    assert_eq!(ws_after.get("$owner").map(String::as_str), Some("alice"));
+}
+
+// ---- per-verb effects -------------------------------------------------------------------
+
+// 17
+#[tokio::test]
+async fn reown_clears_runs_as_and_invoker_grant() {
+    each_backend!(fx, {
+        fx.seed().await;
+        // Preconditions, false after the reown: the verb is elevated and carries the grant.
+        let m = fx.meta("bob", &fx.elev()).await;
+        assert_eq!(m["verb"]["runsAs"], json!("owner"), "{m}");
+        assert_eq!(m["verb"]["invoker"], json!(true), "{m}");
+        let r = fx.invoke("carol", &fx.elev()).await;
+        assert!(r.text.contains("\"subj\":\"bob\""), "control: the elevated frame acts as bob: {}", r.text);
+        assert!(r.text.contains("\"inv\":\"carol\""), "control: the grant exposes the originator: {}", r.text);
+
+        let resp = fx.op_ok(&fx.acme, false).await;
+        let e = entry(&resp, &fx.elev());
+        assert_eq!(e["runsAsCleared"], json!(true), "{e}");
+        assert_eq!(e["invokerCleared"], json!(true), "{e}");
+        assert_eq!(e["paused"], json!(false), "{e}");
+        let plain = entry(&resp, &fx.v());
+        assert_eq!(plain["runsAsCleared"], json!(false), "a plain verb has nothing to clear: {plain}");
+        assert_eq!(plain["invokerCleared"], json!(false), "{plain}");
+        assert_eq!(plain["paused"], json!(false), "only a lifecycle hook pauses: {plain}");
+
+        let m = fx.meta("alice", &fx.elev()).await;
+        assert!(m["verb"].get("runsAs").is_none(), "no runsAs after the move: {m}");
+        assert!(m["verb"].get("invoker").is_none(), "no invoker grant after the move: {m}");
+        let r = fx.invoke("carol", &fx.elev()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert!(r.text.contains("\"subj\":\"carol\""), "now it runs as its caller: {}", r.text);
+        assert!(!r.text.contains("alice") && !r.text.contains("bob"), "as neither owner: {}", r.text);
+    });
+}
+
+// 18
+#[tokio::test]
+async fn reown_pauses_a_moved_hook() {
+    each_backend!(fx, {
+        fx.seed().await;
+        // Control: the hook fires before the move (so "did not fire" below means something).
+        let pre = format!("{}/pre", fx.acme);
+        fx.create(&pre).await;
+        assert!(fx.fired("bob", "h", &pre).await, "control: bob's hook fires before the reown");
+
+        let resp = fx.op_ok(&fx.acme, true).await;
+        let e = entry(&resp, &fx.hook());
+        assert_eq!(e["paused"], json!(true), "{e}");
+        assert_eq!(e["runsAsCleared"], json!(false), "{e}");
+        let m = fx.meta("alice", &fx.hook()).await;
+        assert_eq!(m["verb"]["paused"], json!(true), "{m}");
+        let n1 = format!("{}/n1", fx.acme);
+        fx.create(&n1).await;
+        assert!(!fx.fired("bob", "h", &n1).await, "the paused hook must not fire as bob");
+        assert!(!fx.fired("alice", "h", &n1).await, "nor as alice");
+    });
+}
+
+// 19
+#[tokio::test]
+async fn reown_keeps_actions_deployed_by_and_history() {
+    each_backend!(fx, {
+        fx.seed().await;
+        // A second deploy, so the history ring has an entry to keep.
+        let r = fx.deploy("bob", &fx.v(), &marker(&fx.tag, "v", 2), "").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        let pol_before = fx.policy("bob", &fx.v()).await;
+        let hist = |who: &'static str| {
+            let fx = &fx;
+            async move {
+                let r = raw(&fx.st, "GET", &format!("/v1/{}/history", enc(&fx.v())), Some(fx.tok(who)), None, "").await;
+                assert_eq!(r.status, StatusCode::OK, "history as {who}: {}", r.text);
+                r.json
+            }
+        };
+        let hist_before = hist("bob").await;
+        assert!(!hist_before["history"].as_array().expect("history").is_empty(), "precondition: there is history: {hist_before}");
+        assert_eq!(hist_before["deployedBy"], json!("bob"));
+
+        fx.op_ok(&fx.acme, false).await;
+
+        let mut pol_after = fx.policy("alice", &fx.v()).await;
+        assert_eq!(pol_after["owner"], json!("alice"), "{pol_after}");
+        let mut pol_b = pol_before.clone();
+        pol_after.as_object_mut().unwrap().remove("owner");
+        pol_b.as_object_mut().unwrap().remove("owner");
+        assert_eq!(pol_after, pol_b, "the actions are kept exactly as they were");
+        let hist_after = hist("alice").await;
+        assert_eq!(hist_after["history"], hist_before["history"], "no history entry is added or lost");
+        assert_eq!(hist_after["deployedBy"], json!("bob"), "deployedBy still names who deployed the code: {hist_after}");
+        assert_eq!(hist_after["owner"], json!("alice"));
+        assert_eq!(hist_after["sha256"], hist_before["sha256"], "the code is untouched");
+    });
+}
+
+// 20
+#[tokio::test]
+async fn reown_new_owner_resumes_the_hook_and_it_runs_as_new_owner() {
+    each_backend!(fx, {
+        fx.seed().await;
+        fx.op_ok(&fx.acme, true).await;
+        let n1 = format!("{}/n1", fx.acme);
+        fx.create(&n1).await;
+        assert_eq!(fx.meta("alice", &fx.hook()).await["verb"]["paused"], json!(true), "precondition: paused");
+        assert!(!fx.fired("bob", "h", &n1).await && !fx.fired("alice", "h", &n1).await, "precondition: not fired");
+
+        // Alice PUTs the hook's code, unchanged.
+        let put = raw(
+            &fx.st, "PUT", &format!("/v1/{}/code", enc(&fx.hook())), Some(&fx.alice), Some("text/javascript"),
+            &marker(&fx.tag, "h", 1),
+        )
+        .await;
+        assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
+        assert!(fx.meta("alice", &fx.hook()).await["verb"].get("paused").is_none(), "paused is gone");
+        let n2 = format!("{}/n2", fx.acme);
+        fx.create(&n2).await;
+        assert!(fx.fired("alice", "h", &n2).await, "it runs as alice now");
+        assert!(!fx.fired("bob", "h", &n2).await, "and never as bob");
+    });
+}
+
+// 21
+#[tokio::test]
+async fn reown_code_put_keeps_runs_as_off_until_reregistration() {
+    each_backend!(fx, {
+        fx.seed().await;
+        fx.op_ok(&fx.acme, false).await;
+        assert!(fx.meta("alice", &fx.elev()).await["verb"].get("runsAs").is_none(), "precondition: cleared");
+        // A code PUT does not restore it.
+        let put = raw(
+            &fx.st, "PUT", &format!("/v1/{}/code", enc(&fx.elev())), Some(&fx.alice), Some("text/javascript"), INVOKER_JS,
+        )
+        .await;
+        assert_eq!(put.status, StatusCode::NO_CONTENT, "{}", put.text);
+        let m = fx.meta("alice", &fx.elev()).await;
+        assert!(m["verb"].get("runsAs").is_none(), "a code PUT keeps runs_as off: {m}");
+        assert!(m["verb"].get("invoker").is_none(), "and the invoker grant: {m}");
+        // Re-registration as the owner restores it, because she asks for it.
+        let r = fx.deploy("alice", &fx.elev(), INVOKER_JS, "&runs_as=owner&exec=public").await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
+        let m = fx.meta("alice", &fx.elev()).await;
+        assert_eq!(m["verb"]["runsAs"], json!("owner"), "{m}");
+        let r = fx.invoke("carol", &fx.elev()).await;
+        assert!(r.text.contains("\"subj\":\"alice\""), "now it acts as its new owner: {}", r.text);
+    });
+}
+
+// 22
+#[tokio::test]
+async fn reown_policy_resave_does_not_resume() {
+    each_backend!(fx, {
+        fx.seed().await;
+        fx.op_ok(&fx.acme, true).await;
+        assert_eq!(fx.meta("alice", &fx.hook()).await["verb"]["paused"], json!(true), "precondition: paused");
+        let url = format!("/v1/{}/policy", enc(&fx.hook()));
+        let g = raw(&fx.st, "GET", &url, Some(&fx.alice), None, "").await;
+        assert_eq!(g.status, StatusCode::OK, "{}", g.text);
+        let p = raw(&fx.st, "PUT", &url, Some(&fx.alice), Some("application/json"), &g.text).await;
+        assert_eq!(p.status, StatusCode::NO_CONTENT, "{}", p.text);
+        assert_eq!(fx.meta("alice", &fx.hook()).await["verb"]["paused"], json!(true), "still paused after a re-save");
+    });
+}
+
+// 23
+#[tokio::test]
+async fn reown_old_owner_loses_manage() {
+    each_backend!(fx, {
+        fx.seed().await;
+        // Control: bob manages his own verb.
+        let url = format!("/v1/{}/policy", enc(&fx.v()));
+        let g = raw(&fx.st, "GET", &url, Some(&fx.bob), None, "").await;
+        assert_eq!(g.status, StatusCode::OK, "control: {}", g.text);
+        fx.op_ok(&fx.acme, false).await;
+        let p = raw(&fx.st, "PUT", &url, Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
+        assert_eq!(p.status, StatusCode::FORBIDDEN, "bob's policy PUT: {}", p.text);
+        let d = raw(&fx.st, "DELETE", &format!("/v1/{}/code", enc(&fx.v())), Some(&fx.bob), None, "").await;
+        assert_eq!(d.status, StatusCode::FORBIDDEN, "bob's code DELETE: {}", d.text);
+        // Nothing happened to the verb.
+        assert_eq!(fx.verb_owner("alice", &fx.v()).await, "alice");
+    });
+}
+
+// 24
+#[tokio::test]
+async fn reown_unblocks_a_strict_binding_root() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let exec = crate::wasm_exec::WasmtimeExecutor::new(b.store.clone()).expect("executor");
+        let st = crate::http_tests::mk_state_bound(
+            Arc::new(exec), Some(SECRET.to_vec()), Default::default(), crate::policy::ObjectBinding::Strict,
+        );
+        let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+        st.store = b.store.clone();
+        let fx = Fx::with_state(with_reown_policy(Arc::new(st), &["sub:op"]), &runner, None);
+        assert_eq!(fx.put_obj("bob", &fx.acme).await, StatusCode::NO_CONTENT, "[{n}] bob creates the root");
+        let route = format!("{}:av", fx.acme);
+        let before = fx.deploy("alice", &route, &marker(&fx.tag, "a", 1), "").await;
+        assert_eq!(before.status, StatusCode::FORBIDDEN, "[{n}] strict: alice cannot deploy under bob's root: {}", before.text);
+        fx.op_ok(&fx.acme, false).await;
+        let after = fx.deploy("alice", &route, &marker(&fx.tag, "a", 1), "").await;
+        assert_eq!(after.status, StatusCode::CREATED, "[{n}] the root is hers now: {}", after.text);
+    }
+}
+
+// ---- per-object effects -----------------------------------------------------------------
+
+// 25
+#[tokio::test]
+async fn reown_object_move_fires_no_hook() {
+    each_backend!(fx, {
+        fx.seed().await;
+        // Carol's own onChange hook on the pattern. Carol's hook is NOT moved (it is hers), so
+        // if reown wrote through the data plane it would run for `acme/x` and `acme`.
+        let change = format!("{}/{{id}}:onChange", fx.acme);
+        fx.deploy_ok("carol", &change, &marker(&fx.tag, "c", 1), "").await;
+        // Control: a data-plane change of one of carol's objects fires the hook and publishes.
+        let carols = format!("{}/carols", fx.acme);
+        assert_eq!(fx.put_obj("carol", &carols).await, StatusCode::NO_CONTENT);
+        assert!(fx.fired("carol", "c", &carols).await, "control: the onChange hook fires for a data-plane change");
+
+        let x = format!("{}/x", fx.acme);
+        let resp = fx.op_ok(&fx.acme, true).await;
+        assert_eq!(resp["objects"], json!(2), "{resp}");
+        assert_eq!(fx.obj_owner(&x).await, "alice");
+        assert!(!fx.fired("carol", "c", &x).await, "no hook ran for the moved object");
+        assert!(!fx.fired("carol", "c", &fx.acme).await, "nor for the root");
+        // NOTE: "publishes no event" (ADR-0111 D3) is NOT pinned here. A data-plane PUT publishes
+        // no event on this base (events come from verbs' `publish` and from deletes, through the
+        // executor's own bus), so there is no control that proves an observer would see one.
+    });
+}
+
+// ---- the whole call ---------------------------------------------------------------------
+
+// 26
+#[tokio::test]
+async fn reown_is_idempotent_on_retry() {
+    each_backend!(fx, {
+        fx.seed().await;
+        let first = fx.op_ok(&fx.acme, true).await;
+        assert_eq!(first["objects"], json!(2), "precondition: the first call moved things: {first}");
+        let second = fx.op_ok(&fx.acme, true).await;
+        assert_eq!(second["verbs"], json!([]), "{second}");
+        assert_eq!(second["objects"], json!(0), "{second}");
+    });
+}
+
+// 27
+#[tokio::test]
+async fn reown_response_is_sorted() {
+    each_backend!(fx, {
+        fx.seed().await;
+        let resp = fx.op_ok(&fx.acme, true).await;
+        let got = routes(&resp);
+        assert!(got.len() >= 3, "precondition: several verbs: {resp}");
+        let mut sorted = got.clone();
+        sorted.sort();
+        assert_eq!(got, sorted, "verbs are sorted by route");
+    });
+}
+
+// 28
+#[tokio::test]
+async fn reown_dry_run_changes_nothing_and_matches_the_real_shape() {
+    each_backend!(fx, {
+        fx.seed().await;
+        let dry = fx.op_reown(&fx.acme, true, true).await;
+        assert_eq!(dry.status, StatusCode::OK, "{}", dry.text);
+        assert_eq!(dry.json["dryRun"], json!(true), "{}", dry.text);
+        // Nothing changed.
+        assert_eq!(fx.obj_owner(&fx.acme).await, "bob");
+        assert_eq!(fx.obj_owner(&format!("{}/x", fx.acme)).await, "bob");
+        assert_eq!(fx.verb_owner("bob", &fx.elev()).await, "bob");
+        assert_eq!(fx.meta("bob", &fx.elev()).await["verb"]["runsAs"], json!("owner"), "still elevated");
+        assert!(fx.meta("bob", &fx.hook()).await["verb"].get("paused").is_none(), "no hook paused");
+        let pre = format!("{}/pre", fx.acme);
+        fx.create(&pre).await;
+        assert!(fx.fired("bob", "h", &pre).await, "bob's hook still fires");
+        // The real call has the same shape and values, except `dryRun`.
+        let real = fx.op_ok(&fx.acme, true).await;
+        let mut d = dry.json.clone();
+        let mut r = real.clone();
+        d.as_object_mut().unwrap().remove("dryRun");
+        r.as_object_mut().unwrap().remove("dryRun");
+        // `pre` is carol's object, so it is in neither response; the two must be equal.
+        assert_eq!(d, r, "the dry run reports exactly what the real call then does");
+        assert_eq!(real["dryRun"], json!(false));
+    });
+}
+
+/// A store that fails exactly one `put_attrs`: the `n`-th since [`FailStore::arm`].
+struct FailStore {
+    inner: Arc<dyn Store>,
+    countdown: AtomicI64,
+}
+
+impl FailStore {
+    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self { inner, countdown: AtomicI64::new(0) })
+    }
+    fn arm(&self, n: i64) {
+        self.countdown.store(n, Ordering::SeqCst);
+    }
+}
+
+impl Store for FailStore {
+    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
+    fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
+    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> { self.inner.deployments() }
+    fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
+    fn label(&self) -> &'static str { self.inner.label() }
+    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
+    fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
+    fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> {
+        if self.countdown.load(Ordering::SeqCst) > 0 && self.countdown.fetch_sub(1, Ordering::SeqCst) == 1 {
+            return Err(std::io::Error::other("injected store failure"));
+        }
+        self.inner.put_attrs(p, a)
+    }
+    fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
+    fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
+    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
+    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
+    fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
+    fn put_grant(&self, r: &crate::store::GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
+    fn create_grant_record(&self, r: &crate::store::GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
+        self.inner.create_grant_record(r, now, prune, cap)
+    }
+    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<crate::store::GrantRecord>> {
+        self.inner.record_exchange(id, now, r)
+    }
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<crate::store::GrantRecord>> { self.inner.consume_client_code(h) }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &crate::store::GrantPatch) -> std::io::Result<Option<crate::store::GrantRecord>> {
+        self.inner.patch_grant_fields(id, subject, now, p)
+    }
+    fn grants(&self) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants() }
+    fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.inner.delete_grant(id) }
+    fn grants_of_subject(&self, s: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants_of_subject(s) }
+    fn exchanged_grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
+    fn grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants_for_actor(a) }
+    fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+}
+
+// 29
+#[tokio::test]
+async fn reown_partial_failure_is_500_with_counts() {
+    let Some(runner) = have_runner() else { return };
+    let fs = FailStore::new(Arc::new(MemStore::new()));
+    let fx = Fx::on(fs.clone(), &runner, None);
+    fx.seed().await;
+    let x = format!("{}/x", fx.acme);
+    // Verbs go first (deployment records), then objects in sorted order: `acme`, then `acme/x`.
+    // Fail the second object write.
+    fs.arm(2);
+    let r = fx.op_reown(&fx.acme, true, false).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
+    // The counts already done ride in the body: the three verbs, and one object.
+    assert_eq!(r.json["objects"], json!(1), "counts done so far: {}", r.text);
+    assert_eq!(r.json["verbs"].as_array().map(Vec::len), Some(3), "counts done so far: {}", r.text);
+    fs.arm(0);
+    assert_eq!(fx.obj_owner(&fx.acme).await, "alice", "the first object moved");
+    assert_eq!(fx.obj_owner(&x).await, "bob", "the failed one did not");
+    // A retry completes the move: the `from` filter skips what already moved.
+    let retry = fx.op_ok(&fx.acme, true).await;
+    assert_eq!(retry["objects"], json!(1), "{retry}");
+    assert_eq!(retry["verbs"], json!([]), "{retry}");
+    assert_eq!(fx.obj_owner(&x).await, "alice");
+}
+
+// 30
+#[tokio::test]
+async fn reown_is_visible_to_a_peer_after_reload_route() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let a = Fx::on(b.store.clone(), &runner, None);
+        a.seed().await;
+        // Node B loads its registry from the shared store, after the seed.
+        let peer = a.peer();
+        a.op_ok(&a.acme, true).await;
+        for route in [a.hook(), a.elev()] {
+            peer.st.exec.reload_route(&route);
+        }
+        assert_eq!(peer.verb_owner("alice", &a.hook()).await, "alice", "[{}] node B sees the new owner", b.name);
+        assert_eq!(peer.meta("alice", &a.hook()).await["verb"]["paused"], json!(true), "[{}] and paused", b.name);
+        let m = peer.meta("alice", &a.elev()).await;
+        assert!(m["verb"].get("runsAs").is_none(), "[{}] and no runsAs: {m}", b.name);
+        // The peer does not fire the paused hook either.
+        let n1 = format!("{}/n1", a.acme);
+        peer.create(&n1).await;
+        assert!(!peer.fired("bob", "h", &n1).await, "[{}] node B must not fire the paused hook", b.name);
+    }
+}
+
+// ---- the review notes (Task B review, F3) -----------------------------------------------
+
+// 31
+/// `/admin/reown` takes the same per-verb critical section (ADR-0108 D11) as the policy `PUT`:
+/// a reown racing owner policy writes on the same verb leaves a coherent record. The old owner's
+/// writes either land before the move (and the new owner then holds that policy) or are refused
+/// `403` after it. A lost update would leave the OLD owner on the record after a 200 reown, or a
+/// policy PUT answering 204 for a verb the old owner no longer holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reown_and_policy_put_serialize_on_the_verb() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Arc::new(Fx::on(b.store.clone(), &runner, None));
+        fx.seed().await;
+        let url = format!("/v1/{}/policy", enc(&fx.v()));
+        let mut writers = Vec::new();
+        for i in 0..8 {
+            let fx = fx.clone();
+            let url = url.clone();
+            writers.push(tokio::spawn(async move {
+                let body = if i % 2 == 0 { r#"{"execute":["public"]}"# } else { r#"{"execute":["owner"]}"# };
+                raw(&fx.st, "PUT", &url, Some(&fx.bob), Some("application/json"), body).await.status
+            }));
+        }
+        let reown = fx.op_reown(&fx.acme, false, false).await;
+        assert_eq!(reown.status, StatusCode::OK, "[{n}] a Conflict inside set_policy must never surface as a 500: {}", reown.text);
+        for w in writers {
+            let s = w.await.expect("join");
+            assert!(
+                s == StatusCode::NO_CONTENT || s == StatusCode::FORBIDDEN,
+                "[{n}] a policy PUT racing the reown is 204 (before it) or 403 (after it), never {s}"
+            );
+        }
+        // The move stuck: bob's writes cannot have restored the old owner.
+        assert_eq!(fx.verb_owner("alice", &fx.v()).await, "alice", "[{n}] the reown is not lost to a racing policy PUT");
+        let p = raw(&fx.st, "PUT", &url, Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
+        assert_eq!(p.status, StatusCode::FORBIDDEN, "[{n}] after the reown bob is refused: {}", p.text);
+    }
+}
+
+// 32
+/// A `set_policy` conflict (the executor refuses a write whose record changed underneath it)
+/// must never surface from the reown as a 500: the reown re-reads the record under the verb
+/// lock, so a concurrent redeploy by `from` is moved (it won) or skipped (the reown won). Drives
+/// redeploys and the reown at once and asserts the call stays 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reown_racing_a_redeploy_never_500s() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let fx = Arc::new(Fx::on(b.store.clone(), &runner, None));
+        fx.seed().await;
+        let mut writers = Vec::new();
+        for i in 0..6u32 {
+            let fx = fx.clone();
+            writers.push(tokio::spawn(async move {
+                fx.deploy("bob", &fx.v(), &marker(&fx.tag, "v", 10 + i), "").await.status
+            }));
+        }
+        let reown = fx.op_reown(&fx.acme, false, false).await;
+        assert_eq!(reown.status, StatusCode::OK, "[{n}] {}", reown.text);
+        for w in writers {
+            let s = w.await.expect("join");
+            assert!(
+                s == StatusCode::CREATED || s == StatusCode::FORBIDDEN,
+                "[{n}] a redeploy racing the reown is 201 (it won) or 403 (it lost), never {s}"
+            );
+        }
+        assert_eq!(fx.verb_owner("alice", &fx.v()).await, "alice", "[{n}] whoever won, the move stuck");
+        // A retry is idempotent and also 200.
+        let again = fx.op_reown(&fx.acme, false, false).await;
+        assert_eq!(again.status, StatusCode::OK, "[{n}] {}", again.text);
+    }
+}

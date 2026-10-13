@@ -117,7 +117,7 @@ pub(crate) fn mk_state(
 /// Like `mk_state`, but with an explicit object-binding mode (ADR-0030) so HTTP
 /// tests can exercise the coupled (`auto-create`/`strict`) deploy gate + DELETE
 /// cascade.
-fn mk_state_bound(
+pub(crate) fn mk_state_bound(
     exec: Arc<dyn crate::executors::Executor>,
     jwt: Option<Vec<u8>>,
     trusted_headers: crate::auth::TrustedHeaders,
@@ -162,6 +162,7 @@ fn mk_state_bound(
         // Admin reset (ADR-0047): off by default; reset tests override via
         // `with_reset_policy` before building any request.
         reset_policy: None,
+        reown_policy: None,
         wasm_permits: 256,
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
@@ -271,6 +272,15 @@ fn with_reset_policy(state: Arc<AppState>, tokens: &[&str]) -> Arc<AppState> {
     let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
     let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
     st.reset_policy = Some(crate::policy::parse_subjects(&toks));
+    Arc::new(st)
+}
+
+/// The same state with the admin-reown policy configured (ADR-0111 tests). Call BEFORE any
+/// router/request holds a second `Arc` reference.
+pub(crate) fn with_reown_policy(state: Arc<AppState>, tokens: &[&str]) -> Arc<AppState> {
+    let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.reown_policy = Some(crate::policy::parse_subjects(&toks));
     Arc::new(st)
 }
 
@@ -574,6 +584,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
             1000,
         )),
         reset_policy: None,
+        reown_policy: None,
         wasm_permits: 256,
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),
@@ -9684,6 +9695,7 @@ fn oidc_state() -> Arc<AppState> {
             1000,
         )),
         reset_policy: None,
+        reown_policy: None,
         wasm_permits: 256,
         checkpoint_policy: None,
         checkpoint_dir: std::env::temp_dir().join("restact-test-snapshots"),

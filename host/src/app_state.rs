@@ -203,6 +203,10 @@ pub(crate) struct AppState {
     /// `None` (the default) → the route answers 404 (deny-by-default) and the
     /// `admin-reset` discovery token is omitted.
     pub(crate) reset_policy: Option<Vec<crate::policy::Subject>>,
+    /// Operator reown (ADR-0111 D3): `Some(sub: matchers)` when `RESTACT_ADMIN_REOWN` enables
+    /// `POST /admin/reown`; `None` (default) -> 404 and no `admin-reown` token.
+    #[allow(dead_code)] // Task C3 scaffolding; Task C4 reads it.
+    pub(crate) reown_policy: Option<Vec<crate::policy::Subject>>,
     /// The configured wasm in-flight cap (`RESTACT_MAX_WASM_INFLIGHT`; 0 =
     /// unbounded). The admin reset's best-effort quiesce acquires this many
     /// permits so running invocations drain before the wipe.

@@ -407,6 +407,13 @@ pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
     }
 }
 
+/// `RESTACT_ADMIN_REOWN` (ADR-0111 D3): `sub:<id>` matchers only. TEST SCAFFOLDING (Task C3):
+/// a stub that refuses everything with an empty reason; Task C4 implements it.
+#[allow(dead_code)] // Task C3 scaffolding; Task C4 calls it from the boot block.
+pub(crate) fn parse_reown_matchers(_raw: Option<&str>, _auth_configured: bool) -> Result<Vec<Subject>, String> {
+    Err(String::new())
+}
+
 /// Storage scope of a declared data property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropScope {

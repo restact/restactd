@@ -45,10 +45,12 @@ mint_with() {
   sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
   printf '%s.%s.%s' "$h" "$p" "$sig"
 }
-ALICE=""; BOB=""; GINA=""
+ALICE=""; BOB=""; GINA=""; OPERATOR=""
 if command -v openssl >/dev/null 2>&1; then
   ALICE="$(mint alice)"; BOB="$(mint bob)"
   GINA="$(mint_with gina '"groups":["builders"]')"
+  # restact#254 (ADR-0111 D3/D9): the operator named by RESTACT_ADMIN_REOWN below.
+  OPERATOR="$(mint conf-operator)"
 fi
 # M3: a host with auth configured refuses ANONYMOUS mutations (so an unauthenticated
 # attacker can't seize anonymously-owned resources). So enable host auth ONLY when we
@@ -109,6 +111,7 @@ run_against() {
     RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" \
+    RESTACT_TOKEN_OPERATOR="$OPERATOR" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
     RESTACT_BASE_URL="http://127.0.0.1:8080" \
     ./target/debug/restact-conformance || RC=1
@@ -117,13 +120,13 @@ run_against() {
 
 # Backend 1: in-process (default in-memory store), HS256 auth enabled.
 run_against "in-process executor" \
-  env RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
+  env RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
 
 # Backend 2: per-request worker process isolation (needs a durable data dir).
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
 run_against "process-isolation worker (ADR-0019)" \
   env RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" \
-  RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
+  RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
 rm -rf "$DATA"
 
 [ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend"

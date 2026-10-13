@@ -122,6 +122,8 @@ mod grants_exchange_tests;
 #[cfg(test)]
 mod paused_hook_tests;
 #[cfg(test)]
+mod admin_reown_tests;
+#[cfg(test)]
 mod http_tests;
 #[cfg(test)]
 mod ownership_tests;
@@ -1387,6 +1389,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         })),
         wasm_permits,
         reset_policy,
+        reown_policy: None,
         checkpoint_policy,
         checkpoint_dir,
         checkpoint_seq: AtomicU64::new(0),
