@@ -266,7 +266,8 @@ open to a real owner.
 Then the registry entry is re-indexed and `notify_registry_change(route)` runs, so PostgreSQL peers
 reload it (ADR-0050). If the record write or the re-index fails after the write was attempted (a
 store can commit and then error), the registry is reloaded from the store and peers are notified
-before the error is returned, so the registry and the store agree and a retry moves the verb. The
+before the error is returned. This is best-effort: the registry converges on the store through that
+reload and the NOTIFY, and a retry then moves the verb. The
 FsStore deployment writes are copy-on-write: a refused write leaves reads unchanged. The policy's actions are kept as they are. Deployment history is **not**
 appended, and `deployedBy` keeps naming who deployed the code, so the new owner can see whose code
 it is. Because every change to a verb is one record write, no verb is ever owned by `to` while

@@ -4643,13 +4643,19 @@ mod tests {
     /// anyway (root), so the caller skips rather than pass vacuously.
     fn with_unwritable_dir<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> Option<T> {
         use std::os::unix::fs::PermissionsExt;
+        /// Restores 0755 on drop, so a panicking `f` never leaves a 0555 tempdir behind.
+        struct Restore<'a>(&'a std::path::Path);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(dir);
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let probe = std::fs::File::create(dir.join("zz-probe"));
         let writable = probe.is_ok();
         let _ = std::fs::remove_file(dir.join("zz-probe"));
-        let out = if writable { None } else { Some(f()) };
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        out
+        if writable { None } else { Some(f()) }
     }
 
     /// `put_deployment` whose manifest write fails must leave every read exactly as it was: the

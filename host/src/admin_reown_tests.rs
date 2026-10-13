@@ -1799,6 +1799,14 @@ async fn reown_fs_manifest_write_failure_leaves_agreement_and_retry_moves() {
     let elev = fx.elev();
     coord.clear();
 
+    /// Restores 0755 on drop, so a failing run never leaves a 0555 tempdir behind.
+    struct Restore<'a>(&'a std::path::Path);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore = Restore(dir.path());
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
     let refused = std::fs::File::create(dir.path().join("zz-probe")).is_err();
     let r = if refused { Some(fx.op_reown(&fx.acme, false, false).await) } else { None };
