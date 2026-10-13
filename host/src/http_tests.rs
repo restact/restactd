@@ -18192,10 +18192,12 @@ async fn root_accessor_rollback_onto_a_real_prior_version_is_refused_for_a_non_o
 // restart. Records are stored under the raw route string; boot reload used to
 // re-insert them through the lossy registry key, so a deleted alias came back.
 
-fn rv3_plant(st: &Arc<AppState>, route: &str, kind: crate::wasm_exec::VerbKind, owner: &str, src: &str) {
+fn rv3_plant(st: &Arc<AppState>, store: &Arc<dyn crate::store::Store>, route: &str, kind: crate::wasm_exec::VerbKind, owner: &str, src: &str) {
+    let canon = crate::registry::canonical_route(route);
+    let prev = store.deployments().unwrap().into_iter().find(|r| r.route == canon);
     st.exec
         .deploy_source(
-            route,
+            &canon,
             src.as_bytes(),
             crate::wasm_exec::DeployOptions {
                 kind,
@@ -18220,6 +18222,25 @@ fn rv3_plant(st: &Arc<AppState>, route: &str, kind: crate::wasm_exec::VerbKind, 
             },
         )
         .unwrap_or_else(|e| panic!("plant '{route}': {e}"));
+    // `deploy_source` stores canonically (RULING 119), so it can no longer plant a
+    // pre-#279 row. Re-key the freshly deployed record to the RAW spelling with a raw
+    // store write (record route field raw too), restore any canonical row it displaced,
+    // and assert the raw key is really in the store: a plant that silently collapsed
+    // would make every restart test built on it vacuous.
+    let mut rec = store.deployments().unwrap().into_iter().find(|r| r.route == canon).expect("deployed record");
+    if route != canon {
+        store.delete_deployment(&canon).unwrap();
+        if let Some(p) = prev {
+            store.put_deployment(&p).unwrap();
+        }
+        rec.route = route.to_string();
+        store.put_deployment(&rec).unwrap();
+    }
+    assert!(
+        store.deployments().unwrap().iter().any(|r| r.route == route),
+        "plant '{route}': the raw key is not in the store (vacuous legacy plant): {:?}",
+        r279_routes(store)
+    );
 }
 
 /// A host over `store` (a "restart" is a fresh state over the same store).
@@ -18269,7 +18290,7 @@ async fn operator_cleanup_of_noncanonical_plant_survives_restart() {
                 {
                     let st = rv3_state(store.clone(), binding);
                     put_json_as(&st, "/v1/alicedata", &alice, br#"{"secret":"alice-stored","$policy":{"read":["owner"],"write":["owner"]}}"#).await;
-                    rv3_plant(&st, raw, crate::wasm_exec::VerbKind::Function, "carol", C1_HIJACK_SRC);
+                    rv3_plant(&st, &store, raw, crate::wasm_exec::VerbKind::Function, "carol", C1_HIJACK_SRC);
                 }
                 {
                     let st = rv3_state(store.clone(), binding); // restart 1
@@ -18290,7 +18311,7 @@ async fn operator_cleanup_of_noncanonical_plant_survives_restart() {
                 let (store, _g) = rv3_store(fs);
                 {
                     let st = rv3_state(store.clone(), binding);
-                    rv3_plant(&st, "/:onCreate", crate::wasm_exec::VerbKind::Action, "carol", C1_HOOK_SRC);
+                    rv3_plant(&st, &store, "/:onCreate", crate::wasm_exec::VerbKind::Action, "carol", C1_HOOK_SRC);
                 }
                 {
                     let st = rv3_state(store.clone(), binding);
@@ -18313,10 +18334,13 @@ async fn operator_cleanup_of_noncanonical_plant_survives_restart() {
                 {
                     let st = rv3_state(store.clone(), binding);
                     put_json_as(&st, "/v1/alicepriv", &alice, br#"{"secret":"alice-priv","$policy":{"read":["owner"],"write":["owner"]}}"#).await;
-                    rv3_plant(&st, "/:rootprops", crate::wasm_exec::VerbKind::Function, "carol", r#"function invoke(i){ return "x"; }"#);
+                    rv3_plant(&st, &store, "/:rootprops", crate::wasm_exec::VerbKind::Function, "carol", r#"function invoke(i){ return "x"; }"#);
                     let recs: Vec<crate::store::PropertyDefRecord> =
                         serde_json::from_str(r#"[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]"#).unwrap();
-                    st.exec.set_properties("/:rootprops", recs).expect("record exists").expect("props set");
+                    // Raw write: `set_properties` canonicalises its route now (RULING 119).
+                    let mut rec = store.deployments().unwrap().into_iter().find(|r| r.route == "/:rootprops").expect("raw row");
+                    rec.data_properties = recs;
+                    store.put_deployment(&rec).unwrap();
                 }
                 {
                     let st = rv3_state(store.clone(), binding);
@@ -18349,7 +18373,7 @@ async fn legit_aliased_verb_still_answers_at_canonical_route_after_restart() {
         let (store, _g) = rv3_store(fs);
         {
             let st = rv3_state(store.clone(), crate::policy::ObjectBinding::Implicit);
-            rv3_plant(&st, "a//b:go", crate::wasm_exec::VerbKind::Function, "carol", r#"function invoke(i){ return "LEGIT-ALIASED"; }"#);
+            rv3_plant(&st, &store, "a//b:go", crate::wasm_exec::VerbKind::Function, "carol", r#"function invoke(i){ return "LEGIT-ALIASED"; }"#);
         }
         for round in 0..2 {
             let st = rv3_state(store.clone(), crate::policy::ObjectBinding::Implicit);
@@ -18362,41 +18386,53 @@ async fn legit_aliased_verb_still_answers_at_canonical_route_after_restart() {
     }
 }
 
-/// 3. Stored canonical `:get` (operator's) + stored alias `/:get` (carol's):
-/// after a restart the canonical record answers, whatever the insertion order
-/// and whatever the manifest's iteration order.
+/// 3. A stored canonical `:get` (operator's) and a stored alias `/:get`
+/// (carol's) planted RAW: after a restart the most recently written record
+/// answers (RULING 119: newest `created_at_unix`; tie -> smallest raw route),
+/// whatever the insertion order and the manifest's iteration order.
 #[tokio::test]
-async fn canonical_record_beats_stored_alias_deterministically() {
+async fn newest_record_beats_stored_alias_deterministically() {
     if !artifact(JS_RUNNER).exists() {
         require_js_or_skip("js-runner unavailable (restact#279 fix round 2)");
         return;
     }
     let canon_src = r#"function invoke(i){ return "CANONICAL-OPS"; }"#;
     let alias_src = r#"function invoke(i){ return "ALIAS-CAROL"; }"#;
-    // Pairs (canonical key, alias spelling). The alias must sort AFTER the
-    // canonical key in a route-ordered manifest for one pair, and before for
-    // the other, so neither "last wins" nor "first wins" can pass by accident.
+    // The alias sorts AFTER the canonical key for one pair and BEFORE it for the
+    // other, so neither "smallest wins" nor "largest wins" passes by accident
+    // on the tie rows.
     let pairs: [(&str, &str); 2] = [(":get", "/:get"), ("{id}:get", "{zz}:get")];
+    // (canonical stamp, alias stamp): canonical newer, alias newer, tie.
+    let stamps: [(u64, u64); 3] = [(2_000_000, 1_000_000), (1_000_000, 2_000_000), (1_500_000, 1_500_000)];
     for (canon_route, alias_route) in pairs {
-        for fs in [true, false] {
-            for alias_first in [true, false] {
-                for attempt in 0..6 {
-                    let ctx = format!("canon='{canon_route}' alias='{alias_route}' fs={fs} alias_first={alias_first} attempt={attempt}");
+        for (tc, ta) in stamps {
+            let want_canon = if tc != ta { tc > ta } else { canon_route < alias_route };
+            for fs in [true, false] {
+                for alias_first in [true, false] {
+                    let ctx = format!("canon='{canon_route}'@{tc} alias='{alias_route}'@{ta} fs={fs} alias_first={alias_first}");
                     let (store, _g) = rv3_store(fs);
                     {
                         let st = rv3_state(store.clone(), crate::policy::ObjectBinding::Implicit);
                         let f = crate::wasm_exec::VerbKind::Function;
                         if alias_first {
-                            rv3_plant(&st, alias_route, f, "carol", alias_src);
-                            rv3_plant(&st, canon_route, f, "ops", canon_src);
+                            rv3_plant(&st, &store, alias_route, f, "carol", alias_src);
+                            rv3_plant(&st, &store, canon_route, f, "ops", canon_src);
                         } else {
-                            rv3_plant(&st, canon_route, f, "ops", canon_src);
-                            rv3_plant(&st, alias_route, f, "carol", alias_src);
+                            rv3_plant(&st, &store, canon_route, f, "ops", canon_src);
+                            rv3_plant(&st, &store, alias_route, f, "carol", alias_src);
                         }
                     }
+                    r279_stamp(&store, canon_route, tc);
+                    r279_stamp(&store, alias_route, ta);
+                    assert!(
+                        r279_routes(&store).len() == 2,
+                        "{ctx}: both raw rows must be stored before the restart: {:?}",
+                        r279_routes(&store)
+                    );
                     let st = rv3_state(store.clone(), crate::policy::ObjectBinding::Implicit);
                     let (s, b) = get_as(&st, "/v1/anything", &tok("alice")).await;
-                    assert!(b.contains("CANONICAL-OPS"), "{ctx}: the canonical record must win after restart: {s} {b}");
+                    let (want, other) = if want_canon { ("CANONICAL-OPS", "ALIAS-CAROL") } else { ("ALIAS-CAROL", "CANONICAL-OPS") };
+                    assert!(b.contains(want) && !b.contains(other), "{ctx}: the newest record must win after restart: {s} {b}");
                 }
             }
         }
@@ -18611,7 +18647,7 @@ async fn isolation_worker_construction_does_not_write_the_store() {
         assert_eq!(d1, StatusCode::CREATED);
         // Two legacy spellings written raw by an older host: a worker has real
         // re-keying to do (and must still not write it).
-        rv3_plant(&st, "a//b:go", crate::wasm_exec::VerbKind::Function, "alice", r#"function invoke(i){ return "LEGACY"; }"#);
+        rv3_plant(&st, &store, "a//b:go", crate::wasm_exec::VerbKind::Function, "alice", r#"function invoke(i){ return "LEGACY"; }"#);
         let wstore: Arc<dyn crate::store::Store> = Arc::new(crate::store::FsStore::open(&dir).unwrap()); // worker opens
         let (d2, _) = c1_deploy(&st, &alice, "other:go", "function", r#"function invoke(i){ return "OTHER"; }"#).await; // parent deploys
         assert_eq!(d2, StatusCode::CREATED);
@@ -18651,8 +18687,8 @@ async fn legacy_collision_newest_record_wins_and_owner_can_delete() {
             {
                 let st = rv3_state(store.clone(), imp);
                 let f = crate::wasm_exec::VerbKind::Function;
-                rv3_plant(&st, plant, f, "carol", r#"function invoke(i){ return "CAROL-PLANT"; }"#);
-                rv3_plant(&st, legit, f, "alice", r#"function invoke(i){ return "ALICE-LEGIT"; }"#);
+                rv3_plant(&st, &store, plant, f, "carol", r#"function invoke(i){ return "CAROL-PLANT"; }"#);
+                rv3_plant(&st, &store, legit, f, "alice", r#"function invoke(i){ return "ALICE-LEGIT"; }"#);
             }
             r279_stamp(&store, plant, 1_000_000);
             r279_stamp(&store, legit, 2_000_000);
@@ -18699,8 +18735,8 @@ async fn delete_of_canonical_route_removes_every_stored_spelling() {
             {
                 let st = rv3_state(store.clone(), imp);
                 let f = crate::wasm_exec::VerbKind::Function;
-                rv3_plant(&st, ":get", f, "ops", r#"function invoke(i){ return "CANON"; }"#);
-                rv3_plant(&st, "/:get", f, "carol", r#"function invoke(i){ return "ALIAS"; }"#);
+                rv3_plant(&st, &store, ":get", f, "ops", r#"function invoke(i){ return "CANON"; }"#);
+                rv3_plant(&st, &store, "/:get", f, "carol", r#"function invoke(i){ return "ALIAS"; }"#);
                 let x = delete_as(&st, "/v1/:get/code", &ops).await;
                 if x != StatusCode::NO_CONTENT {
                     fails.push(format!("{tag} root: operator DELETE -> {x}"));
@@ -18766,7 +18802,7 @@ async fn canonicalisation_does_not_over_collapse_and_is_idempotent() {
         {
             let st = rv3_state(store.clone(), imp);
             for (r, s, _) in cases {
-                rv3_plant(&st, r, crate::wasm_exec::VerbKind::Function, "alice", &format!(r#"function invoke(i){{ return "{s}"; }}"#));
+                rv3_plant(&st, &store, r, crate::wasm_exec::VerbKind::Function, "alice", &format!(r#"function invoke(i){{ return "{s}"; }}"#));
             }
         }
         let st = rv3_state(store.clone(), imp); // boot 1
