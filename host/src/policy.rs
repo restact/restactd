@@ -518,6 +518,15 @@ pub struct PropAcl {
 }
 
 impl PropAcl {
+    /// Whether the read ACL admits `principal` without consulting any row: a
+    /// matcher that needs the object (`owner`, `prop:`) or a verb-policy-only one
+    /// never counts, so a `true` here holds for every object the property could sit on.
+    pub fn statically_admits_read(&self, principal: &Principal) -> bool {
+        self.read.iter().any(|s| match s {
+            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never => false,
+            other => other.matches_ctx(principal, "", None),
+        })
+    }
     /// Default: world-readable, owner-writable (mirrors the MOO verb default).
     pub fn default_acl() -> Self {
         Self { read: vec![Subject::Public], write: vec![Subject::Owner] }

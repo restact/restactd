@@ -1320,26 +1320,21 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         }
         policy::BindingReason::UnrecognizedAnonymous | policy::BindingReason::UnrecognizedAuthenticated => {
             let raw = crate::egress::escape_field(raw_binding.as_deref().unwrap_or_default());
-            let used = if binding_reason == policy::BindingReason::UnrecognizedAuthenticated {
-                "using strict (the default for an authenticated host)"
+            if binding_reason == policy::BindingReason::UnrecognizedAuthenticated {
+                tracing::warn!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using strict (the default for an authenticated host)"
+                );
             } else {
-                "using implicit"
-            };
-            tracing::warn!(
-                target: telemetry::facade::TARGET_BOOT,
-                "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); {used}"
-            );
+                tracing::warn!(
+                    target: telemetry::facade::TARGET_BOOT,
+                    "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using implicit"
+                );
+            }
         }
         _ => {}
     }
-    match binding_reason {
-        policy::BindingReason::UnsetAuthenticated | policy::BindingReason::UnrecognizedAuthenticated => {
-            println!(
-                "object binding: strict (default for an authenticated host, ADR-0113)"
-            );
-        }
-        _ => println!("object binding: {} (ADR-0030)", object_binding.as_str()),
-    }
+    println!("object binding: {} (ADR-0030)", object_binding.as_str());
     // Accessor dispatch (ADR-0031): a bare-object CRUD request dispatches to a
     // defined accessor verb. On by default; `RESTACT_ACCESSOR_DISPATCH=off|0|false`
     // forces stored-data serving even when an accessor is deployed.

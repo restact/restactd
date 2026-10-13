@@ -823,6 +823,7 @@ fn sec_b2_governed_tree_admission_denied_anchor_branch_scrubs_the_whole_error_li
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
         ("RESTACT_POLICY_INHERITANCE", "1"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", ID_HEADER),
+        ("RESTACT_OBJECT_BINDING", "implicit"),
     ]);
     // alice creates the governing anchor at a path carrying a raw newline
     // (percent-encoded on the wire, decoded server-side -- the F-1 shape).
@@ -1074,6 +1075,7 @@ fn hook_over_quota(owner: &str, raw_path: &str) -> String {
         ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
         ("RESTACT_QUOTA_CALLS", "1"),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", ID_HEADER),
+        ("RESTACT_OBJECT_BINDING", "implicit"),
     ]);
     assert_eq!(
         host.deploy_js_with(

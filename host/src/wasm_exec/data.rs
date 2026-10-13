@@ -2589,17 +2589,8 @@ impl EffectivePolicy<'_> {
     }
 }
 
-/// Whether a property's read ACL admits `principal` without consulting any row: a
-/// matcher that needs the object (`owner`, `prop:`) or a verb-policy-only one never
-/// counts, so a `true` here holds for every object the property could sit on.
 fn acl_statically_admits_read(acl: &crate::policy::PropAcl, principal: &Principal) -> bool {
-    acl.read.iter().any(|s| match s {
-        crate::policy::Subject::Owner
-        | crate::policy::Subject::Prop(_)
-        | crate::policy::Subject::Readers(_)
-        | crate::policy::Subject::Never => false,
-        other => other.matches_ctx(principal, "", None),
-    })
+    acl.statically_admits_read(principal)
 }
 
 /// The object's own write decision on the EFFECTIVE policy, computed and spanned

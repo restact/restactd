@@ -1376,7 +1376,7 @@ fn b6c1_read_gate_skip_line_omits_the_causing_principal() {
     let secret = "b6c1-l3-secret";
     let host = HostProc::start(
         &runner,
-        &[("RESTACT_SUB_MIN_GAP_MS", "1"), ("RESTACT_JWT_SECRET", secret)],
+        &[("RESTACT_SUB_MIN_GAP_MS", "1"), ("RESTACT_JWT_SECRET", secret), ("RESTACT_OBJECT_BINDING", "implicit")],
     );
     let alice = mint_hs256(secret, "alice");
     let bob = mint_hs256(secret, "bob");

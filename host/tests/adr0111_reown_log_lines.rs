@@ -288,7 +288,7 @@ fn assert_one_escaped_record(stderr: &str, head: &str) {
 }
 
 fn auth_env<'a>(runner: Option<&'a Path>, reown: &'a str) -> Vec<(&'static str, &'a str)> {
-    let mut v = vec![("RESTACT_JWT_SECRET", SECRET), ("RESTACT_ADMIN_REOWN", reown)];
+    let mut v = vec![("RESTACT_OBJECT_BINDING", "implicit"), ("RESTACT_JWT_SECRET", SECRET), ("RESTACT_ADMIN_REOWN", reown)];
     if let Some(r) = runner {
         v.push(("RESTACT_JS_RUNNER_WASM", r.to_str().expect("utf8")));
     }
