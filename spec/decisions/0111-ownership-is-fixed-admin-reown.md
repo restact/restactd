@@ -549,6 +549,15 @@ The runner gains `RESTACT_TOKEN_OPERATOR`. The script mints it and starts both b
    the owner, and its redeploy of a hook or of an elevated verb is refused.
 8. **A pre-change client that relied on transfer now gets `403`.** No discovery signal tells it in
    advance (D6).
+9. **Propagation windows.** A reown is one deployment-record write per verb, read from the
+   store (never the node-local registry) inside the per-verb critical section. A worker process
+   and a PostgreSQL peer see it when they next reload the route (on the registry NOTIFY, or the
+   worker's next read of the store), and an invocation already in flight finishes under the
+   authority it started with. Two writers outside that section can still race a reown for one
+   write: an instance-path data write reads the verb definition without the verb lock, and on
+   PostgreSQL a `set_policy` on a peer whose registry is stale carries the pre-reown
+   `runs_as`/`paused` into its record. Both windows are one write wide; a retry of the reown
+   (idempotent) or the new owner's re-registration closes them.
 
 ## Testing (acceptance criteria for the implementing change)
 

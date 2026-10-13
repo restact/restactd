@@ -111,6 +111,14 @@ impl Executor for WasmtimeExecutor {
     ) -> Option<std::result::Result<(), DeployError>> {
         WasmtimeExecutor::set_properties(self, route, props)
     }
+    fn reown(
+        &self,
+        route: &str,
+        from: &str,
+        to: &str,
+    ) -> Option<std::result::Result<crate::executors::ReownVerbOutcome, DeployError>> {
+        WasmtimeExecutor::reown(self, route, from, to)
+    }
     fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
         WasmtimeExecutor::verb_history(self, route)
     }

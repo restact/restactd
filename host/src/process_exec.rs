@@ -633,6 +633,14 @@ impl Executor for ProcessExecutor {
     ) -> Option<Result<(), DeployError>> {
         self.inner.set_properties(route, props)
     }
+    fn reown(
+        &self,
+        route: &str,
+        from: &str,
+        to: &str,
+    ) -> Option<Result<crate::executors::ReownVerbOutcome, DeployError>> {
+        self.inner.reown(route, from, to)
+    }
     fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
         self.inner.verb_history(route)
     }
