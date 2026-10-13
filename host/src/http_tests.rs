@@ -18954,6 +18954,68 @@ impl crate::store::Store for R5FailPut {
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
 }
 
+/// A store whose `delete_deployment` always fails (a fault between the re-key put and the raw-row delete).
+struct R5FailDel {
+    inner: Arc<dyn crate::store::Store>,
+}
+
+impl crate::store::Store for R5FailDel {
+    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
+    fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
+    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
+        self.inner.deployments()
+    }
+    fn delete_deployment(&self, r: &str) -> std::io::Result<()> {
+        let _ = r;
+        Err(std::io::Error::other("injected delete failure"))
+    }
+    fn label(&self) -> &'static str { self.inner.label() }
+    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
+    fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
+    fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> { self.inner.put_attrs(p, a) }
+    fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
+    fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
+    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
+    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
+    fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
+    fn put_grant(&self, r: &crate::store::GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
+    fn create_grant_record(&self, r: &crate::store::GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
+        self.inner.create_grant_record(r, now, prune, cap)
+    }
+    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<crate::store::GrantRecord>> {
+        self.inner.record_exchange(id, now, r)
+    }
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<crate::store::GrantRecord>> { self.inner.consume_client_code(h) }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &crate::store::GrantPatch) -> std::io::Result<Option<crate::store::GrantRecord>> {
+        self.inner.patch_grant_fields(id, subject, now, p)
+    }
+    fn grants(&self) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants() }
+    fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.inner.delete_grant(id) }
+    fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+}
+
+/// I-1: a raw-row delete that fails after a successful re-key put must REFUSE TO BOOT: the
+/// stale raw row ties the canonical copy's stamp and wins the next boot's tie-break,
+/// reverting a tightened property.
+#[tokio::test]
+async fn server_boot_refuses_when_rekey_delete_fails() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 fix round 6)");
+        return;
+    }
+    let inner: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    r5_seed_legacy(&inner).await;
+    let before = r279_routes(&inner);
+    let failing: Arc<dyn crate::store::Store> = Arc::new(R5FailDel { inner: inner.clone() });
+    match r5_server_exec(failing) {
+        Err(_) => {}
+        Ok(_) => panic!("a failed boot re-key delete must refuse to boot, but the server executor was built (store rows before {before:?})"),
+    }
+}
+
 /// m2: a boot re-key whose store write fails must REFUSE TO BOOT. Booting on with the
 /// legacy row kept under its raw key re-opens the canonical-key hole (a policy PUT then
 /// exposes a guarded property) and the next boot drops the props for good.
