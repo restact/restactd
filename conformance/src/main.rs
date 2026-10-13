@@ -1294,7 +1294,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, revocation_latency_secs(disc)),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT"] {
                 r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -1329,6 +1329,49 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     });
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
+    });
+    // ADR-0111 (restact#254): ownership is fixed on both planes. Nobody can give an
+    // object or a verb away, restating the current owner is a no-op, and a `client:`
+    // subject is never an owner. Each case uses its own route so it is independent.
+    let objpol_read = r.features.contains("object-policy-read");
+    r.run("AUTHZ/OWNER-FIXED-OBJ", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
+        // The owner cannot give the object away, even to a named subject.
+        status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"$owner":"alice"}"#))?, 403)?;
+        // Restating the current owner is a no-op.
+        status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v2","$owner":"bob"}"#))?, 204)?;
+        if objpol_read {
+            let got = c.send("GET", "/v1/confown/1?meta=policy", &[("authorization", bh.as_str())], None)?;
+            status(&got, 200)?;
+            contains(&got.body, "\"owner\":\"bob\"")?;
+        }
+        Ok(())
+    });
+    r.run("AUTHZ/OWNER-FIXED-VERB", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        let b_only = [("authorization", bh.as_str())];
+        status(&c.send("POST", "/v1/modules?verb=confown:v&kind=action", &bw, Some(&demo))?, 201)?;
+        // Naming a different owner is refused and applies nothing.
+        status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(br#"{"owner":"alice","execute":"public"}"#))?, 403)?;
+        let cur = c.send("GET", "/v1/confown:v/policy", &b_only, None)?;
+        status(&cur, 200)?;
+        contains(&cur.body, "\"owner\":\"bob\"")?;
+        // An unchanged re-save (GET-then-PUT) is a no-op.
+        status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(cur.body.as_bytes()))?, 204)?;
+        // A present-but-non-string owner is malformed.
+        status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(br#"{"owner":1}"#))?, 400)
+    });
+    r.run("AUTHZ/OWNER-CLIENT-SUBJECT", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        status(&c.send("POST", "/v1/modules?verb=confown:cs&kind=action", &bw, Some(&demo))?, 201)?;
+        status(&c.send("PUT", "/v1/confown:cs/policy", &bj, Some(br#"{"owner":"client:abc123"}"#))?, 403)?;
+        status(&c.send("PUT", "/v1/confown/2", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/confown/2", &bj, Some(br#"{"$owner":"client:abc123"}"#))?, 403)
     });
     // ADR-0108 (Task 7): born-private verbs, strict `exec`, keep-on-replace.
     // RED-BEFORE-GREEN: the host does not advertise `verb-private-default` yet, so
@@ -1939,9 +1982,35 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             }
             Ok(())
         });
+        // ADR-0111 (restact#254) variant A end to end: bob's runs_as=owner verb cannot be
+        // handed to alice. The runner has only alice and bob tokens, so the "third party"
+        // who invokes it afterwards is alice.
+        r.run("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed (ADR-0111 D1)", Level::Optional("runs-as-owner"), |c| {
+            let hb = [("authorization", bh.as_str()), ("content-type", "text/javascript")];
+            let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let probe = br#"function invoke(i){ return caller.subject()||"anon"; }"#;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=bobw:act&exec=public&kind=action&runs_as=owner&lang=text/javascript",
+                    &hb,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            status(&c.send("PUT", "/v1/bobw:act/policy", &bj, Some(br#"{"owner":"alice"}"#))?, 403)?;
+            let resp = c.send("POST", "/v1/bobw:act", &[("authorization", ah.as_str())], Some(b"x"))?;
+            status(&resp, 200)?;
+            contains(&resp.body, "bob")?;
+            if resp.body.contains("alice") {
+                return Err(format!("the verb must still run as bob, never alice: {}", truncate(&resp.body)));
+            }
+            Ok(())
+        });
     } else {
         r.skip("COMPOSE/PATTERN-RAO", "§Composition", "needs a JS source tier");
         r.skip("AUTHZ/RUNS-AS-OWNER", "§Execution identity", "needs a JS source tier");
+        r.skip("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed (ADR-0111 D1)", "needs a JS source tier");
     }
 
     // identity.groups() (ADR-0027 addendum): the ambient identity capability also
