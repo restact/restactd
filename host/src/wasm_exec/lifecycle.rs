@@ -279,9 +279,14 @@ impl WasmtimeExecutor {
                             "refusing to boot: could not re-key stored deployment '{winner_esc}' to its canonical route: {e}"
                         );
                     } else if let Err(e) = self.store.delete_deployment(&old_route) {
-                        tracing::warn!(
+                        // The stale raw row shares the canonical copy's stamp and would
+                        // win the next boot's tie-break, reverting a tightened property.
+                        tracing::error!(
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "warning: could not delete re-keyed deployment '{winner_esc}': {e}"
+                            "error: could not delete re-keyed deployment '{winner_esc}'; refusing to boot: {e}"
+                        );
+                        anyhow::bail!(
+                            "refusing to boot: could not delete re-keyed deployment '{winner_esc}': {e}"
                         );
                     }
                 }
