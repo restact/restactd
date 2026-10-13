@@ -190,7 +190,7 @@ fn writer_src(target: &str) -> String {
 /// DELEG-PROVENANCE, every committed mutation kind (ruling 16: not only delegated
 /// writes). Each step is a different writer so a kind that records nothing leaves the
 /// previous writer's `updated.subject` behind and the step is red.
-/// Kinds: data-plane create, data-plane update, `$policy` write, `$owner` write,
+/// Kinds: data-plane create, data-plane update, `$policy` write, `$owner` write (a restatement),
 /// capability write (a verb's `obj.setAt`, plain and `runs_as=owner`), blob write.
 /// Kills: a store write path that commits without recording provenance (one per kind);
 /// provenance recorded for the first write only; `created` overwritten by later writes.
@@ -236,15 +236,21 @@ async fn prov_records_every_committed_mutation_kind() {
         let p = prov(&w, &at, &o).await;
         stamp(&p, "updated", &alice, None, &format!("[{n}] a $policy write is a mutation"));
 
-        // data update again by bob, then `$owner` transfer by the owner (alice -> carol)
+        // data update again by bob, then an `$owner` write by the owner. Ownership is fixed
+        // (ADR-0111), so the write can only restate the current owner (a 204 no-op write);
+        // it is still a committed mutation and records its writer.
         let r = put(bt.clone(), json!({"k": "3"})).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         stamp(&prov(&w, &at, &o).await, "updated", &bob, None, &format!("[{n}] bob again"));
-        let r = put(at.clone(), json!({"$owner": carol})).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] owner transfer: {}", r.text);
-        let p = prov(&w, &ct, &o).await;
+        let r = put(at.clone(), json!({"$owner": alice})).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] owner restatement: {}", r.text);
+        let p = prov(&w, &at, &o).await;
         stamp(&p, "updated", &alice, None, &format!("[{n}] an $owner write is a mutation"));
-        assert_eq!(p["created"], created0, "[{n}] `created` survives an owner transfer");
+        assert_eq!(p["created"], created0, "[{n}] `created` survives an owner write");
+        // The transfer itself is refused and records nothing (ADR-0111 D1).
+        let r = put(at.clone(), json!({"$owner": carol})).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] owner transfer is refused: {}", r.text);
+        let _ = &ct;
 
         // capability write, plain frame: bob invokes his own action that writes `cw`.
         let cw = uniq("cw");
@@ -1238,5 +1244,37 @@ async fn prov_a_frames_actor_is_restored_after_a_stamped_hop_and_never_leaks() {
             }
             stamp(&prov(w, &at, &own_t).await, "updated", &alice, None, &format!("[{n}] round {round} own"));
         }
+    }
+}
+
+/// ADR-0111 D8 item 7. An operator `admin-reown` of an object is a committed `$owner`
+/// mutation: the facet's `updated.subject` is the operator and it carries no `actor`;
+/// `created` is untouched. Kills: `reown_blocking` writing the new owner without stamping.
+#[tokio::test(flavor = "multi_thread")]
+async fn prov_an_operator_reown_stamps_the_operator() {
+    for b in bk() {
+        let n = b.name;
+        if !have_runner() {
+            return;
+        }
+        let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
+        let st = crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let op = uniq("op");
+        let st = crate::http_tests::with_reown_policy(st, &[&format!("sub:{op}")]);
+        let w = W::from(finish(st, &b.store), b.store.clone(), None);
+        let (alice, at, _bob, _bt) = pair();
+        let carol = uniq("carol");
+        let name = uniq("pr");
+        w.obj(&at, &name).await;
+        let before = prov(&w, &at, &name).await;
+        assert_eq!(before["updated"]["subject"], json!(alice), "[{n}] control: alice wrote it");
+        let r = w
+            .req("POST", "/admin/reown", Some(&token(&op)), Some(json!({"from": alice, "to": carol, "path": name})))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+        let after = prov(&w, &token(&carol), &name).await;
+        assert_eq!(after["updated"]["subject"], json!(op), "[{n}] the operator is the updater: {after}");
+        assert!(after["updated"].get("actor").is_none(), "[{n}] no actor on an operator write: {after}");
+        assert_eq!(after["created"]["subject"], json!(alice), "[{n}] created is unchanged: {after}");
     }
 }
