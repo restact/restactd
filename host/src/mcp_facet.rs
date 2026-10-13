@@ -888,6 +888,7 @@ mod tests {
             description: Some("Rolls a die.".to_string()),
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         };
         exec.deploy("mcp:roll", &wat::parse_str("(component)").unwrap(), opts)

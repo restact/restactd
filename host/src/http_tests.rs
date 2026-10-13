@@ -6699,6 +6699,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         description: None,
         runs_as_owner: false,
         invoker_grant: false,
+        paused: false,
         deployed_by: None,
     };
     let n = 10_000_000u64;

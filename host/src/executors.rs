@@ -128,6 +128,9 @@ pub trait Executor: Send + Sync {
 
     /// The resolved verb's descriptor (`meta` property).
     fn verb_info(&self, route: &str) -> Option<VerbInfo>;
+    /// ADR-0111 D4: whether the verb `route` resolves to is a paused lifecycle hook.
+    /// Meta-only; never in `VerbInfo` or discovery.
+    fn verb_paused(&self, route: &str) -> bool;
 
     /// Replace an existing verb's code, preserving its other metadata.
     /// `deployed_by` (ADR-0089) is the identity performing this replace call.

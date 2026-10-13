@@ -75,6 +75,8 @@ pub struct DeployedVerb {
     /// returns none in every frame this verb runs in, regardless of whether an
     /// ancestor frame switched authority.
     pub invoker_grant: bool,
+    /// ADR-0111 D4: a paused lifecycle hook is not fired. Never in `VerbInfo`.
+    pub paused: bool,
     /// Native (host-implemented) verb (ADR-0052): when set, the verb is dispatched
     /// to this host Rust function instead of compiling/instantiating wasm — but
     /// still resolves, composes, ACL-gates, and bills like any verb. `None` for an
@@ -619,6 +621,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             native: None,
         }
     }

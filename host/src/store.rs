@@ -128,6 +128,10 @@ pub struct DeploymentRecord {
     // (deny-by-default), so pre-existing records are unaffected.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub invoker_grant: bool,
+    // ADR-0111 D4: a lifecycle hook paused by an operator reown does not fire until its owner
+    // runs a code act. Absent in older manifests -> false (unpaused).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     // ---- ADR-0089 (verb deployment history and rollback) -------------------
     // The authenticated subject that performed the CURRENT deployment (the
     // actual redeployer under ADR-0060 D2, which may differ from `owner`
@@ -3171,6 +3175,22 @@ mod tests {
         assert_eq!(s.list_objects().unwrap(), vec!["docs/intro"]);
     }
 
+    #[test]
+    fn deployment_record_without_paused_loads_unpaused() {
+        // ADR-0111 D4: a record written before `paused` existed loads unpaused, and an
+        // unpaused record serializes without the member (byte-identical to the old shape).
+        let mut v = serde_json::to_value(rec("a:b", "sha")).unwrap();
+        assert!(v.get("paused").is_none(), "unpaused record omits the member");
+        v.as_object_mut().unwrap().remove("paused");
+        let loaded: DeploymentRecord = serde_json::from_value(v).unwrap();
+        assert!(!loaded.paused);
+        let mut p = loaded;
+        p.paused = true;
+        let j = serde_json::to_value(&p).unwrap();
+        assert_eq!(j["paused"], true);
+        assert!(serde_json::from_value::<DeploymentRecord>(j).unwrap().paused);
+    }
+
     fn rec(route: &str, sha: &str) -> DeploymentRecord {
         DeploymentRecord {
             route: route.to_string(),
@@ -3197,6 +3217,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,

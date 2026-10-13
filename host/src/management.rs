@@ -679,6 +679,7 @@ async fn upload_module_inner(
         description,
         runs_as_owner,
         invoker_grant,
+        paused: false,
         deployed_by,
     };
     // `application/wasm` is a component, deployed directly. Any other media type
@@ -1417,10 +1418,14 @@ fn property_op_locked(
                 return r;
             }
             match state.exec.verb_info(route) {
-                Some(info) => json_response(
-                    StatusCode::OK,
-                    serde_json::json!({ "route": info.route, "verb": verb_descriptor_json(state, &info) }),
-                ),
+                Some(info) => {
+                    let mut verb = verb_descriptor_json(state, &info);
+                    // ADR-0111 D4: meta-only, present only while paused.
+                    if state.exec.verb_paused(route) {
+                        verb["paused"] = serde_json::Value::Bool(true);
+                    }
+                    json_response(StatusCode::OK, serde_json::json!({ "route": info.route, "verb": verb }))
+                }
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -1973,6 +1978,7 @@ mod store_error_tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         }
     }

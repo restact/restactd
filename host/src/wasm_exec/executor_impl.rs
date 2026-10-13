@@ -73,6 +73,9 @@ impl Executor for WasmtimeExecutor {
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         WasmtimeExecutor::verb_info(self, route)
     }
+    fn verb_paused(&self, route: &str) -> bool {
+        WasmtimeExecutor::verb_paused(self, route)
+    }
     fn replace_code(
         &self,
         route: &str,

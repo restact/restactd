@@ -51,6 +51,12 @@ impl WasmtimeExecutor {
         self.ctx.registry.info(op, v)
     }
 
+    /// ADR-0111 D4: whether the resolved verb is paused (false when it does not exist).
+    pub fn verb_paused(&self, route: &str) -> bool {
+        let (op, v) = split_route(route);
+        self.ctx.registry.resolve(op, v).is_some_and(|dv| dv.paused)
+    }
+
     /// Replace an existing verb's code, preserving its kind/limits/call-graph/
     /// policy/grant. Returns None if the verb does not exist. `deployed_by`
     /// (ADR-0089) is the identity performing THIS replace call — recorded only
@@ -80,6 +86,7 @@ impl WasmtimeExecutor {
                 description: dv.description.clone(),
                 runs_as_owner: dv.runs_as_owner,
                 invoker_grant: dv.invoker_grant,
+                paused: false,
                 deployed_by,
             },
         ))
@@ -114,6 +121,7 @@ impl WasmtimeExecutor {
                 description: dv.description.clone(),
                 runs_as_owner: dv.runs_as_owner,
                 invoker_grant: dv.invoker_grant,
+                paused: false,
                 deployed_by,
             },
         ))
@@ -166,6 +174,7 @@ impl WasmtimeExecutor {
                         description: dv.description.clone(),
                         runs_as_owner: dv.runs_as_owner,
                         invoker_grant: dv.invoker_grant,
+                        paused: dv.paused,
                         deployed_by,
                     },
                 )
@@ -194,6 +203,7 @@ impl WasmtimeExecutor {
                     description: dv.description.clone(),
                     runs_as_owner: dv.runs_as_owner,
                     invoker_grant: dv.invoker_grant,
+                    paused: dv.paused,
                     deployed_by,
                 },
             )
@@ -271,6 +281,7 @@ impl WasmtimeExecutor {
             description: dv.description.clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
+            paused: false,
             deployed_by: deployed_by.clone(),
         };
         if let Some(src_sha) = &target.source_sha256 {
@@ -504,6 +515,7 @@ mod remove_tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         }
     }
@@ -600,6 +612,7 @@ mod ownership_fixed_tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         }
     }

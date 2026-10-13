@@ -2720,6 +2720,7 @@ mod tests {
             data_properties: vec![prop],
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             native: None,
         }
     }
@@ -3201,6 +3202,7 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         }
     }
@@ -5316,6 +5318,7 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         }
     }

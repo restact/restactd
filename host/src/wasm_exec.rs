@@ -443,6 +443,16 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
         Some(x) => x,
         None => return,
     };
+    // ADR-0111 D4: a hook paused by an operator reown is not fired, and resolution does not
+    // continue past it (that would unmask an ancestor's hook).
+    if dv.paused {
+        let object_path = crate::egress::escape_field(object_path);
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+            "[hook {object_path}:{hook}] not fired: paused by an operator reown; its owner resumes it by redeploying its code"
+        );
+        return;
+    }
     // ADR-0100 ruling 9 (2026-09-24, P-1): `object_path` is the CALLER's
     // written path -- a raw newline/space in it would otherwise start a
     // second, attacker-authored stderr line (or shadow a following field) on

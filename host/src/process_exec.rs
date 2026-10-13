@@ -595,6 +595,9 @@ impl Executor for ProcessExecutor {
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         self.inner.verb_info(route)
     }
+    fn verb_paused(&self, route: &str) -> bool {
+        self.inner.verb_paused(route)
+    }
     fn replace_code(
         &self,
         route: &str,
@@ -1070,6 +1073,7 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         }
     }
@@ -1532,6 +1536,7 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         }
     }
@@ -2242,6 +2247,7 @@ mod tests {
             produces: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
             description: None,
         }

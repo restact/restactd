@@ -204,6 +204,7 @@ impl WasmtimeExecutor {
             description,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by,
         } = opts;
         validate_verb_name(route)?;
@@ -300,6 +301,7 @@ impl WasmtimeExecutor {
             source_sha256: None,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by: None,
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,
@@ -340,6 +342,7 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
+                paused,
                 native: None,
             },
         );
@@ -415,6 +418,7 @@ impl WasmtimeExecutor {
             description,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by,
         } = opts;
         validate_verb_name(route)?;
@@ -522,6 +526,7 @@ impl WasmtimeExecutor {
             imports: runtime.imports.clone(),
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by: None,
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,
@@ -552,6 +557,7 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
+                paused,
                 native: None,
             },
         );
@@ -610,6 +616,7 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
         }
     }
