@@ -792,3 +792,80 @@ async fn f1_m6_bearer_with_sub_anonymous_probe() {
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.text);
     }
 }
+
+// ---- I-1 (whole-PR review of #283): legacy `$`-named property declarations ----------------
+//
+// F5 refuses NEW `$`-name declarations through `PUT .../props`, but a deployment record that
+// already carries one (written before the upgrade) still governed data-plane writes of that
+// reserved member: the declaration's ACL (default `write: owner`, resolved against the
+// DECLARING VERB's owner) admitted a foreign caller's `$policy` rewrite of someone else's
+// object, then the data write the old policy now allowed. RULING 109: a `$`-name is never
+// resolved from a declaration, and such declarations are dropped when the registry loads.
+
+fn seed_dollar_declarations(st: &Arc<AppState>, route: &str) {
+    let rec = st.store.deployment(route).expect("read record").expect("deployment record");
+    let mut v = serde_json::to_value(&rec).expect("record to json");
+    v["data_properties"] = json!([
+        {"name": "$policy", "scope": "instance", "acl": {"read": [], "write": []}},
+        {"name": "$sys", "scope": "instance", "acl": {"read": [], "write": []}},
+        {"name": "legit", "scope": "instance", "acl": {"read": [], "write": []}},
+    ]);
+    let rec: crate::store::DeploymentRecord = serde_json::from_value(v).expect("record from json");
+    st.store.put_deployment(&rec).expect("seed legacy declarations");
+}
+
+/// Mallory (the declaring verb's owner) attacks alice's `lp/1` through a stored `$`-name
+/// declaration. Red on the PR head: the `$policy` rewrite returns 204 (then the data write).
+async fn assert_dollar_declarations_inert(st: &Arc<AppState>, tag: &str) {
+    let (alice, mallory) = (token("alice"), token("mallory"));
+    let before = st.store.get_attrs("lp/1").unwrap();
+    let r = call(
+        st,
+        "PUT",
+        "/v1/lp/1",
+        Some(&mallory),
+        Some(json!({"$policy": {"read": ["public"], "write": ["public"]}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "[{tag}] $policy rewrite via declaration: {}", r.text);
+    let r = call(st, "PUT", "/v1/lp/1", Some(&mallory), Some(json!({"k": "pwned"}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "[{tag}] data write after refused policy rewrite: {}", r.text);
+    // The second `$`-name is not resolved from its declaration either.
+    let r = call(st, "PUT", "/v1/lp/1", Some(&mallory), Some(json!({"$sys": "x"}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "[{tag}] $sys via declaration: {}", r.text);
+    assert_eq!(st.store.get_attrs("lp/1").unwrap(), before, "[{tag}] nothing may change");
+    // Alice's policy reads back unchanged, and alice still owns and can write her object.
+    let r = call(st, "GET", "/v1/lp/1?meta=policy", Some(&alice), None).await;
+    assert_eq!(r.status, StatusCode::OK, "[{tag}] {}", r.text);
+    assert_eq!(owner_of(&r), "alice", "[{tag}] {}", r.text);
+    assert_eq!(r.json["write"], json!(["owner"]), "[{tag}] policy must read back unchanged: {}", r.text);
+}
+
+/// Legacy records carrying `$policy` / `$sys` declarations, seeded in the store (mem and fs;
+/// postgres when `RESTACT_DATABASE_URL` is set), are inert after `reload_route` AND after a
+/// fresh executor loads the registry from the store.
+#[tokio::test]
+async fn i1_legacy_dollar_name_declarations_never_govern_data_writes() {
+    if !have_runner() {
+        return;
+    }
+    for be in backends() {
+        let st = js_state_on(be.store.clone());
+        let (alice, mallory) = (token("alice"), token("mallory"));
+        create_obj(&st, "/v1/lp/1", &alice, json!({"$policy": {"read": ["public"], "write": ["owner"]}})).await;
+        deploy_js(&st, "verb=lp/{id}:v&kind=action&exec=public", &mallory, NOOP_JS).await;
+        // Control: the F5 API path stays closed, and mallory cannot rewrite alice's policy.
+        let r = call(&st, "PUT", "/v1/lp/{id}:v/props", Some(&mallory), Some(json!([{"name": "$policy"}]))).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{}] F5 control: {}", be.name, r.text);
+        let r = call(&st, "PUT", "/v1/lp/1", Some(&mallory), Some(json!({"$policy": {"write": ["public"]}}))).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] control: {}", be.name, r.text);
+
+        seed_dollar_declarations(&st, "lp/{id}:v");
+        st.exec.reload_route("lp/{id}:v");
+        assert_dollar_declarations_inert(&st, &format!("{} reload_route", be.name)).await;
+
+        // A fresh executor over the SAME store loads the registry from the seeded record.
+        let st2 = js_state_on(be.store.clone());
+        assert_dollar_declarations_inert(&st2, &format!("{} fresh load", be.name)).await;
+    }
+}

@@ -1379,9 +1379,33 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
         status(&c.send("POST", "/v1/modules?verb=confown:cs&kind=action", &bw, Some(&demo))?, 201)?;
+        let b_only = [("authorization", bh.as_str())];
+        let vbefore = c.send("GET", "/v1/confown:cs/policy", &b_only, None)?;
+        status(&vbefore, 200)?;
         status(&c.send("PUT", "/v1/confown:cs/policy", &bj, Some(br#"{"owner":"client:abc123"}"#))?, 403)?;
+        // The refused verb-policy PUT changed nothing: the policy reads back exactly as before.
+        let vafter = c.send("GET", "/v1/confown:cs/policy", &b_only, None)?;
+        status(&vafter, 200)?;
+        if vafter.body != vbefore.body {
+            return Err(format!("the refused policy PUT changed the policy: before={} after={}", truncate(&vbefore.body), truncate(&vafter.body)));
+        }
+        contains(&vafter.body, "\"owner\":\"bob\"")?;
         status(&c.send("PUT", "/v1/confown/2", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
-        status(&c.send("PUT", "/v1/confown/2", &bj, Some(br#"{"$owner":"client:abc123"}"#))?, 403)
+        let obefore = c.send("GET", "/v1/confown/2", &b_only, None)?;
+        status(&obefore, 200)?;
+        status(&c.send("PUT", "/v1/confown/2", &bj, Some(br#"{"$owner":"client:abc123"}"#))?, 403)?;
+        // The refused object write changed nothing: the data and (when readable) the owner are kept.
+        let oafter = c.send("GET", "/v1/confown/2", &b_only, None)?;
+        status(&oafter, 200)?;
+        if oafter.body != obefore.body {
+            return Err(format!("the refused object write changed the object: before={} after={}", truncate(&obefore.body), truncate(&oafter.body)));
+        }
+        if objpol_read {
+            let got = c.send("GET", "/v1/confown/2?meta=policy", &b_only, None)?;
+            status(&got, 200)?;
+            contains(&got.body, "\"owner\":\"bob\"")?;
+        }
+        Ok(())
     });
     // ADR-0108 (Task 7): born-private verbs, strict `exec`, keep-on-replace.
     // RED-BEFORE-GREEN: the host does not advertise `verb-private-default` yet, so
