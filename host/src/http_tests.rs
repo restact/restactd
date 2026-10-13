@@ -17001,3 +17001,286 @@ async fn readers_resolves_through_an_inherited_anchor_policy_live() {
     .await;
     assert_eq!(rd_invoke(&st, "rdi:viaverb", &carol).await, StatusCode::FORBIDDEN, "no object => no match");
 }
+
+// =========================================================================
+// restact#279 -- a reserved accessor bound at the UNBOUND SERVICE ROOT
+//
+// Accessor resolution walks up to the root prefix, so a `get`/`list`/`update`/
+// `set`/`create`/`delete` verb deployed at the service root answers every bare
+// data-plane GET/PUT that has no more specific accessor -- as the CALLER. The
+// root is exempt from the object-binding ownership gate ("no user object to
+// own"), so under strict binding any authenticated principal could deploy one.
+//
+// Contract pinned here: on an auth-on host (strict binding), deploying a
+// reserved accessor name at the service root is refused 403 problem+json for
+// every principal EXCEPT the operator (the identity the admin routes accept:
+// here a `RESTACT_ADMIN_RESET` subject), and a refused deploy registers
+// nothing. Every test runs on BOTH store backends. JS-backed tests honor
+// RESTACT_REQUIRE_JS=1 (a missing runner is a hard failure, never a skip).
+// =========================================================================
+
+/// The two storage backends the contract must hold on.
+#[derive(Clone, Copy, Debug)]
+enum RootBackend {
+    Mem,
+    Fs,
+}
+
+/// The reserved accessor names with the kind each requires (ADR-0031).
+const ROOT_ACCESSORS: [(&str, &str); 6] = [
+    ("get", "function"),
+    ("list", "function"),
+    ("update", "action"),
+    ("set", "action"),
+    ("create", "action"),
+    ("delete", "action"),
+];
+
+/// A JS-runner state under STRICT object binding with HS256 auth on, over the
+/// given backend. `operator_sub`, when given, is the one subject admitted by
+/// the admin routes (`RESTACT_ADMIN_RESET`), i.e. the operator. The returned
+/// guard keeps an `Fs` backend's data dir alive. `None` = runner unavailable
+/// (a hard failure under `RESTACT_REQUIRE_JS=1`).
+fn root_accessor_state(
+    backend: RootBackend,
+    operator_sub: Option<&str>,
+) -> Option<(Arc<AppState>, Option<tempfile::TempDir>)> {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 root-accessor tests)");
+        return None;
+    }
+    let (store, guard): (Arc<dyn crate::store::Store>, Option<tempfile::TempDir>) = match backend {
+        RootBackend::Mem => (Arc::new(MemStore::new()), None),
+        RootBackend::Fs => {
+            let dir = tempfile::tempdir().unwrap();
+            (Arc::new(crate::store::FsStore::open(dir.path()).unwrap()), Some(dir))
+        }
+    };
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(
+        Arc::new(exec),
+        Some(TEST_SECRET.to_vec()),
+        Default::default(),
+        crate::policy::ObjectBinding::Strict,
+    );
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let st = match operator_sub {
+        Some(sub) => with_reset_policy(st, &[&format!("sub:{sub}")]),
+        None => st,
+    };
+    Some((st, guard))
+}
+
+fn tok(sub: &str) -> String {
+    mint(&format!(r#"{{"sub":"{sub}","exp":9999999999}}"#))
+}
+
+/// A JS source for a reserved accessor that announces itself in its output, so a
+/// hijacked request is recognisable by body.
+fn root_accessor_src(kind: &str) -> String {
+    let _ = kind;
+    r#"function invoke(i){ return "HIJACKED-BY-ROOT-ACCESSOR"; }"#.to_string()
+}
+
+async fn deploy_root_js(
+    st: &Arc<AppState>,
+    token: &str,
+    name: &str,
+    kind: &str,
+) -> (StatusCode, HeaderMap, String) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/modules?verb=:{name}&kind={kind}&lang=text/javascript"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "text/javascript")
+        .body(Body::from(root_accessor_src(kind).into_bytes()))
+        .unwrap();
+    let (s, h, b) = send(st, req).await;
+    (s, h, String::from_utf8_lossy(&b).to_string())
+}
+
+/// Is a verb registered at the service root under `name`? (`GET :name/meta`.)
+async fn root_verb_registered(st: &Arc<AppState>, token: &str, name: &str) -> bool {
+    let (s, _) = get_as(st, &format!("/v1/:{name}/meta"), token).await;
+    s != StatusCode::NOT_FOUND
+}
+
+/// A non-operator is refused every reserved accessor name at the service root:
+/// 403, RFC 9457 problem+json, and nothing is registered.
+#[tokio::test]
+async fn root_reserved_accessor_deploy_is_refused_for_a_non_operator() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        let Some((st, _g)) = root_accessor_state(backend, Some("ops")) else { return };
+        let carol = tok("carol");
+        for (name, kind) in ROOT_ACCESSORS {
+            let (s, h, b) = deploy_root_js(&st, &carol, name, kind).await;
+            assert_eq!(
+                s,
+                StatusCode::FORBIDDEN,
+                "{backend:?}: non-operator deploying root ':{name}' must be refused: {b}"
+            );
+            let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            assert!(ct.starts_with("application/problem+json"), "{backend:?} ':{name}': content-type {ct}: {b}");
+            assert!(
+                !root_verb_registered(&st, &carol, name).await,
+                "{backend:?}: the refused root ':{name}' must not be registered"
+            );
+        }
+    }
+}
+
+/// The operator (the identity the admin routes accept) MAY deploy a root accessor.
+/// (If the orchestrator rules that no one may, this test is the one to flip.)
+#[tokio::test]
+async fn root_reserved_accessor_deploy_is_allowed_for_the_operator() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        let Some((st, _g)) = root_accessor_state(backend, Some("ops")) else { return };
+        let ops = tok("ops");
+        for (name, kind) in ROOT_ACCESSORS {
+            let (s, _, b) = deploy_root_js(&st, &ops, name, kind).await;
+            assert_eq!(s, StatusCode::CREATED, "{backend:?}: operator deploying root ':{name}': {b}");
+            assert!(root_verb_registered(&st, &ops, name).await, "{backend:?}: ':{name}' registered");
+        }
+    }
+}
+
+/// Without any operator configured, nobody can deploy one: the operator
+/// authority is opt-in (`RESTACT_ADMIN_RESET`), not implied by being first.
+#[tokio::test]
+async fn root_reserved_accessor_deploy_is_refused_for_everyone_when_no_operator_is_configured() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        let Some((st, _g)) = root_accessor_state(backend, None) else { return };
+        for sub in ["ops", "alice"] {
+            let (s, _, b) = deploy_root_js(&st, &tok(sub), "get", "function").await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{backend:?}: {sub} with no operator configured: {b}");
+        }
+    }
+}
+
+/// The hijack itself is impossible: after carol TRIES to plant root `:get` and
+/// `:update` (her attempt is deliberately not asserted here; the tests above own
+/// the refusal), bare GET/PUT on other users' objects are served from storage,
+/// not by carol's code, and alice's seed-style writes are not run as alice by
+/// carol's verb.
+#[tokio::test]
+async fn refused_root_accessor_leaves_bare_get_and_put_served_from_storage() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        let Some((st, _g)) = root_accessor_state(backend, Some("ops")) else { return };
+        let (alice, bob, carol) = (tok("alice"), tok("bob"), tok("carol"));
+
+        // Alice's owner-only object, written before the attack.
+        assert_eq!(
+            put_json_as(&st, "/v1/alicedata", &alice, br#"{"secret":"alice-stored"}"#).await,
+            StatusCode::NO_CONTENT,
+            "{backend:?}"
+        );
+        let (s, before) = get_as(&st, "/v1/alicedata", &alice).await;
+        assert_eq!(s, StatusCode::OK, "{backend:?}: {before}");
+        assert!(before.contains("alice-stored"), "{backend:?}: {before}");
+
+        // The attack (outcome asserted by the sibling tests, not here).
+        let _ = deploy_root_js(&st, &carol, "get", "function").await;
+        let _ = deploy_root_js(&st, &carol, "update", "action").await;
+
+        // Alice still reads her own object from storage.
+        let (s, b) = get_as(&st, "/v1/alicedata", &alice).await;
+        assert_eq!(s, StatusCode::OK, "{backend:?}: {b}");
+        assert!(b.contains("alice-stored"), "{backend:?}: alice must be served from storage: {b}");
+        assert!(!b.contains("HIJACKED"), "{backend:?}: carol's code answered alice's GET: {b}");
+
+        // Bob is refused by the OBJECT's policy, not handed carol's output.
+        let (s, b) = get_as(&st, "/v1/alicedata", &bob).await;
+        assert!(
+            s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND,
+            "{backend:?}: bob GET alice's owner-only object: {s} {b}"
+        );
+        assert!(!b.contains("HIJACKED"), "{backend:?}: carol's code answered bob's GET: {b}");
+
+        // A bare PUT creates the object (carol's :update must not swallow it)...
+        assert_eq!(
+            put_json_as(&st, "/v1/bobdata", &bob, br#"{"k":"bob-stored"}"#).await,
+            StatusCode::NO_CONTENT,
+            "{backend:?}: bob's PUT must reach storage"
+        );
+        let (s, b) = get_as(&st, "/v1/bobdata", &bob).await;
+        assert_eq!(s, StatusCode::OK, "{backend:?}: {b}");
+        assert!(b.contains("bob-stored"), "{backend:?}: {b}");
+        // ... and alice's PUT is stored as written, not rewritten by carol's verb.
+        assert_eq!(
+            put_json_as(&st, "/v1/alicecfg", &alice, br#"{"mine":"alice-value"}"#).await,
+            StatusCode::NO_CONTENT,
+            "{backend:?}"
+        );
+        let (_, b) = get_as(&st, "/v1/alicecfg", &alice).await;
+        assert!(b.contains("alice-value") && !b.contains("HIJACKED"), "{backend:?}: {b}");
+    }
+}
+
+/// Regression pin: a reserved accessor bound to an object the deployer OWNS
+/// still deploys and still answers that object's bare GET. The refusal is about
+/// the service root only.
+#[tokio::test]
+async fn reserved_accessor_bound_to_an_owned_object_still_works() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        let Some((st, _g)) = root_accessor_state(backend, Some("ops")) else { return };
+        let alice = tok("alice");
+        assert_eq!(
+            put_json_as(&st, "/v1/ownedobj", &alice, br#"{"k":"v"}"#).await,
+            StatusCode::NO_CONTENT,
+            "{backend:?}"
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/modules?verb=ownedobj:get&kind=function&lang=text/javascript")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "text/javascript")
+            .body(Body::from(r#"function invoke(i){ return "BOUND-ACCESSOR-OUTPUT"; }"#))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        assert_eq!(s, StatusCode::CREATED, "{backend:?}: owner binds :get to her own object: {}", String::from_utf8_lossy(&b));
+        let (s, b) = get_as(&st, "/v1/ownedobj", &alice).await;
+        assert_eq!(s, StatusCode::OK, "{backend:?}: {b}");
+        assert!(b.contains("BOUND-ACCESSOR-OUTPUT"), "{backend:?}: bound accessor dispatch: {b}");
+    }
+}
+
+/// Pin: an UNRESERVED verb name at the service root is unaffected (still exempt
+/// from the ownership gate, any principal may deploy it), and a lifecycle-hook
+/// name is not an accessor name.
+#[tokio::test]
+async fn unreserved_root_verb_deploy_is_unaffected() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        let Some((st, _g)) = root_accessor_state(backend, Some("ops")) else { return };
+        let carol = tok("carol");
+        let (s, _, b) = deploy_root_js(&st, &carol, "rootping", "function").await;
+        assert_eq!(s, StatusCode::CREATED, "{backend:?}: unreserved root verb: {b}");
+        assert!(root_verb_registered(&st, &carol, "rootping").await, "{backend:?}");
+    }
+}
+
+/// Pin of CURRENT behaviour, no ruling to change it: on an anonymous-open host
+/// (no auth configured) a root accessor deploy is accepted, because every caller
+/// is the same anonymous principal and there is no one to protect from. If the
+/// fix changes this, that is a behaviour change needing Chris's ruling first.
+#[tokio::test]
+async fn anonymous_open_host_root_accessor_deploy_is_unchanged_pin() {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 anonymous pin)");
+        return;
+    }
+    let st = mk_state_bound(
+        Arc::new(WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec")),
+        None,
+        Default::default(),
+        crate::policy::ObjectBinding::Strict,
+    );
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/modules?verb=:get&kind=function&lang=text/javascript")
+        .header(header::CONTENT_TYPE, "text/javascript")
+        .body(Body::from(r#"function invoke(i){ return "anon-root-get"; }"#))
+        .unwrap();
+    let (s, _, _) = send(&st, req).await;
+    assert_eq!(s, StatusCode::CREATED, "anonymous-open root accessor deploy (current behaviour)");
+}
