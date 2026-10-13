@@ -688,6 +688,13 @@ struct HostState {
     /// property), not a defect. What actually closes the CROSS-TREE spend is
     /// T24b.72's budget plane (shared per connector, across every tree).
     llm_calls: Arc<AtomicU32>,
+    /// restact#266: the host's own `delegation-bound` refusal of THIS invocation tree,
+    /// if any -- the detail the host wrote when it refused a stamped authority switch
+    /// (D6 c) that a guest then saw. Minted once per tree (`run_tree`), cloned into
+    /// every frame like `llm_calls`; written only by the host (`invoke_core`), so a guest
+    /// can neither set nor forge it. `run_tree` honours a guest-returned
+    /// `delegation-bound` only against it.
+    delegation_refusal: DelegationRefusal,
     /// Verb ids currently on the call stack (for cycle/depth checks).
     call_stack: Arc<Mutex<Vec<String>>>,
     /// What THIS verb is permitted to call.
@@ -1507,6 +1514,7 @@ impl HostState {
             input,
             &self.pool,
             &self.llm_calls,
+            &self.delegation_refusal,
             &self.call_stack,
             &self.principal,
             &self.invoker,
@@ -2287,6 +2295,29 @@ impl HostState {
     }
 }
 
+/// restact#266: see `HostState::delegation_refusal`.
+type DelegationRefusal = Arc<Mutex<Option<String>>>;
+
+/// The one place a `Guest{code:"delegation-bound"}` is judged (restact#266, ruling 61).
+/// A guest reaches a reserved code by throwing the host-error tag, so the code string alone
+/// proves nothing about who said it. Honoured only when the host really refused in this tree,
+/// and then with the HOST's recorded detail, never the guest's text; otherwise an ordinary
+/// application error (422 `invalid-input`) that does not carry the code.
+fn gate_guest_delegation_bound(
+    result: std::result::Result<Vec<u8>, InvokeError>,
+    refusal: &DelegationRefusal,
+) -> std::result::Result<Vec<u8>, InvokeError> {
+    match result {
+        Err(InvokeError::Guest { code, message }) if code == "delegation-bound" => {
+            Err(match refusal.lock_safe().clone() {
+                Some(detail) => InvokeError::Guest { code, message: detail },
+                None => InvokeError::Guest { code: "invalid-input".to_string(), message },
+            })
+        }
+        other => other,
+    }
+}
+
 fn ie(code: &str, message: String) -> InvocationError {
     InvocationError {
         code: code.to_string(),
@@ -2482,6 +2513,8 @@ fn invoke_core(
     // D3 (ADR-0095): the tree-shared `llm.complete` call counter, threaded
     // exactly like `pool` (see `HostState::llm_calls`'s doc comment).
     llm_calls: &Arc<AtomicU32>,
+    // restact#266: the tree-shared host refusal record (`HostState::delegation_refusal`).
+    delegation_refusal: &DelegationRefusal,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
     // The frame originator (ADR-0084): the tree's ROOT principal, set once by
@@ -2578,12 +2611,20 @@ fn invoke_core(
                 &stamp.grant,
                 dv.kind == VerbKind::Action,
             ) {
+                // restact#266 (review I-1): one FIXED sentence, no route and no value a guest
+                // influenced -- on a composition hop `route` is the guest's own `compose()`
+                // string, and resolution walks up the path, so interpolating it would let a
+                // verb put arbitrary text (newlines included) under a trusted code.
+                let detail = "a verb in this request was installed under a delegation that no \
+                              longer allows it to run as its owner (ADR-0109 D6 c); its owner \
+                              re-saving it ends the pause"
+                    .to_string();
+                // restact#266: the host's own words, kept for the tree (first refusal wins), so
+                // a guest that propagates this refusal can be told from one that forges it.
+                delegation_refusal.lock_safe().get_or_insert_with(|| detail.clone());
                 return Err(InvokeError::Refused {
                     code: "delegation-bound".to_string(),
-                    detail: format!(
-                        "'{route}' was installed under a delegation that no longer allows it to \
-                         run as its owner (ADR-0109 D6 c); its owner re-saving it ends the pause"
-                    ),
+                    detail,
                 });
             }
             // A live stamp: the switched frame carries the stamp's actor (D6 c),
@@ -2612,6 +2653,7 @@ fn invoke_core(
             input,
             pool,
             llm_calls,
+            delegation_refusal,
             call_stack,
             principal,
             invoker,
@@ -2699,6 +2741,7 @@ fn invoke_core(
                 ctx: ctx.clone(),
                 pool: pool.clone(),
                 llm_calls: llm_calls.clone(),
+                delegation_refusal: delegation_refusal.clone(),
                 call_stack: call_stack.clone(),
                 allowed_calls: dv.allowed_calls.clone(),
                 verb: route.to_string(),
@@ -2821,6 +2864,7 @@ fn invoke_native(
     input: Vec<u8>,
     pool: &Arc<AtomicU64>,
     llm_calls: &Arc<AtomicU32>,
+    delegation_refusal: &DelegationRefusal,
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
     invoker: &Principal,
@@ -2863,6 +2907,7 @@ fn invoke_native(
         ctx: ctx.clone(),
         pool: pool.clone(),
         llm_calls: llm_calls.clone(),
+        delegation_refusal: delegation_refusal.clone(),
         call_stack: call_stack.clone(),
         allowed_calls: dv.allowed_calls.clone(),
         verb: route.to_string(),
@@ -3248,6 +3293,7 @@ fn run_tree(
     let pool = Arc::new(AtomicU64::new(budget));
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
     let llm_calls = Arc::new(AtomicU32::new(0));
+    let delegation_refusal: DelegationRefusal = Arc::new(Mutex::new(None));
     let call_stack = Arc::new(Mutex::new(Vec::new()));
     // The request root has no calling frame — `None` caller kind, full capability
     // ceiling. Its own method↔kind match is enforced at the HTTP edge
@@ -3265,6 +3311,7 @@ fn run_tree(
         input,
         &pool,
         &llm_calls,
+        &delegation_refusal,
         &call_stack,
         principal,
         principal,
@@ -3274,6 +3321,8 @@ fn run_tree(
             kind: None,
         },
     );
+    // restact#266: the only place a guest-returned `delegation-bound` is judged.
+    let result = gate_guest_delegation_bound(result, &delegation_refusal);
     let consumed = budget.saturating_sub(pool.load(Ordering::Relaxed));
     (result, consumed)
 }
@@ -3561,6 +3610,7 @@ mod llm_call_site_tests {
             ctx: exec.ctx().clone(),
             pool: Arc::new(AtomicU64::new(1_000_000)),
             llm_calls: Arc::new(AtomicU32::new(0)),
+            delegation_refusal: Arc::new(Mutex::new(None)),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "ws/1/verbs/caller".to_string(),

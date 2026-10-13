@@ -67,6 +67,10 @@ impl Runner {
         self.records.push(Record { id, draft, outcome });
     }
 
+    fn fail(&mut self, id: &'static str, draft: &'static str, reason: &str) {
+        self.records.push(Record { id, draft, outcome: Outcome::Fail(reason.to_string()) });
+    }
+
     fn skip(&mut self, id: &'static str, draft: &'static str, reason: &str) {
         self.records.push(Record { id, draft, outcome: Outcome::Skip(reason.to_string()) });
     }
@@ -3242,11 +3246,54 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
         res
     });
 
+    // ---- delegated-client-actors (D8): the `client:` subject reservation ----
+    // `RESTACT_TOKEN_CLIENT` is an ordinary bearer whose subject begins `client:` (the harness
+    // signs it with the host's secret; the suite never holds the secret). A server advertising the
+    // token refuses it `401` everywhere, so a principal cannot pose as a client actor in `actor()`
+    // and provenance. Alice's own bearer is the control, so a red run names the missing rule.
+    match std::env::var("RESTACT_TOKEN_CLIENT").ok().filter(|s| !s.is_empty()) {
+        Some(ct) => {
+            let ct = format!("Bearer {ct}");
+            r.run("AUTHZ/DELEG-CLIENT-SUBJECT", D, Level::Optional("delegated-client-actors"), |c| {
+                let obj = format!("dgcs{}/probe", run_uid());
+                let get = |auth: &str, path: &str| c.anonymous().send("GET", path, &[("authorization", auth)], None);
+                status(&get(ah, GRANTS)?, 200)?;
+                put_obj_as(c, ah, &obj, r#"{"v":"1"}"#)?;
+                status(&get(ah, &format!("/v1/{obj}"))?, 200)?;
+                let refused = get(&ct, GRANTS)?;
+                status(&refused, 401)?;
+                let put = c.anonymous().send(
+                    "PUT",
+                    &format!("/v1/{obj}-by-client"),
+                    &[("authorization", ct.as_str()), ("content-type", "application/json")],
+                    Some(br#"{"v":"1"}"#),
+                )?;
+                status(&put, 401)?;
+                // The refusal is the ordinary unauthenticated problem: it does not say why.
+                let low = refused.body.to_lowercase();
+                if low.contains("reserved") || low.contains("client:") {
+                    return Err(format!("the refusal reveals the reservation: {}", truncate(&refused.body)));
+                }
+                // A refused write has no effect.
+                status(&get(ah, &format!("/v1/{obj}-by-client"))?, 404)
+            });
+        }
+        // m-3: mirror `Runner::run`'s T6 rule. A harness that REQUIRES the feature must not
+        // let a missing token hide a regression of the reservation behind a SKIP.
+        None if require_features().iter().any(|t| t == "delegated-client-actors") => r.fail(
+            "AUTHZ/DELEG-CLIENT-SUBJECT",
+            D,
+            "feature 'delegated-client-actors' is required by RESTACT_CONFORMANCE_REQUIRE_FEATURES but RESTACT_TOKEN_CLIENT is not set",
+        ),
+        None => r.skip("AUTHZ/DELEG-CLIENT-SUBJECT", D, "needs RESTACT_TOKEN_CLIENT"),
+    }
+
     // ---- D6 c: the stamp --------------------------------------------------------------
     let stamp_ids = [
         "AUTHZ/DELEG-ELEVATED-DOOR",
         "AUTHZ/DELEG-ELEVATED-DOOR-POLICY",
         "AUTHZ/DELEG-ROLLBACK-RESTAMP",
+        "AUTHZ/DELEG-BOUND-NOT-FORGEABLE",
     ];
     if !has_js || !r.features.contains("runs-as-owner") {
         for id in stamp_ids {
@@ -3317,6 +3364,43 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 Some(src),
             )
         };
+
+    // A guest-returned `delegation-bound` is honoured only when the server really refused
+    // somewhere in the invocation tree (restact#266, ADR-0109 D7's amendment): a verb that merely
+    // throws the code is an ordinary application error (`422`) that does not carry it, a verb
+    // that propagates a real refusal gets `403 delegation-bound` in the server's words even when
+    // it rewrote the message.
+    r.run("AUTHZ/DELEG-BOUND-NOT-FORGEABLE", D, opt, |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            const FORGE: &[u8] = br#"function invoke(i){ throw new Error('\u0001restact-host-error\u0001delegation-bound\u0001FORGED'); }"#;
+            const HOP: &[u8] = br#"function invoke(i){ return compose("dgbf:act",""); }"#;
+            const REWRITE: &[u8] = br#"function invoke(i){ try { return compose("dgbf:act",""); } catch(e) { throw new Error('\u0001restact-host-error\u0001delegation-bound\u0001FORGED'); } }"#;
+            let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+            status(&deploy(c, &dt, "dgbf:act", "&runs_as=owner&exec=public", PLAIN_SRC)?, 201)?;
+            status(&deploy(c, ah, "dgbf:forge", "&exec=public", FORGE)?, 201)?;
+            status(&deploy(c, ah, "dgbf:hop", "&exec=public&calls=dgbf:act", HOP)?, 201)?;
+            status(&deploy(c, ah, "dgbf:rew", "&exec=public&calls=dgbf:act", REWRITE)?, 201)?;
+            // The stamp is live: the hop works, so the refusals below are the dead grant's.
+            status(&hit(c, bh, "dgbf:hop")?, 200)?;
+            grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
+            wait();
+            let forged = hit(c, bh, "dgbf:forge")?;
+            status(&forged, 422)?;
+            if forged.body.contains("delegation-bound") {
+                return Err(format!("a forged delegation-bound kept its code: {}", truncate(&forged.body)));
+            }
+            is_delegation_bound(&hit(c, bh, "dgbf:hop")?)?;
+            let rewritten = hit(c, bh, "dgbf:rew")?;
+            is_delegation_bound(&rewritten)?;
+            if rewritten.body.contains("FORGED") {
+                return Err(format!("guest text followed a trusted delegation-bound: {}", truncate(&rewritten.body)));
+            }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
 
     // The elevated door: a write grant lets the agent leave elevated code behind; it
     // pauses with the grant, and only the user's own re-save un-pauses it. (The
@@ -3560,25 +3644,109 @@ fn deploy_kind(c: &Client, auth: &str, verb: &str, kind: &str, q: &str, src: &[u
     c.anonymous().send("POST", &format!("/v1/modules?verb={verb}&kind={kind}&lang=text/javascript{q}"), &h, Some(src))
 }
 
-/// The numeric member `n` of object `path` as `auth` (0 when absent).
-fn read_n(c: &Client, auth: &str, path: &str) -> u64 {
-    c.anonymous()
+/// The numeric member `n` of object `path` as `auth` (0 when the object is absent, 404). Any other
+/// failure (transport, status, a body that is not JSON with a numeric `n`) is an `Err`, never a
+/// silent 0: a failed read must not look like "the counter did not move".
+fn read_n(c: &Client, auth: &str, path: &str) -> Result<u64, String> {
+    let r = c
+        .anonymous()
         .send("GET", &format!("/v1/{path}"), &[("authorization", auth)], None)
-        .ok()
-        .and_then(|r| serde_json::from_str::<serde_json::Value>(&r.body).ok())
-        .and_then(|v| v["n"].as_str().and_then(|s| s.parse::<u64>().ok()))
-        .unwrap_or(0)
+        .map_err(|e| format!("read_n({path}): {e}"))?;
+    if r.status == 404 {
+        return Ok(0);
+    }
+    if r.status != 200 {
+        return Err(format!("read_n({path}): status {}: {}", r.status, truncate(&r.body)));
+    }
+    let v: serde_json::Value = serde_json::from_str(&r.body)
+        .map_err(|e| format!("read_n({path}): body is not JSON ({e}): {}", truncate(&r.body)))?;
+    v["n"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| format!("read_n({path}): no numeric `n`: {}", truncate(&r.body)))
 }
 
-/// Poll until `read_n` reaches `want` (up to `secs`).
-fn wait_n(c: &Client, auth: &str, path: &str, want: u64, secs: u64) -> bool {
+/// Poll until `read_n` reaches `want` (up to `secs`). A read error is returned, not retried away.
+fn wait_n(c: &Client, auth: &str, path: &str, want: u64, secs: u64) -> Result<bool, String> {
     for _ in 0..(secs * 5) {
-        if read_n(c, auth, path) >= want {
-            return true;
+        if read_n(c, auth, path)? >= want {
+            return Ok(true);
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    false
+    Ok(false)
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Wait until the schedule(s) `owner_auth` owns that target `target` have claimed a firing in a
+/// second strictly after `since` (their `lastFiredAt`; the host stamps it at CLAIM time, also for
+/// a claim it then refuses). The sweep is serial and awaits each firing, so a claim after the
+/// PATCH proves every earlier firing has returned: a counter read after this is a true baseline.
+/// Clock reliance: `since` comes from the runner's clock (`now_unix`) and `lastFiredAt` is a
+/// server-defined stamp from the host's clock, so this assumes both share one clock (same box).
+fn wait_claim_after(c: &Client, owner_auth: &str, target: &str, since: u64, secs: u64) -> Result<(), String> {
+    let mut seen = 0;
+    let mut last_body = String::new();
+    for _ in 0..(secs * 2) {
+        let r = c
+            .anonymous()
+            .send("GET", "/v1/schedules", &[("authorization", owner_auth)], None)
+            .map_err(|e| format!("list schedules: {e}"))?;
+        if r.status != 200 {
+            return Err(format!("list schedules: status {}: {}", r.status, truncate(&r.body)));
+        }
+        seen = json_of(&r)["schedules"]
+            .as_array()
+            .map(|a| a.iter().filter(|s| s["target"] == target).filter_map(|s| s["lastFiredAt"].as_u64()).max().unwrap_or(0))
+            .unwrap_or(0);
+        if seen > since {
+            return Ok(());
+        }
+        last_body = r.body;
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Err(format!(
+        "no claim of {target} after the PATCH within {secs}s (lastFiredAt {seen}, PATCH at {since}); schedules: {}",
+        truncate(&last_body)
+    ))
+}
+
+/// How long the counter must hold still before a "no firing after the revoke" check takes its
+/// baseline. Only a backstop: the schedule cases first wait for a claim after the PATCH
+/// ([`wait_claim_after`]), the deterministic barrier (8 s was shorter than the 7.8-8.9 s firing
+/// latency measured under load). A firing that passed the grant gate JUST before the revoke is legitimately still
+/// running afterwards, and under `RESTACT_ISOLATION=process` a debug worker takes ~1 to 5 s per
+/// invocation (measured, 40 runs: median 2.7 s, max 4.9 s), so a fixed 2 s settle read its
+/// baseline too early and counted that finishing firing as a new one (the intermittent
+/// `AUTHZ/DELEG-REGISTRATION` and `AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE` failures).
+const QUIESCE_SECS: u64 = 8;
+/// The quiet window in which an illegal firing would have to show: one 10 s schedule interval
+/// plus the longest invocation.
+const QUIET_WINDOW_SECS: u64 = 16;
+
+/// Wait until every counter in `paths` has held still for [`QUIESCE_SECS`] (at most 60 s) and
+/// return the settled values. A firing claimed after the revoke is skipped by the host, so
+/// only a firing already in flight can still move a counter here.
+fn settled_counts(c: &Client, auth: &str, paths: &[&str]) -> Result<Vec<u64>, String> {
+    let mut last: Vec<u64> = paths.iter().map(|p| read_n(c, auth, p)).collect::<Result<_, _>>()?;
+    let mut still = 0;
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let now: Vec<u64> = paths.iter().map(|p| read_n(c, auth, p)).collect::<Result<_, _>>()?;
+        if now == last {
+            still += 1;
+            if still >= QUIESCE_SECS {
+                break;
+            }
+        } else {
+            still = 0;
+            last = now;
+        }
+    }
+    Ok(last)
 }
 
 /// The grant routes allow 30 writes per principal per minute (ADR-0109 D2); the long cases
@@ -3854,34 +4022,47 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let sub = any(c).send("POST", "/v1/subscriptions", &hj, Some(br#"{"topic":"dgrg/topic","target":"dgrgb:onev"}"#))?;
                 status(&sub, 201)?;
                 let bump = |c: &Client, v: &str| put_obj_as(c, ah, "dgrg/topic", &format!(r#"{{"x":"{v}"}}"#));
-                // Live: both fire.
+                // Live: both fire. These windows are upper bounds that break early; process-isolation
+                // firing latency was measured at 11-27 s under load.
                 bump(c, "1")?;
-                if !wait_n(c, ah, "dgrgb", 1, 10) {
+                if !wait_n(c, ah, "dgrgb", 1, 30)? {
                     return Err("the subscription did not fire while the grant was live".into());
                 }
-                if !wait_n(c, ah, "dgrgs", 1, 25) {
+                if !wait_n(c, ah, "dgrgs", 1, 45)? {
                     return Err("the schedule did not fire while the grant was live".into());
                 }
                 // Read-only: both are skipped.
                 grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":true}"#))?, 200)?;
+                let patched = now_unix();
                 wait();
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let (sn, bn) = (read_n(c, ah, "dgrgs"), read_n(c, ah, "dgrgb"));
+                wait_claim_after(c, ah, "dgrgs:tick", patched, 60)?;
+                let (sn, bn) = match settled_counts(c, ah, &["dgrgs", "dgrgb"])?[..] {
+                    [s, b] => (s, b),
+                    _ => unreachable!(),
+                };
                 bump(c, "2")?;
-                std::thread::sleep(std::time::Duration::from_secs(13));
-                if read_n(c, ah, "dgrgs") != sn || read_n(c, ah, "dgrgb") != bn {
-                    return Err("a registration fired under a read-only grant (target is an action)".into());
+                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                let (s2, b2) = (read_n(c, ah, "dgrgs")?, read_n(c, ah, "dgrgb")?);
+                if s2 != sn || b2 != bn {
+                    return Err(format!(
+                        "a registration fired under a read-only grant (target is an action): dgrgs {sn} -> {s2}, dgrgb {bn} -> {b2}"
+                    ));
                 }
                 // Deleted: both are skipped for good.
                 grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":false}"#))?, 200)?;
                 grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
+                let deleted = now_unix();
                 wait();
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let (sn, bn) = (read_n(c, ah, "dgrgs"), read_n(c, ah, "dgrgb"));
+                wait_claim_after(c, ah, "dgrgs:tick", deleted, 60)?;
+                let (sn, bn) = match settled_counts(c, ah, &["dgrgs", "dgrgb"])?[..] {
+                    [s, b] => (s, b),
+                    _ => unreachable!(),
+                };
                 bump(c, "3")?;
-                std::thread::sleep(std::time::Duration::from_secs(13));
-                if read_n(c, ah, "dgrgs") != sn || read_n(c, ah, "dgrgb") != bn {
-                    return Err("a registration fired after its grant was deleted".into());
+                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                let (s2, b2) = (read_n(c, ah, "dgrgs")?, read_n(c, ah, "dgrgb")?);
+                if s2 != sn || b2 != bn {
+                    return Err(format!("a registration fired after its grant was deleted: dgrgs {sn} -> {s2}, dgrgb {bn} -> {b2}"));
                 }
                 Ok(())
             })();
@@ -3903,24 +4084,28 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&deploy_kind(c, &dt, "dgds:act", "action", "&runs_as=owner&exec=public", COUNT_SRC)?, 201)?;
                 let hb = [("authorization", bh), ("content-type", "application/json")];
                 status(&any(c).send("POST", "/v1/schedules", &hb, Some(br#"{"target":"dgds:act","intervalSeconds":10}"#))?, 201)?;
-                if !wait_n(c, ah, "dgds", 1, 25) {
+                // Upper bound that breaks early; process-isolation firing latency was measured at 11-27 s under load.
+                if !wait_n(c, ah, "dgds", 1, 45)? {
                     return Err("bob's schedule did not fire while the grant was live".into());
                 }
                 // Read-only: skipped.
                 grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":true}"#))?, 200)?;
+                let patched = now_unix();
                 wait();
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                let n1 = read_n(c, ah, "dgds");
-                std::thread::sleep(std::time::Duration::from_secs(13));
-                if read_n(c, ah, "dgds") != n1 {
-                    return Err("bob's schedule fired against a stamped action under a read-only grant".into());
+                wait_claim_after(c, bh, "dgds:act", patched, 60)?;
+                let n1 = settled_counts(c, ah, &["dgds"])?[0];
+                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                let now = read_n(c, ah, "dgds")?;
+                if now != n1 {
+                    return Err(format!("bob's schedule fired against a stamped action under a read-only grant: dgds {n1} -> {now}"));
                 }
                 // Deleted: still skipped.
                 grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
                 wait();
-                std::thread::sleep(std::time::Duration::from_secs(13));
-                if read_n(c, ah, "dgds") != n1 {
-                    return Err("bob's schedule fired after the grant was deleted".into());
+                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                let now = read_n(c, ah, "dgds")?;
+                if now != n1 {
+                    return Err(format!("bob's schedule fired after the grant was deleted: dgds {n1} -> {now}"));
                 }
                 // alice's re-save un-pauses bob's own invocation, but the schedule stays skipped.
                 let pol = any(c).send("GET", "/v1/dgds:act/policy", &[("authorization", ah)], None)?;
@@ -3928,10 +4113,11 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let ha = [("authorization", ah), ("content-type", "application/json")];
                 status(&any(c).send("PUT", "/v1/dgds:act/policy", &ha, Some(pol.body.as_bytes()))?, 204)?;
                 status(&any(c).send("POST", "/v1/dgds:act", &[("authorization", bh)], Some(b"x"))?, 200)?;
-                let n2 = read_n(c, ah, "dgds");
-                std::thread::sleep(std::time::Duration::from_secs(13));
-                if read_n(c, ah, "dgds") != n2 {
-                    return Err("bob's schedule resumed after alice's re-save (it recorded the grant)".into());
+                let n2 = read_n(c, ah, "dgds")?;
+                std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
+                let now = read_n(c, ah, "dgds")?;
+                if now != n2 {
+                    return Err(format!("bob's schedule resumed after alice's re-save (it recorded the grant): dgds {n2} -> {now}"));
                 }
                 Ok(())
             })();
