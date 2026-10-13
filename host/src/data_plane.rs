@@ -392,9 +392,9 @@ pub(crate) fn data_plane_op(
                     incoming.insert(k.clone(), serde_json::to_string(&rec).unwrap_or_default());
                     continue;
                 }
-                // `$owner` is the second client-writable reserved field: ownership
-                // TRANSFER (ADR-0034). Its value is a subject string; the authority
-                // (current-owner-only) is enforced in `object_put`/`write_object_props`.
+                // `$owner` is the second client-writable reserved field, but ownership
+                // is fixed (ADR-0111 D1): only a restatement of the current owner by
+                // the current owner is admitted, enforced in `check_object_write`.
                 if k == "$owner" {
                     match v.as_str().map(str::trim) {
                         Some(s) if !s.is_empty() => {

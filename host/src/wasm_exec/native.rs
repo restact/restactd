@@ -310,6 +310,7 @@ impl WasmtimeExecutor {
             runs_as_owner: spec.runs_as_owner,
             invoker_grant: spec.invoker_grant,
             elevated: None,
+            paused: false,
             native: Some(handler),
         };
         self.ctx.registry.insert(object_path, verb, dv);

@@ -600,6 +600,9 @@ impl Executor for ProcessExecutor {
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         self.inner.verb_info(route)
     }
+    fn verb_paused(&self, route: &str) -> bool {
+        self.inner.verb_paused(route)
+    }
     fn replace_code(
         &self,
         route: &str,
@@ -639,6 +642,14 @@ impl Executor for ProcessExecutor {
         via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>> {
         self.inner.set_properties(route, props, writer, via)
+    }
+    fn reown(
+        &self,
+        route: &str,
+        from: &str,
+        to: &str,
+    ) -> Option<Result<crate::executors::ReownVerbOutcome, DeployError>> {
+        self.inner.reown(route, from, to)
     }
     fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
         self.inner.verb_history(route)
@@ -1083,6 +1094,7 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
             stamp: Default::default(),
         }
@@ -1546,6 +1558,7 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
             stamp: Default::default(),
         }
@@ -2290,6 +2303,7 @@ mod tests {
             produces: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
             description: None,
             stamp: Default::default(),

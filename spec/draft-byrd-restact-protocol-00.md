@@ -423,6 +423,9 @@ either name for any other purpose.
 delegation ({{delegated-tokens}}), its `meta` MAY carry `boundVia`, the actor's identifier and never
 the grant id.
 
+**Paused hooks.** While a lifecycle hook is paused by an operator's ownership recovery
+({{admin-reown}}), its `meta` carries `paused: true`; the member is absent otherwise.
+
 **Conditional management (OPTIONAL, feature `verb-conditional-requests`).** Per-property entity
 tags on `code`, `policy` and `props`, `If-Match` on every write to them, and create-only deployment
 are specified in {{verb-conditional}}.
@@ -544,8 +547,8 @@ user-data members. The defined system fields are:
 | `$create_time`, `$update_time` | RFC 3339 timestamps (output-only) |
 | `$links` | a HATEOAS link object (at minimum a `self` link) |
 | `$verbs` | a map of the object's *effective* (post-resolution) verb names — those for which the caller has `execute` permission — to the URL of each verb's `meta` (the defining object's, when inherited) |
-| `$owner` | the subject recorded as the object's owner (first-writer-owns), backing the `owner` matcher in object and property authorization. A server MAY allow ownership **transfer**: the current owner sets `$owner` on `PUT` (the reference host accepts it as the second writable `$`-member, gated owner-only — a delegated write-manager cannot seize ownership) |
-| `$policy` | OPTIONAL object-level authorization policy (feature `object-policy`): `{ read, write, delete }`, each a list of authorization subjects ({{authz}}). It gates the object as a whole — `read` gates retrieval (a denied read behaves as not-found), `write` gates writes to undeclared members (a declared member follows its own `acl`), `delete` gates removal. An omitted policy defaults to `read: [public]`, `write: [owner]`, `delete: [owner]`. A server MAY allow the owner to set it (the reference host accepts it as a writable `$`-member on `PUT`, alongside `$owner`); it is not returned in the representation |
+| `$owner` | the subject recorded as the object's owner (first-writer-owns), backing the `owner` matcher in object and property authorization. Ownership is **fixed** ({{ownership}}): no write changes it. A `PUT` MAY carry `$owner` only to restate the current owner, which only that owner may do and which changes nothing; any other `$owner` member is refused `403` (`forbidden`). Only an operator's recovery act reassigns it ({{admin-reown}}) |
+| `$policy` | OPTIONAL object-level authorization policy (feature `object-policy`): `{ read, write, delete }`, each a list of authorization subjects ({{authz}}). It gates the object as a whole — `read` gates retrieval (a denied read behaves as not-found), `write` gates writes to undeclared members (a declared member follows its own `acl`), `delete` gates removal. An omitted policy defaults to `read: [public]`, `write: [owner]`, `delete: [owner]`. A server MAY allow the owner to set it (the reference host accepts it as a writable `$`-member on `PUT`); it is not returned in the representation |
 
 A server that implements object-level policy advertises the `object-policy` feature. Because `$policy`
 is not part of the representation, a server MAY additionally offer a read-back through a metadata channel
@@ -582,8 +585,8 @@ governing anchor MUST be admitted by the anchor's `write` policy before first-wr
 `$owner` (a denied create behaves as not-found when the creator also cannot read the location, else
 as forbidden); and **descendant-policy management** — writing a descendant's own `$policy` (including
 the `{}` opt-out) under a governing anchor is a **manage** act that MUST require the anchor's owner,
-not mere `write` access. An object's own declared-member ACLs, and `$owner` transfer (current-owner-
-only), are unchanged by inheritance. When the feature is enabled, `?meta=policy` gains an additive
+not mere `write` access. An object's own declared-member ACLs, and the rule that ownership is fixed
+({{ownership}}), are unchanged by inheritance. When the feature is enabled, `?meta=policy` gains an additive
 `source` member — `"self"`, `"default"`, or the governing anchor's path — reporting where the
 effective policy came from; the `raw=1` view is unchanged (the object's own stored record, including
 an `inherit` marker if present).
@@ -607,7 +610,7 @@ This is a **client-observable change to the calling convention**, which is why i
 token rather than being a silent operator setting: a client that creates an object and then writes
 its `$policy` as a second request MUST merge them into a single creating write when the token is
 advertised. The feature governs creation only — it applies no retroactive requirement to objects
-that already exist, and does not change reads, deletes, ownership transfer, or policy management.
+that already exist, and does not change reads, deletes, ownership ({{ownership}}), or policy management.
 
 ## Optional JSON:API representation
 
@@ -720,7 +723,8 @@ owner, through every interface (`PUT …:verb/code`, rollback, and re-registrati
 authenticated non-owner receives `403`, whatever `$policy` grants (an unauthenticated caller
 receives `401`, and a non-owner re-registration carrying `exec` is refused `400` first, as
 above). This rule applies to every server advertising `lifecycle-hooks` and is not gated on
-any delegation token.
+any delegation token. A replacement by the owner through any of those interfaces also resumes a
+hook that an operator's ownership recovery paused ({{admin-reown}}).
 Registering at a route with no
 existing definition on that exact path pattern creates the verb; the deployer becomes its
 owner ({{authz}}). A deployer that must not replace an existing verb can make the
@@ -1206,7 +1210,7 @@ asynchronous-operation handle are meaningful only with a stable identity, so a s
 honor them for the anonymous principal ({{taxonomy}}, {{operations}}).
 
 Actions include `read` (with `read-data` / `read-code` refinements), `write`, `execute`, and
-`manage` (changing policy/ownership). Evaluation is **deny-overrides with default-deny**: access is
+`manage` (changing policy; ownership itself is fixed, {{ownership}}). Evaluation is **deny-overrides with default-deny**: access is
 granted only if at least one `allow` rule matches and no `deny` rule matches; with no matching rule,
 access is denied.
 
@@ -1225,12 +1229,16 @@ This profile is a **bidirectional projection** of the canonical policy. The expa
 profile field whose name is an action (`read`, `write`, `execute`, `delete`) maps to a single
 canonical **`allow`** rule for that action whose subject-matcher set is the field's value — a single
 matcher token or an array of them (an OR-list: the action is permitted if any matcher admits the
-caller). The `owner` field sets the resource's `$owner`. In a **complete** policy document (one that
+caller). The `owner` field names the resource's `$owner`, which is set when the resource is
+created and never changed by a policy write ({{ownership}}). In a **complete** policy document (one that
 states the policy as a whole, such as the policy a resource is created with or one rendered back
 from a canonical policy), an omitted action field takes that action's default. A **partial** update
 of an existing verb's policy (`PUT …:verb/policy`, {{verb-properties}}) is different: an action the
 body omits MUST keep its current value, and an omitted `owner` keeps the current owner, so a
-narrowing update such as `{"execute": "owner"}` never re-opens another action to its default. For
+narrowing update such as `{"execute": "owner"}` never re-opens another action to its default. An
+`owner` equal to the current owner is accepted and changes nothing, so a client may write back the
+policy it read. An `owner` naming anyone else MUST be refused `403` (`forbidden`), and a present
+`owner` that is not a string `400` (`invalid-input`); either way nothing in the body is applied. For
 an object, the defaults are `read: public`, `write: owner`, `delete: owner`. For a verb, they are
 the values of the server's born policy ({{deployment}}): `read: public`, `execute: public`,
 `write: owner` on a server that does not advertise `verb-private-default`, and `owner` for every
@@ -1244,6 +1252,87 @@ A server that implements only the deny-free simple subset MUST advertise that it
 `deny` rules (rejecting a canonical policy that carries one with `400` `invalid-input`), so a client
 knows a deny-bearing policy will not be honored. An implementation MAY accept and present only the
 simple profile and store canonical rules internally.
+
+## Ownership is fixed {#ownership}
+
+A resource's owner, an object's `$owner` or a verb's policy `owner`, is assigned once, when the
+resource is created (first-writer-owns for an object; the deployer for a verb, {{deployment}}),
+and is **fixed** thereafter. A server MUST NOT let any request change it, whoever makes it: not the
+current owner, not a principal the resource's policy admits for `write` or `manage`, not a
+delegated request ({{delegated-tokens}}), and not a verb. Specifically:
+
+* A data-plane write carrying `$owner` is admitted only when the caller is the object's current
+  owner (for this rule, and for a `$policy` write, an object with no recorded owner is treated as owned by the anonymous identity) AND the value equals
+  that owner; the member then changes nothing. Any other `$owner` member MUST be refused `403`
+  (`forbidden`), and the write MUST change nothing. A caller that is not the owner receives that
+  refusal whatever value it sends.
+* A `PUT …:verb/policy` follows {{simple-profile}}: an `owner` equal to the current owner is a
+  no-op, and any other `owner` is refused.
+* No deployment, replacement, rollback, or verb-property write changes a verb's owner
+  ({{deployment}}).
+
+The reason is the authority an owner lends. A lifecycle hook runs under its owner's authority
+({{events}}), and a runs-as-owner verb under its owner's ({{exec-identity}}); both resolve the
+owner when they run. If ownership could be reassigned, whoever wrote such code could name another
+principal as its owner and then trigger it, and that principal's authority would back code it never
+chose. The owner-made opt-in rule forbids exactly that. Sharing is unaffected: an owner lends access
+through policies ({{authz}}) without moving the owner identity. Deleting a resource lets anyone
+create a new one at its path, which inherits nothing of the old one's ownership or code.
+
+Because nothing can change hands, a resource whose owner can no longer authenticate cannot be
+managed by anyone else. A server MAY offer the operator recovery act of {{admin-reown}}, which is
+the only way an owner changes.
+
+## Operator ownership recovery (OPTIONAL, feature `admin-reown`) {#admin-reown}
+
+A server MAY let a configured operator reassign ownership. It advertises the `admin-reown` feature
+token when the act is available. The act belongs to the operator, not to the product's users. A
+server that offers it:
+
+* MUST admit it only for operator subjects named in server configuration: never through a role,
+  group, scope, claim, `public`, or `owner` matcher, and never for the anonymous identity or a
+  path-scoped sub-token ({{path-scoped-tokens}}). A delegated request is refused as on every
+  administrative route ({{delegated-tokens}});
+* MUST answer as if the act did not exist when it is not configured;
+* MUST name, in each act, a current owner `from`, a new owner `to`, and an object path. It MUST move
+  only resources that path names, and only those `from` currently owns: the object at the path and
+  the verbs defined on it, plus everything beneath the path when the act asks for its subtree;
+* MUST refuse with `400` (`invalid-input`) a `to` that equals `from`, that is the anonymous
+  identity, or, on a server advertising `delegated-client-actors`, that begins `client:`
+  ({{client-actors}});
+* MUST, in the same write that changes a verb's owner, turn off its runs-as-owner opt-in
+  ({{exec-identity}}) and any other owner-made grant of authority or visibility the verb carries,
+  and MUST pause the verb if it is a lifecycle hook. Nothing then runs with the new owner's
+  authority until the new owner opts in with their own credential;
+* MUST NOT move registrations (schedules and subscriptions, {{events}}), which run under their
+  registrant's authority; MUST NOT fire lifecycle hooks or publish events for the change of owner
+  itself; and SHOULD NOT move a slot of a secrets mount ({{secrets-mount}}), whose credential the
+  old owner supplied.
+
+**A paused hook** is not invoked when its event occurs; the server records the skip in its operator
+log, and it does not resolve past the paused hook to an ancestor's. Every other invocation of the
+verb (a direct call, a schedule or subscription that targets it, a composition) is unaffected,
+because none of them runs under the owner's authority. The hook's `meta` carries `paused: true`
+({{verb-properties}}). Only its owner replacing its code resumes it: `PUT …:verb/code`, a rollback
+({{verb-history}}), or a re-registration ({{deployment}}). A `policy` or other property write
+leaves it paused. A runs-as-owner opt-in is restored only the way it was first made, by the owner
+at deploy.
+
+The reference host's wire form follows. A server MAY offer the act through another operator
+interface with the same semantics.
+
+~~~
+POST /admin/reown                 Content-Type: application/json
+{"from": "<subject>", "to": "<subject>", "path": "<object path>",
+ "subtree": false, "dryRun": false}
+→ 200 {"from", "to", "path", "subtree", "dryRun",
+       "verbs": [{"route", "runsAsCleared", "invokerCleared", "paused"}],
+       "objects": <count>, "skipped": {"secretSlots": <count>}}
+~~~
+
+`dryRun` reports what the act would move and changes nothing. Each resource moves atomically; the
+act as a whole need not. Because it selects only what `from` still owns, repeating an act completes
+a partial one.
 
 ## Execution identity {#exec-identity}
 
@@ -1263,7 +1352,9 @@ the owner.
 **Runs-as-owner (OPTIONAL, feature `runs-as-owner`).** A server MAY support a deploy-time,
 callee-side opt-in (`runs_as=owner`) under which a verb executes with its **owner's** attenuated
 authority instead of the caller's — the explicitly gated "set-uid" mechanism. Constraints: the
-opt-in MUST be made by the owner at deploy (it is the owner's authority being lent to the code);
+opt-in MUST be made by the owner at deploy (it is the owner's authority being lent to the code;
+because ownership is fixed, {{ownership}}, the owner who opted in is the owner the verb runs as,
+unless an operator's recovery act withdrew the opt-in, {{admin-reown}});
 the verb's execute policy MUST still be evaluated against the **real caller** (the flag never
 widens who may trigger the verb); the synthesized owner principal MUST be attenuated exactly as a
 server-initiated registrant's (the owning subject only — no roles, groups, scopes, or claims);
@@ -1838,7 +1929,8 @@ reusing existing constructs:
   informational input, granting no authority; this prevents a hook that auto-fires on a third party's
   write from acting with that writer's identity (reading the writer's data or claims and exfiltrating
   them). Firing is **best-effort**: a hook error or trap does not roll back or fail the mutation (the
-  mutation is the client's authoritative intent). A server MUST bound a hook→write→hook chain (e.g. a
+  mutation is the client's authoritative intent). A hook paused by an operator's ownership recovery
+  is not invoked ({{admin-reown}}). A server MUST bound a hook→write→hook chain (e.g. a
   maximum hook-firing depth). To bound fan-out further, a server MAY restrict this subset to fire only
   on the data plane and not on accessor-mediated or capability-mediated writes.
 * **Subscriptions** bind a topic to a target verb. A subscription is an ordinary resource, created
@@ -2214,12 +2306,18 @@ part of the trusted computing base and adopt defense in depth.
   code — which subsequent callers then execute with *their own* authority
   ({{exec-identity}}) — or reopen its policy. Servers MUST apply the replacement rule of
   {{deployment}} on every such interface, including bulk or out-of-band deployment tooling.
+* **Pushed authority (ownership reassignment).** Code that runs under its owner's authority, a
+  lifecycle hook or a runs-as-owner verb, must run only as a principal that chose it. A server that
+  let a resource's owner be reassigned would let any principal able to deploy code make another
+  principal its owner and then trigger it. Servers MUST keep ownership fixed ({{ownership}}). An
+  operator recovery act MUST withdraw the runs-as-owner opt-in and pause the hooks on what it
+  moves ({{admin-reown}}), so a reassignment by the operator does not do the same thing.
 
 * **Delegation.** A grant ({{delegated-tokens}}) lends a user's authority to an actor, and what
   survives its revocation is stated plainly: revocation stops delegated tokens, the schedules,
   subscriptions and elevated code installed under the grant, but NOT the data the actor wrote, the
-  shares and ownership transfers it made, the ordinary verbs it deployed, or the connector wiring it
-  created. A role snapshot goes stale until the grant is renewed. A server accepting cookie-borne
+  shares it made (it can never give anything away, {{ownership}}), the ordinary verbs it deployed,
+  or the connector wiring it created. A role snapshot goes stale until the grant is renewed. A server accepting cookie-borne
   sessions on the grants API MUST apply its cross-site request forgery defense there, because a
   forged grant creation hands the forger a credential.
 

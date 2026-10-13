@@ -239,9 +239,9 @@ pub(crate) async fn call(
                 }
                 let hint = match key.trim().to_ascii_lowercase().as_str() {
                     "owner" => {
-                        "set_verb_policy does not set 'owner': the bridge offers no ownership \
-                         transfer (the web UI has none either), so a verb's owner stays whoever \
-                         deployed it"
+                        "set_verb_policy does not set 'owner': a verb's owner is fixed \
+                         (ownership never changes hands, ADR-0111, so there is no ownership \
+                         transfer), so it stays whoever deployed it"
                             .to_string()
                     }
                     "exec" | "execute" | "executes" | "run" | "invoke" => {

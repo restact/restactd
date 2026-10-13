@@ -128,6 +128,10 @@ pub struct DeploymentRecord {
     // (deny-by-default), so pre-existing records are unaffected.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub invoker_grant: bool,
+    // ADR-0111 D4: a lifecycle hook paused by an operator reown does not fire until its owner
+    // runs a code act. Absent in older manifests -> false (unpaused).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     // ---- ADR-0089 (verb deployment history and rollback) -------------------
     // The authenticated subject that performed the CURRENT deployment (the
     // actual redeployer under ADR-0060 D2, which may differ from `owner`
@@ -2148,8 +2152,13 @@ impl Store for FsStore {
         // Checked BEFORE mutating `map` so a refusal leaves the in-memory
         // cache exactly as it was — never insert-then-fail-to-persist.
         read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments")?;
-        map.insert(rec.route.clone(), rec.clone());
-        self.write_manifest(&map)
+        // Write first, cache after: a refused write must never leave the cache
+        // holding a record the disk does not (the F-2 cache-coherence rule).
+        let mut next = map.clone();
+        next.insert(rec.route.clone(), rec.clone());
+        self.write_manifest(&next)?;
+        *map = next;
+        Ok(())
     }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
         // Sorted by route: a deterministic order so the rebuilt registry is
@@ -2166,8 +2175,11 @@ impl Store for FsStore {
         }
         // Same tripwire as `put_deployment`, checked before removing from `map`.
         read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments")?;
-        map.remove(route);
-        self.write_manifest(&map)
+        let mut next = map.clone();
+        next.remove(route);
+        self.write_manifest(&next)?;
+        *map = next;
+        Ok(())
     }
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
         let mut map = self.regs.lock_safe();
@@ -3293,6 +3305,22 @@ mod tests {
         assert_eq!(s.list_objects().unwrap(), vec!["docs/intro"]);
     }
 
+    #[test]
+    fn deployment_record_without_paused_loads_unpaused() {
+        // ADR-0111 D4: a record written before `paused` existed loads unpaused, and an
+        // unpaused record serializes without the member (byte-identical to the old shape).
+        let mut v = serde_json::to_value(rec("a:b", "sha")).unwrap();
+        assert!(v.get("paused").is_none(), "unpaused record omits the member");
+        v.as_object_mut().unwrap().remove("paused");
+        let loaded: DeploymentRecord = serde_json::from_value(v).unwrap();
+        assert!(!loaded.paused);
+        let mut p = loaded;
+        p.paused = true;
+        let j = serde_json::to_value(&p).unwrap();
+        assert_eq!(j["paused"], true);
+        assert!(serde_json::from_value::<DeploymentRecord>(j).unwrap().paused);
+    }
+
     fn rec(route: &str, sha: &str) -> DeploymentRecord {
         DeploymentRecord {
             route: route.to_string(),
@@ -3319,6 +3347,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,
@@ -4735,5 +4764,73 @@ mod tests {
         // error as fatal leaves the revoke unapplied.
         assert!(errs.is_empty(), "{} policy-bearing writes failed: {:?}", errs.len(), &errs[..errs.len().min(3)]);
     }
-}
 
+    // ---- restact#254 C4 fix round 2 (I1-residual a): a failed manifest write changes nothing ----
+
+    /// Make `dir` refuse new files for the duration of `f`; `false` when the process can write
+    /// anyway (root), so the caller skips rather than pass vacuously.
+    fn with_unwritable_dir<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> Option<T> {
+        use std::os::unix::fs::PermissionsExt;
+        /// Restores 0755 on drop, so a panicking `f` never leaves a 0555 tempdir behind.
+        struct Restore<'a>(&'a std::path::Path);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(dir);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = std::fs::File::create(dir.join("zz-probe"));
+        let writable = probe.is_ok();
+        let _ = std::fs::remove_file(dir.join("zz-probe"));
+        if writable { None } else { Some(f()) }
+    }
+
+    /// `put_deployment` whose manifest write fails must leave every read exactly as it was: the
+    /// in-memory cache that serves reads may not run ahead of the disk (as `put_grant` already
+    /// guarantees by copy-on-write). Otherwise the caller sees an error while a read returns the
+    /// "failed" value, and a retry decides from that phantom state.
+    #[test]
+    fn fs_put_deployment_write_failure_leaves_reads_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        let mut a = sample_deployment("ws/o:v");
+        a.owner = "bob".into();
+        store.put_deployment(&a).unwrap();
+        let mut b = a.clone();
+        b.owner = "alice".into();
+        let mut fresh = sample_deployment("ws/o:fresh");
+        fresh.owner = "alice".into();
+        let res = with_unwritable_dir(dir.path(), || {
+            (store.put_deployment(&b), store.put_deployment(&fresh))
+        });
+        let Some((r1, r2)) = res else {
+            eprintln!("  (skip) the data dir is writable despite 0555 (running as root)");
+            return;
+        };
+        assert!(r1.is_err() && r2.is_err(), "precondition: both manifest writes fail");
+        assert_eq!(store.deployment("ws/o:v").unwrap().unwrap().owner, "bob", "a failed overwrite leaves the old record readable");
+        assert!(store.deployment("ws/o:fresh").unwrap().is_none(), "a failed insert leaves no record readable");
+        assert_eq!(store.deployments().unwrap().len(), 1, "the listing is unchanged too");
+        // The disk agrees with the reads.
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.deployment("ws/o:v").unwrap().unwrap().owner, "bob");
+    }
+
+    /// `delete_deployment` whose manifest write fails must leave the record readable.
+    #[test]
+    fn fs_delete_deployment_write_failure_leaves_reads_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_deployment(&sample_deployment("ws/o:v")).unwrap();
+        let Some(r) = with_unwritable_dir(dir.path(), || store.delete_deployment("ws/o:v")) else {
+            eprintln!("  (skip) the data dir is writable despite 0555 (running as root)");
+            return;
+        };
+        assert!(r.is_err(), "precondition: the manifest write fails");
+        assert!(store.deployment("ws/o:v").unwrap().is_some(), "a failed delete leaves the record readable");
+        assert_eq!(store.deployments().unwrap().len(), 1);
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert!(reopened.deployment("ws/o:v").unwrap().is_some(), "and the disk still has it");
+    }
+}

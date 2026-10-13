@@ -51,7 +51,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::http::{Method, StatusCode};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Extensions,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Extensions,
     Implementation, JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
     ServerCapabilities, ServerConfig, Tool,
 };
@@ -376,7 +376,12 @@ impl ServerHandler for RestactMcpServer {
     ) -> Result<ListToolsResult, McpError> {
         // D4: no pagination, no per-caller/per-connection variation, no auth
         // check — the catalog is fixed and identical for everyone.
-        Ok(ListToolsResult::with_all_items(tool_catalog()))
+        // SEP-2549: `ttlMs` + `cacheScope` are REQUIRED on a `2026-07-28` list result
+        // (rmcp keeps them `Option`, unset by default, so a strict peer rejects the
+        // result). The catalog is identical for everyone, but stay conservative: never cache.
+        Ok(ListToolsResult::with_all_items(tool_catalog())
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private))
     }
 
     async fn call_tool(
@@ -802,6 +807,54 @@ mod tests {
         assert!(body["result"]["tools"].as_array().unwrap().len() == 4);
     }
 
+    // ---- SEP-2549: 2026-07-28 requires ttlMs + cacheScope on list results ----
+
+    /// A `2026-07-28` `tools/list`: the version rides the header AND the per-request
+    /// `_meta` (that revision has no `initialize`), plus SEP-2243's `Mcp-Method` header.
+    async fn tools_list_2026(state: &Arc<AppState>) -> (StatusCode, Value) {
+        let body = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "cache-test", "version": "0"},
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }}
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "localhost")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/list")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        send(state, req).await
+    }
+
+    #[tokio::test]
+    async fn a_2026_07_28_tools_list_carries_ttl_and_cache_scope() {
+        let state = with_mcp_enabled(fresh_state());
+        let (status, body) = tools_list_2026(&state).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result = &body["result"];
+        assert_eq!(result["tools"].as_array().map(Vec::len), Some(4), "{body}");
+        assert!(result["ttlMs"].is_u64(), "ttlMs must be a number: {body}");
+        assert!(
+            matches!(result["cacheScope"].as_str(), Some("public" | "private")),
+            "cacheScope must be public|private: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_2025_11_25_tools_list_still_works() {
+        let state = with_mcp_enabled(fresh_state());
+        let (status, body) = mcp_call(&state, None, tools_list_body(1)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["tools"].as_array().map(Vec::len), Some(4));
+    }
+
     // ---- D4: fixed, stable-order, four-tool catalog --------------------
 
     #[tokio::test]
@@ -859,6 +912,7 @@ mod tests {
             description: Some("Rolls a die.".to_string()),
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
             stamp: Default::default(),
         };

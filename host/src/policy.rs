@@ -407,6 +407,33 @@ pub(crate) fn parse_admin_matchers(env_key: &str) -> Option<Vec<Subject>> {
     }
 }
 
+/// `RESTACT_ADMIN_REOWN` (ADR-0111 D3): a comma-separated list of `sub:<id>` matchers ONLY.
+/// The route is on only when the value is non-empty, every token is a `sub:` matcher, none is
+/// `sub:anonymous`, and authentication is configured (an open host has one identity, so there is
+/// nothing to recover). `Err` carries the reason, naming the offending token, for the boot line.
+pub(crate) fn parse_reown_matchers(raw: Option<&str>, auth_configured: bool) -> Result<Vec<Subject>, String> {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Err("RESTACT_ADMIN_REOWN unset".to_string());
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match tok.strip_prefix("sub:") {
+            Some("anonymous") => {
+                return Err(format!("'{tok}' is refused: sub:anonymous names no operator"));
+            }
+            Some(id) if !id.is_empty() => ids.push(tok.to_string()),
+            _ => return Err(format!("'{tok}' is not a sub: matcher (only sub:<id> is accepted)")),
+        }
+    }
+    if ids.is_empty() {
+        return Err("RESTACT_ADMIN_REOWN names no sub: matcher".to_string());
+    }
+    if !auth_configured {
+        return Err("authentication is not configured (an open host has one identity)".to_string());
+    }
+    Ok(parse_subjects(&ids))
+}
+
 /// Storage scope of a declared data property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropScope {
