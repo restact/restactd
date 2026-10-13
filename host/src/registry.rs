@@ -871,6 +871,23 @@ mod tests {
         assert!(r.effective_properties("widgets/9").is_empty());
     }
 
+    /// ADR-0111 F5 / RULING 113: `$`-prefixed names are host-reserved, so
+    /// `resolve_property` returns None for them even when a verb in the registry
+    /// declares one (a legacy record re-inserted by a redeploy). A non-reserved
+    /// declaration on the same verb still resolves.
+    #[test]
+    fn resolve_property_is_none_for_declared_dollar_names() {
+        let r = Registry::new();
+        r.insert(
+            "docs/{id}",
+            "probe",
+            dv_with_props(VerbKind::Action, vec![pdef("$policy"), pdef("$sys"), pdef("title")]),
+        );
+        assert!(r.resolve_property("docs/1", "$policy").is_none());
+        assert!(r.resolve_property("docs/1", "$sys").is_none());
+        assert!(r.resolve_property("docs/1", "title").is_some(), "control: normal names resolve");
+    }
+
     #[test]
     fn insert_replaces_identical_definition() {
         let r = Registry::new();

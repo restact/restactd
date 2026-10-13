@@ -867,5 +867,68 @@ async fn i1_legacy_dollar_name_declarations_never_govern_data_writes() {
         // A fresh executor over the SAME store loads the registry from the seeded record.
         let st2 = js_state_on(be.store.clone());
         assert_dollar_declarations_inert(&st2, &format!("{} fresh load", be.name)).await;
+
+        // REDEPLOY legs (re-review I-4): a redeploy re-inserts the stored record's
+        // properties (`prior_props`) into the registry, bypassing the load-time drop.
+        // Source path: mallory redeploys `lp/{id}:v`. Code path: a wasm verb `lp/{id}:w`
+        // carrying the same legacy declarations is redeployed with different bytes.
+        create_obj(&st, "/v1/lp/2", &alice, json!({})).await;
+        deploy_wasm(&st, "verb=lp/{id}:w&kind=action&exec=public", &mallory, &wat::parse_str("(component)").unwrap()).await;
+        seed_dollar_declarations(&st, "lp/{id}:w");
+        st.exec.reload_route("lp/{id}:w");
+        deploy_js(&st, "verb=lp/{id}:v&kind=action&exec=public", &mallory, NOOP_JS).await;
+        assert_redeploy_inert(&st, &format!("{} source redeploy", be.name), "lp/{id}:v").await;
+        deploy_wasm(&st, "verb=lp/{id}:w&kind=action&exec=public", &mallory, &wat::parse_str("(component (core module))").unwrap()).await;
+        assert_redeploy_inert(&st, &format!("{} code redeploy", be.name), "lp/{id}:w").await;
     }
+}
+
+async fn deploy_wasm(st: &Arc<AppState>, query: &str, tok: &str, bytes: &[u8]) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/modules?{query}"))
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .body(Body::from(bytes.to_vec()))
+        .unwrap();
+    let resp = router(st).oneshot(req).await.expect("response");
+    let status = resp.status();
+    let b = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "deploy {query}: {}", String::from_utf8_lossy(&b));
+}
+
+fn collect_names(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            if let Some(n) = m.get("name").and_then(|n| n.as_str()) {
+                out.push(n.to_string());
+            }
+            m.values().for_each(|c| collect_names(c, out));
+        }
+        Value::Array(a) => a.iter().for_each(|c| collect_names(c, out)),
+        _ => {}
+    }
+}
+
+/// After a redeploy: the attack stays closed, no inherited `$policy` leaks into a
+/// sibling's representation, and `GET .../props` lists no `$`-named declaration.
+async fn assert_redeploy_inert(st: &Arc<AppState>, tag: &str, verb_route: &str) {
+    assert_dollar_declarations_inert(st, tag).await;
+    let bob = token("bob");
+    let r = call(st, "GET", "/v1/lp/2", Some(&bob), None).await;
+    assert_eq!(r.status, StatusCode::OK, "[{tag}] {}", r.text);
+    assert!(
+        r.json.get("$policy").is_none(),
+        "[{tag}] a legacy $policy declaration must not be inherited into lp/2: {}",
+        r.text
+    );
+    let r = call(st, "GET", &format!("/v1/{verb_route}/props"), Some(&token("mallory")), None).await;
+    assert_eq!(r.status, StatusCode::OK, "[{tag}] props: {}", r.text);
+    let mut names = Vec::new();
+    collect_names(&r.json, &mut names);
+    assert!(
+        names.iter().all(|n| !n.starts_with('$')),
+        "[{tag}] GET props lists a $-named declaration {names:?}: {}",
+        r.text
+    );
 }
