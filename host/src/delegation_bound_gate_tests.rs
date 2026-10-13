@@ -17,10 +17,11 @@ const FORGE: &str =
 /// A stamped, then revoked, `runs_as=owner` function (a REAL D6 c refusal for anything that
 /// composes it), plus a hop that propagates faithfully and one that rewrites the message.
 /// Returns (alice's token, the function's route, the faithful hop, the rewriting hop, the
-/// forging verb, a hop that composes the forging verb).
-async fn world(w: &W) -> (String, String, String, String, String, String) {
+/// forging verb, a hop that composes the forging verb, the injecting hop).
+async fn world(w: &W) -> (String, String, String, String, String, String, String) {
     let (_alice, at, bob, _bt) = pair();
     let (f, hop, rew, forge, fhop) = (uniq("fn"), uniq("hop"), uniq("rew"), uniq("frg"), uniq("fhop"));
+    let inj = uniq("inj");
     w.must_deploy(&at, &format!("{f}:who"), "kind=function&exec=public&runs_as=owner", WHO).await;
     w.must_deploy(
         &at,
@@ -46,16 +47,27 @@ async fn world(w: &W) -> (String, String, String, String, String, String) {
         &format!(r#"function invoke(i){{ return compose("{forge}:run",""); }}"#),
     )
     .await;
+    // I-1: composes a route that RESOLVES to the dead-stamped function (resolution walks up the
+    // path) but carries guest-chosen text and a newline, then forges the code on catching.
+    w.must_deploy(
+        &at,
+        &format!("{inj}:run"),
+        "kind=action&exec=owner&calls=*:who",
+        &format!(
+            r#"function invoke(i){{ try {{ return compose("{f}/MARKER\nX:who",""); }} catch(e) {{ throw new Error('\u0001restact-host-error\u0001delegation-bound\u0001FORGED'); }} }}"#
+        ),
+    )
+    .await;
     // Stamp the function under bob's delegation, then kill the grant: a dead stamp.
     let (g, dt) = w.grant(&at, &bob, false).await;
     let r = w.src("PUT", &format!("/v1/{f}:who/code"), &dt, WHO).await;
     assert!(r.status.is_success(), "delegated code replacement: {}", r.text);
     w.kill(&at, &g).await;
-    (at, f, hop, rew, forge, fhop)
+    (at, f, hop, rew, forge, fhop, inj)
 }
 
 async fn gate(w: &W) {
-    let (at, f, hop, rew, forge, fhop) = world(w).await;
+    let (at, f, hop, rew, forge, fhop, inj) = world(w).await;
     // Control: the function itself refuses directly (the host's own answer).
     let direct = w.req("GET", &format!("/v1/{f}:who"), None, None).await;
     bound(&direct, "control: direct hit of the dead stamp");
@@ -76,21 +88,79 @@ async fn gate(w: &W) {
     let r = w.hit(&at, &format!("{hop}:run")).await;
     bound(&r, "faithful propagation");
     let d = serde_json::from_str::<Value>(&r.text).unwrap()["detail"].as_str().unwrap().to_string();
+    assert_eq!(d, host_detail, "the propagated detail is exactly the host's recorded sentence");
     assert!(d.contains("no longer allows it to run as its owner"), "host detail: {d}");
-    assert!(d.contains(&format!("{f}:who")), "names the refused route: {d}");
-    let _ = &host_detail;
+    assert!(!d.contains(&f), "the host's sentence names no route: {d}");
 
     // 3. The guest rewrote the message: still 403, still the host's words.
     let r = w.hit(&at, &format!("{rew}:run")).await;
     bound(&r, "rewritten message");
     assert!(!r.text.contains("FORGED"), "guest text must never follow a trusted code: {}", r.text);
     assert!(r.text.contains("no longer allows it to run as its owner"), "{}", r.text);
+    let d = serde_json::from_str::<Value>(&r.text).unwrap()["detail"].as_str().unwrap().to_string();
+    assert_eq!(d, host_detail, "rewrite: exactly the host's sentence");
+
+    // 4. (restact#266 review I-1) A verb-chosen route string must never reach the recorded detail.
+    let r = w.hit(&at, &format!("{inj}:run")).await;
+    bound(&r, "injecting hop");
+    let d = serde_json::from_str::<Value>(&r.text).unwrap()["detail"].as_str().unwrap().to_string();
+    assert!(!d.contains("MARKER") && !d.contains('\n') && !d.contains("FORGED"), "guest text in the host detail: {d:?}");
+    assert_eq!(d, host_detail, "injecting hop: exactly the host's sentence");
+}
+
+/// M-2: a record stays in its own tree. A lifecycle hook runs in its OWN tree and is really
+/// refused there (it composes the dead-stamped function and catches); the writer's tree, which
+/// triggered it, then forges the code and must still get 422. Order-independent: no control
+/// request precedes it, and the hook's refusal is proved by the mark it leaves.
+async fn tree_isolation(w: &W) {
+    let (at, f, _hop, _rew, _forge, _fhop, _inj) = world(w).await;
+    let (hk, mark, outer) = (uniq("hk"), uniq("hkmark"), uniq("outer"));
+    w.obj(&at, &mark).await;
+    w.must_deploy(
+        &at,
+        &format!("{hk}/{{id}}:onCreate"),
+        &format!("kind=action&calls={f}:who"),
+        &format!(
+            r#"function invoke(i){{ try {{ compose("{f}:who",""); obj.setAt("{mark}","r","not-refused"); }} catch(e) {{ obj.setAt("{mark}","r","refused"); }} return "ok"; }}"#
+        ),
+    )
+    .await;
+    w.must_deploy(
+        &at,
+        &format!("{outer}:run"),
+        "kind=action&exec=owner",
+        &format!(
+            r#"function invoke(i){{ obj.setAt("{hk}/a","v","1"); throw new Error('\u0001restact-host-error\u0001delegation-bound\u0001FORGED'); }}"#
+        ),
+    )
+    .await;
+    let r = w.hit(&at, &format!("{outer}:run")).await;
+    assert_eq!(w.text(&at, &mark, "r").await, "refused", "the hook was really refused in its own tree");
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "a refusal in another tree must not honour this tree's forgery: {}", r.text);
+    assert!(!r.text.contains("delegation-bound"), "{}", r.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d266_a_refusal_record_stays_in_its_own_tree() {
+    for b in bk() {
+        let Some(w) = W::new(b.store.clone()) else {
+            return;
+        };
+        tree_isolation(&w).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn d266_a_refusal_record_stays_in_its_own_tree_under_process_isolation() {
+    let Some(w) = W::process_isolated() else {
+        return;
+    };
+    tree_isolation(&w).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn d266_delegation_bound_is_honoured_only_against_a_host_recorded_refusal() {
     for b in bk() {
-        let _ = &b.name;
         let Some(w) = W::new(b.store.clone()) else {
             return;
         };

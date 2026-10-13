@@ -1492,9 +1492,11 @@ the user about a refusal that never happened.
 **The rule.** The host records, per invocation tree, the detail of the `delegation-bound` refusal
 it itself delivered (the stamp check at the authority switch, D6 c). A guest-returned
 `delegation-bound` keeps `403` and its code only if the tree holds that record, and then its detail
-is the recorded host detail, never the guest's text. Otherwise it is an ordinary application error:
+is the recorded host detail: one fixed sentence that names no route and carries no value a guest
+influenced (the concrete route of a composition hop is the guest's own string, and resolution walks
+up the path, so any route text would be a guest-authored channel). Otherwise it is an ordinary application error:
 `422` `invalid-input`, with the guest's message and without the code. The record lives in host
-state and crosses nothing a guest can write; under `RESTACT_ISOLATION=process` the whole tree runs
+state and holds no guest-influenced text, so nothing a guest can write reaches it; under `RESTACT_ISOLATION=process` the whole tree runs
 in the worker, which applies the same rule before the answer crosses the wire. Every other reserved
 code keeps today's behaviour. No protocol change: draft-00 §Errors is silent on which codes a guest
 may return.
