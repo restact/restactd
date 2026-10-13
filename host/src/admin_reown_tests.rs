@@ -901,7 +901,6 @@ async fn reown_object_move_fires_no_hook() {
         assert_eq!(resp["objects"], json!(2), "{resp}");
         assert_eq!(fx.obj_owner(&x).await, "alice");
         assert!(!fx.fired("carol", "c", &x).await, "no hook ran for the moved object");
-        assert!(!fx.fired("carol", "c", &fx.acme).await, "nor for the root");
         // NOTE: "publishes no event" (ADR-0111 D3) is NOT pinned here. A data-plane PUT publishes
         // no event on this base (events come from verbs' `publish` and from deletes, through the
         // executor's own bus), so there is no control that proves an observer would see one.
@@ -1165,4 +1164,511 @@ async fn reown_racing_a_redeploy_never_500s() {
         let again = fx.op_reown(&fx.acme, false, false).await;
         assert_eq!(again.status, StatusCode::OK, "[{n}] {}", again.text);
     }
+}
+
+// ---- C4 fix round 1 (review-C4.md): I1, I2, m1, m3, m4, m5, m7 ---------------------------
+//
+// Test 25's vacuous "nor for the root" clause was removed in this round (m8, orchestrator
+// RULING 91): `acme/{id}:onChange` can never resolve for the object `acme` itself.
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use tracing_subscriber::layer::SubscriberExt;
+
+use crate::coordinator::{Coordinator, InProcessCoordinator};
+use crate::executors::{ExactRegistration, Executor, ObjectRepr, ReownVerbOutcome};
+use crate::telemetry::test_capture::CaptureLayer;
+use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind, WasmtimeExecutor};
+
+/// A store that injects the faults the verb path needs and `FailStore` cannot:
+/// - `fail_blob`: every `get_blob` is an `Err`;
+/// - `dep_reads_ok`: `-1` is off; `n >= 0` lets `n` deployment reads (`deployments` or
+///   `deployment`) succeed and fails every one after that;
+/// - the gate: once armed, the first `put_attrs` signals `started` and blocks until opened.
+struct ProbeStore {
+    inner: Arc<dyn Store>,
+    fail_blob: std::sync::atomic::AtomicBool,
+    dep_reads_ok: AtomicI64,
+    gate_armed: std::sync::atomic::AtomicBool,
+    gate_started: std::sync::atomic::AtomicBool,
+    gate_open: std::sync::atomic::AtomicBool,
+}
+
+impl ProbeStore {
+    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_blob: Default::default(),
+            dep_reads_ok: AtomicI64::new(-1),
+            gate_armed: Default::default(),
+            gate_started: Default::default(),
+            gate_open: Default::default(),
+        })
+    }
+    fn dep_read(&self) -> std::io::Result<()> {
+        let n = self.dep_reads_ok.load(Ordering::SeqCst);
+        if n < 0 {
+            return Ok(());
+        }
+        if n == 0 {
+            return Err(std::io::Error::other("injected deployment read failure"));
+        }
+        self.dep_reads_ok.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl Store for ProbeStore {
+    fn put_blob(&self, a: &str, b: &[u8]) -> std::io::Result<()> { self.inner.put_blob(a, b) }
+    fn get_blob(&self, a: &str) -> std::io::Result<Option<Vec<u8>>> {
+        if self.fail_blob.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected blob read failure"));
+        }
+        self.inner.get_blob(a)
+    }
+    fn put_deployment(&self, r: &crate::store::DeploymentRecord) -> std::io::Result<()> { self.inner.put_deployment(r) }
+    fn deployments(&self) -> std::io::Result<Vec<crate::store::DeploymentRecord>> {
+        self.dep_read()?;
+        self.inner.deployments()
+    }
+    fn deployment(&self, route: &str) -> std::io::Result<Option<crate::store::DeploymentRecord>> {
+        self.dep_read()?;
+        self.inner.deployment(route)
+    }
+    fn delete_deployment(&self, r: &str) -> std::io::Result<()> { self.inner.delete_deployment(r) }
+    fn label(&self) -> &'static str { self.inner.label() }
+    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
+    fn get_attrs(&self, p: &str) -> std::io::Result<std::collections::BTreeMap<String, String>> { self.inner.get_attrs(p) }
+    fn put_attrs(&self, p: &str, a: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> {
+        if self.gate_armed.swap(false, Ordering::SeqCst) {
+            self.gate_started.store(true, Ordering::SeqCst);
+            let t0 = std::time::Instant::now();
+            while !self.gate_open.load(Ordering::SeqCst) && t0.elapsed() < std::time::Duration::from_secs(30) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        self.inner.put_attrs(p, a)
+    }
+    fn delete_attrs(&self, p: &str) -> std::io::Result<()> { self.inner.delete_attrs(p) }
+    fn list_objects(&self) -> std::io::Result<Vec<String>> { self.inner.list_objects() }
+    fn put_registration(&self, r: &crate::store::RegistrationRecord) -> std::io::Result<()> { self.inner.put_registration(r) }
+    fn registrations(&self) -> std::io::Result<Vec<crate::store::RegistrationRecord>> { self.inner.registrations() }
+    fn delete_registration(&self, id: &str) -> std::io::Result<()> { self.inner.delete_registration(id) }
+    fn put_grant(&self, r: &crate::store::GrantRecord) -> std::io::Result<()> { self.inner.put_grant(r) }
+    fn create_grant_record(&self, r: &crate::store::GrantRecord, now: u64, prune: usize, cap: usize) -> std::io::Result<Option<usize>> {
+        self.inner.create_grant_record(r, now, prune, cap)
+    }
+    fn record_exchange(&self, id: &str, now: u64, r: Option<&crate::store::SecretRotation>) -> std::io::Result<Option<crate::store::GrantRecord>> {
+        self.inner.record_exchange(id, now, r)
+    }
+    fn consume_client_code(&self, h: &str) -> std::io::Result<Option<crate::store::GrantRecord>> { self.inner.consume_client_code(h) }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> std::io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &crate::store::GrantPatch) -> std::io::Result<Option<crate::store::GrantRecord>> {
+        self.inner.patch_grant_fields(id, subject, now, p)
+    }
+    fn grants(&self) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants() }
+    fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.inner.delete_grant(id) }
+    fn grants_of_subject(&self, s: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants_of_subject(s) }
+    fn exchanged_grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
+    fn grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants_for_actor(a) }
+    fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+}
+
+/// A coordinator that records `notify_registry_change` (the in-process one is a no-op), and
+/// delegates everything else to a real in-process coordinator.
+struct RecCoord {
+    inner: InProcessCoordinator,
+    notes: std::sync::Mutex<Vec<String>>,
+}
+
+impl RecCoord {
+    fn new(store: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self { inner: InProcessCoordinator::new(store), notes: Default::default() })
+    }
+    fn notes(&self) -> Vec<String> {
+        self.notes.lock().unwrap().clone()
+    }
+    fn clear(&self) {
+        self.notes.lock().unwrap().clear();
+    }
+}
+
+impl Coordinator for RecCoord {
+    fn lock_for(&self, key: &str) -> Arc<std::sync::Mutex<()>> { self.inner.lock_for(key) }
+    fn with_locks(&self, keys: &[&str], body: &mut dyn FnMut() -> Result<(), InvokeError>) -> Result<(), InvokeError> {
+        self.inner.with_locks(keys, body)
+    }
+    fn claim_schedule(&self, rec: &crate::store::RegistrationRecord, prev: u64) -> std::io::Result<bool> {
+        self.inner.claim_schedule(rec, prev)
+    }
+    fn claim_subscription_fire(&self, id: &str, seq: u64) -> bool { self.inner.claim_subscription_fire(id, seq) }
+    fn notify_registry_change(&self, route: &str) {
+        self.notes.lock().unwrap().push(route.to_string());
+        self.inner.notify_registry_change(route)
+    }
+    fn notify_registration_change(&self) { self.inner.notify_registration_change() }
+}
+
+/// An auth-on, reown-on state over `exec`/`store`, with `coord` as BOTH the executor's and the
+/// state's coordinator when given (the harness otherwise builds two separate instances).
+fn state_with(exec: Arc<dyn Executor>, store: Arc<dyn Store>, coord: Option<Arc<dyn Coordinator>>) -> Arc<AppState> {
+    let st = crate::http_tests::mk_state(exec, Some(SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    if let Some(c) = coord {
+        st.coordinator = c;
+    }
+    with_reown_policy(Arc::new(st), &["sub:op"])
+}
+
+/// An [`Executor`] that delegates to a real one, except that `set_policy` answers
+/// `Some(Err(Conflict))` while `conflict` is set (the answer the real executor gives when a
+/// reown lands between a policy PUT's owner read and its write).
+struct ConflictExec {
+    inner: WasmtimeExecutor,
+    conflict: std::sync::atomic::AtomicBool,
+}
+
+impl Executor for ConflictExec {
+    fn deploy(&self, route: &str, wasm: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy(route, wasm, opts) }
+    fn deploy_source(&self, route: &str, source: &[u8], opts: DeployOptions) -> Result<DeployInfo, DeployError> { self.inner.deploy_source(route, source, opts) }
+    fn register_script_runtime(&self, mt: &str, wasm: &[u8]) -> Result<String, DeployError> { self.inner.register_script_runtime(mt, wasm) }
+    fn invoke(&self, route: &str, required: Option<VerbKind>, principal: &crate::auth::Principal, input: Vec<u8>) -> Result<Vec<u8>, InvokeError> {
+        self.inner.invoke(route, required, principal, input)
+    }
+    fn descriptors(&self) -> Vec<crate::registry::VerbInfo> { self.inner.descriptors() }
+    fn script_languages(&self) -> Vec<String> { self.inner.script_languages() }
+    fn resolve_kind(&self, route: &str) -> Option<VerbKind> { self.inner.resolve_kind(route) }
+    fn resolve_defining_route(&self, route: &str) -> Option<String> { self.inner.resolve_defining_route(route) }
+    fn resolve_produces(&self, route: &str) -> Option<String> { self.inner.resolve_produces(route) }
+    fn verb_policy(&self, route: &str) -> Option<crate::policy::Policy> { self.inner.verb_policy(route) }
+    fn verb_registration_at(&self, route: &str) -> Option<ExactRegistration> { self.inner.verb_registration_at(route) }
+    fn verb_code(&self, route: &str) -> Option<(Vec<u8>, String)> { self.inner.verb_code(route) }
+    fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> { self.inner.verb_source(route) }
+    fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> { self.inner.verb_info(route) }
+    fn verb_paused(&self, route: &str) -> bool { self.inner.verb_paused(route) }
+    fn replace_code(&self, route: &str, wasm: &[u8], by: Option<String>) -> Option<Result<DeployInfo, DeployError>> { self.inner.replace_code(route, wasm, by) }
+    fn replace_source(&self, route: &str, source: &[u8], mt: &str, by: Option<String>) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.replace_source(route, source, mt, by)
+    }
+    fn set_policy(&self, route: &str, policy: crate::policy::Policy, by: Option<String>) -> Option<Result<(), DeployError>> {
+        if self.conflict.load(Ordering::SeqCst) {
+            return Some(Err(DeployError::Conflict("a verb's owner cannot be changed (ownership is fixed)".into())));
+        }
+        self.inner.set_policy(route, policy, by)
+    }
+    fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> { self.inner.verb_props(route) }
+    fn set_properties(&self, route: &str, props: Vec<crate::store::PropertyDefRecord>) -> Option<Result<(), DeployError>> { self.inner.set_properties(route, props) }
+    fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> { self.inner.reown(route, from, to) }
+    fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> { self.inner.verb_history(route) }
+    fn rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>, by: Option<String>) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.rollback(route, sha, src, mt, by)
+    }
+    fn remove(&self, route: &str) -> Option<Result<(), DeployError>> { self.inner.remove(route) }
+    fn reload_route(&self, route: &str) { self.inner.reload_route(route) }
+    fn reload_all(&self) { self.inner.reload_all() }
+    fn reset(&self) -> Result<(), InvokeError> { self.inner.reset() }
+    fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
+    fn object_get(&self, p: &str, who: &crate::auth::Principal) -> Option<std::collections::BTreeMap<String, String>> { self.inner.object_get(p, who) }
+    fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: std::collections::BTreeMap<String, String>, if_match: Option<&str>) -> Result<bool, InvokeError> {
+        self.inner.object_put(p, who, incoming, if_match)
+    }
+    fn query_objects(&self, prefix: &str, order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, limit: usize, cursor: Option<crate::store::Cursor>, who: &crate::auth::Principal)
+        -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+        self.inner.query_objects(prefix, order_by, descending, predicate, limit, cursor, who)
+    }
+    fn object_put_blob(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>) -> Result<bool, InvokeError> { self.inner.object_put_blob(p, who, ct, bytes) }
+    fn object_get_blob(&self, p: &str, who: &crate::auth::Principal) -> Option<(String, Vec<u8>)> { self.inner.object_get_blob(p, who) }
+    fn object_directly_readable(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.object_directly_readable(p, who) }
+    fn readers_can_read(&self, p: &str, who: &crate::auth::Principal) -> bool { self.inner.readers_can_read(p, who) }
+    fn object_readable_from_snapshot(&self, p: &str, attrs: &std::collections::BTreeMap<String, String>, who: &crate::auth::Principal) -> bool {
+        self.inner.object_readable_from_snapshot(p, attrs, who)
+    }
+    fn object_get_repr(&self, p: &str, who: &crate::auth::Principal) -> ObjectRepr { self.inner.object_get_repr(p, who) }
+    fn object_owner(&self, p: &str) -> Option<String> { self.inner.object_owner(p) }
+    fn object_policy(&self, p: &str, who: &crate::auth::Principal, raw: bool) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
+        self.inner.object_policy(p, who, raw)
+    }
+    fn object_own_policy_raw(&self, p: &str) -> Option<String> { self.inner.object_own_policy_raw(p) }
+    fn object_delete(&self, p: &str, who: &crate::auth::Principal, cascade: bool, if_match: Option<&str>) -> Result<(), InvokeError> {
+        self.inner.object_delete(p, who, cascade, if_match)
+    }
+    fn quota_exceeded(&self, tenant: &str) -> Option<crate::quota::QuotaHit> { self.inner.quota_exceeded(tenant) }
+    fn quota_debit(&self, tenant: &str, fuel: u64) { self.inner.quota_debit(tenant, fuel) }
+    fn secret_mount_put(&self, p: &str, who: &crate::auth::Principal, value: zeroize::Zeroizing<Vec<u8>>, other: std::collections::BTreeMap<String, String>) -> Result<bool, InvokeError> {
+        self.inner.secret_mount_put(p, who, value, other)
+    }
+    fn secret_mount_delete(&self, p: &str, who: &crate::auth::Principal) -> Result<(), InvokeError> { self.inner.secret_mount_delete(p, who) }
+}
+
+/// Every `admin reown by` audit line captured so far.
+fn audit_lines(layer: &CaptureLayer) -> Vec<String> {
+    layer
+        .events()
+        .iter()
+        .filter_map(|e| e.fields.get("message").cloned())
+        .filter(|m| m.contains("admin reown by"))
+        .collect()
+}
+
+fn capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
+    let layer = CaptureLayer::new();
+    let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
+    (layer, guard)
+}
+
+// 33 (I1a)
+/// A store fault on the blob read inside the per-verb move must leave the store and this node's
+/// registry in agreement: a half-moved verb (store says alice, registry says bob) would leave bob
+/// with manage and elevation here, and his next policy PUT would write him back as owner.
+#[tokio::test]
+async fn reown_blob_read_fault_leaves_store_and_registry_in_agreement() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let ps = ProbeStore::new(b.store.clone());
+        let fx = Fx::on(ps.clone(), &runner, None);
+        fx.seed().await;
+        let elev = fx.elev();
+
+        ps.fail_blob.store(true, Ordering::SeqCst);
+        // Exact path: the verbs on `acme` itself, sorted: `acme:elev` first.
+        let r = fx.op_reown(&fx.acme, false, false).await;
+        ps.fail_blob.store(false, Ordering::SeqCst);
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "[{n}] a store fault is a 500: {}", r.text);
+        assert!(r.text.contains(":elev"), "[{n}] the 500 names the verb it stopped on: {}", r.text);
+
+        let rec = ps.deployment(&elev).expect("store read").expect("record");
+        let reg = fx.st.exec.verb_registration_at(&elev).expect("registered");
+        assert_eq!(reg.policy.owner, rec.owner, "[{n}] registry and store agree on the owner (store: {})", rec.owner);
+        assert_eq!(reg.runs_as_owner, rec.runs_as_owner, "[{n}] ... on runs_as");
+        assert_eq!(reg.invoker_grant, rec.invoker_grant, "[{n}] ... on the invoker grant");
+        if rec.owner == "alice" {
+            let inv = fx.invoke("carol", &elev).await;
+            assert_eq!(inv.status, StatusCode::OK, "[{n}] {}", inv.text);
+            assert!(!inv.text.contains("bob"), "[{n}] an invoke must no longer run as bob: {}", inv.text);
+            let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
+            assert_eq!(put.status, StatusCode::FORBIDDEN, "[{n}] the old owner is refused manage: {}", put.text);
+        }
+
+        // A retry completes the move.
+        let retry = fx.op_ok(&fx.acme, false).await;
+        assert!(routes(&retry).contains(&elev) || rec.owner == "alice", "[{n}] the retry moves what the fault stopped: {retry}");
+        assert_eq!(fx.verb_owner("alice", &elev).await, "alice", "[{n}] after the retry alice owns it");
+        let m = fx.meta("alice", &elev).await;
+        assert!(m["verb"].get("runsAs").is_none(), "[{n}] and it is no longer elevated: {m}");
+        let put = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&elev)), Some(&fx.bob), Some("application/json"), r#"{"execute":["public"]}"#).await;
+        assert_eq!(put.status, StatusCode::FORBIDDEN, "[{n}] bob is refused after the retry: {}", put.text);
+        let inv = fx.invoke("carol", &elev).await;
+        assert!(!inv.text.contains("bob"), "[{n}] and an invoke does not run as bob: {}", inv.text);
+    }
+}
+
+// 34 (I1b)
+/// A store fault while reading the deployment records inside the per-verb move is a 500, never a
+/// 200 that silently skips the verb (leaving it bob's and elevated).
+#[tokio::test]
+async fn reown_deployment_read_fault_is_500_not_a_silent_skip() {
+    let Some(runner) = have_runner() else { return };
+    for b in backends() {
+        let n = b.name;
+        let ps = ProbeStore::new(b.store.clone());
+        let fx = Fx::on(ps.clone(), &runner, None);
+        fx.seed().await;
+        let elev = fx.elev();
+
+        // The handler's own listing succeeds (one read); every read after it fails.
+        ps.dep_reads_ok.store(1, Ordering::SeqCst);
+        let r = fx.op_reown(&fx.acme, false, false).await;
+        ps.dep_reads_ok.store(-1, Ordering::SeqCst);
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "[{n}] a store fault is a 500, never a 200 that skips the verb: {}", r.text);
+
+        // Nothing is left half-done: store and registry agree, and the retry finishes it.
+        let rec = ps.deployment(&elev).expect("store read").expect("record");
+        let reg = fx.st.exec.verb_registration_at(&elev).expect("registered");
+        assert_eq!(reg.policy.owner, rec.owner, "[{n}] registry and store agree on the owner");
+        let retry = fx.op_ok(&fx.acme, false).await;
+        assert!(routes(&retry).contains(&elev), "[{n}] the retry moves the verb the fault stopped on: {retry}");
+        assert_eq!(fx.verb_owner("alice", &elev).await, "alice", "[{n}]");
+    }
+}
+
+// 35 (I2)
+/// The operator audit line is written even when the response future is dropped mid-call (a
+/// client or proxy timeout): the move still completes on the blocking pool, so its record must
+/// too. (The line must be emitted where the dispatch is carried across `spawn_blocking`, as
+/// `invoke.rs` does, or from a drop guard on the handler side.)
+#[tokio::test]
+async fn reown_audit_line_is_written_when_the_response_is_dropped() {
+    let Some(runner) = have_runner() else { return };
+    let (layer, _guard) = capture();
+    let ps = ProbeStore::new(Arc::new(MemStore::new()));
+    let fx = Fx::on(ps.clone(), &runner, None);
+    fx.seed().await;
+    let x = format!("{}/x", fx.acme);
+
+    ps.gate_armed.store(true, Ordering::SeqCst);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, format!("Bearer {}", fx.op).parse().unwrap());
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    let body = Bytes::from(json!({"from": "bob", "to": "alice", "path": fx.acme, "subtree": true}).to_string());
+    let mut fut = Box::pin(crate::admin_reown::admin_reown(State(fx.st.clone()), headers, body));
+    let started = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::select! {
+            _ = &mut fut => panic!("the handler finished while its store write was gated"),
+            _ = async { while !ps.gate_started.load(Ordering::SeqCst) { tokio::time::sleep(std::time::Duration::from_millis(5)).await } } => {}
+        }
+    })
+    .await;
+    assert!(started.is_ok(), "the blocking work never reached the gated write");
+    drop(fut); // the client went away mid-call
+    ps.gate_open.store(true, Ordering::SeqCst);
+
+    // The move still completes.
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < std::time::Duration::from_secs(20) {
+        if fx.obj_owner(&x).await == "alice" && fx.obj_owner(&fx.acme).await == "alice" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(fx.obj_owner(&x).await, "alice", "precondition: the dropped call's move completed");
+    // ... and so must its audit record, exactly once.
+    let t0 = std::time::Instant::now();
+    while audit_lines(&layer).is_empty() && t0.elapsed() < std::time::Duration::from_secs(3) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let lines = audit_lines(&layer);
+    assert_eq!(lines.len(), 1, "exactly one `admin reown by` line for the dropped call, got {lines:?}");
+}
+
+// 36 (m1)
+/// A `set_policy` conflict on the policy PUT is a 409 `conflict`, never a 500 `store-error`: a
+/// reown that lands between the PUT's owner read and its write makes the executor answer
+/// `Conflict`. Driven through the handler's error arm with an executor that answers it.
+#[tokio::test]
+async fn policy_put_set_policy_conflict_is_409() {
+    let Some(runner) = have_runner() else { return };
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let exec = Arc::new(ConflictExec {
+        inner: WasmtimeExecutor::new(store.clone()).expect("executor"),
+        conflict: Default::default(),
+    });
+    let st = state_with(exec.clone(), store, None);
+    let fx = Fx::with_state(st, &runner, None);
+    fx.seed().await;
+    let url = format!("/v1/{}/policy", enc(&fx.v()));
+    let body = r#"{"execute":["public"]}"#;
+    let ok = raw(&fx.st, "PUT", &url, Some(&fx.bob), Some("application/json"), body).await;
+    assert_eq!(ok.status, StatusCode::NO_CONTENT, "control: the PUT works while no conflict is injected: {}", ok.text);
+
+    exec.conflict.store(true, Ordering::SeqCst);
+    let r = raw(&fx.st, "PUT", &url, Some(&fx.bob), Some("application/json"), body).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "a set_policy Conflict is a 409, not a 500: {}", r.text);
+    assert_eq!(code_of(&r), "conflict", "{}", r.text);
+}
+
+// 37 (m3)
+/// The audit line of a call that stopped part-way carries a marker a success line does not.
+#[tokio::test]
+async fn reown_audit_line_marks_a_partway_stop() {
+    let Some(runner) = have_runner() else { return };
+    let (layer, _guard) = capture();
+    let fs = FailStore::new(Arc::new(MemStore::new()));
+    let fx = Fx::on(fs.clone(), &runner, None);
+    fx.seed().await;
+    fs.arm(2); // fail the second object write, as test 29 does
+    let r = fx.op_reown(&fx.acme, true, false).await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text);
+    fs.arm(0);
+    let lines = audit_lines(&layer);
+    assert_eq!(lines.len(), 1, "one audit line for the failed call: {lines:?}");
+    assert!(lines[0].to_lowercase().contains("part-way"), "the failed call's line says it stopped part-way: {}", lines[0]);
+
+    let retry = fx.op_ok(&fx.acme, true).await;
+    assert_eq!(retry["objects"], json!(1), "{retry}");
+    let lines = audit_lines(&layer);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(!lines[1].to_lowercase().contains("part-way"), "a completed call's line carries no such marker: {}", lines[1]);
+}
+
+// 38 (m4)
+/// `from`/`to` are matched exactly against the stored owner, so a value with leading or trailing
+/// whitespace can only orphan what it moves (or move nothing): it is refused, and nothing moves.
+#[tokio::test]
+async fn reown_subject_with_surrounding_whitespace_is_400_and_moves_nothing() {
+    each_backend!(fx, {
+        fx.seed().await;
+        let base = json!({"from": "bob", "to": "alice", "path": fx.acme, "subtree": true});
+        let mut ok = base.clone();
+        ok["dryRun"] = json!(true);
+        let r = fx.reown(Some(&fx.op), &ok).await;
+        assert_eq!(r.status, StatusCode::OK, "control: {}", r.text);
+        for (k, v) in [("from", " bob"), ("from", "bob "), ("from", "\u{a0}bob"), ("to", " alice"), ("to", "alice "), ("to", "al ice\u{a0}")] {
+            let mut b = base.clone();
+            b[k] = json!(v);
+            let r = fx.reown(Some(&fx.op), &b).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{k}={v:?}: {}", r.text);
+            assert_eq!(code_of(&r), "invalid-input", "{k}={v:?}: {}", r.text);
+        }
+        assert_eq!(fx.obj_owner(&fx.acme).await, "bob");
+        assert_eq!(fx.obj_owner(&format!("{}/x", fx.acme)).await, "bob");
+        assert_eq!(fx.verb_owner("bob", &fx.v()).await, "bob");
+    });
+}
+
+// 39 (m5)
+/// With the route off an oversized body is a 404 (the gate comes before the body), and with it on
+/// a body over the route's own small cap (~64 KiB) is a 413 while a small valid body is served.
+#[tokio::test]
+async fn reown_body_limit_is_after_the_off_gate_and_small_when_on() {
+    for b in backends() {
+        let n = b.name;
+        let tag = new_tag();
+        let path = format!("ws{tag}/nothing");
+        let huge = format!(r#"{{"from":"bob","to":"alice","path":"{path}","pad":"{}"}}"#, "x".repeat(13 * 1024 * 1024));
+        let off = gate_state(b.store.clone(), false);
+        let r = raw(&off, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &huge).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] off: an oversized body is still a 404, not a 413");
+        let r = raw(&off, "POST", "/admin/reown", None, Some("application/json"), &huge).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "[{n}] off: anonymous too");
+
+        let on = gate_state(b.store.clone(), true);
+        let small = raw(&on, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &valid_body(&path).to_string()).await;
+        assert_eq!(small.status, StatusCode::OK, "[{n}] control: a small valid body is served: {}", small.text);
+        let big = format!(r#"{{"from":"bob","to":"alice","path":"{path}","pad":"{}"}}"#, "x".repeat(100 * 1024));
+        let r = raw(&on, "POST", "/admin/reown", Some(&token("op")), Some("application/json"), &big).await;
+        assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "[{n}] on: a ~100 KiB body is refused 413");
+    }
+}
+
+// 40 (m7)
+/// A reown notifies the registry-change coordinator for every verb it moves (peers reload the
+/// route from the shared store), and a dry run or a refused call notifies nothing.
+#[tokio::test]
+async fn reown_notifies_the_registry_change_coordinator() {
+    let Some(runner) = have_runner() else { return };
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    let coord = RecCoord::new(store.clone());
+    let exec = WasmtimeExecutor::with_backends(store.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env())).expect("executor");
+    let st = state_with(Arc::new(exec), store, Some(coord.clone()));
+    let fx = Fx::with_state(st, &runner, None);
+    fx.seed().await;
+
+    coord.clear();
+    let dry = fx.op_reown(&fx.acme, true, true).await;
+    assert_eq!(dry.status, StatusCode::OK, "{}", dry.text);
+    assert!(coord.notes().is_empty(), "a dry run notifies nothing: {:?}", coord.notes());
+
+    let resp = fx.op_ok(&fx.acme, true).await;
+    let moved = routes(&resp);
+    assert!(moved.len() >= 3, "precondition: bob's verbs moved: {resp}");
+    let notes = coord.notes();
+    for route in &moved {
+        assert!(notes.contains(route), "a registry-change notification for {route}: {notes:?}");
+    }
+    assert!(!notes.contains(&format!("{}:cv", fx.acme)), "carol's verb was not moved, so not notified: {notes:?}");
 }
