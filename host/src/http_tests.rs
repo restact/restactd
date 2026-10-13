@@ -19539,3 +19539,137 @@ async fn reserved_delegation_paths_do_not_block_neighbours() {
         assert_eq!(s, StatusCode::OK, "{p}: {body}");
     }
 }
+
+// ======================================================================
+// Hardening batch (restact#262): the object size caps (key count, bytes) apply to
+// a verb's bound `obj.set` at EVERY consistency level, with the same refusal as the
+// data-plane PUT. One under the cap passes; one over is refused.
+// ======================================================================
+
+const HB_CAP_KEYS: usize = 1024; // wasm_exec::types::MAX_OBJECT_KEYS
+const HB_CAP_BYTES: usize = 1024 * 1024; // wasm_exec::types::MAX_OBJECT_BYTES
+
+/// Seed `capobj` (owner alice) with exactly `keys` stored members counting `$owner`
+/// (and no provenance record, which the cap excludes), whose serialized size is
+/// `bytes` (`sum(key.len + value.len)`).
+fn hb_seed_capped(store: &Arc<MemStore>, keys: usize, bytes: usize) {
+    use crate::store::Store as _;
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("$owner".to_string(), "alice".to_string());
+    let mut used = "$owner".len() + "alice".len();
+    for i in 0..keys.saturating_sub(1) {
+        let k = format!("k{i:04}");
+        used += k.len();
+        attrs.insert(k, String::new());
+    }
+    // Pad one member so the total is exactly `bytes`.
+    assert!(used <= bytes, "fixture: {used} > {bytes}");
+    attrs.insert("k0000".to_string(), "p".repeat(bytes - used));
+    store.put_attrs("capobj", &attrs).expect("seed capobj");
+}
+
+async fn hb_cap_run(atomic: bool, keys: usize, bytes: usize, cmd: &str) -> (StatusCode, String, Arc<MemStore>, Arc<AppState>) {
+    let obj = read_artifact(OBJ).expect("obj_probe.wasm");
+    let (st, store) = hb_state_with_store(atomic);
+    let alice = tok("alice");
+    hb_seed_capped(&store, keys, bytes);
+    deploy_demo_as(&st, "verb=capobj:probe&kind=action&exec=public", &alice, &obj).await;
+    deploy_demo_as(&st, "verb=captool:probe&kind=action&exec=public", &alice, &obj).await;
+    // `setat capobj …` is driven from a verb bound elsewhere (a FOREIGN write); the
+    // plain commands run against the verb bound to `capobj` itself.
+    let route = if cmd.starts_with("setat") { "/v1/captool:probe" } else { "/v1/capobj:probe" };
+    let (s, b) = post_as(&st, route, &alice, cmd.as_bytes()).await;
+    (s, b, store, st)
+}
+
+async fn hb_key_cap(atomic: bool, foreign: bool) {
+    let (set_new, set_old) = if foreign {
+        ("setat capobj newkey v", "setat capobj k0001 v")
+    } else {
+        ("set newkey v", "set k0001 v")
+    };
+    if read_artifact(OBJ).is_none() {
+        eprintln!("  (skip) obj_probe.wasm unavailable");
+        return;
+    }
+    // One UNDER the cap: 1022 stored members + `$owner`... then adding one => exactly at the cap: passes.
+    let (s, b, _, _) = hb_cap_run(atomic, HB_CAP_KEYS - 1, 16384, set_new).await;
+    assert_eq!(s, StatusCode::OK, "adding the {HB_CAP_KEYS}th key is within the cap: {b}");
+    // Overwriting an existing key at the cap adds no key: passes.
+    let (s, b, _, _) = hb_cap_run(atomic, HB_CAP_KEYS, 16384, set_old).await;
+    assert_eq!(s, StatusCode::OK, "overwrite at the cap: {b}");
+    // One OVER the cap: refused with the data plane's status, nothing stored.
+    let (s, b, store, st) = hb_cap_run(atomic, HB_CAP_KEYS, 16384, set_new).await;
+    let put = put_json_as(&st, "/v1/capobj", &tok("alice"), br#"{"newkey":"v"}"#).await;
+    assert_eq!(put, StatusCode::PAYLOAD_TOO_LARGE, "sanity: the data-plane PUT refuses with 413");
+    assert!(
+        s != StatusCode::OK && b.contains("object-too-large"),
+        "the verb's write must be refused with the cap error (the PUT's 413 surfaces from a verb as \
+         422 object-too-large, as a foreign set-at already does), got {s}: {b}"
+    );
+    use crate::store::Store as _;
+    assert!(
+        !store.get_attrs("capobj").unwrap().contains_key("newkey"),
+        "the refused set stored nothing"
+    );
+}
+
+async fn hb_byte_cap(atomic: bool, foreign: bool) {
+    let cmd = if foreign { "setat capobj k vvv" } else { "set k vvv" };
+    if read_artifact(OBJ).is_none() {
+        eprintln!("  (skip) obj_probe.wasm unavailable");
+        return;
+    }
+    // `set k vvv`: adds "k".len()+"vvv".len() == 4 bytes. At cap-4 it lands exactly on the cap.
+    let (s, b, _, _) = hb_cap_run(atomic, 8, HB_CAP_BYTES - 4, cmd).await;
+    assert_eq!(s, StatusCode::OK, "landing exactly on the byte cap passes: {b}");
+    let (s, b, store, st) = hb_cap_run(atomic, 8, HB_CAP_BYTES - 3, cmd).await;
+    let big = format!(r#"{{"k":"vvv"}}"#);
+    let put = put_json_as(&st, "/v1/capobj", &tok("alice"), big.as_bytes()).await;
+    assert_eq!(put, StatusCode::PAYLOAD_TOO_LARGE, "sanity: the data-plane PUT refuses with 413");
+    assert!(
+        s != StatusCode::OK && b.contains("object-too-large"),
+        "one byte over the cap must be refused with the cap error (422 object-too-large from a verb), got {s}: {b}"
+    );
+    use crate::store::Store as _;
+    assert!(
+        !store.get_attrs("capobj").unwrap().contains_key("k"),
+        "the refused set stored nothing"
+    );
+}
+
+/// RED today: the conditional bound `set` never runs the caps.
+#[tokio::test]
+async fn object_key_cap_applies_to_bound_set_conditional() {
+    hb_key_cap(false, false).await;
+}
+
+#[tokio::test]
+async fn object_byte_cap_applies_to_bound_set_conditional() {
+    hb_byte_cap(false, false).await;
+}
+
+/// Control: the atomic-invocation path already enforces the caps (passes today).
+#[tokio::test]
+async fn object_key_cap_applies_to_bound_set_atomic_invocation() {
+    hb_key_cap(true, false).await;
+}
+
+#[tokio::test]
+async fn object_byte_cap_applies_to_bound_set_atomic_invocation() {
+    hb_byte_cap(true, false).await;
+}
+
+/// Controls: a FOREIGN `set-at` already enforces both caps at both levels (these pass
+/// today and must keep passing once the bound `set` is fixed).
+#[tokio::test]
+async fn object_caps_apply_to_set_at_conditional() {
+    hb_key_cap(false, true).await;
+    hb_byte_cap(false, true).await;
+}
+
+#[tokio::test]
+async fn object_caps_apply_to_set_at_atomic_invocation() {
+    hb_key_cap(true, true).await;
+    hb_byte_cap(true, true).await;
+}
