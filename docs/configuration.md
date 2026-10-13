@@ -585,14 +585,16 @@ ancestor** — the literal prefix up to the first wildcard — so `ws/{id}:pageV
 wildcard (`{id}:v`) owns no object at all and is refused (`409`) in the coupled modes; a truly
 unbound service-root verb (`:bulkPing`) binds to root and is exempt.
 
-**Reserved accessors at the service root are operator-only (restact#279).** A reserved
-representation accessor (`get`, `list`, `create`, `update`, `set`, `delete`) bound at the unbound
-service root (`:get`) answers every bare data-plane request that has no more specific accessor, and
+**Reserved accessors and lifecycle hooks at root scope are operator-only (restact#279).** Root scope
+is the unbound service root (`:get`) or a leading-wildcard route (`{id}:get`). A reserved
+representation accessor (`get`, `list`, `create`, `update`, `set`, `delete`) bound there answers every bare data-plane request that has no more specific accessor, and
 runs with the *caller's* authority — so any principal able to plant one could read, or rewrite as
 another user, every object on the host. Whenever auth is configured, in **every** binding mode
-(`implicit` included), `POST /v1/modules`, `PUT :verb/code` and `POST :verb/rollback` on such a root
+(`implicit` included), `POST /v1/modules`, `PUT :verb/code` and `POST :verb/rollback` on such a root-scope
 route answer `403` unless the caller matches `RESTACT_ADMIN_RESET` (the operator; a path-scoped
-sub-token never qualifies). With no operator configured nobody may bind one. A reserved accessor
+sub-token never qualifies). The same rule covers the lifecycle hooks (`onCreate`, `onChange`,
+`onDelete`) at root scope: a root hook sees every creation's path and creator. With no operator
+configured nobody may bind one. A reserved accessor or hook
 bound to an object the caller owns, and any other service-root verb name, are unaffected, as is an
 anonymous-open host (no auth). An accessor planted before this check stays in force until removed:
 `DELETE /v1/:get/code` (and likewise for the other names). `RESTACT_ACCESSOR_DISPATCH=off` disables

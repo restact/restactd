@@ -160,9 +160,11 @@ pub(crate) enum GateDecision {
 }
 
 /// restact#279: a reserved representation accessor (`get`/`list`/`create`/
-/// `update`/`set`/`delete`) bound at the UNBOUND SERVICE ROOT answers every bare
-/// data-plane request that has no more specific accessor, running with the
-/// CALLER's authority. The root is exempt from the object-binding ownership gate
+/// `update`/`set`/`delete`) or lifecycle hook (`onCreate`/`onChange`/`onDelete`)
+/// bound at ROOT SCOPE (the unbound service root, or a leading-wildcard route
+/// such as `{id}:get`) answers every bare data-plane request that has no more
+/// specific accessor (running with the CALLER's authority), or observes every
+/// creation's path and creator. The root is exempt from the object-binding ownership gate
 /// (there is no object to own), so without this check any authenticated principal
 /// could plant one and capture every read and write on the host. Whenever auth is
 /// configured, in every binding mode, only the operator (the `RESTACT_ADMIN_RESET`
@@ -170,11 +172,18 @@ pub(crate) enum GateDecision {
 /// operator configured nobody may. An anonymous-open host (no auth) is unchanged:
 /// every caller is the same anonymous principal, so there is no one to protect.
 /// The detail names the reason without revealing the operator matcher.
-pub(crate) fn root_accessor_gate(state: &AppState, principal: &Principal, route: &str) -> Option<GateDecision> {
-    root_accessor_decision(state.auth_configured(), state.reset_policy.as_deref(), principal, route)
+pub(crate) fn root_scope_gate(state: &AppState, principal: &Principal, route: &str) -> Option<GateDecision> {
+    root_scope_decision(state.auth_configured(), state.reset_policy.as_deref(), principal, route)
 }
 
-fn root_accessor_decision(
+/// Root scope: an empty object path (the service root) or a leading `{..}`
+/// wildcard first segment (`{id}:get`, `{id}/x:onCreate`), which matches every
+/// top-level object.
+fn is_root_scope(object_path: &str) -> bool {
+    object_path.is_empty() || object_path.starts_with('{')
+}
+
+fn root_scope_decision(
     auth_configured: bool,
     operator: Option<&[Subject]>,
     principal: &Principal,
@@ -182,8 +191,9 @@ fn root_accessor_decision(
 ) -> Option<GateDecision> {
     let (object_path, verb) = crate::wasm_exec::split_route(route);
     if !auth_configured
-        || !object_path.is_empty()
-        || crate::wasm_exec::accessor_required_kind(verb).is_none()
+        || !is_root_scope(object_path)
+        || !(crate::wasm_exec::accessor_required_kind(verb).is_some()
+            || crate::wasm_exec::is_lifecycle_hook(verb))
     {
         return None;
     }
@@ -196,9 +206,10 @@ fn root_accessor_decision(
         status: StatusCode::FORBIDDEN,
         code: "forbidden",
         detail: format!(
-            "'{verb}' is a reserved accessor and would answer every request on this host that \
-             has no more specific accessor; only the host operator may bind it at the service \
-             root (bind it to an object you own instead)"
+            "'{verb}' is a reserved accessor or lifecycle hook bound at root scope (the service \
+             root or a leading wildcard): it would answer every request on this host that has \
+             no more specific accessor, or observe every creation's path and creator; only the \
+             host operator may bind it there (bind it to an object you own instead)"
         ),
     })
 }
@@ -885,7 +896,7 @@ async fn upload_module_inner(
             }
         }
         if let Some(GateDecision::Reject { status, code, detail }) =
-            root_accessor_decision(root_gate_auth, root_gate_operator.as_deref(), &who, &verb)
+            root_scope_decision(root_gate_auth, root_gate_operator.as_deref(), &who, &verb)
         {
             return Err(GateOrDeploy::Gate { status, code, detail });
         }
@@ -1169,7 +1180,7 @@ fn property_op_locked(
     // and policy/props writes are not code introduction and stay as they were.
     if matches!((prop, method), ("code", &Method::PUT) | ("rollback", &Method::POST)) {
         if let Some(GateDecision::Reject { status, code, detail }) =
-            root_accessor_gate(state, principal, route)
+            root_scope_gate(state, principal, route)
         {
             return problem(status, code, detail, route);
         }

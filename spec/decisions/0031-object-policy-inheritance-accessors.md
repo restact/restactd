@@ -212,5 +212,12 @@ caller. The host now refuses (`403`, problem+json) creating or replacing a reser
 operator matcher. It applies in every binding mode; with no operator configured nobody may.
 This is host policy within the latitude the draft leaves a server (§Active Properties lets a server
 dispatch by default; it does not oblige it to accept the verb from any principal), so it is not a
-standard change and has no conformance check. Not covered: leading-wildcard accessors under
-`implicit` binding (`{id}:get`) and non-root ancestors an attacker does not own.
+standard change and has no conformance check.
+
+Scope extension: "root scope" is the service root OR a route whose first segment is a wildcard
+(`{id}:get`, `{id}/x:get`), which matches every top-level object, and the refused names are the
+reserved accessors AND the lifecycle hooks (`onCreate`, `onChange`, `onDelete`): a root-scope hook
+sees every creation's path and creator. Same operator rule, every binding mode, auth-on only, on
+deploy, `PUT :verb/code` and rollback. Owned-object hooks (`obj:onCreate`) are unaffected. Not
+covered: non-root ancestors an attacker does not own under `implicit` binding (the implicit-binding
+model itself).
