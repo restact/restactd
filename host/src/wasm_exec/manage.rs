@@ -132,6 +132,13 @@ impl WasmtimeExecutor {
     ) -> Option<std::result::Result<(), DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
+        // ADR-0111 D1: ownership is fixed; a policy replacement never changes
+        // the verb's owner.
+        if policy.owner != dv.policy.owner {
+            return Some(Err(DeployError::Conflict(
+                "a verb's owner cannot be changed (ownership is fixed)".into(),
+            )));
+        }
         // A source-backed verb's `sha256` is the SHARED runner — re-`deploy`ing
         // that blob as code would orphan the source and break invocation (the
         // runner expects a framed payload). Re-persist via deploy_source instead,
@@ -564,5 +571,55 @@ mod remove_tests {
             "removing a never-deployed route must report not-found without ever touching the \
              (already corrupt) store"
         );
+    }
+}
+
+/// ADR-0111 D1, defense in depth below the HTTP parse: the executor's own
+/// `set_policy` refuses to reassign a verb's owner, so no future caller can.
+#[cfg(test)]
+mod ownership_fixed_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn tiny_component() -> Vec<u8> {
+        wat::parse_str("(component)").expect("empty component is valid WAT")
+    }
+
+    fn opts() -> DeployOptions {
+        DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: false,
+            produces: None,
+            description: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            deployed_by: None,
+        }
+    }
+
+    /// `set_policy` naming a different owner returns `Conflict` and leaves the
+    /// stored owner untouched. Red on `main` (it reassigns).
+    #[test]
+    fn set_policy_refuses_an_owner_change() {
+        let store: Arc<dyn VerbStore> = Arc::new(crate::store::MemStore::new());
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        exec.deploy("thing:own", &tiny_component(), opts()).expect("deploy");
+
+        let result = exec.set_policy("thing:own", Policy::default_for("bob"), None);
+        assert!(
+            matches!(result, Some(Err(DeployError::Conflict(_)))),
+            "set_policy with a different owner must be Some(Err(Conflict)), got {result:?}"
+        );
+        let rec = store.deployment("thing:own").expect("store read").expect("record");
+        assert_eq!(rec.owner, "anonymous", "the stored owner must be unchanged");
+        let live = exec.resolve_kind("thing:own");
+        assert!(live.is_some(), "the verb is still served");
     }
 }

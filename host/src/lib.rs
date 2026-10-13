@@ -123,6 +123,8 @@ mod grants_exchange_tests;
 mod paused_hook_tests;
 #[cfg(test)]
 mod http_tests;
+#[cfg(test)]
+mod ownership_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not

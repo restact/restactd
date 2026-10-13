@@ -754,7 +754,7 @@ async fn upload_module_inner(
                 });
             }
             // D2: an authorized non-owner replacement is a CODE grant, never an
-            // ownership transfer, a policy reset, or a loan of the owner's
+            // ownership change, a policy reset, or a loan of the owner's
             // execution authority. The owner branch keeps today's semantics
             // unchanged (including anonymous callers replacing an
             // anonymous-owned verb on a no-auth host).
@@ -1374,7 +1374,8 @@ fn property_op_locked(
             // the host with its own registry (the `policy` property row already
             // reads `read, manage`) and closes the owner-reassignment /
             // owner-lockout hole a `write`-grantee would otherwise have via the
-            // body's `owner` field (`parse_policy_body` below).
+            // body's `owner` field (`parse_policy_body` below, which since ADR-0111 D1
+            // refuses any owner change outright).
             if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
                 return r;
             }
@@ -1388,7 +1389,18 @@ fn property_op_locked(
             }
             let np = match parse_policy_body(&body, &policy) {
                 Ok(p) => p,
-                Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
+                Err(PolicyBodyError::Invalid(m)) => {
+                    return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
+                }
+                // ADR-0111 D1: ownership is fixed; nothing in the body applies.
+                Err(PolicyBodyError::OwnerChange) => {
+                    return problem(
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        format!("the owner of '{route}' cannot be changed (ownership is fixed)"),
+                        route,
+                    )
+                }
             };
             match state.exec.set_policy(route, np.clone(), deployed_by.clone()) {
                 Some(Ok(())) => {
@@ -1794,15 +1806,33 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
         .collect()
 }
 
+/// Why a verb-policy body was refused (ADR-0111 D1).
+enum PolicyBodyError {
+    /// `400` `invalid-input`.
+    Invalid(String),
+    /// `403` `forbidden`: the `owner` member names a different owner.
+    OwnerChange,
+}
+
 /// Parse a verb-policy body; missing action keys keep the current values.
-fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, String> {
-    let v: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid policy JSON: {e}"))?;
+/// `owner` (ADR-0111 D1): absent keeps it, an exactly-equal string is a no-op,
+/// a different string is `OwnerChange`, any other JSON type is invalid.
+fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBodyError> {
+    let v: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| PolicyBodyError::Invalid(format!("invalid policy JSON: {e}")))?;
+    match v.get("owner") {
+        None => {}
+        Some(serde_json::Value::String(o)) if *o == current.owner => {}
+        Some(serde_json::Value::String(_)) => return Err(PolicyBodyError::OwnerChange),
+        Some(_) => {
+            return Err(PolicyBodyError::Invalid("'owner' must be a string".into()));
+        }
+    }
     Ok(Policy {
-        owner: v.get("owner").and_then(|x| x.as_str()).unwrap_or(&current.owner).to_string(),
-        read: parse_action(&v, "read", &current.read)?,
-        execute: parse_action(&v, "execute", &current.execute)?,
-        write: parse_action(&v, "write", &current.write)?,
+        owner: current.owner.clone(),
+        read: parse_action(&v, "read", &current.read).map_err(PolicyBodyError::Invalid)?,
+        execute: parse_action(&v, "execute", &current.execute).map_err(PolicyBodyError::Invalid)?,
+        write: parse_action(&v, "write", &current.write).map_err(PolicyBodyError::Invalid)?,
     })
 }
 
