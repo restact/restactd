@@ -133,6 +133,8 @@ mod delegation_stamp_tests;
 #[cfg(test)]
 mod delegation_advert_tests;
 #[cfg(test)]
+mod delegation_client_subject_tests;
+#[cfg(test)]
 mod http_tests;
 #[cfg(test)]
 mod ownership_tests;
@@ -2737,7 +2739,7 @@ async fn authenticate_request_inner(
                 "",
             ));
         }
-        return Ok((p, Some("trusted-header"), None));
+        return reserve_client_subject(p, D8_DETAIL_TRUSTED_HEADER).map(|p| (p, Some("trusted-header"), None));
     }
     if let Some(verifier) = &state.oidc {
         if let Some(token) = verifier.extract_bearer(headers) {
@@ -2746,7 +2748,7 @@ async fn authenticate_request_inner(
             // The verify is sync + may block on a JWKS fetch — run it off the
             // async reactor.
             match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
-                Ok(Ok(p)) => return Ok((p, Some("oidc"), None)),
+                Ok(Ok(p)) => return reserve_client_subject(p, D8_DETAIL_OIDC).map(|p| (p, Some("oidc"), None)),
                 Ok(Err(e)) => {
                     // MOD-A1: fail CLOSED. A token that WAS an OIDC token but failed
                     // verification (bad signature, expired, wrong audience, unknown
@@ -2794,7 +2796,7 @@ async fn authenticate_request_inner(
         }
     }
     match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
-        Ok(p) => Ok((p, mechanism, None)),
+        Ok(p) => reserve_client_subject(p, D8_DETAIL_HS256).map(|p| (p, mechanism, None)),
         Err(AuthError::InvalidToken(m)) => Err(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -2802,6 +2804,48 @@ async fn authenticate_request_inner(
             "",
         )),
     }
+}
+
+/// ADR-0109 D8: "On a server advertising this token, no ordinary credential whose
+/// subject begins with `client:` authenticates (`401`)", so that no principal can
+/// pose as a client actor in `actor()` and provenance. Applied to the principal of
+/// every ORDINARY authentication path (trusted header, OIDC, HS256 bearer including
+/// the path-scoped sub-token), and never to the delegated principal, whose subject is
+/// the grant's and whose client actor is carried beside it. "Advertising" is
+/// [`client_subjects_reserved`]: the router's recognition is the same predicate
+/// (`grants::delegation_live`) that advertises `delegated-client-actors`. The refusal
+/// is the ordinary unauthenticated problem and does not say why, so the reserved
+/// prefix is not an oracle.
+#[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
+fn reserve_client_subject(p: Principal, detail: &str) -> Result<Principal, Response> {
+    if client_subjects_reserved() && p.subject.as_deref().is_some_and(|s| s.starts_with("client:")) {
+        // One operator-visible line (like the OIDC rejection above); it names neither the
+        // subject nor any token byte, so the log is no oracle either.
+        tracing::warn!(
+            target: telemetry::facade::TARGET_AUTH,
+            "auth: refused a credential whose subject uses the reserved `client:` prefix (ADR-0109 D8)"
+        );
+        return Err(problem(StatusCode::UNAUTHORIZED, "unauthorized", detail.into(), ""));
+    }
+    Ok(p)
+}
+
+// The `detail` of each D8 refusal is byte-identical to the invalid-credential `401` the
+// SAME path already answers, so the refusal is no oracle for the reservation: the HS256
+// forged-signature `401` (`auth::verify_hs256`) and the OIDC verification `401`. The
+// trusted-header path has no invalid-credential `401` (the proxy's value is taken at
+// face value and no bearer was sent), so it gets the plain refusal that names none.
+const D8_DETAIL_HS256: &str = "invalid bearer token: signature mismatch";
+const D8_DETAIL_OIDC: &str = "OIDC token verification failed";
+const D8_DETAIL_TRUSTED_HEADER: &str = "the credential is not accepted";
+
+/// Is the `client:` subject reservation (ADR-0109 D8) in force for the current call?
+/// It is when the serving router recognises delegation, and also, FAILING CLOSED, when
+/// no router scope is present (an authenticating call on a task spawned outside the
+/// router layer): [`delegation_recognised`] reads `false` there, which is the refusing
+/// default for delegated tokens but would be a fail-open here.
+fn client_subjects_reserved() -> bool {
+    DELEGATION_RECOGNISED.try_with(|v| *v).unwrap_or(true)
 }
 
 /// The bearer token of an `Authorization` header (MIN-5: the `Bearer` auth-scheme

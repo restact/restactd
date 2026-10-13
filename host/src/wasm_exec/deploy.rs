@@ -207,10 +207,10 @@ fn apply_stamp(
     let elevated = rec.runs_as_owner || is_lifecycle_hook(verb);
     rec.delegation.stamp = crate::store::next_stamp(
         prior.and_then(|p| p.delegation.stamp.as_ref()),
-        // The owner AT THE TIME OF THE WRITE (the pre-write record's), not the
-        // post-write one: "a non-delegated credential of the verb's owner makes
-        // any stamping write" (D6 c) -- the writer is the owner when writing,
-        // even if the write gives the verb away. A first deploy has no prior.
+        // The owner of the pre-write record: "a non-delegated credential of the
+        // verb's owner makes any stamping write" (D6 c). Ownership is fixed
+        // (ADR-0111), so a write cannot give the verb away and this is the owner at
+        // any time. A first deploy has no prior.
         prior.map_or(rec.owner.as_str(), |p| p.owner.as_str()),
         writer.unwrap_or("anonymous"),
         elevated,
@@ -433,6 +433,7 @@ impl WasmtimeExecutor {
             // Throwaway (single validate-only call, never shared) — ADR-0095's
             // per-tree call counter, minted fresh like `pool` just above.
             llm_calls: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            delegation_refusal: Arc::new(Mutex::new(None)),
             call_stack: Arc::new(Mutex::new(Vec::new())),
             allowed_calls: HashSet::new(),
             verb: "<validate>".to_string(),
