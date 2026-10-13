@@ -315,7 +315,7 @@ which. `PATCH` and `POST` member-level semantics on a bare object are OPTIONAL: 
 not support them on the data plane directly returns `405` (and a client uses a defined accessor verb,
 below, or `PUT`). These operations are gated by the object's authorization policy
 ({{representations}}, the `$policy` system field): `GET` by `read`, `PUT`/`PATCH`/`POST` by `write`
-(for undeclared members; a declared member additionally follows its own ACL, {{data-properties}}),
+(for every member; a declared member must also satisfy its own ACL, {{data-properties}}, which can only narrow this gate),
 and `DELETE` by `delete`. A server MAY instead mediate any of these methods through a defined
 accessor verb ({{active-properties}}), in which case the accessor's `execute` policy governs. Under a coupled object-binding mode ({{object-binding}}),
 `DELETE` on an object also removes the verbs bound to that object (the object owns its verbs); under
@@ -483,8 +483,11 @@ The modes are:
 
 * **`implicit`** — the object and the verb plane are independent. Deploying a verb neither requires
   nor creates the object it binds to, and an object's stored data is independent of the verbs defined
-  on it. This is the default and the only behavior required of a conformant server; it is the model
-  the rest of this document assumes unless stated otherwise.
+  on it. Supporting it is the only behavior required of a conformant server, and it is the model
+  the rest of this document assumes unless stated otherwise. A server that supports `strict` and has
+  any authentication configured ({{authz}}) MUST default to `strict` unless its operator explicitly
+  chooses another mode, and SHOULD warn its operator when that choice is `implicit`; a server with no
+  authentication configured SHOULD default to `implicit`.
 * **`auto-create`** — the object is the entity that owns its verbs. Deploying a verb on an object that
   does not yet exist MUST create that object (an empty, caller-owned record), so it thereafter appears
   in the object data plane and listing.
@@ -548,7 +551,7 @@ user-data members. The defined system fields are:
 | `$links` | a HATEOAS link object (at minimum a `self` link) |
 | `$verbs` | a map of the object's *effective* (post-resolution) verb names — those for which the caller has `execute` permission — to the URL of each verb's `meta` (the defining object's, when inherited) |
 | `$owner` | the subject recorded as the object's owner (first-writer-owns), backing the `owner` matcher in object and property authorization. Ownership is **fixed** ({{ownership}}): no write changes it. A `PUT` MAY carry `$owner` only to restate the current owner, which only that owner may do and which changes nothing; any other `$owner` member is refused `403` (`forbidden`). Only an operator's recovery act reassigns it ({{admin-reown}}) |
-| `$policy` | OPTIONAL object-level authorization policy (feature `object-policy`): `{ read, write, delete }`, each a list of authorization subjects ({{authz}}). It gates the object as a whole — `read` gates retrieval (a denied read behaves as not-found), `write` gates writes to undeclared members (a declared member follows its own `acl`), `delete` gates removal. An omitted policy defaults to `read: [public]`, `write: [owner]`, `delete: [owner]`. A server MAY allow the owner to set it (the reference host accepts it as a writable `$`-member on `PUT`); it is not returned in the representation |
+| `$policy` | OPTIONAL object-level authorization policy (feature `object-policy`): `{ read, write, delete }`, each a list of authorization subjects ({{authz}}). It gates the object as a whole — `read` gates retrieval (a denied read behaves as not-found), `write` gates writes to every member (a declared member's `acl` can only narrow it, never widen it, {{data-properties}}), `delete` gates removal. An omitted policy defaults to `read: [public]`, `write: [owner]`, `delete: [owner]`. A server MAY allow the owner to set it (the reference host accepts it as a writable `$`-member on `PUT`); it is not returned in the representation |
 
 A server that implements object-level policy advertises the `object-policy` feature. Because `$policy`
 is not part of the representation, a server MAY additionally offer a read-back through a metadata channel
@@ -894,7 +897,7 @@ bound to, through a gated `object` capability interface the verb imports:
   is not permitted to make returns `forbidden`; a write to an already-set write-once (`final`)
   property returns `property-final`.
 * `get-at(path, name) -> option<string>` reads a property of another object (an ancestor on the
-  inheritance chain, or any other path), gated by that object's per-property read ACL. As with
+  inheritance chain, or any other path), gated by that object's `read` policy and the property's read ACL — both must allow. As with
   `get`, a read-denied property is indistinguishable from an absent one.
 * `set-at(path, name, value) -> result<_, error>` writes a property of another object by path. The
   write is permitted only where the **runs-as-caller** principal could have written it directly (the
@@ -920,7 +923,7 @@ bound to, through a gated `object` capability interface the verb imports:
   and it is a pure read, so a `function` verb MAY call it.
 
 Access is evaluated against the **runs-as-caller** principal ({{authz}}): a verb can read or write a
-property only where the caller could, intersected with the property's ACL. The capability is gated
+property only where the caller could on the data plane — where the object's own policy allows it **and** the property's ACL allows it. The capability is gated
 exactly like composition — a server MUST link it only for components that import it, and a server
 that does not support the feature MUST refuse to deploy such a component (`501`). Property storage
 semantics (scope `instance`/`shared`, `final`, ACL) are those of {{data-properties}}; the value
@@ -1114,15 +1117,22 @@ the following modifiers:
 - **`acl`** — an optional `{ read, write }` pair, each a list of authorization subjects ({{authz}}:
   `public`, `owner`, `sub:`, `role:`, `group:`, `scope:`, `claim:`). A read or write is permitted only if the
   caller (the runs-as-caller principal, {{authz}}) matches a listed subject; an omitted list defaults
-  to `read: [public]`, `write: [owner]`. The property ACL is evaluated **in addition to** the verb's
-  own `execute` policy — it can only further restrict. A denied read behaves as if the property is
+  to `read: [public]`, `write: [owner]`. The property ACL is evaluated **in addition to** the object's own policy
+  (`$policy`, {{representations}}, or the policy it inherits from a governing anchor) and, for an
+  access made through a verb, the verb's own `execute` policy. It can only further restrict, never widen:
+  a read needs both the object's `read` and the property's `read`; a write needs both the object's
+  `write` and the property's `write` (a write that creates the object, or the first write to an
+  existing object with no recorded owner, passes the object-level gate exactly as it would for an
+  undeclared member); and a server MUST NOT let a property ACL admit a principal the object's policy
+  refuses. A `shared` property is state of its declaration, not of an object: its writes are gated by
+  its ACL and `final`; a read of it through an object path additionally needs that object's `read`. A denied read behaves as if the property is
   absent; a denied write MUST fail with `forbidden` (403) and MUST NOT mutate state. This version
   defines exactly the two property actions `read` and `write`; finer per-property actions (e.g. a
   separate `manage`, or distinct code-vs-value actions) are a reserved increment, and a server MUST
   reject an `acl` naming an unknown action with `400 invalid-input` rather than silently ignoring it.
 
 An **undeclared** property is equivalent to `{ scope: instance, final: false, acl: { read:
-[public], write: [owner-or-anyone-the-verb-admits] } }` — i.e. the pre-existing behavior — so adding
+[public], write: [public] } }` — i.e. governed by the object's own policy alone, the pre-existing behavior — so adding
 this feature is backward-compatible. A write refused under `final` or `acl` MUST abort the
 invocation, discarding any other state changes it made (an `atomic-invocation` server, {{consistency-txn}},
 already guarantees this). Concurrent writers of a `shared` property MUST NOT lose updates; a server
@@ -2306,6 +2316,18 @@ part of the trusted computing base and adopt defense in depth.
   code — which subsequent callers then execute with *their own* authority
   ({{exec-identity}}) — or reopen its policy. Servers MUST apply the replacement rule of
   {{deployment}} on every such interface, including bulk or out-of-band deployment tooling.
+* **Declaration is not a grant.** A data-property declaration can only narrow access to the objects
+  its route reaches. Were a property ACL able to admit a principal the object's policy refuses, any
+  principal able to declare a property on a verb whose route reaches another principal's object could
+  open it. Declarations can still narrow, hide (a read ACL), make a member write-once (`final`), or
+  supply values (`inherit`, `default`) across every object their route reaches, so who may declare is
+  itself an authority: under a coupled object-binding mode ({{object-binding}}) only the owner of the
+  route's deepest concrete ancestor may.
+* **Binding under authentication.** Under `implicit`, a verb's binding does not depend on owning the
+  object it is bound under, so on a server with more than one authenticated principal any caller can
+  bind a verb, a reserved accessor, a lifecycle hook or a property declaration on an ancestor of
+  another principal's objects and act on their requests to it. Coupled modes tie each binding to
+  ownership of the bound object, and a coupled mode protects only ancestors that exist.
 * **Pushed authority (ownership reassignment).** Code that runs under its owner's authority, a
   lifecycle hook or a runs-as-owner verb, must run only as a principal that chose it. A server that
   let a resource's owner be reassigned would let any principal able to deploy code make another

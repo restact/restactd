@@ -22,8 +22,9 @@ info:
     openapi: /openapi.json
     asyncStatusPath: /operations
     consistency: conditional
-    # How verb deployment couples to object existence (ADR-0030). implicit is the
-    # default: verbs and object data are independent planes.
+    # How verb deployment couples to object existence (ADR-0030). implicit: verbs
+    # and object data are independent planes (the default on a server with no
+    # authentication configured; an authenticated server defaults to strict, ADR-0113).
     objectBinding: implicit
     features:
       - data-plane

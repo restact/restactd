@@ -19680,7 +19680,7 @@ async fn hb_byte_cap(atomic: bool, foreign: bool) {
     let (s, b, _, _) = hb_cap_run(atomic, 8, HB_CAP_BYTES - 4, cmd).await;
     assert_eq!(s, StatusCode::OK, "landing exactly on the byte cap passes: {b}");
     let (s, b, store, st) = hb_cap_run(atomic, 8, HB_CAP_BYTES - 3, cmd).await;
-    let big = format!(r#"{{"k":"vvv"}}"#);
+    let big = r#"{"k":"vvv"}"#.to_string();
     let put = put_json_as(&st, "/v1/capobj", &tok("alice"), big.as_bytes()).await;
     assert_eq!(put, StatusCode::PAYLOAD_TOO_LARGE, "sanity: the data-plane PUT refuses with 413");
     assert!(

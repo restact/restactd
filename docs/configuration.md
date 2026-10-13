@@ -165,7 +165,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_MAX_SSE_STREAMS` | `256` | Cap on concurrent SSE subscriptions; past the cap a new subscribe is refused (`503`). `0` → unbounded. |
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max lifetime of one SSE stream before it ends and the client reconnects with `Last-Event-ID`. |
 | `RESTACT_LIFECYCLE_HOOKS` | *(on)* | Set `off`/`0`/`false` to make a deployed `onCreate`/`onChange`/`onDelete` hook inert (suppresses server-initiated invocation; [ADR-0035](../spec/decisions/0035-lifecycle-hooks-on-crud.md)/[ADR-0039](../spec/decisions/0039-lifecycle-hooks-and-events.md)). |
-| `RESTACT_OBJECT_BINDING` | `implicit` | Object↔verb coupling ([ADR-0030](../spec/decisions/0030-object-binding-modes.md)): `implicit` (independent planes), `auto-create` (deploying on a missing object creates it, caller-owned), or `strict` (`409`). **The coupled modes are also what authorizes *defining* a verb on a multi-tenant host** — see [Who may define a verb where](#who-may-define-a-verb-where); under `implicit` any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. |
+| `RESTACT_OBJECT_BINDING` | `strict` when authentication is configured (`RESTACT_JWT_SECRET`, the `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), otherwise `implicit` | Object↔verb coupling ([ADR-0030](../spec/decisions/0030-object-binding-modes.md)): `implicit` (independent planes), `auto-create` (deploying on a missing object creates it, caller-owned), or `strict` (`409`). **The coupled modes are also what authorizes *defining* a verb on a multi-tenant host** — see [Who may define a verb where](#who-may-define-a-verb-where); under `implicit` any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. An authenticated host that sets `implicit` explicitly boots with a `warning:` naming this ([ADR-0113](../spec/decisions/0113-authenticated-host-defaults-to-strict-binding.md), restact#282); an unrecognized value on an authenticated host falls back to `strict`. |
 | `RESTACT_DELEGATION` | *(on)* | ADR-0109 D12. Unset or `on` (trimmed, case-insensitive) leaves delegated tokens enabled; `off` disables them AND revokes every stored grant before the first request (booting `on` again revives none). Any other value (`0`, `false`, `no`, ...) **refuses boot** naming the variable. With the switch on and `RESTACT_JWT_SECRET` set, the host advertises `delegated-tokens` and `delegated-client-actors` (with `serviceConfig.delegation`), mounts the grants API, `POST /v1/tokens/exchange` and `POST /v1/tokens/grants/redeem`, and recognises delegated tokens; with the switch `off`, or with no signing secret, all of these are off together (the routes answer 404 and a delegated token is a 401). The exchange and redeem rate limits key on the TCP peer: a router served without connect info (in-crate construction only; the stock host always supplies it) rate-limits every caller as one source (ADR-0109 honest limit 22). On a multi-node deployment a node running `off` also treats every grant as not live, even one another node created after it booted: mixed settings fail closed (D12). A node with no signing secret is paused, not revoked: with the switch unset it advertises and mounts nothing, and it also treats every grant as not live, so stamped actions, hooks and registration firings stop running on it (`403 delegation-bound` for a stamped request); grants are left untouched and run again when the node boots with a secret. One computed value (switch not `off` AND a signing secret) feeds all of these, and a `RESTACT_ISOLATION=process` worker is told it explicitly (the parent sets `RESTACT_DELEGATION=on|off` on the spawn, since the worker never sees the secret). |
 | `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob size ceiling for **binary object values** ([ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md)): a non-JSON `PUT /v1/<obj>` stores the body as a content-addressed blob (a `$blob` reference in the object's attrs); a `GET` serves the bytes with the stored Content-Type + a content-hash ETag. An upload over the cap is `413`. The bytes live in the blob store, independent of the per-object attribute-map cap; advertised as the `binary-values` feature. |
 | `RESTACT_ACCESSOR_DISPATCH` | *(on)* | Set `off`/`0`/`false` so a bare-object CRUD request always serves stored data instead of dispatching to a defined accessor verb ([ADR-0031](../spec/decisions/0031-object-policy-inheritance-accessors.md)). |
@@ -576,7 +576,7 @@ deployment ends up with a hole ([ADR-0060](../spec/decisions/0060-verb-redeploy-
 
 | `RESTACT_OBJECT_BINDING` | Fresh route on an object you own | …on someone else's object | …on an object that doesn't exist |
 |---|---|---|---|
-| `implicit` (default) | allowed | **allowed** — planes are decoupled | allowed |
+| `implicit` (default only without authentication) | allowed | **allowed** — planes are decoupled | allowed |
 | `auto-create` | allowed | `403` | allowed; the object is minted **caller-owned** |
 | `strict` | allowed | `403` | `409 object-binding` |
 
@@ -605,7 +605,7 @@ empty segment or a leading or trailing `/` (`/:get`, `//:get`, `/{id}:get`, `%2F
 `400 invalid-input` for every caller, the operator included; those spellings used to alias root scope
 and dodge the gate under `implicit` binding. (2) **`PUT :verb/props` at root scope is operator-only**
 (`403` for everyone else on an auth-on host): a declared property's ACL is resolved registry-wide, so a
-declaration on a root-scope verb would reshape every object's reads and writes (restact#284).
+declaration on a root-scope verb would reshape every object's reads and writes: a property ACL only narrows an object's own policy ([ADR-0112](../spec/decisions/0112-property-acl-only-narrows.md), restact#284), but it can still hide a member, wedge it `final` or inject a default everywhere.
 (3) **The operator may remove any root-scope verb**: on an auth-on host `DELETE /v1/:get/code` (and
 likewise any other root-scope route) by a caller matching `RESTACT_ADMIN_RESET` succeeds even when the
 operator does not own the verb; everyone else is unchanged. This is the clean-up for a registration
@@ -617,8 +617,7 @@ re-keyed to its canonical route when the server boots. When several stored spell
 route, with or without a record already under the canonical spelling, the most recently deployed record (code or policy; a props write keeps the stamp) wins, ties going to the lexicographically smallest stored spelling,
 and the others are deleted with a warning. `DELETE` by the canonical route removes every stored spelling. As a stopgap while one is still in force,
 `RESTACT_ACCESSOR_DISPATCH=off` disables accessor dispatch entirely and `RESTACT_LIFECYCLE_HOOKS=off`
-disables lifecycle hooks (the first does not stop hooks). See restact#282 for what these checks do not
-cover.
+disables lifecycle hooks (the first does not stop hooks). The authenticated-host default of `strict` (ADR-0113, restact#282) closes the non-root case; it protects only ancestors that already exist, so create every collection root (`ws` for `ws/{id}:…`) before users reach the host.
 
 Three consequences to plan for before switching a live deployment to a coupled mode:
 
@@ -651,8 +650,8 @@ Before exposing a host beyond localhost:
       allowed** (a blocked fetch fails closed → all OIDC tokens `401`).
 - [ ] **Object data ACLs** declared on any object whose data isn't meant to be world-readable/writable
       (undeclared = public; ADR-0023). `RESTACT_QUOTA_CALLS` set to bound data-plane writes.
-- [ ] **`RESTACT_OBJECT_BINDING=strict`** (or `auto-create`) on any host where more than one
-      principal deploys verbs — otherwise the default `implicit` lets any authenticated caller
+- [ ] **`RESTACT_OBJECT_BINDING`** left at its authenticated-host default `strict` (or `auto-create`) on any host where more than one
+      principal deploys verbs — do not override it with `implicit`, which lets any authenticated caller
       define a verb at any not-yet-registered route, including under another principal's object
       paths ([Who may define a verb where](#who-may-define-a-verb-where)). With it set: every
       **collection root** a wildcard-rooted verb binds to (`ws` for `ws/{id}:…`) is created,

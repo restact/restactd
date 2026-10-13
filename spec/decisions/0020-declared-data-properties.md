@@ -83,6 +83,14 @@ capability + data plane, [ADR-0023]/[ADR-0024].)
 - **Deferred:** the full `/obj` object data plane and JSON:API rendering; transactional/serializable
   cross-tree consistency (we serialize per-key only); the reserved `rest-act:plugin/kv` and `…/world`
   capabilities; upgrading verb `Policy` itself to the canonical matchers.
+## Amendment (restact#284, ADR-0112): a declared property's ACL only narrows
+
+The sentences that make a declared property's ACL authoritative, or independent of the object's own
+policy or ownership, are withdrawn. A declared member must satisfy the object's own write (or read)
+grant AND its ACL; the ACL can only narrow. `owner` in a property ACL is the object's `$owner`, a
+`shared` read through an object path needs that object's `read`, and an inherited value needs the
+caller's read on the ancestor that holds it. See ADR-0112.
+
 
 [ADR-0005]: 0005-objects-verbs-inheritance.md
 [ADR-0007]: 0007-authorization-policy-with-moo-profile.md

@@ -5703,7 +5703,7 @@ mod tests {
         let r = exec.object_put("doc/1", &bob(), inc, None);
         assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{r:?}");
         let a = exec.ctx.store.get_attrs("doc/1").unwrap();
-        assert!(a.get("pub").is_none() && a.get("other").is_none(), "{a:?}");
+        assert!(!a.contains_key("pub") && !a.contains_key("other"), "{a:?}");
     }
 
     /// #284 (c): the object grant is checked BEFORE `final`. A principal without the
@@ -5916,7 +5916,7 @@ mod tests {
         let a = exec.object_get("doc/1", &alice()).expect("alice reads doc/1");
         assert_eq!(a.get("pub").map(String::as_str), Some("hidden"));
         let c = exec.object_get("doc/1", &carol()).unwrap_or_default();
-        assert!(c.get("pub").is_none(), "GET: carol must not see it: {c:?}");
+        assert!(!c.contains_key("pub"), "GET: carol must not see it: {c:?}");
     }
 
     /// F10 (ruling 130): an inherited value needs the caller's READ on the ancestor
@@ -5935,7 +5935,7 @@ mod tests {
         let seen = exec.object_get("a/b", &carol()).expect("a/b is public");
         assert_eq!(seen.get("note").map(String::as_str), Some("n"));
         assert!(
-            seen.get("x").is_none(),
+            !seen.contains_key("x"),
             "GET a/b must not surface a's owner-only value: {seen:?}"
         );
         assert_eq!(

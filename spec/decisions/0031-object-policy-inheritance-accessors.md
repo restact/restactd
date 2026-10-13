@@ -235,3 +235,13 @@ ACL resolves registry-wide and replaces the object-level `$policy.write`, so a r
 reshaped every object. Whether a declared ACL may ever widen past `$policy.write` is an open
 interpretation question tracked in restact#284. `RESTACT_ACCESSOR_DISPATCH=off` does not stop hooks;
 `RESTACT_LIFECYCLE_HOOKS=off` is the hook stopgap. Not covered: restact#282.
+
+
+## Amendment (restact#284, ADR-0112): a declared ACL only narrows; inherited values are read-gated
+
+"Declared properties keep their own authoritative write ACL" and "which a declared property's ACL
+overrides" are withdrawn: a declared member needs the object's own grant and its ACL. Value
+inheritance now needs the caller's read on the ancestor that holds the value (an unreadable ancestor
+reads as absent). The #279 amendment's root-`:props` gate stays, now because a root declaration can
+still narrow, hide a member, make it `final` or inject a default across every object; restact#284 is
+resolved by ADR-0112 and restact#282 by ADR-0113.

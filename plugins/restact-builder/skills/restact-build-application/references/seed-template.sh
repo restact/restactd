@@ -145,7 +145,7 @@ printf '==> deploying verbs (POST /v1/modules)\n'
 # Each line states its ADR-0108 choice: exec=public = every user of the app may call it.
 deploy_js  'app:view'            function view                     'exec=public'  # generic: every object under app
 deploy_js  'app/widget:view'     function view-widget             'exec=public'  # override for widgets
-deploy_js  'app/widget:bump'     action   bump 'calls=system:log&exec=public'    # an action that composes
+deploy_js  'app/widget:bump'     action   bump 'calls=system:log&exec=public&runs_as=owner'  # composes; owner-run so it may bump the owner's counter (ADR-0112)
 deploy_wasm 'app/{id}:render'    function "$VERBS/render.wasm"     'exec=public'  # a compiled function verb
 deploy_py  'system:report'       function report                                  # admin-only: stays owner-only (no exec)
 # runs_as=owner (setuid-style): the verb executes with its OWNER's authority (ADR-0044).
@@ -156,6 +156,9 @@ deploy_js  'system:allocate'     action   allocate 'runs_as=owner&exec=public'
 # 3. SET PROPERTY ACLS + OBJECT $policy (AFTER the carrier verbs exist)
 # ============================================================================================
 printf '==> declaring property ACLs\n'
+# A property ACL only NARROWS the object's own policy (ADR-0112): a non-owner's write needs the
+# object's `write` grant AND the ACL. `views` is bumped by `app/widget:bump` (runs_as=owner above
+# would be the way to let any caller trigger it); `secret`'s admins also need the object grant.
 set_props 'app/widget:view' '[
   {"name":"views","acl":{"read":["public"],"write":["public"]}},
   {"name":"secret","acl":{"read":["role:admin"],"write":["role:admin"]}}

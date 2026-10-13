@@ -102,5 +102,11 @@ Both scripting tiers expose the increment: the JavaScript runner gains `obj.setA
   take/return `string`; binary would need new `*-bytes` methods plus a binary encoding in the
   attribute store (`BTreeMap<String,String>`) and the data-plane representation. Lower value (most
   property data is text/JSON) and the most invasive of the three; tracked in `DEFERRED.md`.
+## Amendment (restact#284, ADR-0112): `set-at` also needs the object grant
+
+`set-at`'s per-property write ACL no longer replaces the target object's write policy: the
+runs-as-caller principal must hold the object's `write` grant (first-writer-owns and the creation gate
+unchanged) AND the property's ACL. `get-at`'s `shared` arm gains the object's read gate. See ADR-0112.
+
 
 [ADR-0023]: 0023-object-data-capability.md
