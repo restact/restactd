@@ -206,14 +206,14 @@ impl WasmtimeExecutor {
             egress: None,
         };
         let exec = Self { ctx, store };
-        exec.load_from_store(role);
+        exec.load_from_store(role)?;
         Ok(exec)
     }
 
     /// Rebuild the in-memory resolution index from the durable store. Each record goes
     /// through [`index_one`](Self::index_one) (blob → index → source-runtime register), the
     /// same per-record path the cross-node reload uses (review M-B).
-    fn load_from_store(&self, role: StoreRole) {
+    fn load_from_store(&self, role: StoreRole) -> Result<()> {
         let recs = match self.store.deployments() {
             Ok(r) => r,
             Err(e) => {
@@ -221,10 +221,10 @@ impl WasmtimeExecutor {
                     target: crate::telemetry::facade::TARGET_WASM,
                     "warning: could not read deployments from store: {e}"
                 );
-                return;
+                return Ok(());
             }
         };
-        let recs = self.canonicalise_records(recs, role);
+        let recs = self.canonicalise_records(recs, role)?;
         let loaded = recs.iter().filter(|rec| self.index_one(rec)).count();
         if loaded > 0 {
             // A `tracing` event on stderr (conditional on `RESTACT_LOG`), never
@@ -234,14 +234,15 @@ impl WasmtimeExecutor {
                 "restored {loaded} verb(s) from {}", self.store.label()
             );
         }
+        Ok(())
     }
 
     /// restact#279 (fix rounds 2-3, RULING 119): collapse stored records onto their
     /// CANONICAL route (the registry key; discovery spelling), IN MEMORY: every
     /// returned record carries its canonical route. When several records share one
-    /// canonical route the MOST RECENTLY WRITTEN wins (`created_at_unix`, which every
-    /// rewrite refreshes -- the field the store documents as "last rewrite"; ties go
-    /// to the lexicographically smallest raw route). That is what dispatch served
+    /// canonical route the MOST RECENTLY WRITTEN wins (newest `created_at_unix`, which a
+    /// code or policy deploy refreshes; a props write keeps the stamp; ties go to the
+    /// lexicographically smallest raw route). That is what dispatch served
     /// before the restart, and it never depends on store iteration order.
     ///
     /// The store is touched ONLY when `role` is [`StoreRole::Server`] (the server
@@ -250,7 +251,7 @@ impl WasmtimeExecutor {
     /// process-isolation worker and every `reload_all` pass `Worker`/memory-only:
     /// a worker holds a stale snapshot, and writing it back could drop a deploy the
     /// parent made meanwhile.
-    fn canonicalise_records(&self, recs: Vec<DeploymentRecord>, role: StoreRole) -> Vec<DeploymentRecord> {
+    fn canonicalise_records(&self, recs: Vec<DeploymentRecord>, role: StoreRole) -> Result<Vec<DeploymentRecord>> {
         let mut groups: std::collections::BTreeMap<String, Vec<DeploymentRecord>> =
             std::collections::BTreeMap::new();
         for rec in recs {
@@ -265,13 +266,17 @@ impl WasmtimeExecutor {
             if role == StoreRole::Server {
                 let winner_esc = crate::egress::escape_field(&old_route);
                 // Write the canonical winner FIRST, so a failed write loses nothing.
-                let mut keep_old = false;
                 if old_route != canon {
+                    // A failed re-key refuses to boot: serving on would leave the
+                    // props on the raw row (props PUT 404s, a policy PUT drops the
+                    // property ACL) and the next boot would lose them for good.
                     if let Err(e) = self.store.put_deployment(&winner) {
-                        keep_old = true;
-                        tracing::warn!(
+                        tracing::error!(
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "warning: could not re-key stored deployment '{winner_esc}' to its canonical route: {e}"
+                            "error: could not re-key stored deployment '{winner_esc}' to its canonical route; refusing to boot: {e}"
+                        );
+                        anyhow::bail!(
+                            "refusing to boot: could not re-key stored deployment '{winner_esc}' to its canonical route: {e}"
                         );
                     } else if let Err(e) = self.store.delete_deployment(&old_route) {
                         tracing::warn!(
@@ -287,7 +292,7 @@ impl WasmtimeExecutor {
                         "warning: dropping stored deployment '{alias_esc}': it aliases the canonical route of '{winner_esc}'"
                     );
                     // The canonical-spelled loser was overwritten by the put above.
-                    if keep_old || alias.route != canon {
+                    if alias.route != canon {
                         if let Err(e) = self.store.delete_deployment(&alias.route) {
                             tracing::warn!(
                                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
@@ -299,7 +304,7 @@ impl WasmtimeExecutor {
             }
             out.push(winner);
         }
-        out
+        Ok(out)
     }
 
     /// Reload ONE route's registry entry from the durable store (ADR-0050 cross-node
@@ -357,7 +362,10 @@ impl WasmtimeExecutor {
                 return;
             }
         };
-        let recs = self.canonicalise_records(recs, StoreRole::Worker);
+        let recs = match self.canonicalise_records(recs, StoreRole::Worker) {
+            Ok(r) => r,
+            Err(_) => return, // unreachable: the Worker role never writes
+        };
         let want: HashSet<String> = recs.iter().map(|r| r.route.clone()).collect();
         // Drop entries the store no longer carries (a peer removed them during a gap).
         for d in self.ctx.registry.descriptors() {

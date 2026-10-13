@@ -613,7 +613,7 @@ read the verbs listed in discovery (`GET …/meta` answers `403` to the operator
 own, so it cannot be used for this). Deployments are stored under their canonical route (an empty segment
 is dropped and every `{name}` is spelled `{id}`). A record stored under another spelling by an older host is
 re-keyed to its canonical route when the server boots. When several stored spellings share one canonical
-route, with or without a record already under the canonical spelling, the most recently written record wins
+route, with or without a record already under the canonical spelling, the most recently deployed record (code or policy; a props write keeps the stamp) wins, ties going to the lexicographically smallest stored spelling,
 and the others are deleted with a warning. `DELETE` by the canonical route removes every stored spelling. As a stopgap while one is still in force,
 `RESTACT_ACCESSOR_DISPATCH=off` disables accessor dispatch entirely and `RESTACT_LIFECYCLE_HOOKS=off`
 disables lifecycle hooks (the first does not stop hooks). See restact#282 for what these checks do not

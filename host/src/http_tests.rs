@@ -18621,9 +18621,10 @@ async fn redeploy_under_other_wildcard_name_serves_new_code_after_restart() {
 /// the same dir, opened BEFORE a parent deploy) must not write the store: it
 /// rewrote the manifest from its stale snapshot and dropped the parent's deploy.
 /// The `RESTACT_ISOLATION=process` path cannot be spawned from a lib test (the
-/// worker is a re-exec'd `main`); `build_worker_executor` is exactly
-/// `WasmtimeExecutor::new(FsStore::open(dir))`, so this drives that
-/// construction on the forced interleaving. The real subprocess path is
+/// worker is a re-exec'd `main`); `build_worker_executor` builds with
+/// `with_backends(.., StoreRole::Worker)` (its own coordinator and quotas), not
+/// `new()`; this drives the cfg(test) `new()` constructor, which is also Worker
+/// role, on the forced interleaving (flipping lib.rs's role would not turn it red). The real subprocess path is
 /// covered by the `RESTACT_ISOLATION=process` legs of the conformance/smoke
 /// scripts (`scripts/conformance-test.sh`), which an implementer should re-run.
 /// Red at a4ec65d.
