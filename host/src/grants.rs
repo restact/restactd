@@ -194,6 +194,15 @@ pub(crate) fn boot_delegation_switch_from_env(
     }
 }
 
+/// ADR-0109 D12: is delegation live on this host? It can sign
+/// (`RESTACT_JWT_SECRET`, the live-state rule `path-scoped-tokens` follows) and
+/// the operator has not switched it off. Discovery's two tokens, the stock
+/// router's mounting of the grants API, exchange and redeem, and recognition of
+/// delegated tokens all read this one predicate.
+pub(crate) fn delegation_live(state: &AppState) -> bool {
+    state.jwt_secret.is_some() && state.delegation_enabled
+}
+
 /// A router with the grants routes LIVE over `state.store`, for the host tests.
 /// PR 1's state is that no ordinary router serves them.
 #[cfg(test)]
@@ -296,7 +305,7 @@ async fn gate(
     headers: &HeaderMap,
     mutating: bool,
 ) -> Result<(Principal, String), Response> {
-    let principal = crate::authenticate_in_span(state, headers)
+    let (principal, deleg) = crate::authenticate_in_span(state, headers)
         .await
         .map_err(ns)?;
     let Some(subject) = principal.subject.clone() else {
@@ -307,8 +316,11 @@ async fn gate(
             ROUTE,
         )));
     };
+    // A delegated token is bound (D7, PX-3): every method of the grants API.
+    if let Some(resp) = crate::delegation::deny_surface(&deleg, ROUTE) {
+        return Err(ns(resp));
+    }
     // A path-scoped sub-token is bound (D7): it may not manage grants at all.
-    // (A delegated token cannot reach here before U2: authentication refuses it.)
     if principal.sub_scope.is_some() {
         return Err(delegation_bound(
             "a path-scoped sub-token may not manage delegation grants",
@@ -1002,8 +1014,8 @@ async fn classify_bearer(state: &Arc<AppState>, token: &str) -> Bearer {
     let mut headers = HeaderMap::new();
     headers.insert(header::AUTHORIZATION, value);
     match crate::authenticate_in_span(state, &headers).await {
-        Ok(p) if p.sub_scope.is_some() => Bearer::Confined(p.subject),
-        Ok(p) => p.subject.map_or(Bearer::Invalid, Bearer::Ordinary),
+        Ok((p, _)) if p.sub_scope.is_some() => Bearer::Confined(p.subject),
+        Ok((p, _)) => p.subject.map_or(Bearer::Invalid, Bearer::Ordinary),
         Err(_) => Bearer::Invalid,
     }
 }

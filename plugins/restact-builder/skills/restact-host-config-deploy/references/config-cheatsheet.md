@@ -69,7 +69,7 @@ tokens `401`).
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Min gap between two firings of one subscription. |
 | `RESTACT_LIFECYCLE_HOOKS` | on | `off`/`0`/`false` makes deployed onCreate/onChange/onDelete hooks inert. |
 | `RESTACT_OBJECT_BINDING` | `implicit` | `implicit` (independent planes) / `auto-create` (create missing object, caller-owned) / `strict` (`409`). **Also the deploy-time authorization on a multi-tenant host:** only the coupled modes require you to OWN the object a verb binds to, so under the default any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. A `{id}` route is gated on its deepest **concrete ancestor** (`ws/{id}:pageView` → `ws`); a *leading* wildcard (`{id}:v`) is refused `409`; a truly unbound `:v` is exempt. |
-| `RESTACT_DELEGATION` | on | `off` disables delegated tokens AND revokes every stored grant at boot (`on` later revives none). Any other value (`0`, `false`, ...) refuses boot. Parsed at boot only: the stock host mounts the delegation endpoints dark (404) until the `delegated-tokens` advertisement lands. |
+| `RESTACT_DELEGATION` | on | `off` disables delegated tokens AND revokes every stored grant at boot (`on` later revives none). Any other value (`0`, `false`, ...) refuses boot. Parsed at boot only. On (with `RESTACT_JWT_SECRET` set) the host advertises `delegated-tokens`, mounts the grants, exchange and redeem endpoints and recognises delegated tokens; off, or with no signing secret, all of that is off together (404 on the routes, 401 on a delegated token). |
 | `RESTACT_ACCESSOR_DISPATCH` | on | `off`/`0`/`false` → bare-object CRUD always serves stored data (no accessor dispatch). |
 | `RESTACT_CONSISTENCY` | `conditional` | `atomic-invocation` = an invocation's whole write set commits together / discards on trap. |
 | `RESTACT_ACCESS_LOG` | off | `1`/`true` → one `access method=… path=… subject=… status=…` line per data-plane read/write, `?meta` read, `GET /v1` listing, SSE subscribe, registration create/delete, sub-token mint, and (C.8) an MCP `tools/call` (synthetic method `MCP`, `path`=tool name, `status` ALWAYS `200` — fixed before the tool call runs, never the real outcome) (never object values). Fields are escaped so one event is one line and one field is one token. Verb invocations are NOT logged without the switch below (ADR-0100 D10). |
@@ -107,6 +107,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_ADMIN_RESET` | *(unset → 404)* | Comma-list of matchers admitted to `POST /admin/reset` (wipes ALL tenant state + re-bootstraps). `public` on an exposed host = wipe-the-world button. `owner`/unparseable → fail-closed (off). |
+| `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. |
 | `RESTACT_ADMIN_CHECKPOINT` | *(unset → 404)* | Matchers admitted to `POST /admin/checkpoint`. Not supported on Postgres. |
 | `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoints land (a snapshot is a valid store root). |
 | `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset)* | Interval checkpoints, floored 30s. |

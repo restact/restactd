@@ -88,6 +88,7 @@ pub(crate) const GET_OBJECT_TOOL: &str = "get_object";
 pub(crate) fn mount(
     router: axum::Router<Arc<AppState>>,
     state: &Arc<AppState>,
+    recognises_delegation: bool,
 ) -> axum::Router<Arc<AppState>> {
     if !state.mcp_enabled {
         return router;
@@ -126,6 +127,7 @@ pub(crate) fn mount(
         move || {
             Ok(RestactMcpServer {
                 state: factory_state.clone(),
+                recognises_delegation,
             })
         },
         Arc::new(LocalSessionManager::default()),
@@ -327,6 +329,10 @@ fn tool_catalog() -> Vec<Tool> {
 /// interior mutable state to reason about at all.
 struct RestactMcpServer {
     state: Arc<AppState>,
+    /// ADR-0109 M8: whether the router this facet is mounted on recognises
+    /// delegated tokens. The rmcp session runs the tool call on its own task, so
+    /// the router's per-request flag does not reach it; the mount carries it.
+    recognises_delegation: bool,
 }
 
 impl ServerHandler for RestactMcpServer {
@@ -410,10 +416,22 @@ impl RestactMcpServer {
         // D3: the SAME identity chain the HTTP plane uses, run per call — an
         // invalid bearer refuses here, before any tool-specific logic, exactly
         // as it would on any `/v1` request.
-        let principal = match crate::authenticate_request(&self.state, &headers).await {
+        let (principal, deleg) = match crate::with_delegation_recognised(
+            self.recognises_delegation,
+            crate::authenticate_request(&self.state, &headers),
+        )
+        .await
+        {
             Ok(p) => p,
             Err(resp) => return Ok(response_to_tool_result(resp).await),
         };
+
+        // ADR-0109 D7: the remote MCP facet is refused under delegation, for
+        // every tool, whatever the grant (the consumer's agents use the
+        // verbsmith bridge over HTTP instead).
+        if let Some(resp) = crate::delegation::deny_surface(&deleg, "") {
+            return Ok(response_to_tool_result(resp).await);
+        }
 
         // D3/D6: a path-scoped sub-token (ADR-0092) is refused centrally, for
         // EVERY tool, before any dispatch — never re-derived per tool the way
@@ -439,7 +457,7 @@ impl RestactMcpServer {
         crate::access_log("MCP", name, principal.label(), StatusCode::OK);
         let args = params.arguments.unwrap_or_default();
         match name {
-            INVOKE_VERB_TOOL => self.invoke_verb(args, principal, headers).await,
+            INVOKE_VERB_TOOL => self.invoke_verb(args, principal, headers, deleg).await,
             LIST_VERBS_TOOL => Ok(self.list_verbs()),
             LIST_OBJECTS_TOOL => Ok(self.list_objects(args, &principal).await),
             GET_OBJECT_TOOL => Ok(self.get_object(args, &principal).await),
@@ -455,6 +473,7 @@ impl RestactMcpServer {
         args: JsonObject,
         principal: Principal,
         headers: axum::http::HeaderMap,
+        deleg: Option<crate::delegation::Delegation>,
     ) -> Result<CallToolResult, McpError> {
         let Some(route) = args
             .get("route")
@@ -491,7 +510,10 @@ impl RestactMcpServer {
             Some(v) => Bytes::from(serde_json::to_vec(v).unwrap_or_default()),
             None => Bytes::new(),
         };
-        let header_vec = crate::collect_request_headers(&headers);
+        // `deleg` is always `None` here today (D7 refuses the facet under delegation
+        // above); it is threaded so that relaxing that refusal (#265, the single
+        // /mcp program) cannot hand a native verb the raw delegated bearer.
+        let header_vec = crate::collect_request_headers(&headers, &deleg);
         let resp = if kind == VerbKind::Function {
             invoke_op(
                 &self.state,
@@ -501,10 +523,11 @@ impl RestactMcpServer {
                 body,
                 None,
                 header_vec,
+                deleg.as_ref().map(|d| d.actor.clone()),
             )
             .await
         } else {
-            invoke_action(&self.state, &route, principal, None, body, header_vec).await
+            invoke_action(&self.state, &route, principal, None, body, header_vec, deleg.as_ref().map(|d| d.actor.clone())).await
         };
         Ok(response_to_tool_result(resp).await)
     }
@@ -573,6 +596,7 @@ impl RestactMcpServer {
             None,
             None,
             None,
+            false,
         );
         response_to_tool_result(resp).await
     }
@@ -888,7 +912,9 @@ mod tests {
             description: Some("Rolls a die.".to_string()),
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         };
         exec.deploy("mcp:roll", &wat::parse_str("(component)").unwrap(), opts)
             .expect("deploy mcp:roll with a description");

@@ -57,12 +57,17 @@ pub(crate) async fn admin_reset(
     let Some(policy) = state.reset_policy.clone() else {
         return not_configured();
     };
-    let principal = match authenticate_in_span(&state, &headers).await {
+    let (principal, deleg) = match authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
     // ADR-0092 D4: admin operations are never permitted for a sub-token.
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, ROUTE) {
+        return resp;
+    }
+    // ADR-0109 D7: host administration is not an application outcome, so it is
+    // refused under delegation, whatever the grant.
+    if let Some(resp) = crate::delegation::deny_surface(&deleg, ROUTE) {
         return resp;
     }
     if let Some(deny) = deny_anonymous_mutation(&state, &principal, &Method::POST) {

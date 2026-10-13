@@ -2379,6 +2379,12 @@ mod otlp {
                         if merged.enduser_id.is_none() {
                             merged.enduser_id = rs.enduser_id.clone();
                         }
+                        if merged.auth_actor.is_none() {
+                            merged.auth_actor = rs.auth_actor.clone();
+                        }
+                        if merged.auth_grant_id.is_none() {
+                            merged.auth_grant_id = rs.auth_grant_id.clone();
+                        }
                     }
                     if merged.http_route.is_some() && merged.verb_route.is_some() && merged.enduser_id.is_some() {
                         break;
@@ -2451,6 +2457,8 @@ mod otlp {
                             http_route: Some("/v1/{*path}".to_string()),
                             verb_route: Some("c8pinten/a:spin".to_string()),
                             enduser_id: Some("subject-x".to_string()),
+                            auth_actor: Some("actor-x".to_string()),
+                            auth_grant_id: Some("grant-x".to_string()),
                         },
                     );
                     let cont = new_async_root_linked_to_kickoff();
@@ -2459,6 +2467,9 @@ mod otlp {
                     assert_eq!(got.http_route.as_deref(), Some("/v1/{*path}"));
                     assert_eq!(got.verb_route.as_deref(), Some("c8pinten/a:spin"));
                     assert_eq!(got.enduser_id.as_deref(), Some("subject-x"));
+                    // ADR-0109 D9: the delegated actor and grant id are carried too.
+                    assert_eq!(got.auth_actor.as_deref(), Some("actor-x"));
+                    assert_eq!(got.auth_grant_id.as_deref(), Some("grant-x"));
                 });
             }
 
@@ -3383,6 +3394,11 @@ mod otlp {
         http_route: Option<String>,
         verb_route: Option<String>,
         enduser_id: Option<String>,
+        /// ADR-0109 D9: the delegated actor and grant id, carried from the
+        /// `restact.auth` span like `enduser_id`. Log records only; never a
+        /// metric attribute.
+        auth_actor: Option<String>,
+        auth_grant_id: Option<String>,
     }
 
     /// Extracts ONE named field's rendered text and ignores every other
@@ -3597,6 +3613,30 @@ mod otlp {
                 }
             }
 
+            // ADR-0109 D9: the delegated actor and grant id ride the same way.
+            if name == facade::SPAN_AUTH {
+                let mut actor = NamedFieldVisitor::new(facade::AUTH_ACTOR);
+                values.record(&mut actor);
+                let mut grant = NamedFieldVisitor::new(facade::AUTH_GRANT_ID);
+                values.record(&mut grant);
+                if actor.value.is_some() || grant.value.is_some() {
+                    if let Some(root) = find_request_root(&span) {
+                        let mut ext = root.extensions_mut();
+                        if ext.get_mut::<RouteSubjectExt>().is_none() {
+                            ext.insert(RouteSubjectExt::default());
+                        }
+                        if let Some(rs) = ext.get_mut::<RouteSubjectExt>() {
+                            if actor.value.is_some() {
+                                rs.auth_actor = actor.value;
+                            }
+                            if grant.value.is_some() {
+                                rs.auth_grant_id = grant.value;
+                            }
+                        }
+                    }
+                }
+            }
+
             // ADR-0100 C.8 (ruling 3, C.7b carry m-2): MCP authenticates
             // DIRECTLY under `restact.mcp.call_tool` (no dedicated
             // `restact.auth` child to carry FROM), so `record_auth_success`'s
@@ -3649,9 +3689,17 @@ mod otlp {
                 let mut http_route = None;
                 let mut verb_route = None;
                 let mut enduser_id = None;
+                let mut auth_actor = None;
+                let mut auth_grant_id = None;
                 for sp in scope {
                     let ext = sp.extensions();
                     if let Some(rs) = ext.get::<RouteSubjectExt>() {
+                        if auth_actor.is_none() {
+                            auth_actor = rs.auth_actor.clone();
+                        }
+                        if auth_grant_id.is_none() {
+                            auth_grant_id = rs.auth_grant_id.clone();
+                        }
                         if http_route.is_none() {
                             http_route = rs.http_route.clone();
                         }
@@ -3674,6 +3722,12 @@ mod otlp {
                 }
                 if let Some(v) = enduser_id {
                     record.add_attribute(Key::from_static_str(facade::ENDUSER_ID), v);
+                }
+                if let Some(v) = auth_actor {
+                    record.add_attribute(Key::from_static_str(facade::AUTH_ACTOR), v);
+                }
+                if let Some(v) = auth_grant_id {
+                    record.add_attribute(Key::from_static_str(facade::AUTH_GRANT_ID), v);
                 }
             }
 

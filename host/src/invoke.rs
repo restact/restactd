@@ -86,6 +86,7 @@ where
 
 /// Invoke a verb (runs on the blocking pool; enforces method/kind, policy, and
 /// quota inside the executor).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn invoke_op(
     state: &Arc<AppState>,
     route: &str,
@@ -94,6 +95,8 @@ pub(crate) async fn invoke_op(
     body: Bytes,
     if_none_match: Option<String>,
     headers: Vec<(String, String)>,
+    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
+    actor: Option<String>,
 ) -> Response {
     let input = body.to_vec();
     let st = state.clone();
@@ -112,7 +115,11 @@ pub(crate) async fn invoke_op(
     let requesting_principal = principal.clone();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         crate::request::with_request(reqctx2, || {
-            st.exec.invoke(&route2, Some(required), &principal, input)
+            crate::delegation::with_invoke_delegated(actor.is_some(), || {
+                crate::delegation::with_invoke_actor(actor, || {
+                    st.exec.invoke(&route2, Some(required), &principal, input)
+                })
+            })
         })
     })
     .await;
@@ -207,13 +214,15 @@ pub(crate) async fn invoke_action(
     idem: Option<String>,
     body: Bytes,
     headers: Vec<(String, String)>,
+    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
+    actor: Option<String>,
 ) -> Response {
     // M3: idempotency replay needs a STABLE identity, which an anonymous caller
     // does not have — every unauthenticated request shares the label "anonymous", so
     // honoring an anonymous Idempotency-Key would let one anonymous caller replay or
     // skip another's action. So an anonymous request ignores the key and just runs.
     let Some(key) = idem.filter(|_| !principal.is_anonymous()) else {
-        return invoke_op(state, route, VerbKind::Action, principal, body, None, headers).await;
+        return invoke_op(state, route, VerbKind::Action, principal, body, None, headers, actor).await;
     };
     // Scope the cache entry to (principal, route, key), not just (principal,
     // key): a key reused against a *different* route then re-executes instead of
@@ -256,8 +265,12 @@ pub(crate) async fn invoke_action(
     let requesting_principal = principal.clone();
     let result = run_wasm_blocking(&state.wasm_limiter, move || {
         crate::request::with_request(reqctx2, || {
-            st.exec
-                .invoke(&route2, Some(VerbKind::Action), &principal, input)
+            crate::delegation::with_invoke_delegated(actor.is_some(), || {
+                crate::delegation::with_invoke_actor(actor, || {
+                    st.exec
+                        .invoke(&route2, Some(VerbKind::Action), &principal, input)
+                })
+            })
         })
     })
     .await;
@@ -293,6 +306,8 @@ pub(crate) fn start_async(
     route: &str,
     principal: Principal,
     body: Bytes,
+    // ADR-0109: the delegation actor of the request, if it ran under one (D6 a).
+    actor: Option<String>,
 ) -> Response {
     // Quota pre-check (mirrors the data-plane write path): refuse to register an
     // operation a tenant has no budget to run, rather than accepting it and only
@@ -334,9 +349,16 @@ pub(crate) fn start_async(
             let st_inner = st.clone();
             let r = route_s.clone();
             let result = run_wasm_blocking(&st.wasm_limiter, move || {
-                st_inner
-                    .exec
-                    .invoke(&r, Some(VerbKind::Action), &principal, input)
+                // The actor is captured at start and moves into the continuation
+                // (D6 a): the operation completes under the bounds it started
+                // with and carries the same actor, whatever the grant does later.
+                crate::delegation::with_invoke_delegated(actor.is_some(), || {
+                    crate::delegation::with_invoke_actor(actor, || {
+                        st_inner
+                            .exec
+                            .invoke(&r, Some(VerbKind::Action), &principal, input)
+                    })
+                })
             })
             .await;
             let outcome = match result {
@@ -397,7 +419,7 @@ async fn list_operations_inner(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    let principal = match authenticate_request(&state, &headers).await {
+    let (principal, _) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -433,7 +455,7 @@ async fn get_operation_inner(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authenticate_request(&state, &headers).await {
+    let (principal, _) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -473,13 +495,19 @@ async fn cancel_operation_inner(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let principal = match authenticate_request(&state, &headers).await {
+    let (principal, deleg) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
     // ADR-0092 D4: async operations have no per-object prefix to confine a
     // sub-token to — refused outright (see `sub_tokens`'s module doc).
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &id) {
+        return resp;
+    }
+    // ADR-0109 D5: cancelling an operation is a change, refused to a read-only
+    // grant before the operation's existence is consulted. Listing and polling
+    // are reads (stackumi ruling 36).
+    if let Some(resp) = crate::delegation::deny_change(&deleg, &axum::http::Method::DELETE, &id) {
         return resp;
     }
     match state.shared.op_cancel(&id, principal.label()) {

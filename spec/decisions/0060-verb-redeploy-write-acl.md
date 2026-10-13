@@ -5,6 +5,10 @@
 - Amended: 2026-08-04 — status flipped from `proposed` after verifying D1/D2/D3 are implemented;
   the fresh-key residual is dispositioned by [ADR-0079](0079-fresh-key-deploy-authorization.md).
   See the amendment at the end of this file.
+- Amended: 2026-10-08 — [ADR-0111](0111-ownership-is-fixed-admin-reown.md): the policy body's
+  `owner` member can no longer reassign the owner (equal to the current owner is a no-op, anything
+  else `403`, a non-string `400`). D1's context below describes the pre-0111 host; D3 (policy and
+  deletion are `manage`) is unchanged.
 
 ## Context
 

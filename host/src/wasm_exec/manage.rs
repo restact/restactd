@@ -51,6 +51,12 @@ impl WasmtimeExecutor {
         self.ctx.registry.info(op, v)
     }
 
+    /// ADR-0111 D4: whether the resolved verb is paused (false when it does not exist).
+    pub fn verb_paused(&self, route: &str) -> bool {
+        let (op, v) = split_route(route);
+        self.ctx.registry.resolve(op, v).is_some_and(|dv| dv.paused)
+    }
+
     /// Replace an existing verb's code, preserving its kind/limits/call-graph/
     /// policy/grant. Returns None if the verb does not exist. `deployed_by`
     /// (ADR-0089) is the identity performing THIS replace call — recorded only
@@ -60,6 +66,7 @@ impl WasmtimeExecutor {
         route: &str,
         wasm: &[u8],
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
@@ -80,7 +87,9 @@ impl WasmtimeExecutor {
                 description: dv.description.clone(),
                 runs_as_owner: dv.runs_as_owner,
                 invoker_grant: dv.invoker_grant,
+                paused: false,
                 deployed_by,
+                stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
             },
         ))
     }
@@ -94,6 +103,7 @@ impl WasmtimeExecutor {
         source: &[u8],
         media_type: &str,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
@@ -114,7 +124,9 @@ impl WasmtimeExecutor {
                 description: dv.description.clone(),
                 runs_as_owner: dv.runs_as_owner,
                 invoker_grant: dv.invoker_grant,
+                paused: false,
                 deployed_by,
+                stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
             },
         ))
     }
@@ -129,9 +141,17 @@ impl WasmtimeExecutor {
         route: &str,
         policy: Policy,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<(), DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
+        // ADR-0111 D1: ownership is fixed; a policy replacement never changes
+        // the verb's owner.
+        if policy.owner != dv.policy.owner {
+            return Some(Err(DeployError::Conflict(
+                "a verb's owner cannot be changed (ownership is fixed)".into(),
+            )));
+        }
         // A source-backed verb's `sha256` is the SHARED runner — re-`deploy`ing
         // that blob as code would orphan the source and break invocation (the
         // runner expects a framed payload). Re-persist via deploy_source instead,
@@ -159,7 +179,9 @@ impl WasmtimeExecutor {
                         description: dv.description.clone(),
                         runs_as_owner: dv.runs_as_owner,
                         invoker_grant: dv.invoker_grant,
+                        paused: dv.paused,
                         deployed_by,
+                        stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                     },
                 )
                 .map(|_| ()),
@@ -187,7 +209,9 @@ impl WasmtimeExecutor {
                     description: dv.description.clone(),
                     runs_as_owner: dv.runs_as_owner,
                     invoker_grant: dv.invoker_grant,
+                    paused: dv.paused,
                     deployed_by,
+                    stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                 },
             )
             .map(|_| ()),
@@ -228,6 +252,7 @@ impl WasmtimeExecutor {
         target_source_sha256: Option<&str>,
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
@@ -264,7 +289,13 @@ impl WasmtimeExecutor {
             description: dv.description.clone(),
             runs_as_owner: dv.runs_as_owner,
             invoker_grant: dv.invoker_grant,
+            paused: false,
             deployed_by: deployed_by.clone(),
+            // ADR-0109 D6 c: a rollback re-applies the TARGET version's origin.
+            stamp: crate::store::StampCtx {
+                via: via.clone(),
+                rollback_of: Some(target.delegation.version.clone()),
+            },
         };
         if let Some(src_sha) = &target.source_sha256 {
             // Source-language verb: re-run the source-deploy path against the
@@ -373,6 +404,8 @@ impl WasmtimeExecutor {
         &self,
         route: &str,
         props: Vec<PropertyDefRecord>,
+        writer: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<(), DeployError>> {
         let canon = crate::registry::canonical_route(route);
         let mut rec = self.store.deployment(&canon).ok().flatten()?;
@@ -387,6 +420,17 @@ impl WasmtimeExecutor {
             ))));
         }
         rec.data_properties = props;
+        // ADR-0109 D6 c: any verb-property write is a stamping write. A props
+        // write never changes the owner, so `rec.owner` is the owner at the
+        // time of the write.
+        let (_, verb_name) = split_route(route);
+        rec.delegation.stamp = crate::store::next_stamp(
+            rec.delegation.stamp.as_ref(),
+            &rec.owner,
+            writer.as_deref().unwrap_or("anonymous"),
+            rec.runs_as_owner || is_lifecycle_hook(verb_name),
+            &crate::store::StampCtx { via, rollback_of: None },
+        );
         if let Err(e) = self.store.put_deployment(&rec) {
             return Some(Err(DeployError::Io(e.to_string())));
         }
@@ -400,6 +444,61 @@ impl WasmtimeExecutor {
             self.ctx.coordinator.notify_registry_change(&canon);
         }
         Some(indexed)
+    }
+
+    /// ADR-0111 D3: reown ONE verb, `from` -> `to`, in a single deployment-record write. The
+    /// caller holds the per-verb critical section. The record is read from the STORE, never the
+    /// node-local registry, so a stale registry cannot re-persist a pre-reown owner. Sets
+    /// `owner`, clears `runs_as_owner` and `invoker_grant`, and pauses a lifecycle hook.
+    /// Policy actions, `deployed_by` and history are untouched (no `apply_history`).
+    pub fn reown(
+        &self,
+        route: &str,
+        from: &str,
+        to: &str,
+    ) -> Option<std::result::Result<crate::executors::ReownVerbOutcome, DeployError>> {
+        // A point read of the one record. A read error is reported, never skipped as "absent".
+        let mut rec = match self.store.deployment(route) {
+            Ok(Some(r)) => r,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(DeployError::Io(format!("could not read the deployment record: {e}")))),
+        };
+        if rec.owner != from {
+            return None;
+        }
+        // Fetch the code blob BEFORE the write: once the record says `to`, a failure here would
+        // leave the store and this node's registry disagreeing.
+        let bytes = match self.store.get_blob(&rec.sha256) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Some(Err(DeployError::Io("code blob missing".into()))),
+            Err(e) => return Some(Err(DeployError::Io(format!("could not read the code blob: {e}")))),
+        };
+        let outcome = crate::executors::ReownVerbOutcome::for_record(&rec);
+        rec.owner = to.to_string();
+        rec.runs_as_owner = false;
+        rec.invoker_grant = false;
+        rec.paused = outcome.paused;
+        // ADR-0111 D8 item 5: the stamp binds authority the verb no longer lends
+        // (`runs_as` is off and the hook is paused); keeping it would leave a
+        // `boundVia` naming `from`'s actor on `to`'s verb.
+        rec.delegation.stamp = None;
+        // Once the write has been attempted, ANY failure leaves the outcome uncertain (a store may
+        // commit and then error, e.g. a lost COMMIT ack). Reload this node's registry from the
+        // store and tell peers, so the registry and the store agree and a retry moves the verb.
+        // (`reload_route` is best-effort: it keeps the old entry if the store read fails.)
+        if let Err(e) = self.store.put_deployment(&rec) {
+            self.reload_route(route);
+            self.ctx.coordinator.notify_registry_change(route);
+            return Some(Err(DeployError::Io(e.to_string())));
+        }
+        if let Err(e) = self.index_record(&rec, &bytes) {
+            self.reload_route(route);
+            self.ctx.coordinator.notify_registry_change(route);
+            return Some(Err(e));
+        }
+        // Tell peer nodes to reload this route (ADR-0050).
+        self.ctx.coordinator.notify_registry_change(route);
+        Some(Ok(outcome))
     }
 
     /// Verb descriptors for the discovery document.
@@ -515,7 +614,9 @@ mod remove_tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -582,5 +683,57 @@ mod remove_tests {
             "removing a never-deployed route must report not-found without ever touching the \
              (already corrupt) store"
         );
+    }
+}
+
+/// ADR-0111 D1, defense in depth below the HTTP parse: the executor's own
+/// `set_policy` refuses to reassign a verb's owner, so no future caller can.
+#[cfg(test)]
+mod ownership_fixed_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn tiny_component() -> Vec<u8> {
+        wat::parse_str("(component)").expect("empty component is valid WAT")
+    }
+
+    fn opts() -> DeployOptions {
+        DeployOptions {
+            kind: VerbKind::Action,
+            limits: Limits::default(),
+            allowed_calls: HashSet::new(),
+            source_media_type: "application/wasm".to_string(),
+            policy: Policy::default_for("anonymous"),
+            grant_compose: false,
+            grant_data: false,
+            grant_event: false,
+            grant_llm: false,
+            produces: None,
+            description: None,
+            runs_as_owner: false,
+            invoker_grant: false,
+            paused: false,
+            deployed_by: None,
+            stamp: Default::default(),
+        }
+    }
+
+    /// `set_policy` naming a different owner returns `Conflict` and leaves the
+    /// stored owner untouched. Red on `main` (it reassigns).
+    #[test]
+    fn set_policy_refuses_an_owner_change() {
+        let store: Arc<dyn VerbStore> = Arc::new(crate::store::MemStore::new());
+        let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
+        exec.deploy("thing:own", &tiny_component(), opts()).expect("deploy");
+
+        let result = exec.set_policy("thing:own", Policy::default_for("bob"), None, None);
+        assert!(
+            matches!(result, Some(Err(DeployError::Conflict(_)))),
+            "set_policy with a different owner must be Some(Err(Conflict)), got {result:?}"
+        );
+        let rec = store.deployment("thing:own").expect("store read").expect("record");
+        assert_eq!(rec.owner, "anonymous", "the stored owner must be unchanged");
+        let live = exec.resolve_kind("thing:own");
+        assert!(live.is_some(), "the verb is still served");
     }
 }

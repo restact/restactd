@@ -103,6 +103,12 @@ impl<V> BoundedMap<V> {
 }
 
 pub(crate) struct AppState {
+    /// Is delegation live on this node (ADR-0109 D12): the `RESTACT_DELEGATION`
+    /// switch is not off AND the node can sign. `serve()` computes it once;
+    /// `grants::delegation_live` (also checking `jwt_secret`), the stock router's
+    /// mounting and recognition, the advertisement, the registration firings and
+    /// the executor's stamp checks all read it.
+    pub(crate) delegation_enabled: bool,
     /// The execution backend, behind the `Executor` seam (G-1).
     pub(crate) exec: Arc<dyn Executor>,
     /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).
@@ -203,6 +209,9 @@ pub(crate) struct AppState {
     /// `None` (the default) → the route answers 404 (deny-by-default) and the
     /// `admin-reset` discovery token is omitted.
     pub(crate) reset_policy: Option<Vec<crate::policy::Subject>>,
+    /// Operator reown (ADR-0111 D3): `Some(sub: matchers)` when `RESTACT_ADMIN_REOWN` enables
+    /// `POST /admin/reown`; `None` (default) -> 404 and no `admin-reown` token.
+    pub(crate) reown_policy: Option<Vec<crate::policy::Subject>>,
     /// The configured wasm in-flight cap (`RESTACT_MAX_WASM_INFLIGHT`; 0 =
     /// unbounded). The admin reset's best-effort quiesce acquires this many
     /// permits so running invocations drain before the wipe.

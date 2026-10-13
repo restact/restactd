@@ -180,6 +180,44 @@ fn validate_call_patterns(
     Ok(())
 }
 
+/// ADR-0109 D9: the provenance of the version this write deploys. `via` is the
+/// actor of the delegated credential that performed it; `version` is the
+/// delegation the CODE was written under -- the writer's own, or, for a
+/// rollback, the target entry's, so the version keeps its origin.
+fn set_version_provenance(rec: &mut DeploymentRecord, ctx: &crate::store::StampCtx) {
+    rec.delegation.prov = crate::store::VersionProvenance {
+        via: ctx.via.as_ref().map(|d| d.actor.clone()),
+        version: match &ctx.rollback_of {
+            Some(target) => target.clone(),
+            None => ctx.via.clone(),
+        },
+    };
+}
+
+/// ADR-0109 D6 c: decide the elevated-code stamp of the record just built (its
+/// provenance and history already advanced). `elevated` is "runs as its owner,
+/// or is a lifecycle hook".
+fn apply_stamp(
+    rec: &mut DeploymentRecord,
+    prior: Option<&DeploymentRecord>,
+    writer: Option<&str>,
+    ctx: &crate::store::StampCtx,
+) {
+    let (_, verb) = split_route(&rec.route);
+    let elevated = rec.runs_as_owner || is_lifecycle_hook(verb);
+    rec.delegation.stamp = crate::store::next_stamp(
+        prior.and_then(|p| p.delegation.stamp.as_ref()),
+        // The owner AT THE TIME OF THE WRITE (the pre-write record's), not the
+        // post-write one: "a non-delegated credential of the verb's owner makes
+        // any stamping write" (D6 c) -- the writer is the owner when writing,
+        // even if the write gives the verb away. A first deploy has no prior.
+        prior.map_or(rec.owner.as_str(), |p| p.owner.as_str()),
+        writer.unwrap_or("anonymous"),
+        elevated,
+        ctx,
+    );
+}
+
 impl WasmtimeExecutor {
     /// Deploy a verb from its component `wasm` bytes under route id `route`
     /// (e.g. `docs/{id}:wordCount`): validate (compile), enforce the import
@@ -204,7 +242,9 @@ impl WasmtimeExecutor {
             description,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by,
+            stamp: stamp_ctx,
         } = opts;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
@@ -273,7 +313,13 @@ impl WasmtimeExecutor {
         let store_route = crate::registry::canonical_route(route);
         let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();
         let prior_props: Vec<PropertyDefRecord> =
-            prior_rec.as_ref().map(|r| r.data_properties.clone()).unwrap_or_default();
+            prior_rec
+                .as_ref()
+                .map(|r| {
+                    // ADR-0111 F5: a legacy stored `$`-named declaration stays inert across redeploys.
+                    r.data_properties.iter().filter(|p| !p.name.starts_with('$')).cloned().collect()
+                })
+                .unwrap_or_default();
 
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
@@ -303,12 +349,20 @@ impl WasmtimeExecutor {
             source_sha256: None,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by: None,
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,
             history: Vec::new(),
+            delegation: Default::default(),
         };
+        // ADR-0109 D6 c / D9: the version's provenance is set BEFORE the history
+        // push (so the entry it supersedes keeps ITS provenance), and the stamp
+        // is decided AFTER it, once the final owner and kind are known.
+        set_version_provenance(&mut rec, &stamp_ctx);
+        let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
+        apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         self.store.put_blob(&sha256, wasm).map_err(|e| DeployError::Io(e.to_string()))?;
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
@@ -343,6 +397,8 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
+                elevated: rec.delegation.stamp.clone(),
+                paused,
                 native: None,
             },
         );
@@ -389,6 +445,7 @@ impl WasmtimeExecutor {
             kind: VerbKind::Function,
             principal: Principal::anonymous(),
             invoker: Principal::anonymous(),
+            actor: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: false },
             fan_out: 0,
@@ -418,7 +475,9 @@ impl WasmtimeExecutor {
             description,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by,
+            stamp: stamp_ctx,
         } = opts;
         validate_verb_name(route)?;
         validate_accessor_kind(route, kind)?;
@@ -499,7 +558,13 @@ impl WasmtimeExecutor {
         let store_route = crate::registry::canonical_route(route);
         let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();
         let prior_props: Vec<PropertyDefRecord> =
-            prior_rec.as_ref().map(|r| r.data_properties.clone()).unwrap_or_default();
+            prior_rec
+                .as_ref()
+                .map(|r| {
+                    // ADR-0111 F5: a legacy stored `$`-named declaration stays inert across redeploys.
+                    r.data_properties.iter().filter(|p| !p.name.starts_with('$')).cloned().collect()
+                })
+                .unwrap_or_default();
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
@@ -528,12 +593,20 @@ impl WasmtimeExecutor {
             imports: runtime.imports.clone(),
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by: None,
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,
             history: Vec::new(),
+            delegation: Default::default(),
         };
+        // ADR-0109 D6 c / D9: the version's provenance is set BEFORE the history
+        // push (so the entry it supersedes keeps ITS provenance), and the stamp
+        // is decided AFTER it, once the final owner and kind are known.
+        set_version_provenance(&mut rec, &stamp_ctx);
+        let writer = deployed_by.clone();
         rec.apply_history(prior_rec.as_ref(), deployed_by);
+        apply_stamp(&mut rec, prior_rec.as_ref(), writer.as_deref(), &stamp_ctx);
         self.store.put_deployment(&rec).map_err(|e| DeployError::Io(e.to_string()))?;
 
         let (object_path, verb) = split_route(route);
@@ -558,6 +631,8 @@ impl WasmtimeExecutor {
                 data_properties: prior_props.iter().map(|p| p.to_def()).collect(),
                 runs_as_owner,
                 invoker_grant,
+                elevated: rec.delegation.stamp.clone(),
+                paused,
                 native: None,
             },
         );
@@ -616,7 +691,9 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -970,7 +1047,7 @@ mod tests {
         exec.deploy("rb:probe", &plain, opts(VerbKind::Function, true))
             .map(|_| ())
             .expect("function + no-llm redeploy admitted");
-        match exec.rollback("rb:probe", &sha_llm, None, None, None) {
+        match exec.rollback("rb:probe", &sha_llm, None, None, None, None) {
             Some(Err(DeployError::FunctionEffectfulImport(_))) => {}
             Some(Err(other)) => panic!("expected FunctionEffectfulImport, got {other:?}"),
             Some(Ok(_)) => panic!("rollback flipped a function into importing llm"),

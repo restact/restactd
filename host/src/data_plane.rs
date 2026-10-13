@@ -77,6 +77,7 @@ pub(crate) fn data_plane_op(
     if_match: Option<String>,
     if_none_match: Option<String>,
     content_type: Option<String>,
+    delegated: bool,
 ) -> Response {
     // The bare-object path must be a client-addressable object — not empty and
     // not in the reserved `@` namespace (the internal `@shared/<def>` storage
@@ -295,6 +296,16 @@ pub(crate) fn data_plane_op(
             // the loop below untouched.
             if mount_match {
                 if let Some(value_v) = obj.get("value") {
+                    // ADR-0109 D13 (ruling 16): a secret's value stays the user's to
+                    // type. A delegated PUT carrying a `value` on a mount path is
+                    // refused before anything reaches the backend; creating the
+                    // reference (metadata, no value) is allowed.
+                    if delegated {
+                        return crate::delegation::bound(
+                            object_path,
+                            "a delegated token may not write a secret value (ADR-0109 D13)",
+                        );
+                    }
                     // R2/D6.3: the mediation never accepts caller-supplied
                     // `$`-members alongside `value` — refused outright rather
                     // than silently stripped, so a confused/malicious client
@@ -381,9 +392,9 @@ pub(crate) fn data_plane_op(
                     incoming.insert(k.clone(), serde_json::to_string(&rec).unwrap_or_default());
                     continue;
                 }
-                // `$owner` is the second client-writable reserved field: ownership
-                // TRANSFER (ADR-0034). Its value is a subject string; the authority
-                // (current-owner-only) is enforced in `object_put`/`write_object_props`.
+                // `$owner` is the second client-writable reserved field, but ownership
+                // is fixed (ADR-0111 D1): only a restatement of the current owner by
+                // the current owner is admitted, enforced in `check_object_write`.
                 if k == "$owner" {
                     match v.as_str().map(str::trim) {
                         Some(s) if !s.is_empty() => {
@@ -568,10 +579,21 @@ pub(crate) fn meta_op(
                 object_path,
             ),
         },
+        // ADR-0109 D10: read-gated by the object's own `read`; a denial answers
+        // exactly as a `GET` of the object does (the same `404` `not-found`).
+        "provenance" => match state.exec.object_provenance(object_path, principal) {
+            Some(body) => json_response(StatusCode::OK, body),
+            None => problem(
+                StatusCode::NOT_FOUND,
+                "not-found",
+                format!("no object data at /v1/{object_path}"),
+                object_path,
+            ),
+        },
         other => problem(
             StatusCode::BAD_REQUEST,
             "invalid-input",
-            format!("unknown meta facet '{other}' (try 'policy')"),
+            format!("unknown meta facet '{other}' (try 'policy' or 'provenance')"),
             object_path,
         ),
     }

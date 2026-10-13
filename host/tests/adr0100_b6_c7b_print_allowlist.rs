@@ -273,6 +273,15 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     (
         "src/lib.rs",
         r#"println!(
+                    "admin reown: on for [{}] (POST /admin/reown, ADR-0111)",
+                    policy::render_subjects(&subs).join(", ")
+                )"#,
+        "D3 residual: admin-reown posture (on)",
+    ),
+    ("src/lib.rs", r#"println!("admin reown: off (RESTACT_ADMIN_REOWN unset or refused)")"#, "D3 residual: admin-reown posture (off)"),
+    (
+        "src/lib.rs",
+        r#"println!(
             "admin checkpoint: on for [{}] → {} (POST /admin/checkpoint, ADR-0048)",
             policy::render_subjects(subs).join(", "),
             checkpoint_dir.display()
@@ -846,7 +855,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 31, "the D3 residual is 30 println! sites + the worker response writer");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 33, "the D3 residual is 32 println! sites + the worker response writer");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────

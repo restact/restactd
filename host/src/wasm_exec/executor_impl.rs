@@ -73,13 +73,17 @@ impl Executor for WasmtimeExecutor {
     fn verb_info(&self, route: &str) -> Option<VerbInfo> {
         WasmtimeExecutor::verb_info(self, route)
     }
+    fn verb_paused(&self, route: &str) -> bool {
+        WasmtimeExecutor::verb_paused(self, route)
+    }
     fn replace_code(
         &self,
         route: &str,
         wasm: &[u8],
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
-        WasmtimeExecutor::replace_code(self, route, wasm, deployed_by)
+        WasmtimeExecutor::replace_code(self, route, wasm, deployed_by, via)
     }
     fn replace_source(
         &self,
@@ -87,16 +91,18 @@ impl Executor for WasmtimeExecutor {
         source: &[u8],
         media_type: &str,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
-        WasmtimeExecutor::replace_source(self, route, source, media_type, deployed_by)
+        WasmtimeExecutor::replace_source(self, route, source, media_type, deployed_by, via)
     }
     fn set_policy(
         &self,
         route: &str,
         policy: Policy,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<(), DeployError>> {
-        WasmtimeExecutor::set_policy(self, route, policy, deployed_by)
+        WasmtimeExecutor::set_policy(self, route, policy, deployed_by, via)
     }
     fn verb_props(&self, route: &str) -> Option<Vec<PropertyDefRecord>> {
         WasmtimeExecutor::verb_props(self, route)
@@ -105,8 +111,18 @@ impl Executor for WasmtimeExecutor {
         &self,
         route: &str,
         props: Vec<PropertyDefRecord>,
+        writer: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<(), DeployError>> {
-        WasmtimeExecutor::set_properties(self, route, props)
+        WasmtimeExecutor::set_properties(self, route, props, writer, via)
+    }
+    fn reown(
+        &self,
+        route: &str,
+        from: &str,
+        to: &str,
+    ) -> Option<std::result::Result<crate::executors::ReownVerbOutcome, DeployError>> {
+        WasmtimeExecutor::reown(self, route, from, to)
     }
     fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> {
         WasmtimeExecutor::verb_history(self, route)
@@ -118,6 +134,7 @@ impl Executor for WasmtimeExecutor {
         target_source_sha256: Option<&str>,
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         WasmtimeExecutor::rollback(
             self,
@@ -126,6 +143,7 @@ impl Executor for WasmtimeExecutor {
             target_source_sha256,
             target_source_media_type,
             deployed_by,
+            via,
         )
     }
     fn remove(&self, route: &str) -> Option<std::result::Result<(), DeployError>> {
@@ -230,6 +248,9 @@ impl Executor for WasmtimeExecutor {
         raw: bool,
     ) -> Option<(String, crate::store::ObjectPolicyRecord, Option<String>)> {
         WasmtimeExecutor::object_policy(self, object_path, principal, raw)
+    }
+    fn object_provenance(&self, object_path: &str, principal: &Principal) -> Option<serde_json::Value> {
+        WasmtimeExecutor::object_provenance(self, object_path, principal)
     }
     fn object_delete(
         &self,

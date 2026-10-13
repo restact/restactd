@@ -55,6 +55,7 @@ invoker's rights.
 | `caller.roles()` / `caller.scopes()` | `caller.roles()` / `caller.scopes()` | `identity.roles/scopes` | arrays/lists |
 | `caller.groups()` | `caller.groups()` | `identity.groups` | feature `caller-groups` |
 | `caller.claim(name)` | `caller.claim(name)` | `identity.claim` | scalar claim or `null`/`None` |
+| `caller.actor()` | (JS runner only for now) | `identity.actor` | feature `identity-actor` (ambient): the delegation actor's id under a delegated token's bounds, else `null` |
 
 ## No module system → concatenate
 

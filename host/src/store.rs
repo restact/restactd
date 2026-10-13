@@ -128,6 +128,10 @@ pub struct DeploymentRecord {
     // (deny-by-default), so pre-existing records are unaffected.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub invoker_grant: bool,
+    // ADR-0111 D4: a lifecycle hook paused by an operator reown does not fire until its owner
+    // runs a code act. Absent in older manifests -> false (unpaused).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     // ---- ADR-0089 (verb deployment history and rollback) -------------------
     // The authenticated subject that performed the CURRENT deployment (the
     // actual redeployer under ADR-0060 D2, which may differ from `owner`
@@ -156,6 +160,105 @@ pub struct DeploymentRecord {
     // nothing extra in the FsStore manifest rewrite.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<DeploymentHistoryEntry>,
+    // ADR-0109 D6 c: the delegation state of this verb -- the elevated-code
+    // stamp and the provenance of the current version. Server-side only: the
+    // grant ids in it are NEVER on the wire (D9); `meta`/`history` show the
+    // actor id alone. Absent in an older manifest and for every verb no
+    // delegated credential ever wrote.
+    #[serde(default, skip_serializing_if = "DelegationState::is_empty")]
+    pub delegation: DelegationState,
+}
+
+/// A delegation a write was made under, as the host remembers it (ADR-0109
+/// D6 c): the grant id (server-side only), the actor (the only part ever shown,
+/// as `boundVia`/`deployedVia`) and the grant's subject AT THAT TIME, so the
+/// subject's own "keep this" still clears the stamp after the grant record is
+/// gone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedWrite {
+    pub grant: String,
+    pub actor: String,
+    pub subject: String,
+}
+
+/// The provenance of one deployed VERSION (ADR-0109 D6 c, D9): `via` is the
+/// actor of the delegated credential that performed the deployment (shown beside
+/// `deployedBy`, tied to it); `version` is the delegation the CODE was written
+/// under, which travels with the version into the history ring and back on a
+/// rollback, so a rollback can re-stamp it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<DelegatedWrite>,
+}
+
+impl VersionProvenance {
+    pub fn is_empty(&self) -> bool {
+        self.via.is_none() && self.version.is_none()
+    }
+}
+
+/// A verb's delegation state: the elevated-code stamp (`elevatedUnderGrant`)
+/// and the current version's provenance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationState {
+    /// `elevatedUnderGrant` (D6 c): checked at every authority switch into the
+    /// verb, every firing of a stamped hook, and (by the registration's own
+    /// recorded grant) every registration firing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<DelegatedWrite>,
+    #[serde(default, skip_serializing_if = "VersionProvenance::is_empty")]
+    pub prov: VersionProvenance,
+}
+
+impl DelegationState {
+    pub fn is_empty(&self) -> bool {
+        self.stamp.is_none() && self.prov.is_empty()
+    }
+}
+
+/// What a stamping write is, for [`next_stamp`] (ADR-0109 D6 c).
+#[derive(Clone, Debug, Default)]
+pub struct StampCtx {
+    /// The delegation the write was made under; `None` for a non-delegated
+    /// credential.
+    pub via: Option<DelegatedWrite>,
+    /// `Some(provenance of the target entry's version)` for a rollback.
+    pub rollback_of: Option<Option<DelegatedWrite>>,
+}
+
+/// The stamp a verb carries after a write (ADR-0109 D6 c). `prior` is the stamp
+/// before it, `owner` the verb's owner, `writer` the writing credential's
+/// subject label, `elevated` whether the result runs as its owner or is a
+/// lifecycle hook.
+///
+/// - A write under delegation that leaves the verb elevated stamps it with its
+///   own grant, replacing any earlier stamp; otherwise the stamp is untouched
+///   (a delegated write NEVER clears).
+/// - A rollback by a non-delegated credential to a version written under a
+///   delegation re-applies that delegation, unless the writer is that
+///   delegation's subject (her "keep this").
+/// - Any other non-delegated stamping write by the stamp's subject or the
+///   verb's owner clears it; by anyone else it leaves it.
+pub fn next_stamp(
+    prior: Option<&DelegatedWrite>,
+    owner: &str,
+    writer: &str,
+    elevated: bool,
+    ctx: &StampCtx,
+) -> Option<DelegatedWrite> {
+    if let Some(d) = &ctx.via {
+        return if elevated { Some(d.clone()) } else { prior.cloned() };
+    }
+    if let (true, Some(Some(p))) = (elevated, &ctx.rollback_of) {
+        return if p.subject == writer { None } else { Some(p.clone()) };
+    }
+    match prior {
+        Some(s) if s.subject == writer || owner == writer => None,
+        other => other.cloned(),
+    }
 }
 
 /// The bound on [`DeploymentRecord::history`]'s length (ADR-0089): the
@@ -189,6 +292,9 @@ pub struct DeploymentHistoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_deployed_at_unix: Option<u64>,
     pub superseded_at_unix: u64,
+    /// ADR-0109 D6 c / D9: the version's provenance, kept with the entry.
+    #[serde(default, skip_serializing_if = "VersionProvenance::is_empty")]
+    pub delegation: VersionProvenance,
 }
 
 impl DeploymentRecord {
@@ -246,6 +352,9 @@ impl DeploymentRecord {
         if !triple_changed {
             self.code_deployed_at_unix = prior.code_deployed_at_unix;
             self.deployed_by = prior.deployed_by.clone();
+            // The version is unchanged, so is its provenance (the caller has
+            // already set the stamp, which is NOT a property of the version).
+            self.delegation.prov = prior.delegation.prov.clone();
             self.dedupe_live_from_history();
             return;
         }
@@ -261,6 +370,7 @@ impl DeploymentRecord {
                 deployed_by: prior.deployed_by.clone(),
                 code_deployed_at_unix: prior.code_deployed_at_unix,
                 superseded_at_unix: now,
+                delegation: prior.delegation.prov.clone(),
             },
         );
         self.history.truncate(HISTORY_LIMIT);
@@ -1143,6 +1253,13 @@ pub struct RegistrationRecord {
     /// bursts missed intervals (at most one catch-up firing).
     #[serde(default)]
     pub last_fired_unix: u64,
+    /// ADR-0109 D6 b: the delegation grant this registration follows -- made
+    /// under a delegated request, or by the actor of the grant that stamps its
+    /// target. Server-side only (never in the representation). A firing is
+    /// skipped when the grant is not live, or read-only (a target is always an
+    /// action). Absent for an ordinary registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
 }
 
 /// Who a delegation grant lets act (ADR-0109 D1). Immutable once created.
@@ -1337,6 +1454,15 @@ impl GrantRecord {
     /// definition; [`crate::grants::is_bound_actor`] and every D7 refusal use it.
     pub fn binds_its_actor(&self, now: u64) -> bool {
         self.is_live(now) && self.exchanged_at.is_some()
+    }
+
+    /// The actor's id as a delegated token's `act.sub` names it: the principal's
+    /// subject, or the client actor's id.
+    pub fn actor_id(&self) -> &str {
+        match &self.actor {
+            GrantActor::Principal { sub } => sub,
+            GrantActor::Client { id, .. } => id,
+        }
     }
 
     /// The field-scoped exchange write ([`Store::record_exchange`]'s one
@@ -2026,8 +2152,13 @@ impl Store for FsStore {
         // Checked BEFORE mutating `map` so a refusal leaves the in-memory
         // cache exactly as it was — never insert-then-fail-to-persist.
         read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments")?;
-        map.insert(rec.route.clone(), rec.clone());
-        self.write_manifest(&map)
+        // Write first, cache after: a refused write must never leave the cache
+        // holding a record the disk does not (the F-2 cache-coherence rule).
+        let mut next = map.clone();
+        next.insert(rec.route.clone(), rec.clone());
+        self.write_manifest(&next)?;
+        *map = next;
+        Ok(())
     }
     fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> {
         // Sorted by route: a deterministic order so the rebuilt registry is
@@ -2044,8 +2175,11 @@ impl Store for FsStore {
         }
         // Same tripwire as `put_deployment`, checked before removing from `map`.
         read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments")?;
-        map.remove(route);
-        self.write_manifest(&map)
+        let mut next = map.clone();
+        next.remove(route);
+        self.write_manifest(&next)?;
+        *map = next;
+        Ok(())
     }
     fn put_registration(&self, rec: &RegistrationRecord) -> io::Result<()> {
         let mut map = self.regs.lock_safe();
@@ -3171,6 +3305,22 @@ mod tests {
         assert_eq!(s.list_objects().unwrap(), vec!["docs/intro"]);
     }
 
+    #[test]
+    fn deployment_record_without_paused_loads_unpaused() {
+        // ADR-0111 D4: a record written before `paused` existed loads unpaused, and an
+        // unpaused record serializes without the member (byte-identical to the old shape).
+        let mut v = serde_json::to_value(rec("a:b", "sha")).unwrap();
+        assert!(v.get("paused").is_none(), "unpaused record omits the member");
+        v.as_object_mut().unwrap().remove("paused");
+        let loaded: DeploymentRecord = serde_json::from_value(v).unwrap();
+        assert!(!loaded.paused);
+        let mut p = loaded;
+        p.paused = true;
+        let j = serde_json::to_value(&p).unwrap();
+        assert_eq!(j["paused"], true);
+        assert!(serde_json::from_value::<DeploymentRecord>(j).unwrap().paused);
+    }
+
     fn rec(route: &str, sha: &str) -> DeploymentRecord {
         DeploymentRecord {
             route: route.to_string(),
@@ -3197,10 +3347,12 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,
             history: vec![],
+            delegation: Default::default(),
         }
     }
 
@@ -3730,6 +3882,7 @@ mod tests {
             deployed_by: Some("alice".to_string()),
             code_deployed_at_unix: Some(50),
             superseded_at_unix: 100,
+            delegation: Default::default(),
         }];
 
         // Same route, same sha256/source_sha256/source_media_type: a policy
@@ -3868,6 +4021,7 @@ mod tests {
                 deployed_by: None,
                 code_deployed_at_unix: None,
                 superseded_at_unix: i as u64,
+                delegation: Default::default(),
             })
             .collect();
         assert_eq!(prior.history.len(), HISTORY_LIMIT);
@@ -3907,6 +4061,7 @@ mod tests {
                 deployed_by: None,
                 code_deployed_at_unix: None,
                 superseded_at_unix: 2,
+                delegation: Default::default(),
             },
             DeploymentHistoryEntry {
                 sha256: "sha-C".to_string(),
@@ -3916,6 +4071,7 @@ mod tests {
                 deployed_by: None,
                 code_deployed_at_unix: None,
                 superseded_at_unix: 1,
+                delegation: Default::default(),
             },
         ];
 
@@ -4191,6 +4347,7 @@ mod tests {
             event: None,
             created_at_unix: 0,
             last_fired_unix: 0,
+            grant: None,
         }
     }
 
@@ -4607,5 +4764,73 @@ mod tests {
         // error as fatal leaves the revoke unapplied.
         assert!(errs.is_empty(), "{} policy-bearing writes failed: {:?}", errs.len(), &errs[..errs.len().min(3)]);
     }
-}
 
+    // ---- restact#254 C4 fix round 2 (I1-residual a): a failed manifest write changes nothing ----
+
+    /// Make `dir` refuse new files for the duration of `f`; `false` when the process can write
+    /// anyway (root), so the caller skips rather than pass vacuously.
+    fn with_unwritable_dir<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> Option<T> {
+        use std::os::unix::fs::PermissionsExt;
+        /// Restores 0755 on drop, so a panicking `f` never leaves a 0555 tempdir behind.
+        struct Restore<'a>(&'a std::path::Path);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(dir);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = std::fs::File::create(dir.join("zz-probe"));
+        let writable = probe.is_ok();
+        let _ = std::fs::remove_file(dir.join("zz-probe"));
+        if writable { None } else { Some(f()) }
+    }
+
+    /// `put_deployment` whose manifest write fails must leave every read exactly as it was: the
+    /// in-memory cache that serves reads may not run ahead of the disk (as `put_grant` already
+    /// guarantees by copy-on-write). Otherwise the caller sees an error while a read returns the
+    /// "failed" value, and a retry decides from that phantom state.
+    #[test]
+    fn fs_put_deployment_write_failure_leaves_reads_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        let mut a = sample_deployment("ws/o:v");
+        a.owner = "bob".into();
+        store.put_deployment(&a).unwrap();
+        let mut b = a.clone();
+        b.owner = "alice".into();
+        let mut fresh = sample_deployment("ws/o:fresh");
+        fresh.owner = "alice".into();
+        let res = with_unwritable_dir(dir.path(), || {
+            (store.put_deployment(&b), store.put_deployment(&fresh))
+        });
+        let Some((r1, r2)) = res else {
+            eprintln!("  (skip) the data dir is writable despite 0555 (running as root)");
+            return;
+        };
+        assert!(r1.is_err() && r2.is_err(), "precondition: both manifest writes fail");
+        assert_eq!(store.deployment("ws/o:v").unwrap().unwrap().owner, "bob", "a failed overwrite leaves the old record readable");
+        assert!(store.deployment("ws/o:fresh").unwrap().is_none(), "a failed insert leaves no record readable");
+        assert_eq!(store.deployments().unwrap().len(), 1, "the listing is unchanged too");
+        // The disk agrees with the reads.
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.deployment("ws/o:v").unwrap().unwrap().owner, "bob");
+    }
+
+    /// `delete_deployment` whose manifest write fails must leave the record readable.
+    #[test]
+    fn fs_delete_deployment_write_failure_leaves_reads_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_deployment(&sample_deployment("ws/o:v")).unwrap();
+        let Some(r) = with_unwritable_dir(dir.path(), || store.delete_deployment("ws/o:v")) else {
+            eprintln!("  (skip) the data dir is writable despite 0555 (running as root)");
+            return;
+        };
+        assert!(r.is_err(), "precondition: the manifest write fails");
+        assert!(store.deployment("ws/o:v").unwrap().is_some(), "a failed delete leaves the record readable");
+        assert_eq!(store.deployments().unwrap().len(), 1);
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert!(reopened.deployment("ws/o:v").unwrap().is_some(), "and the disk still has it");
+    }
+}

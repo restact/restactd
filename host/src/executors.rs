@@ -13,6 +13,26 @@ use crate::policy::Policy;
 use crate::quota::QuotaHit;
 use crate::registry::VerbInfo;
 use crate::store::{ObjectPolicyRecord, PropertyDefRecord};
+/// What a reown changed on one verb (ADR-0111 D3's response entry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReownVerbOutcome {
+    pub runs_as_cleared: bool,
+    pub invoker_cleared: bool,
+    pub paused: bool,
+}
+
+impl ReownVerbOutcome {
+    /// The outcome a reown of `rec` has (also what a `dryRun` reports).
+    pub fn for_record(rec: &crate::store::DeploymentRecord) -> Self {
+        let (_, verb) = crate::wasm_exec::split_route(&rec.route);
+        ReownVerbOutcome {
+            runs_as_cleared: rec.runs_as_owner,
+            invoker_cleared: rec.invoker_grant,
+            paused: crate::wasm_exec::is_lifecycle_hook(verb),
+        }
+    }
+}
+
 use crate::wasm_exec::{DeployError, DeployInfo, DeployOptions, InvokeError, VerbKind};
 
 /// A bare object's representation for one data-plane GET: its binary value, its
@@ -128,6 +148,9 @@ pub trait Executor: Send + Sync {
 
     /// The resolved verb's descriptor (`meta` property).
     fn verb_info(&self, route: &str) -> Option<VerbInfo>;
+    /// ADR-0111 D4: whether the verb `route` resolves to is a paused lifecycle hook.
+    /// Meta-only; never in `VerbInfo` or discovery.
+    fn verb_paused(&self, route: &str) -> bool;
 
     /// Replace an existing verb's code, preserving its other metadata.
     /// `deployed_by` (ADR-0089) is the identity performing this replace call.
@@ -136,6 +159,7 @@ pub trait Executor: Send + Sync {
         route: &str,
         wasm: &[u8],
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Replace a source-language verb's source (ADR-0024), preserving its other
@@ -147,6 +171,7 @@ pub trait Executor: Send + Sync {
         source: &[u8],
         media_type: &str,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Replace an existing verb's policy. `deployed_by` — see `replace_code`
@@ -156,6 +181,7 @@ pub trait Executor: Send + Sync {
         route: &str,
         policy: Policy,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>>;
 
     /// The resolved verb's declared data properties (`props` property; ADR-0020).
@@ -166,7 +192,15 @@ pub trait Executor: Send + Sync {
         &self,
         route: &str,
         props: Vec<PropertyDefRecord>,
+        writer: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>>;
+
+    /// ADR-0111 D3: move ONE verb's ownership `from` -> `to` as a single deployment-record
+    /// write, clearing `runs_as_owner` and the invoker grant and pausing a lifecycle hook. The
+    /// CALLER holds the ADR-0108 D11 per-verb critical section (`management::with_verb_key`).
+    /// `None` when the route has no stored deployment or its owner is no longer `from`.
+    fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>>;
 
     /// The full deployment record at EXACT `route` — current triple, owner,
     /// attribution, and the bounded history ring (ADR-0089 D3). Never blob
@@ -183,6 +217,7 @@ pub trait Executor: Send + Sync {
         target_source_sha256: Option<&str>,
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Remove a verb. `None` if it didn't exist; `Some(Err(_))` if the
@@ -358,6 +393,15 @@ pub trait Executor: Send + Sync {
         principal: &Principal,
         raw: bool,
     ) -> Option<(String, ObjectPolicyRecord, Option<String>)>;
+
+    /// ADR-0109 D10: the provenance record of `object_path` for
+    /// `GET /v1/<obj>?meta=provenance` (`object-provenance`), or `None` when the
+    /// object is absent or `principal` fails the object-level read gate -- the object's
+    /// own `$policy.read`, or its governing anchor's (ADR-0062), exactly the first test a
+    /// `GET` of it applies -- so a denial and an absent object are indistinguishable
+    /// (`404`). A legacy object (written before the feature) answers `Some({})`.
+    fn object_provenance(&self, object_path: &str, principal: &Principal)
+        -> Option<serde_json::Value>;
 
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
     /// `None` when it has none of its own. **Never** an inherited or default

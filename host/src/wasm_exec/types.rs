@@ -279,6 +279,9 @@ pub struct DeployOptions {
     /// Descriptor-visible (`invoker: true`) so a caller can inspect the grant
     /// before invoking. Default false.
     pub invoker_grant: bool,
+    /// ADR-0111 D4: the `paused` value to write. Every caller states it: `false`
+    /// (clear) for an owner code act, the prior value (carry) for a policy rewrite.
+    pub paused: bool,
     /// The authenticated subject performing THIS `deploy`/`deploy_source` call
     /// (ADR-0089 D1/D2) — `None` for an anonymous or bootstrap-time deploy.
     /// Recorded as `DeploymentRecord::deployed_by` only if the effective hash
@@ -287,6 +290,10 @@ pub struct DeployOptions {
     /// that is merely rewriting policy/props may pass its own identity here
     /// without it corrupting the CODE's attribution.
     pub deployed_by: Option<String>,
+    /// ADR-0109 D6 c: the delegation this write was made under, and the
+    /// rollback target's provenance. Default (no delegation, not a rollback)
+    /// for every write except a delegated one and a rollback.
+    pub stamp: crate::store::StampCtx,
 }
 
 /// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →

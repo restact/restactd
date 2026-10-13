@@ -197,6 +197,16 @@ jobs:
       # `cargo test --workspace` runs before any runner build, so it never
       # exercises them. `--test-threads=1`: each test spawns its own host on
       # its own ephemeral port; serial keeps this shared-runner box quiet.
+      # ADR-0109 U2 (whole-branch review B1/M1): the N1 no-secret pin spawns the real binary
+      # and deploys a JS verb, and `delegation_stamp_tests` (D6 b/c stamp sites, the b1_/n1_
+      # off-node pins, every process-isolation variant) gate on the built runner, so they
+      # SKIP in lint-test and postgres, which run before any runner exists. Run here with
+      # RESTACT_REQUIRE_JS=1 so a missing runner is a failure, never a vacuous green.
+      - name: ADR-0109 U2 delegation (no-secret pin + stamp tests, JS) — required
+        run: |
+          umask 022
+          RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0109_delegation_nosign -- --test-threads=1
+          RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- delegation_stamp_tests
       - name: ADR-0100 stage A guest-log/access-log (JS, process-level stderr) — required
         run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0100_guestlog_accesslog -- --test-threads=1
       # ADR-0100 B.6 cluster 7b close-out (review-B6-c7b.md m-7): both files
@@ -225,6 +235,18 @@ jobs:
       # own ephemeral port.
       - name: ADR-0100 B.6 cluster 7b close-out (JS, process-level stderr) — required
         run: RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0100_b6_c7b_final_sites --test adr0100_b6_c7a_secrets_bootstrap --test adr0100_b6_sec_log_hygiene --test adr0100_b6_c1_registrations_events --test adr0100_b6_c2_store_pg --test adr0100_b6_c5_wasm_guest --test adr0100_b6_c6_lib_boot --test adr0100_b6_c34_mgmt_invoke_egress_llm --test adr0100_span_stderr_unchanged --test adr0100_telemetry_boot -- --test-threads=4
+      # ADR-0109 U3 Task 7 (D6 a / D9 frames / D10 provenance): the `prov_` lib tests and the
+      # worker-wire binary test deploy JS verbs and, for the process-isolation legs, re-exec the
+      # host. lint-test's `cargo test --workspace` runs before any runner build and would skip
+      # them silently (the ruling-46 failure), so they are selected here with
+      # RESTACT_REQUIRE_JS=1. `deleg_a_hooks_own_writes_carry_the_actor` is U2's hook-actor
+      # pin, rewritten by Task 7. umask 022: the runner image's ambient umask is 002.
+      # ADR-0109 U3 Task 8 (D11 identity.actor()): the `idactor_` lib tests (JS verbs reading
+      # caller.actor(), both executor backends) and the native-verb test (it re-execs its own test
+      # binary as an embedder host) deploy JS verbs, so they are selected here with
+      # RESTACT_REQUIRE_JS=1 too (ruling 46).
+      - name: ADR-0109 U3 provenance + frame actor (JS, worker wire) — required
+        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- prov_ idactor_ deleg_a_hooks_own_writes_carry_the_actor && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0109_delegation_frames_worker --test adr0109_actor_native -- --test-threads=1
       # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
       # monty git dep), so a broken pin fails here with a clear message.
       - name: Build Python runner (TCB) — required
@@ -452,7 +474,11 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: umask 022 && cargo test -p restact-host --features postgres --lib grants
+        # ADR-0109 U2 (review M1): the multi-node delegation tests are filtered BY NAME, not by
+        # `deleg`: restact#255 makes the process-isolation variants fail under
+        # RESTACT_DATABASE_URL. They need no JS runner; a missing URL is a failure here
+        # (RESTACT_TEST_REQUIRE_PG, via backends_exclusive).
+        run: umask 022 && cargo test -p restact-host --features postgres --lib -- grants pg_a_ pg_an_ control_pg_
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component
@@ -461,6 +487,16 @@ jobs:
           tool: cargo-component
       - name: Build JS runner (TCB)
         run: bash scripts/build-js-runner.sh
+      # ADR-0109 U3 Task 7: the `prov_` tests loop `backends()`, which adds the PostgreSQL leg when
+      # the URL is named; REQUIRE_PG turns a missing database into a failure. The database URL is
+      # scoped to this step (restact#255: a process-isolation worker would inherit it and open the
+      # empty database), so the one process-isolation test is skipped here; the suites job runs it.
+      - name: ADR-0109 U3 provenance + frame actor against PostgreSQL (JS required)
+        env:
+          RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
+          RESTACT_PG_ALLOW_PLAINTEXT: "1"
+          RESTACT_TEST_REQUIRE_PG: "1"
+        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features postgres --lib -- prov_ idactor_ --skip prov_frames_under_process_isolation --skip idactor_frames_under_process_isolation
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove

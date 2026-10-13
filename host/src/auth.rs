@@ -193,6 +193,13 @@ struct Claims {
     aud: Option<AudClaim>,
     /// The confining path prefix (ADR-0092 D2) — present only on a sub-token.
     prefix: Option<String>,
+    /// ADR-0109 D4: `act` and `grant`, read ONLY on a verified delegated token
+    /// ([`verified_delegated_claims`]); on any other credential they are ignored,
+    /// never matchable and never recorded.
+    #[serde(default)]
+    act: Option<serde_json::Value>,
+    #[serde(default)]
+    grant: Option<serde_json::Value>,
 }
 
 /// A JWT `aud` claim: RFC 7519 §4.1.3 permits either a single string or an
@@ -286,6 +293,60 @@ pub(crate) fn is_verified_delegated(token: &str, secret: &[u8], now: u64) -> boo
         .is_ok_and(|(c, _)| c.aud.as_ref().is_some_and(|a| a.contains(DELEGATED_AUD)))
 }
 
+/// The claims of a VERIFIED delegated token that D4 compares to the stored grant.
+/// A claim that is missing or of the wrong shape is `None`, which the caller
+/// treats as `401` (a token this host issued always carries all three).
+#[derive(Debug)]
+pub(crate) struct DelegatedClaims {
+    pub(crate) sub: Option<String>,
+    pub(crate) act_sub: Option<String>,
+    pub(crate) grant: Option<String>,
+}
+
+/// `Some` only for a token whose signature and expiry verify AND whose `aud`
+/// contains [`DELEGATED_AUD`]. Anything else (not verified, not delegated) is
+/// `None`, so an unverified claim of delegation is never read.
+pub(crate) fn verified_delegated_claims(
+    token: &str,
+    secret: &[u8],
+    now: u64,
+) -> Option<DelegatedClaims> {
+    let (c, _) = verify_hs256(token.trim(), secret, now).ok()?;
+    if !c.aud.as_ref().is_some_and(|a| a.contains(DELEGATED_AUD)) {
+        return None;
+    }
+    Some(DelegatedClaims {
+        sub: c.sub,
+        act_sub: c
+            .act
+            .as_ref()
+            .and_then(|a| a.get("sub"))
+            .and_then(|s| s.as_str())
+            .map(String::from),
+        grant: c.grant.and_then(|g| g.as_str().map(String::from)),
+    })
+}
+
+/// Does `token`'s payload NAME the delegated audience, signature unchecked?
+/// Reading `aud` unverified is safe only because the one use is to REFUSE (D4:
+/// a trusted identity header together with such a bearer is `401`).
+pub(crate) fn names_delegated_aud(token: &str) -> bool {
+    let Some(p) = token.trim().split('.').nth(1) else {
+        return false;
+    };
+    let Ok(payload) = URL_SAFE_NO_PAD.decode(p) else {
+        return false;
+    };
+    match serde_json::from_slice::<serde_json::Value>(&payload) {
+        Ok(v) => match v.get("aud") {
+            Some(serde_json::Value::String(s)) => s == DELEGATED_AUD,
+            Some(serde_json::Value::Array(a)) => a.iter().any(|x| x.as_str() == Some(DELEGATED_AUD)),
+            _ => false,
+        },
+        Err(_) => false,
+    }
+}
+
 /// Build a CONFINED [`Principal`] from a validated sub-token's claims (ADR-0092
 /// D3). `prefix` MUST be present — a sub-token minted by this host always sets
 /// it ([`crate::sub_tokens::mint_sub_token`]); a malformed/foreign token
@@ -361,6 +422,12 @@ pub(crate) fn scalar_claims_from_value(v: &serde_json::Value) -> BTreeMap<String
     let mut out = BTreeMap::new();
     if let serde_json::Value::Object(map) = v {
         for (k, val) in map {
+            // ADR-0109 D4: "An `act` claim on any other credential is ignored: it
+            // is not matchable and not recorded." Only the delegated principal's
+            // `act` is ever read, and only by `verified_delegated_claims`.
+            if k == "act" {
+                continue;
+            }
             let s = match val {
                 serde_json::Value::String(s) => s.clone(),
                 serde_json::Value::Number(n) => n.to_string(),

@@ -249,7 +249,7 @@ async fn deploy_js_hdr(state: &Arc<AppState>, query: &str, hdr: (&str, &str), sr
 /// stand-in. Every span this facade mints is `tracing::info_span!` (INFO)
 /// and targeted at the facade module, so this filter still changes nothing
 /// any currently-pinned span/event assertion reads.
-fn install_capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
+pub(crate) fn install_capture() -> (CaptureLayer, tracing::subscriber::DefaultGuard) {
     let layer = CaptureLayer::new();
     let filtered = layer.clone().with_filter(crate::telemetry::export_filter());
     let subscriber = tracing_subscriber::registry().with(filtered);
@@ -4054,4 +4054,74 @@ fn export_filter_rejects_the_cluster_7a_guest_boot_target_via_constant() {
         "restact.guest.boot (via the real facade::TARGET_GUEST_BOOT constant) must never pass \
          export_filter: {events:?}"
     );
+}
+
+// =========================================================================
+// D9 - telemetry: caller_kind `delegated`, two auth-span attributes
+// =========================================================================
+
+/// D9 telemetry (reference host, not normative): the `restact.auth` span of a
+/// delegated request records `restact.caller.kind` = `delegated` (amending ADR-0100
+/// D4's closed list), `restact.auth.actor` = the actor and `restact.auth.grant_id`
+/// = the grant; `enduser.id` stays the subject. CONTROL (green today): an
+/// ordinary bearer records `user` and neither new attribute. Red today:
+/// `caller.kind` is `user` and the attributes are absent. Never a metric
+/// attribute: see `tests/adr0100_deleg_attrs_not_metric.rs`.
+#[tokio::test]
+async fn deleg_traces_the_auth_span_carries_delegated_kind_actor_and_grant_id() {
+    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
+    let st = crate::delegation_advert_tests::on(&store);
+    let (alice, bob) = (crate::grants_tests::uniq("alice"), crate::grants_tests::uniq("bob"));
+    let obj = crate::delegation_advert_tests::mine(&st, &crate::grants_tests::token(&alice)).await;
+    let (gid, dt) = crate::delegation_advert_tests::deleg(&st, &crate::grants_tests::token(&alice), &bob, serde_json::json!({})).await;
+    let uri = format!("/v1/{obj}");
+
+    let (layer, _guard) = install_capture();
+    let r = crate::grants_tests::send(crate::grants::test_router(&st), "GET", &uri, Some(&crate::grants_tests::token(&alice)), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let auths = layer.spans_named("restact.auth");
+    assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
+    assert_eq!(auths[0].fields.get("restact.caller.kind").map(String::as_str), Some("user"), "control: {:?}", auths[0].fields);
+    for k in ["restact.auth.actor", "restact.auth.grant_id"] {
+        assert!(!auths[0].fields.contains_key(k), "control: an ordinary request records no `{k}`: {:?}", auths[0].fields);
+    }
+
+    let (layer, _guard2) = install_capture();
+    let r = crate::grants_tests::send(crate::grants::test_router(&st), "GET", &uri, Some(&dt), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let auths = layer.spans_named("restact.auth");
+    assert_eq!(auths.len(), 1, "captured: {:?}", layer.spans());
+    let f = &auths[0].fields;
+    assert_eq!(f.get("restact.caller.kind").map(String::as_str), Some("delegated"), "D9: {f:?}");
+    assert_eq!(f.get("restact.auth.actor").map(String::as_str), Some(bob.as_str()), "D9: {f:?}");
+    assert_eq!(f.get("restact.auth.grant_id").map(String::as_str), Some(gid.as_str()), "D9: {f:?}");
+    assert_eq!(f.get("enduser.id").map(String::as_str), Some(alice.as_str()), "the subject stays the end user: {f:?}");
+}
+
+/// D9: a REFUSED delegated token (revoked grant) records no actor/grant id as if
+/// it had authenticated; it records the rejected outcome like any failed auth
+/// and never `delegated`. Red today only through the first, positive half (the
+/// live token must record `delegated`); the refusal half is green.
+#[tokio::test]
+async fn deleg_traces_a_refused_delegated_token_never_records_delegated() {
+    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::MemStore::new());
+    let st = crate::delegation_advert_tests::on(&store);
+    let (alice, bob) = (crate::grants_tests::uniq("alice"), crate::grants_tests::uniq("bob"));
+    let obj = crate::delegation_advert_tests::mine(&st, &crate::grants_tests::token(&alice)).await;
+    let (gid, dt) = crate::delegation_advert_tests::deleg(&st, &crate::grants_tests::token(&alice), &bob, serde_json::json!({})).await;
+    let uri = format!("/v1/{obj}");
+    {
+        let (layer, _g) = install_capture();
+        assert_eq!(crate::grants_tests::send(crate::grants::test_router(&st), "GET", &uri, Some(&dt), None).await.status, StatusCode::OK);
+        let a = layer.spans_named("restact.auth");
+        assert_eq!(a[0].fields.get("restact.caller.kind").map(String::as_str), Some("delegated"), "{:?}", a[0].fields);
+    }
+    assert_eq!(crate::grants_tests::call(&st, "DELETE", &format!("/v1/tokens/grants/{gid}"), Some(&crate::grants_tests::token(&alice)), None).await.status, StatusCode::NO_CONTENT);
+    let (layer, _g) = install_capture();
+    let r = crate::grants_tests::send(crate::grants::test_router(&st), "GET", &uri, Some(&dt), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text);
+    for a in layer.spans_named("restact.auth") {
+        assert_ne!(a.fields.get("restact.caller.kind").map(String::as_str), Some("delegated"), "a refused token is not a delegated caller: {:?}", a.fields);
+        assert!(!a.fields.contains_key("restact.auth.actor"), "{:?}", a.fields);
+    }
 }

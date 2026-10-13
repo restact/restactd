@@ -43,9 +43,15 @@ additions rather than a version bump or a sibling package.
   (ADR-0023). ACL-, scope- (`instance`/`shared`), and `final`-aware, evaluated against the
   runs-as-caller principal. The first member of the "world"/object-graph capability tier.
 - **`identity`** — read-only view of the runs-as-caller principal (`subject`/`is-anonymous`/
-  `roles`/`scopes`/`claim`); **ambient** like `host`, not gated (ADR-0027). It reveals no new
-  authority — the verb already executes *as* this caller — so it is linked with no deploy-time
-  grant or attenuation; a verb still imports it, so it stays visible in the manifest.
+  `roles`/`scopes`/`groups`/`claim`); **ambient** like `host`, not gated (ADR-0027). These reveal
+  no new authority — the verb already executes *as* this caller — so they are linked with no
+  deploy-time grant or attenuation; a verb still imports it, so it stays visible in the manifest.
+  `groups` is advertised as `caller-groups`. Two methods disclose a second identity:
+  `invoker` (ADR-0084) names the frame originator and is the one non-ambient method — none
+  unless the reading verb was deployed with the `?invoker=1` grant (`identity-invoker`);
+  `actor` (ADR-0109 D11) names the delegation actor whose grant bounds the frame, and is
+  ambient — it discloses the actor id only, never the delegating subject (`identity-actor`;
+  ADR-0109 honest limit 16 lists who can see it).
 - **`event`** — `publish(topic, name, data)` to the event bus; **gated** like `compose`/`object`
   (ADR-0039), and subject to function purity (a `function` may not publish). Added additively in
   [`event.wit`](event.wit) as the `plugin-object-event` / `plugin-object-compose-event` worlds.

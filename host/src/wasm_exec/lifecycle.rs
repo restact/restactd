@@ -160,6 +160,14 @@ impl WasmtimeExecutor {
                     crate::events::EventBus::new()
                 },
             ),
+            // ADR-0109 D12: a parent's `serve()` overrides this with its computed
+            // liveness; a `RESTACT_ISOLATION=process` worker gets that value
+            // explicitly as `RESTACT_DELEGATION=on|off` from its parent's spawn.
+            // Fails CLOSED: an unparseable value reads as off.
+            delegation_enabled: crate::grants::parse_delegation_switch(
+                std::env::var("RESTACT_DELEGATION").ok().as_deref(),
+            )
+            .unwrap_or(false),
             // Lifecycle-hook firing (ADR-0035/0039), on unless RESTACT_LIFECYCLE_HOOKS
             // is off/0/false/no. Mirrors the AppState flag the discovery document
             // advertises, but lives here because firing happens in the engine.
@@ -485,8 +493,26 @@ impl WasmtimeExecutor {
         let granted_data = rec.granted_data && declares_data(&imports);
         let granted_event = rec.granted_event && declares_event(&imports);
         let granted_llm = rec.granted_llm && declares_llm(&imports);
-        let data_properties: Vec<PropertyDef> =
-            rec.data_properties.iter().map(|p| p.to_def()).collect();
+        // ADR-0111 F5: `$`-prefixed names are host-reserved; the management API
+        // refuses new declarations of them, and a legacy stored one is dropped
+        // here (inert) so it can never govern a data-plane write.
+        let data_properties: Vec<PropertyDef> = rec
+            .data_properties
+            .iter()
+            .filter(|p| {
+                let reserved = p.name.starts_with('$');
+                if reserved {
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: dropping legacy declaration of reserved property '{}' on route '{}' (names beginning with '$' are host-reserved)",
+                        crate::egress::escape_field(&p.name),
+                        crate::egress::escape_field(&rec.route)
+                    );
+                }
+                !reserved
+            })
+            .map(|p| p.to_def())
+            .collect();
         let (object_path, verb) = split_route(&rec.route);
         self.ctx.registry.insert(
             object_path,
@@ -509,6 +535,8 @@ impl WasmtimeExecutor {
                 data_properties,
                 runs_as_owner: rec.runs_as_owner,
                 invoker_grant: rec.invoker_grant,
+                elevated: rec.delegation.stamp.clone(),
+                paused: rec.paused,
                 native: None,
             },
         );

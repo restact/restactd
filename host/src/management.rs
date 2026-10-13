@@ -511,6 +511,20 @@ fn current_code_etag(state: &Arc<AppState>, route: &str) -> Option<String> {
         .map(|sha| format!("\"{sha}\""))
 }
 
+/// ADR-0109 D6 c: the delegation a management write is made under -- the grant,
+/// its actor, and the grant's subject (the authenticated principal of a delegated
+/// request) -- or `None` for a non-delegated credential.
+fn delegated_write(
+    deleg: &Option<crate::delegation::Delegation>,
+    principal: &Principal,
+) -> Option<store::DelegatedWrite> {
+    deleg.as_ref().map(|d| store::DelegatedWrite {
+        grant: d.grant.clone(),
+        actor: d.actor.clone(),
+        subject: principal.label().to_string(),
+    })
+}
+
 /// Management plane: upload + register a verb component.
 ///
 /// ADR-0100 B3: `POST /v1/modules` is a standalone route (not
@@ -542,7 +556,7 @@ pub(crate) async fn upload_module(
     // `auth_span`, then enter `deploy_span` only for the post-auth work.
     async move {
         // The uploader becomes the verb's owner (anonymous if unauthenticated).
-        let principal = match authenticate_request(&state, &headers).await {
+        let (principal, deleg) = match authenticate_request(&state, &headers).await {
             Ok(p) => p,
             Err(resp) => return resp,
         };
@@ -559,8 +573,8 @@ pub(crate) async fn upload_module(
         // against); every other outcome records the fixed
         // `UNRESOLVED_ROUTE` sentinel instead.
         let route_pattern = p.verb.clone();
-        let caller_kind = crate::telemetry::facade::caller_kind(&principal);
-        let resp = upload_module_inner(state, p, raw_query, headers, body, principal)
+        let caller_kind = crate::telemetry::facade::caller_kind_for(&principal, deleg.as_ref());
+        let resp = upload_module_inner(state, p, raw_query, headers, body, principal, deleg)
             .instrument(deploy_span)
             .await;
         let success = resp.status().is_success();
@@ -585,9 +599,15 @@ async fn upload_module_inner(
     headers: HeaderMap,
     body: Bytes,
     principal: Principal,
+    deleg: Option<crate::delegation::Delegation>,
 ) -> Response {
     // ADR-0092 D4: verb deployment is never permitted for a sub-token.
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, &p.verb) {
+        return resp;
+    }
+    // ADR-0109 D5: a deployment is a change, refused to a read-only grant before
+    // policy or existence is consulted.
+    if let Some(resp) = crate::delegation::deny_change(&deleg, &axum::http::Method::POST, &p.verb) {
         return resp;
     }
     // M3: on a server with auth configured, an anonymous caller may not deploy —
@@ -785,7 +805,11 @@ async fn upload_module_inner(
         description,
         runs_as_owner,
         invoker_grant,
+        paused: false,
         deployed_by,
+        // ADR-0109 D6 c: a deployment under delegation stamps (when it leaves
+        // the verb elevated) and records its provenance.
+        stamp: crate::store::StampCtx { via: delegated_write(&deleg, &principal), rollback_of: None },
     };
     // `application/wasm` is a component, deployed directly. Any other media type
     // is SOURCE for a language the host interprets via a shared runtime
@@ -864,7 +888,7 @@ async fn upload_module_inner(
                 });
             }
             // D2: an authorized non-owner replacement is a CODE grant, never an
-            // ownership transfer, a policy reset, or a loan of the owner's
+            // ownership change, a policy reset, or a loan of the owner's
             // execution authority. The owner branch keeps today's semantics
             // unchanged (including anonymous callers replacing an
             // anonymous-owned verb on a no-auth host).
@@ -990,6 +1014,9 @@ async fn upload_module_inner(
                 detail: "per-tenant quota exhausted".to_string(),
             });
         }
+        // ADR-0109 D9: the auto-created object's `onCreate` is a write the delegated
+        // request itself made, so it carries the actor like any data-plane write.
+        let req_actor = opts.stamp.via.as_ref().map(|v| v.actor.clone());
         let info = (if want_wasm {
             exec.deploy(&verb, &bytes, opts)
         } else {
@@ -997,7 +1024,10 @@ async fn upload_module_inner(
         })
         .map_err(GateOrDeploy::Deploy)?;
         if let Some(obj) = auto_obj {
-            if let Err(e) = exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None) {
+            let put = crate::delegation::with_request_actor(req_actor, || {
+                exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None)
+            });
+            if let Err(e) = put {
                 // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix B-2(a)):
                 // `obj` is the DEPLOYER's own route's object path
                 // (`RESTACT_OBJECT_BINDING=auto-create`) -- can carry a raw
@@ -1091,12 +1121,14 @@ async fn upload_module_inner(
 
 /// The verb-property management plane (Milestone F-1): code (GET/PUT/DELETE),
 /// policy (GET/PUT), meta (GET). Each access is governed by the verb's policy.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn property_op(
     state: &Arc<AppState>,
     route: &str,
     prop: &str,
     method: &Method,
     principal: &Principal,
+    deleg: &Option<crate::delegation::Delegation>,
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1127,12 +1159,12 @@ pub(crate) fn property_op(
             .map(|i| i.route)
             .unwrap_or_else(|| crate::telemetry::facade::UNRESOLVED_ROUTE.to_string())
     });
-    let resp = property_op_inner(state, route, prop, method, principal, headers, body);
+    let resp = property_op_inner(state, route, prop, method, principal, deleg, headers, body);
     if let Some(op) = lifecycle_op {
         crate::telemetry::facade::record_lifecycle(
             op,
             resp.status().is_success(),
-            crate::telemetry::facade::caller_kind(principal),
+            crate::telemetry::facade::caller_kind_for(principal, deleg.as_ref()),
             route_pattern.as_deref().unwrap_or(crate::telemetry::facade::UNRESOLVED_ROUTE),
         );
     }
@@ -1146,12 +1178,14 @@ pub(crate) fn property_op(
 /// a registration at the concrete key), which is the key a `POST /v1/modules` to
 /// that path locks, so only the exact key serializes the two. A write at an
 /// instance path only READS the definition, so it needs no lock on it.
+#[allow(clippy::too_many_arguments)]
 fn property_op_inner(
     state: &Arc<AppState>,
     route: &str,
     prop: &str,
     method: &Method,
     principal: &Principal,
+    deleg: &Option<crate::delegation::Delegation>,
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1164,17 +1198,21 @@ fn property_op_inner(
             | ("rollback", &Method::POST)
     );
     if !mutates {
-        return property_op_locked(state, route, prop, method, principal, headers, body);
+        return property_op_locked(state, route, prop, method, principal, deleg, headers, body);
     }
-    with_verb_key(route, || property_op_locked(state, route, prop, method, principal, headers, body))
+    with_verb_key(route, || {
+        property_op_locked(state, route, prop, method, principal, deleg, headers, body)
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn property_op_locked(
     state: &Arc<AppState>,
     route: &str,
     prop: &str,
     method: &Method,
     principal: &Principal,
+    deleg: &Option<crate::delegation::Delegation>,
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1289,6 +1327,8 @@ fn property_op_locked(
     // `deploy_source` discard it on a call that doesn't change the effective
     // hash triple (see `DeploymentRecord::apply_history`).
     let deployed_by = if principal.is_anonymous() { None } else { Some(principal.label().to_string()) };
+    // ADR-0109 D6 c: the delegation this write is made under, if any.
+    let via = delegated_write(deleg, principal);
 
     match (prop, method) {
         ("code", &Method::GET) => {
@@ -1420,9 +1460,9 @@ fn property_op_locked(
                 return invoke_error_to_problem(route, InvokeError::Quota(hit));
             }
             let put_result = if is_wasm {
-                state.exec.replace_code(route, &body, deployed_by.clone())
+                state.exec.replace_code(route, &body, deployed_by.clone(), via.clone())
             } else {
-                state.exec.replace_source(route, &body, media, deployed_by.clone())
+                state.exec.replace_source(route, &body, media, deployed_by.clone(), via.clone())
             };
             if matches!(put_result, Some(Ok(_))) {
                 state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
@@ -1523,7 +1563,8 @@ fn property_op_locked(
             // the host with its own registry (the `policy` property row already
             // reads `read, manage`) and closes the owner-reassignment /
             // owner-lockout hole a `write`-grantee would otherwise have via the
-            // body's `owner` field (`parse_policy_body` below).
+            // body's `owner` field (`parse_policy_body` below, which since ADR-0111 D1
+            // refuses any owner change outright).
             if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
                 return r;
             }
@@ -1537,13 +1578,27 @@ fn property_op_locked(
             }
             let np = match parse_policy_body(&body, &policy) {
                 Ok(p) => p,
-                Err(m) => return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route),
+                Err(PolicyBodyError::Invalid(m)) => {
+                    return problem(StatusCode::BAD_REQUEST, "invalid-input", m, route)
+                }
+                // ADR-0111 D1: ownership is fixed; nothing in the body applies.
+                Err(PolicyBodyError::OwnerChange) => {
+                    return problem(
+                        StatusCode::FORBIDDEN,
+                        "forbidden",
+                        format!("the owner of '{route}' cannot be changed (ownership is fixed)"),
+                        route,
+                    )
+                }
             };
-            match state.exec.set_policy(route, np.clone(), deployed_by.clone()) {
+            match state.exec.set_policy(route, np.clone(), deployed_by.clone(), via.clone()) {
                 Some(Ok(())) => {
                     // Read back, so the tag equals the next GET's.
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
                     no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
+                }
+                Some(Err(DeployError::Conflict(m))) => {
+                    problem(StatusCode::CONFLICT, "conflict", m, route)
                 }
                 Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
@@ -1554,10 +1609,22 @@ fn property_op_locked(
                 return r;
             }
             match state.exec.verb_info(route) {
-                Some(info) => json_response(
-                    StatusCode::OK,
-                    serde_json::json!({ "route": info.route, "verb": verb_descriptor_json(state, &info) }),
-                ),
+                Some(info) => {
+                    let mut verb = verb_descriptor_json(state, &info);
+                    // ADR-0109 D6 c: the stamp's visible trace -- the ACTOR only,
+                    // never the grant id (D10's rule); omitted when unstamped.
+                    if let Some(st) = &info.elevated {
+                        verb["boundVia"] = serde_json::Value::String(st.actor.clone());
+                    }
+                    // ADR-0111 D4: meta-only, present only while paused.
+                    if state.exec.verb_paused(route) {
+                        verb["paused"] = serde_json::Value::Bool(true);
+                    }
+                    json_response(
+                        StatusCode::OK,
+                        serde_json::json!({ "route": info.route, "verb": verb }),
+                    )
+                }
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }
         }
@@ -1612,7 +1679,7 @@ fn property_op_locked(
                     route,
                 );
             }
-            match state.exec.set_properties(route, props) {
+            match state.exec.set_properties(route, props, deployed_by.clone(), via.clone()) {
                 Some(Ok(())) => {
                     // The new validator is read back from the store, so it equals the
                     // next GET's even if the host normalizes the declarations.
@@ -1708,6 +1775,7 @@ fn property_op_locked(
                 target.source_sha256.as_deref(),
                 target.source_media_type.as_deref(),
                 deployed_by.clone(),
+                via.clone(),
             );
             if matches!(rollback_result, Some(Ok(_))) {
                 state.exec.quota_debit(principal.label(), DEPLOY_FUEL);
@@ -1943,15 +2011,33 @@ fn parse_action(v: &serde_json::Value, key: &str, default: &[Subject]) -> Result
         .collect()
 }
 
+/// Why a verb-policy body was refused (ADR-0111 D1).
+enum PolicyBodyError {
+    /// `400` `invalid-input`.
+    Invalid(String),
+    /// `403` `forbidden`: the `owner` member names a different owner.
+    OwnerChange,
+}
+
 /// Parse a verb-policy body; missing action keys keep the current values.
-fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, String> {
-    let v: serde_json::Value =
-        serde_json::from_slice(body).map_err(|e| format!("invalid policy JSON: {e}"))?;
+/// `owner` (ADR-0111 D1): absent keeps it, an exactly-equal string is a no-op,
+/// a different string is `OwnerChange`, any other JSON type is invalid.
+fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBodyError> {
+    let v: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| PolicyBodyError::Invalid(format!("invalid policy JSON: {e}")))?;
+    match v.get("owner") {
+        None => {}
+        Some(serde_json::Value::String(o)) if *o == current.owner => {}
+        Some(serde_json::Value::String(_)) => return Err(PolicyBodyError::OwnerChange),
+        Some(_) => {
+            return Err(PolicyBodyError::Invalid("'owner' must be a string".into()));
+        }
+    }
     Ok(Policy {
-        owner: v.get("owner").and_then(|x| x.as_str()).unwrap_or(&current.owner).to_string(),
-        read: parse_action(&v, "read", &current.read)?,
-        execute: parse_action(&v, "execute", &current.execute)?,
-        write: parse_action(&v, "write", &current.write)?,
+        owner: current.owner.clone(),
+        read: parse_action(&v, "read", &current.read).map_err(PolicyBodyError::Invalid)?,
+        execute: parse_action(&v, "execute", &current.execute).map_err(PolicyBodyError::Invalid)?,
+        write: parse_action(&v, "write", &current.write).map_err(PolicyBodyError::Invalid)?,
     })
 }
 
@@ -1971,6 +2057,14 @@ fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String
     // value on its definition object, so `inherit` on it is contradictory — reject
     // it deterministically rather than silently ignore.
     for p in &props {
+        // `$`-prefixed names are reserved (ADR-0111 / restact#254 F5): a declared `final`
+        // `$owner` would make the owner's own restatement of it a 409.
+        if p.name.starts_with('$') {
+            return Err(format!(
+                "property '{}' is reserved: names beginning '$' cannot be declared",
+                p.name
+            ));
+        }
         if p.inherit && p.scope == "shared" {
             return Err(format!(
                 "property '{}' declares inherit on a shared scope; inherit applies only to instance scope",
@@ -2031,6 +2125,11 @@ fn deployment_history_json(rec: &store::DeploymentRecord) -> serde_json::Value {
     if let Some(by) = &rec.deployed_by {
         v["deployedBy"] = serde_json::Value::String(by.clone());
     }
+    // ADR-0109 D9: the actor of the delegated credential that deployed the
+    // current code, beside `deployedBy` (the subject). Never a grant id.
+    if let Some(via) = &rec.delegation.prov.via {
+        v["deployedVia"] = serde_json::Value::String(via.clone());
+    }
     if let Some(t) = rec.first_deployed_at_unix {
         v["firstDeployedAtUnix"] = serde_json::Value::Number(t.into());
     }
@@ -2057,10 +2156,38 @@ fn history_entry_json(e: &store::DeploymentHistoryEntry) -> serde_json::Value {
     if let Some(by) = &e.deployed_by {
         v["deployedBy"] = serde_json::Value::String(by.clone());
     }
+    if let Some(via) = &e.delegation.via {
+        v["deployedVia"] = serde_json::Value::String(via.clone());
+    }
     if let Some(t) = e.code_deployed_at_unix {
         v["codeDeployedAtUnix"] = serde_json::Value::Number(t.into());
     }
     v
+}
+
+#[cfg(test)]
+mod parse_props_tests {
+    use super::parse_props_body;
+
+    /// restact#254 F5: a `$`-prefixed name is reserved, never a declarable property. Declaring a
+    /// `final` `$owner` would make the owner's own restatement of it a 409.
+    #[test]
+    fn a_dollar_prefixed_name_is_refused() {
+        for body in [
+            &br#"[{"name":"$owner"}]"#[..],
+            &br#"[{"name":"ok"},{"name":"$policy","final":true}]"#[..],
+            &br#"{"dataProperties":[{"name":"$x"}]}"#[..],
+        ] {
+            let err = parse_props_body(body).expect_err(&String::from_utf8_lossy(body));
+            assert!(err.contains('$'), "name the offender: {err}");
+        }
+    }
+
+    #[test]
+    fn ordinary_names_still_parse() {
+        let got = parse_props_body(br#"[{"name":"count","scope":"shared"},{"name":"a$b"}]"#).expect("parse");
+        assert_eq!(got.len(), 2);
+    }
 }
 
 #[cfg(test)]
@@ -2092,7 +2219,9 @@ mod store_error_tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -2127,6 +2256,7 @@ mod store_error_tests {
             "code",
             &Method::DELETE,
             &Principal::anonymous(),
+            &None,
             &HeaderMap::new(),
             Bytes::new(),
         );

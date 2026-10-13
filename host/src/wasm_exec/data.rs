@@ -226,6 +226,15 @@ impl WasmtimeExecutor {
         self.ctx.object_set_at_if(path, name, value, expected, principal)
     }
 
+    /// ADR-0109 D10: see [`crate::executors::Executor::object_provenance`].
+    pub fn object_provenance(
+        &self,
+        object_path: &str,
+        principal: &Principal,
+    ) -> Option<serde_json::Value> {
+        self.ctx.object_provenance(object_path, principal)
+    }
+
     /// ADR-0094 D1 rule 1: the object's OWN stored `$policy` string, or `None`
     /// when it has none — see the trait doc on
     /// [`crate::executors::Executor::object_own_policy_raw`] for why this is
@@ -658,6 +667,9 @@ impl WasmtimeExecutor {
             }
             fresh.entry("$owner".to_string()).or_insert_with(|| caller.clone());
             check_object_size(&fresh)?;
+            // ADR-0109 D10: the mediated secrets-mount write is a committed
+            // mutation too; stamped into the very map `put_attrs` writes.
+            crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), crate::delegation::request_actor().as_deref(), was_created);
             self.ctx
                 .store
                 .put_attrs(object_path, &fresh)
@@ -1205,12 +1217,13 @@ impl ExecCtx {
         // Was-created (ADR-0035): true iff the object had NO stored data before this
         // write — the same notion of existence the object listing (`GET /v1`) uses, so
         // a `PUT` to an object that already exists (however it was first written —
-        // data-plane PUT, `object.set-at`, OR the buffered `object.set`, which does
-        // NOT stamp `$owner`) is correctly an `onChange`, not an `onCreate`. Decided
+        // data-plane PUT, `object.set-at`, OR the buffered `object.set`, which stamps
+        // `$owner` only when it creates) is correctly an `onChange`, not an `onCreate`. Decided
         // UNDER the write lock that serializes the write, so the classification can't
         // race a concurrent first PUT (a pre-read outside the lock could mis-fire
         // `onCreate` twice).
         let mut was_created = false;
+        let actor = crate::delegation::request_actor();
         // The whole reload→validate→merge→persist runs under the object's write lock
         // (ADR-0050: a per-process mutex today, a cross-node `pg_advisory_lock` on the
         // PostgreSQL backend — so two nodes incrementing one object can't lose an
@@ -1313,10 +1326,20 @@ impl ExecCtx {
             for (name, value) in &incoming {
                 fresh.insert(name.clone(), value.clone());
             }
-            fresh
-                .entry("$owner".to_string())
-                .or_insert_with(|| caller.to_string());
+            // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only. A
+            // write to an existing ownerless (legacy) object never records its writer
+            // as owner -- that object stays owned by the anonymous identity.
+            if was_created {
+                fresh
+                    .entry("$owner".to_string())
+                    .or_insert_with(|| caller.to_string());
+            }
             check_object_size(&fresh)?;
+            // ADR-0109 D10: provenance is stamped into the very map `put_attrs`
+            // writes below, so it commits atomically with the write it describes,
+            // on every backend; a refusal above returned before this line. The
+            // actor is the delegation record of the write's frame or request.
+            crate::provenance::stamp(&mut fresh, principal.subject.as_deref(), actor.as_deref(), was_created);
             // ADR-0100 D4: `restact.store.op` wraps the actual store write —
             // this is the SHARED core behind the data-plane `PUT`/`If-Match` and
             // the verb-tier `object.set-at`/`object.set-at-if`, so one wiring site
@@ -1387,6 +1410,7 @@ impl ExecCtx {
             content_type.to_string()
         };
         let mut created = false;
+        let actor = crate::delegation::request_actor();
         self.coordinator.with_locks(&[path], &mut || {
             let mut attrs = self
                 .store
@@ -1447,14 +1471,21 @@ impl ExecCtx {
                     detail: e.detail,
                 });
             }
-            let owner = owner_existing.unwrap_or_else(|| caller.clone());
+            // ADR-0111 D1 / restact#254 F1: ownership is recorded on CREATE only; a blob
+            // PUT onto an existing ownerless object never records its writer.
+            let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
             self.store
                 .put_blob(&sha, &bytes)
                 .map_err(|e| InvokeError::Trap(e.to_string()))?;
             attrs.insert("$blob".to_string(), sha.clone());
             attrs.insert("$blob-type".to_string(), ct.clone());
             attrs.insert("$blob-size".to_string(), bytes.len().to_string());
-            attrs.entry("$owner".to_string()).or_insert(owner);
+            if let Some(owner) = owner {
+                attrs.entry("$owner".to_string()).or_insert(owner);
+            }
+            // ADR-0109 D10: a blob write is a committed mutation (no lifecycle
+            // event, but provenance), stamped into the map written below.
+            crate::provenance::stamp(&mut attrs, principal.subject.as_deref(), actor.as_deref(), created);
             self.store
                 .put_attrs(path, &attrs)
                 .map_err(|e| InvokeError::Trap(e.to_string()))
@@ -1496,6 +1527,30 @@ impl ExecCtx {
             .unwrap_or_else(|| "application/octet-stream".to_string());
         let bytes = self.store.get_blob(sha).ok()??;
         Some((ct, bytes))
+    }
+
+    /// ADR-0109 D10: the provenance record of an object, or `None` when it is absent or
+    /// `principal` fails the object-level read gate (`object_read_allowed`: the object's
+    /// own `$policy.read`, or the governing anchor's under ADR-0062) -- the very first
+    /// test a `GET` applies, so a denial and an absent object are indistinguishable.
+    /// A per-property ACL that hides every VALUE does not hide the record, as on a `GET`
+    /// (which answers `200` there too).
+    pub(crate) fn object_provenance(
+        &self,
+        path: &str,
+        principal: &Principal,
+    ) -> Option<serde_json::Value> {
+        if !is_addressable_object_path(path) {
+            return None;
+        }
+        let attrs = self.store.get_attrs(path).ok()?;
+        // Existence and the object-level read gate, the very test a JSON or a
+        // binary GET of this object applies first: a stranger gets what a GET
+        // gets, and the facet is no existence or authorization oracle.
+        if attrs.is_empty() || !self.object_read_allowed(path, &attrs, principal) {
+            return None;
+        }
+        Some(crate::provenance::body(&attrs))
     }
 
     /// Read a bare object's representation in a SINGLE `get_attrs` (review Perf-M1): the
@@ -2465,7 +2520,7 @@ impl EffectivePolicy<'_> {
 /// atomic-invocation foreign-write check). Pure: no I/O, no locks, no mutation;
 /// the caller owns merge, `$owner` stamping, size caps, and persistence.
 ///
-/// Gates, in order: the `$owner` ownership-transfer rule (current-owner-only);
+/// Gates, in order: the `$owner` ownership-is-fixed rule (ADR-0111 D1);
 /// then per name — a DECLARED property's shared-scope refusal + write ACL
 /// (registry-wide, against the declaring owner, with `current` as the `prop:`
 /// matcher context) + `final`; an UNDECLARED one's reserved-name refusal
@@ -2498,18 +2553,18 @@ pub(crate) fn check_object_write(
     // so a PUT with N undeclared properties mints exactly ONE
     // `restact.policy` span for the whole call, not one per property.
     let mut object_write_allowed: Option<bool> = None;
-    // Ownership transfer (ADR-0034): `$owner` is a client-writable reserved
-    // field like `$policy`, but gated TIGHTER — only the CURRENT owner may
-    // reassign it (an unowned object's first writer may assign it). A mere
-    // write-manager (admitted by `$policy.write`) cannot seize ownership; this
-    // is the more restrictive default. Verbs can't reach this — `set`/`set-at`
-    // reject all reserved names. The new owner must be a non-empty subject
-    // (validated upstream, `data_plane_op`).
-    if incoming.contains_key("$owner") {
+    // Ownership is fixed (ADR-0111 D1): `$owner` is still accepted on the wire,
+    // but only as a no-op restatement. It is admitted when (1) the caller is the
+    // object's current effective owner (an unowned object's owner is
+    // `anonymous`) and (2) the value (already trimmed upstream, `data_plane_op`)
+    // equals that owner. Everything else is one refusal, so a non-owner learns
+    // nothing about who the owner is. Verbs can't reach this: `set`/`set-at`
+    // reject all reserved names.
+    if let Some(incoming_owner) = incoming.get("$owner") {
         let current_owner = object_owner.as_deref().unwrap_or("anonymous");
-        if current_owner != caller {
+        if current_owner != caller || incoming_owner != current_owner {
             return Err(InvokeError::Forbidden(format!(
-                "'{caller}' may not transfer ownership of '{object_path}' (owner only)"
+                "'{caller}' may not change the owner of '{object_path}' (ownership is fixed)"
             )));
         }
     }
@@ -2537,8 +2592,8 @@ pub(crate) fn check_object_write(
             }
             None => {
                 if name == "$owner" {
-                    // Ownership transfer — gated above (current-owner-only), NOT
-                    // by `$policy.write`, so a write-manager can't seize it.
+                    // `$owner` restatement — gated above (current owner, same
+                    // value), NOT by `$policy.write`.
                 } else {
                     // `$policy` and `$owner` are the only reserved fields a
                     // client may write (ADR-0031/ADR-0034); every other `$`-name
@@ -2554,7 +2609,15 @@ pub(crate) fn check_object_write(
                     // the object's own write-policy self-gate below.
                     if name == "$policy" && policy_write_authorized {
                         // authorized by the caller's manage check — allow.
-                    } else if object_owner.is_some() {
+                    } else if object_owner.is_some()
+                        || (name == "$policy" && !current.is_empty())
+                    {
+                        // ADR-0111: an EXISTING ownerless object is owned by the
+                        // anonymous identity, so a `$policy` write on it runs the same
+                        // owner-gated check (`effective` resolves a missing owner to
+                        // `anonymous`). Data-member writes on it keep first-writer
+                        // semantics (skipped above); a creating write (empty `current`)
+                        // is admitted by the creation gate, not here.
                         // Object-level write gate on the EFFECTIVE policy (own,
                         // inherited, or default; the owner it resolves against is
                         // embedded in `effective`). Owner-only until owned —
@@ -2608,16 +2671,28 @@ fn max_blob_bytes() -> usize {
         .unwrap_or(8 * 1024 * 1024)
 }
 
+/// The object-size caps (keys and bytes) over the attribute map about to be stored.
+/// The host-owned provenance record (ADR-0109 D10) is excluded from BOTH counts: it is
+/// stamped after this check at every write site, so counting it here would let one write
+/// store an object whose NEXT write is refused (the stored map would already exceed the
+/// cap the check sees). It is a facet only, never part of a representation, so the cap
+/// users see stays the documented one; the record itself is bounded (two members of two
+/// ids and a timestamp).
 pub(crate) fn check_object_size(
     merged: &BTreeMap<String, String>,
 ) -> std::result::Result<(), InvokeError> {
-    if merged.len() > MAX_OBJECT_KEYS {
+    let host_owned = |k: &String| k.as_str() == crate::provenance::ATTR;
+    let keys = merged.keys().filter(|k| !host_owned(k)).count();
+    if keys > MAX_OBJECT_KEYS {
         return Err(InvokeError::TooLarge(format!(
-            "object would have {} properties; limit is {MAX_OBJECT_KEYS}",
-            merged.len()
+            "object would have {keys} properties; limit is {MAX_OBJECT_KEYS}"
         )));
     }
-    let bytes: usize = merged.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let bytes: usize = merged
+        .iter()
+        .filter(|(k, _)| !host_owned(k))
+        .map(|(k, v)| k.len() + v.len())
+        .sum();
     if bytes > MAX_OBJECT_BYTES {
         return Err(InvokeError::TooLarge(format!(
             "object data is {bytes} bytes; limit is {MAX_OBJECT_BYTES}"
@@ -2721,6 +2796,8 @@ mod tests {
             data_properties: vec![prop],
             runs_as_owner: false,
             invoker_grant: false,
+            elevated: None,
+            paused: false,
             native: None,
         }
     }
@@ -3202,7 +3279,9 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -3297,7 +3376,7 @@ mod tests {
         // A rolls back to v1 (demo) — this MUST persist + notify exactly like a
         // redeploy, or B would never converge on it below.
         let result = node_a
-            .rollback("gizmos:run", &demo_sha, None, None, Some("alice".to_string()))
+            .rollback("gizmos:run", &demo_sha, None, None, Some("alice".to_string()), None)
             .expect("rollback finds the existing verb")
             .expect("rollback succeeds: the target is a valid history entry");
         assert_eq!(result.sha256, demo_sha);
@@ -3374,7 +3453,7 @@ mod tests {
         // carries — if the source branch ever called
         // get_blob(target.sha256), this panics via .expect() below.
         let info = exec
-            .rollback("rb:src", &bogus_runner_sha, Some(&v1_source_sha), Some("text/javascript"), None)
+            .rollback("rb:src", &bogus_runner_sha, Some(&v1_source_sha), Some("text/javascript"), None, None)
             .expect("rollback finds the existing verb")
             .expect("rollback succeeds without ever reading the entry's (bogus) runner sha256");
         // deploy_source reports the SOURCE hash (v1's), confirming the rebind
@@ -3440,7 +3519,7 @@ mod tests {
 
         // Roll back to v1 (wasm) — the CURRENT live registration is source-backed
         // (source_media_type "text/javascript") right up until this call.
-        exec.rollback("rb:mixed", &demo_sha, None, None, None)
+        exec.rollback("rb:mixed", &demo_sha, None, None, None, None)
             .expect("rollback finds the verb")
             .expect("rollback to the wasm entry succeeds");
 
@@ -5317,7 +5396,9 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -5343,7 +5424,7 @@ mod tests {
         // level bypasses the HTTP object-binding gate, same as
         // `manage::remove_tests`): a first PUT by thing_owner auto-assigns
         // `$owner` to her (no `$owner` supplied — an explicit one on a CREATE
-        // is treated as a transfer attempt and refused, owner-only), so the
+        // is refused, because ownership is fixed, ADR-0111), so the
         // delete-gate and the cascade's write-authority check both admit her.
         let mut attrs = BTreeMap::new();
         attrs.insert("body".to_string(), "hi".to_string());

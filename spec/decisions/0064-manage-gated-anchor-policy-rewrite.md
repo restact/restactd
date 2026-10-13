@@ -27,7 +27,7 @@ can `PUT` a new `$policy` onto the anchor object itself — rewriting the grant 
 access**. Concretely: alice creates workspace root `ws` with
 `$policy:{"inherit":true,"write":["owner","sub:bob"],...}`; bob (an editor, not the owner) can
 immediately `PUT ws {"$policy":{"inherit":true,"write":["bob"],"read":["bob"],...}}` and now
-governs the entire tree — alice still holds `$owner` (ADR-0034 keeps transfer current-owner-only)
+governs the entire tree — alice still holds `$owner` (ADR-0034 kept transfer current-owner-only; ADR-0111 later superseded that, ownership is now fixed and there is no transfer)
 and can still manage *descendants* she personally owns, but she has lost write/policy control of
 the root she created, with no in-band path back (she cannot even write `ws`'s own `$policy` to
 revert bob's change, because the *current* record — bob's — has demoted her out of `write`, and
@@ -84,7 +84,7 @@ caller to match the object's own `$owner`, not mere membership in the (current o
 - **Unmarked stored records unchanged.** An object whose current `$policy` is stored but NOT
   marked `inherit:true` is untouched — the plain ADR-0031 write-gated `$policy` rule applies
   exactly as before this ADR and exactly as ADR-0062 left it for ungoverned objects.
-- **`$owner` transfer semantics untouched.** ADR-0034's current-owner-only transfer rule is
+- **`$owner` transfer semantics untouched.** (Superseded by ADR-0111: ownership is now fixed and no owner-to-owner transfer exists; the text below is the historical description.) ADR-0034's current-owner-only transfer rule is
   orthogonal and unaffected; this ADR never grants or removes ownership, only tightens who may
   rewrite a marked record's contents.
 

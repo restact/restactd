@@ -166,6 +166,12 @@ pub(crate) struct ExecCtx {
     /// (`RESTACT_LIFECYCLE_HOOKS=off`), the host never fires `on<Event>` hook verbs
     /// — closing the denial-of-wallet / amplification surface. Default on.
     hooks_enabled: bool,
+    /// `RESTACT_DELEGATION` (ADR-0109 D12): false when this node runs with
+    /// delegation switched off. The D6 b/c stamp checks treat every grant as not
+    /// live then, even one another node created after boot. Read from the env
+    /// like `hooks_enabled`, so a `RESTACT_ISOLATION=process` worker (which
+    /// inherits it and never revokes) agrees with its parent.
+    delegation_enabled: bool,
     /// Event auto-publish kill-switch (ADR-0039). When false
     /// (`RESTACT_DISABLE_EVENTS=1`), the host does not auto-publish lifecycle events
     /// to the bus (the SSE route + discovery token are withheld in parallel). The
@@ -432,11 +438,20 @@ impl Drop for HookDepthGuard {
 /// Synchronous and fire-and-observe: a hook trap / quota / authorization failure
 /// is logged (stderr; worker-stdout is sacred) and swallowed, so it never fails
 /// the triggering write — conditional on `RESTACT_LOG`, which can silence these
-/// lines via an explicit `error` or `restact.guest=off`: all three hook lines
-/// (the depth skip, the quota skip, the hook-`{e}` line) ride
+/// lines via an explicit `error` or `restact.guest=off`: all four hook lines
+/// (the depth skip, the paused skip, the quota skip, the hook-`{e}` line) ride
 /// `TARGET_GUEST_WASM`, and `restact.guest.wasm=warn` keeps them.
 /// Bounded by [`MAX_HOOK_DEPTH`].
-fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::Value) {
+fn fire_hook(
+    ctx: &ExecCtx,
+    object_path: &str,
+    hook: &str,
+    payload: serde_json::Value,
+    // ADR-0109 D6 a: the delegation actor of the write that fired this hook. The
+    // hook still runs under its registrant's authority, never the writer's, but
+    // its frame carries the actor (and so do hook-to-write-to-hook chains).
+    actor: Option<String>,
+) {
     if !ctx.hooks_enabled {
         return;
     }
@@ -444,6 +459,33 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
         Some(x) => x,
         None => return,
     };
+    // ADR-0111 D4: a hook paused by an operator reown is not fired, and resolution does not
+    // continue past it (that would unmask an ancestor's hook). Checked FIRST and
+    // unconditionally (ADR-0111 D8 item 3); the stamp check below follows it.
+    if dv.paused {
+        let object_path = crate::egress::escape_field(object_path);
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_GUEST_WASM,
+            "[hook {object_path}:{hook}] not fired: paused by an operator reown; its owner resumes it by redeploying its code"
+        );
+        return;
+    }
+    // ADR-0109 D6 c, stamp-check site 2 of 3: a stamped hook fires only while
+    // its grant is live and write (hooks are actions, so a read-only grant
+    // pauses them too). The skip is final -- not redelivered -- and logged. A
+    // stamped hook that fires carries the STAMP's actor, whoever wrote.
+    let mut actor = actor;
+    if let Some(stamp) = &dv.elevated {
+        if crate::delegation::paused(ctx.delegation_enabled, &*ctx.store, &stamp.grant, true) {
+            let object_path = crate::egress::escape_field(object_path);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "[hook {object_path}:{hook}] not fired: its delegation (ADR-0109 D6 c) no longer allows it"
+            );
+            return;
+        }
+        actor = Some(stamp.actor.clone());
+    }
     // ADR-0100 ruling 9 (2026-09-24, P-1): `object_path` is the CALLER's
     // written path -- a raw newline/space in it would otherwise start a
     // second, attacker-authored stderr line (or shadow a following field) on
@@ -484,7 +526,7 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
     // counter can't permanently disable hooks on a reused blocking-pool thread.
     let _depth_guard = HookDepthGuard(depth);
     HOOK_DEPTH.with(|d| d.set(depth + 1));
-    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant);
+    let (result, consumed) = run_tree(ctx, &route, dv.limits.fuel, input, &registrant, actor);
     // MOD-C2: charge the hook's compute to the REGISTRANT against this `ctx.quotas`.
     // This meters correctly when `fire_hook` runs IN the host process:
     //   * a data-plane PUT/DELETE (`on_object_write`/`on_object_delete` via
@@ -563,12 +605,17 @@ pub(crate) fn registrant_principal(owner: &str) -> Principal {
 /// into the host.
 fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Option<&str>) {
     let kind = if created { "onCreate" } else { "onChange" };
-    let payload = serde_json::json!({ "event": kind, "object": object_path, "subject": subject });
+    let payload = with_actor(
+        serde_json::json!({ "event": kind, "object": object_path, "subject": subject }),
+    );
     if ctx.events_enabled {
         ctx.event_bus
             .publish(object_path, kind, &payload.to_string());
     }
-    fire_hook(ctx, object_path, kind, payload);
+    // A hook runs under the registrant's authority, not as this request, but its
+    // frame carries the writer's actor (D6 a): handed over by value, never read
+    // back from the thread by the hook's own writes.
+    fire_hook(ctx, object_path, kind, payload, crate::delegation::request_actor());
 }
 
 /// React to a successful object DELETE (ADR-0035/0039): auto-publish `onDelete` to
@@ -590,8 +637,9 @@ fn on_object_delete(
     subject: Option<&str>,
     pre_delete_attrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
 ) {
-    let payload =
-        serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject });
+    let payload = with_actor(
+        serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
+    );
     if ctx.events_enabled {
         ctx.event_bus.publish_delete(
             object_path,
@@ -600,7 +648,18 @@ fn on_object_delete(
             pre_delete_attrs,
         );
     }
-    fire_hook(ctx, object_path, "onDelete", payload);
+    fire_hook(ctx, object_path, "onDelete", payload, crate::delegation::request_actor());
+}
+
+/// ADR-0109 D9: add the optional `actor` member when the write is a delegated
+/// request's own. Event names and `subject` are unchanged; an ordinary write has
+/// no `actor` member at all.
+fn with_actor(mut payload: serde_json::Value) -> serde_json::Value {
+    if let (Some(actor), Some(obj)) = (crate::delegation::request_actor(), payload.as_object_mut())
+    {
+        obj.insert("actor".to_string(), serde_json::Value::String(actor));
+    }
+    payload
 }
 
 /// Per-`Store` host state.
@@ -665,6 +724,9 @@ struct HostState {
     /// authority switch this is always identical to `principal`. Read through
     /// `identity.invoker()`, gated by `invoker_granted` below.
     invoker: Principal,
+    /// The delegation record on this frame (ADR-0109 D6 a): the actor whose grant
+    /// bounds the work, or `None`. Beside `invoker`; see `invoke_core`.
+    actor: Option<String>,
     /// Whether THIS frame's verb was deployed with the invoker grant
     /// (`?invoker=1`, ADR-0084) — evaluated per-frame from the resolved verb's
     /// own `invoker_grant`, not inherited down the tree. Deny-by-default:
@@ -803,10 +865,10 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     // ADR-0087 (fix round 1, F1): a buffered bound `set` never
                     // CREATES a secrets-mount object. A secret is born only through
                     // the mediated PUT or a stamped, manage-gated write
-                    // (`write_object_props_pre`); this path can do neither (it holds
-                    // no `$policy` and writes no `$owner`), so a create here would
-                    // leave a policy-less, ownerless slot inheriting the workspace
-                    // grant. Drop the write, best-effort like the other commit-time
+                    // (`write_object_props_pre`); this path carries no birth
+                    // `$policy` (it does stamp `$owner` on a create, but an owned,
+                    // policy-less slot would still inherit the workspace grant), so
+                    // a create here would be born with no secret-grade policy. Drop the write, best-effort like the other commit-time
                     // refusals. Re-checked HERE under the lock, on the fresh reload.
                     if ctx.is_secret_mount_path(&d.object_path) && !fresh.contains_key("$owner") {
                         let object_path_esc = crate::egress::escape_field(&d.object_path);
@@ -913,11 +975,27 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                         fresh.insert(name.clone(), v.clone());
                     }
                 }
+                // ADR-0111 D1 / restact#254 F1: a bound `set` that CREATES the object
+                // records the frame's principal as owner, exactly as a foreign
+                // `set-at` does; a write to an existing ownerless object never does.
+                if created {
+                    fresh
+                        .entry("$owner".to_string())
+                        .or_insert_with(|| principal.label().to_string());
+                }
                 // ADR-0100 D4: `restact.store.op` (`op="put"`) around the
                 // bound instance's buffered `object.set` best-effort commit — a
                 // CHILD of `restact.invoke` (this runs synchronously inside the
                 // verb's own invocation, after the guest returns but before
                 // `invoke_span` exits).
+                // ADR-0109 D10: the buffered `object.set` commit is a mutation of
+                // the bound object; stamped into the map written just below.
+                crate::provenance::stamp(
+                    &mut fresh,
+                    principal.subject.as_deref(),
+                    crate::delegation::request_actor().as_deref(),
+                    created,
+                );
                 let op_span = crate::telemetry::facade::store_op_span(ctx.store.backend_tag(), "put");
                 let _op_entered = op_span.enter();
                 let op_start = std::time::Instant::now();
@@ -985,10 +1063,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
         /// `None` for the component-private `@shared` state (checked at buffer
         /// time; the object gates don't apply).
         object_path: Option<&'a str>,
-        /// Foreign `set-at` keeps the data-plane PUT semantics and stamps
-        /// `$owner` (first-writer-owns); the bound buffered `set` historically
-        /// does not stamp — preserved per path.
-        stamp_owner: bool,
     }
     let shared_key = format!("@shared/{}", d.def_path);
     let mut pending: Vec<Pending> = Vec::new();
@@ -998,7 +1072,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             written: &d.wrote_instance,
             src: &d.instance_attrs,
             object_path: Some(&d.object_path),
-            stamp_owner: false,
         });
     }
     if !d.wrote_shared.is_empty() {
@@ -1007,7 +1080,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             written: &d.wrote_shared,
             src: &d.shared_attrs,
             object_path: None,
-            stamp_owner: false,
         });
     }
     for (path, buf) in &d.foreign {
@@ -1017,7 +1089,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 written: &buf.wrote,
                 src: &buf.attrs,
                 object_path: Some(path),
-                stamp_owner: true,
             });
         }
     }
@@ -1124,7 +1195,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 for (n, v) in incoming {
                     merged.insert(n, v);
                 }
-                if p.stamp_owner {
+                if created {
                     merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
                 }
                 if let Err(e) = data::check_object_size(&merged) {
@@ -1137,6 +1208,13 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     );
                     return Err(InvokeError::Trap("atomic-invocation over size caps".into()));
                 }
+                // ADR-0109 D10: committed with the batch below, in the same map.
+                crate::provenance::stamp(
+                    &mut merged,
+                    principal.subject.as_deref(),
+                    crate::delegation::request_actor().as_deref(),
+                    created,
+                );
             } else {
                 for (n, v) in incoming {
                     merged.insert(n, v);
@@ -1327,6 +1405,13 @@ impl rest_act::plugin::identity::Host for HostState {
         }
         self.invoker.subject.clone()
     }
+    // actor() — ADR-0109 D11, AMBIENT (no deploy grant: its main consumer is a
+    // refusal, and a forgotten flag would read `none`, the same answer as "not
+    // delegated"). Reads this frame's record (`HostState.actor`, re-scoped per
+    // frame by `invoke_core`); never re-derives it.
+    fn actor(&mut self) -> Option<String> {
+        self.actor.clone()
+    }
 }
 
 // compose.invoke — gated, budgeted, deny-by-default composition. NOT linked via
@@ -1384,12 +1469,13 @@ impl HostState {
         // `restact.invoke.duration`/`.fuel` (D5's route view) need the same
         // labels the span above already resolves — captured here so they
         // survive past the span's own borrow, for use after `invoke_core`.
+        let hop_caller_kind = crate::telemetry::facade::caller_kind_in_request(&self.principal);
         let metric_labels = resolved.as_ref().map(|(dv, _def_path, route)| {
             (
                 route.clone(),
                 dv.kind.as_str(),
                 crate::telemetry::facade::verb_tier(&dv.source_media_type),
-                crate::telemetry::facade::caller_kind(&self.principal),
+                hop_caller_kind,
             )
         });
         let span = resolved.map(|(dv, _def_path, route)| {
@@ -1406,7 +1492,7 @@ impl HostState {
                 // itself now lives in `verb_tier` (the facade), not here.
                 crate::telemetry::facade::verb_tier(&dv.source_media_type),
                 depth,
-                crate::telemetry::facade::caller_kind(&self.principal),
+                hop_caller_kind,
             )
         });
         let _entered = span.as_ref().map(tracing::Span::enter);
@@ -1424,6 +1510,7 @@ impl HostState {
             &self.call_stack,
             &self.principal,
             &self.invoker,
+            &self.actor,
             CallerCtx {
                 caps: self.effective,
                 kind: Some(self.kind),
@@ -2397,6 +2484,13 @@ fn invoke_core(
     // "total within a granted frame, no re-anchor on nested switch" true by
     // construction rather than by a separate bookkeeping pass.
     invoker: &Principal,
+    // The delegation record (ADR-0109 D6 a): the actor whose grant bounds the
+    // work, carried on the frame BESIDE `invoker`, set once by `run_tree`,
+    // passed down unchanged through every hop and across a `runs_as=owner`
+    // switch (the switched frame keeps the owner's authority and carries the
+    // actor), and never re-derived from anything but the caller's own frame --
+    // except that a switch into STAMPED code takes the stamp's actor (D6 c).
+    actor: &Option<String>,
     caller: CallerCtx,
 ) -> std::result::Result<Vec<u8>, InvokeError> {
     // Resolve the verb by walking up the object-path hierarchy (draft
@@ -2463,7 +2557,33 @@ fn invoke_core(
     // ACLs, and descendants' execute checks. Same conservative synthesis as
     // lifecycle hooks: subject only, no roles/scopes/groups/claims.
     let owner_authority;
+    let mut frame_actor: Option<String> = actor.clone();
     let principal: &Principal = if dv.runs_as_owner {
+        // ADR-0109 D6 c, stamp-check site 1 of 3: every authority switch into a
+        // stamped verb, whoever the caller and whatever the path (a direct
+        // request, a composition hop, a registration firing, an anonymous GET of
+        // a public function). Refused BEFORE the switch, so no owner authority
+        // is ever lent to code a dead (or, for an action, read-only) grant left.
+        if let Some(stamp) = &dv.elevated {
+            if crate::delegation::paused(
+                ctx.delegation_enabled,
+                &*ctx.store,
+                &stamp.grant,
+                dv.kind == VerbKind::Action,
+            ) {
+                return Err(InvokeError::Refused {
+                    code: "delegation-bound".to_string(),
+                    detail: format!(
+                        "'{route}' was installed under a delegation that no longer allows it to \
+                         run as its owner (ADR-0109 D6 c); its owner re-saving it ends the pause"
+                    ),
+                });
+            }
+            // A live stamp: the switched frame carries the stamp's actor (D6 c),
+            // even when someone else triggered it, so code an agent installed
+            // cannot launder the agent's acts into acts with no actor.
+            frame_actor = Some(stamp.actor.clone());
+        }
         owner_authority = registrant_principal(&dv.policy.owner);
         &owner_authority
     } else {
@@ -2488,6 +2608,7 @@ fn invoke_core(
             call_stack,
             principal,
             invoker,
+            &frame_actor,
             effective,
             native_fn,
             request,
@@ -2582,20 +2703,29 @@ fn invoke_core(
                 kind: dv.kind,
                 principal: principal.clone(),
                 invoker: invoker.clone(),
+                actor: frame_actor.clone(),
                 invoker_granted: dv.invoker_grant,
                 effective,
                 fan_out: 0,
                 data,
                 request,
             };
-            let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
-            // Persist buffered object-data writes only on success. The lifecycle
-            // reaction (ADR-0039) inside fires under registrant authority.
-            if r.is_ok() {
-                if let Some(d) = store.data().data.as_ref() {
-                    persist_object_data(ctx, d, principal);
+            // ADR-0109 D6 a / D9 / D10: every write this frame makes -- the guest's
+            // synchronous `set-at`, the commit of its buffered writes, the hooks they
+            // fire -- is scoped to THIS frame's record, never to whatever the thread
+            // was last doing. The scope is set and restored here, per frame, so a
+            // frame with no actor (or a different one) cannot inherit its caller's.
+            let (r, store) = crate::delegation::with_request_actor(frame_actor.clone(), || {
+                let (r, store) = instantiate_and_call(&ctx.engine, &pre, state, deadline, grant, input);
+                // Persist buffered object-data writes only on success. The lifecycle
+                // reaction (ADR-0039) inside fires under registrant authority.
+                if r.is_ok() {
+                    if let Some(d) = store.data().data.as_ref() {
+                        persist_object_data(ctx, d, principal);
+                    }
                 }
-            }
+                (r, store)
+            });
             // Refund this frame's unburned fuel to the shared pool. Combined with the
             // reserve-on-entry above and the trampoline's lend/reclaim, every frame's
             // net effect on the pool is exactly `-consumed`, so after the whole tree
@@ -2685,6 +2815,7 @@ fn invoke_native(
     call_stack: &Arc<Mutex<Vec<String>>>,
     principal: &Principal,
     invoker: &Principal,
+    actor: &Option<String>,
     effective: CapSet,
     native_fn: NativeHandler,
     request: Option<Arc<crate::request::RequestContext>>,
@@ -2734,6 +2865,7 @@ fn invoke_native(
         kind: dv.kind,
         principal: principal.clone(),
         invoker: invoker.clone(),
+        actor: actor.clone(),
         invoker_granted: dv.invoker_grant,
         effective,
         fan_out: 0,
@@ -2741,14 +2873,18 @@ fn invoke_native(
         request,
     };
     let mut nctx = native::NativeCtx::new(state, input);
-    let result = native_fn(&mut nctx);
-    // Persist buffered object-data writes only on success (same as the wasm path); the
-    // lifecycle reaction fires under registrant authority inside `persist_object_data`.
-    if result.is_ok() {
-        if let Some(d) = nctx.committed_data() {
-            persist_object_data(ctx, d, principal);
+    // The native frame's writes carry its record, exactly like the wasm path's.
+    let result = crate::delegation::with_request_actor(actor.clone(), || {
+        let result = native_fn(&mut nctx);
+        // Persist buffered object-data writes only on success (same as the wasm path); the
+        // lifecycle reaction fires under registrant authority inside `persist_object_data`.
+        if result.is_ok() {
+            if let Some(d) = nctx.committed_data() {
+                persist_object_data(ctx, d, principal);
+            }
         }
-    }
+        result
+    });
     call_stack.lock_safe().pop();
     // Map a native verb's `invocation-error` onto the host error the same way the wasm
     // guest's returned error is mapped (`instantiate_and_call`) — so a native verb is
@@ -2788,6 +2924,19 @@ impl WasmtimeExecutor {
     /// dir, so the parent's cached object-index parse must be retired when one exits.
     pub(crate) fn store(&self) -> &Arc<dyn VerbStore> {
         &self.store
+    }
+
+    /// Set whether delegation is live on this node (ADR-0109 D12: the switch is
+    /// not off AND the node can sign). `serve()` passes its once-computed value;
+    /// `new()` otherwise derives it from the env, which is what a
+    /// `RESTACT_ISOLATION=process` worker is handed explicitly by its parent.
+    pub fn set_delegation_enabled(&mut self, enabled: bool) {
+        self.ctx.delegation_enabled = enabled;
+    }
+
+    /// Is delegation live on this node (the value the stamp checks read)?
+    pub(crate) fn delegation_live(&self) -> bool {
+        self.ctx.delegation_enabled
     }
 
     /// Override the lifecycle-hook firing kill-switch (ADR-0035/0039). Production
@@ -2956,6 +3105,9 @@ impl WasmtimeExecutor {
         // it up as parent; the actual `Err` (if denied) still comes from
         // `invoke_core`, so `restact.invoke.outcome` is unaffected.
         let policy_span = crate::telemetry::facade::policy_span();
+        // One label for the span AND the duration metric, so a test of the span
+        // pins the metric's value too.
+        let caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
         let span = {
             let _policy_entered = policy_span.enter();
             let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
@@ -2975,14 +3127,13 @@ impl WasmtimeExecutor {
                 dv.kind.as_str(),
                 crate::telemetry::facade::verb_tier(&dv.source_media_type),
                 0,
-                crate::telemetry::facade::caller_kind(principal),
+                caller_kind,
             )
         };
         let _entered = span.enter();
         let metric_start = std::time::Instant::now();
         let verb_kind = dv.kind.as_str();
         let verb_tier = crate::telemetry::facade::verb_tier(&dv.source_media_type);
-        let caller_kind = crate::telemetry::facade::caller_kind(principal);
         let record_outcome = |result: &std::result::Result<Vec<u8>, InvokeError>| {
             let outcome = crate::telemetry::facade::invoke_outcome(result);
             crate::telemetry::facade::record_invoke_outcome(&span, outcome);
@@ -3012,7 +3163,14 @@ impl WasmtimeExecutor {
         // also covers every composed sub-invocation against this caller. The
         // root starts with the full capability grant; attenuation narrows it
         // down the tree (E-3).
-        let (result, consumed) = run_tree(&self.ctx, route, dv.limits.fuel, input, principal);
+        let (result, consumed) = run_tree(
+            &self.ctx,
+            route,
+            dv.limits.fuel,
+            input,
+            principal,
+            crate::delegation::invoke_actor(),
+        );
         // Debit the whole tree's compute against the caller's tenant.
         self.ctx.quotas.debit(&tenant, consumed);
         // ADR-0100 D6: flush any guest-log drops accrued anywhere in the
@@ -3050,7 +3208,14 @@ impl WasmtimeExecutor {
                 return (Err(InvokeError::MethodMismatch(dv.kind)), 0);
             }
         }
-        let result = run_tree(&self.ctx, route, dv.limits.fuel, input, principal);
+        let result = run_tree(
+            &self.ctx,
+            route,
+            dv.limits.fuel,
+            input,
+            principal,
+            crate::delegation::invoke_actor(),
+        );
         // ADR-0100 D6: mirrors `invoke` above — this executor's OWN limiter
         // state (fresh in a process-isolation worker's own `ExecCtx`, per the
         // ADR's residual (d)).
@@ -3068,6 +3233,8 @@ fn run_tree(
     budget: u64,
     input: Vec<u8>,
     principal: &Principal,
+    // ADR-0109 D6 a: the delegation actor of this tree's root frame, or `None`.
+    actor: Option<String>,
 ) -> (std::result::Result<Vec<u8>, InvokeError>, u64) {
     let pool = Arc::new(AtomicU64::new(budget));
     // D3 (ADR-0095): minted ONCE per tree, at zero — see `HostState::llm_calls`.
@@ -3092,6 +3259,7 @@ fn run_tree(
         &call_stack,
         principal,
         principal,
+        &actor,
         CallerCtx {
             caps: CapSet::all(),
             kind: None,
@@ -3391,6 +3559,7 @@ mod llm_call_site_tests {
             kind,
             principal: alice(),
             invoker: alice(),
+            actor: None,
             invoker_granted: false,
             effective: CapSet { compose: false, data: false, event: false, llm: effective_llm },
             fan_out: 0,

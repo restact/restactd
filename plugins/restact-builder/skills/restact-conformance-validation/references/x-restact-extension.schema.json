@@ -93,6 +93,7 @@
         "source-languages",
         "admin-reset",
         "admin-checkpoint",
+        "admin-reown",
         "operations-listing",
         "openapi-document",
         "presentation-verbs",

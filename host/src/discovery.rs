@@ -217,6 +217,11 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if state.reset_policy.is_some() {
         features.push("admin-reset");
     }
+    // Operator reown (ADR-0111 D6): `POST /admin/reown`, advertised exactly when
+    // `RESTACT_ADMIN_REOWN` configures it (the route 404s otherwise).
+    if state.reown_policy.is_some() {
+        features.push("admin-reown");
+    }
     // Durable checkpoints (ADR-0048): advertised when the manual endpoint OR
     // the interval loop is configured — either way `@host/checkpoint` carries
     // lifecycle events a world can usefully subscribe to. Suppressed when the
@@ -289,6 +294,25 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     if sub_tokens_available {
         features.push("path-scoped-tokens");
     }
+    // Delegated tokens (ADR-0109 D12): advertised ONLY when the host can sign
+    // and the operator has not switched delegation off. The SAME predicate
+    // (`grants::delegation_live`) decides the stock router's mounting and
+    // recognition, so the advertisement, the routes and the authentication
+    // path are all on or all off. `delegated-prefixes` is never advertised.
+    // `identity-actor` (D11, D12) rides the same predicate: the actor exists
+    // only where delegation does, so it is advertised exactly alongside
+    // `delegated-tokens`.
+    let delegation_on = crate::grants::delegation_live(state);
+    if delegation_on {
+        features.push("delegated-tokens");
+        features.push("delegated-client-actors");
+        features.push("identity-actor");
+    }
+    // The provenance facet (ADR-0109 D10): `GET /v1/<obj>?meta=provenance` is
+    // served by every host of this build and needs no delegation, signing key or
+    // switch ("usable without delegation", D12) -- so the token is advertised
+    // unconditionally, exactly like the other always-on data-plane tokens.
+    features.push("object-provenance");
     // Remote MCP facet (ADR-0093 D5): advertised ONLY when the facet is
     // actually mounted — `state.mcp_enabled` is the SAME `RESTACT_MCP` source
     // `build_router`'s mount decision (`mcp_facet::mount`) reads, so this
@@ -364,6 +388,28 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
                 serde_json::json!({
                     "defaultSeconds": crate::sub_tokens::DEFAULT_TTL_SECS,
                     "maxSeconds": crate::sub_tokens::MAX_TTL_SECS,
+                }),
+            );
+        }
+    }
+    // ADR-0109 D12: `serviceConfig.delegation`, present only with the token.
+    // The values are the constants the grants and exchange handlers clamp
+    // against, so the advertisement cannot drift from the behavior.
+    if delegation_on {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert(
+                "delegation".to_string(),
+                serde_json::json!({
+                    "tokenTtl": {
+                        "defaultSeconds": crate::grants::TOKEN_TTL_MAX_SECS,
+                        "maxSeconds": crate::grants::TOKEN_TTL_MAX_SECS,
+                    },
+                    "grantTtl": {
+                        "defaultSeconds": crate::grants::GRANT_TTL_DEFAULT_SECS,
+                        "maxSeconds": crate::grants::GRANT_TTL_MAX_SECS,
+                    },
+                    // Nothing is cached (`delegated_principal` loads the grant per request).
+                    "revocationLatencySeconds": 0,
                 }),
             );
         }
@@ -690,6 +736,7 @@ mod tests {
             runs_as_owner: true,
             invoker_grant: true,
             description: Some("Every conditional member set at once.".to_string()),
+            elevated: None,
         };
         let state = fresh_state();
         let desc = super::verb_descriptor_json(&state, &vi);
@@ -757,7 +804,9 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -860,6 +909,7 @@ mod tests {
             data_properties: vec![],
             runs_as_owner: false,
             invoker_grant: false,
+            elevated: None,
         }
     }
 
