@@ -19423,3 +19423,119 @@ async fn query_order_by_read_hidden_member_orders_as_absent() {
         "alice's order follows the member: {body}"
     );
 }
+
+// ======================================================================
+// Hardening batch (restact#257): a verb's own writes through the wasm host
+// imports (`set`, `set-at`) must not create objects at the reserved delegation
+// paths `tokens/grants[/…]` and `tokens/exchange[/…]` (ADR-0109 D12).
+// ======================================================================
+
+fn hb_state_with_store(atomic: bool) -> (Arc<AppState>, Arc<MemStore>) {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    if atomic {
+        exec.set_atomic_invocation(true);
+    }
+    (
+        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        store,
+    )
+}
+
+const HB_RESERVED: &[&str] = &[
+    "tokens/grants",
+    "tokens/grants/x",
+    "tokens/grants/a/b",
+    "tokens/exchange",
+    "tokens/exchange/y",
+    "/tokens/grants/lead",
+];
+
+/// `set-at` from a verb bound elsewhere: refused as a policy denial (403
+/// `forbidden`), and no object appears at the path. RED today: it succeeds (200).
+async fn hb_reserved_set_at(atomic: bool) {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let (st, store) = hb_state_with_store(atomic);
+    let alice = tok("alice");
+    deploy_demo_as(&st, "verb=tool:probe&kind=action&exec=public", &alice, &obj).await;
+    for p in HB_RESERVED {
+        let cmd = format!("setat {p} k v");
+        let (s, body) = post_as(&st, "/v1/tool:probe", &alice, cmd.as_bytes()).await;
+        assert!(
+            s == StatusCode::FORBIDDEN && body.contains("forbidden"),
+            "set-at into reserved path {p:?} must be refused like a policy denial, got {s}: {body}"
+        );
+        let stored = store
+            .get_attrs(p.trim_matches('/'))
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        assert!(!stored, "an object was created at reserved path {p:?}");
+    }
+}
+
+#[tokio::test]
+async fn reserved_delegation_paths_refuse_verb_set_at_conditional() {
+    hb_reserved_set_at(false).await;
+}
+
+#[tokio::test]
+async fn reserved_delegation_paths_refuse_verb_set_at_atomic_invocation() {
+    hb_reserved_set_at(true).await;
+}
+
+/// Bound `set`: a verb whose OWN bound object is a reserved path. The verb is deployed
+/// on `tokens/grants/x` (the implicit binding admits the deploy; the HTTP route is
+/// shadowed by the grants handlers, so it is reached through `compose` from a plain
+/// verb), then writes `set k v`. The write must be refused like a policy denial and
+/// create no object. RED today.
+async fn hb_reserved_bound_set(atomic: bool) {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let (st, store) = hb_state_with_store(atomic);
+    let alice = tok("alice");
+    for p in ["tokens/grants/x", "tokens/exchange/y"] {
+        let (s, b) = upload_as(&st, &format!("verb={p}:probe&kind=action&exec=public"), &alice, &obj).await;
+        assert_eq!(s, StatusCode::CREATED, "deploy under {p}: {b}");
+    }
+    let (s, b) = upload_as(
+        &st,
+        "verb=tool:probe&kind=action&exec=public&calls=tokens/grants/x:probe,tokens/exchange/y:probe",
+        &alice,
+        &obj,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    for p in ["tokens/grants/x", "tokens/exchange/y"] {
+        let (s, body) =
+            post_as(&st, "/v1/tool:probe", &alice, format!("call {p}:probe set k v").as_bytes()).await;
+        assert!(
+            s != StatusCode::OK,
+            "bound set on reserved path {p:?} must be refused like a policy denial, got {s}: {body}"
+        );
+        let stored = store.get_attrs(p).map(|a| !a.is_empty()).unwrap_or(false);
+        assert!(!stored, "bound set created an object at reserved path {p:?}");
+    }
+}
+
+#[tokio::test]
+async fn reserved_delegation_paths_refuse_verb_bound_set_conditional() {
+    hb_reserved_bound_set(false).await;
+}
+
+#[tokio::test]
+async fn reserved_delegation_paths_refuse_verb_bound_set_atomic_invocation() {
+    hb_reserved_bound_set(true).await;
+}
+
+/// Control: an ordinary path next to the reserved ones is still writable by the same
+/// verb (the refusal is the reservation, not a blanket `tokens/` block).
+#[tokio::test]
+async fn reserved_delegation_paths_do_not_block_neighbours() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let (st, _store) = hb_state_with_store(false);
+    let alice = tok("alice");
+    deploy_demo_as(&st, "verb=tool:probe&kind=action&exec=public", &alice, &obj).await;
+    for p in ["tokens/other", "tokens/grantsx", "tokens/exchanges"] {
+        let (s, body) = post_as(&st, "/v1/tool:probe", &alice, format!("setat {p} k v").as_bytes()).await;
+        assert_eq!(s, StatusCode::OK, "{p}: {body}");
+    }
+}
