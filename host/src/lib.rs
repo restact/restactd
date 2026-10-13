@@ -38,6 +38,7 @@ pub use store::{Cursor, QueryObject};
 pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 
 mod admin;
+mod admin_reown;
 mod app_state;
 mod auth;
 mod bootstrap;
@@ -121,6 +122,8 @@ mod grants_exchange_tests;
 /// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.
 #[cfg(test)]
 mod paused_hook_tests;
+#[cfg(test)]
+mod admin_reown_tests;
 #[cfg(test)]
 mod http_tests;
 #[cfg(test)]
@@ -1325,6 +1328,36 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         ),
         None => println!("admin reset: off (RESTACT_ADMIN_RESET unset)"),
     }
+    // Operator reown (ADR-0111 D3): OFF unless RESTACT_ADMIN_REOWN names `sub:` matchers only
+    // (no `public`/`role:`/..., no `sub:anonymous`) AND authentication is configured. A
+    // non-empty but refused value prints one boot `warning:` and leaves the route off.
+    let reown_policy = {
+        let raw = env_opt("RESTACT_ADMIN_REOWN");
+        let auth_configured = jwt_secret.is_some()
+            || oidc.is_some()
+            || trusted_headers.subject_header.is_some();
+        match policy::parse_reown_matchers(raw.as_deref(), auth_configured) {
+            Ok(subs) => {
+                println!(
+                    "admin reown: on for [{}] (POST /admin/reown, ADR-0111)",
+                    policy::render_subjects(&subs).join(", ")
+                );
+                Some(subs)
+            }
+            Err(reason) => {
+                println!("admin reown: off (RESTACT_ADMIN_REOWN unset or refused)");
+                if let Some(raw) = raw.as_deref().filter(|r| !r.trim().is_empty()) {
+                    let raw = crate::egress::escape_field(raw);
+                    let reason = crate::egress::escape_field(&reason);
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_BOOT,
+                        "warning: RESTACT_ADMIN_REOWN='{raw}' refused: {reason}; the feature stays OFF"
+                    );
+                }
+                None
+            }
+        }
+    };
     // Durable checkpoints (ADR-0048): the manual endpoint is gated like reset
     // (same matcher vocabulary, fail-closed); snapshots default to
     // `<data-dir>/snapshots` (an in-memory store dumps under the temp dir —
@@ -1387,6 +1420,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         })),
         wasm_permits,
         reset_policy,
+        reown_policy,
         checkpoint_policy,
         checkpoint_dir,
         checkpoint_seq: AtomicU64::new(0),
@@ -1686,6 +1720,20 @@ pub(crate) fn build_router_assembled(
         .route(
             "/admin/reset",
             post(admin::admin_reset).options(admin::options_admin_reset),
+        )
+        // Operator reown (ADR-0111): opt-in via RESTACT_ADMIN_REOWN; the handler 404s
+        // (OPTIONS included) when unconfigured.
+        .route(
+            "/admin/reown",
+            post(admin_reown::admin_reown)
+                .options(admin_reown::options_admin_reown)
+                // The body cap applies only when the route is ON (the outer gate answers 404
+                // first when it is off), so an oversized body is never buffered for it.
+                .layer(axum::extract::DefaultBodyLimit::max(admin_reown::MAX_BODY_BYTES))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    admin_reown::off_gate,
+                )),
         )
         // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT;
         // the handler 404s (OPTIONS included) when unconfigured.

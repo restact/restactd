@@ -194,16 +194,24 @@ the reset and checkpoint lines: `admin reown: on for [sub:…] (POST /admin/reow
 
 **Gate order.** This mirrors `POST /admin/reset`:
 
-1. off → `404`, `OPTIONS` included, indistinguishable from no route;
-2. authenticate (`authenticate_in_span`; an invalid credential is `401`);
-3. a path-scoped sub-token → `403` (`sub_tokens::deny_unscoped`);
-4. an anonymous `POST` → `401` (`deny_anonymous_mutation`);
-5. a caller matching no configured `sub:` → `403` `forbidden`;
-6. the body (below) → `400` `invalid-input` when invalid.
+1. off → `404`, `OPTIONS` included, before anything else, whatever the body size;
+2. the 64 KiB body cap → `413`, checked **before authentication**, so an anonymous caller, an
+   invalid credential and a non-operator all get `413` for an oversized body (the response is plain
+   text, not problem+json; nothing leaks, because the `admin-reown` token is already public when the
+   route is on);
+3. authenticate (`authenticate_in_span`; an invalid credential is `401`);
+4. a path-scoped sub-token → `403` (`sub_tokens::deny_unscoped`);
+5. an anonymous `POST` → `401` (`deny_anonymous_mutation`);
+6. a caller matching no configured `sub:` → `403` `forbidden`;
+7. the body (below) → `400` `invalid-input` when invalid.
+
+The route has its own body cap of 64 KiB, applied only when the route is on: off is `404` whatever
+the body size, and on with a larger body is `413` (step 2). A `set_policy` that loses a race with a reown
+answers `409` `conflict`, never `500`.
 
 A delegated token cannot reach the handler on `main`, because the host does not authenticate
 delegated tokens yet. When ADR-0109 U2 lands, the route joins that ADR's refused administrative
-routes (`403` `delegation-bound` through its `deny_surface` check, between steps 3 and 4; see D8).
+routes (`403` `delegation-bound` through its `deny_surface` check, between steps 4 and 5; see D8).
 
 **Body.** It must be `Content-Type: application/json`; any other body is `400` `invalid-input`. The
 reference host authenticates by bearer or trusted header, never by cookie, so this is not a CSRF
@@ -219,6 +227,8 @@ Each of these is `400` `invalid-input`, and nothing changes:
 - an unknown member;
 - `from` or `to` missing, not a string, empty after trimming, or containing an ASCII control
   character;
+- `from` or `to` with leading or trailing whitespace (Unicode whitespace included): subjects are
+  matched exactly, so such a value could only orphan what it moves;
 - `from == to`;
 - `to == "anonymous"`;
 - `to` beginning `client:`. The reference host refuses this prefix unconditionally, because the
@@ -254,7 +264,10 @@ open to a real owner.
   (`is_lifecycle_hook`: `onCreate`, `onChange`, `onDelete`).
 
 Then the registry entry is re-indexed and `notify_registry_change(route)` runs, so PostgreSQL peers
-reload it (ADR-0050). The policy's actions are kept as they are. Deployment history is **not**
+reload it (ADR-0050). If the record write or the re-index fails after the write was attempted (a
+store can commit and then error), the registry is reloaded from the store and peers are notified
+before the error is returned, so the registry and the store agree and a retry moves the verb. The
+FsStore deployment writes are copy-on-write: a refused write leaves reads unchanged. The policy's actions are kept as they are. Deployment history is **not**
 appended, and `deployedBy` keeps naming who deployed the code, so the new owner can see whose code
 it is. Because every change to a verb is one record write, no verb is ever owned by `to` while
 still running elevated or firing as a hook.
@@ -284,7 +297,11 @@ shape.
 
 **Audit.** Each non-dry-run call writes one operator-log line on `restact.mgmt`:
 `warning: admin reown by '<operator>': '<from>' -> '<to>' at '<path>' (subtree=<b>): <v> verbs, <o>
-objects, <s> secret slots skipped`. Every caller-supplied field goes through
+objects, <s> secret slots skipped[ (stopped part-way)]`. The suffix is present when the call failed
+part-way or the blocking work panicked (the panic is caught, audited, then resumed), and absent on a
+completed call. The line is written from the blocking work itself, inside the request span, so it
+is recorded (with its `http.server` ancestry, route `/admin/reown`) even if the client drops the
+connection mid-call. Every caller-supplied field goes through
 `egress::escape_field`. When ADR-0109 U3 lands, an object reown is a committed `$owner` mutation, so
 its provenance `updated.subject` is the operator and it carries no `actor` (D8).
 
@@ -562,6 +579,17 @@ The runner gains `RESTACT_TOKEN_OPERATOR`. The script mints it and starts both b
    the owner, and its redeploy of a hook or of an elevated verb is refused.
 8. **A pre-change client that relied on transfer now gets `403`.** No discovery signal tells it in
    advance (D6).
+9. **Propagation windows.** A reown is one deployment-record write per verb, read from the
+   store (never the node-local registry) inside the per-verb critical section. A worker process
+   and a PostgreSQL peer see it when they next reload the route (on the registry NOTIFY, or the
+   worker's next read of the store), and an invocation already in flight finishes under the
+   authority it started with. Writers outside that section can still race a reown: an instance-path *management* write
+   (for example a policy or property write reached through an instance path) reads the verb
+   definition without the verb lock, and that window spans the whole verb loop of the call, so it
+   admits any number of shadow records, not one. A retry of the reown (idempotent) catches them.
+   On PostgreSQL a `set_policy` on a peer whose registry is stale re-persists the pre-reown
+   `runs_as`/`paused` AND the pre-reown owner, which undoes the move for that verb. A retry of the
+   reown or the new owner's re-registration closes these windows.
 
 ## Testing (acceptance criteria for the implementing change)
 

@@ -402,6 +402,57 @@ impl WasmtimeExecutor {
         Some(indexed)
     }
 
+    /// ADR-0111 D3: reown ONE verb, `from` -> `to`, in a single deployment-record write. The
+    /// caller holds the per-verb critical section. The record is read from the STORE, never the
+    /// node-local registry, so a stale registry cannot re-persist a pre-reown owner. Sets
+    /// `owner`, clears `runs_as_owner` and `invoker_grant`, and pauses a lifecycle hook.
+    /// Policy actions, `deployed_by` and history are untouched (no `apply_history`).
+    pub fn reown(
+        &self,
+        route: &str,
+        from: &str,
+        to: &str,
+    ) -> Option<std::result::Result<crate::executors::ReownVerbOutcome, DeployError>> {
+        // A point read of the one record. A read error is reported, never skipped as "absent".
+        let mut rec = match self.store.deployment(route) {
+            Ok(Some(r)) => r,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(DeployError::Io(format!("could not read the deployment record: {e}")))),
+        };
+        if rec.owner != from {
+            return None;
+        }
+        // Fetch the code blob BEFORE the write: once the record says `to`, a failure here would
+        // leave the store and this node's registry disagreeing.
+        let bytes = match self.store.get_blob(&rec.sha256) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Some(Err(DeployError::Io("code blob missing".into()))),
+            Err(e) => return Some(Err(DeployError::Io(format!("could not read the code blob: {e}")))),
+        };
+        let outcome = crate::executors::ReownVerbOutcome::for_record(&rec);
+        rec.owner = to.to_string();
+        rec.runs_as_owner = false;
+        rec.invoker_grant = false;
+        rec.paused = outcome.paused;
+        // Once the write has been attempted, ANY failure leaves the outcome uncertain (a store may
+        // commit and then error, e.g. a lost COMMIT ack). Reload this node's registry from the
+        // store and tell peers, so the registry and the store agree and a retry moves the verb.
+        // (`reload_route` is best-effort: it keeps the old entry if the store read fails.)
+        if let Err(e) = self.store.put_deployment(&rec) {
+            self.reload_route(route);
+            self.ctx.coordinator.notify_registry_change(route);
+            return Some(Err(DeployError::Io(e.to_string())));
+        }
+        if let Err(e) = self.index_record(&rec, &bytes) {
+            self.reload_route(route);
+            self.ctx.coordinator.notify_registry_change(route);
+            return Some(Err(e));
+        }
+        // Tell peer nodes to reload this route (ADR-0050).
+        self.ctx.coordinator.notify_registry_change(route);
+        Some(Ok(outcome))
+    }
+
     /// Verb descriptors for the discovery document.
     pub fn descriptors(&self) -> Vec<VerbInfo> {
         self.ctx.registry.descriptors()
