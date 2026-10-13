@@ -2464,7 +2464,7 @@ impl EffectivePolicy<'_> {
 /// atomic-invocation foreign-write check). Pure: no I/O, no locks, no mutation;
 /// the caller owns merge, `$owner` stamping, size caps, and persistence.
 ///
-/// Gates, in order: the `$owner` ownership-transfer rule (current-owner-only);
+/// Gates, in order: the `$owner` ownership-is-fixed rule (ADR-0111 D1);
 /// then per name — a DECLARED property's shared-scope refusal + write ACL
 /// (registry-wide, against the declaring owner, with `current` as the `prop:`
 /// matcher context) + `final`; an UNDECLARED one's reserved-name refusal
@@ -2497,18 +2497,18 @@ pub(crate) fn check_object_write(
     // so a PUT with N undeclared properties mints exactly ONE
     // `restact.policy` span for the whole call, not one per property.
     let mut object_write_allowed: Option<bool> = None;
-    // Ownership transfer (ADR-0034): `$owner` is a client-writable reserved
-    // field like `$policy`, but gated TIGHTER — only the CURRENT owner may
-    // reassign it (an unowned object's first writer may assign it). A mere
-    // write-manager (admitted by `$policy.write`) cannot seize ownership; this
-    // is the more restrictive default. Verbs can't reach this — `set`/`set-at`
-    // reject all reserved names. The new owner must be a non-empty subject
-    // (validated upstream, `data_plane_op`).
-    if incoming.contains_key("$owner") {
+    // Ownership is fixed (ADR-0111 D1): `$owner` is still accepted on the wire,
+    // but only as a no-op restatement. It is admitted when (1) the caller is the
+    // object's current effective owner (an unowned object's owner is
+    // `anonymous`) and (2) the value (already trimmed upstream, `data_plane_op`)
+    // equals that owner. Everything else is one refusal, so a non-owner learns
+    // nothing about who the owner is. Verbs can't reach this: `set`/`set-at`
+    // reject all reserved names.
+    if let Some(incoming_owner) = incoming.get("$owner") {
         let current_owner = object_owner.as_deref().unwrap_or("anonymous");
-        if current_owner != caller {
+        if current_owner != caller || incoming_owner != current_owner {
             return Err(InvokeError::Forbidden(format!(
-                "'{caller}' may not transfer ownership of '{object_path}' (owner only)"
+                "'{caller}' may not change the owner of '{object_path}' (ownership is fixed)"
             )));
         }
     }
@@ -2536,8 +2536,8 @@ pub(crate) fn check_object_write(
             }
             None => {
                 if name == "$owner" {
-                    // Ownership transfer — gated above (current-owner-only), NOT
-                    // by `$policy.write`, so a write-manager can't seize it.
+                    // `$owner` restatement — gated above (current owner, same
+                    // value), NOT by `$policy.write`.
                 } else {
                     // `$policy` and `$owner` are the only reserved fields a
                     // client may write (ADR-0031/ADR-0034); every other `$`-name

@@ -132,6 +132,13 @@ impl WasmtimeExecutor {
     ) -> Option<std::result::Result<(), DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
+        // ADR-0111 D1: ownership is fixed; a policy replacement never changes
+        // the verb's owner.
+        if policy.owner != dv.policy.owner {
+            return Some(Err(DeployError::Conflict(
+                "a verb's owner cannot be changed (ownership is fixed)".into(),
+            )));
+        }
         // A source-backed verb's `sha256` is the SHARED runner — re-`deploy`ing
         // that blob as code would orphan the source and break invocation (the
         // runner expects a framed payload). Re-persist via deploy_source instead,
