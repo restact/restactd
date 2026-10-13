@@ -1857,6 +1857,14 @@ fn parse_props_body(body: &[u8]) -> Result<Vec<store::PropertyDefRecord>, String
     // value on its definition object, so `inherit` on it is contradictory — reject
     // it deterministically rather than silently ignore.
     for p in &props {
+        // `$`-prefixed names are reserved (ADR-0111 / restact#254 F5): a declared `final`
+        // `$owner` would make the owner's own restatement of it a 409.
+        if p.name.starts_with('$') {
+            return Err(format!(
+                "property '{}' is reserved: names beginning '$' cannot be declared",
+                p.name
+            ));
+        }
         if p.inherit && p.scope == "shared" {
             return Err(format!(
                 "property '{}' declares inherit on a shared scope; inherit applies only to instance scope",
