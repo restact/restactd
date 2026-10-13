@@ -548,8 +548,10 @@ prints a boot `warning:` line. Unconfigured, the route answers `404` (`OPTIONS` 
 omits the `admin-reown` feature token. Name a **dedicated operator subject** here: a full bearer
 minted under that subject has the same power (only delegated and path-scoped tokens are refused).
 
-Gate order: off `404`; invalid credential `401`; a path-scoped sub-token `403`; anonymous `401`; a
-caller matching no configured subject `403`; then the body, `400` `invalid-input` when invalid.
+Gate order: off `404` (whatever the body size); then the 64 KiB body cap, `413`, **before
+authentication** (so an anonymous caller or a non-operator also gets `413` for an oversized body);
+then an invalid credential `401`; a path-scoped sub-token `403`; anonymous `401`; a caller matching
+no configured subject `403`; then the body, `400` `invalid-input` when invalid.
 
 ```sh
 POST /admin/reown   Content-Type: application/json
@@ -582,8 +584,10 @@ What moves, and what does not:
 - `dryRun: true` validates, selects and reports, and writes nothing.
 - Each item is atomic; the call as a whole is not. A part-way store error is `500` `store-error`
   carrying the `verbs`, `objects` and `skipped` counts already done, and a retry finishes the move.
-  A verb whose policy write conflicts is `409`.
-- Each non-dry-run call writes one operator-log line on `restact.mgmt`.
+  A `PUT …/policy` that races a reown of the same verb answers `409 conflict`.
+- Each non-dry-run call writes one operator-log line on `restact.mgmt`. A call that stopped part-way
+  (a store error, or a panic in the move) ends its line with ` (stopped part-way)`; a completed call's
+  line never does. The line is written even when the client disconnects mid-call.
 
 ### Durable checkpoint (`POST /admin/checkpoint`)
 
