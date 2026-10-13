@@ -636,6 +636,7 @@ impl WasmtimeExecutor {
                 &probe,
                 &effective,
                 policy_write_authorized,
+                false,
             )?;
             drop(effective);
 
@@ -1341,6 +1342,7 @@ impl ExecCtx {
                 &incoming,
                 &effective,
                 policy_write_authorized,
+                false,
             )?;
             drop(effective);
             // ADR-0094 amendment item 6: an object CREATED under the declared
@@ -1745,7 +1747,7 @@ impl ExecCtx {
         // elsewhere (that branch now costs one extra attrs read; a read error
         // fails closed to None either way).
         let attrs = self.store.get_attrs(path).ok()?;
-        self.object_get_at_in(path, name, principal, &attrs)
+        self.object_get_at_in(path, name, principal, &attrs, false)
     }
 
     /// `object_get_at` over a SUPPLIED attrs view: the store-loaded map (above)
@@ -1758,6 +1760,7 @@ impl ExecCtx {
         name: &str,
         principal: &Principal,
         attrs: &BTreeMap<String, String>,
+        pending_create: bool,
     ) -> Option<String> {
         if !is_addressable_object_path(path) || is_reserved_property(name) {
             return None;
@@ -1774,7 +1777,7 @@ impl ExecCtx {
                 let owner = if p.scope == PropScope::Shared {
                     decl_owner
                 } else {
-                    acl_owner_of(attrs, None)
+                    acl_owner_of(attrs, pending_create.then(|| principal.label()))
                 };
                 if !p.acl.allows_read_ctx(principal, &owner, Some(attrs)) {
                     return None;
@@ -1830,6 +1833,7 @@ impl ExecCtx {
     /// uses the OBJECT's `$owner`, and each property's ACL is resolved REGISTRY-WIDE
     /// (so a key another verb declared on this object is honored), against that
     /// declaration's owner — never the single invoking verb's props/owner.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn buffered_prop_read(
         &self,
         object_path: &str,
@@ -1838,6 +1842,7 @@ impl ExecCtx {
         def_path: &str,
         principal: &Principal,
         name: &str,
+        pending_create: bool,
     ) -> Option<String> {
         if is_reserved_property(name) {
             return None;
@@ -1855,7 +1860,7 @@ impl ExecCtx {
                 let decl_owner = if p.scope == PropScope::Shared {
                     decl_owner
                 } else {
-                    acl_owner_of(instance_attrs, None)
+                    acl_owner_of(instance_attrs, pending_create.then(|| principal.label()))
                 };
                 if p.scope == PropScope::Shared && p_def_path != def_path {
                     // Shared state declared by ANOTHER verb: ACL-gated, read from that
@@ -1904,6 +1909,7 @@ impl ExecCtx {
     /// `$owner`) — only once the object is owned, so first-writer-owns still holds.
     /// Returns whether the property is `shared`-scoped so the caller routes the
     /// buffered write to the right map.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn buffered_prop_write_check(
         &self,
         object_path: &str,
@@ -1912,6 +1918,7 @@ impl ExecCtx {
         def_path: &str,
         principal: &Principal,
         name: &str,
+        pending_create: bool,
     ) -> Result<bool, Deny> {
         if is_reserved_property(name) {
             return Err(Deny::Forbidden(format!(
@@ -1979,7 +1986,10 @@ impl ExecCtx {
                             principal.label()
                         )));
                     }
-                    acl_owner_of(instance_attrs, Some(principal.label()))
+                    acl_owner_of(
+                        instance_attrs,
+                        (pending_create || instance_attrs.is_empty()).then(|| principal.label()),
+                    )
                 };
                 let single = std::iter::once((name.to_string(), p)).collect();
                 prop_write_check(
@@ -2144,7 +2154,7 @@ impl ExecCtx {
                 // caller (ACL- and inheritance-consistent), so the verb's retry loop
                 // (`prev = getAt(...)`; `setAtIf(..., prev)`) is exact. `None` =
                 // "iff the property is absent" (a create-if-absent).
-                let observed = self.object_get_at_in(object_path, name, principal, current);
+                let observed = self.object_get_at_in(object_path, name, principal, current, false);
                 if &observed != expected {
                     return Err(InvokeError::PreconditionFailed(format!(
                         "set-at-if: property '{name}' of /v1/{object_path} did not match the expected value"
@@ -2637,13 +2647,14 @@ fn data_member_object_grant(
 
 /// F1 (ruling 130): the identity an `owner` matcher in a property ACL resolves
 /// against — the OBJECT's `$owner`, never the declaring verb's owner. An existing
-/// ownerless object is owned by `anonymous` (ADR-0111); on a CREATING write (empty
-/// attrs) `creator` — the writer, who becomes the owner — is supplied by write paths.
-fn acl_owner_of(attrs: &BTreeMap<String, String>, creator: Option<&str>) -> String {
+/// ownerless object is owned by `anonymous` (ADR-0111); on a CREATING write — empty
+/// attrs, or a buffered object the invocation is still creating (`$owner` is stamped
+/// only at commit, C1) — `creator`, the invocation's effective writer who becomes the
+/// owner, is supplied by the caller. Callers pass `Some` ONLY for a creating write.
+pub(super) fn acl_owner_of(attrs: &BTreeMap<String, String>, creator: Option<&str>) -> String {
     match attrs.get("$owner") {
         Some(o) => o.clone(),
-        None if attrs.is_empty() => creator.unwrap_or("anonymous").to_string(),
-        None => "anonymous".to_string(),
+        None => creator.unwrap_or("anonymous").to_string(),
     }
 }
 
@@ -2671,6 +2682,7 @@ fn acl_owner_of(attrs: &BTreeMap<String, String>, creator: Option<&str>) -> Stri
 /// cleared the manage-authority gate (anchor owner, ADR-0062 Q3); it then skips
 /// the object's own write-policy `$policy` self-gate, which the anchor owner may
 /// not satisfy against a child owned by another principal.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_object_write(
     registry: &Registry,
     object_path: &str,
@@ -2679,6 +2691,7 @@ pub(crate) fn check_object_write(
     incoming: &BTreeMap<String, String>,
     effective: &EffectivePolicy<'_>,
     policy_write_authorized: bool,
+    pending_create: bool,
 ) -> std::result::Result<(), InvokeError> {
     let caller = principal.label();
     // restact#257 / ADR-0109 D12: the delegation paths are reserved on every server.
@@ -2737,7 +2750,10 @@ pub(crate) fn check_object_write(
                     )));
                 }
                 // F1: `owner` is the object's `$owner` (the writer, on a creating write).
-                let acl_owner = acl_owner_of(current, Some(caller));
+                let acl_owner = acl_owner_of(
+                    current,
+                    (pending_create || current.is_empty()).then_some(caller),
+                );
                 if !p.acl.allows_write_ctx(principal, &acl_owner, Some(current)) {
                     return Err(InvokeError::Forbidden(format!(
                         "'{caller}' may not write property '{name}'"
@@ -3139,13 +3155,13 @@ mod tests {
         // A foreign verb's bound `get` (def-path "vault/1") cannot read the data.
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("vault/1", &instance, &shared, "vault/1", &anon, "body"),
+                .buffered_prop_read("vault/1", &instance, &shared, "vault/1", &anon, "body", false),
             None,
             "object $policy.read gates the buffered read for a non-owner"
         );
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("vault/1", &instance, &shared, "vault/1", &alice(), "body")
+                .buffered_prop_read("vault/1", &instance, &shared, "vault/1", &alice(), "body", false)
                 .as_deref(),
             Some("top secret"),
             "the owner reads it through the capability"
@@ -3183,13 +3199,13 @@ mod tests {
         // owner-only ACL — bob is not the declaring owner, so None.
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("doc/1", &instance, &shared, "doc/1", &bob(), "secret"),
+                .buffered_prop_read("doc/1", &instance, &shared, "doc/1", &bob(), "secret", false),
             None,
             "another verb's read:owner ACL is honored registry-wide"
         );
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("doc/1", &instance, &shared, "doc/1", &alice(), "secret")
+                .buffered_prop_read("doc/1", &instance, &shared, "doc/1", &alice(), "secret", false)
                 .as_deref(),
             Some("classified"),
             "the declaring owner reads it"
@@ -3223,7 +3239,7 @@ mod tests {
                     "vault/1",
                     &bob(),
                     "x"
-                ),
+                , false),
                 Err(Deny::Forbidden(_))
             ),
             "undeclared write blocked by object $policy.write"
@@ -3237,14 +3253,14 @@ mod tests {
                 "vault/1",
                 &alice(),
                 "x"
-            ),
+            , false),
             Ok(false)
         ));
         // First-writer-owns: an UNOWNED object (no `$owner`) admits the first writer.
         let empty = BTreeMap::new();
         assert!(matches!(
             exec.ctx
-                .buffered_prop_write_check("fresh/1", &empty, &shared, "fresh/1", &bob(), "x"),
+                .buffered_prop_write_check("fresh/1", &empty, &shared, "fresh/1", &bob(), "x", false),
             Ok(false)
         ));
     }
@@ -3283,7 +3299,7 @@ mod tests {
                     "doc/1",
                     &bob(),
                     "title"
-                ),
+                , false),
                 Err(Deny::Forbidden(_))
             ),
             "declared write:owner ACL is honored for a non-owner verb"
@@ -3296,7 +3312,7 @@ mod tests {
                 "doc/1",
                 &alice(),
                 "title"
-            ),
+            , false),
             Ok(false)
         ));
     }
@@ -3331,13 +3347,13 @@ mod tests {
         let shared = BTreeMap::new();
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("mail/1", &instance, &shared, "mail/1", &bob(), "body")
+                .buffered_prop_read("mail/1", &instance, &shared, "mail/1", &bob(), "body", false)
                 .as_deref(),
             Some("meet at dawn"),
             "the addressee the instance names reads it through the capability"
         );
         assert_eq!(
-            exec.ctx.buffered_prop_read("mail/1", &instance, &shared, "mail/1", &alice(), "body"),
+            exec.ctx.buffered_prop_read("mail/1", &instance, &shared, "mail/1", &alice(), "body", false),
             None,
             "even the declaring owner is not admitted by prop:for alone (no owner matcher in the list)"
         );
@@ -3349,7 +3365,7 @@ mod tests {
                 "mail/1",
                 &Principal::anonymous(),
                 "body"
-            ),
+            , false),
             None,
             "anonymous never matches prop: (fail closed)"
         );
@@ -3370,13 +3386,13 @@ mod tests {
         let shared = BTreeMap::new();
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("notes/1", &instance, &shared, "notes/1", &anon, "note")
+                .buffered_prop_read("notes/1", &instance, &shared, "notes/1", &anon, "note", false)
                 .as_deref(),
             Some("hi"),
         );
         assert!(matches!(
             exec.ctx
-                .buffered_prop_write_check("notes/1", &instance, &shared, "notes/1", &anon, "note"),
+                .buffered_prop_write_check("notes/1", &instance, &shared, "notes/1", &anon, "note", false),
             Ok(false)
         ));
     }
@@ -4713,6 +4729,7 @@ mod tests {
                 "things/{id}:probe",
                 &alice(),
                 "k",
+                false,
             );
         });
         let (paths, capped) = reqctx.read_paths();
@@ -5444,7 +5461,7 @@ mod tests {
             let policies = capture_policy_spans(|| {
                 let r = exec
                     .ctx
-                    .buffered_prop_write_check("vault/1", &instance, &shared, "vault/1", &who, "x");
+                    .buffered_prop_write_check("vault/1", &instance, &shared, "vault/1", &who, "x", false);
                 assert_eq!(r.is_ok(), want == "allow", "{want}: unexpected gate result");
             });
             assert_eq!(
@@ -5650,14 +5667,14 @@ mod tests {
         let shared = BTreeMap::new();
         let r = exec
             .ctx
-            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub");
+            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub", false);
         assert!(
             matches!(r, Err(Deny::Forbidden(_))),
             "bob lacks the object's write grant; the ACL may only narrow"
         );
         let r = exec
             .ctx
-            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &alice(), "pub");
+            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &alice(), "pub", false);
         assert!(matches!(r, Ok(false)), "the owner holds both grants");
     }
 
@@ -5717,7 +5734,7 @@ mod tests {
         let shared = BTreeMap::new();
         let r = exec
             .ctx
-            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub");
+            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub", false);
         assert!(
             matches!(r, Err(Deny::Forbidden(_))),
             "bound set: no object grant -> Forbidden, not PropertyFinal"
@@ -5750,7 +5767,7 @@ mod tests {
         let shared = BTreeMap::new();
         assert!(matches!(
             exec.ctx
-                .buffered_prop_write_check("doc/new", &empty, &shared, "doc", &bob(), "pub"),
+                .buffered_prop_write_check("doc/new", &empty, &shared, "doc", &bob(), "pub", false),
             Ok(false)
         ));
         let mut ownerless = BTreeMap::new();
@@ -5758,7 +5775,7 @@ mod tests {
         assert!(matches!(
             exec.ctx.buffered_prop_write_check(
                 "doc/old", &ownerless, &shared, "doc", &bob(), "pub"
-            ),
+            , false),
             Ok(false)
         ));
     }
@@ -5803,6 +5820,7 @@ mod tests {
                     "doc/1",
                     writer,
                     "pub",
+                    false,
                 ),
                 Ok(false)
             ),
@@ -5918,7 +5936,7 @@ mod tests {
         let shared = BTreeMap::new();
         let r = exec
             .ctx
-            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub");
+            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub", false);
         assert!(matches!(r, Err(Deny::Forbidden(_))));
     }
 
@@ -5937,7 +5955,7 @@ mod tests {
         let shared = BTreeMap::new();
         assert!(matches!(
             exec.ctx
-                .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub"),
+                .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &bob(), "pub", false),
             Ok(false)
         ));
         let mut inc = BTreeMap::new();
@@ -5962,11 +5980,11 @@ mod tests {
         let shared = BTreeMap::new();
         let r = exec
             .ctx
-            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &alice(), "pub");
+            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &alice(), "pub", false);
         assert!(matches!(r, Ok(false)), "the object's owner (alice) passes `owner`");
         let r = exec
             .ctx
-            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &carol(), "pub");
+            .buffered_prop_write_check("doc/1", &instance, &shared, "doc/1", &carol(), "pub", false);
         assert!(
             matches!(r, Err(Deny::Forbidden(_))),
             "the declaring owner (carol) is not the object's owner"
