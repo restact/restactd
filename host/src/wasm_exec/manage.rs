@@ -413,11 +413,22 @@ impl WasmtimeExecutor {
         from: &str,
         to: &str,
     ) -> Option<std::result::Result<crate::executors::ReownVerbOutcome, DeployError>> {
-        let recs = self.store.deployments().ok()?;
-        let mut rec = recs.into_iter().find(|r| r.route == route)?;
+        // A point read of the one record. A read error is reported, never skipped as "absent".
+        let mut rec = match self.store.deployment(route) {
+            Ok(Some(r)) => r,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(DeployError::Io(format!("could not read the deployment record: {e}")))),
+        };
         if rec.owner != from {
             return None;
         }
+        // Fetch the code blob BEFORE the write: once the record says `to`, a failure here would
+        // leave the store and this node's registry disagreeing.
+        let bytes = match self.store.get_blob(&rec.sha256) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Some(Err(DeployError::Io("code blob missing".into()))),
+            Err(e) => return Some(Err(DeployError::Io(format!("could not read the code blob: {e}")))),
+        };
         let outcome = crate::executors::ReownVerbOutcome::for_record(&rec);
         rec.owner = to.to_string();
         rec.runs_as_owner = false;
@@ -426,11 +437,10 @@ impl WasmtimeExecutor {
         if let Err(e) = self.store.put_deployment(&rec) {
             return Some(Err(DeployError::Io(e.to_string())));
         }
-        let bytes = match self.store.get_blob(&rec.sha256) {
-            Ok(Some(b)) => b,
-            _ => return Some(Err(DeployError::Io("code blob missing".into()))),
-        };
         if let Err(e) = self.index_record(&rec, &bytes) {
+            // The store now holds the new owner; make the registry follow it so this node can
+            // never keep the old owner (and its manage/elevation) after the write.
+            self.reload_route(route);
             return Some(Err(e));
         }
         // Tell peer nodes to reload this route (ADR-0050).

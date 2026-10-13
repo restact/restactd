@@ -1409,6 +1409,9 @@ fn property_op_locked(
                     let stored = state.exec.verb_policy(route).unwrap_or(np);
                     no_content_with_etag(&json_facet_etag(&policy_json(&stored)))
                 }
+                Some(Err(DeployError::Conflict(m))) => {
+                    problem(StatusCode::CONFLICT, "conflict", m, route)
+                }
                 Some(Err(e)) => store_error_problem("update the policy", &e.to_string(), route),
                 None => problem(StatusCode::NOT_FOUND, "not-found", "verb not found".into(), route),
             }

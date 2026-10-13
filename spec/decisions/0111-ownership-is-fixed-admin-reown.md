@@ -194,6 +194,10 @@ the reset and checkpoint lines: `admin reown: on for [sub:…] (POST /admin/reow
 5. a caller matching no configured `sub:` → `403` `forbidden`;
 6. the body (below) → `400` `invalid-input` when invalid.
 
+The route has its own body cap of 64 KiB, applied only when the route is on: off is `404` whatever
+the body size, and on with a larger body is `413`. A `set_policy` that loses a race with a reown
+answers `409` `conflict`, never `500`.
+
 A delegated token cannot reach the handler on `main`, because the host does not authenticate
 delegated tokens yet. When ADR-0109 U2 lands, the route joins that ADR's refused administrative
 routes (`403` `delegation-bound` through its `deny_surface` check, between steps 3 and 4; see D8).
@@ -212,6 +216,8 @@ Each of these is `400` `invalid-input`, and nothing changes:
 - an unknown member;
 - `from` or `to` missing, not a string, empty after trimming, or containing an ASCII control
   character;
+- `from` or `to` with leading or trailing whitespace (Unicode whitespace included): subjects are
+  matched exactly, so such a value could only orphan what it moves;
 - `from == to`;
 - `to == "anonymous"`;
 - `to` beginning `client:`. The reference host refuses this prefix unconditionally, because the
@@ -256,6 +262,10 @@ still running elevated or firing as a hook.
 `$owner == from` (skipped silently if it changed), and write `$owner := to`. No data member changes.
 No lifecycle hook fires and no event is published. `$owner` is not part of the representation, so
 watchers have nothing to repaint, and firing hooks would run code on an operator act.
+
+**Audit.** The `warning: admin reown by …` line is written from the blocking work itself, so it
+is recorded even if the client drops the connection mid-call. A call that stopped part-way ends
+its line with `(stopped part-way)`; a completed call's line never does.
 
 **Order and atomicity.** Verbs, then objects, each in sorted order, so responses and tests are
 deterministic. Each item is atomic and **the call as a whole is not**. A store error part-way
@@ -553,11 +563,13 @@ The runner gains `RESTACT_TOKEN_OPERATOR`. The script mints it and starts both b
    store (never the node-local registry) inside the per-verb critical section. A worker process
    and a PostgreSQL peer see it when they next reload the route (on the registry NOTIFY, or the
    worker's next read of the store), and an invocation already in flight finishes under the
-   authority it started with. Two writers outside that section can still race a reown for one
-   write: an instance-path data write reads the verb definition without the verb lock, and on
-   PostgreSQL a `set_policy` on a peer whose registry is stale carries the pre-reown
-   `runs_as`/`paused` into its record. Both windows are one write wide; a retry of the reown
-   (idempotent) or the new owner's re-registration closes them.
+   authority it started with. Writers outside that section can still race a reown: an instance-path *management* write
+   (for example a policy or property write reached through an instance path) reads the verb
+   definition without the verb lock, and that window spans the whole verb loop of the call, so it
+   admits any number of shadow records, not one. A retry of the reown (idempotent) catches them.
+   On PostgreSQL a `set_policy` on a peer whose registry is stale re-persists the pre-reown
+   `runs_as`/`paused` AND the pre-reown owner, which undoes the move for that verb. A retry of the
+   reown or the new owner's re-registration closes these windows.
 
 ## Testing (acceptance criteria for the implementing change)
 

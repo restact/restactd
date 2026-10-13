@@ -31,6 +31,22 @@ use crate::{authenticate_in_span, deny_anonymous_mutation};
 
 const ROUTE: &str = "/admin/reown";
 
+/// The route's own body cap: the request is two short subjects and a path.
+pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Route-level off-gate, outermost on the route: off -> 404 before any body is read, so the
+/// cap below it (and the global module cap) never answers 413 for a route that does not exist.
+pub(crate) async fn off_gate(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state.reown_policy.is_none() {
+        return not_configured();
+    }
+    next.run(req).await
+}
+
 fn not_configured() -> Response {
     problem(StatusCode::NOT_FOUND, "not-found", "no such endpoint".into(), ROUTE)
 }
@@ -57,6 +73,9 @@ struct ReownRequest {
 
 fn subject_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<String, String> {
     match obj.get(key) {
+        Some(Value::String(s)) if s.trim() != s => {
+            Err(format!("'{key}' must not have leading or trailing whitespace"))
+        }
         Some(Value::String(s)) if !s.trim().is_empty() && !s.chars().any(|c| c.is_ascii_control()) => {
             Ok(s.clone())
         }
@@ -189,7 +208,7 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, prog: &mut Progress) -> 
         match moved {
             None => {}
             Some(Ok(o)) => prog.verbs.push((rec.route.clone(), o)),
-            Some(Err(e)) => return Err(format!("verb '{}' was not moved: {e:?}", crate::egress::escape_field(&rec.route))),
+            Some(Err(e)) => return Err(format!("verb '{}' failed: {e:?}", crate::egress::escape_field(&rec.route))),
         }
     }
 
@@ -286,11 +305,35 @@ pub(crate) async fn admin_reown(
         Err(detail) => return invalid(detail),
     };
 
+    // The audit line is emitted INSIDE the blocking closure: the move runs to completion on the
+    // blocking pool even if this future is dropped (a client or proxy timeout), so its record
+    // must not depend on the response path. The tracing dispatch is carried across the hop, as
+    // `invoke.rs` does.
     let st = state.clone();
+    let operator = principal.subject.clone().unwrap_or_default();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let joined = tokio::task::spawn_blocking(move || {
-        let mut prog = Progress::default();
-        let res = reown_blocking(&st, &req, &mut prog);
-        (req, prog, res)
+        tracing::dispatcher::with_default(&dispatch, || {
+            let mut prog = Progress::default();
+            let res = reown_blocking(&st, &req, &mut prog);
+            if !req.dry_run {
+                let part_way = if res.is_err() { " (stopped part-way)" } else { "" };
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_MGMT,
+                    "warning: admin reown by '{}': '{}' -> '{}' at '{}' (subtree={}): {} verbs, {} objects, {} secret slots skipped{}",
+                    crate::egress::escape_field(&operator),
+                    crate::egress::escape_field(&req.from),
+                    crate::egress::escape_field(&req.to),
+                    crate::egress::escape_field(&req.path),
+                    req.subtree,
+                    prog.verbs.len(),
+                    prog.objects,
+                    prog.secret_slots,
+                    part_way,
+                );
+            }
+            (req, prog, res)
+        })
     })
     .await;
     let (req, prog, res) = match joined {
@@ -304,22 +347,6 @@ pub(crate) async fn admin_reown(
             )
         }
     };
-
-    if !req.dry_run {
-        let operator = principal.subject.as_deref().unwrap_or("");
-        tracing::warn!(
-            target: crate::telemetry::facade::TARGET_MGMT,
-            "warning: admin reown by '{}': '{}' -> '{}' at '{}' (subtree={}): {} verbs, {} objects, {} secret slots skipped",
-            crate::egress::escape_field(operator),
-            crate::egress::escape_field(&req.from),
-            crate::egress::escape_field(&req.to),
-            crate::egress::escape_field(&req.path),
-            req.subtree,
-            prog.verbs.len(),
-            prog.objects,
-            prog.secret_slots,
-        );
-    }
 
     match res {
         Ok(()) => json_response(StatusCode::OK, prog.body(&req)),

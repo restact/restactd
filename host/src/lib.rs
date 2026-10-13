@@ -1725,7 +1725,15 @@ pub(crate) fn build_router_assembled(
         // (OPTIONS included) when unconfigured.
         .route(
             "/admin/reown",
-            post(admin_reown::admin_reown).options(admin_reown::options_admin_reown),
+            post(admin_reown::admin_reown)
+                .options(admin_reown::options_admin_reown)
+                // The body cap applies only when the route is ON (the outer gate answers 404
+                // first when it is off), so an oversized body is never buffered for it.
+                .layer(axum::extract::DefaultBodyLimit::max(admin_reown::MAX_BODY_BYTES))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    admin_reown::off_gate,
+                )),
         )
         // Durable checkpoint (ADR-0048): opt-in via RESTACT_ADMIN_CHECKPOINT;
         // the handler 404s (OPTIONS included) when unconfigured.
