@@ -5763,6 +5763,109 @@ mod tests {
         ));
     }
 
+    /// Hardening fix round 1, I1: run a bound declared-member write through the
+    /// conditional commit after `store_now` replaced the object the snapshot saw.
+    /// Returns the object's stored attrs afterwards.
+    fn i1_commit_declared(
+        snapshot: Option<(&str, Option<&str>)>,
+        store_now: (&str, Option<&str>),
+        writer: &Principal,
+    ) -> BTreeMap<String, String> {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let mk = || {
+            verb_owned_by(
+                "carol",
+                acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public),
+            )
+        };
+        exec.ctx.registry.insert("doc/1", "edit", mk());
+        let dv = mk();
+        let put = |owner: &str, policy: Option<&str>| {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("$owner".to_string(), owner.to_string());
+            if let Some(p) = policy {
+                attrs.insert("$policy".to_string(), p.to_string());
+            }
+            exec.ctx.store.put_attrs("doc/1", &attrs).expect("seed");
+        };
+        if let Some((o, p)) = snapshot {
+            put(o, p);
+        }
+        let mut d = super::load_object_snapshot(&exec.ctx, "doc/1", "doc/1", &dv, writer);
+        // The buffer-time gate passes (empty or permissive snapshot) ...
+        assert!(
+            matches!(
+                exec.ctx.buffered_prop_write_check(
+                    "doc/1",
+                    &d.instance_attrs,
+                    &d.shared_attrs,
+                    "doc/1",
+                    writer,
+                    "pub",
+                ),
+                Ok(false)
+            ),
+            "the buffered write must pass at buffer time for this race to exist"
+        );
+        d.instance_attrs.insert("pub".into(), "x".into());
+        d.wrote_instance.insert("pub".into());
+        // ... then the object is created / narrowed by someone else before commit.
+        put(store_now.0, store_now.1);
+        super::persist_object_data(&exec.ctx, &d, writer);
+        exec.ctx.store.get_attrs("doc/1").expect("attrs")
+    }
+
+    /// I1 (ADR-0112 D7/D8): a declared-member write buffered while the object was
+    /// ABSENT must be rechecked at the conditional commit: alice created and owns the
+    /// object (default policy, owner-only write) in the meantime, so bob's declared
+    /// public-write member must not land. RED before the fix: only undeclared members
+    /// were rechecked.
+    #[test]
+    fn i1_commit_rechecks_declared_member_after_concurrent_create() {
+        let after = i1_commit_declared(None, ("alice", None), &bob());
+        assert!(
+            !after.contains_key("pub"),
+            "bob's declared write must be dropped at commit: {after:?}"
+        );
+    }
+
+    /// I1: the same when the object existed and was NARROWED mid-invocation.
+    #[test]
+    fn i1_commit_rechecks_declared_member_after_policy_narrowing() {
+        let after = i1_commit_declared(
+            Some(("alice", Some(r#"{"write":["public"]}"#))),
+            ("alice", Some(r#"{"write":["owner"]}"#)),
+            &bob(),
+        );
+        assert!(
+            !after.contains_key("pub"),
+            "the narrowed policy must veto the buffered declared write: {after:?}"
+        );
+    }
+
+    /// I1 control: the creator's own declared write still lands when nobody raced.
+    #[test]
+    fn i1_commit_lands_declared_member_for_the_creator() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let mk = || {
+            verb_owned_by(
+                "carol",
+                acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Owner),
+            )
+        };
+        exec.ctx.registry.insert("doc/1", "edit", mk());
+        let dv = mk();
+        let mut d = super::load_object_snapshot(&exec.ctx, "doc/1", "doc/1", &dv, &bob());
+        d.instance_attrs.insert("pub".into(), "x".into());
+        d.wrote_instance.insert("pub".into());
+        super::persist_object_data(&exec.ctx, &d, &bob());
+        let after = exec.ctx.store.get_attrs("doc/1").expect("attrs");
+        assert_eq!(after.get("pub").map(String::as_str), Some("x"));
+        assert_eq!(after.get("$owner").map(String::as_str), Some("bob"));
+    }
+
     /// #284 (e) + F2: `get-at`'s SHARED arm must also apply the addressed object's
     /// read gate (ruling 124's read half). RED today: the shared arm checks the ACL
     /// only, so bob reads shared state through alice's read-denied object path.

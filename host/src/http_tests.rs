@@ -19729,3 +19729,153 @@ async fn object_caps_apply_to_set_at_atomic_invocation() {
     hb_key_cap(true, true).await;
     hb_byte_cap(true, true).await;
 }
+
+// ======================================================================
+// Hardening fix round 1, C1 (ruling 124 / ADR-0112 D5): a verb's OWN creating
+// write must not lock it out of declared members of the object it is creating.
+// `$owner` is stamped only at commit, so every buffered check inside the
+// invocation has to treat the PENDING CREATOR (the invocation's effective
+// writer) as the object's ACL `owner`.
+// ======================================================================
+
+/// The JS state for the C1 tests at the requested consistency level, or `None`
+/// (skip) when the js-runner artifact is absent.
+fn hb_c1_state(atomic: bool) -> Option<Arc<AppState>> {
+    if atomic {
+        js_atomic_state()
+    } else {
+        js_auth_state()
+    }
+}
+
+/// Deploy a JS verb as `who` (public execute) and declare `props_json` on its route.
+async fn hb_c1_deploy(st: &Arc<AppState>, who: &str, route: &str, src: &str, props_json: &str) {
+    let (s, b) = upload_src_as(
+        st,
+        &format!("verb={route}&kind=action&exec=public&lang=text/javascript"),
+        who,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(
+        put_json_as(st, &format!("/v1/{route}/props"), who, props_json.as_bytes()).await,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// Two bound `set`s of default-ACL (`write:[owner]`) declared members of a NEW
+/// object, then a re-set of the first: all three must succeed.
+async fn hb_c1_two_sets(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "pnew/{id}:two",
+        r#"function invoke(i){ obj.set("a","1"); obj.set("b","2"); obj.set("a","3"); return obj.get("a")+","+obj.get("b"); }"#,
+        r#"[{"name":"a"},{"name":"b"}]"#,
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/pnew/1:two", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "the creating verb's own declared writes: {b}");
+    assert!(b.contains("3,2"), "{b}");
+    let (s, d) = get_as(&st, "/v1/pnew/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert!(d.contains("\"a\":\"3\"") && d.contains("\"b\":\"2\""), "{d}");
+}
+
+#[tokio::test]
+async fn c1_creating_verb_may_set_two_declared_members_conditional() {
+    hb_c1_two_sets(false).await;
+}
+
+#[tokio::test]
+async fn c1_creating_verb_may_set_two_declared_members_atomic_invocation() {
+    hb_c1_two_sets(true).await;
+}
+
+/// A just-written `read:[owner]` declared member reads back inside the invocation.
+async fn hb_c1_readback(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "prb/{id}:rw",
+        r#"function invoke(i){ obj.set("c","secret"); return "got=" + obj.get("c"); }"#,
+        r#"[{"name":"c","acl":{"read":["owner"],"write":["owner"]}}]"#,
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/prb/1:rw", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("got=secret"), "read-back of the verb's own write: {b}");
+}
+
+#[tokio::test]
+async fn c1_just_written_owner_read_member_reads_back_conditional() {
+    hb_c1_readback(false).await;
+}
+
+#[tokio::test]
+async fn c1_just_written_owner_read_member_reads_back_atomic_invocation() {
+    hb_c1_readback(true).await;
+}
+
+/// A declared `inherit`+`default` member seeds the snapshot; the FIRST write of
+/// another default-ACL declared member on the fresh object must still succeed.
+async fn hb_c1_inherit_default(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "pinh/{id}:one",
+        r#"function invoke(i){ obj.set("a","1"); return obj.get("a")+","+obj.get("c"); }"#,
+        r#"[{"name":"a"},{"name":"c","inherit":true,"default":"d"}]"#,
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/pinh/1:one", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("1,d"), "{b}");
+}
+
+#[tokio::test]
+async fn c1_inherit_default_seed_does_not_block_first_declared_write_conditional() {
+    hb_c1_inherit_default(false).await;
+}
+
+#[tokio::test]
+async fn c1_inherit_default_seed_does_not_block_first_declared_write_atomic_invocation() {
+    hb_c1_inherit_default(true).await;
+}
+
+/// The atomic FOREIGN buffer: two `set-at`s of declared default-ACL members of a
+/// new foreign object.
+#[tokio::test]
+async fn c1_foreign_set_at_two_declared_members_atomic_invocation() {
+    let Some(st) = hb_c1_state(true) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "pfor/{id}:decl",
+        r#"function invoke(i){ return "decl"; }"#,
+        r#"[{"name":"a"},{"name":"b"}]"#,
+    )
+    .await;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=pdrv:go&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ obj.setAt("pfor/1","a","1"); obj.setAt("pfor/1","b","2"); return "ok"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/pdrv:go", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, d) = get_as(&st, "/v1/pfor/1", &alice).await;
+    assert!(d.contains("\"a\":\"1\"") && d.contains("\"b\":\"2\""), "{d}");
+}
