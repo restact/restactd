@@ -54,8 +54,8 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
   again if you still want it.
 - Gated by the object's *current* `write` policy; read back with
   `GET /v1/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
-- `$owner` is separate: ownership **transfer**, owner-only, irreversible, and
-  the new subject is not validated (a typo strands the object).
+- `$owner` is separate and **fixed**: it can only restate the current owner
+  (a no-op); any other value or caller is `403`. Lend access with `$policy`.
 
 ## Per-property ACLs (feature `data-properties`)
 

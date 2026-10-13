@@ -5362,7 +5362,7 @@ mod tests {
         // level bypasses the HTTP object-binding gate, same as
         // `manage::remove_tests`): a first PUT by thing_owner auto-assigns
         // `$owner` to her (no `$owner` supplied — an explicit one on a CREATE
-        // is treated as a transfer attempt and refused, owner-only), so the
+        // is refused, because ownership is fixed, ADR-0111), so the
         // delete-gate and the cascade's write-authority check both admit her.
         let mut attrs = BTreeMap::new();
         attrs.insert("body".to_string(), "hi".to_string());

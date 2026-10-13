@@ -54,8 +54,10 @@ writes are `401` once auth is configured.
 - **Only `$policy` and `$owner`** are client-writable `$` fields; anything else
   `$`/`@`-prefixed is reserved (`400`). A `$policy` dimension write REPLACES
   its matcher list — include `owner` again on purpose.
-- **`$owner` is a transfer**, owner-only and irreversible, and the target
-  subject is not validated — a typo strands the object.
+- **`$owner` is fixed.** No write changes it: only the owner may send it, and
+  only restating the current owner works (a no-op); anything else is `403`.
+  Share with `$policy` instead. (Recovering a departed owner's objects is an
+  operator act, not something an agent does.)
 - **POST/DELETE on a plain data object** are `405` unless an accessor verb
   (`:create`/`:delete`) is deployed and `accessorDispatch` is on.
 - A computed-looking `GET`? Accessor dispatch — an accessor verb (`:get`) is

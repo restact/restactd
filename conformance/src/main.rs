@@ -1338,7 +1338,11 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
         status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
         // The owner cannot give the object away, even to a named subject.
-        status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"$owner":"alice"}"#))?, 403)?;
+        // The refused write also carries a data change: it must apply nothing.
+        status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"changed","$owner":"alice"}"#))?, 403)?;
+        let kept = c.send("GET", "/v1/confown/1", &[("authorization", bh.as_str())], None)?;
+        status(&kept, 200)?;
+        contains(&kept.body, "\"k\":\"v\"")?;
         // Restating the current owner is a no-op.
         status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v2","$owner":"bob"}"#))?, 204)?;
         if objpol_read {
@@ -1355,9 +1359,15 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let b_only = [("authorization", bh.as_str())];
         status(&c.send("POST", "/v1/modules?verb=confown:v&kind=action", &bw, Some(&demo))?, 201)?;
         // Naming a different owner is refused and applies nothing.
+        let before = c.send("GET", "/v1/confown:v/policy", &b_only, None)?;
+        status(&before, 200)?;
         status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(br#"{"owner":"alice","execute":"public"}"#))?, 403)?;
         let cur = c.send("GET", "/v1/confown:v/policy", &b_only, None)?;
         status(&cur, 200)?;
+        // The 403 changed nothing: the policy reads back exactly as before (`execute` included).
+        if cur.body != before.body {
+            return Err(format!("the refused policy PUT changed the policy: before={} after={}", truncate(&before.body), truncate(&cur.body)));
+        }
         contains(&cur.body, "\"owner\":\"bob\"")?;
         // An unchanged re-save (GET-then-PUT) is a no-op.
         status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(cur.body.as_bytes()))?, 204)?;
