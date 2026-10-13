@@ -103,6 +103,12 @@ impl<V> BoundedMap<V> {
 }
 
 pub(crate) struct AppState {
+    /// Is delegation live on this node (ADR-0109 D12): the `RESTACT_DELEGATION`
+    /// switch is not off AND the node can sign. `serve()` computes it once;
+    /// `grants::delegation_live` (also checking `jwt_secret`), the stock router's
+    /// mounting and recognition, the advertisement, the registration firings and
+    /// the executor's stamp checks all read it.
+    pub(crate) delegation_enabled: bool,
     /// The execution backend, behind the `Executor` seam (G-1).
     pub(crate) exec: Arc<dyn Executor>,
     /// HS256 secret for bearer-JWT validation; None → anonymous-only (ADR-0017).

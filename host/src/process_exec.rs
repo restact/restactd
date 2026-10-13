@@ -287,6 +287,11 @@ impl ProcessExecutor {
             .env_remove("RESTACT_QUOTA_FUEL")
             .env_remove("RESTACT_QUOTA_CALLS")
             .env_remove("RESTACT_JWT_SECRET")
+            // ADR-0109 D12: the worker cannot see the signing secret (removed
+            // above), so it is told the parent's computed liveness explicitly and
+            // never re-derives it from the switch alone. The `RESTACT_WORKER`
+            // re-exec returns before `serve()`, so it never revokes.
+            .env("RESTACT_DELEGATION", if self.inner.delegation_live() { "on" } else { "off" })
             // ADR-0100 D9 "env_remove extension" (amended 2026-09-22 to list
             // all nine): defence in depth, not the mechanism — the worker
             // never builds an exporter regardless, through the single
@@ -603,8 +608,9 @@ impl Executor for ProcessExecutor {
         route: &str,
         wasm: &[u8],
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.replace_code(route, wasm, deployed_by)
+        self.inner.replace_code(route, wasm, deployed_by, via)
     }
     fn replace_source(
         &self,
@@ -612,16 +618,18 @@ impl Executor for ProcessExecutor {
         source: &[u8],
         media_type: &str,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.replace_source(route, source, media_type, deployed_by)
+        self.inner.replace_source(route, source, media_type, deployed_by, via)
     }
     fn set_policy(
         &self,
         route: &str,
         policy: Policy,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>> {
-        self.inner.set_policy(route, policy, deployed_by)
+        self.inner.set_policy(route, policy, deployed_by, via)
     }
     fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> {
         self.inner.verb_props(route)
@@ -630,8 +638,10 @@ impl Executor for ProcessExecutor {
         &self,
         route: &str,
         props: Vec<crate::store::PropertyDefRecord>,
+        writer: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>> {
-        self.inner.set_properties(route, props)
+        self.inner.set_properties(route, props, writer, via)
     }
     fn reown(
         &self,
@@ -651,6 +661,7 @@ impl Executor for ProcessExecutor {
         target_source_sha256: Option<&str>,
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<DeployInfo, DeployError>> {
         self.inner.rollback(
             route,
@@ -658,6 +669,7 @@ impl Executor for ProcessExecutor {
             target_source_sha256,
             target_source_media_type,
             deployed_by,
+            via,
         )
     }
     fn remove(&self, route: &str) -> Option<Result<(), DeployError>> {
@@ -877,12 +889,13 @@ impl Executor for ProcessExecutor {
                 );
             }
         }
+        let isolated_caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
         let metric_labels = info.as_ref().map(|i| {
             (
                 i.route.clone(),
                 i.kind.as_str(),
                 crate::telemetry::facade::verb_tier(&i.source_media_type),
-                crate::telemetry::facade::caller_kind(principal),
+                isolated_caller_kind,
             )
         });
         let span = info.as_ref().map(|i| {
@@ -891,7 +904,7 @@ impl Executor for ProcessExecutor {
                 i.kind.as_str(),
                 crate::telemetry::facade::verb_tier(&i.source_media_type),
                 0,
-                crate::telemetry::facade::caller_kind(principal),
+                isolated_caller_kind,
             )
         });
         drop(_policy_entered);
@@ -1083,6 +1096,7 @@ mod tests {
             invoker_grant: false,
             paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -1144,15 +1158,15 @@ mod tests {
         assert!(pe.script_languages().is_empty());
 
         // Property + policy mutation delegations.
-        assert!(matches!(pe.set_properties("pe:op", vec![]), Some(Ok(()))));
+        assert!(matches!(pe.set_properties("pe:op", vec![], None, None), Some(Ok(()))));
         assert!(matches!(
-            pe.set_policy("pe:op", Policy::default_for("anonymous"), None),
+            pe.set_policy("pe:op", Policy::default_for("anonymous"), None, None),
             Some(Ok(()))
         ));
         // replace_code on the existing verb succeeds; replace on a missing verb is None.
-        assert!(matches!(pe.replace_code("pe:op", &demo, None), Some(Ok(_))));
-        assert!(pe.replace_code("nope:nope", &demo, None).is_none());
-        assert!(pe.replace_source("nope:nope", b"x", "text/javascript", None).is_none());
+        assert!(matches!(pe.replace_code("pe:op", &demo, None, None), Some(Ok(_))));
+        assert!(pe.replace_code("nope:nope", &demo, None, None).is_none());
+        assert!(pe.replace_source("nope:nope", b"x", "text/javascript", None, None).is_none());
 
         // ADR-0089: verb_history/rollback delegate too. The prior `replace_code`
         // re-persisted the SAME `demo` bytes (no hash change), so push a REAL
@@ -1160,16 +1174,16 @@ mod tests {
         let wc = wc_bytes();
         if let Some(wc) = wc {
             let demo_sha = crate::store::sha256_hex(&demo);
-            assert!(matches!(pe.replace_code("pe:op", &wc, Some("alice".to_string())), Some(Ok(_))));
+            assert!(matches!(pe.replace_code("pe:op", &wc, Some("alice".to_string()), None), Some(Ok(_))));
             let hist = pe.verb_history("pe:op").expect("history delegates");
             assert_eq!(hist.history.len(), 1);
             assert_eq!(hist.history[0].sha256, demo_sha);
             assert!(matches!(
-                pe.rollback("pe:op", &demo_sha, None, None, Some("alice".to_string())),
+                pe.rollback("pe:op", &demo_sha, None, None, Some("alice".to_string()), None),
                 Some(Ok(_))
             ));
             assert!(pe.verb_history("nope:nope").is_none());
-            assert!(pe.rollback("nope:nope", &demo_sha, None, None, None).is_none());
+            assert!(pe.rollback("nope:nope", &demo_sha, None, None, None, None).is_none());
         } else {
             eprintln!("  (skip) word_count.wasm unavailable for verb_history/rollback delegation coverage");
         }
@@ -1546,6 +1560,7 @@ mod tests {
             invoker_grant: false,
             paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -2052,6 +2067,39 @@ mod tests {
         layer.spans_named("restact.invoke")
     }
 
+    /// Fix round 2 (Minor 2, G10): the isolated site labels a delegated request's
+    /// invoke span `delegated` (and an ordinary one by its principal's shape).
+    #[test]
+    fn the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated() {
+        let Some(js_runner) = js_runner_bytes() else {
+            eprintln!("  (skip) js-runner.wasm unavailable");
+            return;
+        };
+        let Some((pe, _dir)) = process_executor_with_host() else {
+            eprintln!("  (skip) restact-host binary not built");
+            return;
+        };
+        pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
+        pe.deploy_source(
+            "wrk:kind",
+            b"function invoke(i){ return 'ok'; }",
+            js_opts_with_policy(Policy::default_for("anonymous")),
+        )
+        .expect("deploy js verb");
+        let kind = |delegated: bool| {
+            let spans = capture_invoke_span(|| {
+                crate::delegation::with_invoke_delegated(delegated, || {
+                    pe.invoke("wrk:kind", Some(VerbKind::Action), &Principal::anonymous(), Vec::new())
+                        .expect("invoke");
+                });
+            });
+            assert_eq!(spans.len(), 1);
+            spans[0].fields.get(crate::telemetry::facade::CALLER_KIND).cloned()
+        };
+        assert_eq!(kind(false).as_deref(), Some("anonymous"), "control");
+        assert_eq!(kind(true).as_deref(), Some("delegated"));
+    }
+
     /// There was no `RESTACT_ISOLATION=process` test at the HTTP seam (i.e.
     /// the `Executor::invoke` seam this whole module drives), so the
     /// PROCESS-ISOLATION variant of D4's tree — pinning that
@@ -2258,6 +2306,7 @@ mod tests {
             paused: false,
             deployed_by: None,
             description: None,
+            stamp: Default::default(),
         }
     }
 

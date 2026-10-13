@@ -1385,22 +1385,22 @@ impl Executor for ConflictExec {
     fn verb_source(&self, route: &str) -> Option<(Vec<u8>, String, String)> { self.inner.verb_source(route) }
     fn verb_info(&self, route: &str) -> Option<crate::registry::VerbInfo> { self.inner.verb_info(route) }
     fn verb_paused(&self, route: &str) -> bool { self.inner.verb_paused(route) }
-    fn replace_code(&self, route: &str, wasm: &[u8], by: Option<String>) -> Option<Result<DeployInfo, DeployError>> { self.inner.replace_code(route, wasm, by) }
-    fn replace_source(&self, route: &str, source: &[u8], mt: &str, by: Option<String>) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.replace_source(route, source, mt, by)
+    fn replace_code(&self, route: &str, wasm: &[u8], by: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<DeployInfo, DeployError>> { self.inner.replace_code(route, wasm, by, via) }
+    fn replace_source(&self, route: &str, source: &[u8], mt: &str, by: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.replace_source(route, source, mt, by, via)
     }
-    fn set_policy(&self, route: &str, policy: crate::policy::Policy, by: Option<String>) -> Option<Result<(), DeployError>> {
+    fn set_policy(&self, route: &str, policy: crate::policy::Policy, by: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<(), DeployError>> {
         if self.conflict.load(Ordering::SeqCst) {
             return Some(Err(DeployError::Conflict("a verb's owner cannot be changed (ownership is fixed)".into())));
         }
-        self.inner.set_policy(route, policy, by)
+        self.inner.set_policy(route, policy, by, via)
     }
     fn verb_props(&self, route: &str) -> Option<Vec<crate::store::PropertyDefRecord>> { self.inner.verb_props(route) }
-    fn set_properties(&self, route: &str, props: Vec<crate::store::PropertyDefRecord>) -> Option<Result<(), DeployError>> { self.inner.set_properties(route, props) }
+    fn set_properties(&self, route: &str, props: Vec<crate::store::PropertyDefRecord>, writer: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<(), DeployError>> { self.inner.set_properties(route, props, writer, via) }
     fn reown(&self, route: &str, from: &str, to: &str) -> Option<Result<ReownVerbOutcome, DeployError>> { self.inner.reown(route, from, to) }
     fn verb_history(&self, route: &str) -> Option<crate::store::DeploymentRecord> { self.inner.verb_history(route) }
-    fn rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>, by: Option<String>) -> Option<Result<DeployInfo, DeployError>> {
-        self.inner.rollback(route, sha, src, mt, by)
+    fn rollback(&self, route: &str, sha: &str, src: Option<&str>, mt: Option<&str>, by: Option<String>, via: Option<crate::store::DelegatedWrite>) -> Option<Result<DeployInfo, DeployError>> {
+        self.inner.rollback(route, sha, src, mt, by, via)
     }
     fn remove(&self, route: &str) -> Option<Result<(), DeployError>> { self.inner.remove(route) }
     fn reload_route(&self, route: &str) { self.inner.reload_route(route) }

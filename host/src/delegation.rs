@@ -1,0 +1,196 @@
+//! ADR-0109 D4/D5/D7: the delegation record that rides BESIDE a delegated
+//! principal, and the two refusals every edge draws from it.
+//!
+//! The record is never a field of [`crate::auth::Principal`] (D4): a switch or a
+//! hook synthesizes a fresh principal with `..Default::default()`, which would
+//! drop such a field silently. `authenticate_request` returns it beside the
+//! principal and each edge decides with one of the two helpers here:
+//!
+//! - [`deny_surface`]: a surface refused under delegation outright (D7), for a
+//!   read-only AND a write grant;
+//! - [`deny_change`]: a request that is a change, refused for a read-only grant
+//!   (D5), decided from the method and the grant alone, before policy or
+//!   existence, so it is no existence oracle.
+//!
+//! Both answer `403` with the `delegation-bound` code.
+
+use axum::http::{Method, StatusCode};
+use axum::response::Response;
+
+use crate::http_util::problem;
+
+/// What the request was authenticated as the instrument of (D4 step 4): the
+/// actor, the grant, and the grant's `read_only` as stored NOW (per request, so
+/// a `PATCH` takes effect on the next request).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Delegation {
+    pub(crate) actor: String,
+    pub(crate) grant: String,
+    pub(crate) read_only: bool,
+}
+
+/// The one `403 delegation-bound` answer.
+pub(crate) fn bound(route_for_problem: &str, detail: &str) -> Response {
+    problem(
+        StatusCode::FORBIDDEN,
+        "delegation-bound",
+        detail.into(),
+        route_for_problem,
+    )
+}
+
+/// A surface refused under delegation outright (D7): SSE, the MCP facet,
+/// embedder custom routes, the administrative routes, the grants API and the
+/// sub-token mint. `None` for a request that is not delegated.
+pub(crate) fn deny_surface(d: &Option<Delegation>, route_for_problem: &str) -> Option<Response> {
+    d.as_ref().map(|_| {
+        bound(
+            route_for_problem,
+            "a delegated token may not use this surface (ADR-0109 D7)",
+        )
+    })
+}
+
+/// A change refused to a read-only grant (D5): everything except `GET` (and
+/// `HEAD`, which every dispatcher normalizes to `GET` or admits explicitly).
+pub(crate) fn deny_change(
+    d: &Option<Delegation>,
+    method: &Method,
+    route_for_problem: &str,
+) -> Option<Response> {
+    let d = d.as_ref()?;
+    if d.read_only && !matches!(*method, Method::GET | Method::HEAD) {
+        return Some(bound(
+            route_for_problem,
+            "this delegation grant is read-only (ADR-0109 D5)",
+        ));
+    }
+    None
+}
+
+/// The header names withheld from a verb under delegation (D7): a native verb is
+/// never handed the raw delegated bearer to replay.
+pub(crate) fn withheld_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+}
+
+/// What a recorded grant allows RIGHT NOW (ADR-0109 D6 b/c): the one reading of
+/// "is this grant live, and is it read-only" every stamp and registration check
+/// shares. Read from the durable store on every call -- there is no cache, so a
+/// revocation or a `read_only` flip is seen by the very next check, in the
+/// parent and in a process-isolation worker alike (which has its own handle on
+/// the same store). The liveness predicate is the one Task 4 uses for a
+/// delegated request (`GrantRecord::binds_its_actor`), never a second one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrantState {
+    /// Expired, revoked (no record), never exchanged, or unreadable. A store
+    /// error fails CLOSED: the code stays paused rather than running as its
+    /// owner on a grant nobody could confirm.
+    Dead,
+    ReadOnly,
+    Write,
+}
+
+pub(crate) fn grant_state(
+    node_live: bool,
+    store: &dyn crate::store::Store,
+    grant: &str,
+) -> GrantState {
+    // ADR-0109 D12 "what off means" + multi-node: a node running with the switch
+    // off treats EVERY grant as not live, even one another node created after
+    // this node booted. This is the one seam the three D6 b/c sites share, so
+    // mixed settings fail closed at all of them.
+    if !node_live {
+        return GrantState::Dead;
+    }
+    match store.grant(grant) {
+        Ok(Some(g)) if g.binds_its_actor(crate::store::now_unix()) => {
+            if g.read_only {
+                GrantState::ReadOnly
+            } else {
+                GrantState::Write
+            }
+        }
+        Ok(_) => GrantState::Dead,
+        Err(e) => {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_STORE,
+                "delegation: grant read failed, treating the grant as dead: {e}"
+            );
+            GrantState::Dead
+        }
+    }
+}
+
+/// Is code that follows `grant` paused right now? A dead grant pauses everything;
+/// a read-only grant pauses actions (hooks and registration firings are actions)
+/// and lets a function run (D6 b/c, ruling 14: read-only blocks changes only).
+pub(crate) fn paused(
+    node_live: bool,
+    store: &dyn crate::store::Store,
+    grant: &str,
+    is_action: bool,
+) -> bool {
+    match grant_state(node_live, store, grant) {
+        GrantState::Dead => true,
+        GrantState::ReadOnly => is_action,
+        GrantState::Write => false,
+    }
+}
+
+// ---- the request's own writes: the `actor` of lifecycle events (D9) ---------
+
+thread_local! {
+    /// The delegated actor of the data-plane write now running on this thread.
+    static REQUEST_ACTOR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` (a synchronous data-plane write) with `actor` as the delegated actor
+/// whose request it is. ADR-0109 D9: the lifecycle events that write
+/// auto-publishes gain an optional `actor` member beside `subject`. The delegation
+/// record is never a field of `Principal` (D4 step 4), so it reaches the event
+/// publisher on this thread, scoped to the one write and restored on exit; the
+/// frame-carried record of the later PR replaces it for writes made in frames.
+pub(crate) fn with_request_actor<R>(actor: Option<String>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST_ACTOR.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(REQUEST_ACTOR.with(|c| c.replace(actor)));
+    f()
+}
+
+thread_local! {
+    /// Is the invocation now running on this thread made under a delegation?
+    static INVOKE_DELEGATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` (a synchronous invoke on the blocking pool) as a delegated request
+/// or not. ADR-0109 D9: `restact.caller.kind` is `delegated` on the invoke span
+/// and metrics too. The executor has only the `Principal` (the record is never a
+/// field of it, D4 step 4), so the request path states it here, scoped to the one
+/// invoke and restored on exit. It reads a label, never an identity or a grant.
+pub(crate) fn with_invoke_delegated<R>(delegated: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INVOKE_DELEGATED.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(INVOKE_DELEGATED.with(|c| c.replace(delegated)));
+    f()
+}
+
+/// Is the invoke running on this thread a delegated request's?
+pub(crate) fn invoke_delegated() -> bool {
+    INVOKE_DELEGATED.with(std::cell::Cell::get)
+}
+
+/// The actor of the request whose own write is running on this thread, if it ran
+/// under delegation.
+pub(crate) fn request_actor() -> Option<String> {
+    REQUEST_ACTOR.with(|c| c.borrow().clone())
+}

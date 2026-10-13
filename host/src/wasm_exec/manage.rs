@@ -66,6 +66,7 @@ impl WasmtimeExecutor {
         route: &str,
         wasm: &[u8],
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
@@ -88,6 +89,7 @@ impl WasmtimeExecutor {
                 invoker_grant: dv.invoker_grant,
                 paused: false,
                 deployed_by,
+                stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
             },
         ))
     }
@@ -101,6 +103,7 @@ impl WasmtimeExecutor {
         source: &[u8],
         media_type: &str,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
@@ -123,6 +126,7 @@ impl WasmtimeExecutor {
                 invoker_grant: dv.invoker_grant,
                 paused: false,
                 deployed_by,
+                stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
             },
         ))
     }
@@ -137,6 +141,7 @@ impl WasmtimeExecutor {
         route: &str,
         policy: Policy,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<(), DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
@@ -176,6 +181,7 @@ impl WasmtimeExecutor {
                         invoker_grant: dv.invoker_grant,
                         paused: dv.paused,
                         deployed_by,
+                        stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                     },
                 )
                 .map(|_| ()),
@@ -205,6 +211,7 @@ impl WasmtimeExecutor {
                     invoker_grant: dv.invoker_grant,
                     paused: dv.paused,
                     deployed_by,
+                    stamp: crate::store::StampCtx { via: via.clone(), rollback_of: None },
                 },
             )
             .map(|_| ()),
@@ -245,6 +252,7 @@ impl WasmtimeExecutor {
         target_source_sha256: Option<&str>,
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
@@ -283,6 +291,11 @@ impl WasmtimeExecutor {
             invoker_grant: dv.invoker_grant,
             paused: false,
             deployed_by: deployed_by.clone(),
+            // ADR-0109 D6 c: a rollback re-applies the TARGET version's origin.
+            stamp: crate::store::StampCtx {
+                via: via.clone(),
+                rollback_of: Some(target.delegation.version.clone()),
+            },
         };
         if let Some(src_sha) = &target.source_sha256 {
             // Source-language verb: re-run the source-deploy path against the
@@ -373,6 +386,8 @@ impl WasmtimeExecutor {
         &self,
         route: &str,
         props: Vec<PropertyDefRecord>,
+        writer: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<std::result::Result<(), DeployError>> {
         let recs = self.store.deployments().ok()?;
         let mut rec = recs.into_iter().find(|r| r.route == route)?;
@@ -387,6 +402,17 @@ impl WasmtimeExecutor {
             ))));
         }
         rec.data_properties = props;
+        // ADR-0109 D6 c: any verb-property write is a stamping write. A props
+        // write never changes the owner, so `rec.owner` is the owner at the
+        // time of the write.
+        let (_, verb_name) = split_route(route);
+        rec.delegation.stamp = crate::store::next_stamp(
+            rec.delegation.stamp.as_ref(),
+            &rec.owner,
+            writer.as_deref().unwrap_or("anonymous"),
+            rec.runs_as_owner || is_lifecycle_hook(verb_name),
+            &crate::store::StampCtx { via, rollback_of: None },
+        );
         if let Err(e) = self.store.put_deployment(&rec) {
             return Some(Err(DeployError::Io(e.to_string())));
         }
@@ -434,6 +460,10 @@ impl WasmtimeExecutor {
         rec.runs_as_owner = false;
         rec.invoker_grant = false;
         rec.paused = outcome.paused;
+        // ADR-0111 D8 item 5: the stamp binds authority the verb no longer lends
+        // (`runs_as` is off and the hook is paused); keeping it would leave a
+        // `boundVia` naming `from`'s actor on `to`'s verb.
+        rec.delegation.stamp = None;
         // Once the write has been attempted, ANY failure leaves the outcome uncertain (a store may
         // commit and then error, e.g. a lost COMMIT ack). Reload this node's registry from the
         // store and tell peers, so the registry and the store agree and a retry moves the verb.
@@ -568,6 +598,7 @@ mod remove_tests {
             invoker_grant: false,
             paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -665,6 +696,7 @@ mod ownership_fixed_tests {
             invoker_grant: false,
             paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -676,7 +708,7 @@ mod ownership_fixed_tests {
         let exec = WasmtimeExecutor::new(store.clone()).expect("executor");
         exec.deploy("thing:own", &tiny_component(), opts()).expect("deploy");
 
-        let result = exec.set_policy("thing:own", Policy::default_for("bob"), None);
+        let result = exec.set_policy("thing:own", Policy::default_for("bob"), None, None);
         assert!(
             matches!(result, Some(Err(DeployError::Conflict(_)))),
             "set_policy with a different owner must be Some(Err(Conflict)), got {result:?}"

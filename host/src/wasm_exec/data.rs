@@ -2737,6 +2737,7 @@ mod tests {
             data_properties: vec![prop],
             runs_as_owner: false,
             invoker_grant: false,
+            elevated: None,
             paused: false,
             native: None,
         }
@@ -3221,6 +3222,7 @@ mod tests {
             invoker_grant: false,
             paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 
@@ -3315,7 +3317,7 @@ mod tests {
         // A rolls back to v1 (demo) — this MUST persist + notify exactly like a
         // redeploy, or B would never converge on it below.
         let result = node_a
-            .rollback("gizmos:run", &demo_sha, None, None, Some("alice".to_string()))
+            .rollback("gizmos:run", &demo_sha, None, None, Some("alice".to_string()), None)
             .expect("rollback finds the existing verb")
             .expect("rollback succeeds: the target is a valid history entry");
         assert_eq!(result.sha256, demo_sha);
@@ -3392,7 +3394,7 @@ mod tests {
         // carries — if the source branch ever called
         // get_blob(target.sha256), this panics via .expect() below.
         let info = exec
-            .rollback("rb:src", &bogus_runner_sha, Some(&v1_source_sha), Some("text/javascript"), None)
+            .rollback("rb:src", &bogus_runner_sha, Some(&v1_source_sha), Some("text/javascript"), None, None)
             .expect("rollback finds the existing verb")
             .expect("rollback succeeds without ever reading the entry's (bogus) runner sha256");
         // deploy_source reports the SOURCE hash (v1's), confirming the rebind
@@ -3458,7 +3460,7 @@ mod tests {
 
         // Roll back to v1 (wasm) — the CURRENT live registration is source-backed
         // (source_media_type "text/javascript") right up until this call.
-        exec.rollback("rb:mixed", &demo_sha, None, None, None)
+        exec.rollback("rb:mixed", &demo_sha, None, None, None, None)
             .expect("rollback finds the verb")
             .expect("rollback to the wasm entry succeeds");
 
@@ -5337,6 +5339,7 @@ mod tests {
             invoker_grant: false,
             paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 

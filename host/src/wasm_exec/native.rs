@@ -309,6 +309,7 @@ impl WasmtimeExecutor {
             data_properties: spec.data_properties,
             runs_as_owner: spec.runs_as_owner,
             invoker_grant: spec.invoker_grant,
+            elevated: None,
             paused: false,
             native: Some(handler),
         };

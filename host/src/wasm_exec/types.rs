@@ -290,6 +290,10 @@ pub struct DeployOptions {
     /// that is merely rewriting policy/props may pass its own identity here
     /// without it corrupting the CODE's attribution.
     pub deployed_by: Option<String>,
+    /// ADR-0109 D6 c: the delegation this write was made under, and the
+    /// rollback target's provenance. Default (no delegation, not a rollback)
+    /// for every write except a delegated one and a rollback.
+    pub stamp: crate::store::StampCtx,
 }
 
 /// Split a route id into `(object_path, verb)` on the LAST colon. `demo:run` →

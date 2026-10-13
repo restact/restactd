@@ -160,6 +160,105 @@ pub struct DeploymentRecord {
     // nothing extra in the FsStore manifest rewrite.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<DeploymentHistoryEntry>,
+    // ADR-0109 D6 c: the delegation state of this verb -- the elevated-code
+    // stamp and the provenance of the current version. Server-side only: the
+    // grant ids in it are NEVER on the wire (D9); `meta`/`history` show the
+    // actor id alone. Absent in an older manifest and for every verb no
+    // delegated credential ever wrote.
+    #[serde(default, skip_serializing_if = "DelegationState::is_empty")]
+    pub delegation: DelegationState,
+}
+
+/// A delegation a write was made under, as the host remembers it (ADR-0109
+/// D6 c): the grant id (server-side only), the actor (the only part ever shown,
+/// as `boundVia`/`deployedVia`) and the grant's subject AT THAT TIME, so the
+/// subject's own "keep this" still clears the stamp after the grant record is
+/// gone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedWrite {
+    pub grant: String,
+    pub actor: String,
+    pub subject: String,
+}
+
+/// The provenance of one deployed VERSION (ADR-0109 D6 c, D9): `via` is the
+/// actor of the delegated credential that performed the deployment (shown beside
+/// `deployedBy`, tied to it); `version` is the delegation the CODE was written
+/// under, which travels with the version into the history ring and back on a
+/// rollback, so a rollback can re-stamp it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<DelegatedWrite>,
+}
+
+impl VersionProvenance {
+    pub fn is_empty(&self) -> bool {
+        self.via.is_none() && self.version.is_none()
+    }
+}
+
+/// A verb's delegation state: the elevated-code stamp (`elevatedUnderGrant`)
+/// and the current version's provenance.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationState {
+    /// `elevatedUnderGrant` (D6 c): checked at every authority switch into the
+    /// verb, every firing of a stamped hook, and (by the registration's own
+    /// recorded grant) every registration firing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<DelegatedWrite>,
+    #[serde(default, skip_serializing_if = "VersionProvenance::is_empty")]
+    pub prov: VersionProvenance,
+}
+
+impl DelegationState {
+    pub fn is_empty(&self) -> bool {
+        self.stamp.is_none() && self.prov.is_empty()
+    }
+}
+
+/// What a stamping write is, for [`next_stamp`] (ADR-0109 D6 c).
+#[derive(Clone, Debug, Default)]
+pub struct StampCtx {
+    /// The delegation the write was made under; `None` for a non-delegated
+    /// credential.
+    pub via: Option<DelegatedWrite>,
+    /// `Some(provenance of the target entry's version)` for a rollback.
+    pub rollback_of: Option<Option<DelegatedWrite>>,
+}
+
+/// The stamp a verb carries after a write (ADR-0109 D6 c). `prior` is the stamp
+/// before it, `owner` the verb's owner, `writer` the writing credential's
+/// subject label, `elevated` whether the result runs as its owner or is a
+/// lifecycle hook.
+///
+/// - A write under delegation that leaves the verb elevated stamps it with its
+///   own grant, replacing any earlier stamp; otherwise the stamp is untouched
+///   (a delegated write NEVER clears).
+/// - A rollback by a non-delegated credential to a version written under a
+///   delegation re-applies that delegation, unless the writer is that
+///   delegation's subject (her "keep this").
+/// - Any other non-delegated stamping write by the stamp's subject or the
+///   verb's owner clears it; by anyone else it leaves it.
+pub fn next_stamp(
+    prior: Option<&DelegatedWrite>,
+    owner: &str,
+    writer: &str,
+    elevated: bool,
+    ctx: &StampCtx,
+) -> Option<DelegatedWrite> {
+    if let Some(d) = &ctx.via {
+        return if elevated { Some(d.clone()) } else { prior.cloned() };
+    }
+    if let (true, Some(Some(p))) = (elevated, &ctx.rollback_of) {
+        return if p.subject == writer { None } else { Some(p.clone()) };
+    }
+    match prior {
+        Some(s) if s.subject == writer || owner == writer => None,
+        other => other.cloned(),
+    }
 }
 
 /// The bound on [`DeploymentRecord::history`]'s length (ADR-0089): the
@@ -193,6 +292,9 @@ pub struct DeploymentHistoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_deployed_at_unix: Option<u64>,
     pub superseded_at_unix: u64,
+    /// ADR-0109 D6 c / D9: the version's provenance, kept with the entry.
+    #[serde(default, skip_serializing_if = "VersionProvenance::is_empty")]
+    pub delegation: VersionProvenance,
 }
 
 impl DeploymentRecord {
@@ -250,6 +352,9 @@ impl DeploymentRecord {
         if !triple_changed {
             self.code_deployed_at_unix = prior.code_deployed_at_unix;
             self.deployed_by = prior.deployed_by.clone();
+            // The version is unchanged, so is its provenance (the caller has
+            // already set the stamp, which is NOT a property of the version).
+            self.delegation.prov = prior.delegation.prov.clone();
             self.dedupe_live_from_history();
             return;
         }
@@ -265,6 +370,7 @@ impl DeploymentRecord {
                 deployed_by: prior.deployed_by.clone(),
                 code_deployed_at_unix: prior.code_deployed_at_unix,
                 superseded_at_unix: now,
+                delegation: prior.delegation.prov.clone(),
             },
         );
         self.history.truncate(HISTORY_LIMIT);
@@ -1147,6 +1253,13 @@ pub struct RegistrationRecord {
     /// bursts missed intervals (at most one catch-up firing).
     #[serde(default)]
     pub last_fired_unix: u64,
+    /// ADR-0109 D6 b: the delegation grant this registration follows -- made
+    /// under a delegated request, or by the actor of the grant that stamps its
+    /// target. Server-side only (never in the representation). A firing is
+    /// skipped when the grant is not live, or read-only (a target is always an
+    /// action). Absent for an ordinary registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
 }
 
 /// Who a delegation grant lets act (ADR-0109 D1). Immutable once created.
@@ -1341,6 +1454,15 @@ impl GrantRecord {
     /// definition; [`crate::grants::is_bound_actor`] and every D7 refusal use it.
     pub fn binds_its_actor(&self, now: u64) -> bool {
         self.is_live(now) && self.exchanged_at.is_some()
+    }
+
+    /// The actor's id as a delegated token's `act.sub` names it: the principal's
+    /// subject, or the client actor's id.
+    pub fn actor_id(&self) -> &str {
+        match &self.actor {
+            GrantActor::Principal { sub } => sub,
+            GrantActor::Client { id, .. } => id,
+        }
     }
 
     /// The field-scoped exchange write ([`Store::record_exchange`]'s one
@@ -3230,6 +3352,7 @@ mod tests {
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,
             history: vec![],
+            delegation: Default::default(),
         }
     }
 
@@ -3759,6 +3882,7 @@ mod tests {
             deployed_by: Some("alice".to_string()),
             code_deployed_at_unix: Some(50),
             superseded_at_unix: 100,
+            delegation: Default::default(),
         }];
 
         // Same route, same sha256/source_sha256/source_media_type: a policy
@@ -3897,6 +4021,7 @@ mod tests {
                 deployed_by: None,
                 code_deployed_at_unix: None,
                 superseded_at_unix: i as u64,
+                delegation: Default::default(),
             })
             .collect();
         assert_eq!(prior.history.len(), HISTORY_LIMIT);
@@ -3936,6 +4061,7 @@ mod tests {
                 deployed_by: None,
                 code_deployed_at_unix: None,
                 superseded_at_unix: 2,
+                delegation: Default::default(),
             },
             DeploymentHistoryEntry {
                 sha256: "sha-C".to_string(),
@@ -3945,6 +4071,7 @@ mod tests {
                 deployed_by: None,
                 code_deployed_at_unix: None,
                 superseded_at_unix: 1,
+                delegation: Default::default(),
             },
         ];
 
@@ -4220,6 +4347,7 @@ mod tests {
             event: None,
             created_at_unix: 0,
             last_fired_unix: 0,
+            grant: None,
         }
     }
 

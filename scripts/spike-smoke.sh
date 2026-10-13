@@ -821,6 +821,102 @@ check_code   "OPTIONS action -> 204"     204    -X OPTIONS "$B/v1/demo:run"
 check_header "OPTIONS action Allow POST" "POST" -X OPTIONS "$B/v1/demo:run"
 check_code   "OPTIONS unknown -> 404"    404    -X OPTIONS "$B/v1/no:such"
 
+# ---- BEGIN delegated tokens (ADR-0109, Task 6) -----------------------------------------
+# The ADR's four spike assertions (exchange, revocation, read-only, stamp). Delegation
+# needs a signing secret, which the anonymous host above does not have, so this section
+# starts a SECOND host with RESTACT_JWT_SECRET on its own port (RESTACT_SPIKE_DELEG_PORT,
+# default 8087, never :8080) and stops it by PID. Skips without openssl or python3.
+echo
+say "Delegated tokens (ADR-0109)"
+if ! command -v openssl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+  echo "  (skip) delegated tokens — openssl and python3 are required"
+else
+  DPORT="${RESTACT_SPIKE_DELEG_PORT:-8087}"
+  DB="http://127.0.0.1:$DPORT"
+  DSECRET="spike-deleg-secret-$$"
+  d_b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+  d_mint() {
+    local exp h p sig
+    exp=$(( $(date +%s) + 3600 ))
+    h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | d_b64url)
+    p=$(printf '%s' "{\"sub\":\"$1\",\"exp\":$exp}" | d_b64url)
+    sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$DSECRET" -binary | d_b64url)
+    printf '%s.%s.%s' "$h" "$p" "$sig"
+  }
+  DA="$(d_mint alice)"; DBOB="$(d_mint bob)"
+  DLOG="${TMPDIR:-/tmp}/restact-spike-deleg.log"
+  RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restact-host >"$DLOG" 2>&1 &
+  DHOST=$!
+  for _ in $(seq 1 600); do curl -sf "$DB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
+  d_json() { python3 -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }
+  d_status() { curl -gs -o /dev/null -w '%{http_code}' "$@"; }
+  if ! curl -sf "$DB/healthz" >/dev/null 2>&1; then
+    bad "delegation host did not start on :$DPORT"
+  else
+    check_json "discovery advertises delegated-tokens when signing is possible" \
+      "'delegated-tokens' in d['service']['features'] and d['service']['delegation']['revocationLatencySeconds'] == 0" \
+      "$DB/.well-known/restact"
+    curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
+      --data-binary '{"s":"v","$policy":{"read":["owner"],"write":["owner"]}}' "$DB/v1/dgspike/priv"
+    G="$(curl -gs -X POST -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
+      --data-binary '{"actor":"bob"}' "$DB/v1/tokens/grants")"
+    GID="$(printf '%s' "$G" | d_json "d['id']")"
+    # 1. exchange: bob's own bearer is the proof; the token acts as alice.
+    X="$(curl -gs -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
+      --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+      --data-urlencode "subject_token=$GID" \
+      --data-urlencode 'subject_token_type=urn:restact:params:oauth:token-type:grant' \
+      --data-urlencode "actor_token=$DBOB" \
+      --data-urlencode 'actor_token_type=urn:ietf:params:oauth:token-type:access_token' \
+      "$DB/v1/tokens/exchange")"
+    DT="$(printf '%s' "$X" | d_json "d['access_token']")"
+    if [ -n "$DT" ] && [ "$(printf '%s' "$X" | d_json "d['subject']")" = "alice" ]; then
+      ok "exchange: bob's proof yields a token whose subject is alice"
+    else
+      bad "exchange: no delegated token for the grant (got: $X)"
+    fi
+    code_dt() { d_status -H "Authorization: Bearer $DT" "$@"; }
+    [ "$(code_dt "$DB/v1/dgspike/priv")" = 200 ] && ok "exchange: the delegated token reads alice's owner-only object" \
+      || bad "exchange: the delegated token could not read alice's owner-only object"
+    [ "$(d_status -H "Authorization: Bearer $DBOB" "$DB/v1/dgspike/priv")" != 200 ] \
+      && ok "exchange: bob's own bearer is refused the same object (the actor adds nothing)" \
+      || bad "exchange: bob's own bearer read alice's owner-only object"
+    # 2. read-only: the default grant is read-only; a write is delegation-bound.
+    W="$(curl -gs -X PUT -H "Authorization: Bearer $DT" -H 'Content-Type: application/json' \
+      --data-binary '{"s":"x"}' "$DB/v1/dgspike/priv")"
+    case "$W" in
+      *delegation-bound*) ok "read-only: a delegated write is refused delegation-bound" ;;
+      *) bad "read-only: a delegated write was not delegation-bound (got: $W)" ;;
+    esac
+    # 3. stamp: under a write grant the agent deploys an elevated verb; it is stamped.
+    check_code "stamp: PATCH read_only:false" 200 -X PATCH -H "Authorization: Bearer $DA" \
+      -H 'Content-Type: application/json' --data-binary '{"read_only":false}' "$DB/v1/tokens/grants/$GID"
+    check_code "stamp: the delegated token deploys a runs_as=owner action" 201 -X POST \
+      -H "Authorization: Bearer $DT" -H 'Content-Type: text/javascript' \
+      --data-binary 'function invoke(i){ return "ok"; }' \
+      "$DB/v1/modules?verb=dgspike:act&kind=action&runs_as=owner&exec=public&lang=text/javascript"
+    META="$(curl -gs -H "Authorization: Bearer $DA" "$DB/v1/dgspike:act/meta")"
+    if [ "$(printf '%s' "$META" | d_json "d['verb'].get('boundVia')")" = bob ] && ! printf '%s' "$META" | grep -qF "$GID"; then
+      ok "stamp: meta shows boundVia = bob and never a grant id"
+    else
+      bad "stamp: meta must show boundVia = bob and no grant id (got: $META)"
+    fi
+    check_code "stamp: bob's own invocation runs while the grant is live" 200 -X POST \
+      -H "Authorization: Bearer $DBOB" --data-binary x "$DB/v1/dgspike:act"
+    # 4. revocation: the next request after DELETE is 401; the stamped verb pauses.
+    check_code "revocation: alice deletes the grant" 204 -X DELETE -H "Authorization: Bearer $DA" "$DB/v1/tokens/grants/$GID"
+    [ "$(code_dt "$DB/v1/dgspike/priv")" = 401 ] && ok "revocation: the delegated token is 401 on its next request" \
+      || bad "revocation: the delegated token still works after DELETE"
+    P="$(curl -gs -X POST -H "Authorization: Bearer $DBOB" --data-binary x "$DB/v1/dgspike:act")"
+    case "$P" in
+      *delegation-bound*) ok "stamp: the stamped verb pauses once the grant is gone (delegation-bound)" ;;
+      *) bad "stamp: the stamped verb still runs after revocation (got: $P)" ;;
+    esac
+  fi
+  kill "$DHOST" 2>/dev/null; wait "$DHOST" 2>/dev/null
+fi
+# ---- END delegated tokens ---------------------------------------------------------------
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

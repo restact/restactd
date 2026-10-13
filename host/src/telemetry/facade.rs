@@ -45,7 +45,12 @@ pub(crate) const ENDUSER_ID: &str = "enduser.id";
 
 const AUTH_MECHANISM: &str = "restact.auth.mechanism";
 const AUTH_OUTCOME: &str = "restact.auth.outcome";
-const CALLER_KIND: &str = "restact.caller.kind";
+pub(crate) const CALLER_KIND: &str = "restact.caller.kind";
+/// ADR-0109 D9: the delegated actor and the grant id on the auth span (and the
+/// log appender's carried copy). Operator telemetry only; NEVER a metric
+/// attribute (cardinality), which `adr0100_deleg_attrs_not_metric.rs` pins.
+pub(crate) const AUTH_ACTOR: &str = "restact.auth.actor";
+pub(crate) const AUTH_GRANT_ID: &str = "restact.auth.grant_id";
 /// Widened to `pub(crate)` for the same reason as [`HTTP_ROUTE`] above.
 pub(crate) const VERB_ROUTE: &str = "restact.verb.route";
 const VERB_KIND: &str = "restact.verb.kind";
@@ -144,6 +149,31 @@ pub(crate) fn caller_kind(principal: &Principal) -> &'static str {
         "sub-token"
     } else {
         "user"
+    }
+}
+
+/// [`caller_kind`] for an authenticated request: `delegated` (ADR-0109 D9,
+/// amending ADR-0100 D4's closed list) when the request ran under a delegation
+/// record, else the principal's shape. Derived from the record, never the id.
+pub(crate) fn caller_kind_for(
+    principal: &Principal,
+    deleg: Option<&crate::delegation::Delegation>,
+) -> &'static str {
+    if deleg.is_some() {
+        "delegated"
+    } else {
+        caller_kind(principal)
+    }
+}
+
+/// [`caller_kind`] for an invoke inside a request: `delegated` when the request
+/// path marked this invocation delegated (`delegation::with_invoke_delegated`),
+/// else the principal's shape. Composed hops of a delegated request share it.
+pub(crate) fn caller_kind_in_request(principal: &Principal) -> &'static str {
+    if crate::delegation::invoke_delegated() {
+        "delegated"
+    } else {
+        caller_kind(principal)
     }
 }
 
@@ -467,6 +497,8 @@ pub(crate) fn auth_span() -> tracing::Span {
         { ENDUSER_ID } = tracing::field::Empty,
         { AUTH_OUTCOME } = tracing::field::Empty,
         { AGENT_TURN_ID } = tracing::field::Empty,
+        { AUTH_ACTOR } = tracing::field::Empty,
+        { AUTH_GRANT_ID } = tracing::field::Empty,
     )
 }
 
@@ -479,6 +511,7 @@ pub(crate) fn record_auth_success(
     span: &tracing::Span,
     principal: &Principal,
     mechanism: Option<&'static str>,
+    deleg: Option<&crate::delegation::Delegation>,
 ) {
     // `restact.caller.kind` is ALSO a declared field of
     // `restact.invoke` (`invoke_span` above). This function writes onto
@@ -528,9 +561,15 @@ pub(crate) fn record_auth_success(
     if let Some(m) = mechanism {
         span.record(AUTH_MECHANISM, m);
     }
-    span.record(CALLER_KIND, caller_kind(principal));
+    span.record(CALLER_KIND, caller_kind_for(principal, deleg));
     if let Some(id) = enduser_id(principal) {
         span.record(ENDUSER_ID, id);
+    }
+    // ADR-0109 D9: the delegated actor and the grant id. Auth span only: the
+    // span-level fields never become a metric attribute.
+    if let Some(d) = deleg {
+        span.record(AUTH_ACTOR, d.actor.as_str());
+        span.record(AUTH_GRANT_ID, d.grant.as_str());
     }
     span.record(AUTH_OUTCOME, "ok");
 }
@@ -1275,6 +1314,11 @@ pub(crate) fn property_lifecycle_op(prop: &str, method: &axum::http::Method) -> 
 /// recorded (review B1) — never the caller's raw route text, which an
 /// unauthenticated caller can set to anything up to the URI cap.
 pub(crate) fn record_lifecycle(op: LifecycleOp, outcome_ok: bool, caller_kind: &'static str, route_pattern: &str) {
+    #[cfg(test)]
+    LIFECYCLE_CALLERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((route_pattern.to_string(), caller_kind));
     let a = [
         (LIFECYCLE_OP, op.as_str().to_string()),
         (LIFECYCLE_OUTCOME, if outcome_ok { "ok".to_string() } else { "error".to_string() }),
@@ -1283,6 +1327,14 @@ pub(crate) fn record_lifecycle(op: LifecycleOp, outcome_ok: bool, caller_kind: &
     ];
     crate::telemetry::metrics::add_counter(M_VERB_LIFECYCLE, 1, &a);
 }
+
+/// Test seam: `(route pattern, caller_kind)` of every [`record_lifecycle`] in the
+/// process (the metric itself is not capturable in default-feature lib tests; a
+/// property op records on a blocking thread, so this is not thread-local). A test
+/// filters by its own unique route.
+#[cfg(test)]
+pub(crate) static LIFECYCLE_CALLERS: std::sync::Mutex<Vec<(String, &'static str)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// `restact.egress.calls`/`.duration` (`restact.connector` REMOVED from
 /// both — 2026-09 orchestrator ruling: it is a caller-mintable object path,

@@ -603,6 +603,7 @@ mod tests {
             event: None,
             created_at_unix: 1,
             last_fired_unix: 100,
+            grant: None,
         };
         assert!(
             c.claim_schedule(&rec, 40).unwrap(),

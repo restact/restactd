@@ -275,7 +275,7 @@ async fn create_registration(
     } else {
         "subscriptions"
     };
-    let principal = match crate::authenticate_in_span(&state, &headers).await {
+    let (principal, deleg) = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -285,6 +285,11 @@ async fn create_registration(
     // (`registrant_principal` reconstructs from just the stored owner subject,
     // with no scope memory), defeating the credential's attenuation entirely.
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, noun) {
+        return resp;
+    }
+    // ADR-0109 D5: registering standing work is a change, refused to a read-only
+    // grant. Under a write grant it is not refused (PX-5: that is the consumer's).
+    if let Some(resp) = crate::delegation::deny_change(&deleg, &Method::POST, noun) {
         return resp;
     }
     if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &Method::POST) {
@@ -428,6 +433,20 @@ async fn create_registration(
         );
     }
 
+    // ADR-0109 D6 b: a registration follows its grant -- the grant of a
+    // delegated request, or (D6 c, "the actor's own registrations") the grant
+    // that stamps the target when the registrant IS that grant's actor acting
+    // with its own credential. Server-side only; it is never in the
+    // representation.
+    let grant = match &deleg {
+        Some(d) => Some(d.grant.clone()),
+        None => state
+            .exec
+            .verb_info(&target)
+            .and_then(|i| i.elevated)
+            .filter(|st| st.actor == principal.label())
+            .map(|st| st.grant),
+    };
     let rec = RegistrationRecord {
         id: state.regs.next_id(kind),
         kind: kind.to_string(),
@@ -440,6 +459,7 @@ async fn create_registration(
         // A schedule's first firing is one interval AFTER registration (not
         // immediately), so registering is never itself an invocation.
         last_fired_unix: now_unix(),
+        grant,
     };
     if let Err(e) = state.regs.store.put_registration(&rec) {
         // R3-I1 (review-F2.md round 3): route through the same generic-body
@@ -483,7 +503,7 @@ async fn list_registrations(
     } else {
         "subscriptions"
     };
-    let principal = match crate::authenticate_in_span(&state, &headers).await {
+    let (principal, _) = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -519,13 +539,18 @@ async fn registration_item(
     } else {
         "subscriptions"
     };
-    let principal = match crate::authenticate_in_span(&state, &headers).await {
+    let (principal, deleg) = match crate::authenticate_in_span(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
     // ADR-0092 D4: no per-object prefix to confine a sub-token to — see the
     // module doc / the `create_registration` gate above for the same rule.
     if let Some(resp) = crate::sub_tokens::deny_unscoped(&principal, noun) {
+        return resp;
+    }
+    // ADR-0109 D5: deleting a registration is a change; reading one is not
+    // (stackumi ruling 36).
+    if let Some(resp) = crate::delegation::deny_change(&deleg, &method, noun) {
         return resp;
     }
     if let Some(resp) = crate::deny_anonymous_mutation(&state, &principal, &method) {
@@ -642,6 +667,28 @@ async fn fire(
     input: Vec<u8>,
 ) -> Option<crate::telemetry::facade::ScheduleOutcome> {
     use crate::telemetry::facade::ScheduleOutcome;
+    // ADR-0109 D6 b / D6 c (stamp-check site 3 of 3): a registration that
+    // follows a grant fires only while that grant is live, and -- a target is
+    // always an action -- only while it is not read-only. The skip is final
+    // (never redelivered; the next interval or event is judged afresh), and the
+    // registration itself remains for the subject to delete. Decided from the
+    // registration's OWN recorded grant, so re-saving the target never revives a
+    // registration the agent set up for itself.
+    if let Some(grant) = &rec.grant {
+        if crate::delegation::paused(
+            crate::grants::delegation_live(state),
+            &*state.store,
+            grant,
+            true,
+        ) {
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_REGISTRATIONS,
+                "[{} {}] not fired: its delegation (ADR-0109 D6 b) no longer allows it",
+                rec.kind, rec.id
+            );
+            return None;
+        }
+    }
     let registrant = registrant_principal(&rec.owner);
     if state.exec.quota_exceeded(&rec.owner).is_some() {
         // ADR-0100 ruling 9 (2026-09-24, P-1): `rec.owner` is a registrant-
@@ -989,6 +1036,7 @@ mod r3_i1_tests {
             invoker_grant: false,
             paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         }
     }
 

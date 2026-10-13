@@ -428,7 +428,7 @@ grants API, and as the exchange's `actor_token`. A sub-token or delegated token 
 any live grant it has exchanged is refused `403` `delegation-bound` when it creates or renews a grant (`POST` or
 `PATCH` on the grants API) or mints a sub-token, **even with its own ordinary bearer**. Without
 this, delegated permission passes on in two steps:
-1. under the grant, the agent shares the user's object to its own principal, or transfers it;
+1. under the grant, the agent shares the user's object to its own principal (it cannot give the object away: ownership is fixed, ADR-0111);
 2. with its own bearer, it mints sub-tokens or grants over that object.
 
 The consumer's agent principals need neither. Reading, listing and revoking its own grants stay
@@ -441,8 +441,8 @@ or extend a credential. What can survive is **access**:
 - a share the agent made to its own principal stays usable by that principal with its own bearer;
 - once that principal is no live exchanged grant's actor, it may again mint over that access.
 
-Each such credential is bounded by the share and ends when the share is removed, apart from an
-ownership transfer, which the user cannot undo herself (honest limits 1 and 18).
+Each such credential is bounded by the share and ends when the share is removed. An agent can
+share but never give away: ownership is fixed (ADR-0111), so nothing outlives the share itself.
 
 **PX-5, what the host enforces.** Only a subject's own credential creates a grant, so an agent
 cannot create a grant. That is all the host enforces. Under a write grant the agent can register
@@ -863,8 +863,7 @@ unimplemented, the draft correctly describes a server without the features.
   member keeps OAuth libraries working.
 - **A host "no self-grant" rule**, which would refuse a delegated policy write naming the actor's
   own principal. It is incomplete. Any of these achieves the same thing:
-  - a share by role, by group, to the public, or to another principal the actor controls;
-  - an ownership transfer.
+  - a share by role, by group, to the public, or to another principal the actor controls.
 
   So the rule would suggest a containment the host does not provide. D7's actor rule stops the
   minting step instead. Refusing the share itself was declined too (item 18).
@@ -876,9 +875,9 @@ unimplemented, the draft correctly describes a server without the features.
   would come back when the switch was turned on again (D12).
 - **A plain client secret with no rotation.** It would be a 30-day, renewable, unbound
   bearer-equivalent, and its theft would be invisible (D8).
-- **A `may_share` setting on write grants** (declined, item 18). Delegated `$policy`, verb `policy`
-  and `$owner` writes would have been refused unless the user set it on the grant. A write grant
-  covers them instead (honest limit 18).
+- **A `may_share` setting on write grants** (declined, item 18). Delegated `$policy` and verb
+  `policy` writes would have been refused unless the user set it on the grant. A write grant
+  covers them instead (honest limit 18). Ownership is not among them: it is fixed (ADR-0111).
 - **Counting delegated spend against the agent's own sub-ceiling too** (declined, item 19). It
   would have added an actor-keyed comparison to ADR-0095's reserve (honest limit 14).
 - **Stamping ordinary verbs the agent changed** (declined, item 20). D6 c would have covered
@@ -902,10 +901,10 @@ delegated ones, on every server advertising `lifecycle-hooks`.
      - registrations the actor made with its own credential that target those verbs (D6 c).
    - **Survives:**
      - **the data the agent wrote**;
-     - **shares and ownership transfers it made** (`$policy`, `$owner`). These include shares to
-       the agent's own principal, which then uses them with its own bearer. Once it is no live
-       grant's actor, it may also mint over them (D7). The user can remove a share herself, but
-       she cannot undo an ownership transfer (limit 18);
+     - **shares it made** (`$policy`). These include shares to the agent's own principal, which
+       then uses them with its own bearer. Once it is no live grant's actor, it may also mint
+       over them (D7). The user can remove a share herself. The agent can share but never give
+       away: ownership is fixed (ADR-0111), so no ownership change survives (limit 18);
      - **ordinary, non-elevated verbs it deployed or changed.** They run as whoever calls them.
        That is harmless to another caller. But when the user, or automation she made herself
        (her schedules, hooks or elevated verbs), runs one, the agent's code runs as the user, with
@@ -986,11 +985,11 @@ delegated ones, on every server advertising `lifecycle-hooks`.
     included (D10, Spec changes). The consumer's actor ids name a workspace.
 17. **PX-5 is host-enforced for grants only.** Under a write grant the agent can register standing
     work. It stops with the grant, but starting it is not refused (D7).
-18. **Shares and give-aways outlive the grant, and the plugin has no host brake on sharing (item
-    18).** A write grant also writes `$policy`, verb `policy` and `$owner`. So the agent can share
-    the user's items, open the user's verbs to others, and give items away, including to its own
-    principal. Revocation undoes none of it. The user can remove a share herself, but she cannot
-    take back an item given away. The consumer's sidecar is braked by its own tripwire, and the
+18. **Shares outlive the grant, and the plugin has no host brake on sharing (item 18).** A write
+    grant also writes `$policy` and verb `policy`. So the agent can share the user's items and
+    open the user's verbs to others, including to its own principal. Revocation undoes none of it;
+    the user can remove a share herself. The agent can share but never give away: ownership is
+    fixed (ADR-0111), so a delegated write naming a different `$owner` or verb `owner` is `403`. The consumer's sidecar is braked by its own tripwire, and the
     plugin by nothing but Claude Code's classifier. What the host still enforces is D7's rule: while
     the agent is a live grant's actor, it cannot mint a grant or a sub-token over what it was given.
 19. **An ordinary verb the agent rewrote keeps running as the user through the user's own
@@ -999,6 +998,12 @@ delegated ones, on every server advertising `lifecycle-hooks`.
     agent's code runs as the user, with no actor, for as long as that automation runs it. History's
     `deployedVia` shows which verbs the agent last deployed. Only a re-deploy or rollback by the
     user removes the agent's code.
+20. **D6 c relies on ownership being fixed.** The stamp is cleared only by the owner's own write,
+    and since ADR-0111 no write changes an owner, so the owner at the time of a write is the owner
+    at any time. A previous gap (restact#254: an owner swap could carry agent-installed code to the
+    user unstamped) is closed; `deleg_an_owner_swap_does_not_launder_the_stamp` and its
+    four-request variant now run as its regression tests. An operator `admin-reown` is the one
+    ownership change; it clears the stamp it moves (ADR-0111 D8 item 5).
 
 ### Consequences for consumers
 
@@ -1186,10 +1191,10 @@ not lost. Question 13 was approved on 2026-10-06 (item 22), with the rest of the
    those fixes, deferring would have left the operator no working tool.
 
 10. **A separate `may_share` setting on write grants: no (item 18).** It would have refused
-    delegated `$policy`, verb `policy` and `$owner` writes unless the user set it on the grant. A
-    write grant therefore also shares, opens verbs to others, and transfers ownership. Honest limit
-    18 states what that leaves: shares and give-aways outlive the grant, and the plugin has no host
-    brake on sharing. D7's rule still stops the agent minting while it is a live grant's actor.
+    delegated `$policy` and verb `policy` writes unless the user set it on the grant. A
+    write grant therefore also shares and opens verbs to others, but never gives anything away:
+    ownership is fixed (ADR-0111). Honest limit 18 states what that leaves: shares outlive the
+    grant, and the plugin has no host brake on sharing. D7's rule still stops the agent minting while it is a live grant's actor.
 11. **Delegated spend against the agent's own sub-ceiling: no (item 19).** It would have added an
     actor-keyed comparison to ADR-0095's reserve. Delegated spend counts only against the user's
     sub-ceiling and the budget's root ceiling (honest limit 14).
@@ -1447,3 +1452,13 @@ review's X1). Neither changes a behaviour the ADR approved; each states one the 
   HMAC verify, a grant read, a SHA-256, and for redeem a `consume_client_code` transaction); only
   the answer changes to `429`. It tells well-behaved callers to back off but does not protect the
   host's CPU or store from a flood, which is the operator's proxy to handle.
+
+**Honest limit 22. A router served without connect info rate-limits every caller as one
+source.**
+- The exchange and redeem limiters key on the TCP peer (limit 21). A router built in-crate and
+  served without `into_make_service_with_connect_info` supplies none, so every caller shares
+  the one `unknown` bucket. No public API builds such a router today (`build_router*` are
+  `pub(crate)`; `run`/`run_default` always supply connect info), so this bites only in-crate
+  construction (the host's own tests) and any future public router API. The routes are still served, not refused at mount: a shared
+  budget costs callers a `429` in place of a failure, never a valid proof (ruling 34).
+- `serve()` always supplies connect info, so the stock host is not affected.

@@ -75,6 +75,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
             invoker_grant: false,
             paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         },
     )?;
     ensure_backing_object(state, "demo:other");
@@ -97,6 +98,7 @@ pub(crate) fn bootstrap_demo(state: &AppState, path: &str) -> anyhow::Result<()>
             invoker_grant: false,
             paused: false,
             deployed_by: None,
+            stamp: Default::default(),
         },
     )?;
     println!("bootstrapped verbs: demo:run -> {{demo:other}}, demo:other");
@@ -212,6 +214,7 @@ pub(crate) fn bootstrap_js_examples(state: &AppState, dir: &str) {
                 // deploy.
                 paused: false,
                 deployed_by: None,
+                stamp: Default::default(),
             },
         ) {
             Ok(_) => done.push(*route),
@@ -267,6 +270,7 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
                 // deploy.
                 paused: false,
                 deployed_by: None,
+                stamp: Default::default(),
             },
         ) {
             Ok(_) => done.push(*route),
@@ -329,6 +333,7 @@ pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str
                 // deploy.
                 paused: false,
                 deployed_by: None,
+                stamp: Default::default(),
             },
         ) {
             Ok(_) => true,

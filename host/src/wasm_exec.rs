@@ -165,6 +165,12 @@ pub(crate) struct ExecCtx {
     /// (`RESTACT_LIFECYCLE_HOOKS=off`), the host never fires `on<Event>` hook verbs
     /// — closing the denial-of-wallet / amplification surface. Default on.
     hooks_enabled: bool,
+    /// `RESTACT_DELEGATION` (ADR-0109 D12): false when this node runs with
+    /// delegation switched off. The D6 b/c stamp checks treat every grant as not
+    /// live then, even one another node created after boot. Read from the env
+    /// like `hooks_enabled`, so a `RESTACT_ISOLATION=process` worker (which
+    /// inherits it and never revokes) agrees with its parent.
+    delegation_enabled: bool,
     /// Event auto-publish kill-switch (ADR-0039). When false
     /// (`RESTACT_DISABLE_EVENTS=1`), the host does not auto-publish lifecycle events
     /// to the bus (the SSE route + discovery token are withheld in parallel). The
@@ -444,7 +450,8 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
         None => return,
     };
     // ADR-0111 D4: a hook paused by an operator reown is not fired, and resolution does not
-    // continue past it (that would unmask an ancestor's hook).
+    // continue past it (that would unmask an ancestor's hook). Checked FIRST and
+    // unconditionally (ADR-0111 D8 item 3); the stamp check below follows it.
     if dv.paused {
         let object_path = crate::egress::escape_field(object_path);
         tracing::warn!(
@@ -452,6 +459,19 @@ fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::
             "[hook {object_path}:{hook}] not fired: paused by an operator reown; its owner resumes it by redeploying its code"
         );
         return;
+    }
+    // ADR-0109 D6 c, stamp-check site 2 of 3: a stamped hook fires only while
+    // its grant is live and write (hooks are actions, so a read-only grant
+    // pauses them too). The skip is final -- not redelivered -- and logged.
+    if let Some(stamp) = &dv.elevated {
+        if crate::delegation::paused(ctx.delegation_enabled, &*ctx.store, &stamp.grant, true) {
+            let object_path = crate::egress::escape_field(object_path);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "[hook {object_path}:{hook}] not fired: its delegation (ADR-0109 D6 c) no longer allows it"
+            );
+            return;
+        }
     }
     // ADR-0100 ruling 9 (2026-09-24, P-1): `object_path` is the CALLER's
     // written path -- a raw newline/space in it would otherwise start a
@@ -572,12 +592,16 @@ pub(crate) fn registrant_principal(owner: &str) -> Principal {
 /// into the host.
 fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Option<&str>) {
     let kind = if created { "onCreate" } else { "onChange" };
-    let payload = serde_json::json!({ "event": kind, "object": object_path, "subject": subject });
+    let payload = with_actor(
+        serde_json::json!({ "event": kind, "object": object_path, "subject": subject }),
+    );
     if ctx.events_enabled {
         ctx.event_bus
             .publish(object_path, kind, &payload.to_string());
     }
-    fire_hook(ctx, object_path, kind, payload);
+    // A hook runs under the registrant's authority, not as this request: it never
+    // inherits the request's actor.
+    crate::delegation::with_request_actor(None, || fire_hook(ctx, object_path, kind, payload));
 }
 
 /// React to a successful object DELETE (ADR-0035/0039): auto-publish `onDelete` to
@@ -599,8 +623,9 @@ fn on_object_delete(
     subject: Option<&str>,
     pre_delete_attrs: std::sync::Arc<std::collections::BTreeMap<String, String>>,
 ) {
-    let payload =
-        serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject });
+    let payload = with_actor(
+        serde_json::json!({ "event": "onDelete", "object": object_path, "subject": subject }),
+    );
     if ctx.events_enabled {
         ctx.event_bus.publish_delete(
             object_path,
@@ -609,7 +634,18 @@ fn on_object_delete(
             pre_delete_attrs,
         );
     }
-    fire_hook(ctx, object_path, "onDelete", payload);
+    crate::delegation::with_request_actor(None, || fire_hook(ctx, object_path, "onDelete", payload));
+}
+
+/// ADR-0109 D9: add the optional `actor` member when the write is a delegated
+/// request's own. Event names and `subject` are unchanged; an ordinary write has
+/// no `actor` member at all.
+fn with_actor(mut payload: serde_json::Value) -> serde_json::Value {
+    if let (Some(actor), Some(obj)) = (crate::delegation::request_actor(), payload.as_object_mut())
+    {
+        obj.insert("actor".to_string(), serde_json::Value::String(actor));
+    }
+    payload
 }
 
 /// Per-`Store` host state.
@@ -1394,12 +1430,13 @@ impl HostState {
         // `restact.invoke.duration`/`.fuel` (D5's route view) need the same
         // labels the span above already resolves — captured here so they
         // survive past the span's own borrow, for use after `invoke_core`.
+        let hop_caller_kind = crate::telemetry::facade::caller_kind_in_request(&self.principal);
         let metric_labels = resolved.as_ref().map(|(dv, _def_path, route)| {
             (
                 route.clone(),
                 dv.kind.as_str(),
                 crate::telemetry::facade::verb_tier(&dv.source_media_type),
-                crate::telemetry::facade::caller_kind(&self.principal),
+                hop_caller_kind,
             )
         });
         let span = resolved.map(|(dv, _def_path, route)| {
@@ -1416,7 +1453,7 @@ impl HostState {
                 // itself now lives in `verb_tier` (the facade), not here.
                 crate::telemetry::facade::verb_tier(&dv.source_media_type),
                 depth,
-                crate::telemetry::facade::caller_kind(&self.principal),
+                hop_caller_kind,
             )
         });
         let _entered = span.as_ref().map(tracing::Span::enter);
@@ -2474,6 +2511,27 @@ fn invoke_core(
     // lifecycle hooks: subject only, no roles/scopes/groups/claims.
     let owner_authority;
     let principal: &Principal = if dv.runs_as_owner {
+        // ADR-0109 D6 c, stamp-check site 1 of 3: every authority switch into a
+        // stamped verb, whoever the caller and whatever the path (a direct
+        // request, a composition hop, a registration firing, an anonymous GET of
+        // a public function). Refused BEFORE the switch, so no owner authority
+        // is ever lent to code a dead (or, for an action, read-only) grant left.
+        if let Some(stamp) = &dv.elevated {
+            if crate::delegation::paused(
+                ctx.delegation_enabled,
+                &*ctx.store,
+                &stamp.grant,
+                dv.kind == VerbKind::Action,
+            ) {
+                return Err(InvokeError::Refused {
+                    code: "delegation-bound".to_string(),
+                    detail: format!(
+                        "'{route}' was installed under a delegation that no longer allows it to \
+                         run as its owner (ADR-0109 D6 c); its owner re-saving it ends the pause"
+                    ),
+                });
+            }
+        }
         owner_authority = registrant_principal(&dv.policy.owner);
         &owner_authority
     } else {
@@ -2800,6 +2858,19 @@ impl WasmtimeExecutor {
         &self.store
     }
 
+    /// Set whether delegation is live on this node (ADR-0109 D12: the switch is
+    /// not off AND the node can sign). `serve()` passes its once-computed value;
+    /// `new()` otherwise derives it from the env, which is what a
+    /// `RESTACT_ISOLATION=process` worker is handed explicitly by its parent.
+    pub fn set_delegation_enabled(&mut self, enabled: bool) {
+        self.ctx.delegation_enabled = enabled;
+    }
+
+    /// Is delegation live on this node (the value the stamp checks read)?
+    pub(crate) fn delegation_live(&self) -> bool {
+        self.ctx.delegation_enabled
+    }
+
     /// Override the lifecycle-hook firing kill-switch (ADR-0035/0039). Production
     /// derives it from `RESTACT_LIFECYCLE_HOOKS` in `new()` (which also covers the
     /// isolation worker); this test-only seam builds an executor with hooks disabled
@@ -2966,6 +3037,9 @@ impl WasmtimeExecutor {
         // it up as parent; the actual `Err` (if denied) still comes from
         // `invoke_core`, so `restact.invoke.outcome` is unaffected.
         let policy_span = crate::telemetry::facade::policy_span();
+        // One label for the span AND the duration metric, so a test of the span
+        // pins the metric's value too.
+        let caller_kind = crate::telemetry::facade::caller_kind_in_request(principal);
         let span = {
             let _policy_entered = policy_span.enter();
             let readers_resolver: &dyn crate::policy::ReadersResolver = &self.ctx;
@@ -2985,14 +3059,13 @@ impl WasmtimeExecutor {
                 dv.kind.as_str(),
                 crate::telemetry::facade::verb_tier(&dv.source_media_type),
                 0,
-                crate::telemetry::facade::caller_kind(principal),
+                caller_kind,
             )
         };
         let _entered = span.enter();
         let metric_start = std::time::Instant::now();
         let verb_kind = dv.kind.as_str();
         let verb_tier = crate::telemetry::facade::verb_tier(&dv.source_media_type);
-        let caller_kind = crate::telemetry::facade::caller_kind(principal);
         let record_outcome = |result: &std::result::Result<Vec<u8>, InvokeError>| {
             let outcome = crate::telemetry::facade::invoke_outcome(result);
             crate::telemetry::facade::record_invoke_outcome(&span, outcome);

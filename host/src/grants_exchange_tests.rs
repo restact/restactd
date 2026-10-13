@@ -44,8 +44,8 @@ use crate::store::{now_unix, GrantActor, GrantPatch, GrantRecord, GrantSnapshot,
 
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const SUBJECT_TYPE: &str = "urn:restact:params:oauth:token-type:grant";
-const SECRET_TYPE: &str = "urn:restact:params:oauth:token-type:grant-secret";
-const ACCESS_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+pub(crate) const SECRET_TYPE: &str = "urn:restact:params:oauth:token-type:grant-secret";
+pub(crate) const ACCESS_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 const EXCHANGE: &str = "/v1/tokens/exchange";
 const REDEEM: &str = "/v1/tokens/grants/redeem";
 
@@ -55,7 +55,7 @@ static SRC: AtomicU32 = AtomicU32::new(0);
 
 /// A source address no other call in this process has used, so the per-source
 /// limiter never couples two tests (or two requests of one test).
-fn fresh_source() -> SocketAddr {
+pub(crate) fn fresh_source() -> SocketAddr {
     let n = SRC.fetch_add(1, Ordering::Relaxed)
         ^ (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -123,7 +123,7 @@ async fn resp_of(resp: axum::response::Response) -> Resp {
 }
 
 /// A principal-actor exchange from a fresh source, no `Authorization` header.
-async fn xchg(st: &Arc<AppState>, grant: &str, actor_tok: &str, actor_type: &str) -> Resp {
+pub(crate) async fn xchg(st: &Arc<AppState>, grant: &str, actor_tok: &str, actor_type: &str) -> Resp {
     xchg_raw(st, &base(grant, actor_tok, actor_type), None, fresh_source()).await
 }
 
@@ -137,7 +137,7 @@ fn status(r: Resp, s: StatusCode) -> Resp {
     r
 }
 
-fn ok(r: Resp) -> Resp {
+pub(crate) fn ok(r: Resp) -> Resp {
     let r = status(r, StatusCode::OK);
     let cc = r.headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("");
     assert!(cc.contains("no-store"), "D3: a success carries Cache-Control: no-store, got {cc:?}");
@@ -187,10 +187,10 @@ fn delegated_looking_token(sub: &str) -> String {
 /// grants (any reader), either revoke the grant or narrow it by a concurrent
 /// PATCH (the read the caller holds is then stale), and a switch that makes every
 /// grant write/read fail.
-struct HookStore {
+pub(crate) struct HookStore {
     inner: Arc<dyn Store>,
     hook: Mutex<Option<(Hook, String, String)>>,
-    fail: AtomicBool,
+    pub(crate) fail: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -202,7 +202,7 @@ enum Hook {
 }
 
 impl HookStore {
-    fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+    pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
         Arc::new(Self { inner, hook: Mutex::new(None), fail: AtomicBool::new(false) })
     }
     fn arm(&self, h: Hook, grant_id: &str, subject: &str) {
@@ -947,7 +947,7 @@ static CLIENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Serialises the tests that touch the redeem clock, so the one test that skews
 /// it cannot expire another test's code.
-async fn client_lock() -> tokio::sync::MutexGuard<'static, ()> {
+pub(crate) async fn client_lock() -> tokio::sync::MutexGuard<'static, ()> {
     CLIENT_LOCK.lock().await
 }
 
@@ -992,7 +992,7 @@ async fn redeem(st: &Arc<AppState>, code: &str, verifier: &str) -> Resp {
 }
 
 /// Redeem the whole way: returns (grant id, first secret, actor id).
-async fn signed_in(st: &Arc<AppState>, owner_tok: &str) -> (String, String, String) {
+pub(crate) async fn signed_in(st: &Arc<AppState>, owner_tok: &str) -> (String, String, String) {
     let (g, v) = client_grant(st, owner_tok, json!({})).await;
     let r = ok(redeem(st, g["code"].as_str().unwrap(), &v).await);
     (
@@ -1465,7 +1465,7 @@ async fn restact_delegation_off_boot_revokes_everything_and_on_revives_nothing()
 #[tokio::test(flavor = "multi_thread")]
 async fn off_state_exchange_and_redeem_are_404_on_the_ordinary_router() {
     let b = backends().into_iter().next().expect("a backend");
-    let st = state_on(b.store.clone());
+    let st = crate::grants_tests::state_off(b.store.clone());
     for (uri, body) in [(EXCHANGE, "grant_type=x"), (REDEEM, "{}")] {
         let req = Request::builder().method("POST").uri(uri).body(Body::from(body)).unwrap();
         let r = resp_of(crate::build_router_with(st.clone(), vec![], false).oneshot(req).await.unwrap()).await;

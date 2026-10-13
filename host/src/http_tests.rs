@@ -124,6 +124,7 @@ pub(crate) fn mk_state_bound(
     object_binding: crate::policy::ObjectBinding,
 ) -> Arc<AppState> {
     Arc::new(AppState {
+        delegation_enabled: true,
         exec,
         jwt_secret: jwt,
         trusted_headers,
@@ -553,6 +554,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
     exec.set_hooks_enabled(false);
     let event_bus = exec.event_bus();
     Arc::new(AppState {
+        delegation_enabled: true,
         exec: Arc::new(exec),
         jwt_secret: None,
         trusted_headers: Default::default(),
@@ -6734,6 +6736,7 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         invoker_grant: false,
         paused: false,
         deployed_by: None,
+        stamp: Default::default(),
     };
     let n = 10_000_000u64;
 
@@ -9686,6 +9689,7 @@ fn oidc_state() -> Arc<AppState> {
     ));
     let verifier = Arc::new(crate::oidc::OidcVerifier::new(&cfg, provider));
     Arc::new(AppState {
+        delegation_enabled: true,
         exec: Arc::new(exec),
         jwt_secret: Some(TEST_SECRET.to_vec()),
         trusted_headers: Default::default(),
@@ -11792,6 +11796,7 @@ async fn admin_reset_clears_registrations_through_their_own_store() {
         event: None,
         created_at_unix: 0,
         last_fired_unix: 0,
+        grant: None,
     };
     st.regs.store.put_registration(&rec).unwrap();
     st.regs.live.write_safe().insert(rec.id.clone(), rec);
@@ -15592,6 +15597,7 @@ fn rg_insert_pre_gate(
         event: event.map(String::from),
         created_at_unix: crate::store::now_unix(),
         last_fired_unix: crate::store::now_unix(),
+        grant: None,
     };
     st.regs.live.write().unwrap().insert(id.into(), rec);
 }

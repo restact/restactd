@@ -77,6 +77,7 @@ pub(crate) fn data_plane_op(
     if_match: Option<String>,
     if_none_match: Option<String>,
     content_type: Option<String>,
+    delegated: bool,
 ) -> Response {
     // The bare-object path must be a client-addressable object — not empty and
     // not in the reserved `@` namespace (the internal `@shared/<def>` storage
@@ -295,6 +296,16 @@ pub(crate) fn data_plane_op(
             // the loop below untouched.
             if mount_match {
                 if let Some(value_v) = obj.get("value") {
+                    // ADR-0109 D13 (ruling 16): a secret's value stays the user's to
+                    // type. A delegated PUT carrying a `value` on a mount path is
+                    // refused before anything reaches the backend; creating the
+                    // reference (metadata, no value) is allowed.
+                    if delegated {
+                        return crate::delegation::bound(
+                            object_path,
+                            "a delegated token may not write a secret value (ADR-0109 D13)",
+                        );
+                    }
                     // R2/D6.3: the mediation never accepts caller-supplied
                     // `$`-members alongside `value` — refused outright rather
                     // than silently stripped, so a confused/malicious client

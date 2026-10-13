@@ -159,6 +159,7 @@ pub trait Executor: Send + Sync {
         route: &str,
         wasm: &[u8],
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Replace a source-language verb's source (ADR-0024), preserving its other
@@ -170,6 +171,7 @@ pub trait Executor: Send + Sync {
         source: &[u8],
         media_type: &str,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Replace an existing verb's policy. `deployed_by` — see `replace_code`
@@ -179,6 +181,7 @@ pub trait Executor: Send + Sync {
         route: &str,
         policy: Policy,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>>;
 
     /// The resolved verb's declared data properties (`props` property; ADR-0020).
@@ -189,6 +192,8 @@ pub trait Executor: Send + Sync {
         &self,
         route: &str,
         props: Vec<PropertyDefRecord>,
+        writer: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<(), DeployError>>;
 
     /// ADR-0111 D3: move ONE verb's ownership `from` -> `to` as a single deployment-record
@@ -212,6 +217,7 @@ pub trait Executor: Send + Sync {
         target_source_sha256: Option<&str>,
         target_source_media_type: Option<&str>,
         deployed_by: Option<String>,
+        via: Option<crate::store::DelegatedWrite>,
     ) -> Option<Result<DeployInfo, DeployError>>;
 
     /// Remove a verb. `None` if it didn't exist; `Some(Err(_))` if the

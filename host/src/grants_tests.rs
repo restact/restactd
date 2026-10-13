@@ -113,6 +113,17 @@ pub(crate) fn state_on(store: Arc<dyn Store>) -> Arc<AppState> {
     Arc::new(st)
 }
 
+/// As [`state_on`], with the operator's `RESTACT_DELEGATION` switch OFF (T6): the
+/// state in which the ordinary router mounts and recognises nothing. Once Task 6
+/// advertises, this is what the `pr1_*` tests below describe (before it, every
+/// state was this state).
+pub(crate) fn state_off(store: Arc<dyn Store>) -> Arc<AppState> {
+    let st = state_on(store);
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.delegation_enabled = false;
+    Arc::new(st)
+}
+
 // ---- identities ---------------------------------------------------------
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -834,7 +845,9 @@ async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
 // PR 1 state, through the ORDINARY router (no test constructor)
 // =========================================================================
 
-/// PR 1 state: until PR 2 advertises, every new route answers `404` on the
+/// PR 1 state, now "delegation switched off" (Task 6: the stock router mounts
+/// and recognises exactly when delegation is advertised, so these two tests run
+/// over `state_off`; `delegation_advert_tests` pins the on-state): every new route answers `404` on the
 /// ordinary router for every caller (an authenticated owner, an anonymous one),
 /// whatever the method, and creates nothing. Kills any route registered live on
 /// the ordinary router in PR 1 (and keeps the `404` honest after the implementer
@@ -843,7 +856,7 @@ async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
 async fn pr1_every_grants_route_is_404_on_the_ordinary_router() {
     for b in backends() {
         let n = b.name;
-        let st = state_on(b.store.clone());
+        let st = state_off(b.store.clone());
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let live = rec(&alice, &bob);
         put_if_supported(&b.store, &live);
@@ -880,10 +893,14 @@ async fn pr1_every_grants_route_is_404_on_the_ordinary_router() {
 async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
     for b in backends() {
         let n = b.name;
-        let st = state_on(b.store.clone());
+        let st = state_off(b.store.clone());
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let live = rec(&alice, &bob);
         put_if_supported(&b.store, &live);
+        // Exchanged, so the 401 below is the ORDINARY router's refusal (ruling 35:
+        // recognition is on only for a router with the grants routes live), not the
+        // D4 no-recorded-exchange 401.
+        mark_exchanged(&b.store, &live.id);
         let at = token(&alice);
         let obj = uniq("ws");
         let put = send(crate::build_router(st.clone(), Vec::new()), "PUT", &format!("/v1/{obj}"), Some(&at), Some(json!({"name": "x"}))).await;
@@ -903,6 +920,10 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
             for method in ["GET", "HEAD"] {
                 let r = send(crate::build_router(st.clone(), Vec::new()), method, &format!("/v1/{obj}"), Some(&delegated), None).await;
                 assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] PR 1: a delegated token (aud={aud}) is refused 401, never served as alice: {}", r.text);
+                // Positive control: the very same token IS recognised, as alice, by a
+                // router assembled with the grants routes live.
+                let live_r = send(crate::grants::test_router(&st), method, &format!("/v1/{obj}"), Some(&delegated), None).await;
+                assert_eq!(live_r.status, StatusCode::OK, "[{n}] ruling 35 control: recognised on the live router (aud={aud}): {}", live_r.text);
             }
         }
     }
@@ -1012,7 +1033,7 @@ async fn i1_post_removes_expired_records_over_http() {
 async fn s2_reserved_namespace_refuses_writes_on_the_ordinary_router() {
     for b in backends().into_iter().filter(|b| b.name != "postgres") {
         let n = b.name;
-        let st = state_on(b.store.clone());
+        let st = state_off(b.store.clone());
         let at = token(&uniq("alice"));
         for p in [
             "tokens/grants/a/b",

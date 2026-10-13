@@ -25,6 +25,7 @@ type Log = Arc<Mutex<Vec<u8>>>;
 
 fn spawn(data: &std::path::Path, delegation: &str) -> Child {
     Command::new(env!("CARGO_BIN_EXE_restact-host"))
+        .env("RESTACT_JWT_SECRET", "serve-wiring-test-secret-0123456789abcdef")
         .env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", data)
         .env("RESTACT_DELEGATION", delegation)
@@ -130,4 +131,51 @@ fn off_revokes_every_stored_grant_before_serving_and_on_keeps_them() {
 
     let _ = run_to_boot_line(data.path(), "on");
     assert_eq!(stored_grant_count(data.path()), 0, "booting on again revives none");
+}
+
+/// One bare HTTP/1.1 exchange; returns (status, body).
+fn http(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
+    use std::io::Write;
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw);
+    let status = raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+/// `serve()` must hand the parsed switch to the state it builds the router,
+/// discovery and recognition from (fix round 1, M2): an `off` boot WITH a JWT
+/// secret advertises neither token nor the `delegation` member and answers 404
+/// on the grants API; an `on` boot advertises both (the control).
+#[test]
+fn serve_wires_the_switch_into_discovery_and_the_routes() {
+    for (mode, live) in [("off", false), ("on", true)] {
+        let data = tempfile::tempdir().expect("data dir");
+        let mut child = spawn(data.path(), mode);
+        let (stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
+        let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
+        let port = wait_for_bound_port(&mut child, &stdout, &stderr, Duration::from_secs(30));
+        let (ds, disc) = http(port, "GET", "/.well-known/restact", "");
+        let (gs, _) = http(port, "POST", "/v1/tokens/grants", "{}");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = r1.join();
+        let _ = r2.join();
+        assert_eq!(ds, 200, "{mode}: {disc}");
+        assert_eq!(disc.contains("delegated-tokens"), live, "{mode} token: {disc}");
+        assert_eq!(disc.contains("\"delegation\""), live, "{mode} member: {disc}");
+        if live {
+            assert_ne!(gs, 404, "on: the grants API must be mounted");
+        } else {
+            assert_eq!(gs, 404, "off: the grants API must not be mounted");
+        }
+    }
 }
