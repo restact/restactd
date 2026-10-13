@@ -107,6 +107,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | Variable | Default | Effect |
 |---|---|---|
 | `RESTACT_ADMIN_RESET` | *(unset → 404)* | Comma-list of matchers admitted to `POST /admin/reset` (wipes ALL tenant state + re-bootstraps). `public` on an exposed host = wipe-the-world button. `owner`/unparseable → fail-closed (off). |
+| `RESTACT_ADMIN_REOWN` | *(unset → 404)* | Comma-list of `sub:<id>` matchers only, admitted to `POST /admin/reown` (operator ownership recovery; ownership is otherwise fixed). Anything else, or an open host, leaves it off. |
 | `RESTACT_ADMIN_CHECKPOINT` | *(unset → 404)* | Matchers admitted to `POST /admin/checkpoint`. Not supported on Postgres. |
 | `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoints land (a snapshot is a valid store root). |
 | `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset)* | Interval checkpoints, floored 30s. |

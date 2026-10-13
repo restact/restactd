@@ -832,7 +832,7 @@ async fn assert_dollar_declarations_inert(st: &Arc<AppState>, tag: &str) {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "[{tag}] data write after refused policy rewrite: {}", r.text);
     // The second `$`-name is not resolved from its declaration either.
     let r = call(st, "PUT", "/v1/lp/1", Some(&mallory), Some(json!({"$sys": "x"}))).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "[{tag}] $sys via declaration: {}", r.text);
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "[{tag}] $sys via declaration: {}", r.text);
     assert_eq!(st.store.get_attrs("lp/1").unwrap(), before, "[{tag}] nothing may change");
     // Alice's policy reads back unchanged, and alice still owns and can write her object.
     let r = call(st, "GET", "/v1/lp/1?meta=policy", Some(&alice), None).await;

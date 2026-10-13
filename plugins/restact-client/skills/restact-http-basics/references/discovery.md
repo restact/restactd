@@ -79,6 +79,7 @@ owner-only, `403` for others).
 | `object-provenance` | `GET /v1/<obj>?meta=provenance` (who created/updated, with the delegation actor) |
 | `schedules` | `POST /v1/schedules` timers |
 | `admin-reset` / `admin-checkpoint` | `POST /admin/reset` / `POST /admin/checkpoint` |
+| `admin-reown` | `POST /admin/reown` (operator ownership recovery; `RESTACT_ADMIN_REOWN`) |
 | `query-input` | function input via `?input=` |
 | `openapi-document` | `GET /openapi.json` — a generated OpenAPI 3.1 description of the live surface (always advertised on the reference host); merged with an operator-supplied base document when `RESTACT_OPENAPI_SPEC` is set (ADR-0055) |
 

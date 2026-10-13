@@ -113,7 +113,9 @@ Boundaries (ADR-0023):
     [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown). A creating write by an
     authenticated caller that carries `$owner` stays `403`, because an absent object's effective
     owner is `anonymous`. An object a verb creates with a bound `object.set` records the frame
-    principal as its owner, and no write records an owner on an existing ownerless object.
+    principal as its owner, and no write records an owner on an existing ownerless object. An
+    ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it (a named
+    caller is `403`); data-member writes to it are admitted as before and claim nothing.
 - **`shared`-scoped properties are not writable here** (`403`) — they're single-valued on the
   definition object; write them through a verb's `object.set`. They're also excluded from `GET`
   (they aren't part of a concrete object's representation).

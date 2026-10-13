@@ -1262,7 +1262,7 @@ current owner, not a principal the resource's policy admits for `write` or `mana
 delegated request ({{delegated-tokens}}), and not a verb. Specifically:
 
 * A data-plane write carrying `$owner` is admitted only when the caller is the object's current
-  owner (an object with no recorded owner is owned by the anonymous identity) AND the value equals
+  owner (for this rule, and for a `$policy` write, an object with no recorded owner is treated as owned by the anonymous identity) AND the value equals
   that owner; the member then changes nothing. Any other `$owner` member MUST be refused `403`
   (`forbidden`), and the write MUST change nothing. A caller that is not the owner receives that
   refusal whatever value it sends.

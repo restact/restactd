@@ -55,7 +55,7 @@ curl -gsS -X PUT -H 'Content-Type: application/json' \
 - Gated by the object's *current* `write` policy; read back with
   `GET /v1/<obj>?meta=policy` (add `&raw=1` for only what's explicitly set).
 - `$owner` is separate and **fixed**: it can only restate the current owner
-  (a no-op); any other value or caller is `403`. Lend access with `$policy`.
+  (a no-op); any other value or caller is `403`. Lend access with `$policy`. An operator can recover ownership only via `POST /admin/reown` (`RESTACT_ADMIN_REOWN`).
 
 ## Per-property ACLs (feature `data-properties`)
 

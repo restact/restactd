@@ -284,6 +284,11 @@ impl Registry {
         object_path: &str,
         name: &str,
     ) -> Option<(PropertyDef, String, String)> {
+        // `$`-prefixed names are host-reserved (ADR-0111 F5): never declarable, so
+        // never resolved, even if a legacy record or an in-memory insert carries one.
+        if name.starts_with('$') {
+            return None;
+        }
         let concrete = split_segments(object_path);
         let r = self.inner.read_safe();
         for anc_len in (0..=concrete.len()).rev() {
