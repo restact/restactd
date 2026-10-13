@@ -1300,18 +1300,46 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // creates an empty caller-owned object (`auto-create`), or is refused
     // (`strict`). Advertised in discovery; drives the deploy gate + DELETE cascade.
     let raw_binding = env_opt("RESTACT_OBJECT_BINDING");
-    let object_binding = ObjectBinding::from_env_str(raw_binding.as_deref());
-    if let Some(raw) = &raw_binding {
-        if ObjectBinding::from_env_str(Some(raw)) == ObjectBinding::Implicit
-            && raw.trim() != "implicit"
-        {
+    // ADR-0113: ONE auth predicate (shared with `AppState::auth_configured` and the
+    // reown parse) decides the posture default; the resolver returns the mode AND
+    // why, so the boot lines below key on the reason, never on the raw string.
+    let auth_configured = policy::auth_configured(
+        jwt_secret.is_some(),
+        oidc.is_some(),
+        trusted_headers.subject_header.is_some(),
+    );
+    let (object_binding, binding_reason) =
+        policy::resolve_object_binding(raw_binding.as_deref(), auth_configured);
+    match binding_reason {
+        policy::BindingReason::Explicit if object_binding == ObjectBinding::Implicit && auth_configured => {
+            // Stderr via tracing (worker stdout is sacred; this block is server-only).
             tracing::warn!(
                 target: telemetry::facade::TARGET_BOOT,
-                "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using implicit"
+                "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own (restact#282, ADR-0113); unset it to use the default strict"
             );
         }
+        policy::BindingReason::UnrecognizedAnonymous | policy::BindingReason::UnrecognizedAuthenticated => {
+            let raw = crate::egress::escape_field(raw_binding.as_deref().unwrap_or_default());
+            let used = if binding_reason == policy::BindingReason::UnrecognizedAuthenticated {
+                "using strict (the default for an authenticated host)"
+            } else {
+                "using implicit"
+            };
+            tracing::warn!(
+                target: telemetry::facade::TARGET_BOOT,
+                "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); {used}"
+            );
+        }
+        _ => {}
     }
-    println!("object binding: {} (ADR-0030)", object_binding.as_str());
+    match binding_reason {
+        policy::BindingReason::UnsetAuthenticated | policy::BindingReason::UnrecognizedAuthenticated => {
+            println!(
+                "object binding: strict (default for an authenticated host, ADR-0113)"
+            );
+        }
+        _ => println!("object binding: {} (ADR-0030)", object_binding.as_str()),
+    }
     // Accessor dispatch (ADR-0031): a bare-object CRUD request dispatches to a
     // defined accessor verb. On by default; `RESTACT_ACCESSOR_DISPATCH=off|0|false`
     // forces stored-data serving even when an accessor is deployed.
@@ -1363,9 +1391,6 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // non-empty but refused value prints one boot `warning:` and leaves the route off.
     let reown_policy = {
         let raw = env_opt("RESTACT_ADMIN_REOWN");
-        let auth_configured = jwt_secret.is_some()
-            || oidc.is_some()
-            || trusted_headers.subject_header.is_some();
         match policy::parse_reown_matchers(raw.as_deref(), auth_configured) {
             Ok(subs) => {
                 println!(

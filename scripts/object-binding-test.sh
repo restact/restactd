@@ -182,6 +182,18 @@ if command -v openssl >/dev/null 2>&1; then
   body "[default/auth] discovery advertises objectBinding=strict" '"objectBinding":"strict"' -X GET "$B/.well-known/restact"
   code "[default/auth] deploy on a missing object -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/none:do&kind=action"
   grep -q 'RESTACT_OBJECT_BINDING' "$LOG" && bad "[default/auth] no binding warning expected" || ok "[default/auth] no binding warning"
+  # ADR-0113 §2.4 matrix under the default (two principals): foreign 403, a
+  # leading-wildcard route 409 for everyone, DELETE cascade, and bob's declaration refused.
+  BH="Authorization: Bearer $(mint bob)"
+  code "[default/auth] alice creates+owns dflt/one"          204 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/dflt/one"
+  code "[default/auth] bob deploys onto alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/one:evil&kind=action"
+  code "[default/auth] alice (owner) deploys -> 201"          201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/one:ok&kind=action"
+  code "[default/auth] leading-wildcard route -> 409 even for alice" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:x&kind=action"
+  code "[default/auth] alice creates+owns dflt/two"          204 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/dflt/two"
+  code "[default/auth] alice deploys dflt/two:v -> 201"      201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/two:v&kind=action"
+  code "[default/auth] bob's PUT props under alice's tree -> 403" 403 -H "$BH" -X PUT -H "$JA" -d '[{"name":"p"}]' "$B/v1/dflt/two:v/props"
+  code "[default/auth] alice DELETEs dflt/one -> 204"        204 -H "$AH" -X DELETE "$B/v1/dflt/one"
+  code "[default/auth] DELETE cascaded to dflt/one:ok -> 404" 404 -X GET "$B/v1/dflt/one:ok/code"
   # explicit implicit stays possible, with a boot warning (ruling 130 F4)
   start_host implicit RESTACT_JWT_SECRET="$SECRET" || true
   body "[implicit/auth] explicit implicit is honored" '"objectBinding":"implicit"' -X GET "$B/.well-known/restact"

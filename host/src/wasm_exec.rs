@@ -1762,6 +1762,13 @@ impl rest_act::plugin::object::Host for HostState {
                 Ok(())
             }
             Ok(false) => {
+                // restact#262: the per-object size caps apply to a bound `set` at
+                // EVERY consistency level, at the call (same refusal as a foreign
+                // `set-at` and the data-plane PUT), so the guest sees the error.
+                if let Err(e) = data::check_object_size_with(&d.instance_attrs, Some((&name, &value)))
+                {
+                    return Err(invoke_error_to_ie(e));
+                }
                 d.instance_attrs.insert(name.clone(), value);
                 d.wrote_instance.insert(name);
                 Ok(())
@@ -2680,7 +2687,7 @@ fn invoke_core(
             // snapshot, then release — no lock is held across the guest run
             // or a nested compose (deadlock-safe).
             let data = if effective.data {
-                Some(load_object_snapshot(ctx, object_path, &def_path, &dv))
+                Some(load_object_snapshot(ctx, object_path, &def_path, &dv, principal))
             } else {
                 None
             };
@@ -2752,6 +2759,7 @@ fn load_object_snapshot(
     object_path: &str,
     def_path: &str,
     dv: &DeployedVerb,
+    principal: &Principal,
 ) -> ObjData {
     let instance_key = object_path.to_string();
     // Only touch the `@shared/<def>` key when this verb actually declares a shared
@@ -2777,8 +2785,9 @@ fn load_object_snapshot(
     // across the guest run — the snapshot-phase load preserves deadlock-safety.
     for p in &dv.data_properties {
         if p.inherit && p.scope != PropScope::Shared && !instance_attrs.contains_key(&p.name) {
-            if let Some(v) =
-                data::inherited_value(ctx.store.as_ref(), &instance_key, &p.name, &p.default)
+            // F10 (ruling 130): the holding ancestor must be readable by the
+            // runs-as principal.
+            if let Some(v) = ctx.inherited_value_for(&instance_key, &p.name, &p.default, principal)
             {
                 instance_attrs.insert(p.name.clone(), v);
             }
@@ -2842,7 +2851,7 @@ fn invoke_native(
     }
     call_stack.lock_safe().push(route.to_string());
     let data = if effective.data {
-        Some(load_object_snapshot(ctx, object_path, def_path, dv))
+        Some(load_object_snapshot(ctx, object_path, def_path, dv, principal))
     } else {
         None
     };

@@ -4864,6 +4864,62 @@ async fn policy_inheritance_end_to_end_grant_matrix() {
     assert_eq!(get_as(&st, "/v1/ws/pages/p2", &alice).await.0, StatusCode::OK);
 }
 
+/// restact#251 (regression pin, NO standard change): with inheritance ON, an editor who
+/// holds a write grant through the governing anchor (not its owner) must not be able to
+/// rewrite `$policy` on a nested object that carries its OWN policy — draft: managing a
+/// descendant's policy under a governing anchor "MUST require the anchor's owner". The
+/// inheritance-OFF case (the `write` policy governs) is spec-conformant and not tested here.
+#[tokio::test]
+async fn policy_inheritance_editor_cannot_rewrite_nested_objects_own_policy() {
+    let st = auth_state_inherit();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    // A nested object with its OWN policy that also admits bob to write.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/pages/p9",
+            &alice,
+            br#"{"body":"x","$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    // bob is an editor, not the anchor's owner: rewriting the nested policy is a MANAGE act.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/pages/p9",
+            &bob,
+            br#"{"$policy":{"read":["public"],"write":["public"],"delete":["public"]}}"#
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "an editor must not rewrite a governed descendant's own policy"
+    );
+    // The anchor's owner still can.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/pages/p9",
+            &alice,
+            br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+}
+
 // ---- Governed creation over HTTP (ADR-0085) --------------------------------
 
 #[tokio::test]

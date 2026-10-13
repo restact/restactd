@@ -316,6 +316,21 @@ impl Registry {
         None
     }
 
+    /// Every registered declaration of data property `name`, at ANY object path.
+    /// Backs the query ordering gate (restact#261): whether the caller can read the
+    /// column on EVERY row is decided from these, without a per-path probe.
+    pub fn declarations_named(&self, name: &str) -> Vec<PropertyDef> {
+        if name.starts_with('$') {
+            return Vec::new();
+        }
+        let r = self.inner.read_safe();
+        r.iter()
+            .flat_map(|e| e.dv.data_properties.iter())
+            .filter(|p| p.name == name)
+            .cloned()
+            .collect()
+    }
+
     /// Every data property IN EFFECT on `object_path`: the most-specific
     /// declaration of each declared name resolvable up the ancestry (the same
     /// resolution `resolve_property` applies per name; ADR-0020 / ADR-0029).
