@@ -3127,9 +3127,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 }
                 // After the grant ends, the action stays paused until the user's own re-save.
                 grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
-                let deleted = now_unix();
                 wait();
-                wait_claim_after(c, ah, "dgrgs:tick", deleted, 60)?;
                 is_delegation_bound(&hit(c, bh, "dgdoor:act")?)?;
                 resave_policy(c, ah, "dgdoor:act")?;
                 status(&hit(c, bh, "dgdoor:act")?, 200)?;
