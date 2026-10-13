@@ -401,9 +401,11 @@ impl WasmtimeExecutor {
             .filter(|p| {
                 let reserved = p.name.starts_with('$');
                 if reserved {
-                    eprintln!(
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
                         "warning: dropping legacy declaration of reserved property '{}' on route '{}' (names beginning with '$' are host-reserved)",
-                        p.name, rec.route
+                        crate::egress::escape_field(&p.name),
+                        crate::egress::escape_field(&rec.route)
                     );
                 }
                 !reserved

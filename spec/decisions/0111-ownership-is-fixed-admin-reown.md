@@ -128,7 +128,7 @@ Consequences of the rule as stated:
 - **No write records an owner on an existing ownerless object.** Ownerless legacy data stays
   ownerless whoever writes it, so a later writer can never claim it.
 - An ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it: a
-  named caller is refused `403`. Data-member writes to it keep their first-writer semantics
+  named caller is refused unless the object's write policy admits the caller. Data-member writes to it keep their first-writer semantics
   (admitted, and they claim nothing).
 
 **Verb plane.** `PUT …:verb/policy` keeps its `manage` gate (owner only, ADR-0060 D3) and its

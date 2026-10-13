@@ -271,7 +271,13 @@ impl WasmtimeExecutor {
         // triple against to decide whether to push a history entry.
         let prior_rec: Option<DeploymentRecord> = self.store.deployment(route).ok().flatten();
         let prior_props: Vec<PropertyDefRecord> =
-            prior_rec.as_ref().map(|r| r.data_properties.clone()).unwrap_or_default();
+            prior_rec
+                .as_ref()
+                .map(|r| {
+                    // ADR-0111 F5: a legacy stored `$`-named declaration stays inert across redeploys.
+                    r.data_properties.iter().filter(|p| !p.name.starts_with('$')).cloned().collect()
+                })
+                .unwrap_or_default();
 
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
@@ -497,7 +503,13 @@ impl WasmtimeExecutor {
         // triple comparison below.
         let prior_rec: Option<DeploymentRecord> = self.store.deployment(route).ok().flatten();
         let prior_props: Vec<PropertyDefRecord> =
-            prior_rec.as_ref().map(|r| r.data_properties.clone()).unwrap_or_default();
+            prior_rec
+                .as_ref()
+                .map(|r| {
+                    // ADR-0111 F5: a legacy stored `$`-named declaration stays inert across redeploys.
+                    r.data_properties.iter().filter(|p| !p.name.starts_with('$')).cloned().collect()
+                })
+                .unwrap_or_default();
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
