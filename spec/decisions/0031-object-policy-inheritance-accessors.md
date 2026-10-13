@@ -200,3 +200,17 @@ path (the verb path keys inheritance off the resolved verb's own declarations, m
 deploy-time accessor name/kind `400` — green on **both** executor backends (in-process +
 `RESTACT_ISOLATION=process`). Unit tests cover `ObjectPolicy` (default-equals-today), the `inherit`
 round-trip, `$policy` parse/fail-closed, `effective_properties`, and `ancestor_paths`.
+
+## Amendment (restact#279): root-bound reserved accessors are operator-only
+
+Accessor resolution walks up to the service root, and the root is exempt from the object-binding
+ownership gate, so any authenticated principal could bind a reserved accessor at `:get`/`:update`/…
+and capture every bare data-plane request that has no more specific accessor, running as the
+caller. The host now refuses (`403`, problem+json) creating or replacing a reserved accessor
+(`get`, `list`, `create`, `update`, `set`, `delete`) at the unbound service root — via deploy,
+`PUT :verb/code` or rollback — unless auth is off or the caller matches the `RESTACT_ADMIN_RESET`
+operator matcher. It applies in every binding mode; with no operator configured nobody may.
+This is host policy within the latitude the draft leaves a server (§Active Properties lets a server
+dispatch by default; it does not oblige it to accept the verb from any principal), so it is not a
+standard change and has no conformance check. Not covered: leading-wildcard accessors under
+`implicit` binding (`{id}:get`) and non-root ancestors an attacker does not own.

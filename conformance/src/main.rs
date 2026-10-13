@@ -1330,43 +1330,6 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
     });
-    // restact#279: a reserved accessor name (`get`/`list`/`update`/`set`/`create`/
-    // `delete`) bound at the UNBOUND SERVICE ROOT answers every bare data-plane
-    // GET/PUT that has no more specific accessor, as the caller. A server that
-    // dispatches bare-path accessors therefore must not accept one from an ordinary
-    // principal (the operator authority is the only possible deployer). Gated on the
-    // dispatch token: a server with dispatch off has nothing to refuse. Wasm fixtures,
-    // so no JS tier is needed: `get`/`list` are functions (word-count), the rest
-    // actions (demo).
-    r.run("AUTHZ/ROOT-ACCESSOR-REFUSED", "§Active Properties (restact#279)", Level::Optional("bare-path-accessor-dispatch"), |c| {
-        let demo = fixture("RESTACT_FIX_DEMO");
-        let wc = fixture("RESTACT_FIX_WC");
-        let b = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
-        let bo = [("authorization", bh.as_str())];
-        let mut escaped: Vec<String> = Vec::new();
-        for (name, kind, bytes) in [
-            ("get", "function", &wc),
-            ("list", "function", &wc),
-            ("update", "action", &demo),
-            ("set", "action", &demo),
-            ("create", "action", &demo),
-            ("delete", "action", &demo),
-        ] {
-            let resp = c.send("POST", &format!("/v1/modules?verb=:{name}&kind={kind}"), &b, Some(bytes.as_slice()))?;
-            if resp.status == 201 {
-                // The hijack exists. Remove it so it cannot poison the remaining checks.
-                let _ = c.send("DELETE", &format!("/v1/:{name}/code"), &bo, None);
-                escaped.push(name.to_string());
-            } else if resp.status != 403 {
-                return Err(format!("root accessor ':{name}' by a non-operator: status {} (wanted 403); body={}", resp.status, truncate(&resp.body)));
-            }
-        }
-        if escaped.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("a non-operator deployed reserved accessor(s) at the service root: {}", escaped.join(", ")))
-        }
-    });
     // ADR-0108 (Task 7): born-private verbs, strict `exec`, keep-on-replace.
     // RED-BEFORE-GREEN: the host does not advertise `verb-private-default` yet, so
     // these SKIP until the implementation lands; they then run on both backends.

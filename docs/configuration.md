@@ -585,6 +585,19 @@ ancestor** — the literal prefix up to the first wildcard — so `ws/{id}:pageV
 wildcard (`{id}:v`) owns no object at all and is refused (`409`) in the coupled modes; a truly
 unbound service-root verb (`:bulkPing`) binds to root and is exempt.
 
+**Reserved accessors at the service root are operator-only (restact#279).** A reserved
+representation accessor (`get`, `list`, `create`, `update`, `set`, `delete`) bound at the unbound
+service root (`:get`) answers every bare data-plane request that has no more specific accessor, and
+runs with the *caller's* authority — so any principal able to plant one could read, or rewrite as
+another user, every object on the host. Whenever auth is configured, in **every** binding mode
+(`implicit` included), `POST /v1/modules`, `PUT :verb/code` and `POST :verb/rollback` on such a root
+route answer `403` unless the caller matches `RESTACT_ADMIN_RESET` (the operator; a path-scoped
+sub-token never qualifies). With no operator configured nobody may bind one. A reserved accessor
+bound to an object the caller owns, and any other service-root verb name, are unaffected, as is an
+anonymous-open host (no auth). An accessor planted before this check stays in force until removed:
+`DELETE /v1/:get/code` (and likewise for the other names). `RESTACT_ACCESSOR_DISPATCH=off` disables
+accessor dispatch entirely.
+
 Three consequences to plan for before switching a live deployment to a coupled mode:
 
 1. `strict` refuses a deploy onto an object that does not exist yet — **create the object first**.

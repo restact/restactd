@@ -17170,13 +17170,20 @@ async fn refused_root_accessor_leaves_bare_get_and_put_served_from_storage() {
 
         // Alice's owner-only object, written before the attack.
         assert_eq!(
-            put_json_as(&st, "/v1/alicedata", &alice, br#"{"secret":"alice-stored"}"#).await,
+            put_json_as(
+                &st,
+                "/v1/alicedata",
+                &alice,
+                br#"{"secret":"alice-stored","$policy":{"read":["owner"],"write":["owner"]}}"#
+            )
+            .await,
             StatusCode::NO_CONTENT,
             "{backend:?}"
         );
         let (s, before) = get_as(&st, "/v1/alicedata", &alice).await;
         assert_eq!(s, StatusCode::OK, "{backend:?}: {before}");
         assert!(before.contains("alice-stored"), "{backend:?}: {before}");
+        assert!(!before.contains("HIJACKED"), "{backend:?}: {before}");
 
         // The attack (outcome asserted by the sibling tests, not here).
         let _ = deploy_root_js(&st, &carol, "get", "function").await;
@@ -17205,6 +17212,7 @@ async fn refused_root_accessor_leaves_bare_get_and_put_served_from_storage() {
         let (s, b) = get_as(&st, "/v1/bobdata", &bob).await;
         assert_eq!(s, StatusCode::OK, "{backend:?}: {b}");
         assert!(b.contains("bob-stored"), "{backend:?}: {b}");
+        assert!(!b.contains("HIJACKED"), "{backend:?}: {b}");
         // ... and alice's PUT is stored as written, not rewritten by carol's verb.
         assert_eq!(
             put_json_as(&st, "/v1/alicecfg", &alice, br#"{"mine":"alice-value"}"#).await,
@@ -17283,4 +17291,49 @@ async fn anonymous_open_host_root_accessor_deploy_is_unchanged_pin() {
         .unwrap();
     let (s, _, _) = send(&st, req).await;
     assert_eq!(s, StatusCode::CREATED, "anonymous-open root accessor deploy (current behaviour)");
+}
+
+/// restact#279, the other deploy-shaped paths: with a root `:get` already
+/// registered (by the operator) and a write grant held by a non-operator,
+/// `PUT :get/code` (replace) and `POST :get/rollback` are refused like a deploy,
+/// while the operator still replaces it.
+#[tokio::test]
+async fn root_reserved_accessor_replace_and_rollback_are_refused_for_a_non_operator() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        let Some((st, _g)) = root_accessor_state(backend, Some("ops")) else { return };
+        let (ops, carol) = (tok("ops"), tok("carol"));
+        let (s, _, b) = deploy_root_js(&st, &ops, "get", "function").await;
+        assert_eq!(s, StatusCode::CREATED, "{backend:?}: {b}");
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/v1/:get/policy")
+            .header(header::AUTHORIZATION, format!("Bearer {ops}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"write":["public"],"execute":["public"],"read":["public"]}"#))
+            .unwrap();
+        let (s, _, b) = send(&st, req).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{backend:?}: grant write: {}", String::from_utf8_lossy(&b));
+
+        let put_code = |token: String| {
+            Request::builder()
+                .method("PUT")
+                .uri("/v1/:get/code")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "text/javascript")
+                .body(Body::from(r#"function invoke(i){ return "REPLACED"; }"#))
+                .unwrap()
+        };
+        let (s, h, b) = send(&st, put_code(carol.clone())).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{backend:?}: non-operator PUT root :get/code: {}", String::from_utf8_lossy(&b));
+        let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(ct.starts_with("application/problem+json"), "{backend:?}: {ct}");
+        let detail = String::from_utf8_lossy(&b).to_string();
+        assert!(!detail.contains("sub:ops"), "{backend:?}: the operator matcher must not leak: {detail}");
+
+        let (s, b) = post_as(&st, "/v1/:get/rollback", &carol, br#"{"sha256":"00"}"#).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{backend:?}: non-operator rollback onto root :get: {b}");
+
+        let (s, _, b) = send(&st, put_code(ops.clone())).await;
+        assert!(s.is_success(), "{backend:?}: operator PUT root :get/code: {s} {}", String::from_utf8_lossy(&b));
+    }
 }

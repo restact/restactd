@@ -159,6 +159,50 @@ pub(crate) enum GateDecision {
     AutoCreate(String),
 }
 
+/// restact#279: a reserved representation accessor (`get`/`list`/`create`/
+/// `update`/`set`/`delete`) bound at the UNBOUND SERVICE ROOT answers every bare
+/// data-plane request that has no more specific accessor, running with the
+/// CALLER's authority. The root is exempt from the object-binding ownership gate
+/// (there is no object to own), so without this check any authenticated principal
+/// could plant one and capture every read and write on the host. Whenever auth is
+/// configured, in every binding mode, only the operator (the `RESTACT_ADMIN_RESET`
+/// matcher, never a path-scoped sub-token) may create or replace one; with no
+/// operator configured nobody may. An anonymous-open host (no auth) is unchanged:
+/// every caller is the same anonymous principal, so there is no one to protect.
+/// The detail names the reason without revealing the operator matcher.
+pub(crate) fn root_accessor_gate(state: &AppState, principal: &Principal, route: &str) -> Option<GateDecision> {
+    root_accessor_decision(state.auth_configured(), state.reset_policy.as_deref(), principal, route)
+}
+
+fn root_accessor_decision(
+    auth_configured: bool,
+    operator: Option<&[Subject]>,
+    principal: &Principal,
+    route: &str,
+) -> Option<GateDecision> {
+    let (object_path, verb) = crate::wasm_exec::split_route(route);
+    if !auth_configured
+        || !object_path.is_empty()
+        || crate::wasm_exec::accessor_required_kind(verb).is_none()
+    {
+        return None;
+    }
+    let is_operator = principal.sub_scope.is_none()
+        && operator.is_some_and(|subs| subs.iter().any(|s| s.matches(principal, "")));
+    if is_operator {
+        return None;
+    }
+    Some(GateDecision::Reject {
+        status: StatusCode::FORBIDDEN,
+        code: "forbidden",
+        detail: format!(
+            "'{verb}' is a reserved accessor and would answer every request on this host that \
+             has no more specific accessor; only the host operator may bind it at the service \
+             root (bind it to an object you own instead)"
+        ),
+    })
+}
+
 /// Coupled-mode object-binding gate (ADR-0030) for ANY verb-defining or
 /// verb-mutating operation on `route` — upload (`POST /v1/modules`) and the
 /// verb-property writes (`PUT/DELETE :verb/{code,policy,props}`), which can each
@@ -709,6 +753,10 @@ async fn upload_module_inner(
     let who = principal.clone();
     let tenant = principal.label().to_string();
     let binding = state.object_binding;
+    // restact#279: the root-accessor check needs the operator matcher, which lives
+    // on `AppState`; capture the decision inputs before the blocking hop.
+    let root_gate_auth = state.auth_configured();
+    let root_gate_operator = state.reset_policy.clone();
     // ADR-0060 D2: the `exec` upload param is a policy shorthand; a non-owner
     // replacement must refuse it rather than silently ignore it (fail loud).
     let exec_param_present = p.exec.is_some();
@@ -835,6 +883,11 @@ async fn upload_module_inner(
                     opts.policy.execute = vec![s.clone()];
                 }
             }
+        }
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_accessor_decision(root_gate_auth, root_gate_operator.as_deref(), &who, &verb)
+        {
+            return Err(GateOrDeploy::Gate { status, code, detail });
         }
         let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
             GateDecision::Reject { status, code, detail } => {
@@ -1111,6 +1164,16 @@ fn property_op_locked(
             | ("props", &Method::PUT)
             | ("rollback", &Method::POST)
     );
+    // restact#279: creating or REPLACING code at the root (`PUT :get/code`, a
+    // rollback onto a root accessor) is the same hazard as a root deploy. DELETE
+    // and policy/props writes are not code introduction and stay as they were.
+    if matches!((prop, method), ("code", &Method::PUT) | ("rollback", &Method::POST)) {
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_accessor_gate(state, principal, route)
+        {
+            return problem(status, code, detail, route);
+        }
+    }
     if is_verb_mutation {
         let enforce_ancestor_ownership = prop != "rollback";
         match object_binding_gate(
