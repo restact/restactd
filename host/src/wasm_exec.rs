@@ -54,6 +54,7 @@ mod data;
 mod deploy;
 mod executor_impl;
 mod lifecycle;
+pub use lifecycle::StoreRole;
 mod manage;
 // The native-verb surface (`NativeCtx`, `NativeVerbSpec`, `register_native_verb`) is
 // the public embedding API (ADR-0052). In the standalone binary its methods look

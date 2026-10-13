@@ -209,7 +209,7 @@ impl WasmtimeExecutor {
         // MIN-10 `Content-Location` header uses, applied here to find the
         // record to actually read (PR #71 security review item 7).
         let defining = self.resolve_defining_route(route)?;
-        self.store.deployment(&defining).ok().flatten()
+        self.store.deployment(&crate::registry::canonical_route(&defining)).ok().flatten()
     }
 
     /// Roll a verb back to a prior deployment named by its full hash triple —
@@ -231,7 +231,7 @@ impl WasmtimeExecutor {
     ) -> Option<std::result::Result<DeployInfo, DeployError>> {
         let (op, v) = split_route(route);
         let dv = self.ctx.registry.resolve(op, v)?;
-        let rec = match self.store.deployment(route) {
+        let rec = match self.store.deployment(&crate::registry::canonical_route(route)) {
             Ok(Some(r)) => r,
             Ok(None) => return None,
             Err(e) => return Some(Err(DeployError::Io(e.to_string()))),
@@ -343,8 +343,8 @@ impl WasmtimeExecutor {
                 .collect(),
             Err(e) => return Some(Err(DeployError::Io(e.to_string()))),
         };
-        if !doomed.iter().any(|r| r == route) {
-            doomed.push(route.to_string());
+        if !doomed.contains(&canon) {
+            doomed.push(canon.clone());
         }
         for r in &doomed {
             if let Err(e) = self.store.delete_deployment(r) {
@@ -353,7 +353,7 @@ impl WasmtimeExecutor {
         }
         self.ctx.registry.remove_exact(op, v);
         // Tell peer nodes to drop this route too (ADR-0050); no-op single-node.
-        self.ctx.coordinator.notify_registry_change(route);
+        self.ctx.coordinator.notify_registry_change(&canon);
         Some(Ok(()))
     }
 
@@ -374,8 +374,8 @@ impl WasmtimeExecutor {
         route: &str,
         props: Vec<PropertyDefRecord>,
     ) -> Option<std::result::Result<(), DeployError>> {
-        let recs = self.store.deployments().ok()?;
-        let mut rec = recs.into_iter().find(|r| r.route == route)?;
+        let canon = crate::registry::canonical_route(route);
+        let mut rec = self.store.deployment(&canon).ok().flatten()?;
         // Reject a property name already declared by a DIFFERENT verb on the same
         // object — otherwise resolution (and the ACL it drives) would depend on
         // registry order (review M-sec1).
@@ -397,7 +397,7 @@ impl WasmtimeExecutor {
         let indexed = self.index_record(&rec, &bytes);
         if indexed.is_ok() {
             // Tell peer nodes to reload this route's (changed) properties (ADR-0050).
-            self.ctx.coordinator.notify_registry_change(route);
+            self.ctx.coordinator.notify_registry_change(&canon);
         }
         Some(indexed)
     }

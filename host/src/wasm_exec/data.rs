@@ -461,7 +461,8 @@ impl WasmtimeExecutor {
                 for route in &routes {
                     let (op, v) = split_route(route);
                     if self.ctx.registry.exists_exact_uploaded(op, v) {
-                        self.ctx.store.delete_deployment(route).map_err(|e| {
+                        let store_route = crate::registry::canonical_route(route);
+                        self.ctx.store.delete_deployment(&store_route).map_err(|e| {
                             // `route` is the DEPLOYER's own chosen route (not
                             // guest-code output), same category as this file's
                             // sibling `query_objects_capped` `store_error`
@@ -480,7 +481,7 @@ impl WasmtimeExecutor {
                         })?;
                         self.ctx.registry.remove_exact(op, v);
                         // Cascade the removal to peer nodes too (ADR-0050); no-op single-node.
-                        self.ctx.coordinator.notify_registry_change(route);
+                        self.ctx.coordinator.notify_registry_change(&store_route);
                     }
                 }
                 let _ = self.ctx.store.delete_attrs(&format!("@shared/{object_path}"));

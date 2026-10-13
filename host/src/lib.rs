@@ -1108,7 +1108,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
     quotas.log_config();
-    let mut wexec = WasmtimeExecutor::with_backends(store.clone(), coordinator.clone(), quotas)?;
+    let mut wexec = WasmtimeExecutor::with_backends(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server)?;
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
     // this (`build_worker_executor` never calls it; a worker never serves the
@@ -2350,7 +2350,7 @@ fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
     {
         let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url)?;
         let quotas = Arc::new(Quotas::from_env());
-        return WasmtimeExecutor::with_backends(store, coordinator, quotas);
+        return WasmtimeExecutor::with_backends(store, coordinator, quotas, wasm_exec::StoreRole::Worker);
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
@@ -2358,7 +2358,7 @@ fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
     let coordinator = select_fs_coordinator(Some(dir.as_str()), store.clone());
     let quotas = Arc::new(Quotas::from_env());
-    WasmtimeExecutor::with_backends(store, coordinator, quotas)
+    WasmtimeExecutor::with_backends(store, coordinator, quotas, wasm_exec::StoreRole::Worker)
 }
 
 /// Worker process (ADR-0019): read one request from stdin, run it in this
