@@ -86,7 +86,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
   *defining* a verb on a multi-tenant host: only the coupled modes require owning the object the
   route binds to, and a `{id}` route is gated on its deepest concrete ancestor) ·
   `RESTACT_ACCESSOR_DISPATCH` · `RESTACT_LIFECYCLE_HOOKS` · `RESTACT_DISABLE_EVENTS` ·
-  `RESTACT_DISABLE_SCHEDULES` · `RESTACT_CONSISTENCY` · `RESTACT_ADMIN_RESET`. One feature has no
+  `RESTACT_DISABLE_SCHEDULES` · `RESTACT_CONSISTENCY` · `RESTACT_ADMIN_RESET` · `RESTACT_ADMIN_REOWN`. One feature has no
   switch at all: `openapi-document` (`service.openapi` / `GET /openapi.json`, ADR-0054) is generated
   and served unconditionally by the reference host — useful for a client (or the `verbsmith` MCP
   bridge) enriching tool/request schemas from your deployment's live surface. Point

@@ -207,10 +207,10 @@ fn apply_stamp(
     let elevated = rec.runs_as_owner || is_lifecycle_hook(verb);
     rec.delegation.stamp = crate::store::next_stamp(
         prior.and_then(|p| p.delegation.stamp.as_ref()),
-        // The owner AT THE TIME OF THE WRITE (the pre-write record's), not the
-        // post-write one: "a non-delegated credential of the verb's owner makes
-        // any stamping write" (D6 c) -- the writer is the owner when writing,
-        // even if the write gives the verb away. A first deploy has no prior.
+        // The owner of the pre-write record: "a non-delegated credential of the
+        // verb's owner makes any stamping write" (D6 c). Ownership is fixed
+        // (ADR-0111), so a write cannot give the verb away and this is the owner at
+        // any time. A first deploy has no prior.
         prior.map_or(rec.owner.as_str(), |p| p.owner.as_str()),
         writer.unwrap_or("anonymous"),
         elevated,
@@ -242,6 +242,7 @@ impl WasmtimeExecutor {
             description,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by,
             stamp: stamp_ctx,
         } = opts;
@@ -309,7 +310,13 @@ impl WasmtimeExecutor {
         // triple against to decide whether to push a history entry.
         let prior_rec: Option<DeploymentRecord> = self.store.deployment(route).ok().flatten();
         let prior_props: Vec<PropertyDefRecord> =
-            prior_rec.as_ref().map(|r| r.data_properties.clone()).unwrap_or_default();
+            prior_rec
+                .as_ref()
+                .map(|r| {
+                    // ADR-0111 F5: a legacy stored `$`-named declaration stays inert across redeploys.
+                    r.data_properties.iter().filter(|p| !p.name.starts_with('$')).cloned().collect()
+                })
+                .unwrap_or_default();
 
         // Persist: content-addressed blob + deployment record.
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
@@ -339,6 +346,7 @@ impl WasmtimeExecutor {
             source_sha256: None,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by: None,
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,
@@ -387,6 +395,7 @@ impl WasmtimeExecutor {
                 runs_as_owner,
                 invoker_grant,
                 elevated: rec.delegation.stamp.clone(),
+                paused,
                 native: None,
             },
         );
@@ -464,6 +473,7 @@ impl WasmtimeExecutor {
             description,
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by,
             stamp: stamp_ctx,
         } = opts;
@@ -543,7 +553,13 @@ impl WasmtimeExecutor {
         // triple comparison below.
         let prior_rec: Option<DeploymentRecord> = self.store.deployment(route).ok().flatten();
         let prior_props: Vec<PropertyDefRecord> =
-            prior_rec.as_ref().map(|r| r.data_properties.clone()).unwrap_or_default();
+            prior_rec
+                .as_ref()
+                .map(|r| {
+                    // ADR-0111 F5: a legacy stored `$`-named declaration stays inert across redeploys.
+                    r.data_properties.iter().filter(|p| !p.name.starts_with('$')).cloned().collect()
+                })
+                .unwrap_or_default();
 
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
@@ -572,6 +588,7 @@ impl WasmtimeExecutor {
             imports: runtime.imports.clone(),
             runs_as_owner,
             invoker_grant,
+            paused,
             deployed_by: None,
             first_deployed_at_unix: None,
             code_deployed_at_unix: None,
@@ -610,6 +627,7 @@ impl WasmtimeExecutor {
                 runs_as_owner,
                 invoker_grant,
                 elevated: rec.delegation.stamp.clone(),
+                paused,
                 native: None,
             },
         );
@@ -668,6 +686,7 @@ mod tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
             stamp: Default::default(),
         }

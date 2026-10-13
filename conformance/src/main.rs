@@ -1314,7 +1314,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, revocation_latency_secs(disc)),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02"] {
                 r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -1349,6 +1349,83 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     });
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
+    });
+    // ADR-0111 (restact#254): ownership is fixed on both planes. Nobody can give an
+    // object or a verb away, restating the current owner is a no-op, and a `client:`
+    // subject is never an owner. Each case uses its own route so it is independent.
+    let objpol_read = r.features.contains("object-policy-read");
+    r.run("AUTHZ/OWNER-FIXED-OBJ", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
+        // The owner cannot give the object away, even to a named subject.
+        // The refused write also carries a data change: it must apply nothing.
+        status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"changed","$owner":"alice"}"#))?, 403)?;
+        let kept = c.send("GET", "/v1/confown/1", &[("authorization", bh.as_str())], None)?;
+        status(&kept, 200)?;
+        contains(&kept.body, "\"k\":\"v\"")?;
+        // Restating the current owner is a no-op.
+        status(&c.send("PUT", "/v1/confown/1", &bj, Some(br#"{"k":"v2","$owner":"bob"}"#))?, 204)?;
+        if objpol_read {
+            let got = c.send("GET", "/v1/confown/1?meta=policy", &[("authorization", bh.as_str())], None)?;
+            status(&got, 200)?;
+            contains(&got.body, "\"owner\":\"bob\"")?;
+        }
+        Ok(())
+    });
+    r.run("AUTHZ/OWNER-FIXED-VERB", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        let b_only = [("authorization", bh.as_str())];
+        status(&c.send("POST", "/v1/modules?verb=confown:v&kind=action", &bw, Some(&demo))?, 201)?;
+        // Naming a different owner is refused and applies nothing.
+        let before = c.send("GET", "/v1/confown:v/policy", &b_only, None)?;
+        status(&before, 200)?;
+        status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(br#"{"owner":"alice","execute":"public"}"#))?, 403)?;
+        let cur = c.send("GET", "/v1/confown:v/policy", &b_only, None)?;
+        status(&cur, 200)?;
+        // The 403 changed nothing: the policy reads back exactly as before (`execute` included).
+        if cur.body != before.body {
+            return Err(format!("the refused policy PUT changed the policy: before={} after={}", truncate(&before.body), truncate(&cur.body)));
+        }
+        contains(&cur.body, "\"owner\":\"bob\"")?;
+        // An unchanged re-save (GET-then-PUT) is a no-op.
+        status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(cur.body.as_bytes()))?, 204)?;
+        // A present-but-non-string owner is malformed.
+        status(&c.send("PUT", "/v1/confown:v/policy", &bj, Some(br#"{"owner":1}"#))?, 400)
+    });
+    r.run("AUTHZ/OWNER-CLIENT-SUBJECT", "§Ownership is fixed (ADR-0111 D1)", Must, |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        status(&c.send("POST", "/v1/modules?verb=confown:cs&kind=action", &bw, Some(&demo))?, 201)?;
+        let b_only = [("authorization", bh.as_str())];
+        let vbefore = c.send("GET", "/v1/confown:cs/policy", &b_only, None)?;
+        status(&vbefore, 200)?;
+        status(&c.send("PUT", "/v1/confown:cs/policy", &bj, Some(br#"{"owner":"client:abc123"}"#))?, 403)?;
+        // The refused verb-policy PUT changed nothing: the policy reads back exactly as before.
+        let vafter = c.send("GET", "/v1/confown:cs/policy", &b_only, None)?;
+        status(&vafter, 200)?;
+        if vafter.body != vbefore.body {
+            return Err(format!("the refused policy PUT changed the policy: before={} after={}", truncate(&vbefore.body), truncate(&vafter.body)));
+        }
+        contains(&vafter.body, "\"owner\":\"bob\"")?;
+        status(&c.send("PUT", "/v1/confown/2", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
+        let obefore = c.send("GET", "/v1/confown/2", &b_only, None)?;
+        status(&obefore, 200)?;
+        status(&c.send("PUT", "/v1/confown/2", &bj, Some(br#"{"$owner":"client:abc123"}"#))?, 403)?;
+        // The refused object write changed nothing: the data and (when readable) the owner are kept.
+        let oafter = c.send("GET", "/v1/confown/2", &b_only, None)?;
+        status(&oafter, 200)?;
+        if oafter.body != obefore.body {
+            return Err(format!("the refused object write changed the object: before={} after={}", truncate(&obefore.body), truncate(&oafter.body)));
+        }
+        if objpol_read {
+            let got = c.send("GET", "/v1/confown/2?meta=policy", &b_only, None)?;
+            status(&got, 200)?;
+            contains(&got.body, "\"owner\":\"bob\"")?;
+        }
+        Ok(())
     });
     // ADR-0108 (Task 7): born-private verbs, strict `exec`, keep-on-replace.
     // RED-BEFORE-GREEN: the host does not advertise `verb-private-default` yet, so
@@ -1959,9 +2036,132 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             }
             Ok(())
         });
+        // ADR-0111 (restact#254) variant A end to end: bob's runs_as=owner verb cannot be
+        // handed to alice. The runner has only alice and bob tokens, so the "third party"
+        // who invokes it afterwards is alice.
+        r.run("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed (ADR-0111 D1)", Level::Optional("runs-as-owner"), |c| {
+            let hb = [("authorization", bh.as_str()), ("content-type", "text/javascript")];
+            let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+            let probe = br#"function invoke(i){ return caller.subject()||"anon"; }"#;
+            status(
+                &c.send(
+                    "POST",
+                    "/v1/modules?verb=bobw:act&exec=public&kind=action&runs_as=owner&lang=text/javascript",
+                    &hb,
+                    Some(probe),
+                )?,
+                201,
+            )?;
+            status(&c.send("PUT", "/v1/bobw:act/policy", &bj, Some(br#"{"owner":"alice"}"#))?, 403)?;
+            let resp = c.send("POST", "/v1/bobw:act", &[("authorization", ah.as_str())], Some(b"x"))?;
+            status(&resp, 200)?;
+            contains(&resp.body, "bob")?;
+            if resp.body.contains("alice") {
+                return Err(format!("the verb must still run as bob, never alice: {}", truncate(&resp.body)));
+            }
+            Ok(())
+        });
     } else {
         r.skip("COMPOSE/PATTERN-RAO", "§Composition", "needs a JS source tier");
         r.skip("AUTHZ/RUNS-AS-OWNER", "§Execution identity", "needs a JS source tier");
+        r.skip("AUTHZ/OWNER-GIVER-CODE", "§Ownership is fixed (ADR-0111 D1)", "needs a JS source tier");
+    }
+
+    // ADR-0111 D3/D5 (restact#254): the operator-only `admin-reown` recovery route. The runner
+    // reads the operator's bearer from RESTACT_TOKEN_OPERATOR (the script mints it and starts
+    // both backends with RESTACT_ADMIN_REOWN naming that subject); without it both checks skip.
+    let operator = std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|s| !s.is_empty());
+    match operator {
+        None => {
+            r.skip("OPT/ADMIN-REOWN-01", "§Ownership is fixed (ADR-0111 D3)", "RESTACT_TOKEN_OPERATOR not set");
+            r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed (ADR-0111 D3)", "RESTACT_TOKEN_OPERATOR not set");
+        }
+        Some(op) => {
+            let oh = format!("Bearer {op}");
+            // Advertised implies the route exists. A caller that is not the operator is 403 and
+            // a refused call changes nothing; the operator's dry run is 200 and changes nothing.
+            r.run("OPT/ADMIN-REOWN-01", "§Ownership is fixed (ADR-0111 D3)", Level::Optional("admin-reown"), |c| {
+                let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+                let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+                let oj = [("authorization", oh.as_str()), ("content-type", "application/json")];
+                let b_only = [("authorization", bh.as_str())];
+                status(&c.send("PUT", "/v1/confrw1/o", &bj, Some(br#"{"k":"v"}"#))?, 204)?;
+                let demo = fixture("RESTACT_FIX_DEMO");
+                let bw = [("authorization", bh.as_str()), ("content-type", "application/wasm")];
+                status(&c.send("POST", "/v1/modules?verb=confrw1:v&kind=action", &bw, Some(&demo))?, 201)?;
+                // An ordinary bearer is refused (never 404, since the feature is advertised) ...
+                let real = br#"{"from":"bob","to":"alice","path":"confrw1","subtree":true}"#;
+                let denied = c.send("POST", "/admin/reown", &aj, Some(real))?;
+                status(&denied, 403)?;
+                contains(&denied.body, "forbidden")?;
+                // ... and the refusal changed nothing: bob still owns the verb (and the object).
+                let pol = c.send("GET", "/v1/confrw1:v/policy", &b_only, None)?;
+                status(&pol, 200)?;
+                contains(&pol.body, "\"owner\":\"bob\"")?;
+                // The operator's dry run reports the verb and moves nothing.
+                let dry = br#"{"from":"bob","to":"alice","path":"confrw1","subtree":true,"dryRun":true}"#;
+                let got = c.send("POST", "/admin/reown", &oj, Some(dry))?;
+                status(&got, 200)?;
+                contains(&got.body, "\"dryRun\":true")?;
+                contains(&got.body, "confrw1:v")?;
+                let pol = c.send("GET", "/v1/confrw1:v/policy", &b_only, None)?;
+                status(&pol, 200)?;
+                contains(&pol.body, "\"owner\":\"bob\"")?;
+                if objpol_read {
+                    let o = c.send("GET", "/v1/confrw1/o?meta=policy", &b_only, None)?;
+                    status(&o, 200)?;
+                    contains(&o.body, "\"owner\":\"bob\"")?;
+                }
+                Ok(())
+            });
+            if has_js {
+                // The operator moves bob's runs_as=owner verb and his onCreate hook to alice.
+                // `meta` then shows no runsAs and `paused: true`; a write under the hook's
+                // pattern does not run it; alice redeploying the hook's code clears `paused`.
+                r.run("OPT/ADMIN-REOWN-02", "§Ownership is fixed (ADR-0111 D4)", Level::Optional("admin-reown"), |c| {
+                    let hb = [("authorization", bh.as_str()), ("content-type", "text/javascript")];
+                    let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+                    let oj = [("authorization", oh.as_str()), ("content-type", "application/json")];
+                    let a_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+                    let a_only = [("authorization", ah.as_str())];
+                    let probe = br#"function invoke(i){ return caller.subject()||"anon"; }"#;
+                    let hook = br#"function invoke(i){ try { obj.setAt("confrw2hits/h", "ran", "1"); } catch (e) {} return "ok"; }"#;
+                    status(&c.send("POST", "/v1/modules?verb=confrw2:who&exec=public&kind=action&runs_as=owner&lang=text/javascript", &hb, Some(probe))?, 201)?;
+                    status(&c.send("POST", "/v1/modules?verb=confrw2/%7Bid%7D:onCreate&kind=action&object=allow&lang=text/javascript", &hb, Some(hook))?, 201)?;
+                    // Precondition: the elevated verb is advertised as such before the move.
+                    let before = c.send("GET", "/v1/confrw2:who/meta", &[("authorization", bh.as_str())], None)?;
+                    status(&before, 200)?;
+                    contains(&before.body, "\"runsAs\":\"owner\"")?;
+                    let body = br#"{"from":"bob","to":"alice","path":"confrw2","subtree":true}"#;
+                    let moved = c.send("POST", "/admin/reown", &oj, Some(body))?;
+                    status(&moved, 200)?;
+                    let who = c.send("GET", "/v1/confrw2:who/meta", &a_only, None)?;
+                    status(&who, 200)?;
+                    if who.body.contains("runsAs") {
+                        return Err(format!("the moved verb must lose runs_as=owner: {}", truncate(&who.body)));
+                    }
+                    let hk = c.send("GET", "/v1/confrw2/%7Bid%7D:onCreate/meta", &a_only, None)?;
+                    status(&hk, 200)?;
+                    contains(&hk.body, "\"paused\":true")?;
+                    // A write under the hook's pattern does not run the paused hook.
+                    status(&c.send("PUT", "/v1/confrw2/c1", &a_json, Some(br#"{"k":"v"}"#))?, 204)?;
+                    status(&c.send("GET", "/v1/confrw2hits/h", &a_only, None)?, 404)?;
+                    // Alice redeploying the hook's code resumes it.
+                    status(&c.send("POST", "/v1/modules?verb=confrw2/%7Bid%7D:onCreate&kind=action&object=allow&lang=text/javascript", &ha, Some(hook))?, 201)?;
+                    let hk = c.send("GET", "/v1/confrw2/%7Bid%7D:onCreate/meta", &a_only, None)?;
+                    status(&hk, 200)?;
+                    if hk.body.contains("paused") {
+                        return Err(format!("a code act by the new owner must clear paused: {}", truncate(&hk.body)));
+                    }
+                    status(&c.send("PUT", "/v1/confrw2/c2", &a_json, Some(br#"{"k":"v"}"#))?, 204)?;
+                    let ran = c.send("GET", "/v1/confrw2hits/h", &a_only, None)?;
+                    status(&ran, 200)?;
+                    contains(&ran.body, "ran")
+                });
+            } else {
+                r.skip("OPT/ADMIN-REOWN-02", "§Ownership is fixed (ADR-0111 D4)", "needs a JS source tier");
+            }
+        }
     }
 
     // identity.groups() (ADR-0027 addendum): the ambient identity capability also

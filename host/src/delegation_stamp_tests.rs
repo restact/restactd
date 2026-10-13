@@ -2099,11 +2099,15 @@ async fn deleg_an_unreadable_grant_fails_closed() {
     }
 }
 
-/// M-5. Clearing compares against the owner AT THE TIME OF THE WRITE. alice owns
-/// a lifecycle hook, carol (the grant's subject) has write, bob's delegated props
-/// write stamps it (a hook is elevated by being a hook). alice's own policy write that GIVES the verb to carol
-/// clears the stamp (she is the owner when she writes). A delegated write never
-/// clears (control, in `deleg_a_delegated_write_never_clears_the_stamp`).
+/// M-5, rewritten for ADR-0111 (ownership is fixed; ADR-0111 D8 item 2). alice
+/// owns a lifecycle hook, carol (the grant's subject) has write, bob's delegated
+/// props write stamps it (a hook is elevated by being a hook). The property it
+/// guards is unchanged: only the owner's own write clears the stamp, and giving
+/// the verb away must not be a way to shed it. Before ADR-0111 alice's policy
+/// write naming carol was accepted and cleared the stamp; now it is a `403`
+/// (D1), so the give-away is refused with the stamp left in place, and alice's
+/// UNCHANGED re-save (the path that still exists) clears it. A delegated write
+/// never clears (control, in `deleg_a_delegated_write_never_clears_the_stamp`).
 #[tokio::test(flavor = "multi_thread")]
 async fn deleg_the_owner_clears_even_when_the_write_gives_the_verb_away() {
     for b in bk() {
@@ -2134,20 +2138,88 @@ async fn deleg_the_owner_clears_even_when_the_write_gives_the_verb_away() {
             .req("GET", &format!("/v1/{route}/policy"), Some(&at), None)
             .await
             .json;
+        let unchanged = pol.clone();
         pol["owner"] = json!(carol);
         let r = w
             .req("PUT", &format!("/v1/{route}/policy"), Some(&at), Some(pol))
             .await;
+        assert_eq!(
+            r.status,
+            StatusCode::FORBIDDEN,
+            "[{n}] the give-away is refused (ADR-0111 D1): {}",
+            r.text
+        );
+        assert_eq!(
+            w.bound_via(&at, &route).await.as_deref(),
+            Some(bob.as_str()),
+            "[{n}] the refused give-away left the stamp in place"
+        );
+        // The unchanged re-save by the (still) owner is the path that clears it.
+        let r = w
+            .req(
+                "PUT",
+                &format!("/v1/{route}/policy"),
+                Some(&at),
+                Some(unchanged),
+            )
+            .await;
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         assert_eq!(
-            w.bound_via(&ct, &route).await,
+            w.bound_via(&at, &route).await,
             None,
-            "[{n}] the owner's write cleared it though it handed the verb away"
+            "[{n}] the owner's own unchanged re-save cleared it"
         );
     }
 }
 
-/// B1 (restact#254) - THE CORRECT END STATE, ignored until #254 is fixed. An
+/// ADR-0111 D8 item 5. An operator `admin-reown` of a stamped verb clears
+/// `elevatedUnderGrant`: the reown also turns `runs_as` off (and pauses a hook), so
+/// the stamp would bind authority the verb no longer lends, and `boundVia` would
+/// name the old owner's delegate on the new owner's verb. Kills: `reown` leaving
+/// `rec.delegation.stamp` in place.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleg_an_operator_reown_clears_the_stamp() {
+    for b in bk() {
+        let n = b.name;
+        if !have_runner() {
+            return;
+        }
+        let exec = WasmtimeExecutor::new(b.store.clone()).expect("executor");
+        let st =
+            crate::http_tests::mk_state(Arc::new(exec), Some(SECRET.to_vec()), Default::default());
+        let op = uniq("op");
+        let st = crate::http_tests::with_reown_policy(st, &[&format!("sub:{op}")]);
+        let w = W::from(finish(st, &b.store), b.store.clone(), None);
+        let (alice, at, bob, _bt) = pair();
+        let carol = uniq("carol");
+        let ow = uniq("rw");
+        let route = format!("{ow}:act");
+        let (_g, dt) = w.grant(&at, &bob, false).await;
+        w.must_deploy(&dt, &route, "kind=action&runs_as=owner&exec=public", WHO)
+            .await;
+        assert_eq!(
+            w.bound_via(&at, &route).await.as_deref(),
+            Some(bob.as_str()),
+            "[{n}] control: the delegated deploy stamped it"
+        );
+        let r = w
+            .req(
+                "POST",
+                "/admin/reown",
+                Some(&token(&op)),
+                Some(json!({"from": alice, "to": carol, "path": ow})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "[{n}] {}", r.text);
+        assert_eq!(
+            w.bound_via(&token(&carol), &route).await,
+            None,
+            "[{n}] the stamp does not survive the move to a new owner"
+        );
+    }
+}
+
+/// B1 (restact#254) - THE CORRECT END STATE (live since ADR-0111 fixed ownership). An
 /// owner swap must not launder the D6 c stamp, however the host closes the hole.
 /// The test asserts ONLY the end state: after the revoke, the agent-installed
 /// action does not run as alice. A refusal (403/409) at any of the transfer
@@ -2230,15 +2302,13 @@ async fn owner_swap_end_state(resave: bool) {
 /// B1, the five-request sequence: install, give to bob, bob re-saves, bob hands
 /// back, revoke.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "restact#254: owner transfer launders the D6 c stamp"]
 async fn deleg_an_owner_swap_does_not_launder_the_stamp() {
     owner_swap_end_state(true).await;
 }
 
-/// B1, the four-request variant: under the pre-write-owner rule (ADR-0109 honest
-/// limit 20) the hand-back alone clears the stamp, so the re-save is not needed.
+/// B1, the four-request variant, without bob's re-save. Ownership is fixed
+/// (ADR-0111), so the give-away at step 2 is already refused.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "restact#254: owner transfer launders the D6 c stamp"]
 async fn deleg_an_owner_swap_without_a_resave_does_not_launder_the_stamp() {
     owner_swap_end_state(false).await;
 }

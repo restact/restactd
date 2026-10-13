@@ -297,7 +297,7 @@ pub(crate) fn tools_for(
     if gates.allow_verb_admin {
         out.push(write_tool(
             SET_VERB_POLICY,
-            "Sets a verb's read/execute/write policy (PUT <object>:<verb>/policy). The merge is per action: an action you leave out keeps its current value, so {\"execute\": [\"owner\"]} changes only execute. There is no ownership transfer: an `owner` key is refused.",
+            "Sets a verb's read/execute/write policy (PUT <object>:<verb>/policy). The merge is per action: an action you leave out keeps its current value, so {\"execute\": [\"owner\"]} changes only execute. A verb's owner is fixed (ADR-0111, no ownership transfer), so an `owner` key is refused.",
             props(&[
                 ("object", string("The object part of the route.")),
                 ("verb", string("The verb name.")),

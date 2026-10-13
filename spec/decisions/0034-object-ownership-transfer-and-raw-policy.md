@@ -2,6 +2,10 @@
 
 - Status: accepted
 - Date: 2026-06-07
+- Amended: 2026-10-08 — **decision 1 is withdrawn** by [ADR-0111](0111-ownership-is-fixed-admin-reown.md):
+  ownership is fixed, so a `$owner` member may only restate the current owner (a no-op) and any
+  other value is `403`; only the operator's `POST /admin/reown` reassigns it. Decision 2 (the raw
+  `$policy` view) stands. The text below records the decision as it was taken.
 
 ## Context
 

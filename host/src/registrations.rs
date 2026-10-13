@@ -1040,6 +1040,7 @@ mod r3_i1_tests {
             description: None,
             runs_as_owner: false,
             invoker_grant: false,
+            paused: false,
             deployed_by: None,
             stamp: Default::default(),
         }

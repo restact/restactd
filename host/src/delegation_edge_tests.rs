@@ -51,6 +51,7 @@ struct Cfg {
     trusted: crate::auth::TrustedHeaders,
     mcp: bool,
     reset: bool,
+    reown: bool,
     checkpoint: Option<std::path::PathBuf>,
     secrets: Option<Arc<SecBackend>>,
 }
@@ -100,6 +101,9 @@ fn build(store: Arc<dyn Store>, cfg: Cfg) -> Arc<AppState> {
     st.mcp_enabled = cfg.mcp;
     if cfg.reset {
         st.reset_policy = Some(crate::policy::parse_subjects(&["public".to_string()]));
+    }
+    if cfg.reown {
+        st.reown_policy = Some(crate::policy::parse_subjects(&["public".to_string()]));
     }
     if let Some(dir) = cfg.checkpoint {
         st.checkpoint_policy = Some(crate::policy::parse_subjects(&["public".to_string()]));
@@ -954,6 +958,27 @@ async fn d7_admin_reset_is_refused() {
             assert!(stored(&b.store, &g).is_some(), "[{n}] {label}: nothing was wiped");
         }
 
+    }
+}
+
+/// `/admin/reown` (admin_reown.rs; ADR-0111 D8 item 6). Admitted-by-policy (`public`)
+/// for any caller, so only the delegation refusal stops a delegated token: `403`
+/// `delegation-bound`, before the body is even parsed (an empty body is also
+/// refused as `delegation-bound`, not `400`). Kills: the admin-reown guard.
+#[tokio::test(flavor = "multi_thread")]
+async fn d7_admin_reown_is_refused() {
+    for b in backends() {
+        let n = b.name;
+        let st = build(b.store.clone(), Cfg { reown: true, ..Cfg::default() });
+        let (alice, bob) = (uniq("alice"), uniq("bob"));
+        let body = json!({"from": alice, "to": bob, "path": uniq("rw"), "dryRun": true});
+        let c = call(&st, "POST", "/admin/reown", Some(&token(&alice)), Some(body.clone())).await;
+        assert_eq!(c.status, StatusCode::OK, "[{n}] control: the policy admits the bearer: {}", c.text);
+        for (label, extra) in [("RO", ro()), ("WR", wr())] {
+            let (_g, dt) = deleg(&st, &token(&alice), &bob, extra).await;
+            bound(&call(&st, "POST", "/admin/reown", Some(&dt), Some(body.clone())).await, &format!("[{n}] {label} reown"));
+            bound(&call(&st, "POST", "/admin/reown", Some(&dt), Some(json!({}))).await, &format!("[{n}] {label} reown, empty body"));
+        }
     }
 }
 
