@@ -17,14 +17,14 @@ DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
 COUNTER=site/examples/counter.js  # JavaScript counter fixture (source) for data-properties
-LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX.log")"
+LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX")"
 # The port the host under test binds (loopback). Default 8080 keeps CI unchanged; on a shared
 # box where 8080 belongs to something else, set RESTACT_CONFORMANCE_PORT to a free port.
 PORT="${RESTACT_CONFORMANCE_PORT:-8080}"
 HOST=
 SECRET="conf-secret-$$"
 
-cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -f "$LOG"; }
+cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; if [ "${RC:-0}" -eq 0 ]; then rm -f "$LOG"; fi; }
 trap cleanup EXIT
 
 # Mint HS256 test tokens (so the suite can exercise authorization). If openssl
@@ -137,5 +137,5 @@ run_against "process-isolation worker (ADR-0019)" \
   RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
 rm -rf "$DATA"
 
-[ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend"
+[ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend (host log kept: $LOG)"
 exit "$RC"

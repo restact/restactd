@@ -3127,7 +3127,9 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 }
                 // After the grant ends, the action stays paused until the user's own re-save.
                 grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
+                let deleted = now_unix();
                 wait();
+                wait_claim_after(c, ah, "dgrgs:tick", deleted, 60)?;
                 is_delegation_bound(&hit(c, bh, "dgdoor:act")?)?;
                 resave_policy(c, ah, "dgdoor:act")?;
                 status(&hit(c, bh, "dgdoor:act")?, 200)?;
@@ -3376,6 +3378,8 @@ fn now_unix() -> u64 {
 /// second strictly after `since` (their `lastFiredAt`; the host stamps it at CLAIM time, also for
 /// a claim it then refuses). The sweep is serial and awaits each firing, so a claim after the
 /// PATCH proves every earlier firing has returned: a counter read after this is a true baseline.
+/// Clock reliance: `since` comes from the runner's clock (`now_unix`) and `lastFiredAt` is a
+/// server-defined stamp from the host's clock, so this assumes both share one clock (same box).
 fn wait_claim_after(c: &Client, owner_auth: &str, target: &str, since: u64, secs: u64) -> Result<(), String> {
     let mut seen = 0;
     let mut last_body = String::new();
@@ -3711,12 +3715,13 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 let sub = any(c).send("POST", "/v1/subscriptions", &hj, Some(br#"{"topic":"dgrg/topic","target":"dgrgb:onev"}"#))?;
                 status(&sub, 201)?;
                 let bump = |c: &Client, v: &str| put_obj_as(c, ah, "dgrg/topic", &format!(r#"{{"x":"{v}"}}"#));
-                // Live: both fire.
+                // Live: both fire. These windows are upper bounds that break early; process-isolation
+                // firing latency was measured at 11-27 s under load.
                 bump(c, "1")?;
-                if !wait_n(c, ah, "dgrgb", 1, 10)? {
+                if !wait_n(c, ah, "dgrgb", 1, 30)? {
                     return Err("the subscription did not fire while the grant was live".into());
                 }
-                if !wait_n(c, ah, "dgrgs", 1, 25)? {
+                if !wait_n(c, ah, "dgrgs", 1, 45)? {
                     return Err("the schedule did not fire while the grant was live".into());
                 }
                 // Read-only: both are skipped.
@@ -3739,7 +3744,9 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 // Deleted: both are skipped for good.
                 grants_status(&grants_req(c, "PATCH", &format!("{GRANTS}/{g}"), Some(ah), Some(r#"{"read_only":false}"#))?, 200)?;
                 grants_status(&grants_req(c, "DELETE", &format!("{GRANTS}/{g}"), Some(ah), None)?, 204)?;
+                let deleted = now_unix();
                 wait();
+                wait_claim_after(c, ah, "dgrgs:tick", deleted, 60)?;
                 let (sn, bn) = match settled_counts(c, ah, &["dgrgs", "dgrgb"])?[..] {
                     [s, b] => (s, b),
                     _ => unreachable!(),
@@ -3770,7 +3777,8 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 status(&deploy_kind(c, &dt, "dgds:act", "action", "&runs_as=owner&exec=public", COUNT_SRC)?, 201)?;
                 let hb = [("authorization", bh), ("content-type", "application/json")];
                 status(&any(c).send("POST", "/v1/schedules", &hb, Some(br#"{"target":"dgds:act","intervalSeconds":10}"#))?, 201)?;
-                if !wait_n(c, ah, "dgds", 1, 25)? {
+                // Upper bound that breaks early; process-isolation firing latency was measured at 11-27 s under load.
+                if !wait_n(c, ah, "dgds", 1, 45)? {
                     return Err("bob's schedule did not fire while the grant was live".into());
                 }
                 // Read-only: skipped.

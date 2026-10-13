@@ -1521,7 +1521,8 @@ be trusted to name a client, and that holds: the actor slot cannot be spoofed by
   one prefix at those write sites. Data written before #254 keeps its subjects.
 - **Consumers MUST identify a client only by the `actor` value, never by a subject's prefix.** The
   provenance `actor` member, event-payload `actor` and `actor()` are bare id strings (no `kind`): a
-  value there names a client exactly when it begins with the bytes `client:`. That is safe because
+  value there names a client exactly when it begins with the bytes `client:`, on a server that
+  advertises `delegated-client-actors`; elsewhere no actor is a client. That is safe because
   D8 refuses every credential carrying that prefix at exchange, so a principal actor can never take
   such an id. In the grants API (not provenance) use the grant's `actor.kind == "client"`. Never
   read a `subject` member's prefix.
