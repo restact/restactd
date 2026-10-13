@@ -394,6 +394,15 @@ pub trait Executor: Send + Sync {
         raw: bool,
     ) -> Option<(String, ObjectPolicyRecord, Option<String>)>;
 
+    /// ADR-0109 D10: the provenance record of `object_path` for
+    /// `GET /v1/<obj>?meta=provenance` (`object-provenance`), or `None` when the
+    /// object is absent or `principal` fails the object-level read gate -- the object's
+    /// own `$policy.read`, or its governing anchor's (ADR-0062), exactly the first test a
+    /// `GET` of it applies -- so a denial and an absent object are indistinguishable
+    /// (`404`). A legacy object (written before the feature) answers `Some({})`.
+    fn object_provenance(&self, object_path: &str, principal: &Principal)
+        -> Option<serde_json::Value>;
+
     /// ADR-0094 D1 rule 1 / A3: the object's OWN stored `$policy`, verbatim, or
     /// `None` when it has none of its own. **Never** an inherited or default
     /// policy — the ancestor walk of ADR-0062 is deliberately not run, because

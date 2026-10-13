@@ -2313,13 +2313,14 @@ async fn deleg_an_owner_swap_without_a_resave_does_not_launder_the_stamp() {
     owner_swap_end_state(false).await;
 }
 
-/// D9: only the delegated request's OWN write publishes `actor`. A lifecycle hook
-/// it triggers runs under the registrant's authority, and the writes that hook
-/// makes publish events with `subject` = the registrant and NO `actor`. Kills:
-/// leaking the request's actor into the hook's frame (the request-actor scope not
-/// cleared around `fire_hook`).
+/// D6 a / D9 (U3 Task 7 REWRITE of U2's interim pin, which asserted the opposite):
+/// a lifecycle hook a delegated write triggers runs under the registrant's authority
+/// AND carries the actor, so the writes that hook makes publish events with `subject` =
+/// the registrant and `actor` = the delegated request's actor. Kills: the actor cleared
+/// around `fire_hook` (the thread-local scope U2 used; the frame-carried record replaces
+/// it). The depth-two chain and the provenance side are in `prov_hooks_and_hook_chains_*`.
 #[tokio::test(flavor = "multi_thread")]
-async fn deleg_a_hooks_own_writes_publish_no_actor() {
+async fn deleg_a_hooks_own_writes_carry_the_actor() {
     for b in bk() {
         let n = b.name;
         let Some(w) = W::new(b.store.clone()) else {
@@ -2374,8 +2375,8 @@ async fn deleg_a_hooks_own_writes_publish_no_actor() {
         assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] {}", r.text);
         let ev2 = w.text(&at, &rec2, "ev").await;
         assert!(
-            ev2.contains(&alice) && !ev2.contains("actor") && !ev2.contains(&bob),
-            "[{n}] an onDelete hook's own write publishes no actor: {ev2:?}"
+            ev2.contains(&alice) && ev2.contains("actor") && ev2.contains(&bob),
+            "[{n}] an onDelete hook's own write carries the actor (D6 a): {ev2:?}"
         );
         let ev = w.text(&at, &rec, "ev").await;
         assert!(
@@ -2383,8 +2384,8 @@ async fn deleg_a_hooks_own_writes_publish_no_actor() {
             "[{n}] the hook's write was published and recorded: {ev:?}"
         );
         assert!(
-            !ev.contains("actor") && !ev.contains(&bob),
-            "[{n}] a hook's own write publishes no actor: {ev}"
+            ev.contains("actor") && ev.contains(&bob),
+            "[{n}] a hook's own write carries the actor (D6 a): {ev}"
         );
     }
 }
@@ -3564,3 +3565,11 @@ async fn m4_a_delegated_deploy_records_the_lifecycle_metric_as_delegated() {
     assert!(r.status.is_success(), "{} {}", r.status, r.text);
     assert_eq!(kinds(&format!("{o}:b")), vec!["delegated", "delegated"], "property-op lifecycle site");
 }
+
+// ADR-0109 U3 Task 7: D6 a / D9 frames / D10 provenance tests (child module).
+#[path = "delegation_provenance_tests.rs"]
+mod prov;
+
+// ADR-0109 U3 Task 8: D11 `identity.actor()` tests (child module).
+#[path = "delegation_actor_tests.rs"]
+mod act;

@@ -51,6 +51,7 @@ mod checkpoint;
 mod coordinator;
 mod data_plane;
 mod delegation;
+mod provenance;
 mod discovery;
 // ADR-0094: the mediated outbound call — the `RouteContext::mediated_call`
 // surface, connector-record validation, and the D8 boot interlock/config.
@@ -2549,13 +2550,18 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
             // worker — so a request that got this far was already scope-checked
             // (or was never sub-scoped). The worker wire format carries no
             // `sub_scope` field, so it is always reconstructed as `None` here.
+            // It DOES carry the delegation actor (`req.actor`, ADR-0109 D6 a), which
+            // is not a field of `Principal` and rides the root frame instead.
             sub_scope: None,
         };
         let required = req.required.as_deref().map(VerbKind::from_str);
         let input = process_exec::unb64(&req.input_b64);
         // Meter without debiting: the worker's quota state is ephemeral, so it
         // reports consumed fuel and the parent debits the tenant (ADR-0019).
-        let (result, consumed_fuel) = exec.invoke_metered(&req.root, required, &principal, input);
+        // ADR-0109 D6 a: the root frame carries the actor the parent sent.
+        let (result, consumed_fuel) = delegation::with_invoke_actor(req.actor, || {
+            exec.invoke_metered(&req.root, required, &principal, input)
+        });
         let events = bus.drain_captured();
         // Classify NATIVELY, in-process, on the
         // fully-typed `result` — BEFORE it is flattened to a `code` string a
@@ -3602,7 +3608,7 @@ async fn handle_v1_inner(
                                     body
                                 };
                                 let inm = header_str(&headers, IF_NONE_MATCH).map(String::from);
-                                invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg), deleg.is_some())
+                                invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone()))
                                     .await
                             }
                             VerbKind::Action => {
@@ -3610,7 +3616,7 @@ async fn handle_v1_inner(
                                     .get("idempotency-key")
                                     .and_then(|v| v.to_str().ok())
                                     .map(String::from);
-                                invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.is_some()).await
+                                invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await
                             }
                         };
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
@@ -3768,7 +3774,7 @@ async fn handle_v1_inner(
                 // into `invoke_op` below, so a `RESTACT_ACCESS_LOG_INVOCATIONS`
                 // access line can still name who made the call.
                 let who = principal.label().to_string();
-                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg), deleg.is_some()).await;
+                let resp = invoke_op(&state, &route, VerbKind::Function, principal, input, inm, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
                 log_invocation_access("GET", &route, &who, resp.status());
                 resp
             }
@@ -3786,7 +3792,7 @@ async fn handle_v1_inner(
                     // carrying the RESPONSE the caller received (202, or a
                     // quota/saturation refusal), same as a synchronous call.
                     let who = principal.label().to_string();
-                    let resp = start_async(&state, &route, principal, body, deleg.is_some());
+                    let resp = start_async(&state, &route, principal, body, deleg.as_ref().map(|d| d.actor.clone()));
                     log_invocation_access("POST", &route, &who, resp.status());
                     return resp;
                 }
@@ -3796,7 +3802,7 @@ async fn handle_v1_inner(
                     .and_then(|v| v.to_str().ok())
                     .map(String::from);
                 let who = principal.label().to_string();
-                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.is_some()).await;
+                let resp = invoke_action(&state, &route, principal, idem, body, collect_request_headers(&headers, &deleg), deleg.as_ref().map(|d| d.actor.clone())).await;
                 log_invocation_access("POST", &route, &who, resp.status());
                 resp
             }

@@ -536,6 +536,9 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
     // with the `?invoker=1` grant. No JS-side gating needed: the host enforces
     // deny-by-default, so the binding is a plain passthrough like `subject()`.
     caller.set("invoker", Function::new(ctx.clone(), || identity::invoker())?)?;
+    // actor() (ADR-0109 D11): AMBIENT, a plain passthrough of the host's frame
+    // record; a string, or null when no delegation bounds the frame.
+    caller.set("actor", Function::new(ctx.clone(), || identity::actor())?)?;
     g.set("caller", caller)?;
     Ok(())
 }

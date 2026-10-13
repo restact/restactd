@@ -2260,6 +2260,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     deleg_grant_checks(r, &ah, &bh, latency_secs);
     deleg_edge_checks(r, &ah, &bh, latency_secs, has_js);
     deleg_more_checks(r, &ah, &bh, latency_secs, has_js);
+    deleg_provenance_checks(r, &ah, &bh, has_js);
+    deleg_actor_checks(r, &ah, &bh, has_js);
 }
 
 // ---- ADR-0110: verb subscriptions are read-gated ---------------------------
@@ -3438,7 +3440,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 //
 // REVOKE, EXPIRE, CEILING, READONLY, REFUSED-SURFACES, REGISTRATION, TRACES, SECRET-VALUE
 // and the schedule leg of the elevated door. Deferred to later PRs (they need `identity-actor`
-// or `object-provenance`, which U2 does not advertise): AUTHZ/DELEG-ACTOR and
+// or `object-provenance`, which U2 does not advertise): AUTHZ/DELEG-ACTOR (now in `deleg_actor_checks`) and
 // AUTHZ/DELEG-EVENT-ACTOR-FRAMES (U3, identity.actor()), AUTHZ/DELEG-PROVENANCE (U3,
 // ?meta=provenance).
 
@@ -3834,6 +3836,299 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
 
 const PLAIN_SRC_RO: &[u8] = br#"function invoke(i){ return "plain"; }"#;
 const PLAIN_SRC_RO2: &[u8] = br#"function invoke(i){ return "plain2"; }"#;
+
+// ---- ADR-0109 D9/D10 (U3 Task 7): the provenance facet and the event actor in frames ---------
+//
+// AUTHZ/DELEG-PROVENANCE is gated on `object-provenance` (the facet's own token, D10 "Why a
+// separate token"). AUTHZ/DELEG-EVENT-ACTOR-FRAMES is gated on `identity-actor` (D9: writes in
+// every frame D6 binds carry the actor on a server advertising it), plus `targeted-invalidation`,
+// `lifecycle-hooks` and a JS tier to observe the payload. Both also need `delegated-tokens`.
+
+/// A path component unique to this run, so a persistent server's earlier objects cannot make
+/// "fresh object" assertions lie.
+fn run_uid() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{t:x}")
+}
+
+/// One `created`/`updated` member of a provenance body: only `subject`, `actor`, `at`; the given
+/// subject; the given actor (`None` = absent).
+fn check_prov_member(body: &serde_json::Value, member: &str, subject: &str, actor: Option<&str>) -> Result<(), String> {
+    let m = body[member].as_object().ok_or_else(|| format!("no `{member}` object in {body}"))?;
+    for k in m.keys() {
+        if !matches!(k.as_str(), "subject" | "actor" | "at") {
+            return Err(format!("`{member}` carries `{k}` (only subject, actor, at): {body}"));
+        }
+    }
+    if m.get("subject").and_then(|v| v.as_str()) != Some(subject) {
+        return Err(format!("`{member}.subject` must be {subject}: {body}"));
+    }
+    if m.get("actor").and_then(|v| v.as_str()) != actor {
+        return Err(format!("`{member}.actor` must be {actor:?} (None = absent): {body}"));
+    }
+    let at = m.get("at").and_then(|v| v.as_str()).unwrap_or("");
+    if at.len() != 20 || !at.ends_with('Z') || at.as_bytes()[10] != b'T' {
+        return Err(format!("`{member}.at` must be an RFC 3339 UTC instant: {body}"));
+    }
+    Ok(())
+}
+
+fn deleg_provenance_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
+    const D: &str = "§Delegated tokens";
+    let groups = std::env::var("RESTACT_TOKEN_GROUPS").ok().filter(|s| !s.is_empty()).map(|g| format!("Bearer {g}"));
+    let feat = |t: &str| r.features.contains(t);
+    let (has_deleg, has_ti, has_hooks) = (feat("delegated-tokens"), feat("targeted-invalidation"), feat("lifecycle-hooks"));
+    let any = |c: &Client| c.anonymous();
+
+    if has_deleg {
+        r.run("AUTHZ/DELEG-PROVENANCE", D, Level::Optional("object-provenance"), |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                let u = run_uid();
+                let (own, dlg, private) = (format!("dgpv{u}/own"), format!("dgpv{u}/deleg"), format!("dgpv{u}/priv"));
+                let facet = |auth: &str, path: &str| any(c).send("GET", &format!("/v1/{path}?meta=provenance"), &[("authorization", auth)], None);
+                // alice's own write: subject only.
+                put_obj_as(c, ah, &own, r#"{"v":"1"}"#)?;
+                let f = facet(ah, &own)?;
+                status(&f, 200)?;
+                let b = json_of(&f);
+                check_prov_member(&b, "created", "alice", None)?;
+                check_prov_member(&b, "updated", "alice", None)?;
+                // A delegated create and update carry the actor beside the subject.
+                let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
+                status(&any(c).send("PUT", &format!("/v1/{dlg}"), &hj, Some(br#"{"v":"1"}"#))?, 204)?;
+                let f = facet(ah, &dlg)?;
+                status(&f, 200)?;
+                let b = json_of(&f);
+                check_prov_member(&b, "created", "alice", Some("bob"))?;
+                check_prov_member(&b, "updated", "alice", Some("bob"))?;
+                if f.body.contains(&g) {
+                    return Err(format!("a grant id appeared in the facet: {}", truncate(&f.body)));
+                }
+                // A delegated UPDATE of alice's own object: `updated` gains the actor, `created` keeps none.
+                status(&any(c).send("PUT", &format!("/v1/{own}"), &hj, Some(br#"{"v":"2"}"#))?, 204)?;
+                let f = facet(ah, &own)?;
+                status(&f, 200)?;
+                let b = json_of(&f);
+                check_prov_member(&b, "created", "alice", None)?;
+                check_prov_member(&b, "updated", "alice", Some("bob"))?;
+                if f.body.contains(&g) {
+                    return Err(format!("a grant id appeared in the facet: {}", truncate(&f.body)));
+                }
+                // A later ordinary write by alice: the actor does not stick.
+                put_obj_as(c, ah, &own, r#"{"v":"3"}"#)?;
+                let f = facet(ah, &own)?;
+                status(&f, 200)?;
+                check_prov_member(&json_of(&f), "updated", "alice", None)?;
+                // Read-gated exactly like a GET: a stranger gets the object's own refusal.
+                if let Some(stranger) = &groups {
+                    put_obj_as(c, ah, &private, r#"{"v":"1","$policy":{"read":["owner"]}}"#)?;
+                    let get = any(c).send("GET", &format!("/v1/{private}"), &[("authorization", stranger)], None)?;
+                    if get.status == 200 {
+                        return Err("control: the stranger must not read the private object".into());
+                    }
+                    let fct = facet(stranger, &private)?;
+                    if fct.status != get.status || problem_code(&fct) != problem_code(&get) {
+                        return Err(format!("the stranger's facet must answer as GET does ({} {}): {} {}", get.status, problem_code(&get), fct.status, truncate(&fct.body)));
+                    }
+                }
+                Ok(())
+            })();
+            reap.reap(c);
+            res
+        });
+    } else {
+        r.skip("AUTHZ/DELEG-PROVENANCE", D, "needs delegated-tokens");
+    }
+
+    if has_deleg && has_js && has_ti && has_hooks {
+        r.run("AUTHZ/DELEG-EVENT-ACTOR-FRAMES", D, Level::Optional("identity-actor"), |c| {
+            let reap = Reap::new();
+            let res = (|| {
+                let u = run_uid();
+                let (mark, tgt, act) = (format!("dgef{u}/mark"), format!("dgef{u}/tgt"), format!("dgef{u}/act"));
+                put_obj_as(c, ah, &mark, r#"{"s":"v"}"#)?;
+                put_obj_as(c, ah, &tgt, r#"{"v":"1"}"#)?;
+                put_obj_as(c, ah, &act, r#"{"v":"1"}"#)?;
+                // The action writes `tgt` from inside its frame, a different value each call.
+                let writer = format!(
+                    r#"function invoke(i){{ var n=Number(obj.get("n")||"0")+1; obj.set("n",String(n)); obj.setAt("{tgt}","k",String(n)); return String(n); }}"#
+                );
+                status(&deploy_kind(c, ah, &format!("{act}:run"), "action", "", writer.as_bytes())?, 201)?;
+                // The hook on `tgt` records the event payload it receives.
+                let hook = format!(r#"function invoke(i){{ obj.setAt("{mark}","ev",i); return "ok"; }}"#);
+                status(&deploy_kind(c, ah, &format!("{tgt}:onChange"), "action", "", hook.as_bytes())?, 201)?;
+                let ev = |c: &Client| -> serde_json::Value {
+                    let m = any(c).send("GET", &format!("/v1/{mark}"), &[("authorization", ah)], None).ok();
+                    m.and_then(|m| serde_json::from_str::<serde_json::Value>(&m.body).ok())
+                        .and_then(|v| v["ev"].as_str().and_then(|e| serde_json::from_str(e).ok()))
+                        .unwrap_or(serde_json::Value::Null)
+                };
+                // Control: alice's own call publishes no actor.
+                let own = any(c).send("POST", &format!("/v1/{act}:run"), &[("authorization", ah)], Some(b"x"))?;
+                status(&own, 200)?;
+                if !poll_body(c, ah, &mark, "onChange", 15)? {
+                    return Err("control: the hook did not fire for alice's own frame write".into());
+                }
+                let e = ev(c);
+                if e.get("actor").is_some() || e["subject"] != "alice" {
+                    return Err(format!("an ordinary frame write has subject alice and no actor: {e}"));
+                }
+                // Delegated: the same write, inside the verb's frame, carries actor = bob.
+                let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+                let called = any(c).send("POST", &format!("/v1/{act}:run"), &[("authorization", dt.as_str())], Some(b"x"))?;
+                status(&called, 200)?;
+                if !poll_body(c, ah, &mark, "bob", 15)? {
+                    return Err(format!("the frame write's event never carried actor=bob; last payload: {}", ev(c)));
+                }
+                let e = ev(c);
+                if e["actor"] != "bob" || e["subject"] != "alice" || e.to_string().contains(&g) {
+                    return Err(format!("the frame write must publish actor=bob beside subject=alice and no grant id: {e}"));
+                }
+                Ok(())
+            })();
+            reap.reap(c);
+            res
+        });
+    } else {
+        r.skip("AUTHZ/DELEG-EVENT-ACTOR-FRAMES", D, "needs delegated-tokens, a JS tier, targeted-invalidation and lifecycle-hooks");
+    }
+}
+
+// ---- ADR-0109 D11 (U3 Task 8): identity.actor() ------------------------------------------------
+//
+// AUTHZ/DELEG-ACTOR is gated on `identity-actor` (a server advertises it only alongside
+// `delegated-tokens`, D12). A JS verb reads `caller.actor()` and reports `{s, a}`:
+// `actor()` returns bob in a direct call, a composition hop, a switched frame, a hook fired by
+// a delegated write, a firing of a registration made under delegation, and a stamped verb
+// invoked by bob's OWN bearer; it returns none under bob's own bearer elsewhere, under alice's
+// own, and anonymous. (The asynchronous-operation leg is covered by the host's own tests: the
+// draft makes it "where supported" and the suite has no portable way to detect support.)
+// Run with `RESTACT_CONFORMANCE_REQUIRE_FEATURES=identity-actor` to make "not advertised" a
+// FAIL, so a case written ahead of its implementation cannot pass by skipping.
+
+const ACTOR_PROBE_SRC: &[u8] = br#"function invoke(i){ var r = JSON.stringify({s: caller.subject() || null, a: caller.actor() || null}); return r; }"#;
+
+fn deleg_actor_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
+    const D: &str = "§Delegated tokens";
+    let feat = |t: &str| r.features.contains(t);
+    let (has_deleg, has_hooks, has_sched, has_ro) = (
+        feat("delegated-tokens"),
+        feat("lifecycle-hooks"),
+        feat("schedules"),
+        feat("runs-as-owner"),
+    );
+    let any = |c: &Client| c.anonymous();
+    if !(has_deleg && has_js) {
+        r.skip("AUTHZ/DELEG-ACTOR", D, "needs delegated-tokens and a JS tier");
+        return;
+    }
+    r.run("AUTHZ/DELEG-ACTOR", D, Level::Optional("identity-actor"), |c| {
+        let reap = Reap::new();
+        let res = (|| {
+            let u = run_uid();
+            let (d, hop) = (format!("dgac{u}d"), format!("dgac{u}h"));
+            for o in [&d, &hop] {
+                put_obj_as(c, ah, o, r#"{"v":"1"}"#)?;
+            }
+            status(&deploy_kind(c, ah, &format!("{d}:run"), "action", "&exec=public", ACTOR_PROBE_SRC)?, 201)?;
+            let hop_src = format!(
+                r#"function invoke(i){{ return JSON.stringify({{o: {{s: caller.subject() || null, a: caller.actor() || null}}, i: compose("{d}:run","")}}); }}"#
+            );
+            status(&deploy_kind(c, ah, &format!("{hop}:run"), "action", &format!("&exec=public&calls={d}:run"), hop_src.as_bytes())?, 201)?;
+            let (_g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
+            let call = |auth: Option<&str>, route: &str| -> Result<serde_json::Value, String> {
+                let h: Vec<(&str, &str)> = auth.map(|a| vec![("authorization", a)]).unwrap_or_default();
+                let resp = any(c).send("POST", &format!("/v1/{route}"), &h, Some(b"{}"))?;
+                status(&resp, 200)?;
+                serde_json::from_str(&resp.body).map_err(|e| format!("{route}: body is not the probe JSON ({e}): {}", truncate(&resp.body)))
+            };
+            let want = |v: &serde_json::Value, s: Option<&str>, a: Option<&str>, what: &str| -> Result<(), String> {
+                if v["s"].as_str() != s || v["a"].as_str() != a {
+                    return Err(format!("{what}: want subject {s:?} actor {a:?}, got {v}"));
+                }
+                Ok(())
+            };
+            let dr = format!("{d}:run");
+            // none: alice's own, bob's own bearer, anonymous.
+            want(&call(Some(ah), &dr)?, Some("alice"), None, "alice's own call")?;
+            want(&call(Some(bh), &dr)?, Some("bob"), None, "bob's own bearer")?;
+            want(&call(None, &dr)?, None, None, "an anonymous caller")?;
+            // Direct, delegated.
+            want(&call(Some(&dt), &dr)?, Some("alice"), Some("bob"), "delegated direct call")?;
+            // Composition hop: both frames.
+            let v = call(Some(&dt), &format!("{hop}:run"))?;
+            want(&v["o"], Some("alice"), Some("bob"), "hop, outer frame")?;
+            let inner: serde_json::Value = serde_json::from_str(v["i"].as_str().unwrap_or("")).map_err(|_| format!("hop inner: {v}"))?;
+            want(&inner, Some("alice"), Some("bob"), "hop, inner frame")?;
+            // A switched frame and a stamped verb.
+            if has_ro {
+                let (sw, st) = (format!("dgac{u}s"), format!("dgac{u}k"));
+                for o in [&sw, &st] {
+                    put_obj_as(c, ah, o, r#"{"v":"1"}"#)?;
+                }
+                status(&deploy_kind(c, ah, &format!("{sw}:run"), "action", "&exec=public&runs_as=owner", ACTOR_PROBE_SRC)?, 201)?;
+                want(&call(Some(&dt), &format!("{sw}:run"))?, Some("alice"), Some("bob"), "switched frame")?;
+                want(&call(Some(ah), &format!("{sw}:run"))?, Some("alice"), None, "switched frame, alice's own call")?;
+                // bob deploys an elevated verb under delegation (stamped); whoever calls it.
+                status(&deploy_kind(c, &dt, &format!("{st}:run"), "action", "&exec=public&runs_as=owner", ACTOR_PROBE_SRC)?, 201)?;
+                want(&call(Some(bh), &format!("{st}:run"))?, Some("alice"), Some("bob"), "stamped verb, bob's own bearer")?;
+            }
+            // A hook fired by a delegated write.
+            if has_hooks {
+                let (coll, mark) = (format!("dgac{u}c"), format!("dgac{u}m"));
+                put_obj_as(c, ah, &mark, r#"{"v":"1"}"#)?;
+                let hook = format!(
+                    r#"function invoke(i){{ obj.setAt("{mark}","seen",JSON.stringify({{s: caller.subject() || null, a: caller.actor() || null}})); return "ok"; }}"#
+                );
+                status(&deploy_kind(c, ah, &format!("{coll}/{{id}}:onCreate"), "action", "", hook.as_bytes())?, 201)?;
+                put_obj_as(c, ah, &format!("{coll}/own"), r#"{"v":"1"}"#)?;
+                if !poll_body(c, ah, &mark, "seen", 15)? {
+                    return Err("control: the hook did not fire for alice's own write".into());
+                }
+                let seen_of = |c: &Client| -> serde_json::Value {
+                    let m = any(c).send("GET", &format!("/v1/{mark}"), &[("authorization", ah)], None).ok();
+                    m.and_then(|m| serde_json::from_str::<serde_json::Value>(&m.body).ok())
+                        .and_then(|v| v["seen"].as_str().and_then(|e| serde_json::from_str(e).ok()))
+                        .unwrap_or(serde_json::Value::Null)
+                };
+                want(&seen_of(c), Some("alice"), None, "a hook fired by a non-delegated write")?;
+                let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
+                status(&any(c).send("PUT", &format!("/v1/{coll}/dg"), &hj, Some(br#"{"v":"1"}"#))?, 204)?;
+                if !poll_body(c, ah, &mark, "bob", 15)? {
+                    return Err(format!("the hook fired by a delegated write never reported actor=bob; last: {}", seen_of(c)));
+                }
+                want(&seen_of(c), Some("alice"), Some("bob"), "a hook fired by a delegated write")?;
+            }
+            // A firing of a schedule registered under delegation (the schedule floor is 10 s).
+            if has_sched {
+                let tick = format!("dgac{u}t");
+                put_obj_as(c, ah, &tick, r#"{"v":"1"}"#)?;
+                let src = r#"function invoke(i){ obj.set("seen", JSON.stringify({s: caller.subject() || null, a: caller.actor() || null})); return "ok"; }"#;
+                status(&deploy_kind(c, ah, &format!("{tick}:tick"), "action", "&exec=public", src.as_bytes())?, 201)?;
+                let hj = [("authorization", dt.as_str()), ("content-type", "application/json")];
+                let sched = any(c).send("POST", "/v1/schedules", &hj, Some(format!(r#"{{"target":"{tick}:tick","intervalSeconds":10}}"#).as_bytes()))?;
+                status(&sched, 201)?;
+                if !poll_body(c, ah, &tick, "seen", 30)? {
+                    return Err("the schedule made under delegation never fired".into());
+                }
+                let m = any(c).send("GET", &format!("/v1/{tick}"), &[("authorization", ah)], None)?;
+                let seen: serde_json::Value = json_of(&m)["seen"].as_str().and_then(|e| serde_json::from_str(e).ok()).unwrap_or(serde_json::Value::Null);
+                want(&seen, Some("alice"), Some("bob"), "a firing of a registration made under delegation")?;
+                if let Some(id) = json_of(&sched)["id"].as_str() {
+                    let _ = any(c).send("DELETE", &format!("/v1/schedules/{id}"), &hj, None);
+                }
+            }
+            Ok(())
+        })();
+        reap.reap(c);
+        res
+    });
+}
 
 // ---- reporting ------------------------------------------------------------
 

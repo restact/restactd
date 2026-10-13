@@ -219,14 +219,19 @@ async fn d12_signing_and_switch_on_advertises_both_tokens_and_the_delegation_con
             json!(0),
             "[{n}] D12 revocationLatencySeconds: {doc}"
         );
-        // The tokens a client might wrongly infer are NOT advertised by this PR:
-        // identity-actor is PR 3's, object-provenance PR 3's.
-        for later in ["identity-actor", "object-provenance"] {
-            assert!(
-                !f.contains(&later.to_string()),
-                "[{n}] `{later}` belongs to a later PR: {f:?}"
-            );
-        }
+        // `identity-actor` (D11/D12) is advertised alongside `delegated-tokens`,
+        // from the same liveness value (U3 Task 8; U2's "not advertised yet" pin is
+        // flipped by this commit).
+        assert!(
+            f.contains(&"identity-actor".to_string()),
+            "[{n}] `identity-actor` is advertised with `delegated-tokens`: {f:?}"
+        );
+        // `object-provenance` is advertised once the facet exists (ADR-0109 D12:
+        // usable without delegation).
+        assert!(
+            f.contains(&"object-provenance".to_string()),
+            "[{n}] `object-provenance`: {f:?}"
+        );
     }
 }
 
@@ -252,6 +257,13 @@ async fn d12_without_signing_nothing_is_advertised() {
         assert!(
             !f.contains(&"path-scoped-tokens".to_string()),
             "[{n}] control: {f:?}"
+        );
+        // D12: `object-provenance` is usable without delegation, so its
+        // advertisement does NOT depend on signing (ruling 48 Q2). Kills: an
+        // advertisement keyed on `delegation_live`.
+        assert!(
+            f.contains(&"object-provenance".to_string()),
+            "[{n}] `object-provenance` is independent of delegation: {f:?}"
         );
     }
 }
@@ -313,6 +325,57 @@ async fn d12_delegated_prefixes_is_never_advertised_and_client_actors_need_the_b
             f.contains(&"delegated-client-actors".to_string()),
             "[{n}] the on-state carries the pair: {f:?}"
         );
+    }
+}
+
+/// D12: "`identity-actor` ... A server advertises it only alongside `delegated-tokens`",
+/// and from the SAME computed liveness value (switch not off AND can sign). Over all four
+/// (signing, switch) combinations the two tokens appear together or not at all; the
+/// no-secret and off nodes advertise neither. Also pins that `object-provenance` stays
+/// independent of that value (ruling 48 Q2), so the pairing is not "everything or nothing".
+/// Red today: the on-state does not advertise `identity-actor`.
+/// Kills: an advertisement keyed on its own condition (e.g. always on, or keyed on the
+/// runner / WIT presence), or on signing alone, or on the switch alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn d12_identity_actor_is_advertised_only_alongside_delegated_tokens() {
+    for b in backends() {
+        let n = b.name;
+        for (signing, enabled) in [(true, true), (true, false), (false, true), (false, false)] {
+            let f = features(&crate::discovery::service_config_json(&state(b.store.clone(), signing, enabled)));
+            let (tokens, actor) = (
+                f.contains(&"delegated-tokens".to_string()),
+                f.contains(&"identity-actor".to_string()),
+            );
+            assert_eq!(
+                tokens,
+                signing && enabled,
+                "[{n}/signing={signing}/enabled={enabled}] control: delegated-tokens liveness: {f:?}"
+            );
+            assert_eq!(
+                actor, tokens,
+                "[{n}/signing={signing}/enabled={enabled}] `identity-actor` must appear exactly when `delegated-tokens` does (D12): {f:?}"
+            );
+            assert!(
+                f.contains(&"object-provenance".to_string()),
+                "[{n}/signing={signing}/enabled={enabled}] control: object-provenance is independent of delegation: {f:?}"
+            );
+        }
+    }
+}
+
+/// The advertisement reaches clients through the real discovery document: the on node
+/// lists `identity-actor`, the off and no-secret nodes do not. Red today (on node).
+#[tokio::test(flavor = "multi_thread")]
+async fn d12_identity_actor_reaches_the_discovery_documents() {
+    for b in backends() {
+        let n = b.name;
+        for (label, st, want) in [("on", on(&b.store), true), ("off", off(&b.store), false), ("no secret", state(b.store.clone(), false, true), false)] {
+            let r = send(stock(&st), "GET", "/.well-known/restact", None, None).await;
+            assert_eq!(r.status, StatusCode::OK, "[{n}/{label}] {}", r.text);
+            let f = features(&r.json["service"]);
+            assert_eq!(f.contains(&"identity-actor".to_string()), want, "[{n}/{label}] /.well-known/restact: {f:?}");
+            assert_eq!(f.contains(&"delegated-tokens".to_string()), want, "[{n}/{label}] control: {f:?}");
+        }
     }
 }
 

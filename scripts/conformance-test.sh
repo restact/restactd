@@ -111,6 +111,7 @@ run_against() {
     RESTACT_FIX_COUNTER="$FIX_COUNTER" \
     RESTACT_TOKEN_ALICE="$ALICE" RESTACT_TOKEN_BOB="$BOB" \
     RESTACT_TOKEN_GROUPS="$GINA" \
+    RESTACT_CONFORMANCE_REQUIRE_FEATURES="$([ -n "$ALICE" ] && [ "${RESTACT_REQUIRE_JS:-0}" = 1 ] && echo 'delegated-tokens,identity-actor,object-provenance')" \
     RESTACT_TOKEN_OPERATOR="$OPERATOR" \
     RESTACT_CONFORMANCE_TOKEN="$ALICE" \
     RESTACT_BASE_URL="http://127.0.0.1:8080" \

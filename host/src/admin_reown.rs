@@ -187,7 +187,7 @@ impl Progress {
 }
 
 /// The store work: verbs, then objects. `Err` carries the failure text (progress stays in `prog`).
-fn reown_blocking(state: &AppState, req: &ReownRequest, prog: &mut Progress) -> Result<(), String> {
+fn reown_blocking(state: &AppState, req: &ReownRequest, operator: &str, prog: &mut Progress) -> Result<(), String> {
     // Verbs come from the STORED deployments, never the registry, so native verbs are never seen.
     let mut recs: Vec<_> = state
         .store
@@ -250,6 +250,9 @@ fn reown_blocking(state: &AppState, req: &ReownRequest, prog: &mut Progress) -> 
                 return Ok(());
             }
             fresh.insert("$owner".to_string(), req.to.clone());
+            // ADR-0111 D8 item 7 / ADR-0109 D10: an object reown is a committed `$owner`
+            // mutation, so `updated.subject` is the operator and there is no `actor`.
+            crate::provenance::stamp(&mut fresh, Some(operator), None, false);
             match state.store.put_attrs(&p, &fresh) {
                 Ok(()) => {
                     moved = true;
@@ -323,7 +326,7 @@ pub(crate) async fn admin_reown(
         tracing::dispatcher::with_default(&dispatch, || {
             let _entered = span.enter();
             let mut prog = Progress::default();
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reown_blocking(&st, &req, &mut prog)));
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reown_blocking(&st, &req, &operator, &mut prog)));
             if !req.dry_run {
                 let part_way = if matches!(ran, Ok(Ok(()))) { "" } else { " (stopped part-way)" };
                 tracing::warn!(

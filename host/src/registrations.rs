@@ -674,13 +674,17 @@ async fn fire(
     // registration itself remains for the subject to delete. Decided from the
     // registration's OWN recorded grant, so re-saving the target never revives a
     // registration the agent set up for itself.
+    // One read judges liveness AND yields the actor the firing carries (D6 b); a failed
+    // read is a dead grant (fail closed), so a firing never runs without its actor.
+    let mut actor: Option<String> = None;
     if let Some(grant) = &rec.grant {
-        if crate::delegation::paused(
+        let (gs, a) = crate::delegation::grant_state_and_actor(
             crate::grants::delegation_live(state),
             &*state.store,
             grant,
-            true,
-        ) {
+        );
+        actor = a;
+        if matches!(gs, crate::delegation::GrantState::Dead | crate::delegation::GrantState::ReadOnly) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_REGISTRATIONS,
                 "[{} {}] not fired: its delegation (ADR-0109 D6 b) no longer allows it",
@@ -704,7 +708,9 @@ async fn fire(
     let exec = state.exec.clone();
     let route = rec.target.clone();
     let res = run_wasm_blocking(&state.wasm_limiter, move || {
-        exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
+        crate::delegation::with_invoke_actor(actor, || {
+            exec.invoke(&route, Some(VerbKind::Action), &registrant, input)
+        })
     })
     .await;
     match res {
