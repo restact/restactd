@@ -2591,10 +2591,14 @@ fn invoke_core(
                 &stamp.grant,
                 dv.kind == VerbKind::Action,
             ) {
-                let detail = format!(
-                    "'{route}' was installed under a delegation that no longer allows it to \
-                     run as its owner (ADR-0109 D6 c); its owner re-saving it ends the pause"
-                );
+                // restact#266 (review I-1): one FIXED sentence, no route and no value a guest
+                // influenced -- on a composition hop `route` is the guest's own `compose()`
+                // string, and resolution walks up the path, so interpolating it would let a
+                // verb put arbitrary text (newlines included) under a trusted code.
+                let detail = "a verb in this request was installed under a delegation that no \
+                              longer allows it to run as its owner (ADR-0109 D6 c); its owner \
+                              re-saving it ends the pause"
+                    .to_string();
                 // restact#266: the host's own words, kept for the tree (first refusal wins), so
                 // a guest that propagates this refusal can be told from one that forges it.
                 delegation_refusal.lock_safe().get_or_insert_with(|| detail.clone());

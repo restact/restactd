@@ -1710,5 +1710,7 @@ place every tool's host refusal passes, so the object and verb writes all get it
 another code, keeps the generic rendering. The wording is deliberately not "you may not": the
 refusal is the delegated session's ceiling, not a verdict on the user.
 The host honours a verb-returned `delegation-bound` only when it really refused somewhere in that
-invocation tree, and then in its own words (restact#266), so the wording appears only for a real
-refusal; a verb that merely throws the code is a plain `422`.
+invocation tree, and then in its own words (restact#266), so a verb that merely throws the code in
+a tree with no real refusal is a plain `422`. The honest limit: a sibling frame in a tree that did
+receive a real refusal can still re-throw the code, and it then carries the host's fixed sentence
+(never the verb's text, and no route).
