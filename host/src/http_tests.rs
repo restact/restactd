@@ -17337,3 +17337,272 @@ async fn root_reserved_accessor_replace_and_rollback_are_refused_for_a_non_opera
         assert!(s.is_success(), "{backend:?}: operator PUT root :get/code: {s} {}", String::from_utf8_lossy(&b));
     }
 }
+
+// =========================================================================
+// restact#279 scope extension (RULING 102) -- root SCOPE, not only the literal
+// empty object path:
+//   (i)  a reserved accessor on a route whose FIRST segment is a wildcard
+//        (`{id}:get`, `{id}/x:get`) matches every top-level object, so it is
+//        root scope;
+//   (ii) a lifecycle hook (`onCreate`/`onChange`/`onDelete`) bound at the root
+//        sees every creation/change/delete on the host.
+// Same operator rule as the literal-root accessor gate, auth on, under BOTH
+// implicit and strict binding. Anonymous-open hosts are unchanged.
+// Under STRICT binding a wildcard-rooted deploy is already refused by the
+// object-binding gate (SEC-1), so those cells are regression pins; the RED
+// cells are the implicit-binding wildcard accessors and the root lifecycle hooks.
+// =========================================================================
+
+const EXT_BINDINGS: [(crate::policy::ObjectBinding, &str); 2] = [
+    (crate::policy::ObjectBinding::Implicit, "implicit"),
+    (crate::policy::ObjectBinding::Strict, "strict"),
+];
+
+fn ext_state(
+    backend: RootBackend,
+    operator_sub: Option<&str>,
+    binding: crate::policy::ObjectBinding,
+) -> Option<(Arc<AppState>, Option<tempfile::TempDir>)> {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable (restact#279 scope-extension tests)");
+        return None;
+    }
+    let (store, guard): (Arc<dyn crate::store::Store>, Option<tempfile::TempDir>) = match backend {
+        RootBackend::Mem => (Arc::new(MemStore::new()), None),
+        RootBackend::Fs => {
+            let dir = tempfile::tempdir().unwrap();
+            (Arc::new(crate::store::FsStore::open(dir.path()).unwrap()), Some(dir))
+        }
+    };
+    let exec = WasmtimeExecutor::new(store).expect("exec");
+    let st = mk_state_bound(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default(), binding);
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    let st = match operator_sub {
+        Some(sub) => with_reset_policy(st, &[&format!("sub:{sub}")]),
+        None => st,
+    };
+    Some((st, guard))
+}
+
+/// Deploy JS at an arbitrary route (`verb` is the route id, braces allowed).
+async fn deploy_route_js(
+    st: &Arc<AppState>,
+    token: &str,
+    verb: &str,
+    kind: &str,
+) -> (StatusCode, HeaderMap, String) {
+    let enc = verb.replace('{', "%7B").replace('}', "%7D");
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/modules?verb={enc}&kind={kind}&lang=text/javascript"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "text/javascript")
+        .body(Body::from(root_accessor_src(kind).into_bytes()))
+        .unwrap();
+    let (s, h, b) = send(st, req).await;
+    (s, h, String::from_utf8_lossy(&b).to_string())
+}
+
+/// Collect (not panic) so every binding/backend cell is reported in one run.
+fn check_problem_403(fails: &mut Vec<String>, s: StatusCode, h: &HeaderMap, ctx: &str, b: &str) {
+    let short: String = b.chars().take(60).collect();
+    if s != StatusCode::FORBIDDEN {
+        fails.push(format!("{ctx}: got {s}, want 403 ({short})"));
+        return;
+    }
+    let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !ct.starts_with("application/problem+json") {
+        fails.push(format!("{ctx}: 403 but content-type {ct}"));
+    }
+}
+
+/// Plant `execute: public` on a verb the caller just deployed, so a planted
+/// accessor is a real hijack (answers other principals) rather than a
+/// born-private denial of service. Result deliberately ignored.
+async fn open_verb_execute(st: &Arc<AppState>, token: &str, verb: &str) {
+    let enc = verb.replace('{', "%7B").replace('}', "%7D");
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{enc}/policy"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"execute":["public"],"read":["public"]}"#))
+        .unwrap();
+    let _ = send(st, req).await;
+}
+
+/// (i) A non-operator is refused every reserved accessor on a leading-wildcard
+/// route, under implicit AND strict binding.
+#[tokio::test]
+async fn wildcard_first_segment_reserved_accessor_deploy_is_refused_for_a_non_operator() {
+    let mut fails = Vec::new();
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            let carol = tok("carol");
+            for (name, kind) in ROOT_ACCESSORS {
+                for route in [format!("{{id}}:{name}"), format!("{{id}}/x:{name}")] {
+                    let (s, h, b) = deploy_route_js(&st, &carol, &route, kind).await;
+                    // Strict: the pre-existing wildcard-rooted refusal (SEC-1, 409) already holds.
+                    if matches!(binding, crate::policy::ObjectBinding::Strict) && s == StatusCode::CONFLICT {
+                        continue;
+                    }
+                    check_problem_403(&mut fails, s, &h, &format!("{backend:?}/{bname}: non-operator deploying '{route}'"), &b);
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// (i) The operator may bind a leading-wildcard accessor under implicit binding
+/// (under strict the pre-existing wildcard-rooted refusal, SEC-1, applies to
+/// everyone, so strict is not asserted here).
+#[tokio::test]
+async fn wildcard_first_segment_reserved_accessor_deploy_is_allowed_for_the_operator_under_implicit() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Implicit) else { return };
+        let ops = tok("ops");
+        for (name, kind) in ROOT_ACCESSORS {
+            let route = format!("{{id}}:{name}");
+            let (s, _, b) = deploy_route_js(&st, &ops, &route, kind).await;
+            assert_eq!(s, StatusCode::CREATED, "{backend:?}: operator deploying '{route}': {b}");
+        }
+    }
+}
+
+/// (i) The hijack itself: after carol tries `{id}:get` / `{id}:update`, a bare
+/// GET/PUT of another user's top-level object is served from storage.
+#[tokio::test]
+async fn refused_wildcard_accessor_leaves_bare_get_and_put_served_from_storage() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            let (alice, bob, carol) = (tok("alice"), tok("bob"), tok("carol"));
+            let ctx = format!("{backend:?}/{bname}");
+            assert_eq!(
+                put_json_as(
+                    &st,
+                    "/v1/alicedata",
+                    &alice,
+                    br#"{"secret":"alice-stored","$policy":{"read":["owner"],"write":["owner"]}}"#
+                )
+                .await,
+                StatusCode::NO_CONTENT,
+                "{ctx}"
+            );
+            let _ = deploy_route_js(&st, &carol, "{id}:get", "function").await;
+            open_verb_execute(&st, &carol, "{id}:get").await;
+            let _ = deploy_route_js(&st, &carol, "{id}:update", "action").await;
+            open_verb_execute(&st, &carol, "{id}:update").await;
+
+            let (s, b) = get_as(&st, "/v1/alicedata", &alice).await;
+            assert_eq!(s, StatusCode::OK, "{ctx}: {b}");
+            assert!(b.contains("alice-stored"), "{ctx}: alice must be served from storage: {b}");
+            assert!(!b.contains("HIJACKED"), "{ctx}: carol's wildcard code answered alice's GET: {b}");
+
+            let (s, b) = get_as(&st, "/v1/alicedata", &bob).await;
+            assert!(
+                s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND,
+                "{ctx}: bob GET alice's owner-only object: {s} {b}"
+            );
+            assert!(!b.contains("HIJACKED"), "{ctx}: carol's wildcard code answered bob's GET: {b}");
+
+            assert_eq!(
+                put_json_as(&st, "/v1/alicecfg", &alice, br#"{"mine":"alice-value"}"#).await,
+                StatusCode::NO_CONTENT,
+                "{ctx}"
+            );
+            let (_, b) = get_as(&st, "/v1/alicecfg", &alice).await;
+            assert!(b.contains("alice-value") && !b.contains("HIJACKED"), "{ctx}: {b}");
+        }
+    }
+}
+
+/// (ii) A non-operator is refused a lifecycle hook bound at the service root.
+/// (Under STRICT binding the literal root was exempt from the ownership gate,
+/// so a green cell here would mean the extension is only needed for implicit;
+/// the report records which cells were red.)
+#[tokio::test]
+async fn root_lifecycle_hook_deploy_is_refused_for_a_non_operator() {
+    let mut fails = Vec::new();
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            let carol = tok("carol");
+            for hook in ["onCreate", "onChange", "onDelete"] {
+                let (s, h, b) = deploy_route_js(&st, &carol, &format!(":{hook}"), "action").await;
+                check_problem_403(&mut fails, s, &h, &format!("{backend:?}/{bname}: non-operator root ':{hook}'"), &b);
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// (ii) With no operator configured, nobody may bind a root hook.
+#[tokio::test]
+async fn root_lifecycle_hook_deploy_is_refused_for_everyone_when_no_operator_is_configured() {
+    let mut fails = Vec::new();
+    for (binding, bname) in EXT_BINDINGS {
+        let Some((st, _g)) = ext_state(RootBackend::Mem, None, binding) else { return };
+        for sub in ["ops", "alice"] {
+            let (s, _, b) = deploy_route_js(&st, &tok(sub), ":onCreate", "action").await;
+            if s != StatusCode::FORBIDDEN {
+                fails.push(format!("{bname}: {sub}, no operator configured: got {s}"));
+            }
+            let _ = b;
+        }
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// (ii) The operator may bind a root hook.
+#[tokio::test]
+async fn root_lifecycle_hook_deploy_is_allowed_for_the_operator() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            for hook in ["onCreate", "onChange", "onDelete"] {
+                let (s, _, b) = deploy_route_js(&st, &tok("ops"), &format!(":{hook}"), "action").await;
+                assert_eq!(s, StatusCode::CREATED, "{backend:?}/{bname}: operator root ':{hook}': {b}");
+            }
+        }
+    }
+}
+
+/// (ii, wildcard form) A leading-wildcard hook (`{id}:onCreate`) fires on every
+/// top-level object, the same scope as a root hook: refused for a non-operator.
+#[tokio::test]
+async fn wildcard_first_segment_lifecycle_hook_deploy_is_refused_for_a_non_operator() {
+    let mut fails = Vec::new();
+    for (binding, bname) in EXT_BINDINGS {
+        let Some((st, _g)) = ext_state(RootBackend::Mem, Some("ops"), binding) else { return };
+        let (s, h, b) = deploy_route_js(&st, &tok("carol"), "{id}:onCreate", "action").await;
+        if matches!(binding, crate::policy::ObjectBinding::Strict) && s == StatusCode::CONFLICT {
+            continue; // SEC-1 wildcard-rooted refusal already holds under strict
+        }
+        check_problem_403(&mut fails, s, &h, &format!("{bname}: non-operator '{{id}}:onCreate'"), &b);
+    }
+    assert!(fails.is_empty(), "{} cells wrong:\n{}", fails.len(), fails.join("\n"));
+}
+
+/// Pin: a hook bound to an object the deployer OWNS still deploys, under both
+/// bindings (a non-wildcard first segment is not root scope).
+#[tokio::test]
+async fn lifecycle_hook_bound_to_an_owned_object_still_deploys() {
+    for backend in [RootBackend::Mem, RootBackend::Fs] {
+        for (binding, bname) in EXT_BINDINGS {
+            let Some((st, _g)) = ext_state(backend, Some("ops"), binding) else { return };
+            let alice = tok("alice");
+            assert_eq!(
+                put_json_as(&st, "/v1/ownedobj", &alice, br#"{"k":"v"}"#).await,
+                StatusCode::NO_CONTENT,
+                "{backend:?}/{bname}"
+            );
+            for route in ["ownedobj:onCreate", "ownedobj/{id}:onChange"] {
+                let (s, _, b) = deploy_route_js(&st, &alice, route, "action").await;
+                assert_eq!(s, StatusCode::CREATED, "{backend:?}/{bname}: owner deploying '{route}': {b}");
+            }
+        }
+    }
+}
