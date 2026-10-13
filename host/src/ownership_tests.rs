@@ -695,3 +695,55 @@ async fn f1_review_seize_sequence_fails_on_a_verb_created_object() {
         }
     }
 }
+
+// ---- F1 part 2: an ownerless object's `$policy` is owner-only, owner = anonymous ------
+//
+// ADR-0111: an unowned object "is owned by the anonymous identity". `check_object_write`
+// used to skip the write gate entirely for an ownerless object, so any admitted writer
+// could put `$policy.write=["owner"]` on legacy ownerless data and lock the rest out.
+// Only the `$policy` write is gated here; ordinary data-member writes keep their
+// first-writer semantics (test 19/20 pin that they are admitted and claim nothing).
+
+/// 22. A non-anonymous caller's `$policy` write on an EXISTING ownerless object is refused
+/// with 403 and nothing changes. Red before the fix: the write lands.
+#[tokio::test]
+async fn f1_policy_write_on_ownerless_object_is_refused_for_a_named_caller() {
+    for be in backends() {
+        let st = state_on(be.store.clone());
+        let carol = token("carol");
+        seed_ownerless(&st, "nn/6");
+        let before = st.store.get_attrs("nn/6").unwrap();
+        let r = call(
+            &st,
+            "PUT",
+            "/v1/nn/6",
+            Some(&carol),
+            Some(json!({"$policy": {"write": ["owner"], "read": ["owner"]}})),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{}] {}", be.name, r.text);
+        assert_eq!(st.store.get_attrs("nn/6").unwrap(), before, "[{}] nothing may change", be.name);
+        // The ordinary data-member write is unchanged: admitted, and claims nothing.
+        let r = call(&st, "PUT", "/v1/nn/6", Some(&carol), Some(json!({"k": "mine"}))).await;
+        assert!(r.status.is_success(), "[{}] data write: {} {}", be.name, r.status, r.text);
+        assert_eq!(stored_owner(&st, "nn/6"), None, "[{}]", be.name);
+        // Creation with a `$policy` (self-anchoring) is NOT an ownerless-object write.
+        let r = call(&st, "PUT", "/v1/nn/7", Some(&carol), Some(json!({"k": "v", "$policy": {"write": ["owner"]}}))).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] creating write with $policy: {}", be.name, r.text);
+        assert_eq!(stored_owner(&st, "nn/7").as_deref(), Some("carol"), "[{}]", be.name);
+    }
+}
+
+/// 23. On an anonymous-open host the caller IS the anonymous identity, which owns an
+/// ownerless object, so its `$policy` write is admitted.
+#[tokio::test]
+async fn f1_policy_write_on_ownerless_object_is_admitted_for_the_anonymous_caller() {
+    for be in backends() {
+        let st = anon_state_on(be.store.clone());
+        seed_ownerless(&st, "nn/8");
+        let r = call(&st, "PUT", "/v1/nn/8", None, Some(json!({"$policy": {"write": ["owner"]}}))).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.text);
+        assert!(st.store.get_attrs("nn/8").unwrap().contains_key("$policy"), "[{}] policy recorded", be.name);
+        assert_eq!(stored_owner(&st, "nn/8"), None, "[{}] and still no owner recorded", be.name);
+    }
+}

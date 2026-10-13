@@ -391,6 +391,11 @@ async fn carried_by(act: &str) {
         assert_eq!(r.status, StatusCode::NO_CONTENT, "the {act} write: {}", r.text);
         let meta = fx.meta(&route).await;
         assert_eq!(meta["verb"]["paused"], json!(true), "still paused after a {act} write: {meta}");
+        // The DURABLE record carries it too (the process-isolation worker, PostgreSQL peers and
+        // the next restart read this, not the in-memory registry).
+        let rec = fx.st.store.deployment(&route).expect("read record").expect("deployment record");
+        assert!(rec.paused, "durable record still paused after a {act} write");
+        assert!(fx.reloaded().meta(&route).await["verb"]["paused"] == json!(true), "reload after a {act} write");
         let p2 = format!("{}/2", fx.root("pw"));
         assert_eq!(fx.create(&p2).await, StatusCode::NO_CONTENT);
         assert!(!fx.fired("h", &p2).await, "and still not fired: {}", fx.hits().await);
@@ -413,6 +418,27 @@ async fn paused_carried_by_unchanged_policy_resave() {
 #[tokio::test]
 async fn paused_carried_by_props_write() {
     carried_by("props").await;
+}
+
+// 10b (restact#254 C2 review m3): a policy PUT at an INSTANCE path of a paused hook creates a
+// shadow registration; it inherits the definition's pause (fail-closed), it is not a new verb.
+#[tokio::test]
+async fn paused_inherited_by_an_instance_path_policy_shadow() {
+    each_backend!(fx, {
+        let route = format!("{}/{{id}}:onCreate", fx.root("pw"));
+        fx.deploy_ok(&route, &marker(&fx.tag, "h", 1)).await;
+        fx.seed_paused(&route);
+        let inst = format!("{}/7:onCreate", fx.root("pw"));
+        let r = raw(&fx.st, "PUT", &format!("/v1/{}/policy", enc(&inst)), &fx.bob, Some("application/json"), r#"{"execute":"public"}"#).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "instance policy write: {}", r.text);
+        let rec = fx.st.store.deployment(&inst).expect("read record").expect("the shadow has its own record");
+        assert!(rec.paused, "the shadow record is born paused");
+        let meta = fx.meta(&inst).await;
+        assert_eq!(meta["verb"]["paused"], json!(true), "shadow meta shows paused: {meta}");
+        let obj = format!("{}/7", fx.root("pw"));
+        assert_eq!(fx.create(&obj).await, StatusCode::NO_CONTENT);
+        assert!(!fx.fired("h", &obj).await, "the shadow's hook must not fire: {}", fx.hits().await);
+    });
 }
 
 // 13

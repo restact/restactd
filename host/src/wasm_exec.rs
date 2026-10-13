@@ -431,8 +431,8 @@ impl Drop for HookDepthGuard {
 /// Synchronous and fire-and-observe: a hook trap / quota / authorization failure
 /// is logged (stderr; worker-stdout is sacred) and swallowed, so it never fails
 /// the triggering write — conditional on `RESTACT_LOG`, which can silence these
-/// lines via an explicit `error` or `restact.guest=off`: all three hook lines
-/// (the depth skip, the quota skip, the hook-`{e}` line) ride
+/// lines via an explicit `error` or `restact.guest=off`: all four hook lines
+/// (the depth skip, the paused skip, the quota skip, the hook-`{e}` line) ride
 /// `TARGET_GUEST_WASM`, and `restact.guest.wasm=warn` keeps them.
 /// Bounded by [`MAX_HOOK_DEPTH`].
 fn fire_hook(ctx: &ExecCtx, object_path: &str, hook: &str, payload: serde_json::Value) {
@@ -922,6 +922,14 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                         fresh.insert(name.clone(), v.clone());
                     }
                 }
+                // ADR-0111 D1 / restact#254 F1: a bound `set` that CREATES the object
+                // records the frame's principal as owner, exactly as a foreign
+                // `set-at` does; a write to an existing ownerless object never does.
+                if created {
+                    fresh
+                        .entry("$owner".to_string())
+                        .or_insert_with(|| principal.label().to_string());
+                }
                 // ADR-0100 D4: `restact.store.op` (`op="put"`) around the
                 // bound instance's buffered `object.set` best-effort commit — a
                 // CHILD of `restact.invoke` (this runs synchronously inside the
@@ -994,10 +1002,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
         /// `None` for the component-private `@shared` state (checked at buffer
         /// time; the object gates don't apply).
         object_path: Option<&'a str>,
-        /// Foreign `set-at` keeps the data-plane PUT semantics and stamps
-        /// `$owner` (first-writer-owns); the bound buffered `set` historically
-        /// does not stamp — preserved per path.
-        stamp_owner: bool,
     }
     let shared_key = format!("@shared/{}", d.def_path);
     let mut pending: Vec<Pending> = Vec::new();
@@ -1007,7 +1011,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             written: &d.wrote_instance,
             src: &d.instance_attrs,
             object_path: Some(&d.object_path),
-            stamp_owner: false,
         });
     }
     if !d.wrote_shared.is_empty() {
@@ -1016,7 +1019,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             written: &d.wrote_shared,
             src: &d.shared_attrs,
             object_path: None,
-            stamp_owner: false,
         });
     }
     for (path, buf) in &d.foreign {
@@ -1026,7 +1028,6 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 written: &buf.wrote,
                 src: &buf.attrs,
                 object_path: Some(path),
-                stamp_owner: true,
             });
         }
     }
@@ -1133,7 +1134,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                 for (n, v) in incoming {
                     merged.insert(n, v);
                 }
-                if p.stamp_owner {
+                if created {
                     merged.entry("$owner".to_string()).or_insert_with(|| principal.label().to_string());
                 }
                 if let Err(e) = data::check_object_size(&merged) {

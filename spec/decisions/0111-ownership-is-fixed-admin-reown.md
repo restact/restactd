@@ -302,7 +302,9 @@ its provenance `updated.subject` is the operator and it carries no `actor` (D8).
 - **What does not resume it.** A `policy` write (even an unchanged re-save), a `props` write, and
   every other record rewrite carry `paused` forward unchanged. A GET-then-PUT of a policy, which a
   client may do for an unrelated sharing change, therefore never resumes a hook by accident. A
-  newly created verb is never paused.
+  newly created verb is never paused. A policy write at an instance path of a paused hook creates
+  a shadow registration for that one instance; it is not a new verb, it inherits its definition's
+  `paused`, and only an owner code act clears it.
 - **`runs_as=owner` and the invoker grant** are re-enabled only as they were first enabled: by the
   owner re-registering with `runs_as=owner` or `invoker=1`. A code `PUT` keeps both as they are
   (false after a reown).
