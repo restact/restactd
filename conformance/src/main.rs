@@ -1836,6 +1836,115 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", ah.as_str())], None)?, 200)?;
         status(&c.send("GET", "/v1/confpol/1", &[("authorization", bh.as_str())], None)?, 404)
     });
+    // restact#284 (ruling 124): a declared property's ACL may only NARROW the
+    // object's own grant, never widen it. alice deploys a verb on `cnar/{id}`
+    // declaring `pub` public-read/public-write, then creates `cnar/1` with the
+    // default policy (owner-only write). bob's PUT of `pub` is refused (403) and
+    // persists nothing; alice's is accepted and re-reads. Draft §Declared Data
+    // Properties.
+    r.run("OPT/DATAPROP-NARROW-01", "§Declared Data Properties", Level::Optional("data-properties"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
+        let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        status(
+            &c.send(
+                "PUT",
+                "/v1/cnar/%7Bid%7D:op/props",
+                &h_json,
+                Some(br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]"#),
+            )?,
+            204,
+        )?;
+        status(&c.send("PUT", "/v1/cnar/1", &h_json, Some(br#"{"seed":"0"}"#))?, 204)?;
+        let hb_json = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/cnar/1", &hb_json, Some(br#"{"pub":"x"}"#))?, 403)?;
+        let got = c.send("GET", "/v1/cnar/1", &[("authorization", ah.as_str())], None)?;
+        status(&got, 200)?;
+        if got.body.contains("\"x\"") {
+            return Err("a refused declared-member write persisted".to_string());
+        }
+        status(&c.send("PUT", "/v1/cnar/1", &h_json, Some(br#"{"pub":"mine"}"#))?, 204)?;
+        let got = c.send("GET", "/v1/cnar/1", &[("authorization", ah.as_str())], None)?;
+        status(&got, 200).and_then(|_| contains(&got.body, "mine"))
+    });
+    // The ACL still narrows INSIDE the grant: once alice grants bob object-level
+    // write, his `pub` write passes while `tight` (write:[owner]) stays 403.
+    r.run("OPT/DATAPROP-NARROW-02", "§Declared Data Properties", Level::Optional("data-properties"), |c| {
+        let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let hb_json = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        // Depends on the fixture NARROW-01 declared; self-contained re-declare if absent.
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        let _ = c.send("POST", "/v1/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?;
+        status(
+            &c.send(
+                "PUT",
+                "/v1/cnar/%7Bid%7D:op/props",
+                &h_json,
+                Some(br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]"#),
+            )?,
+            204,
+        )?;
+        status(&c.send("PUT", "/v1/cnar/2", &h_json, Some(br#"{"seed":"0"}"#))?, 204)?;
+        status(
+            &c.send(
+                "PUT",
+                "/v1/cnar/2",
+                &h_json,
+                Some(br#"{"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#),
+            )?,
+            204,
+        )?;
+        status(&c.send("PUT", "/v1/cnar/2", &hb_json, Some(br#"{"pub":"bobs"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/cnar/2", &hb_json, Some(br#"{"tight":"no"}"#))?, 403)
+    });
+    // The verb plane: bob invokes alice's public-execute verb bound to
+    // `cnarv/1` (bound `set`) and his own verb (`set-at`); both are refused.
+    r.run("OPT/DATAPROP-NARROW-03", "§Declared Data Properties", Level::Optional("source-languages"), |c| {
+        let h_js_a = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
+        let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        status(
+            &c.send(
+                "POST",
+                "/v1/modules?verb=cnarv/%7Bid%7D:setter&kind=action&exec=public&lang=text/javascript",
+                &h_js_a,
+                Some(br#"function invoke(i){ obj.set("pub","y"); return "ok"; }"#),
+            )?,
+            201,
+        )?;
+        status(
+            &c.send(
+                "PUT",
+                "/v1/cnarv/%7Bid%7D:setter/props",
+                &h_json,
+                Some(br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]"#),
+            )?,
+            204,
+        )?;
+        status(&c.send("PUT", "/v1/cnarv/1", &h_json, Some(br#"{"seed":"0"}"#))?, 204)?;
+        // Bound `set` by bob.
+        status(&c.send("POST", "/v1/cnarv/1:setter", &[("authorization", bh.as_str())], Some(b"x"))?, 403)?;
+        // `set-at` from bob's own verb.
+        let h_js_b = [("authorization", bh.as_str()), ("content-type", "text/javascript")];
+        status(
+            &c.send(
+                "POST",
+                "/v1/modules?verb=cnarvtool:setat&kind=action&exec=public&lang=text/javascript",
+                &h_js_b,
+                Some(br#"function invoke(i){ obj.setAt("cnarv/1","pub","z"); return "ok"; }"#),
+            )?,
+            201,
+        )?;
+        status(&c.send("POST", "/v1/cnarvtool:setat", &[("authorization", bh.as_str())], Some(b"x"))?, 403)?;
+        let got = c.send("GET", "/v1/cnarv/1", &[("authorization", ah.as_str())], None)?;
+        status(&got, 200)?;
+        if got.body.contains("\"y\"") || got.body.contains("\"z\"") {
+            return Err("a refused verb write persisted".to_string());
+        }
+        // alice (both grants) succeeds through the same verb.
+        status(&c.send("POST", "/v1/cnarv/1:setter", &[("authorization", ah.as_str())], Some(b"x"))?, 200)
+    });
     // The object listing applies per-property read ACL under auth: an object
     // readable only by alice MUST be omitted from bob's `GET /v1` (listing ⊆
     // readable). Gated on the object-listing feature (review CI-2 / T-F1). Draft

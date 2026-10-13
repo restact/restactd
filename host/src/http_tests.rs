@@ -19071,3 +19071,232 @@ async fn server_boot_refuses_when_rekey_put_fails() {
         Ok(_) => panic!("a failed boot re-key put must refuse to boot, but the server executor was built (store rows {before:?})"),
     }
 }
+
+// ======================================================================
+// Hardening batch (restact#284 / ruling 124): a declared property's ACL may
+// only NARROW the object's own grant. Tests written FIRST; each fails on the
+// unfixed host because the declared-member arm consults the ACL alone.
+// ======================================================================
+
+/// An HS256-auth state in ATOMIC-INVOCATION mode (ADR-0046) over the plain
+/// executor (no JS runner needed: the obj-probe wasm drives `set`/`setat`).
+fn hb_atomic_auth_state() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_atomic_invocation(true);
+    mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default())
+}
+
+/// `PUT` a JSON body with an `If-Match` precondition as a bearer principal.
+async fn hb_put_if_match(
+    st: &Arc<AppState>,
+    uri: &str,
+    token: &str,
+    body: &[u8],
+    if_match: &str,
+) -> StatusCode {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::IF_MATCH, if_match)
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    send(st, req).await.0
+}
+
+/// carol (NOT the object's owner) declares `pub` read/write=public on `cnar/{id}`;
+/// alice creates `cnar/1` (default policy: owner-only write).
+async fn hb_cnar_fixture(st: &Arc<AppState>, obj: &[u8]) -> (String, String, String) {
+    let alice = tok("alice");
+    let bob = tok("bob");
+    let carol = tok("carol");
+    deploy_demo_as(st, "verb=cnar/{id}:probe&kind=action&exec=public", &carol, obj).await;
+    assert_eq!(
+        put_json_as(
+            st,
+            "/v1/cnar/{id}:probe/props",
+            &carol,
+            br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(st, "/v1/cnar/1", &alice, br#"{"seed":"0"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    (alice, bob, carol)
+}
+
+/// DATAPROP-NARROW-01 (data plane): bob's PUT of a declared public-write member on
+/// alice's default-policy object is 403, with and without `If-Match`, alone and mixed
+/// with an undeclared member; alice's own PUT is 204. RED today: bob gets 204.
+#[tokio::test]
+async fn narrow_http_declared_acl_cannot_widen_data_plane_put() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let (alice, bob, _carol) = hb_cnar_fixture(&st, &obj).await;
+
+    assert_eq!(
+        put_json_as(&st, "/v1/cnar/1", &bob, br#"{"pub":"x"}"#).await,
+        StatusCode::FORBIDDEN,
+        "bob has no write grant on alice's object; the declared ACL may only narrow"
+    );
+    // If-Match: the grant check fires, not a 412, and not a silent success.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/cnar/1")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let (_, h, _) = send(&st, req).await;
+    let etag = h.get(header::ETAG).expect("etag").to_str().unwrap().to_string();
+    assert_eq!(
+        hb_put_if_match(&st, "/v1/cnar/1", &bob, br#"{"pub":"x"}"#, &etag).await,
+        StatusCode::FORBIDDEN,
+        "conditional PUT by a principal without the grant is 403"
+    );
+    // Mixed declared + undeclared: all-or-nothing refusal.
+    assert_eq!(
+        put_json_as(&st, "/v1/cnar/1", &bob, br#"{"pub":"y","other":"z"}"#).await,
+        StatusCode::FORBIDDEN
+    );
+    let (_, b) = get_as(&st, "/v1/cnar/1", &alice).await;
+    assert!(
+        !b.contains("\"x\"") && !b.contains("\"y\"") && !b.contains("other"),
+        "nothing from a refused PUT persists: {b}"
+    );
+    // The owner holds both grants.
+    assert_eq!(
+        put_json_as(&st, "/v1/cnar/1", &alice, br#"{"pub":"mine"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, b) = get_as(&st, "/v1/cnar/1", &alice).await;
+    assert!(b.contains("mine"), "alice's value re-reads: {b}");
+}
+
+/// DATAPROP-NARROW-02: inside the grant the ACL still narrows. Once alice gives bob
+/// object-level write, his `pub` write passes (ACL public) while `tight`
+/// (write:[owner]) stays 403. PASSES for `tight` today; the `pub` half is the
+/// over-tightening guard. (The first assertion in the previous test is the RED one.)
+#[tokio::test]
+async fn narrow_http_acl_still_narrows_inside_the_grant() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let (alice, bob, _carol) = hb_cnar_fixture(&st, &obj).await;
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/cnar/1",
+            &alice,
+            br#"{"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/cnar/1", &bob, br#"{"pub":"bobs"}"#).await,
+        StatusCode::NO_CONTENT,
+        "both grants admit bob"
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/cnar/1", &bob, br#"{"tight":"no"}"#).await,
+        StatusCode::FORBIDDEN,
+        "the ACL (owner only) still narrows inside the object grant"
+    );
+}
+
+/// Operator-declared ROOT variant on top of #279: the operator may declare at root
+/// scope, but the declaration still cannot widen anyone's object. RED today: bob's
+/// PUT on alice's object succeeds.
+#[tokio::test]
+async fn narrow_http_operator_root_declaration_cannot_widen() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = with_reset_policy(auth_state(), &["sub:ops"]);
+    let ops = tok("ops");
+    let alice = tok("alice");
+    let bob = tok("bob");
+    deploy_demo_as(&st, "verb={id}:probe&kind=action&exec=public", &ops, &obj).await;
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/{id}:probe/props",
+            &ops,
+            br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]"#
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+        "the operator may declare at root scope (#279)"
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/anyobj", &alice, br#"{"seed":"0"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/anyobj", &bob, br#"{"pub":"x"}"#).await,
+        StatusCode::FORBIDDEN,
+        "a root-scope declaration may only narrow alice's object policy"
+    );
+}
+
+/// DATAPROP-NARROW-03 body: the verb plane. Shared by the conditional and the
+/// atomic-invocation test. bob invokes carol's public-execute verb bound to
+/// `cnar/1` (bound `set`) and his own verb (`set-at`): both `forbidden`, nothing
+/// persists; alice through the same verbs succeeds.
+async fn hb_narrow_verb_plane(st: &Arc<AppState>, obj: &[u8], bound: bool) {
+    let (alice, bob, _carol) = hb_cnar_fixture(st, obj).await;
+    if bound {
+        // Bound `set`.
+        let (s, body) = post_as(st, "/v1/cnar/1:probe", &bob, b"set pub y").await;
+        assert!(
+            s == StatusCode::FORBIDDEN && body.contains("forbidden"),
+            "bound set by a principal without the object grant: {s} {body}"
+        );
+    } else {
+        // `set-at` from bob's own verb.
+        deploy_demo_as(st, "verb=bobtool:probe&kind=action&exec=public", &bob, obj).await;
+        let (s, body) = post_as(st, "/v1/bobtool:probe", &bob, b"setat cnar/1 pub z").await;
+        assert!(
+            s == StatusCode::FORBIDDEN && body.contains("forbidden"),
+            "set-at by a principal without the object grant: {s} {body}"
+        );
+    }
+    let (_, d) = get_as(st, "/v1/cnar/1", &alice).await;
+    assert!(
+        !d.contains("\"y\"") && !d.contains("\"z\"") && !d.contains("pub"),
+        "refused verb writes persist nothing: {d}"
+    );
+    // The owner passes both grants through the same verb.
+    let (s, body) = post_as(st, "/v1/cnar/1:probe", &alice, b"set pub mine").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (_, d) = get_as(st, "/v1/cnar/1", &alice).await;
+    assert!(d.contains("mine"), "{d}");
+}
+
+#[tokio::test]
+async fn narrow_http_verb_plane_bound_set_conditional() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    hb_narrow_verb_plane(&auth_state(), &obj, true).await;
+}
+
+#[tokio::test]
+async fn narrow_http_verb_plane_set_at_conditional() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    hb_narrow_verb_plane(&auth_state(), &obj, false).await;
+}
+
+/// The same under `RESTACT_CONSISTENCY=atomic-invocation`: the buffer-time check and
+/// the foreign-commit check (`wasm_exec.rs` ~1101 / ~1560) must both carry the grant.
+#[tokio::test]
+async fn narrow_http_verb_plane_bound_set_atomic_invocation() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    hb_narrow_verb_plane(&hb_atomic_auth_state(), &obj, true).await;
+}
+
+#[tokio::test]
+async fn narrow_http_verb_plane_set_at_atomic_invocation() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    hb_narrow_verb_plane(&hb_atomic_auth_state(), &obj, false).await;
+}
