@@ -308,7 +308,10 @@ impl WasmtimeExecutor {
         // declarations set out-of-band through `set_properties`, AND is the
         // input `apply_history` below compares this deploy's effective hash
         // triple against to decide whether to push a history entry.
-        let prior_rec: Option<DeploymentRecord> = self.store.deployment(route).ok().flatten();
+        // restact#279 fix round 3 (RULING 119): ONE canonical store key -- lookup, write and
+        // notify all use the registry's spelling, never the raw string a deployer sent.
+        let store_route = crate::registry::canonical_route(route);
+        let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();
         let prior_props: Vec<PropertyDefRecord> =
             prior_rec
                 .as_ref()
@@ -322,7 +325,7 @@ impl WasmtimeExecutor {
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
         let mut rec = DeploymentRecord {
-            route: route.to_string(),
+            route: store_route.clone(),
             kind: kind.as_str().to_string(),
             sha256: sha256.clone(),
             fuel: limits.fuel,
@@ -401,7 +404,7 @@ impl WasmtimeExecutor {
         );
         // Tell peer nodes to reload this route (ADR-0050 cross-node control plane).
         // No-op on the single-node coordinator.
-        self.ctx.coordinator.notify_registry_change(route);
+        self.ctx.coordinator.notify_registry_change(&store_route);
         Ok(DeployInfo { sha256, imports })
     }
 
@@ -551,7 +554,10 @@ impl WasmtimeExecutor {
         // comment on the equivalent read in `deploy` (ADR-0089): preserves prior
         // data-property declarations AND feeds `apply_history`'s effective-hash-
         // triple comparison below.
-        let prior_rec: Option<DeploymentRecord> = self.store.deployment(route).ok().flatten();
+        // restact#279 fix round 3 (RULING 119): ONE canonical store key -- lookup, write and
+        // notify all use the registry's spelling, never the raw string a deployer sent.
+        let store_route = crate::registry::canonical_route(route);
+        let prior_rec: Option<DeploymentRecord> = self.store.deployment(&store_route).ok().flatten();
         let prior_props: Vec<PropertyDefRecord> =
             prior_rec
                 .as_ref()
@@ -564,7 +570,7 @@ impl WasmtimeExecutor {
         let mut calls: Vec<String> = allowed_calls.iter().cloned().collect();
         calls.sort();
         let mut rec = DeploymentRecord {
-            route: route.to_string(),
+            route: store_route.clone(),
             kind: kind.as_str().to_string(),
             sha256: runtime.sha256.clone(),
             source_sha256: Some(source_sha.clone()),
@@ -632,7 +638,7 @@ impl WasmtimeExecutor {
             },
         );
         // Tell peer nodes to reload this route (ADR-0050); no-op single-node.
-        self.ctx.coordinator.notify_registry_change(route);
+        self.ctx.coordinator.notify_registry_change(&store_route);
         // The 201/ETag identifies the SOURCE the caller uploaded (the runner hash
         // is shared across all script verbs), so report the source hash.
         Ok(DeployInfo { sha256: source_sha, imports: runtime.imports })

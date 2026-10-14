@@ -1690,7 +1690,7 @@ async fn reown_notifies_the_registry_change_coordinator() {
     let Some(runner) = have_runner() else { return };
     let store: Arc<dyn Store> = Arc::new(MemStore::new());
     let coord = RecCoord::new(store.clone());
-    let exec = WasmtimeExecutor::with_backends(store.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env())).expect("executor");
+    let exec = WasmtimeExecutor::with_backends(store.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server).expect("executor");
     let st = state_with(Arc::new(exec), store, Some(coord.clone()));
     let fx = Fx::with_state(st, &runner, None);
     fx.seed().await;
@@ -1716,7 +1716,7 @@ async fn reown_notifies_the_registry_change_coordinator() {
 fn rec_state(ps: &Arc<ProbeStore>) -> (Arc<AppState>, Arc<RecCoord>) {
     let store: Arc<dyn Store> = ps.clone();
     let coord = RecCoord::new(store.clone());
-    let exec = WasmtimeExecutor::with_backends(store.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env())).expect("executor");
+    let exec = WasmtimeExecutor::with_backends(store.clone(), coord.clone(), Arc::new(crate::quota::Quotas::from_env()), crate::wasm_exec::StoreRole::Server).expect("executor");
     (state_with(Arc::new(exec), store, Some(coord.clone())), coord)
 }
 

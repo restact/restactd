@@ -586,6 +586,40 @@ ancestor** — the literal prefix up to the first wildcard — so `ws/{id}:pageV
 wildcard (`{id}:v`) owns no object at all and is refused (`409`) in the coupled modes; a truly
 unbound service-root verb (`:bulkPing`) binds to root and is exempt.
 
+**Reserved accessors and lifecycle hooks at root scope are operator-only (restact#279).** Root scope
+is the unbound service root (`:get`) or a leading-wildcard route (`{id}:get`). A reserved
+representation accessor (`get`, `list`, `create`, `update`, `set`, `delete`) bound there answers every bare data-plane request that has no more specific accessor, and
+runs with the *caller's* authority — so any principal able to plant one could read, or rewrite as
+another user, every object on the host. Whenever auth is configured, in **every** binding mode
+(`implicit` included), `POST /v1/modules`, `PUT :verb/code` and `POST :verb/rollback` on such a root-scope
+route answer `403` unless the caller matches `RESTACT_ADMIN_RESET` (the operator; a path-scoped
+sub-token never qualifies). The same rule covers the lifecycle hooks (`onCreate`, `onChange`,
+`onDelete`) at root scope: a root hook sees every creation's path and creator. With no operator
+configured nobody may bind one. A reserved accessor or hook
+bound to an object the caller owns, and any other service-root verb name, are unaffected, as is an
+anonymous-open host (no auth).
+
+Three companion rules close the same hole. (1) **Root scope is the registry's own parse**: an object
+path must be canonical on `POST /v1/modules` and on every `:verb/<prop>` route, so a path with an
+empty segment or a leading or trailing `/` (`/:get`, `//:get`, `/{id}:get`, `%2F:get`, `a//b:zap`) is
+`400 invalid-input` for every caller, the operator included; those spellings used to alias root scope
+and dodge the gate under `implicit` binding. (2) **`PUT :verb/props` at root scope is operator-only**
+(`403` for everyone else on an auth-on host): a declared property's ACL is resolved registry-wide, so a
+declaration on a root-scope verb would reshape every object's reads and writes (restact#284).
+(3) **The operator may remove any root-scope verb**: on an auth-on host `DELETE /v1/:get/code` (and
+likewise any other root-scope route) by a caller matching `RESTACT_ADMIN_RESET` succeeds even when the
+operator does not own the verb; everyone else is unchanged. This is the clean-up for a registration
+planted before these checks; `/admin/reset` wipes the whole host and is not the remedy. To find one,
+read the verbs listed in discovery (`GET …/meta` answers `403` to the operator on a verb it does not
+own, so it cannot be used for this). Deployments are stored under their canonical route (an empty segment
+is dropped and every `{name}` is spelled `{id}`). A record stored under another spelling by an older host is
+re-keyed to its canonical route when the server boots. When several stored spellings share one canonical
+route, with or without a record already under the canonical spelling, the most recently deployed record (code or policy; a props write keeps the stamp) wins, ties going to the lexicographically smallest stored spelling,
+and the others are deleted with a warning. `DELETE` by the canonical route removes every stored spelling. As a stopgap while one is still in force,
+`RESTACT_ACCESSOR_DISPATCH=off` disables accessor dispatch entirely and `RESTACT_LIFECYCLE_HOOKS=off`
+disables lifecycle hooks (the first does not stop hooks). See restact#282 for what these checks do not
+cover.
+
 Three consequences to plan for before switching a live deployment to a coupled mode:
 
 1. `strict` refuses a deploy onto an object that does not exist yet — **create the object first**.

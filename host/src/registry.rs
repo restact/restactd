@@ -600,6 +600,14 @@ fn render_route(path: &[Seg], verb: &str) -> String {
     format!("{}:{}", render_path(path), verb)
 }
 
+/// The canonical spelling of a route: empty path segments dropped, every
+/// `{name}` segment rendered `{id}` -- exactly how discovery and meta render the
+/// registry key (restact#279 fix round 2).
+pub(crate) fn canonical_route(route: &str) -> String {
+    let (object_path, verb) = crate::wasm_exec::split_route(route);
+    render_route(&parse_pattern(object_path), verb)
+}
+
 /// Render just the object-path of a definition pattern (`{id}` for wildcards).
 // MIRRORED by `mcp/src/forge.rs::canonical_route` (a copy: `mcp/` does not depend on this crate); change both together.
 fn render_path(path: &[Seg]) -> String {

@@ -159,6 +159,108 @@ pub(crate) enum GateDecision {
     AutoCreate(String),
 }
 
+/// restact#279: a reserved representation accessor (`get`/`list`/`create`/
+/// `update`/`set`/`delete`) or lifecycle hook (`onCreate`/`onChange`/`onDelete`)
+/// bound at ROOT SCOPE (the unbound service root, or a leading-wildcard route
+/// such as `{id}:get`) answers every bare data-plane request that has no more
+/// specific accessor (running with the CALLER's authority), or observes every
+/// creation's path and creator. The root is exempt from the object-binding ownership gate
+/// (there is no object to own), so without this check any authenticated principal
+/// could plant one and capture every read and write on the host. Whenever auth is
+/// configured, in every binding mode, only the operator (the `RESTACT_ADMIN_RESET`
+/// matcher, never a path-scoped sub-token) may create or replace one; with no
+/// operator configured nobody may. An anonymous-open host (no auth) is unchanged:
+/// every caller is the same anonymous principal, so there is no one to protect.
+/// The detail names the reason without revealing the operator matcher.
+pub(crate) fn root_scope_gate(state: &AppState, principal: &Principal, route: &str) -> Option<GateDecision> {
+    root_scope_decision(state.auth_configured(), state.reset_policy.as_deref(), principal, route)
+}
+
+/// Root scope, decided by the registry's OWN parse (`concrete_ancestor`, which
+/// drops empty segments): the unbound service root or a leading `{..}` wildcard
+/// first segment (`{id}:get`, `{id}/x:onCreate`), which matches every top-level
+/// object. Testing the raw string instead let `/:get`, `//:get` and `/{id}:get`
+/// alias root scope past the gate (restact#279 review C1); such spellings are
+/// also refused outright by [`non_canonical_object_path`].
+fn is_root_scope(route: &str) -> bool {
+    crate::registry::concrete_ancestor(route).is_none()
+}
+
+/// The operator: the `RESTACT_ADMIN_RESET` matcher, never a path-scoped sub-token.
+fn is_operator(operator: Option<&[Subject]>, principal: &Principal) -> bool {
+    principal.sub_scope.is_none()
+        && operator.is_some_and(|subs| subs.iter().any(|s| s.matches(principal, "")))
+}
+
+/// restact#279 review C1: a route's object path must be canonical. The registry
+/// ignores empty segments, so `/x`, `x/`, `a//b` and `/` (also after percent
+/// decoding) all alias a different spelling's registration; refuse them on the
+/// verb-defining and verb-property routes, for every caller. The empty object
+/// path (the service root, `:verb`) is canonical.
+fn non_canonical_object_path(route: &str) -> bool {
+    let (object_path, _verb) = crate::wasm_exec::split_route(route);
+    !object_path.is_empty() && object_path.split('/').any(str::is_empty)
+}
+
+fn non_canonical_problem(route: &str) -> Response {
+    problem(
+        StatusCode::BAD_REQUEST,
+        "invalid-input",
+        "the object path must be canonical: no empty segment and no leading or trailing '/'".into(),
+        route,
+    )
+}
+
+fn root_scope_decision(
+    auth_configured: bool,
+    operator: Option<&[Subject]>,
+    principal: &Principal,
+    route: &str,
+) -> Option<GateDecision> {
+    let (_object_path, verb) = crate::wasm_exec::split_route(route);
+    if !auth_configured
+        || !is_root_scope(route)
+        || !(crate::wasm_exec::accessor_required_kind(verb).is_some()
+            || crate::wasm_exec::is_lifecycle_hook(verb))
+    {
+        return None;
+    }
+    if is_operator(operator, principal) {
+        return None;
+    }
+    Some(GateDecision::Reject {
+        status: StatusCode::FORBIDDEN,
+        code: "forbidden",
+        detail: format!(
+            "'{verb}' is a reserved accessor or lifecycle hook bound at root scope (the service \
+             root or a leading wildcard): it would answer every request on this host that has \
+             no more specific accessor, or observe every creation's path and creator; only the \
+             host operator may bind it there (bind it to an object you own instead)"
+        ),
+    })
+}
+
+/// restact#279 review N1 (root vector): a declared data property's ACL is
+/// resolved registry-wide, so declaring one on ANY verb at root scope would
+/// reshape every object's reads and writes. On an auth-on host only the operator
+/// may declare properties there.
+fn root_props_decision(state: &AppState, principal: &Principal, route: &str) -> Option<GateDecision> {
+    if !state.auth_configured()
+        || !is_root_scope(route)
+        || is_operator(state.reset_policy.as_deref(), principal)
+    {
+        return None;
+    }
+    Some(GateDecision::Reject {
+        status: StatusCode::FORBIDDEN,
+        code: "forbidden",
+        detail: "data properties may not be declared on a verb bound at root scope (the service \
+                 root or a leading wildcard): the declaration would apply to every object on this \
+                 host; only the host operator may declare them there"
+            .to_string(),
+    })
+}
+
 /// Coupled-mode object-binding gate (ADR-0030) for ANY verb-defining or
 /// verb-mutating operation on `route` — upload (`POST /v1/modules`) and the
 /// verb-property writes (`PUT/DELETE :verb/{code,policy,props}`), which can each
@@ -519,6 +621,10 @@ async fn upload_module_inner(
             &p.verb,
         );
     }
+    // restact#279 review C1: refuse non-canonical object paths for everyone.
+    if non_canonical_object_path(&p.verb) {
+        return non_canonical_problem(&p.verb);
+    }
     if body.len() > MAX_MODULE_BYTES {
         return problem(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -733,6 +839,10 @@ async fn upload_module_inner(
     let who = principal.clone();
     let tenant = principal.label().to_string();
     let binding = state.object_binding;
+    // restact#279: the root-accessor check needs the operator matcher, which lives
+    // on `AppState`; capture the decision inputs before the blocking hop.
+    let root_gate_auth = state.auth_configured();
+    let root_gate_operator = state.reset_policy.clone();
     // ADR-0060 D2: the `exec` upload param is a policy shorthand; a non-owner
     // replacement must refuse it rather than silently ignore it (fail loud).
     let exec_param_present = p.exec.is_some();
@@ -859,6 +969,11 @@ async fn upload_module_inner(
                     opts.policy.execute = vec![s.clone()];
                 }
             }
+        }
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_scope_decision(root_gate_auth, root_gate_operator.as_deref(), &who, &verb)
+        {
+            return Err(GateOrDeploy::Gate { status, code, detail });
         }
         let auto_obj = match object_binding_gate(binding, exec.as_ref(), &who, &verb, true) {
             GateDecision::Reject { status, code, detail } => {
@@ -1101,6 +1216,11 @@ fn property_op_locked(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    // restact#279 review C1: a non-canonical object path is refused for everyone,
+    // before any lookup, so no spelling can alias another's registration.
+    if non_canonical_object_path(route) {
+        return non_canonical_problem(route);
+    }
     // The verb must exist; its policy governs property access.
     let policy = match state.exec.verb_policy(route) {
         Some(p) => p,
@@ -1149,7 +1269,34 @@ fn property_op_locked(
             | ("props", &Method::PUT)
             | ("rollback", &Method::POST)
     );
-    if is_verb_mutation {
+    // restact#279: creating or REPLACING code at the root (`PUT :get/code`, a
+    // rollback onto a root accessor) is the same hazard as a root deploy. DELETE
+    // and policy/props writes are not code introduction and stay as they were.
+    if matches!((prop, method), ("code", &Method::PUT) | ("rollback", &Method::POST)) {
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_scope_gate(state, principal, route)
+        {
+            return problem(status, code, detail, route);
+        }
+    }
+    // restact#279 review N1 (root vector): declaring data properties at root scope.
+    if matches!((prop, method), ("props", &Method::PUT)) {
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_props_decision(state, principal, route)
+        {
+            return problem(status, code, detail, route);
+        }
+    }
+    // restact#279 review I1: on an auth-on host the operator may remove ANY verb
+    // at root scope (a planted accessor, hook or other) -- removal introduces no
+    // code, and it is the only clean-up. Such a delete skips the verb's own
+    // `manage` check and the object-binding gate (which refuses leading-wildcard
+    // routes under a coupled mode). Everyone else is unchanged.
+    let operator_root_delete = matches!((prop, method), ("code", &Method::DELETE))
+        && state.auth_configured()
+        && is_root_scope(route)
+        && is_operator(state.reset_policy.as_deref(), principal);
+    if is_verb_mutation && !operator_root_delete {
         let enforce_ancestor_ownership = prop != "rollback";
         match object_binding_gate(
             state.object_binding,
@@ -1379,8 +1526,10 @@ fn property_op_locked(
             // seizure open (a grantee deletes, then re-`POST`s as a fresh key and
             // becomes the new owner), making D1 pointless against a patient
             // attacker. Owner-only (`manage`).
-            if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
-                return r;
+            if !operator_root_delete {
+                if let Some(r) = deny(state, &policy, policy::Action::Manage, principal, route) {
+                    return r;
+                }
             }
             if let Some(im) = match parse_if_match(headers) {
                 Ok(v) => v,
@@ -2144,5 +2293,57 @@ mod store_error_tests {
             "the operator-facing log line must still carry the remediation text: {msg}"
         );
         assert!(msg.contains("thing:poke"), "the log line must name the route: {msg}");
+    }
+}
+
+/// restact#279 fix round 1 (review m1): pin the root-scope predicate DIRECTLY.
+/// The sub-token clause of the operator test is unreachable over HTTP today
+/// (sub-tokens are refused earlier in `authenticate`/the management handlers), so
+/// a mutation dropping it (`principal.sub_scope.is_none()` -> `true`) leaves every
+/// HTTP test green. A path-scoped sub-token whose subject matches the operator
+/// matcher must still be refused: it is a confined, read-only credential, never
+/// the operator. If `root_scope_decision`'s signature is reshaped, keep this
+/// contract: (auth on, operator matcher matches the subject, sub_scope present)
+/// => refused at root scope.
+#[cfg(test)]
+mod root_scope_predicate_tests {
+    use super::*;
+    use crate::auth::SubScope;
+
+    fn operator() -> Vec<Subject> {
+        crate::policy::parse_subjects(&["sub:ops".to_string()])
+    }
+
+    fn principal(sub: &str, scope: Option<SubScope>) -> Principal {
+        Principal { subject: Some(sub.to_string()), sub_scope: scope, ..Principal::default() }
+    }
+
+    fn is_refused(d: Option<GateDecision>) -> bool {
+        matches!(d, Some(GateDecision::Reject { status, .. }) if status == StatusCode::FORBIDDEN)
+    }
+
+    #[test]
+    fn a_sub_token_whose_subject_matches_the_operator_is_still_refused_at_root_scope() {
+        let op = operator();
+        let sub = principal("ops", Some(SubScope { prefix: "ws/1".into(), read_only: true }));
+        for route in [":get", ":onCreate", "{id}:get", "{id}/x:onCreate"] {
+            assert!(
+                is_refused(root_scope_decision(true, Some(&op), &sub, route)),
+                "sub-token carrying the operator's subject must be refused at '{route}'"
+            );
+        }
+    }
+
+    #[test]
+    fn positive_control_the_same_subject_without_a_sub_scope_is_the_operator() {
+        let op = operator();
+        let plain = principal("ops", None);
+        for route in [":get", ":onCreate", "{id}:get", "{id}/x:onCreate"] {
+            assert!(
+                root_scope_decision(true, Some(&op), &plain, route).is_none(),
+                "the operator proper must pass at '{route}'"
+            );
+        }
+        assert!(is_refused(root_scope_decision(true, Some(&op), &principal("carol", None), ":get")));
     }
 }
