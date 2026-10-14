@@ -116,11 +116,12 @@ if ! ./scripts/build-py-runner.sh >/dev/null 2>&1; then
 fi
 
 say "Starting host"
-# Defensive: a leftover foreign host on :8080 (from an interrupted prior run) would
-# taint this run's assertions. Bracket trick (hos[t]) so the pattern doesn't
-# self-match this invocation's own command line.
-pkill -f 'target/debug/restact-hos[t]' 2>/dev/null || true
-sleep 0.2
+# Defensive: a leftover restact-host on the suite's port (from an interrupted prior run) would
+# taint this run's assertions. Kill only a restact-host LISTENING on RESTACT_TEST_PORT (restact#300);
+# anything else holding the port is a hard preflight failure.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
+test_host_kill_port
+test_host_preflight
 LOG="${TMPDIR:-/tmp}/restact-spike.log"
 # RESTACT_OPENAPI_SPEC (ADR-0055): merges the sample library base document into
 # /openapi.json alongside the live generated parts — exercised below.
@@ -136,12 +137,12 @@ trap '[ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; kill $HOST 2>/dev/null; [ -n 
 # (~3.5 MB) monty Python runner (+ examples + docs renderer) at bootstrap before
 # binding — sub-second locally but minutes cold on a debug host. The poll breaks
 # the instant healthz responds, so the ceiling only bounds a genuinely stuck host.
-for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
-if ! curl -sf localhost:8080/healthz >/dev/null 2>&1; then
+for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+if ! curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1; then
   echo "host did not start within 300s; log follows:"; cat "$LOG" 2>/dev/null; exit 2
 fi
 
-B=localhost:8080
+B=localhost:$RESTACT_TEST_PORT
 # MOD-T8: the JSON content-type header used across the data-plane/object sections.
 # Set unconditionally (under `set -u`) — it was previously assigned ONLY inside the
 # JS/Python runner-gated blocks, so a fresh checkout without either runner aborted

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 # Object policy + property inheritance + accessor-verb dispatch (ADR-0031).
 #
 # Starts its own host over a durable store and asserts, on BOTH executor backends
@@ -21,7 +23,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
-B=localhost:8080
+B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-accessor.log"
 

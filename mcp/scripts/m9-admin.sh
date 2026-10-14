@@ -5,7 +5,7 @@
 # (run_deploy_round, run_deploy_auth_round) cover M9 task 2.
 #
 # Port/kill discipline: this suite runs its host on its OWN port and kills only by the PID lib.sh
-# recorded (`stop_host`) — it deliberately has no by-pattern kill (the older suites' `pkill -f`
+# recorded (`stop_host`) — it deliberately has no by-pattern kill (the older suites' by-path kill
 # lines would take down every other agent's host and bridge on a shared box).
 set -u
 cd "$(dirname "$0")/.." || exit 1

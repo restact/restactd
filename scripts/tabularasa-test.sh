@@ -22,15 +22,17 @@ cargo build -p tabularasa >/dev/null 2>&1 || { echo "tabularasa build failed"; e
 ./scripts/build-js-runner.sh >/dev/null 2>&1 || { echo "js-runner build failed (the demo needs the JS tier)"; exit 2; }
 
 say "Starting host"
-pkill -f target/debug/tabularasa 2>/dev/null || true
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
+test_host_kill_port "$RESTACT_TEST_PORT" tabularasa
+test_host_preflight "$RESTACT_TEST_PORT" tabularasa
 DATA="$(mktemp -d)"
 LOG="${TMPDIR:-/tmp}/tabularasa-test.log"
 RESTACT_DATA_DIR="$DATA" ./target/debug/tabularasa >"$LOG" 2>&1 &
 HOST=$!
 trap 'kill $HOST 2>/dev/null; rm -rf "$DATA"' EXIT
-for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
-curl -sf localhost:8080/healthz >/dev/null 2>&1 || { echo "host did not start; log:"; cat "$LOG"; exit 2; }
-B=localhost:8080
+for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 || { echo "host did not start; log:"; cat "$LOG"; exit 2; }
+B=localhost:$RESTACT_TEST_PORT
 
 say "Seeding the library"
 RESTACT_BASE_URL="http://$B" ./scripts/seed-library.sh >/dev/null || { echo "seed failed"; cat "$LOG"; exit 2; }

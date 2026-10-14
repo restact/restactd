@@ -20,7 +20,8 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
-B="${RESTACT_BASE:-http://127.0.0.1:8080}"
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
+B="${RESTACT_BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
 SECRET="plugins-e2e-secret"
 CLIENT="$ROOT/plugins/restact-client/skills"
 BUILDER="$ROOT/plugins/restact-builder/skills"

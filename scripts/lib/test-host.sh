@@ -1,0 +1,66 @@
+# shellcheck shell=bash
+# Shared port knob + port-scoped host cleanup for the black-box suites (restact#300).
+# Source it (never execute it), from a script that lives in scripts/:
+#     . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
+# (mcp/scripts/lib.sh sources it for the MCP suites.)
+#
+# RESTACT_TEST_PORT   the loopback port the suite's primary host binds (default 8080, so CI is
+#                     unchanged). Set it to a free port where something else (e.g. a k3d load
+#                     balancer) owns 8080. Exported as RESTACT_BIND=127.0.0.1:$RESTACT_TEST_PORT,
+#                     so every host the suite starts binds there unless it sets its own RESTACT_BIND.
+#
+# Never kill hosts by binary-path pattern: that takes down every restact-host on
+# the machine, other sessions' included. Kill only a restact-host LISTENING on the suite's port.
+
+RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8080}"
+export RESTACT_TEST_PORT
+export RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT"
+
+# test_host_listeners PORT -> PIDs listening on PORT (may be empty even if the port is held, when
+# the holder belongs to another user, e.g. a docker-proxy).
+test_host_listeners() { lsof -tiTCP:"$1" -sTCP:LISTEN 2>/dev/null || true; }
+
+# test_host_port_in_use PORT -> status 0 if anything at all listens on PORT.
+test_host_port_in_use() {
+  if command -v ss >/dev/null 2>&1; then
+    [ -n "$(ss -H -ltn "sport = :$1" 2>/dev/null)" ]
+  else
+    [ -n "$(test_host_listeners "$1")" ]
+  fi
+}
+
+# test_host_kill_port [PORT [COMM_GLOB [SIGNAL]]] : SIGTERM (or SIGNAL, e.g. KILL) only processes listening on PORT (default
+# $RESTACT_TEST_PORT) whose command name matches COMM_GLOB (default restact-host*; an embedding
+# binary such as tabularasa passes its own name); anything else is reported and left alone.
+test_host_kill_port() {
+  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restact-host*}" sig="${3:-TERM}" pid comm killed=
+  for pid in $(test_host_listeners "$port"); do
+    comm="$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ')"
+    case "$comm" in
+      $glob) kill -"$sig" "$pid" 2>/dev/null && killed=1 ;;
+      *) echo "note: pid $pid ($comm) holds :$port and is not a restact-host; leaving it alone" >&2 ;;
+    esac
+  done
+  if [ -n "$killed" ]; then sleep 0.3; fi
+  return 0
+}
+
+# test_host_preflight [PORT [COMM_GLOB]] : exit 2 with a clear message if PORT is held by something that is
+# not a restact-host (a restact-host is left to the caller: kill it with test_host_kill_port, or
+# let the suite's own "already answers" guard refuse).
+test_host_preflight() {
+  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restact-host*}" pid comm holder= any=
+  for pid in $(test_host_listeners "$port"); do
+    any=1
+    comm="$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ')"
+    case "$comm" in $glob) ;; *) holder="$holder pid $pid ($comm)" ;; esac
+  done
+  if [ -z "$any" ] && test_host_port_in_use "$port"; then
+    holder=" an unidentifiable process (another user's or a container's, e.g. a k3d load balancer)"
+  fi
+  if [ -n "$holder" ]; then
+    echo "error: port $port is held by something that is not a restact-host:$holder" >&2
+    echo "       pick a free port: RESTACT_TEST_PORT=<free port> $0" >&2
+    exit 2
+  fi
+}

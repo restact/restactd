@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 # Object-binding modes (ADR-0030) — server-configurable verb↔object coupling.
 #
 # For each mode (implicit / auto-create / strict) this starts its own host over a
@@ -19,7 +21,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 RENDER=examples/render-html/target/wasm32-wasip1/release/render_html.wasm
-B=localhost:8080
+B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-objbind.log"
 

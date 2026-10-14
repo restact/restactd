@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 # Native verbs (ADR-0052) end-to-end over HTTP, on BOTH executor backends.
 #
 # Starts the host with RESTACT_DEMO_NATIVE=1, which registers the demo native verb
@@ -12,7 +14,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
-B=localhost:8080
+B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
 SECRET="native-secret-$$"
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-native.log"

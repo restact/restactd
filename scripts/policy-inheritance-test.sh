@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 # Prefix-inherited object policy (ADR-0062).
 #
 # Runs the host with an HS256 bearer secret + a durable data dir + the feature
@@ -32,7 +34,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 command -v openssl >/dev/null 2>&1 || { echo "this test needs openssl to mint JWTs"; exit 2; }
 
 SECRET="test-secret-$$"
-B=localhost:8080
+B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-policy-inherit.log"
 

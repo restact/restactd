@@ -24,12 +24,14 @@ echo "building host + demo guest (release host)…"
 cargo build --release -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
+test_host_preflight
 ./target/release/restact-host >/dev/null 2>&1 &
 HOST=$!
 trap 'kill $HOST 2>/dev/null' EXIT
-for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 
-B=localhost:8080
+B=localhost:$RESTACT_TEST_PORT
 curl -gs -o /dev/null -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bench:run"
 BODY="${TMPDIR:-/tmp}/restact-bench-body.txt"
 printf 'echo benchmark' > "$BODY"

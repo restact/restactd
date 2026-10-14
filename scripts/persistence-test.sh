@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 # Phase 4 Milestone C — durable-store persistence test (ADR-0016).
 #
 # Verifies an uploaded verb and its content-addressed module survive a host
@@ -29,12 +31,12 @@ trap cleanup EXIT
 start_host() {
   RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host >"$LOG" 2>&1 &
   HOST=$!
-  for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
 }
 stop_host() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
 
-B=localhost:8080
+B=localhost:$RESTACT_TEST_PORT
 
 say "Building host + demo"
 cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }

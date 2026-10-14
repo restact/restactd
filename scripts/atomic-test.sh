@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 # Atomic-invocation consistency (ADR-0013 level / ADR-0046, opt-in via
 # RESTACT_CONSISTENCY=atomic-invocation): ALL the data one verb invocation
 # mutates — its bound object's buffered writes AND its foreign `set-at` targets
@@ -27,7 +29,7 @@ cd "$ROOT"
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
-B=localhost:8080
+B=localhost:$RESTACT_TEST_PORT
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-atomic.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 

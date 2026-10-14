@@ -25,7 +25,9 @@ This installs (idempotently): the Rust toolchain and wasm target, the WebAssembl
 - **The host binds `127.0.0.1:8080`.** Only one instance at a time — restart by killing whatever
   is listening on that port (`lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill`), never
   `pkill -f target/debug/restact-host`, which matches by binary path and kills every restact-host
-  on the machine. Run it in the background when it must persist across steps.
+  on the machine. Run it in the background when it must persist across steps. The black-box
+  suites take `RESTACT_TEST_PORT=<free port>` (default 8080; `RESTACT_CONFORMANCE_PORT` is an alias
+  for `conformance-test.sh`) and clean up only a restact-host listening on that port.
 - **The workspace is just `host` + `conformance`.** `examples/` and `sdk/` are **excluded** — they
   build for `wasm32-wasip2` with `cargo-component`, not the host toolchain.
 - **The JavaScript tier** ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)) is
@@ -99,7 +101,7 @@ host specifically. **Both must stay green on both executor backends.**
 ### Against an arbitrary server
 
 The `conformance-test.sh` wrapper builds + starts its **own** host on localhost and pins the runner
-to `http://127.0.0.1:8080`, so it ignores an externally-set `RESTACT_BASE_URL`. To test an **external**
+to `http://127.0.0.1:$RESTACT_TEST_PORT` (default 8080), so it ignores an externally-set `RESTACT_BASE_URL`. To test an **external**
 server, run the runner **binary** directly (it honors `RESTACT_BASE_URL`):
 
 ```sh

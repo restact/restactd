@@ -41,11 +41,12 @@ one.
   *listening on that port* — `lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill` — **never**
   `pkill -f target/debug/restact-host`: that regex matches by binary path, not port, so it kills
   every restact-host on the machine, including other sessions' hosts on unrelated ports (`make
-  kill` kills by port: `RESTACT_BIND`'s, default 8080). Run it in the background when you need it to persist across steps.
-  **On pathfinder the k3d `dev` load balancer owns `:8080`**, so run a local host on
-  `RESTACT_BIND=127.0.0.1:9180`. The black-box scripts hard-code `:8080`, and a dozen of them
-  `pkill -f` the host binary, so locally they fail or kill other sessions' hosts (restact#300). The
-  `verify-green` and `run-host` skills give the workarounds.
+  kill` kills by port: `RESTACT_BIND`'s, default 8080). Run it in the background when you need it
+  to persist across steps. **On pathfinder the k3d `dev` load balancer owns `:8080`**, so run a
+  local host on `RESTACT_BIND=127.0.0.1:9180` (the `run-host` skill). The black-box suites
+  (`scripts/*.sh`, `mcp/scripts/m*.sh`) honour `RESTACT_TEST_PORT=<free port>` (default 8080; use
+  9181+ so they don't reap a `run-host` host on 9180); their cleanup is port-scoped, never
+  `pkill -f`, and they exit 2 if a non-restact process holds the port (restact#300).
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
   **excluded from the Cargo workspace** (the workspace is `host` + `conformance` + `mcp` — the
   vendored verbsmith MCP bridge, see `mcp/CLAUDE.md`).

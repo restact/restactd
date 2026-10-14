@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ADR-0050 — active-active PostgreSQL backend test.
 #
-# Runs TWO host instances (nodes A:8080 and B:8081) against ONE PostgreSQL, and
+# Runs TWO host instances (nodes A:$RESTACT_TEST_PORT and B:$RESTACT_TEST_PORT+1; 8080/8081 by default) against ONE PostgreSQL, and
 # proves the cross-node guarantees the in-memory backend can't give: shared state,
 # no lost updates under concurrent writers, cross-node idempotency replay, async-op
 # visibility, cross-node SSE, and a cluster-wide (not per-node) quota.
@@ -21,8 +21,11 @@ LOGA="${TMPDIR:-/tmp}/restact-pg-A.log"
 LOGB="${TMPDIR:-/tmp}/restact-pg-B.log"
 PASS=0
 FAIL=0
-A=127.0.0.1:8080
-B=127.0.0.1:8081
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
+PORT_A="$RESTACT_TEST_PORT"; PORT_B="${RESTACT_TEST_PORT_B:-$((RESTACT_TEST_PORT + 1))}"
+test_host_preflight "$PORT_A"; test_host_preflight "$PORT_B"
+A=127.0.0.1:$PORT_A
+B=127.0.0.1:$PORT_B
 SECRET="restact-pg-test-secret"
 PG_CONTAINER=""
 # The throwaway postgres:16 offers no TLS; the host now refuses a plaintext/downgradeable
@@ -41,14 +44,16 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 # that doesn't exit in the grace window is SIGKILLed anyway, so a wedged host can't stall
 # the suite. Normal/CI runs (flag unset) go straight to SIGKILL, unchanged.
 stop_hosts() {
+  # Port-scoped (restact#300): only a restact-host listening on node A's or B's port, never a
+  # by-path pattern that would take down other sessions' hosts.
   if [ -n "${RESTACT_TEST_GRACEFUL:-}" ]; then
-    pkill -TERM -f "target/debug/restact-host" 2>/dev/null
+    test_host_kill_port "$PORT_A"; test_host_kill_port "$PORT_B"
     for _ in $(seq 1 30); do
-      pgrep -f "target/debug/restact-host" >/dev/null 2>&1 || break
+      [ -z "$(test_host_listeners "$PORT_A")$(test_host_listeners "$PORT_B")" ] && break
       sleep 0.1
     done
   fi
-  pkill -9 -f "target/debug/restact-host" 2>/dev/null
+  test_host_kill_port "$PORT_A" 'restact-host*' KILL; test_host_kill_port "$PORT_B" 'restact-host*' KILL
 }
 
 cleanup() {
@@ -92,20 +97,17 @@ PY
 # propagation, not binding, and some assert an object stays ABSENT (Phase E's `bank`), so creating
 # the objects first would change what they test: pin implicit (restact#282).
 start_two() { # $1... extra env for both hosts
-  # Stop prior hosts BY NAME (gracefully under coverage, see stop_hosts) and BY PORT — a
-  # wedged host can survive and hold :8080, so the new node A fails to bind and requests
+  # Stop prior hosts BY PORT (gracefully under coverage, see stop_hosts) — a
+  # wedged host can survive and hold node A's port, so the new node A fails to bind and requests
   # hit a stale binary.
   stop_hosts
-  if command -v lsof >/dev/null 2>&1; then
-    for p in 8080 8081; do lsof -ti ":$p" 2>/dev/null | xargs -r kill -9 2>/dev/null; done
-  fi
   sleep 1
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
   local ha=$!
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restact-host >"$LOGB" 2>&1 &
   local hb=$!
   # Disown so bash doesn't print "Killed: 9" job-control noise when they're later
-  # replaced/cleaned (they're killed by name via pkill, not job control).
+  # replaced/cleaned (they're killed by port, not job control).
   disown "$ha" "$hb" 2>/dev/null || true
   for _ in $(seq 1 3000); do
     curl -sf "$A/healthz" >/dev/null 2>&1 && curl -sf "$B/healthz" >/dev/null 2>&1 && return 0
@@ -116,9 +118,6 @@ start_two() { # $1... extra env for both hosts
 
 start_one() { # $1... extra env for the single node (A) — used for the isolation phase
   stop_hosts
-  if command -v lsof >/dev/null 2>&1; then
-    for p in 8080 8081; do lsof -ti ":$p" 2>/dev/null | xargs -r kill -9 2>/dev/null; done
-  fi
   sleep 1
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
   local ha=$!
@@ -719,7 +718,7 @@ p2path=$(qB "{\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursorOrder
 # store across nodes. The verb is gated on an object; bob's read grant is changed on node A
 # and the very next invoke on node B must reflect it (no per-node cache), then the object is
 # deleted on A and B must fail closed. Needs RESTACT_DATABASE_URL (not runnable on a box
-# whose :8080/:8081 are taken; CI runs it).
+# whose node ports are taken; CI runs it).
 say "Phase M: readers:<path> evaluated live across nodes (ADR-0108 D7)"
 truncate_all
 start_two || exit 2

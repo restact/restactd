@@ -14,11 +14,12 @@
 # Env knobs:
 #   DEMO_NO_BROWSER=1   don't open a browser (CI / headless)
 #   DEMO_URL=<url>      page to open (default $BASE/demos.html)
-#   BASE=<url>          host base URL (default http://127.0.0.1:8080)
+#   BASE=<url>          host base URL (default http://127.0.0.1:$RESTACT_TEST_PORT, port default 8080)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
 
-BASE="${BASE:-http://127.0.0.1:8080}"
+BASE="${BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
 HOST_BIN="target/debug/restact-host"
 LOG="${TMPDIR:-/tmp}/restact-demo.log"
 
@@ -42,10 +43,10 @@ fi
   || echo "note: Python runner not built — the Python playground examples will be skipped (scripts/build-py-runner.sh)" >&2
 
 # ---------------------------------------------------------------------------
-# Start the host (only one instance binds :8080 at a time).
+# Start the host (only one instance binds :$RESTACT_TEST_PORT at a time).
 # ---------------------------------------------------------------------------
 say "stopping any running host"
-pkill -f "$HOST_BIN" 2>/dev/null || true
+test_host_kill_port
 for _ in $(seq 1 50); do
   curl -fsS -o /dev/null --max-time 1 "$BASE/healthz" 2>/dev/null || break
   sleep 0.1
@@ -56,7 +57,7 @@ RESTACT_BUILTIN_SITE=1 RESTACT_DEMO_NATIVE=1 "$HOST_BIN" >"$LOG" 2>&1 &
 HOST_PID=$!
 cleanup() {
   kill "$HOST_PID" 2>/dev/null || true
-  pkill -f "$HOST_BIN" 2>/dev/null || true
+  test_host_kill_port
 }
 trap cleanup EXIT INT TERM
 
