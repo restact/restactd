@@ -33,9 +33,11 @@ test_host_port_in_use() {
 # $RESTACT_TEST_PORT) whose command name matches COMM_GLOB (default restact-host*; an embedding
 # binary such as tabularasa passes its own name); anything else is reported and left alone.
 test_host_kill_port() {
-  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restact-host*}" sig="${3:-TERM}" pid comm killed=
+  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restact-host*}" sig="${3:-TERM}" pid comm killed=''
   for pid in $(test_host_listeners "$port"); do
-    comm="$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ')"
+    comm="$(ps -o comm= -p "$pid" 2>/dev/null)" || continue   # exited since lsof
+    comm="${comm##*/}"; comm="${comm// /}"                     # macOS prints the full path
+    # shellcheck disable=SC2254  # COMM_GLOB is an intentional glob
     case "$comm" in
       $glob) kill -"$sig" "$pid" 2>/dev/null && killed=1 ;;
       *) echo "note: pid $pid ($comm) holds :$port and is not a restact-host; leaving it alone" >&2 ;;
@@ -49,10 +51,12 @@ test_host_kill_port() {
 # not a restact-host (a restact-host is left to the caller: kill it with test_host_kill_port, or
 # let the suite's own "already answers" guard refuse).
 test_host_preflight() {
-  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restact-host*}" pid comm holder= any=
+  local port="${1:-$RESTACT_TEST_PORT}" glob="${2:-restact-host*}" pid comm holder='' any=''
   for pid in $(test_host_listeners "$port"); do
+    comm="$(ps -o comm= -p "$pid" 2>/dev/null)" || continue   # exited since lsof
     any=1
-    comm="$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ')"
+    comm="${comm##*/}"; comm="${comm// /}"                     # macOS prints the full path
+    # shellcheck disable=SC2254  # COMM_GLOB is an intentional glob
     case "$comm" in $glob) ;; *) holder="$holder pid $pid ($comm)" ;; esac
   done
   if [ -z "$any" ] && test_host_port_in_use "$port"; then

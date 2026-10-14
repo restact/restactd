@@ -22,7 +22,7 @@ cargo build -p tabularasa >/dev/null 2>&1 || { echo "tabularasa build failed"; e
 ./scripts/build-js-runner.sh >/dev/null 2>&1 || { echo "js-runner build failed (the demo needs the JS tier)"; exit 2; }
 
 say "Starting host"
-. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_kill_port "$RESTACT_TEST_PORT" tabularasa
 test_host_preflight "$RESTACT_TEST_PORT" tabularasa
 DATA="$(mktemp -d)"

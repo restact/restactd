@@ -119,7 +119,7 @@ say "Starting host"
 # Defensive: a leftover restact-host on the suite's port (from an interrupted prior run) would
 # taint this run's assertions. Kill only a restact-host LISTENING on RESTACT_TEST_PORT (restact#300);
 # anything else holding the port is a hard preflight failure.
-. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_kill_port
 test_host_preflight
 LOG="${TMPDIR:-/tmp}/restact-spike.log"
@@ -132,7 +132,7 @@ HOST=$!
 # for the host to finish draining + writing its profraw, so an instrumented binary's
 # coverage counters are flushed before the report runs (a not-waited or SIGKILL'd host
 # leaves a 0-byte profraw).
-trap '[ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; kill $HOST 2>/dev/null; [ -n "${RESTACT_TEST_GRACEFUL:-}" ] && wait $HOST 2>/dev/null' EXIT
+trap '[ -n "${GC_PROBE:-}" ] && rm -f "$GC_PROBE"; kill $HOST 2>/dev/null; [ -n "${DHOST:-}" ] && kill "$DHOST" 2>/dev/null; [ -n "${RESTACT_TEST_GRACEFUL:-}" ] && wait $HOST 2>/dev/null' EXIT
 # Generous window: a cold CI runner AOT-compiles the JS runner AND the larger
 # (~3.5 MB) monty Python runner (+ examples + docs renderer) at bootstrap before
 # binding — sub-second locally but minutes cold on a debug host. The poll breaks
@@ -846,6 +846,7 @@ else
   }
   DA="$(d_mint alice)"; DBOB="$(d_mint bob)"
   DLOG="${TMPDIR:-/tmp}/restact-spike-deleg.log"
+  test_host_kill_port "$DPORT"   # reap a leftover delegation host from an interrupted run (different secret)
   RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restact-host >"$DLOG" 2>&1 &
   DHOST=$!
   for _ in $(seq 1 600); do curl -sf "$DB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done

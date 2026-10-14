@@ -17,7 +17,7 @@
 #   BASE=<url>          host base URL (default http://127.0.0.1:$RESTACT_TEST_PORT, port default 8080)
 set -euo pipefail
 cd "$(dirname "$0")/.."
-. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 
 BASE="${BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
 HOST_BIN="target/debug/restact-host"

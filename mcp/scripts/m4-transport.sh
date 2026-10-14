@@ -18,7 +18,7 @@ require_host_bin
 require_js_runner
 
 # Port-scoped (restact#300): only a restact-host listening on RESTACT_TEST_PORT; the old
-# old by-binary-path kill took out every host/bridge on the machine.
+# the old by-binary-path kill took out every host/bridge on the machine.
 test_host_kill_port
 test_host_preflight
 
@@ -39,6 +39,7 @@ DATA_DIR2=""
 # (stale-host guard, temp data dir, healthz poll) parameterized on BASE2/RESTACT_BIND instead of
 # lib.sh's single $BASE/default bind.
 start_host2() {
+  test_host_kill_port "$PORT2"   # reap a leftover host 2 from an interrupted run
   if curl -fsS "$BASE2/healthz" >/dev/null 2>&1; then
     echo "stale host2 already answering $BASE2/healthz before start_host2"
     return 1
@@ -190,6 +191,7 @@ BRIDGE_LOG=""
 start_http_bridge() {
   local port="$1"
   shift
+  test_host_kill_port "$port" 'verbsmith*'   # a stale bridge would satisfy wait_http_listening
   BRIDGE_LOG=$(mktemp)
   env VERBSMITH_LISTEN="127.0.0.1:$port" "$@" "$VBIN" >"$BRIDGE_LOG" 2>&1 &
   BRIDGE_PID=$!

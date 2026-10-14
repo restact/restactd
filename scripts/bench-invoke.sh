@@ -24,7 +24,7 @@ echo "building host + demo guest (release host)…"
 cargo build --release -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 
-. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_preflight
 ./target/release/restact-host >/dev/null 2>&1 &
 HOST=$!

@@ -21,7 +21,7 @@ LOGA="${TMPDIR:-/tmp}/restact-pg-A.log"
 LOGB="${TMPDIR:-/tmp}/restact-pg-B.log"
 PASS=0
 FAIL=0
-. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 PORT_A="$RESTACT_TEST_PORT"; PORT_B="${RESTACT_TEST_PORT_B:-$((RESTACT_TEST_PORT + 1))}"
 test_host_preflight "$PORT_A"; test_host_preflight "$PORT_B"
 A=127.0.0.1:$PORT_A
@@ -43,16 +43,21 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 # profraw, which is why functional coverage of pg/*.rs would otherwise read 0%. Any host
 # that doesn't exit in the grace window is SIGKILLed anyway, so a wedged host can't stall
 # the suite. Normal/CI runs (flag unset) go straight to SIGKILL, unchanged.
+PG_PIDS=()   # every host PID we started (a booting/draining host is not listening yet)
 stop_hosts() {
-  # Port-scoped (restact#300): only a restact-host listening on node A's or B's port, never a
-  # by-path pattern that would take down other sessions' hosts.
+  local p
+  # By PID first (covers a host that is booting or draining and so holds no listener), then by
+  # port as a backstop. Never by binary-path pattern (restact#300).
   if [ -n "${RESTACT_TEST_GRACEFUL:-}" ]; then
+    for p in ${PG_PIDS[@]+"${PG_PIDS[@]}"}; do kill -TERM "$p" 2>/dev/null; done
     test_host_kill_port "$PORT_A"; test_host_kill_port "$PORT_B"
     for _ in $(seq 1 30); do
-      [ -z "$(test_host_listeners "$PORT_A")$(test_host_listeners "$PORT_B")" ] && break
-      sleep 0.1
+      for p in ${PG_PIDS[@]+"${PG_PIDS[@]}"}; do kill -0 "$p" 2>/dev/null && continue 2; done
+      break
     done
   fi
+  for p in ${PG_PIDS[@]+"${PG_PIDS[@]}"}; do kill -KILL "$p" 2>/dev/null; done
+  PG_PIDS=()
   test_host_kill_port "$PORT_A" 'restact-host*' KILL; test_host_kill_port "$PORT_B" 'restact-host*' KILL
 }
 
@@ -103,9 +108,9 @@ start_two() { # $1... extra env for both hosts
   stop_hosts
   sleep 1
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
-  local ha=$!
+  local ha=$!; PG_PIDS+=("$ha")
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restact-host >"$LOGB" 2>&1 &
-  local hb=$!
+  local hb=$!; PG_PIDS+=("$hb")
   # Disown so bash doesn't print "Killed: 9" job-control noise when they're later
   # replaced/cleaned (they're killed by port, not job control).
   disown "$ha" "$hb" 2>/dev/null || true
@@ -120,7 +125,7 @@ start_one() { # $1... extra env for the single node (A) — used for the isolati
   stop_hosts
   sleep 1
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
-  local ha=$!
+  local ha=$!; PG_PIDS+=("$ha")
   disown "$ha" 2>/dev/null || true
   for _ in $(seq 1 3000); do
     curl -sf "$A/healthz" >/dev/null 2>&1 && return 0

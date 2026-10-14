@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -20,6 +20,11 @@ for _ in $(seq 1 50); do
   [ -z "$(test_host_listeners "$RESTACT_TEST_PORT")" ] && break
   sleep 0.1
 done
+
+if [ -n "$(test_host_listeners "$RESTACT_TEST_PORT")" ]; then
+  say "host did not exit — sending SIGKILL"
+  test_host_kill_port "$RESTACT_TEST_PORT" 'restact-host*' KILL
+fi
 
 if [ -n "$(test_host_listeners "$RESTACT_TEST_PORT")" ]; then
   say "something still listens on :$RESTACT_TEST_PORT (not a restact-host, or it ignored SIGTERM); left alone"
