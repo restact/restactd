@@ -34,8 +34,10 @@ make tests pass.
   any compliant server and skip cleanly on one that doesn't advertise it.
 - **A test that holds or intercepts something asserts the intercept fired**, so a later route or
   name change breaks it loudly instead of degrading it into a vacuous pass.
-- **Ports:** suites that start their own host use their own port; on pathfinder the k3d load
-  balancer owns `:8080`, so never add a new hard-coded `:8080` dependency.
+- **Ports:** a suite that starts its own host sources `scripts/lib/test-host.sh` and binds
+  `RESTACT_TEST_PORT` (default 8080; on pathfinder the k3d load balancer owns `:8080`, so run with
+  9181+). Never add a hard-coded `:8080`, and never `pkill -f` a binary path: clean up with the
+  helper's port-scoped `test_host_kill_port`.
 - **Never implement production code**, even trivially. If making a test pass requires a one-line
   production change, note it in your report for the implementer instead — this is the structural
   TDD boundary the orchestrator relies on.

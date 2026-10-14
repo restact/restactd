@@ -27,19 +27,23 @@ is touched, `make postgres-test`. Rust bumps also need the postgres and openbao 
 
 ## The pathfinder port caveat (read before running a black-box suite)
 
-On pathfinder the k3d `dev` cluster's load balancer owns `0.0.0.0:8080`. About 35 scripts under
-`scripts/` and `mcp/scripts/` hard-code `:8080`, so a suite that starts its own host there fails
-at bind time (or, worse, its health poll hits k3d's Traefik and gets a 404). Options, in order:
+On pathfinder the k3d `dev` cluster's load balancer owns `0.0.0.0:8080`, so a suite left on its
+default port fails its preflight (exit 2, naming the process that holds the port). Options, in order:
 
-1. Use the suite's port override where it has one: `RESTACT_CONFORMANCE_PORT=9180 make conformance`.
+1. Point the suite at a free port: `RESTACT_TEST_PORT=9181 make <suite>` (every script under
+   `scripts/` and `mcp/scripts/` honours it; `RESTACT_CONFORMANCE_PORT` still wins for
+   conformance). Use 9181 or higher: 9180 is the `run-host` skill's port, and a suite reaps a
+   restact-host it finds on its own port. Some suites also use port+1 (postgres node B, m4's
+   second host) or fixed ports (spike-smoke's delegation host on 8087, m4's HTTP bridge on
+   18080), so check those are free too.
 2. Push the branch and let CI run `suites` on `arc-restact` — that is the authoritative run.
 3. Only with Chris's OK: `k3d cluster stop dev` (it holds the local registry and app-run deploy
    targets, so leaving it up is the default).
 
-**Also: a dozen scripts `pkill -f` the host binary path** (spike-smoke, demo, `mcp/scripts/m0`–`m8`), which kills
-*every* restact-host on the machine — including other sessions' hosts. Before running one locally,
-check `pgrep -af restact-host` for hosts you don't own, and if any exist, don't run it locally —
-ask, or let CI run it.
+Suite cleanup is port-scoped (`scripts/lib/test-host.sh`): a suite kills only a restact-host
+(or, for m4, a verbsmith) listening on a port it owns, never a host elsewhere on the machine, and
+never anything that is not a restact-host (restact#300). Two sessions still must not run suites on
+the same port at the same time.
 
 ## When a leg goes red
 
