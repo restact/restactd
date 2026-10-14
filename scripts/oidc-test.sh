@@ -104,6 +104,8 @@ start_jwks() {
   return 1
 }
 start_host() {
+  # ADR-0113: an authenticated host defaults to strict; this script's fixtures deploy onto absent objects, so pin implicit (measured: 409 on every deploy otherwise)
+  RESTACT_OBJECT_BINDING=implicit \
   RESTACT_OIDC_ISSUER="$OIDC_ISS" \
   RESTACT_OIDC_JWKS_URL="http://127.0.0.1:$JWKS_PORT/jwks" \
   RESTACT_OIDC_AUDIENCE="$OIDC_AUD" \

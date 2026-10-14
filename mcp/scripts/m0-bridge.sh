@@ -154,6 +154,10 @@ run_auth_round() {
 
   start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
 
+  # This host signs tokens, so it defaults to strict object binding (restact#282): a verb deploys only
+  # onto an existing object its subject owns. wiz creates the demo object first.
+  req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$WIZ_JWT"
+  is_2xx || bad "create demo object as wiz ($RC): $BODY"
   deploy_js "demo:greet" function "" "$WIZ_JWT" "$GREET_JS"
   if [ "$RC" = 201 ]; then ok "seed demo:greet as wiz (201)"; else bad "seed demo:greet as wiz ($RC): $BODY"; fi
 

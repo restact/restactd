@@ -277,9 +277,11 @@ impl AppState {
     /// deny anonymous owner-gated mutation, matching the draft's "ANY authentication
     /// configured" rule. Otherwise anonymous could seize anonymously-owned resources.
     pub(crate) fn auth_configured(&self) -> bool {
-        self.jwt_secret.is_some()
-            || self.oidc.is_some()
-            || self.trusted_headers.subject_header.is_some()
+        crate::policy::auth_configured(
+            self.jwt_secret.is_some(),
+            self.oidc.is_some(),
+            self.trusted_headers.subject_header.is_some(),
+        )
     }
 }
 

@@ -129,14 +129,15 @@ run_against() {
   kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=
 }
 
+# restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
 # Backend 1: in-process (default in-memory store), HS256 auth enabled.
 run_against "in-process executor" \
-  env RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
 
 # Backend 2: per-request worker process isolation (needs a durable data dir).
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
 run_against "process-isolation worker (ADR-0019)" \
-  env RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" \
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" \
   RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
 rm -rf "$DATA"
 

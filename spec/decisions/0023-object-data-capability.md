@@ -176,3 +176,11 @@ intersection); `list` (enumerate children/properties); binary (non-UTF-8) proper
 atomic-invocation/transactional consistency for cross-tree data mutations. (`get-at` — read up the
 parent chain / other ACL-permitted paths — is now implemented.) Tracked in
 [`DEFERRED.md`](../../DEFERRED.md).
+
+## Amendment (restact#284, ADR-0112): a declared property's ACL only narrows
+
+The sentences that make a declared property's ACL authoritative, or independent of the object's own
+policy or ownership, are withdrawn (here: "a declared property follows its own write ACL, which is authoritative"). A declared member must satisfy the object's own write (or read)
+grant AND its ACL; the ACL can only narrow. `owner` in a property ACL is the object's `$owner`, a
+`shared` read through an object path needs that object's `read`, and an inherited value needs the
+caller's read on the ancestor that holds it. See ADR-0112.

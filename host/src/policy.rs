@@ -49,9 +49,10 @@ pub enum ObjectBinding {
 }
 
 impl ObjectBinding {
-    /// Parse the `RESTACT_OBJECT_BINDING` value. Unset or unrecognized → the
-    /// backward-compatible `Implicit` (the caller may warn on an unrecognized
-    /// non-empty token rather than silently coercing).
+    /// Parse the `RESTACT_OBJECT_BINDING` value on a host with NO authentication
+    /// (test-only now: boot uses [`resolve_object_binding`], which also knows the
+    /// authenticated-host default, ADR-0113).
+    #[cfg(test)]
     pub fn from_env_str(s: Option<&str>) -> Self {
         match s.map(str::trim) {
             Some("auto-create") => ObjectBinding::AutoCreate,
@@ -71,6 +72,54 @@ impl ObjectBinding {
     /// deploy-time gate applies and object DELETE cascades to bound verbs.
     pub fn is_coupled(self) -> bool {
         matches!(self, ObjectBinding::AutoCreate | ObjectBinding::Strict)
+    }
+}
+
+/// Why [`resolve_object_binding`] chose the mode it did (restact#282, ADR-0113). The
+/// boot lines and tests key on this, never on re-parsing the raw string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingReason {
+    /// Unset/empty on a host with no authentication configured: today's `implicit`.
+    UnsetAnonymous,
+    /// Unset/empty on a host with authentication configured: `strict` (ADR-0113).
+    UnsetAuthenticated,
+    /// A recognized value, honored as given.
+    Explicit,
+    /// An unrecognized value on a host with no authentication: `implicit`, warned.
+    UnrecognizedAnonymous,
+    /// An unrecognized value on an authenticated host: falls back CLOSED to `strict`.
+    UnrecognizedAuthenticated,
+}
+
+/// "Is authentication configured?" — the draft's own phrase (§Authorization): ANY of
+/// an HS256 secret, an OIDC verifier, or a trusted forwarded-identity header. The ONE
+/// definition: `AppState::auth_configured`, the `RESTACT_ADMIN_REOWN` parse and the
+/// object-binding resolver all call this, so they can never disagree. Callable at
+/// boot, before any `AppState` exists.
+pub fn auth_configured(jwt_secret: bool, oidc: bool, trusted_header: bool) -> bool {
+    jwt_secret || oidc || trusted_header
+}
+
+/// Resolve `RESTACT_OBJECT_BINDING` (read once at boot, server process only) against
+/// whether authentication is configured (restact#282, ruling 125):
+/// unset/empty -> `strict` when authenticated, else `implicit`; an explicit
+/// `implicit` is honored (the caller warns when authenticated); `auto-create` and
+/// `strict` as given; an unrecognized value -> `strict` when authenticated (a typo is
+/// not an explicit choice), else `implicit`.
+pub fn resolve_object_binding(
+    raw: Option<&str>,
+    auth_configured: bool,
+) -> (ObjectBinding, BindingReason) {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None if auth_configured => (ObjectBinding::Strict, BindingReason::UnsetAuthenticated),
+        None => (ObjectBinding::Implicit, BindingReason::UnsetAnonymous),
+        Some("implicit") => (ObjectBinding::Implicit, BindingReason::Explicit),
+        Some("auto-create") => (ObjectBinding::AutoCreate, BindingReason::Explicit),
+        Some("strict") => (ObjectBinding::Strict, BindingReason::Explicit),
+        Some(_) if auth_configured => {
+            (ObjectBinding::Strict, BindingReason::UnrecognizedAuthenticated)
+        }
+        Some(_) => (ObjectBinding::Implicit, BindingReason::UnrecognizedAnonymous),
     }
 }
 
@@ -469,6 +518,15 @@ pub struct PropAcl {
 }
 
 impl PropAcl {
+    /// Whether the read ACL admits `principal` without consulting any row: a
+    /// matcher that needs the object (`owner`, `prop:`) or a verb-policy-only one
+    /// never counts, so a `true` here holds for every object the property could sit on.
+    pub fn statically_admits_read(&self, principal: &Principal) -> bool {
+        self.read.iter().any(|s| match s {
+            Subject::Owner | Subject::Prop(_) | Subject::Readers(_) | Subject::Never => false,
+            other => other.matches_ctx(principal, "", None),
+        })
+    }
     /// Default: world-readable, owner-writable (mirrors the MOO verb default).
     pub fn default_acl() -> Self {
         Self { read: vec![Subject::Public], write: vec![Subject::Owner] }
@@ -924,5 +982,34 @@ mod tests {
         std::env::set_var(VAR, "sub:alice,readers:x");
         assert!(parse_admin_matchers(VAR).is_none());
         std::env::remove_var(VAR);
+    }
+
+    #[test]
+    fn auth_predicate_is_any_of_the_three_inputs() {
+        assert!(!auth_configured(false, false, false));
+        assert!(auth_configured(true, false, false));
+        assert!(auth_configured(false, true, false));
+        assert!(auth_configured(false, false, true));
+    }
+
+    #[test]
+    fn object_binding_resolver_follows_the_adr0113_table() {
+        use BindingReason::*;
+        use ObjectBinding::*;
+        let r = resolve_object_binding;
+        assert_eq!(r(None, false), (Implicit, UnsetAnonymous));
+        assert_eq!(r(Some(""), false), (Implicit, UnsetAnonymous));
+        assert_eq!(r(Some("  "), false), (Implicit, UnsetAnonymous));
+        assert_eq!(r(None, true), (Strict, UnsetAuthenticated));
+        assert_eq!(r(Some(""), true), (Strict, UnsetAuthenticated));
+        assert_eq!(r(Some("implicit"), false), (Implicit, Explicit));
+        assert_eq!(r(Some(" implicit "), true), (Implicit, Explicit));
+        assert_eq!(r(Some("auto-create"), true), (AutoCreate, Explicit));
+        assert_eq!(r(Some("auto-create"), false), (AutoCreate, Explicit));
+        assert_eq!(r(Some("strict"), false), (Strict, Explicit));
+        assert_eq!(r(Some("strict"), true), (Strict, Explicit));
+        assert_eq!(r(Some("Implicit"), false), (Implicit, UnrecognizedAnonymous));
+        assert_eq!(r(Some("bogus"), true), (Strict, UnrecognizedAuthenticated));
+        assert_eq!(r(Some("IMPLICIT"), true), (Strict, UnrecognizedAuthenticated));
     }
 }

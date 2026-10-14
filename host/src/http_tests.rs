@@ -4864,6 +4864,62 @@ async fn policy_inheritance_end_to_end_grant_matrix() {
     assert_eq!(get_as(&st, "/v1/ws/pages/p2", &alice).await.0, StatusCode::OK);
 }
 
+/// restact#251 (regression pin, NO standard change): with inheritance ON, an editor who
+/// holds a write grant through the governing anchor (not its owner) must not be able to
+/// rewrite `$policy` on a nested object that carries its OWN policy — draft: managing a
+/// descendant's policy under a governing anchor "MUST require the anchor's owner". The
+/// inheritance-OFF case (the `write` policy governs) is spec-conformant and not tested here.
+#[tokio::test]
+async fn policy_inheritance_editor_cannot_rewrite_nested_objects_own_policy() {
+    let st = auth_state_inherit();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    // A nested object with its OWN policy that also admits bob to write.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/pages/p9",
+            &alice,
+            br#"{"body":"x","$policy":{"read":["owner","sub:bob"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    // bob is an editor, not the anchor's owner: rewriting the nested policy is a MANAGE act.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/pages/p9",
+            &bob,
+            br#"{"$policy":{"read":["public"],"write":["public"],"delete":["public"]}}"#
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "an editor must not rewrite a governed descendant's own policy"
+    );
+    // The anchor's owner still can.
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws/pages/p9",
+            &alice,
+            br#"{"$policy":{"read":["owner","sub:bob"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+}
+
 // ---- Governed creation over HTTP (ADR-0085) --------------------------------
 
 #[tokio::test]
@@ -19075,4 +19131,756 @@ async fn server_boot_refuses_when_rekey_put_fails() {
         Err(_) => {}
         Ok(_) => panic!("a failed boot re-key put must refuse to boot, but the server executor was built (store rows {before:?})"),
     }
+}
+
+// ======================================================================
+// Hardening batch (restact#284 / ruling 124): a declared property's ACL may
+// only NARROW the object's own grant. Tests written FIRST; each fails on the
+// unfixed host because the declared-member arm consults the ACL alone.
+// ======================================================================
+
+/// An HS256-auth state in ATOMIC-INVOCATION mode (ADR-0046) over the plain
+/// executor (no JS runner needed: the obj-probe wasm drives `set`/`setat`).
+fn hb_atomic_auth_state() -> Arc<AppState> {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_atomic_invocation(true);
+    mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default())
+}
+
+/// `PUT` a JSON body with an `If-Match` precondition as a bearer principal.
+async fn hb_put_if_match(
+    st: &Arc<AppState>,
+    uri: &str,
+    token: &str,
+    body: &[u8],
+    if_match: &str,
+) -> StatusCode {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::IF_MATCH, if_match)
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    send(st, req).await.0
+}
+
+/// carol (NOT the object's owner) declares `pub` read/write=public on `cnar/{id}`;
+/// alice creates `cnar/1` (default policy: owner-only write).
+async fn hb_cnar_fixture(st: &Arc<AppState>, obj: &[u8]) -> (String, String, String) {
+    let alice = tok("alice");
+    let bob = tok("bob");
+    let carol = tok("carol");
+    deploy_demo_as(st, "verb=cnar/{id}:probe&kind=action&exec=public", &carol, obj).await;
+    assert_eq!(
+        put_json_as(
+            st,
+            "/v1/cnar/{id}:probe/props",
+            &carol,
+            br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}},{"name":"tight","acl":{"read":["public"],"write":["owner"]}}]"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(st, "/v1/cnar/1", &alice, br#"{"seed":"0"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    (alice, bob, carol)
+}
+
+/// DATAPROP-NARROW-01 (data plane): bob's PUT of a declared public-write member on
+/// alice's default-policy object is 403, with and without `If-Match`, alone and mixed
+/// with an undeclared member; alice's own PUT is 204. RED today: bob gets 204.
+#[tokio::test]
+async fn narrow_http_declared_acl_cannot_widen_data_plane_put() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let (alice, bob, _carol) = hb_cnar_fixture(&st, &obj).await;
+
+    assert_eq!(
+        put_json_as(&st, "/v1/cnar/1", &bob, br#"{"pub":"x"}"#).await,
+        StatusCode::FORBIDDEN,
+        "bob has no write grant on alice's object; the declared ACL may only narrow"
+    );
+    // If-Match: the grant check fires, not a 412, and not a silent success.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/cnar/1")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let (_, h, _) = send(&st, req).await;
+    let etag = h.get(header::ETAG).expect("etag").to_str().unwrap().to_string();
+    assert_eq!(
+        hb_put_if_match(&st, "/v1/cnar/1", &bob, br#"{"pub":"x"}"#, &etag).await,
+        StatusCode::FORBIDDEN,
+        "conditional PUT by a principal without the grant is 403"
+    );
+    // Mixed declared + undeclared: all-or-nothing refusal.
+    assert_eq!(
+        put_json_as(&st, "/v1/cnar/1", &bob, br#"{"pub":"y","other":"z"}"#).await,
+        StatusCode::FORBIDDEN
+    );
+    let (_, b) = get_as(&st, "/v1/cnar/1", &alice).await;
+    assert!(
+        !b.contains("\"x\"") && !b.contains("\"y\"") && !b.contains("other"),
+        "nothing from a refused PUT persists: {b}"
+    );
+    // The owner holds both grants.
+    assert_eq!(
+        put_json_as(&st, "/v1/cnar/1", &alice, br#"{"pub":"mine"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (_, b) = get_as(&st, "/v1/cnar/1", &alice).await;
+    assert!(b.contains("mine"), "alice's value re-reads: {b}");
+}
+
+/// DATAPROP-NARROW-02: inside the grant the ACL still narrows. Once alice gives bob
+/// object-level write, his `pub` write passes (ACL public) while `tight`
+/// (write:[owner]) stays 403. PASSES for `tight` today; the `pub` half is the
+/// over-tightening guard. (The first assertion in the previous test is the RED one.)
+#[tokio::test]
+async fn narrow_http_acl_still_narrows_inside_the_grant() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = auth_state();
+    let (alice, bob, _carol) = hb_cnar_fixture(&st, &obj).await;
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/cnar/1",
+            &alice,
+            br#"{"$policy":{"read":["public"],"write":["owner","sub:bob"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/cnar/1", &bob, br#"{"pub":"bobs"}"#).await,
+        StatusCode::NO_CONTENT,
+        "both grants admit bob"
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/cnar/1", &bob, br#"{"tight":"no"}"#).await,
+        StatusCode::FORBIDDEN,
+        "the ACL (owner only) still narrows inside the object grant"
+    );
+}
+
+/// Operator-declared ROOT variant on top of #279: the operator may declare at root
+/// scope, but the declaration still cannot widen anyone's object. RED today: bob's
+/// PUT on alice's object succeeds.
+#[tokio::test]
+async fn narrow_http_operator_root_declaration_cannot_widen() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let st = with_reset_policy(auth_state(), &["sub:ops"]);
+    let ops = tok("ops");
+    let alice = tok("alice");
+    let bob = tok("bob");
+    deploy_demo_as(&st, "verb={id}:probe&kind=action&exec=public", &ops, &obj).await;
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/{id}:probe/props",
+            &ops,
+            br#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]"#
+        )
+        .await,
+        StatusCode::NO_CONTENT,
+        "the operator may declare at root scope (#279)"
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/anyobj", &alice, br#"{"seed":"0"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/anyobj", &bob, br#"{"pub":"x"}"#).await,
+        StatusCode::FORBIDDEN,
+        "a root-scope declaration may only narrow alice's object policy"
+    );
+}
+
+/// DATAPROP-NARROW-03 body: the verb plane. Shared by the conditional and the
+/// atomic-invocation test. bob invokes carol's public-execute verb bound to
+/// `cnar/1` (bound `set`) and his own verb (`set-at`): both `forbidden`, nothing
+/// persists; alice through the same verbs succeeds.
+async fn hb_narrow_verb_plane(st: &Arc<AppState>, obj: &[u8], bound: bool) {
+    let (alice, bob, _carol) = hb_cnar_fixture(st, obj).await;
+    if bound {
+        // Bound `set`.
+        let (s, body) = post_as(st, "/v1/cnar/1:probe", &bob, b"set pub y").await;
+        assert!(
+            s == StatusCode::FORBIDDEN && body.contains("forbidden"),
+            "bound set by a principal without the object grant: {s} {body}"
+        );
+    } else {
+        // `set-at` from bob's own verb.
+        deploy_demo_as(st, "verb=bobtool:probe&kind=action&exec=public", &bob, obj).await;
+        let (s, body) = post_as(st, "/v1/bobtool:probe", &bob, b"setat cnar/1 pub z").await;
+        assert!(
+            s == StatusCode::FORBIDDEN && body.contains("forbidden"),
+            "set-at by a principal without the object grant: {s} {body}"
+        );
+    }
+    let (_, d) = get_as(st, "/v1/cnar/1", &alice).await;
+    assert!(
+        !d.contains("\"y\"") && !d.contains("\"z\"") && !d.contains("pub"),
+        "refused verb writes persist nothing: {d}"
+    );
+    // The owner passes both grants through the same verb.
+    let (s, body) = post_as(st, "/v1/cnar/1:probe", &alice, b"set pub mine").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (_, d) = get_as(st, "/v1/cnar/1", &alice).await;
+    assert!(d.contains("mine"), "{d}");
+}
+
+#[tokio::test]
+async fn narrow_http_verb_plane_bound_set_conditional() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    hb_narrow_verb_plane(&auth_state(), &obj, true).await;
+}
+
+#[tokio::test]
+async fn narrow_http_verb_plane_set_at_conditional() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    hb_narrow_verb_plane(&auth_state(), &obj, false).await;
+}
+
+/// The same under `RESTACT_CONSISTENCY=atomic-invocation`: the buffer-time check and
+/// the foreign-commit check (`wasm_exec.rs` ~1101 / ~1560) must both carry the grant.
+#[tokio::test]
+async fn narrow_http_verb_plane_bound_set_atomic_invocation() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    hb_narrow_verb_plane(&hb_atomic_auth_state(), &obj, true).await;
+}
+
+#[tokio::test]
+async fn narrow_http_verb_plane_set_at_atomic_invocation() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    hb_narrow_verb_plane(&hb_atomic_auth_state(), &obj, false).await;
+}
+
+// ======================================================================
+// Hardening batch (restact#261): `obj.query` must not leak through ordering.
+// ======================================================================
+
+const HB_QUERY_SRC: &str = r#"function invoke(i){ var o = JSON.parse(i); return JSON.stringify(obj.query(o)); }"#;
+
+/// A JS auth state plus the deployed `ordq:run` query verb (public execute), and
+/// three public-read objects `ordq/1..3` written by `writer`, each carrying a
+/// read-hidden `secret` member (declared `read:[sub:alice]`) and a distinctive policy.
+async fn hb_query_fixture(writer: &str) -> Option<Arc<AppState>> {
+    let st = js_auth_state()?;
+    let alice = tok("alice");
+    let w = tok(writer);
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=ordq:run&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        HB_QUERY_SRC,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=ordq/{id}:decl&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ return "x"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ordq/{id}:decl/props",
+            &alice,
+            br#"[{"name":"secret","acl":{"read":["sub:alice"],"write":["public"]}}]"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    // The root object must exist and be readable for the verb to bind under strict/implicit.
+    for (id, sec) in [("1", "bbb"), ("2", "aaa"), ("3", "ccc")] {
+        let body = format!(
+            r#"{{"secret":"{sec}","note":"n","$policy":{{"read":["public"],"write":["owner","sub:zedmarker"],"delete":["owner"]}}}}"#
+        );
+        let s = put_json_as(&st, &format!("/v1/ordq/{id}"), &w, body.as_bytes()).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "seed ordq/{id}");
+    }
+    Some(st)
+}
+
+/// #261: `orderBy:"$policy"` handed a non-manager the raw policy of every row in
+/// `orderValue`. A reserved `$`-key must be refused (or order without returning the
+/// value); in no case may the raw policy reach bob. RED today.
+#[tokio::test]
+async fn query_order_by_policy_does_not_leak_raw_policy() {
+    let Some(st) = hb_query_fixture("alice").await else { return };
+    let bob = tok("bob");
+    let (s, body) = post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"$policy"}"#).await;
+    assert!(
+        !body.contains("zedmarker"),
+        "orderBy:$policy leaked the raw policy to a non-manager ({s}): {body}"
+    );
+}
+
+/// #261: `orderBy:"$provenance"` leaks who wrote each row and when. RED today.
+#[tokio::test]
+async fn query_order_by_provenance_does_not_leak_provenance() {
+    let Some(st) = hb_query_fixture("zedwriter").await else { return };
+    let bob = tok("bob");
+    let (s, body) =
+        post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"$provenance"}"#).await;
+    assert!(
+        !body.contains("zedwriter"),
+        "orderBy:$provenance leaked the writer to a non-manager ({s}): {body}"
+    );
+}
+
+/// #261: ordering by `$owner` (a reserved key) returns every row's owner. RED today.
+#[tokio::test]
+async fn query_order_by_owner_does_not_leak_owner() {
+    let Some(st) = hb_query_fixture("zedwriter").await else { return };
+    let bob = tok("bob");
+    let (s, body) = post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"$owner"}"#).await;
+    assert!(
+        !body.contains("zedwriter"),
+        "orderBy:$owner leaked the owner to a non-manager ({s}): {body}"
+    );
+}
+
+/// #261: a member hidden by a property read ACL orders as ABSENT and never appears
+/// in `orderValue`. bob cannot read `secret` (declared `read:[sub:alice]`); raw order
+/// would be 2 (aaa), 1 (bbb), 3 (ccc) with the values exposed. Expected: no value in
+/// the body and the rows in path order (all absent -> tied). RED today. The control
+/// asserts alice, who CAN read it, still gets the real ordering.
+#[tokio::test]
+async fn query_order_by_read_hidden_member_orders_as_absent() {
+    let Some(st) = hb_query_fixture("alice").await else { return };
+    let bob = tok("bob");
+    let (s, body) = post_as(&st, "/v1/ordq:run", &bob, br#"{"prefix":"ordq/","orderBy":"secret"}"#).await;
+    assert_eq!(s, StatusCode::OK, "ordering by a hidden member is not an error: {body}");
+    for v in ["aaa", "bbb", "ccc"] {
+        assert!(!body.contains(v), "hidden value {v} leaked via orderValue: {body}");
+    }
+    let p1 = body.find("ordq/1").expect("row 1");
+    let p2 = body.find("ordq/2").expect("row 2");
+    let p3 = body.find("ordq/3").expect("row 3");
+    assert!(
+        p1 < p2 && p2 < p3,
+        "all rows are tied (member absent for bob), so they come back in path order, not hidden-value order: {body}"
+    );
+    // Control: the reader of the member keeps the real ordering and value.
+    let alice = tok("alice");
+    let (s, body) = post_as(&st, "/v1/ordq:run", &alice, br#"{"prefix":"ordq/","orderBy":"secret"}"#).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains("aaa"), "alice reads secret: {body}");
+    assert!(
+        body.find("ordq/2").unwrap() < body.find("ordq/1").unwrap(),
+        "alice's order follows the member: {body}"
+    );
+}
+
+// ======================================================================
+// Hardening batch (restact#257): a verb's own writes through the wasm host
+// imports (`set`, `set-at`) must not create objects at the reserved delegation
+// paths `tokens/grants[/…]` and `tokens/exchange[/…]` (ADR-0109 D12).
+// ======================================================================
+
+fn hb_state_with_store(atomic: bool) -> (Arc<AppState>, Arc<MemStore>) {
+    let store = Arc::new(MemStore::new());
+    let mut exec = WasmtimeExecutor::new(store.clone()).expect("exec");
+    if atomic {
+        exec.set_atomic_invocation(true);
+    }
+    (
+        mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default()),
+        store,
+    )
+}
+
+const HB_RESERVED: &[&str] = &[
+    "tokens/grants",
+    "tokens/grants/x",
+    "tokens/grants/a/b",
+    "tokens/exchange",
+    "tokens/exchange/y",
+    "/tokens/grants/lead",
+];
+
+/// `set-at` from a verb bound elsewhere: refused as a policy denial (403
+/// `forbidden`), and no object appears at the path. RED today: it succeeds (200).
+async fn hb_reserved_set_at(atomic: bool) {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let (st, store) = hb_state_with_store(atomic);
+    let alice = tok("alice");
+    deploy_demo_as(&st, "verb=tool:probe&kind=action&exec=public", &alice, &obj).await;
+    for p in HB_RESERVED {
+        let cmd = format!("setat {p} k v");
+        let (s, body) = post_as(&st, "/v1/tool:probe", &alice, cmd.as_bytes()).await;
+        assert!(
+            s == StatusCode::FORBIDDEN && body.contains("forbidden"),
+            "set-at into reserved path {p:?} must be refused like a policy denial, got {s}: {body}"
+        );
+        let stored = store
+            .get_attrs(p.trim_matches('/'))
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        assert!(!stored, "an object was created at reserved path {p:?}");
+    }
+}
+
+#[tokio::test]
+async fn reserved_delegation_paths_refuse_verb_set_at_conditional() {
+    hb_reserved_set_at(false).await;
+}
+
+#[tokio::test]
+async fn reserved_delegation_paths_refuse_verb_set_at_atomic_invocation() {
+    hb_reserved_set_at(true).await;
+}
+
+/// Bound `set`: a verb whose OWN bound object is a reserved path. The verb is deployed
+/// on `tokens/grants/x` (the implicit binding admits the deploy; the HTTP route is
+/// shadowed by the grants handlers, so it is reached through `compose` from a plain
+/// verb), then writes `set k v`. The write must be refused like a policy denial and
+/// create no object. RED today.
+async fn hb_reserved_bound_set(atomic: bool) {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let (st, store) = hb_state_with_store(atomic);
+    let alice = tok("alice");
+    for p in ["tokens/grants/x", "tokens/exchange/y"] {
+        let (s, b) = upload_as(&st, &format!("verb={p}:probe&kind=action&exec=public"), &alice, &obj).await;
+        assert_eq!(s, StatusCode::CREATED, "deploy under {p}: {b}");
+    }
+    let (s, b) = upload_as(
+        &st,
+        "verb=tool:probe&kind=action&exec=public&calls=tokens/grants/x:probe,tokens/exchange/y:probe",
+        &alice,
+        &obj,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    for p in ["tokens/grants/x", "tokens/exchange/y"] {
+        let (s, body) =
+            post_as(&st, "/v1/tool:probe", &alice, format!("call {p}:probe set k v").as_bytes()).await;
+        assert!(
+            s != StatusCode::OK,
+            "bound set on reserved path {p:?} must be refused like a policy denial, got {s}: {body}"
+        );
+        let stored = store.get_attrs(p).map(|a| !a.is_empty()).unwrap_or(false);
+        assert!(!stored, "bound set created an object at reserved path {p:?}");
+    }
+}
+
+#[tokio::test]
+async fn reserved_delegation_paths_refuse_verb_bound_set_conditional() {
+    hb_reserved_bound_set(false).await;
+}
+
+#[tokio::test]
+async fn reserved_delegation_paths_refuse_verb_bound_set_atomic_invocation() {
+    hb_reserved_bound_set(true).await;
+}
+
+/// Control: an ordinary path next to the reserved ones is still writable by the same
+/// verb (the refusal is the reservation, not a blanket `tokens/` block).
+#[tokio::test]
+async fn reserved_delegation_paths_do_not_block_neighbours() {
+    let obj = require!(read_artifact(OBJ), "obj_probe.wasm");
+    let (st, _store) = hb_state_with_store(false);
+    let alice = tok("alice");
+    deploy_demo_as(&st, "verb=tool:probe&kind=action&exec=public", &alice, &obj).await;
+    for p in ["tokens/other", "tokens/grantsx", "tokens/exchanges"] {
+        let (s, body) = post_as(&st, "/v1/tool:probe", &alice, format!("setat {p} k v").as_bytes()).await;
+        assert_eq!(s, StatusCode::OK, "{p}: {body}");
+    }
+}
+
+// ======================================================================
+// Hardening batch (restact#262): the object size caps (key count, bytes) apply to
+// a verb's bound `obj.set` at EVERY consistency level, with the same refusal as the
+// data-plane PUT. One under the cap passes; one over is refused.
+// ======================================================================
+
+const HB_CAP_KEYS: usize = 1024; // wasm_exec::types::MAX_OBJECT_KEYS
+const HB_CAP_BYTES: usize = 1024 * 1024; // wasm_exec::types::MAX_OBJECT_BYTES
+
+/// Seed `capobj` (owner alice) with exactly `keys` stored members counting `$owner`
+/// (and no provenance record, which the cap excludes), whose serialized size is
+/// `bytes` (`sum(key.len + value.len)`).
+fn hb_seed_capped(store: &Arc<MemStore>, keys: usize, bytes: usize) {
+    use crate::store::Store as _;
+    let mut attrs = std::collections::BTreeMap::new();
+    attrs.insert("$owner".to_string(), "alice".to_string());
+    let mut used = "$owner".len() + "alice".len();
+    for i in 0..keys.saturating_sub(1) {
+        let k = format!("k{i:04}");
+        used += k.len();
+        attrs.insert(k, String::new());
+    }
+    // Pad one member so the total is exactly `bytes`.
+    assert!(used <= bytes, "fixture: {used} > {bytes}");
+    attrs.insert("k0000".to_string(), "p".repeat(bytes - used));
+    store.put_attrs("capobj", &attrs).expect("seed capobj");
+}
+
+async fn hb_cap_run(atomic: bool, keys: usize, bytes: usize, cmd: &str) -> (StatusCode, String, Arc<MemStore>, Arc<AppState>) {
+    let obj = read_artifact(OBJ).expect("obj_probe.wasm");
+    let (st, store) = hb_state_with_store(atomic);
+    let alice = tok("alice");
+    hb_seed_capped(&store, keys, bytes);
+    deploy_demo_as(&st, "verb=capobj:probe&kind=action&exec=public", &alice, &obj).await;
+    deploy_demo_as(&st, "verb=captool:probe&kind=action&exec=public", &alice, &obj).await;
+    // `setat capobj …` is driven from a verb bound elsewhere (a FOREIGN write); the
+    // plain commands run against the verb bound to `capobj` itself.
+    let route = if cmd.starts_with("setat") { "/v1/captool:probe" } else { "/v1/capobj:probe" };
+    let (s, b) = post_as(&st, route, &alice, cmd.as_bytes()).await;
+    (s, b, store, st)
+}
+
+async fn hb_key_cap(atomic: bool, foreign: bool) {
+    let (set_new, set_old) = if foreign {
+        ("setat capobj newkey v", "setat capobj k0001 v")
+    } else {
+        ("set newkey v", "set k0001 v")
+    };
+    if read_artifact(OBJ).is_none() {
+        eprintln!("  (skip) obj_probe.wasm unavailable");
+        return;
+    }
+    // One UNDER the cap: 1022 stored members + `$owner`... then adding one => exactly at the cap: passes.
+    let (s, b, _, _) = hb_cap_run(atomic, HB_CAP_KEYS - 1, 16384, set_new).await;
+    assert_eq!(s, StatusCode::OK, "adding the {HB_CAP_KEYS}th key is within the cap: {b}");
+    // Overwriting an existing key at the cap adds no key: passes.
+    let (s, b, _, _) = hb_cap_run(atomic, HB_CAP_KEYS, 16384, set_old).await;
+    assert_eq!(s, StatusCode::OK, "overwrite at the cap: {b}");
+    // One OVER the cap: refused with the data plane's status, nothing stored.
+    let (s, b, store, st) = hb_cap_run(atomic, HB_CAP_KEYS, 16384, set_new).await;
+    let put = put_json_as(&st, "/v1/capobj", &tok("alice"), br#"{"newkey":"v"}"#).await;
+    assert_eq!(put, StatusCode::PAYLOAD_TOO_LARGE, "sanity: the data-plane PUT refuses with 413");
+    assert!(
+        s != StatusCode::OK && b.contains("object-too-large"),
+        "the verb's write must be refused with the cap error (the PUT's 413 surfaces from a verb as \
+         422 object-too-large, as a foreign set-at already does), got {s}: {b}"
+    );
+    use crate::store::Store as _;
+    assert!(
+        !store.get_attrs("capobj").unwrap().contains_key("newkey"),
+        "the refused set stored nothing"
+    );
+}
+
+async fn hb_byte_cap(atomic: bool, foreign: bool) {
+    let cmd = if foreign { "setat capobj k vvv" } else { "set k vvv" };
+    if read_artifact(OBJ).is_none() {
+        eprintln!("  (skip) obj_probe.wasm unavailable");
+        return;
+    }
+    // `set k vvv`: adds "k".len()+"vvv".len() == 4 bytes. At cap-4 it lands exactly on the cap.
+    let (s, b, _, _) = hb_cap_run(atomic, 8, HB_CAP_BYTES - 4, cmd).await;
+    assert_eq!(s, StatusCode::OK, "landing exactly on the byte cap passes: {b}");
+    let (s, b, store, st) = hb_cap_run(atomic, 8, HB_CAP_BYTES - 3, cmd).await;
+    let big = r#"{"k":"vvv"}"#.to_string();
+    let put = put_json_as(&st, "/v1/capobj", &tok("alice"), big.as_bytes()).await;
+    assert_eq!(put, StatusCode::PAYLOAD_TOO_LARGE, "sanity: the data-plane PUT refuses with 413");
+    assert!(
+        s != StatusCode::OK && b.contains("object-too-large"),
+        "one byte over the cap must be refused with the cap error (422 object-too-large from a verb), got {s}: {b}"
+    );
+    use crate::store::Store as _;
+    assert!(
+        !store.get_attrs("capobj").unwrap().contains_key("k"),
+        "the refused set stored nothing"
+    );
+}
+
+/// RED today: the conditional bound `set` never runs the caps.
+#[tokio::test]
+async fn object_key_cap_applies_to_bound_set_conditional() {
+    hb_key_cap(false, false).await;
+}
+
+#[tokio::test]
+async fn object_byte_cap_applies_to_bound_set_conditional() {
+    hb_byte_cap(false, false).await;
+}
+
+/// Control: the atomic-invocation path already enforces the caps (passes today).
+#[tokio::test]
+async fn object_key_cap_applies_to_bound_set_atomic_invocation() {
+    hb_key_cap(true, false).await;
+}
+
+#[tokio::test]
+async fn object_byte_cap_applies_to_bound_set_atomic_invocation() {
+    hb_byte_cap(true, false).await;
+}
+
+/// Controls: a FOREIGN `set-at` already enforces both caps at both levels (these pass
+/// today and must keep passing once the bound `set` is fixed).
+#[tokio::test]
+async fn object_caps_apply_to_set_at_conditional() {
+    hb_key_cap(false, true).await;
+    hb_byte_cap(false, true).await;
+}
+
+#[tokio::test]
+async fn object_caps_apply_to_set_at_atomic_invocation() {
+    hb_key_cap(true, true).await;
+    hb_byte_cap(true, true).await;
+}
+
+// ======================================================================
+// Hardening fix round 1, C1 (ruling 124 / ADR-0112 D5): a verb's OWN creating
+// write must not lock it out of declared members of the object it is creating.
+// `$owner` is stamped only at commit, so every buffered check inside the
+// invocation has to treat the PENDING CREATOR (the invocation's effective
+// writer) as the object's ACL `owner`.
+// ======================================================================
+
+/// The JS state for the C1 tests at the requested consistency level, or `None`
+/// (skip) when the js-runner artifact is absent.
+fn hb_c1_state(atomic: bool) -> Option<Arc<AppState>> {
+    if atomic {
+        js_atomic_state()
+    } else {
+        js_auth_state()
+    }
+}
+
+/// Deploy a JS verb as `who` (public execute) and declare `props_json` on its route.
+async fn hb_c1_deploy(st: &Arc<AppState>, who: &str, route: &str, src: &str, props_json: &str) {
+    let (s, b) = upload_src_as(
+        st,
+        &format!("verb={route}&kind=action&exec=public&lang=text/javascript"),
+        who,
+        "text/javascript",
+        src,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(
+        put_json_as(st, &format!("/v1/{route}/props"), who, props_json.as_bytes()).await,
+        StatusCode::NO_CONTENT
+    );
+}
+
+/// Two bound `set`s of default-ACL (`write:[owner]`) declared members of a NEW
+/// object, then a re-set of the first: all three must succeed.
+async fn hb_c1_two_sets(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "pnew/{id}:two",
+        r#"function invoke(i){ obj.set("a","1"); obj.set("b","2"); obj.set("a","3"); return obj.get("a")+","+obj.get("b"); }"#,
+        r#"[{"name":"a"},{"name":"b"}]"#,
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/pnew/1:two", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "the creating verb's own declared writes: {b}");
+    assert!(b.contains("3,2"), "{b}");
+    let (s, d) = get_as(&st, "/v1/pnew/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert!(d.contains("\"a\":\"3\"") && d.contains("\"b\":\"2\""), "{d}");
+}
+
+#[tokio::test]
+async fn c1_creating_verb_may_set_two_declared_members_conditional() {
+    hb_c1_two_sets(false).await;
+}
+
+#[tokio::test]
+async fn c1_creating_verb_may_set_two_declared_members_atomic_invocation() {
+    hb_c1_two_sets(true).await;
+}
+
+/// A just-written `read:[owner]` declared member reads back inside the invocation.
+async fn hb_c1_readback(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "prb/{id}:rw",
+        r#"function invoke(i){ obj.set("c","secret"); return "got=" + obj.get("c"); }"#,
+        r#"[{"name":"c","acl":{"read":["owner"],"write":["owner"]}}]"#,
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/prb/1:rw", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("got=secret"), "read-back of the verb's own write: {b}");
+}
+
+#[tokio::test]
+async fn c1_just_written_owner_read_member_reads_back_conditional() {
+    hb_c1_readback(false).await;
+}
+
+#[tokio::test]
+async fn c1_just_written_owner_read_member_reads_back_atomic_invocation() {
+    hb_c1_readback(true).await;
+}
+
+/// A declared `inherit`+`default` member seeds the snapshot; the FIRST write of
+/// another default-ACL declared member on the fresh object must still succeed.
+async fn hb_c1_inherit_default(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "pinh/{id}:one",
+        r#"function invoke(i){ obj.set("a","1"); return obj.get("a")+","+obj.get("c"); }"#,
+        r#"[{"name":"a"},{"name":"c","inherit":true,"default":"d"}]"#,
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/pinh/1:one", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("1,d"), "{b}");
+}
+
+#[tokio::test]
+async fn c1_inherit_default_seed_does_not_block_first_declared_write_conditional() {
+    hb_c1_inherit_default(false).await;
+}
+
+#[tokio::test]
+async fn c1_inherit_default_seed_does_not_block_first_declared_write_atomic_invocation() {
+    hb_c1_inherit_default(true).await;
+}
+
+/// The atomic FOREIGN buffer: two `set-at`s of declared default-ACL members of a
+/// new foreign object.
+#[tokio::test]
+async fn c1_foreign_set_at_two_declared_members_atomic_invocation() {
+    let Some(st) = hb_c1_state(true) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "pfor/{id}:decl",
+        r#"function invoke(i){ return "decl"; }"#,
+        r#"[{"name":"a"},{"name":"b"}]"#,
+    )
+    .await;
+    let (s, b) = upload_src_as(
+        &st,
+        "verb=pdrv:go&kind=action&exec=public&lang=text/javascript",
+        &alice,
+        "text/javascript",
+        r#"function invoke(i){ obj.setAt("pfor/1","a","1"); obj.setAt("pfor/1","b","2"); return "ok"; }"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/pdrv:go", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, d) = get_as(&st, "/v1/pfor/1", &alice).await;
+    assert!(d.contains("\"a\":\"1\"") && d.contains("\"b\":\"2\""), "{d}");
 }

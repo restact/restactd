@@ -324,6 +324,9 @@ run_http_auth_round() {
   start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
 
   local secret_js='function invoke() { return { secret: "top-secret" }; }'
+  # This host signs tokens: strict object binding by default (restact#282), so wiz creates the object first.
+  req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$WIZ_JWT"
+  is_2xx || bad "create demo object as wiz ($RC): $BODY"
   deploy_js "demo:secret" function "" "$WIZ_JWT" "$secret_js"
   if [ "$RC" = 201 ]; then ok "seed demo:secret as wiz (201)"; else bad "seed demo:secret as wiz ($RC): $BODY"; fi
 
@@ -544,6 +547,11 @@ run_multihost_bearer_round() {
   local mh_a_js='function invoke() { return { who: "host-a" }; }'
   local mh_b_js='function invoke() { return { who: "host-b" }; }'
 
+  # Both hosts sign tokens: strict object binding by default (restact#282), so wiz creates `mh` on each first.
+  req PUT "$BASE/v1/mh" '{"s":"anchor"}' "$WIZ_JWT"
+  is_2xx || bad "create mh object on host A as wiz ($RC): $BODY"
+  req PUT "$BASE2/v1/mh" '{"s":"anchor"}' "$WIZ_JWT"
+  is_2xx || bad "create mh object on host B as wiz ($RC): $BODY"
   deploy_js "mh:thing" function "" "$WIZ_JWT" "$mh_a_js"
   if [ "$RC" = 201 ]; then ok "seed mh:thing on host A as wiz (201)"; else bad "seed mh:thing host A as wiz ($RC): $BODY"; fi
   req PUT "$BASE/v1/mh:thing/policy" '{"execute":"sub:wiz"}' "$WIZ_JWT"

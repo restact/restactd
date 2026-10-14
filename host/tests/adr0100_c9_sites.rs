@@ -200,6 +200,7 @@ fn c9_pinb1_lifecycle_route_is_the_registered_pattern_never_caller_text() {
     let runner_s = runner.to_str().expect("utf8 runner path").to_string();
     let stub = OtlpStub::start();
     let mut host = HostProc::start(&[
+        ("RESTACT_OBJECT_BINDING", "implicit"), // auth host defaults to strict (restact#282); this pin tests metrics, not binding
         ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", HEADER),
         ("RESTACT_JS_RUNNER_WASM", &runner_s),
@@ -338,6 +339,7 @@ fn c9_pin7_lifecycle_counts_each_op_under_the_route_pattern() {
     let runner_s = runner.to_str().expect("utf8 runner path").to_string();
     let stub = OtlpStub::start();
     let mut host = HostProc::start(&[
+        ("RESTACT_OBJECT_BINDING", "implicit"), // auth host defaults to strict (restact#282); this pin tests metrics, not binding
         ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", HEADER),
         ("RESTACT_JS_RUNNER_WASM", &runner_s),

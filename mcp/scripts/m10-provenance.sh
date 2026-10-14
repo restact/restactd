@@ -195,6 +195,10 @@ run_delegation_round() {
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
   req PUT "$BASE/v1/vault/note" '{"s":"v"}' "$ALICE"
   is_2xx || bad "seed vault/note ($RC): $BODY"
+  # This host signs tokens: strict object binding by default (restact#282), so alice creates the
+  # deploy target's object first (the delegated deploy below acts as alice).
+  req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$ALICE"
+  is_2xx || bad "create demo object as alice ($RC): $BODY"
   if ! delegate "$ALICE" bob "$BOB" ',"read_only":false'; then
     bad "could not create a write grant and exchange it (RC=$RC): $BODY"
   fi

@@ -1681,6 +1681,13 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
+        fragment: "warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit|auto-create|strict); using strict (the default for an authenticated host)",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/lib.rs",
         // Reuses the pre-existing `LOG_READYZ` facade constant (Targets
         // ruling's own worked example) -- both AS the target AND still
         // interpolated positionally inside the message (rule 1: byte
@@ -1720,6 +1727,13 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
+        fragment: "warning: RESTACT_OBJECT_BINDING=implicit on a host with authentication configured: any caller can bind verbs, reserved accessors, lifecycle hooks and property declarations on objects it does not own (restact#282, ADR-0113); unset it to use the default strict",
+        level: "warn",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/lib.rs",
         fragment: "auth: OIDC rejected token: {e}",
         level: "warn",
         target: "TARGET_AUTH",
@@ -1731,10 +1745,10 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 fn b6c6_every_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        17,
+        19,
         "the pin file's own header table names 16 converted sites for cluster 6 (19 raw \
          `eprintln!` occurrences minus the P allowlist line minus the two pre-init-reachable \
-         register_route findings), PLUS ONE (17): ADR-0100's F-2 amendment (2026-09-24) split the \
+         register_route findings), PLUS ONE (17), PLUS TWO (19: restact#282, ADR-0113's authenticated-host unrecognized-binding warning and its explicit-implicit warning): ADR-0100's F-2 amendment (2026-09-24) split the \
          single `warning: cannot open RESTACT_DATA_DIR=...` line into a fatal PAIR (mirroring \
          the lock-establishment fatal pair already in this table), adding one new `tracing::` \
          call site"

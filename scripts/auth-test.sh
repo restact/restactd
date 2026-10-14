@@ -49,14 +49,15 @@ mint_claims() { # mint_claims <extra-json> -> HS256 JWT with {sub:"svc",exp,<ext
 }
 
 start_host() {
-  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  # ADR-0113: an authenticated host defaults to strict; this script's fixtures deploy onto absent objects, so pin implicit (measured: 409 on every deploy otherwise)
+  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
     ./target/debug/restact-host >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
 }
 start_host_trusted() { # like start_host, plus a trusted forwarded-identity header (ADR-0026)
-  RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
+  RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
     RESTACT_TRUSTED_IDENTITY_HEADER="X-Forwarded-User" \
     ./target/debug/restact-host >"$LOG" 2>&1 &
   HOST=$!

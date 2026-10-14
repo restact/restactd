@@ -232,3 +232,10 @@ Black-box (`scripts/object-binding-test.sh`, `fresh_key_gate`, 15 assertions run
 and `RESTACT_ISOLATION=process`): the same matrix over HTTP against a real host. The gate runs
 parent-side on both backends; the isolation leg additionally proves the authorized engine verb still
 executes in a worker.
+
+
+## Amendment (restact#282, ADR-0113): the upstream default adopts `strict` on authenticated hosts
+
+Decision 1's reliance on an operator choosing a coupled mode is superseded for authenticated hosts:
+`strict` is now their default. The ownership gate described here applies to them without
+configuration.

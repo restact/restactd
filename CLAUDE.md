@@ -245,8 +245,8 @@ with `Last-Event-ID`, default 3600),
 subject, status; never object values; off by default, ADR-0028),
 `RESTACT_MAX_BLOB_BYTES` (binary object-value blob cap, default 8 MiB → 413; a non-JSON `PUT /v1/<obj>`
 stores the body as a content-addressed blob with a `$blob` reference — ADR-0053, feature `binary-values`),
-`RESTACT_OBJECT_BINDING` (object↔verb coupling, ADR-0030: `implicit` (default — verbs and object data
-are independent planes, today's behavior), `auto-create` (deploying a verb on a missing object creates
+`RESTACT_OBJECT_BINDING` (object↔verb coupling, ADR-0030: `implicit` (the default on a host with no authentication configured — verbs and object data
+are independent planes; a host with authentication configured defaults to `strict`, ADR-0113, and an explicit `implicit` there boots with a `warning:`), `auto-create` (deploying a verb on a missing object creates
 an empty caller-owned object), or `strict` (refuses with 409); in the coupled modes deploying a verb on
 an *existing* object requires owning it (so verb-owner ⊆ object-owner; anonymous-open is transparent),
 and `DELETE /v1/<obj>` cascades to the object's bound verbs + shared state; advertised in discovery as

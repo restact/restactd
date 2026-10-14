@@ -42,7 +42,7 @@
       "enum": ["eventual", "conditional", "atomic-invocation", "transactional"]
     },
     "objectBindingMode": {
-      "description": "How deploying a verb relates to the existence of the object it binds to (draft §Object binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (the default, FaaS-style). `auto-create`: the object is the entity that owns its verbs — deploying a verb on a not-yet-existing object materializes an empty, caller-owned object. `strict`: same coupling, but deploying on a missing object is refused. In both coupled modes, deleting an object cascades to the verbs bound to it.",
+      "description": "How deploying a verb relates to the existence of the object it binds to (draft §Object binding, ADR-0030). `implicit`: verbs and object data are independent planes — deploy neither requires nor creates the object (FaaS-style; the default on a server without authentication). `auto-create`: the object is the entity that owns its verbs — deploying a verb on a not-yet-existing object materializes an empty, caller-owned object. `strict`: same coupling, but deploying on a missing object is refused. In both coupled modes, deleting an object cascades to the verbs bound to it.",
       "type": "string",
       "enum": ["implicit", "auto-create", "strict"]
     },
@@ -519,7 +519,7 @@
         },
         "objectBinding": {
           "allOf": [{ "$ref": "#/$defs/objectBindingMode" }],
-          "description": "How this server couples verb deployment to object existence (draft §Object binding, ADR-0030). Defaults to implicit. Advertised together with the object-binding feature; a server MUST NOT claim a mode it does not enforce."
+          "description": "How this server couples verb deployment to object existence (draft §Object binding, ADR-0030). Defaults to strict on a server with authentication configured, otherwise implicit (ADR-0113). Advertised together with the object-binding feature; a server MUST NOT claim a mode it does not enforce."
         },
         "accessorDispatch": {
           "description": "Whether a bare-object CRUD request (GET/PUT/PATCH/POST/DELETE on an object path) dispatches to a defined representation accessor verb (:get/:update/:create/:delete; draft §Active Properties, ADR-0031). When false the data path always serves the stored representation. Advertised together with the bare-path-accessor-dispatch feature.",

@@ -68,7 +68,7 @@ tokens `401`).
 | `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` | `32` each | Per-tenant live-registration caps. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Min gap between two firings of one subscription. |
 | `RESTACT_LIFECYCLE_HOOKS` | on | `off`/`0`/`false` makes deployed onCreate/onChange/onDelete hooks inert. |
-| `RESTACT_OBJECT_BINDING` | `implicit` | `implicit` (independent planes) / `auto-create` (create missing object, caller-owned) / `strict` (`409`). **Also the deploy-time authorization on a multi-tenant host:** only the coupled modes require you to OWN the object a verb binds to, so under the default any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. A `{id}` route is gated on its deepest **concrete ancestor** (`ws/{id}:pageView` → `ws`); a *leading* wildcard (`{id}:v`) is refused `409`; a truly unbound `:v` is exempt. |
+| `RESTACT_OBJECT_BINDING` | `strict` if auth is configured (JWT secret / OIDC / trusted header), else `implicit` | `implicit` (independent planes) / `auto-create` (create missing object, caller-owned) / `strict` (`409`). **Also the deploy-time authorization on a multi-tenant host:** only the coupled modes require you to OWN the object a verb binds to, so under `implicit` (an explicit choice on an auth host, which warns at boot) any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. A `{id}` route is gated on its deepest **concrete ancestor** (`ws/{id}:pageView` → `ws`); a *leading* wildcard (`{id}:v`) is refused `409`; a truly unbound `:v` is exempt. |
 | `RESTACT_DELEGATION` | on | `off` disables delegated tokens AND revokes every stored grant at boot (`on` later revives none). Any other value (`0`, `false`, ...) refuses boot. Parsed at boot only. On (with `RESTACT_JWT_SECRET` set) the host advertises `delegated-tokens`, mounts the grants, exchange and redeem endpoints and recognises delegated tokens; off, or with no signing secret, all of that is off together (404 on the routes, 401 on a delegated token). While on, an ordinary credential whose subject begins `client:` is refused 401. |
 | `RESTACT_ACCESSOR_DISPATCH` | on | `off`/`0`/`false` → bare-object CRUD always serves stored data (no accessor dispatch). |
 | `RESTACT_CONSISTENCY` | `conditional` | `atomic-invocation` = an invocation's whole write set commits together / discards on trap. |
@@ -154,8 +154,8 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 - [ ] Trusted-header mode: restact reachable *only* via the proxy; proxy strips client copies. Prefer OIDC.
 - [ ] OIDC: all three vars set, JWKS is HTTPS, audience matches, egress to the issuer on 443 allowed.
 - [ ] Object-data ACLs declared on anything not world-readable/writable. `RESTACT_QUOTA_CALLS` set.
-- [ ] `RESTACT_OBJECT_BINDING=strict` (or `auto-create`) wherever more than one principal deploys
-      verbs — the default `implicit` does not gate verb definition on object ownership. With it set,
+- [ ] `RESTACT_OBJECT_BINDING` at its authenticated-host default `strict` (or `auto-create`) wherever more than one principal deploys
+      verbs — do not override it with `implicit`, which does not gate verb definition on object ownership. With it set,
       every **collection root** a `{id}` route binds to (`ws` for `ws/{id}:…`) is created,
       credentialed, *before* users can reach the host — roots are first-writer-owns.
 - [ ] `RESTACT_DATA_DIR` set (durable; required for isolation).

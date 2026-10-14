@@ -152,3 +152,12 @@ Design points:
 - **Gating against the exact binding path including the wildcard.** Rejected: a pattern like
   `counters/{id}` is not itself an addressable object and could never satisfy the gate; the concrete
   ancestor is the deepest path that can actually exist.
+
+
+## Amendment (restact#282, ADR-0113): the default depends on authentication
+
+`implicit` is no longer the default everywhere. A host with authentication configured (an HS256
+secret, an OIDC verifier or a trusted identity header) defaults to `strict`; an explicit `implicit`
+there is honored with a boot `warning:`, and an unrecognized value falls back to `strict`. A host with
+no authentication still defaults to `implicit`. "Strict as the default" above was rejected for the
+backward-compatible anonymous posture, which is unchanged.

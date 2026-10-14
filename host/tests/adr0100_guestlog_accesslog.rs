@@ -554,6 +554,7 @@ fn adr0100_d6_elevated_verb_drops_charge_the_invoker_not_the_owner() {
         &runner,
         &[
             ("RESTACT_JWT_SECRET", secret),
+            ("RESTACT_OBJECT_BINDING", "implicit"),
             ("RESTACT_GUEST_LOG_RATE_PER_SEC", "3"),
             ("RESTACT_GUEST_LOG_BURST", "3"),
             ("RESTACT_GUEST_LOG_CEILING_PER_SEC", "1000"),
@@ -773,7 +774,7 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     let secret = "adr0100-d10-sites-secret";
     let host = HostProc::start(
         &runner,
-        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret)],
+        &[("RESTACT_ACCESS_LOG", "1"), ("RESTACT_JWT_SECRET", secret), ("RESTACT_OBJECT_BINDING", "implicit")],
     );
     let alice = mint_hs256(secret, "alice");
 

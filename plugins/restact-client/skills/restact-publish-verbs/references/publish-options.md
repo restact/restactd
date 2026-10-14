@@ -54,7 +54,7 @@ not accept deployment this way, and do not retry.
 
 ## Coupled binding modes (check `service.objectBinding`)
 
-- `implicit` (default): verbs and object data are independent planes.
+- `implicit` (default only when the host has no authentication configured): verbs and object data are independent planes. An authenticated host defaults to `strict`.
 - `auto-create`: deploying onto a missing object creates an empty, caller-owned one.
 - `strict`: deploy requires the object to exist AND be owned by the deployer
   (`409` otherwise). In both coupled modes, `DELETE /v1/<obj>` cascades to the

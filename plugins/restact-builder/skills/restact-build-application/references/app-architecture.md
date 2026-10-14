@@ -59,9 +59,13 @@ Two places state can live; choose deliberately:
   run-as-caller rules (it can never write what the caller couldn't). Use when a write needs
   validation, derived fields, or an emit that a raw `PUT` wouldn't perform.
 
-A property a *verb* legitimately writes on any instance (a public counter) must be **declared with
-an authoritative write ACL** on a carrier verb route — the capability gates a verb's write exactly
-like the data plane, so an undeclared property is owner-only.
+A property's ACL only **narrows** the object's own policy (ADR-0112): a write needs the object's
+`write` grant **and** the property's `write`, a read needs both `read`s, and `owner` in an ACL is the
+*object's* owner. So a property a *verb* writes on objects it does not own (a public counter) cannot be
+opened by declaring `write:["public"]` — make the counter verb `runs_as=owner` (an owner-run verb that
+writes the owner's own object passes both gates), or keep the counter in `shared` scope (state of the
+declaration, gated by its ACL only). A role-gated field such as `secret` needs its admins to hold the
+object grant too (or an owner-run verb); an undeclared property is governed by the object's policy alone.
 
 ## runs_as = owner vs caller
 

@@ -779,6 +779,11 @@ struct ObjData {
     /// foreign `set-at` commits synchronously) under the default `conditional`
     /// level, keeping that path byte-identical.
     foreign: BTreeMap<String, ForeignBuf>,
+    /// The bound object did not exist in the store when the snapshot was taken (C1).
+    /// `$owner` is stamped only at commit, so until then the invocation's effective
+    /// writer is the PENDING CREATOR and resolves as the object's ACL `owner` for
+    /// every buffered check of this invocation (ADR-0112 D5), not just the first write.
+    pending_create: bool,
 }
 
 /// One foreign object's buffered state (ADR-0046).
@@ -787,6 +792,9 @@ struct ForeignBuf {
     attrs: BTreeMap<String, String>,
     /// Names this invocation wrote (the only keys merged at commit).
     wrote: HashSet<String>,
+    /// The foreign object did not exist at snapshot time: the writer is its pending
+    /// creator for the whole invocation (see `ObjData::pending_create`).
+    pending_create: bool,
 }
 
 /// Max DISTINCT foreign paths one invocation may buffer writes to under
@@ -949,34 +957,53 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             );
                             continue;
                         }
-                        // C1 residual: re-check the object's CURRENT `$policy.write`
-                        // for an UNDECLARED write, on the fresh reload UNDER THE LOCK.
-                        // The buffered gate used the (possibly stale) snapshot; if a
-                        // concurrent data-plane PUT has since OWNED the object with a
-                        // restrictive write policy, drop the racing write rather than
-                        // landing it — narrowing the capability path's TOCTOU to match
-                        // the atomic data plane. (A DECLARED property keeps its own
-                        // registry-owner ACL, immutable and already checked at snapshot.)
-                        if prop.is_none()
-                            && fresh.contains_key("$owner")
+                        // C1 residual / I1 (ADR-0112 D7/D8): re-check, on the fresh reload
+                        // UNDER THE LOCK, what the buffered gate decided against the
+                        // (possibly stale) snapshot — for UNDECLARED and DECLARED
+                        // instance members alike, the same two checks the buffered and
+                        // data-plane writes run: the object's CURRENT effective
+                        // `$policy.write` (once owned), then, for a declared member, its
+                        // ACL against the FRESH `$owner` (the pending creator when the
+                        // object is still absent/empty). A concurrent create or
+                        // narrowing makes the racing write drop rather than land.
+                        let object_vetoed = fresh.contains_key("$owner")
                             && !ctx
                                 .effective_object_policy(&d.object_path, &fresh)
-                                .allows_write(principal)
-                        {
+                                .allows_write(principal);
+                        let acl_vetoed = match &prop {
+                            Some((p, _, _)) if p.scope != PropScope::Shared => {
+                                let acl_owner = data::acl_owner_of(
+                                    &fresh,
+                                    created.then(|| principal.label()),
+                                );
+                                !p.acl.allows_write_ctx(principal, &acl_owner, Some(&fresh))
+                            }
+                            _ => false,
+                        };
+                        if object_vetoed || acl_vetoed {
                             // Object-level EFFECTIVE write gate (own/inherited/
-                            // default, ADR-0062) re-checked on the fresh reload under
-                            // the lock — if the object became write-protected (own
-                            // `$policy` or a governing anchor) mid-invocation, drop
-                            // the racing undeclared write.
+                            // default, ADR-0062) or the declared ACL re-checked on the
+                            // fresh reload under the lock — if the object became
+                            // write-protected (own `$policy` or a governing anchor) or
+                            // acquired a different owner mid-invocation, drop the racing
+                            // write.
                             // ADR-0100 ruling 9 (2026-09-24, P-1): as above,
                             // `name` shadowed in place.
                             let name = crate::egress::escape_field(name);
                             let object_path_esc = crate::egress::escape_field(&d.object_path);
-                            tracing::warn!(
-                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                                "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
-                                object_path_esc
-                            );
+                            if prop.is_none() {
+                                tracing::warn!(
+                                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                                    "warning: dropped a racing undeclared write to '{name}' on '{}' (object became write-protected mid-invocation)",
+                                    object_path_esc
+                                );
+                            } else {
+                                tracing::warn!(
+                                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                                    "warning: dropped a racing declared write to '{name}' on '{}' (object became write-protected or changed owner mid-invocation)",
+                                    object_path_esc
+                                );
+                            }
                             continue;
                         }
                         fresh.insert(name.clone(), v.clone());
@@ -1173,6 +1200,7 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             &merged,
                             &incoming,
                             &effective,
+                            false,
                             false,
                         )
                     })
@@ -1609,6 +1637,7 @@ impl HostState {
             d.foreign.insert(
                 path.clone(),
                 ForeignBuf {
+                    pending_create: attrs.is_empty(),
                     attrs,
                     wrote: HashSet::new(),
                 },
@@ -1650,6 +1679,7 @@ impl HostState {
                         &incoming,
                         &effective,
                         false,
+                        buf.pending_create,
                     )
                 });
             if let Err(e) = checked {
@@ -1722,6 +1752,7 @@ impl rest_act::plugin::object::Host for HostState {
             &d.def_path,
             &self.principal,
             &name,
+            d.pending_create,
         )
     }
 
@@ -1757,6 +1788,7 @@ impl rest_act::plugin::object::Host for HostState {
                 &d.def_path,
                 &self.principal,
                 &name,
+                d.pending_create,
             )
         };
         let d = match self.data.as_mut() {
@@ -1770,6 +1802,13 @@ impl rest_act::plugin::object::Host for HostState {
                 Ok(())
             }
             Ok(false) => {
+                // restact#262: the per-object size caps apply to a bound `set` at
+                // EVERY consistency level, at the call (same refusal as a foreign
+                // `set-at` and the data-plane PUT), so the guest sees the error.
+                if let Err(e) = data::check_object_size_with(&d.instance_attrs, Some((&name, &value)))
+                {
+                    return Err(invoke_error_to_ie(e));
+                }
                 d.instance_attrs.insert(name.clone(), value);
                 d.wrote_instance.insert(name);
                 Ok(())
@@ -1794,7 +1833,7 @@ impl rest_act::plugin::object::Host for HostState {
             if let Some(buf) = self.data.as_ref().and_then(|d| d.foreign.get(&path)) {
                 return self
                     .ctx
-                    .object_get_at_in(&path, &name, &self.principal, &buf.attrs);
+                    .object_get_at_in(&path, &name, &self.principal, &buf.attrs, buf.pending_create);
             }
         }
         self.ctx.object_get_at(&path, &name, &self.principal)
@@ -2722,7 +2761,7 @@ fn invoke_core(
             // snapshot, then release — no lock is held across the guest run
             // or a nested compose (deadlock-safe).
             let data = if effective.data {
-                Some(load_object_snapshot(ctx, object_path, &def_path, &dv))
+                Some(load_object_snapshot(ctx, object_path, &def_path, &dv, principal))
             } else {
                 None
             };
@@ -2795,6 +2834,7 @@ fn load_object_snapshot(
     object_path: &str,
     def_path: &str,
     dv: &DeployedVerb,
+    principal: &Principal,
 ) -> ObjData {
     let instance_key = object_path.to_string();
     // Only touch the `@shared/<def>` key when this verb actually declares a shared
@@ -2809,6 +2849,8 @@ fn load_object_snapshot(
     let locks: Vec<_> = keys.iter().map(|k| ctx.lock_for(k)).collect();
     let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
     let mut instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
+    // C1: taken BEFORE inheritance seeding, which makes the map non-empty.
+    let pending_create = instance_attrs.is_empty();
     let shared_attrs = if needs_shared {
         ctx.store.get_attrs(&shared_key).unwrap_or_default()
     } else {
@@ -2820,8 +2862,9 @@ fn load_object_snapshot(
     // across the guest run — the snapshot-phase load preserves deadlock-safety.
     for p in &dv.data_properties {
         if p.inherit && p.scope != PropScope::Shared && !instance_attrs.contains_key(&p.name) {
-            if let Some(v) =
-                data::inherited_value(ctx.store.as_ref(), &instance_key, &p.name, &p.default)
+            // F10 (ruling 130): the holding ancestor must be readable by the
+            // runs-as principal.
+            if let Some(v) = ctx.inherited_value_for(&instance_key, &p.name, &p.default, principal)
             {
                 instance_attrs.insert(p.name.clone(), v);
             }
@@ -2836,6 +2879,7 @@ fn load_object_snapshot(
         wrote_instance: HashSet::new(),
         wrote_shared: HashSet::new(),
         foreign: BTreeMap::new(),
+        pending_create,
     }
 }
 
@@ -2886,7 +2930,7 @@ fn invoke_native(
     }
     call_stack.lock_safe().push(route.to_string());
     let data = if effective.data {
-        Some(load_object_snapshot(ctx, object_path, def_path, dv))
+        Some(load_object_snapshot(ctx, object_path, def_path, dv, principal))
     } else {
         None
     };

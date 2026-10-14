@@ -66,6 +66,7 @@ fn c9_pin4_model_subject_path_and_caller_connector_never_label_a_metric() {
     let secrets_url = format!("file:{}", secrets.path().join("secrets.json").display());
     let stub = OtlpStub::start();
     let mut host = HostProc::start(&[
+        ("RESTACT_OBJECT_BINDING", "implicit"), // auth host defaults to strict (restact#282); this pin tests metrics, not binding
         ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", HEADER),
         ("RESTACT_JS_RUNNER_WASM", &runner_s),

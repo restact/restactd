@@ -858,6 +858,10 @@ else
       "$DB/.well-known/restact"
     curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
       --data-binary '{"s":"v","$policy":{"read":["owner"],"write":["owner"]}}' "$DB/v1/dgspike/priv"
+    # This host signs tokens, so it defaults to strict object binding (restact#282): a verb deploys
+    # only onto an existing object its subject owns. Alice creates the stamp verb's object first.
+    curl -gs -o /dev/null -X PUT -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
+      --data-binary '{"s":"anchor"}' "$DB/v1/dgspike"
     G="$(curl -gs -X POST -H "Authorization: Bearer $DA" -H 'Content-Type: application/json' \
       --data-binary '{"actor":"bob"}' "$DB/v1/tokens/grants")"
     GID="$(printf '%s' "$G" | d_json "d['id']")"

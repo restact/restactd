@@ -87,6 +87,10 @@ print(f"{h}.{p}.{s}")
 PY
 }
 
+# Every host below signs tokens, so it would default to strict object binding (restact#282) and
+# refuse the phases' deploys onto not-yet-existing objects (409). These phases test the store and
+# propagation, not binding, and some assert an object stays ABSENT (Phase E's `bank`), so creating
+# the objects first would change what they test: pin implicit (restact#282).
 start_two() { # $1... extra env for both hosts
   # Stop prior hosts BY NAME (gracefully under coverage, see stop_hosts) and BY PORT — a
   # wedged host can survive and hold :8080, so the new node A fails to bind and requests
@@ -96,9 +100,9 @@ start_two() { # $1... extra env for both hosts
     for p in 8080 8081; do lsof -ti ":$p" 2>/dev/null | xargs -r kill -9 2>/dev/null; done
   fi
   sleep 1
-  env "$@" RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
+  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
   local ha=$!
-  env "$@" RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restact-host >"$LOGB" 2>&1 &
+  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restact-host >"$LOGB" 2>&1 &
   local hb=$!
   # Disown so bash doesn't print "Killed: 9" job-control noise when they're later
   # replaced/cleaned (they're killed by name via pkill, not job control).
@@ -116,7 +120,7 @@ start_one() { # $1... extra env for the single node (A) — used for the isolati
     for p in 8080 8081; do lsof -ti ":$p" 2>/dev/null | xargs -r kill -9 2>/dev/null; done
   fi
   sleep 1
-  env "$@" RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
+  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
   local ha=$!
   disown "$ha" 2>/dev/null || true
   for _ in $(seq 1 3000); do

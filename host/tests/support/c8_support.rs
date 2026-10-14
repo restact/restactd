@@ -77,6 +77,9 @@ pub fn base_env(stub: &OtlpStub) -> Vec<(String, String)> {
     vec![
         ("OTEL_EXPORTER_OTLP_ENDPOINT".to_string(), stub.base_url()),
         ("RESTACT_JWT_SECRET".to_string(), JWT_SECRET.to_string()),
+        // An auth host defaults to strict object binding (restact#282). These pins test trace
+        // context, not binding, and deploy onto absent objects, so they stay implicit.
+        ("RESTACT_OBJECT_BINDING".to_string(), "implicit".to_string()),
     ]
 }
 
