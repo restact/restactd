@@ -52,7 +52,7 @@ stop_hosts() {
     for p in ${PG_PIDS[@]+"${PG_PIDS[@]}"}; do kill -TERM "$p" 2>/dev/null; done
     test_host_kill_port "$PORT_A"; test_host_kill_port "$PORT_B"
     for _ in $(seq 1 30); do
-      for p in ${PG_PIDS[@]+"${PG_PIDS[@]}"}; do kill -0 "$p" 2>/dev/null && continue 2; done
+      for p in ${PG_PIDS[@]+"${PG_PIDS[@]}"}; do kill -0 "$p" 2>/dev/null && { sleep 0.1; continue 2; }; done
       break
     done
   fi

@@ -21,7 +21,8 @@ LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX")"
 # The port the host under test binds (loopback). Default 8080 keeps CI unchanged; on a shared
 # box where 8080 belongs to something else, set RESTACT_TEST_PORT (alias RESTACT_CONFORMANCE_PORT) to a free port.
 RESTACT_TEST_PORT="${RESTACT_CONFORMANCE_PORT:-${RESTACT_TEST_PORT:-8080}}"   # RESTACT_CONFORMANCE_PORT: alias, wins here
-. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above); test_host_preflight
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+test_host_preflight
 PORT="$RESTACT_TEST_PORT"
 HOST=
 SECRET="conf-secret-$$"

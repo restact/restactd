@@ -919,7 +919,7 @@ else
       *) bad "stamp: the stamped verb still runs after revocation (got: $P)" ;;
     esac
   fi
-  kill "$DHOST" 2>/dev/null; wait "$DHOST" 2>/dev/null
+  kill "$DHOST" 2>/dev/null; wait "$DHOST" 2>/dev/null; DHOST=
 fi
 # ---- END delegated tokens ---------------------------------------------------------------
 
