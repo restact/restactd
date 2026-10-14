@@ -555,6 +555,9 @@ run_deploy_auth_round() {
   WIZ=$(mint '{"sub":"wiz","exp":9999999999}')
   BOB=$(mint '{"sub":"bob","exp":9999999999}')
   start_host "$HOSTENV" RESTACT_JWT_SECRET="$SECRET" || exit 1
+  # This host signs tokens: strict object binding by default (restact#282), so wiz creates the object first.
+  req PUT "$BASE/v1/demo" '{"s":"anchor"}' "$WIZ"
+  is_2xx || bad "create demo object as wiz ($RC): $BODY"
   deploy_js "demo:co" function "" "$WIZ" 'function invoke(i){ return {ok:true}; }'
   [ "$RC" = 201 ] || bad "seed demo:co as wiz failed ($RC): $BODY"
   req PUT "$BASE/v1/demo:co/policy" '{"write":["owner","sub:bob"]}' "$WIZ"
