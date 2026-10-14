@@ -7709,7 +7709,7 @@ async fn wasm_proposal_surface_is_pinned() {
     // this test deploys all three probes 201 and the untrusted-upload surface
     // silently tracks upstream defaults.
     let st = fresh_state();
-    let probes: [(&str, &str); 3] = [
+    let probes: [(&str, &str); 4] = [
         (
             "gc",
             "(component (core module (func (result anyref) unreachable)))",
@@ -7721,6 +7721,11 @@ async fn wasm_proposal_surface_is_pinned() {
         (
             "exception-handling",
             "(component (core module (tag (param i32))))",
+        ),
+        // Wasmtime 49 flipped wide-arithmetic ON by default.
+        (
+            "wide-arithmetic",
+            "(component (core module (func (result i64 i64) i64.const 0 i64.const 0 i64.const 0 i64.const 0 i64.add128)))",
         ),
     ];
     for (proposal, wat_src) in probes {

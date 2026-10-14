@@ -67,6 +67,8 @@ impl WasmtimeExecutor {
         config.wasm_gc(false);
         config.wasm_function_references(false);
         config.wasm_exceptions(false);
+        // Wasmtime 49 turned wide-arithmetic on by default; same rule.
+        config.wasm_wide_arithmetic(false);
         // The host's linker/bindgen are fully synchronous; an async-lifted
         // component must be refused at validation, not fail strangely later.
         config.wasm_component_model_async(false);
