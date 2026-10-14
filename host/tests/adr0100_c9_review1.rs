@@ -145,6 +145,7 @@ fn c9_reviewb4_subscriber_gauge_is_a_real_running_total_not_last_publish() {
     let runner_s = runner.to_str().expect("utf8 runner path").to_string();
     let stub = OtlpStub::start();
     let mut host = HostProc::start(&[
+        ("RESTACT_OBJECT_BINDING", "implicit"), // auth host defaults to strict (restact#282); this pin tests metrics, not binding
         ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", HEADER),
         ("OTEL_METRIC_EXPORT_INTERVAL", "200"),
@@ -255,6 +256,7 @@ fn c9_reviewb5_schedule_fired_counts_schedule_fires_only() {
     // point is the subscription delivery this drives.
     let stub_a = OtlpStub::start();
     let mut a = HostProc::start(&[
+        ("RESTACT_OBJECT_BINDING", "implicit"), // auth host defaults to strict (restact#282); this pin tests metrics, not binding
         ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub_a.base_url()),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", HEADER),
         ("RESTACT_JS_RUNNER_WASM", &runner_s),
@@ -279,6 +281,7 @@ fn c9_reviewb5_schedule_fired_counts_schedule_fires_only() {
     // fires it within the wait.
     let stub_b = OtlpStub::start();
     let mut b = HostProc::start(&[
+        ("RESTACT_OBJECT_BINDING", "implicit"), // auth host defaults to strict (restact#282); this pin tests metrics, not binding
         ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub_b.base_url()),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", HEADER),
         ("RESTACT_JS_RUNNER_WASM", &runner_s),

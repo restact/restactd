@@ -129,6 +129,7 @@ fn c9_pin3b_exported_instruments_match_their_d5_rows() {
     let runner_s = runner.to_str().expect("utf8 runner path").to_string();
     let stub = OtlpStub::start();
     let mut host = HostProc::start(&[
+        ("RESTACT_OBJECT_BINDING", "implicit"), // auth host defaults to strict (restact#282); this pin tests metrics, not binding
         ("OTEL_EXPORTER_OTLP_ENDPOINT", &stub.base_url()),
         ("RESTACT_TRUSTED_IDENTITY_HEADER", HEADER),
         ("RESTACT_JS_RUNNER_WASM", &runner_s),
