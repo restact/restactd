@@ -1,0 +1,23 @@
+#!/bin/sh
+# Secret scan of the STAGED changes, before the commit exists. gitleaks is pinned in
+# mise.toml; rules live in .gitleaks.toml. `make bootstrap` (scripts/bootstrap.sh) points
+# core.hooksPath here; by hand: git config core.hooksPath .githooks
+#
+# A finding that is a real secret: unstage it and rotate it — never allowlist it.
+# A false positive (this repo is full of deliberately fake test secrets and JWTs): ask Chris,
+# then `gitleaks:allow` in a comment on that line, or its fingerprint (printed below) on its
+# own line in .gitleaksignore. Never `git commit --no-verify` past it.
+set -eu
+
+# The mise-pinned binary first, run directly: `mise x` could try to install every missing tool in
+# mise.toml mid-commit. Then whatever is on PATH.
+if command -v mise >/dev/null 2>&1 && gl="$(mise which gitleaks 2>/dev/null)"; then
+  set -- "$gl"
+elif command -v gitleaks >/dev/null 2>&1; then
+  set -- gitleaks
+else
+  echo "pre-commit: gitleaks is not installed. Run 'mise install' (it is pinned in mise.toml)." >&2
+  exit 1
+fi
+
+exec "$@" git --pre-commit --staged --redact --no-banner --verbose

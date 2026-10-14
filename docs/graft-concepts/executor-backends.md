@@ -1,0 +1,47 @@
+---
+slug: executor-backends
+name: 'Executor and store backends: in-process vs process isolation; Mem/Fs/Postgres'
+type: concept
+sources:
+  - path: host/src/executors.rs
+  - path: host/src/process_exec.rs
+  - path: host/src/lib.rs
+  - path: host/src/store.rs
+  - path: host/src/coordinator.rs
+  - path: host/src/pg/mod.rs
+  - path: host/src/pg/store.rs
+  - path: host/src/pg/coordinator.rs
+  - path: spec/decisions/0019-process-isolation-backend.md
+  - path: spec/decisions/0050-postgres-active-active-backend.md
+  - path: scripts/isolation-test.sh
+  - path: scripts/conformance-test.sh
+  - path: scripts/postgres-test.sh
+links:
+  - to: restact-execution-engine
+    relation: relates
+---
+
+# Executor and store backends
+
+`host/src/executors.rs` defines the `Executor` trait — the seam between the HTTP planes and
+execution. Two implementations exist, and **every observable behavior must hold on both**:
+
+- **In-process** — `WasmtimeExecutor` (see `restact-execution-engine`).
+- **Process isolation** (`RESTACT_ISOLATION=process`, ADR-0019) — `host/src/process_exec.rs`.
+  The parent keeps the management/state plane (deploy, registry, quotas) and sends each invocation
+  as a small `WireRequest` to a fresh worker subprocess over stdin; the worker re-execs the same
+  binary with `RESTACT_WORKER` set (`run_worker` / `build_worker_executor` in `host/src/lib.rs`),
+  re-opens the parent's durable store, runs the whole composition tree, and writes ONE response to
+  stdout. **Worker stdout is sacred**: on that path every diagnostic is `eprintln!`. Embedder
+  registration (`HostBuilder`: native verbs, custom routes) runs identically in parent and worker,
+  so native verbs resolve the same everywhere.
+
+Storage is the `Store` trait in `host/src/store.rs`: `MemStore` (ephemeral), `FsStore`
+(`RESTACT_DATA_DIR`: content-addressed blobs, `deployments.json`, per-object `state/`, the
+`objects.json` path index), and `PgStore` (`host/src/pg/`, `RESTACT_DATABASE_URL`, ADR-0050 —
+active-active, advisory-lock-serialized writes, leader-elected prune). Per-key write locks are a
+fixed striped array (`coordinator.rs`; `pg/coordinator.rs` for Postgres).
+
+The test harnesses that prove "both backends" are unindexed shell: `scripts/conformance-test.sh`
+runs the conformance suite twice (in-process + process isolation), `scripts/isolation-test.sh`,
+and `scripts/postgres-test.sh` (two nodes + isolation; needs Docker).

@@ -1,0 +1,30 @@
+#!/bin/bash
+# Shared by the session-continuity hooks. Several sessions run in this checkout at once, each
+# keeping ITS OWN handoff file; .claude/HANDOFF.md is only the shared pointer index. A handoff
+# belongs to a session when one of its FIRST 3 LINES says "session <first 8 hex of the id>"
+# (e.g. "Session f8c51a80." / "(session 4ee4fcc1, name …)"). Candidates: .claude/HANDOFF*.md and
+# .superpowers/sdd/*/HANDOFF*.md. Newest wins if several claim the same session.
+
+HANDOFF_MAX_AGE=${HANDOFF_MAX_AGE:-1800}   # a handoff older than this is stale (seconds)
+
+# handoff_for_session ROOT SESSION_ID -> prints the owning file's path, or nothing.
+handoff_for_session() {
+  local root=$1 sid8=${2:0:8} f best="" best_m=0 m
+  [[ "$sid8" =~ ^[0-9a-fA-F]{8}$ ]] || return 0
+  for f in "$root"/.claude/HANDOFF*.md "$root"/.superpowers/sdd/*/HANDOFF*.md; do
+    [ -f "$f" ] || continue
+    head -n 3 "$f" | grep -qiE "session[^0-9a-f]{0,3}${sid8}" || continue
+    m=$(stat -c %Y "$f")
+    if [ "$m" -gt "$best_m" ]; then best=$f best_m=$m; fi
+  done
+  [ -n "$best" ] && echo "$best"
+  return 0
+}
+
+# handoff_age FILE -> seconds since last write (huge if missing)
+handoff_age() {
+  if [ -f "$1" ]; then echo $(( $(date +%s) - $(stat -c %Y "$1") )); else echo 999999999; fi
+}
+
+# rel ROOT PATH -> PATH relative to ROOT, for messages
+rel() { echo "${2#"$1"/}"; }

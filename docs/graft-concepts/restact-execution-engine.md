@@ -1,0 +1,56 @@
+---
+slug: restact-execution-engine
+name: 'Execution engine: one wasip2 component path for every verb'
+type: concept
+sources:
+  - path: host/src/wasm_exec.rs
+  - path: host/src/wasm_exec/executor_impl.rs
+  - path: host/src/wasm_exec/deploy.rs
+  - path: host/src/wasm_exec/lifecycle.rs
+  - path: host/src/wasm_exec/manage.rs
+  - path: host/src/wasm_exec/frame.rs
+  - path: host/src/wasm_exec/types.rs
+  - path: host/src/wasm_exec/native.rs
+  - path: host/src/registry.rs
+  - path: wit/world.wit
+  - path: wit/object.wit
+  - path: wit/identity.wit
+  - path: wit/event.wit
+  - path: wit/llm.wit
+  - path: spec/decisions/0002-rust-wasmtime-reference-impl.md
+  - path: spec/decisions/0024-js-scripting-embed-interpret.md
+  - path: spec/decisions/0052-native-verbs-and-embedding-api.md
+links:
+  - to: capability-confinement
+    relation: contains
+  - to: executor-backends
+    relation: relates
+  - to: http-surface
+    relation: relates
+---
+
+# Execution engine: one wasip2 component path for every verb
+
+Every uploaded verb is a **wasip2 component**. `host/src/wasm_exec.rs` binds ONE superset WIT world
+with `wasmtime::component::bindgen!` (`plugin-object-compose-event-llm`, `path: "../wit"`); Wasmtime
+only links the imports a component actually declares, so deny-by-default falls out of the linker
+for free. The WIT contract lives in `wit/` and is **not indexed by graft**: `wit/world.wit`
+(`rest-act:plugin@0.1.0`) is frozen byte-for-byte, and new capabilities are added additively in
+sibling files (`wit/object.wit`, `wit/identity.wit`, `wit/event.wit`, `wit/llm.wit`).
+
+The engine's entry points are `invoke_core` (execute-policy check against the real caller, the
+`runs_as=owner` switch AFTER that check, limits, then dispatch — component or native) and `run_tree`
+(one composition tree under one shared fuel budget). `build_linker` wraps `compose.invoke` by hand
+rather than through bindgen so the host can read the calling frame's live fuel and boundary-debit the
+shared pool at each compose call (C3, ADR-0022). `HostState` is the per-store state carrying the
+principal, the frame's verb kind and the per-invocation object buffer; `ExecCtx` is the shared,
+cheap-to-clone context (engine, linker, `InstancePre` cache keyed by content hash, registry).
+
+The inherent `impl WasmtimeExecutor` is split by concern across `host/src/wasm_exec/`
+(`lifecycle`, `deploy` — including `validate_function_call_edges` — `manage`, `data`, `native`),
+with the `Executor` trait impl in `executor_impl.rs` and pure helpers in `types.rs`/`frame.rs`/
+`props.rs`. The JavaScript and Python tiers are NOT per-upload compilation: a shared trusted runner
+component (`examples/js-runner/`, `examples/py-runner/`, outside the workspace and outside the
+graph) interprets the stored source under the same limits (ADR-0024/0025). Native verbs
+(ADR-0052) are a `DeployedVerb` kind dispatched to a host fn through `wasm_exec/native.rs`'s
+`NativeCtx`, and an uploaded verb at the same key shadows them (`registry.rs` `most_specific`).

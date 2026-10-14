@@ -1,0 +1,22 @@
+# gitleaks config: the upstream default ruleset plus what this repo's infra could leak.
+# Used by the pre-commit hook (.githooks/pre-commit) and `make secrets-scan`.
+#
+# The full history (788 commits, 2026-10-14) has 7 findings, all deliberate test fixtures:
+# fake HS256 secrets in host/tests/adr0100_guestlog_accesslog.rs, a JWT-shaped sentinel in
+# host/src/spans_tests.rs, and test JWTs whose signing keys were discarded (host/src/oidc.rs,
+# host/src/delegation_client_subject_tests.rs). The pre-commit hook scans only staged changes, so
+# they do not block commits. Add entries only for a reviewed false positive, and prefer an
+# inline `gitleaks:allow` or a .gitleaksignore fingerprint over a path-wide allowlist here.
+
+title = "restact"
+
+[extend]
+useDefault = true
+
+# Tailscale keys (auth/API/OAuth-client/webhook/SCIM). The ARC hosts and dev boxes all sit on
+# the tailnet, and the default ruleset has no Tailscale rule.
+[[rules]]
+id = "tailscale-key"
+description = "Tailscale auth, API, OAuth client, webhook or SCIM key"
+regex = '''\btskey-(?:auth|api|client|webhook|scim)-[A-Za-z0-9]{6,}-[A-Za-z0-9]{20,}\b'''
+keywords = ["tskey-"]
