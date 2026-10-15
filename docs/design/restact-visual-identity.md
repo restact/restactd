@@ -150,16 +150,18 @@ system does, and assume the reader is an engineer.
 
 ## 9. Assets
 
-All are SVG made of rects and paths only, with no fonts, filters, rasters or scripts. The mark uses
-one `clipPath` to split the slab walls.
+The SVGs are rects and paths only, with no fonts, filters, rasters or scripts; the mark uses one
+`clipPath` to split the slab walls. The one PNG is a 2× render of the README lockup, for places
+that do not render SVG.
 
 | File | What |
 |---|---|
 | `docs/images/restact-mark.svg` | the mark, for dark grounds |
 | `docs/images/restact-mark-light.svg` | the mark, for light grounds |
-| `docs/images/restact-wordmark.svg` | lockup on a slate plate (README top) |
+| `docs/images/restact-wordmark.svg` | lockup on a slate plate with a hairline edge, 64 px tall (cap height 34) — the README form, as stackumi’s |
+| `docs/images/restact-wordmark.png` | the same at 2× (641 × 128), shown at the top of `README.md` at 320 × 64 |
 | `docs/images/restact-wordmark-light.svg` | lockup on a transparent ground, for light pages |
-| `docs/images/restact-view-wordmark.svg` | the REST:VIEW lockup on a slate plate |
+| `docs/images/restact-view-wordmark.svg` | the REST:VIEW lockup, in the same README form |
 | `docs/images/restact-favicon.svg` | the favicon cut on a slate tile |
 
 ## 10. What changes, in this order
@@ -171,7 +173,7 @@ one `clipPath` to split the slab walls.
 3. **restact.org, the real site**: built from the A′ homepage on the canvas
    (`canvas/AddressHome.dc.html`), with this mark and the ACT-lit wordmark in place of the older
    ones those boards still show.
-4. **README**: the lockup image at the top.
+4. **README**: done — the PNG lockup at the top of `README.md`.
 5. **The rename**: REST/ACT → REST:ACT and REST/ACT/VIEW → REST:VIEW in prose across the README,
    the spec and the draft's title, the docs, `plugins/`, and stackumi's docs. A separate change
    with its own checklist; machine names stay as they are (§1).
