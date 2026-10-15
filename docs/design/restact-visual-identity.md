@@ -127,6 +127,12 @@ cyan; favicon cuts go solid on a slate ground, as stackumi's does.
    The slab walls are the swept outline, split at the centre line into the two side shades.
    Rounding the facing corners opens about 1.8u between the colon's tiles where 7b's points
    touched. The favicon cut opens the colon to back 15u and front 11u, so the gap survives at 16 px. Tweaks: back lift, front lift, corner radius, and a switch to show the empty places.
+   **Selected (2026-10-15): 7c with dashed places**, with the wordmark lit the opposite way to
+   stackumi's. stackumi lights its first word, the platform (`stack`); REST:ACT lights its last,
+   the verb (`ACT`), in the colour of the risen tiles. REST and the colon stay ink, so the
+   wordmark still has one light; `REST:VIEW` lights `VIEW` the same way. On light grounds `ACT`
+   takes `#0f8076`. The board's Tweaks can switch the light to the colon or off for comparison.
+
    Two variants of 7c sit beside it on the canvas:
    - **7c · dashed places.** The two empty places return as rounded dashed outlines: the plane
      keeps a record of where the colon came from. The dashes hold down to 40 px with a heavier
