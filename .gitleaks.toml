@@ -13,8 +13,7 @@ title = "restact"
 [extend]
 useDefault = true
 
-# Tailscale keys (auth/API/OAuth-client/webhook/SCIM). The ARC hosts and dev boxes all sit on
-# the tailnet, and the default ruleset has no Tailscale rule.
+# Tailscale keys (auth/API/OAuth-client/webhook/SCIM). The default ruleset has no Tailscale rule.
 [[rules]]
 id = "tailscale-key"
 description = "Tailscale auth, API, OAuth client, webhook or SCIM key"
