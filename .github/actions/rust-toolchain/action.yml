@@ -17,17 +17,20 @@ runs:
         EXTRA_TARGET: ${{ inputs.extra-target }}
       run: |
         set -eu
+        # rustup must come from the runner image (the arc-restact image bakes it in; GitHub's
+        # hosted images ship it). There is deliberately no install-script fallback: it would
+        # execute an unverified live script with this job's token and checkout, and only ever
+        # on a runner that changed under us (restact#303).
         if ! command -v rustup >/dev/null 2>&1; then
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "::error::rustup is not installed on this runner. The runner image must provide it; this action will not download and run an installer script." >&2
+          exit 1
         fi
         # No toolchain argument: rustup >= 1.28 installs what rust-toolchain.toml names,
         # including its components and targets.
         rustup toolchain install --profile minimal --no-self-update
         # Make the pin the DEFAULT too, so a step that runs cargo outside the checkout
         # (e.g. scripts/check-bindings.sh's throwaway tree) gets the same toolchain instead
-        # of the image's own stable, and the fresh-rustup path above has a default at all.
+        # of the image's own stable.
         rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
         if [ -n "$EXTRA_TARGET" ]; then
           rustup target add "$EXTRA_TARGET"
