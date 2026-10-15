@@ -111,13 +111,14 @@ cyan; favicon cuts go solid on a slate ground, as stackumi's does.
    plane as a lit slab and leaves its place outlined. Any address can act, and the field stays as
    it was. It is the most technical and dimensional of the four and animates naturally on invoke.
    Watch: the detail goes below 24 px, so it needs its own favicon drawing.
-7b. **Lift, rising colon.** Mark 7 with the front tile lifted as well. The two tiles on the
-   vertical axis rise (front 25u, back 33u) and line up as a colon above the remaining plane, each
-   leaving its place outlined. The colon is built from the plane's own tiles, not typed, and reads
-   as "the verb rises out of the data". It holds better than 7 at 16 px (two lit diamonds over one
-   base). Because the colon is back, the lockup sets the wordmark's colon in ink so there is one
-   lit colon per lockup (a Tweaks switch restores the lit one). Motion: the front tile rises
-   first, the back one 60 ms later (stackumi's stagger), 420 ms.
+7b. **Lift, rising colon.** Mark 7 with the front tile lifted as well, but less than the back
+   one. The back tile keeps Mark 7's 18u lift and the front tile rises 10u, so the two line up as
+   a colon just above the plane (6u apart), each leaving its place outlined. The colon is built
+   from the plane's own tiles, not typed, and reads as "the verb rises out of the data". It holds
+   better than 7 at 16 px (two lit diamonds, the lower one just above a base). Because the colon
+   is back, the lockup sets the wordmark's colon in ink so there is one lit colon per lockup (a
+   Tweaks switch restores the lit one). Motion: the back tile rises first, the front one 60 ms
+   later (stackumi's stagger), 420 ms.
 8. **Aperture** (plates → walls). Four slate plates in a pinwheel close in on a lit centre. The
    walls are capabilities, limits, quota and identity: the verb is sealed in, reached by nothing
    the host didn't grant. It is balanced and ownable and holds at 16 px. Watch: pinwheels are a
