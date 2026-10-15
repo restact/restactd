@@ -165,10 +165,14 @@ one `clipPath` to split the slab walls.
 ## 10. What changes, in this order
 
 1. **Assets**: this change.
-2. **restact.org**: built from the A′ homepage on the canvas (`canvas/AddressHome.dc.html`), with
-   this mark and the ACT-lit wordmark in place of the older ones those boards still show.
-3. **README**: the lockup image at the top.
-4. **The rename**: REST/ACT → REST:ACT and REST/ACT/VIEW → REST:VIEW in prose across the README,
+2. **restact.org / restact.dev placeholder**: done in
+   [`stackumi/restact-site`](https://github.com/stackumi/restact-site), built the same way as the
+   stackumi.com placeholder (one static Astro page with the mark and wordmark, `noindex`).
+3. **restact.org, the real site**: built from the A′ homepage on the canvas
+   (`canvas/AddressHome.dc.html`), with this mark and the ACT-lit wordmark in place of the older
+   ones those boards still show.
+4. **README**: the lockup image at the top.
+5. **The rename**: REST/ACT → REST:ACT and REST/ACT/VIEW → REST:VIEW in prose across the README,
    the spec and the draft's title, the docs, `plugins/`, and stackumi's docs. A separate change
    with its own checklist; machine names stay as they are (§1).
 
