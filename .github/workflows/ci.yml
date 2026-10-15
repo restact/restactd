@@ -14,6 +14,13 @@
 #                  runner, whose rquickjs/QuickJS tree is the real TCB; plus a
 #                  gitleaks secret scan of the checked-out history (restact#301).
 #
+# Runners (self-hosted ARC on discovery): every job runs on `arc-restact` (one
+# runner, 6 dedicated CPUs, because restact-host enforces a hard 2000 ms
+# per-verb deadline) EXCEPT the deadline-free `plugins-static` and
+# `supply-chain`, which run on the small `arc-restact-light` set (1 CPU) so they
+# no longer queue behind a heavy job (restact#344). A job that starts a host,
+# runs a verb, or runs `cargo test` belongs on `arc-restact`.
+#
 # NOTE — no `cargo fmt --check`: this codebase is intentionally NOT rustfmt-
 # formatted (no rustfmt.toml; default rustfmt would rewrite ~every function in
 # every file). clippy is the enforced style/lint gate. Reformatting is a separate
@@ -390,7 +397,9 @@ jobs:
   # so a wire-surface change breaks CI before it breaks a user's agent.
   plugins-static:
     name: agent plugins — skill lint + vendored drift
-    runs-on: arc-restact
+    # The light scale set (restact#344): no restact-host, no verb, no Docker, so no wall-clock
+    # deadline to protect. It fits beside any heavy job, so this no longer queues behind one.
+    runs-on: arc-restact-light
     steps:
       - uses: actions/checkout@v7
       - name: Install shellcheck
@@ -540,7 +549,9 @@ jobs:
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans) + gitleaks
-    runs-on: arc-restact
+    # The light scale set, like plugins-static (restact#344): dependency-graph and history
+    # scans only, nothing deadline-sensitive.
+    runs-on: arc-restact-light
     steps:
       - uses: actions/checkout@v7
         with:
