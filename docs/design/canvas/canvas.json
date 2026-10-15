@@ -20,7 +20,12 @@
     "MarkRestAct.dc.html": { "x": 5600, "y": 2240, "w": 1200, "h": 760, "title": "Mark 1 · Rest·Act" },
     "MarkPair.dc.html": { "x": 6880, "y": 2240, "w": 1200, "h": 760, "title": "Mark 2 · Noun:Verb" },
     "MarkCell.dc.html": { "x": 5600, "y": 3120, "w": 1200, "h": 760, "title": "Mark 3 · Cell" },
-    "MarkMonogram.dc.html": { "x": 6880, "y": 3120, "w": 1200, "h": 760, "title": "Mark 4 · Monogram" }
+    "MarkMonogram.dc.html": { "x": 6880, "y": 3120, "w": 1200, "h": 760, "title": "Mark 4 · Monogram" },
+    "MarkOptions2.dc.html": { "x": 5600, "y": 4300, "w": 2480, "h": 780, "title": "Marks from stackumi’s plates — compared" },
+    "MarkNested.dc.html": { "x": 5600, "y": 5200, "w": 1200, "h": 760, "title": "Mark 5 · Nested" },
+    "MarkSlot.dc.html": { "x": 6880, "y": 5200, "w": 1200, "h": 760, "title": "Mark 6 · Slot" },
+    "MarkLift.dc.html": { "x": 5600, "y": 6080, "w": 1200, "h": 760, "title": "Mark 7 · Lift" },
+    "MarkAperture.dc.html": { "x": 6880, "y": 6080, "w": 1200, "h": 760, "title": "Mark 8 · Aperture" }
   },
   "order": [
     "Main.dc.html",
@@ -38,12 +43,18 @@
     "MarkRestAct.dc.html",
     "MarkPair.dc.html",
     "MarkCell.dc.html",
-    "MarkMonogram.dc.html"
+    "MarkMonogram.dc.html",
+    "MarkOptions2.dc.html",
+    "MarkNested.dc.html",
+    "MarkSlot.dc.html",
+    "MarkLift.dc.html",
+    "MarkAperture.dc.html"
   ],
   "notes": {
     "rowA": { "x": 0, "y": 1130, "text": "A · Signal — the slash addresses, the colon invokes", "kind": "title1", "maxW": 2720 },
     "rowA2": { "x": 2800, "y": 1130, "text": "A′ · REST:ACT — noun, colon, verb (Signal, renamed)", "kind": "title1", "maxW": 2720 },
     "rowMarks": { "x": 5600, "y": 1130, "text": "REST:ACT — four marks, no slash beside a dot", "kind": "title1", "maxW": 2480 },
+    "rowMarks2": { "x": 5600, "y": 4010, "text": "REST:ACT — four marks from stackumi’s plates", "kind": "title1", "maxW": 2480 },
     "rowB": { "x": 0, "y": 4500, "text": "B · Specification — a sealed cell, written like a standard", "kind": "title1", "maxW": 2720 },
     "rowC": { "x": 0, "y": 7870, "text": "C · Planes — REST / ACT / VIEW as three layers on one address", "kind": "title1", "maxW": 2720 },
     "rowD": { "x": 0, "y": 10680, "text": "D · Metered — every run on a budget, built for hostile uploads", "kind": "title1", "maxW": 2720 }

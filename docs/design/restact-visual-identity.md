@@ -88,6 +88,34 @@ uses stackumi's topaz, rising plate stack or Sora. Each has a detail board on th
 4. **Monogram.** "R:A" in Space Grotesk Bold with the colon lit, shipped as outlines. It is
    unmistakable but says the least, and below 32 px it needs a colon-only cut.
 
+### Four more marks, from stackumi's plates
+
+Marks 1–4 repeat elements of the name (a colon, letters), which is redundant when the mark sits
+beside the wordmark. These four use none. They start from what stackumi's mark is made of:
+rounded plates with corners about a quarter of the side and a slate fill with a hairline edge,
+exactly one plate lit (a wash and a line), and the upper right as the corner the stack rises to
+and new plates land from. Each keeps those plates and the single light and changes the
+arrangement to show what REST:ACT does. Lit plates use stackumi's wash-and-line treatment in signal
+cyan; favicon cuts go solid on a slate ground, as stackumi's does.
+
+5. **Nested** (stacked → nested). Three plates (56/36/18u), each inside the last and drifting
+   toward the upper right; the innermost is lit. The layers are the host, the caller's authority
+   and the verb's own grants. It uses the same parts as stackumi for the opposite purpose: stackumi
+   assembles, REST:ACT confines. Watch: centred, nested rounded squares come close to Square's
+   logo, so the drift must stay.
+6. **Slot** (lands on → slots into). An L-shaped object plate with a lit 24u plate set into its
+   upper-right corner behind a 4u gap: the verb is bound into its object yet sealed off from it.
+   It has the boldest silhouette and holds at 16 px (gap widened to 1.2 px). Watch: if the gap
+   closes it reads as an app icon's notification badge.
+7. **Lift** (flat → in depth). An isometric field of address tiles; one lifts 18u out of the data
+   plane as a lit slab and leaves its place outlined. Any address can act, and the field stays as
+   it was. It is the most technical and dimensional of the four and animates naturally on invoke.
+   Watch: the detail goes below 24 px, so it needs its own favicon drawing.
+8. **Aperture** (plates → walls). Four slate plates in a pinwheel close in on a lit centre. The
+   walls are capabilities, limits, quota and identity: the verb is sealed in, reached by nothing
+   the host didn't grant. It is balanced and ownable and holds at 16 px. Watch: pinwheels are a
+   familiar motif, and the centre must read as lit, not as a hole.
+
 ## B · Specification — a sealed cell, written like a standard
 
 - **Idea.** Square brackets are the sandbox; the colon (the verb) is the only thing inside and
