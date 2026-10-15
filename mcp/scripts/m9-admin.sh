@@ -25,8 +25,9 @@ HOSTENV="RESTACT_BIND=127.0.0.1:$M9_PORT"
 GATED_TOOLS='["set_verb_policy","set_verb_props","create_schedule","create_subscription","delete_registration","put_blob","get_blob"]'
 READ_TOOLS='["get_verb","verb_history","get_policy","host_features","list_registrations","get_operation"]'
 
-# Burns ~3.6 s of CPU in the host before its own fuel budget ends it (429), so a 1 s
-# bridge-side timeout must fire first.
+# Busy-waits 4 s. The timeout round deploys it with raised wall AND fuel bounds so neither
+# host-side limit can end it inside the bridge's 1 s window, on any CPU (restact#335: on the
+# default 200M fuel a fast runner hit 429 cpu-budget first).
 SLOW_JS='function invoke(input) {
   var t = Date.now();
   while (Date.now() - t < 4000) {}
@@ -229,10 +230,12 @@ run_options_round() {
 run_timeout_round() {
   say "M9 — VERBSMITH_REQUEST_TIMEOUT_SECS: a verb that outlives it is a timeout tool error"
   start_host "$HOSTENV" || exit 1
-  # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 408;
-  # the only deadline that can fire inside the 1 s window is the bridge's.
+  # wall_ms=20000 lifts the verb's own 2 s wall so the HOST never answers first with its own 408,
+  # and fuel=100000000000 (the default RESTACT_MAX_VERB_FUEL ceiling) does the same for the 429
+  # cpu-budget, whose default 200M a fast CPU burns in under 1 s. The only deadline that can
+  # fire inside the 1 s window is then the bridge's.
   RC=$(curl -gs -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/javascript' \
-    --data-binary "$SLOW_JS" "$BASE/v1/modules?verb=demo:slow&kind=function&lang=text/javascript&wall_ms=20000")
+    --data-binary "$SLOW_JS" "$BASE/v1/modules?verb=demo:slow&kind=function&lang=text/javascript&wall_ms=20000&fuel=100000000000")
   [ "$RC" = "201" ] || bad "seed of demo:slow failed (RC=$RC)"
 
   mcp_start VERBSMITH_HOST_URL="$BASE" VERBSMITH_REQUEST_TIMEOUT_SECS=1

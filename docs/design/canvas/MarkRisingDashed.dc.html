@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mark 7c — dashed places</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Sora:wght@700&amp;display=swap">
+<style>
+body{margin:0;background:#0d1418}
+a{color:#56d5c9}a:hover{color:#8ee6dc}
+</style>
+</helmet>
+<div style="width: 1200px; height: 760px; box-sizing: border-box; padding: 40px 52px; background: #0d1418; color: #e7edf0; font-family: 'Space Grotesk', system-ui, sans-serif; display: flex; flex-direction: column; gap: 22px">
+
+  <div style="display: flex; justify-content: space-between; align-items: flex-end; gap: 32px">
+    <div style="display: flex; flex-direction: column; gap: 8px">
+      <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; letter-spacing: 0.16em; color: {{signal}}">MARK 7C · DASHED PLACES</div>
+      <h1 style="margin: 0; font-size: 34px; font-weight: 700; letter-spacing: -0.025em">Risen, and the places they left.</h1>
+    </div>
+    <div style="font-size: 14.5px; line-height: 1.5; color: #a3b0b8; max-width: 500px; text-align: right">7c with the two empty places back as dashed outlines. The plane keeps a record of where the colon came from: any address can act, and its place in the data is held while it does.</div>
+  </div>
+
+  <div style="display: grid; grid-template-columns: 520px minmax(0, 1fr); gap: 24px; flex: 1; width: 1216px">
+    <div style="position: relative; border: 1px solid #26323a; border-radius: 18px; background-color: #0f171c; background-image: linear-gradient(#162027 1px, transparent 1px), linear-gradient(90deg, #162027 1px, transparent 1px); background-size: 32px 32px; background-position: 4px 4px; display: flex; align-items: center; justify-content: center">
+      <svg viewBox="0 0 64 64" width="320" height="320" role="img" aria-label="Rising-colon mark: two lit rounded isometric tiles stacked as a colon above a plane of two slate tiles and two dashed empty places">
+        <defs><clipPath id="rhD" clipPathUnits="userSpaceOnUse"><rect x="32" y="0" width="40" height="64"></rect></clipPath></defs>
+        <rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 26)" fill="none" stroke="#4a5963" stroke-width="0.9" stroke-dasharray="1.6 1.6"></rect>
+        <rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 18 33)" fill="#1a242a" stroke="#36444d" stroke-width="0.9"></rect>
+        <rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 46 33)" fill="#1a242a" stroke="#36444d" stroke-width="0.9"></rect>
+        <rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 40)" fill="none" stroke="#4a5963" stroke-width="0.9" stroke-dasharray="1.6 1.6"></rect>
+        <rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#2a9e93"></rect>
+        <rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#2a9e93"></rect>
+        <g clip-path="url(#rhD)"><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#1f7a72"></rect></g>
+        <rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f}})" fill="{{signal}}"></rect>
+        <rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#2a9e93"></rect>
+        <rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#2a9e93"></rect>
+        <g clip-path="url(#rhD)"><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#1f7a72"></rect></g>
+        <rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f}})" fill="{{signal}}"></rect>
+      </svg>
+      <div style="position: absolute; left: 18px; top: 16px; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8794a0; line-height: 1.7">
+        <div>tiles: 12u squares, r {{r}}u (stackumi’s ¼)</div>
+        <div>projected 2:1 · slabs 4u thick</div>
+        <div>back lifts {{backLift}}u · front {{frontLift}}u · gap ≈ {{gapLabel}}u</div>
+      </div>
+      <div style="position: absolute; right: 26px; top: 112px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{signal}}; text-align: right; line-height: 1.5">ACT<br><span style="color: #8794a0">the verb, rising</span></div>
+      <div style="position: absolute; left: 26px; bottom: 92px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #a3b0b8; line-height: 1.5">REST<br><span style="color: #8794a0">the plane, places held</span></div>
+    </div>
+
+    <div style="display: flex; flex-direction: column; gap: 14px">
+      <div style="border: 1px solid #26323a; border-radius: 16px; background: #141c21; padding: 22px 24px; display: flex; flex-direction: column; gap: 16px">
+        <div style="display: flex; align-items: center; gap: 14px">
+          <svg viewBox="4 8 56 46" width="64" height="53" aria-hidden="true"><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 26)" fill="none" stroke="#4a5963" stroke-width="1.3" stroke-dasharray="2 2"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 18 33)" fill="#1a242a" stroke="#36444d" stroke-width="1.3"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 46 33)" fill="#1a242a" stroke="#36444d" stroke-width="1.3"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 40)" fill="none" stroke="#4a5963" stroke-width="1.3" stroke-dasharray="2 2"></rect><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f}})" fill="{{signal}}"></rect><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f}})" fill="{{signal}}"></rect></svg>
+          <span style="font-size: 42px; font-weight: 700; letter-spacing: -0.035em">REST<span style="color: {{wordColon}}">:</span><span style="color: {{wordAct}}">ACT</span></span>
+        </div>
+        <div style="display: flex; align-items: center; gap: 12px">
+          <svg viewBox="4 8 56 46" width="42" height="35" aria-hidden="true"><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 26)" fill="none" stroke="#4a5963" stroke-width="1.5" stroke-dasharray="2 2"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 18 33)" fill="#1a242a" stroke="#36444d" stroke-width="1.3"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 46 33)" fill="#1a242a" stroke="#36444d" stroke-width="1.3"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 40)" fill="none" stroke="#4a5963" stroke-width="1.5" stroke-dasharray="2 2"></rect><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f}})" fill="{{signal}}"></rect><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f}})" fill="{{signal}}"></rect></svg>
+          <span style="font-size: 26px; font-weight: 700; letter-spacing: -0.035em">REST<span style="color: {{wordColon}}">:</span><span style="color: {{wordAct}}">VIEW</span></span>
+          <span style="margin-left: auto; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #8794a0">the verb takes the risen tiles’ colour</span>
+        </div>
+      </div>
+
+      <div style="border: 1px solid #d5dce2; border-radius: 16px; background: #f4f6f8; padding: 16px 24px; display: flex; align-items: center; gap: 16px; color: #14212a">
+        <svg viewBox="4 8 56 46" width="58" height="48" aria-hidden="true"><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 26)" fill="none" stroke="#8a97a1" stroke-width="1.3" stroke-dasharray="2 2"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 18 33)" fill="#ffffff" stroke="#b3bfc8" stroke-width="1.3"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 46 33)" fill="#ffffff" stroke="#b3bfc8" stroke-width="1.3"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 40)" fill="none" stroke="#8a97a1" stroke-width="1.3" stroke-dasharray="2 2"></rect><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#138a7f"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#138a7f"></rect><g clip-path="url(#rhD)"><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#0c6d64"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#0c6d64"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f}})" fill="#2fb3a6"></rect><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#138a7f"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#138a7f"></rect><g clip-path="url(#rhD)"><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#0c6d64"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#0c6d64"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f}})" fill="#2fb3a6"></rect></svg>
+        <span style="font-size: 34px; font-weight: 700; letter-spacing: -0.035em">REST<span style="color: {{wordColonLight}}">:</span><span style="color: {{wordActLight}}">ACT</span></span>
+        <span style="margin-left: auto; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #57646f">light · dashes in #8a97a1</span>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px">
+        <div style="border: 1px solid #26323a; border-radius: 16px; background: #141c21; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px">
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.14em; color: #8794a0">SIZES</div>
+          <div style="display: flex; align-items: flex-end; gap: 14px">
+            <svg viewBox="4 4 56 56" width="64" height="64" aria-hidden="true"><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 26)" fill="none" stroke="#4a5963" stroke-width="1.5" stroke-dasharray="2 2"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 18 33)" fill="#1a242a" stroke="#36444d" stroke-width="1.3"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 46 33)" fill="#1a242a" stroke="#36444d" stroke-width="1.3"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 40)" fill="none" stroke="#4a5963" stroke-width="1.5" stroke-dasharray="2 2"></rect><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f}})" fill="{{signal}}"></rect><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f}})" fill="{{signal}}"></rect></svg>
+            <svg viewBox="4 4 56 56" width="40" height="40" aria-hidden="true"><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 26)" fill="none" stroke="#4a5963" stroke-width="2" stroke-dasharray="2.5 2.5"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 18 33)" fill="#2a3740"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 46 33)" fill="#2a3740"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 40)" fill="none" stroke="#4a5963" stroke-width="2" stroke-dasharray="2.5 2.5"></rect><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f}})" fill="{{signal}}"></rect><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f}})" fill="{{signal}}"></rect></svg>
+            <svg viewBox="4 2 56 56" width="24" height="24" aria-hidden="true"><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 18 33)" fill="#2a3740"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 46 33)" fill="#2a3740"></rect><rect x="{{favBack.xl}}" y="{{favBack.cy}}" width="{{favBack.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favBack.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{favBack.xl}}" y="{{favBack.cy}}" width="{{favBack.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favBack.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favBack.f}})" fill="{{signal}}"></rect><rect x="{{favFront.xl}}" y="{{favFront.cy}}" width="{{favFront.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favFront.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{favFront.xl}}" y="{{favFront.cy}}" width="{{favFront.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favFront.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favFront.f}})" fill="{{signal}}"></rect></svg>
+            <svg viewBox="4 2 56 56" width="16" height="16" aria-hidden="true"><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 18 33)" fill="#2a3740"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 46 33)" fill="#2a3740"></rect><rect x="{{favBack.xl}}" y="{{favBack.cy}}" width="{{favBack.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favBack.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{favBack.xl}}" y="{{favBack.cy}}" width="{{favBack.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favBack.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favBack.f}})" fill="{{signal}}"></rect><rect x="{{favFront.xl}}" y="{{favFront.cy}}" width="{{favFront.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favFront.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{favFront.xl}}" y="{{favFront.cy}}" width="{{favFront.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favFront.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{favFront.f}})" fill="{{signal}}"></rect></svg>
+          </div>
+          <div style="font-size: 12.5px; color: #8794a0; line-height: 1.45">Dashes hold down to 40 px with a heavier stroke; the 24 and 16 px cuts drop them, since dashes at that size read as noise.</div>
+        </div>
+        <div style="border: 1px solid #26323a; border-radius: 16px; background: #141c21; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px">
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.14em; color: #8794a0">BESIDE STACKUMI</div>
+          <div style="display: flex; align-items: center; gap: 22px">
+            <div style="display: flex; align-items: center; gap: 10px">
+              <svg viewBox="0 0 64 64" width="40" height="40" aria-hidden="true"><defs><radialGradient id="stkLitD" cx="50%" cy="38%" r="62%"><stop offset="0%" stop-color="#ecc07a" stop-opacity="0.30"></stop><stop offset="100%" stop-color="#ecc07a" stop-opacity="0.08"></stop></radialGradient></defs><rect x="4" y="26" width="34" height="34" rx="9" fill="#1c252b" stroke="#38454f" stroke-width="1.5"></rect><rect x="15" y="15" width="34" height="34" rx="9" fill="#1c252b" stroke="#38454f" stroke-width="1.5"></rect><rect x="26" y="4" width="34" height="34" rx="9" fill="#1c252b"></rect><rect x="26" y="4" width="34" height="34" rx="9" fill="url(#stkLitD)" stroke="#ecc07a" stroke-opacity="0.8" stroke-width="1.8"></rect></svg>
+              <span style="font-family: 'Sora', sans-serif; font-weight: 700; font-size: 18px; letter-spacing: -0.025em"><span style="color: #ecc07a">stack</span>umi</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 10px">
+              <svg viewBox="4 8 56 46" width="52" height="43" aria-hidden="true"><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 26)" fill="none" stroke="#4a5963" stroke-width="1.5" stroke-dasharray="2 2"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 18 33)" fill="#1a242a" stroke="#36444d" stroke-width="1.3"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 46 33)" fill="#1a242a" stroke="#36444d" stroke-width="1.3"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 40)" fill="none" stroke="#4a5963" stroke-width="1.5" stroke-dasharray="2 2"></rect><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{back.xl}}" y="{{back.cy}}" width="{{back.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{back.f}})" fill="{{signal}}"></rect><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#2a9e93"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#2a9e93"></rect><g clip-path="url(#rhD)"><rect x="{{front.xl}}" y="{{front.cy}}" width="{{front.w}}" height="4" fill="#1f7a72"></rect><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f4}})" fill="#1f7a72"></rect></g><rect x="0" y="0" width="12" height="12" rx="{{r}}" transform="matrix(1 0.5 -1 0.5 32 {{front.f}})" fill="{{signal}}"></rect></svg>
+              <span style="font-size: 18px; font-weight: 700; letter-spacing: -0.03em">REST<span style="color: {{wordColon}}">:</span><span style="color: {{wordAct}}">ACT</span></span>
+            </div>
+          </div>
+          <div style="font-size: 12.5px; color: #8794a0; line-height: 1.45">Mirror images: stackumi lights its first word, the platform; REST:ACT lights its last, the verb — in the colour of the tiles that rose.</div>
+        </div>
+      </div>
+
+      <div style="display: flex; gap: 20px; font-size: 13.5px; line-height: 1.5; color: #a3b0b8">
+        <div style="flex: 1"><span style="font-family: 'JetBrains Mono', monospace; color: {{signal}}">Motion · </span>on invoke the tiles rise out of their dashed places — back first, front 60 ms after — 420 ms, then settle back in.</div>
+        <div style="flex: 1"><span style="font-family: 'JetBrains Mono', monospace; color: #f2906f">Watch · </span>the dashes are the finest detail in the mark; below 40 px they go, so the favicon is the plain 7c cut.</div>
+      </div>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"signal":{"editor":"color","default":"#56d5c9","options":["#56d5c9","#6cc6f0","#7fd9a0"]},"wordmarkLight":{"editor":"enum","options":["ACT","colon","none"],"default":"ACT"},"backLift":{"editor":"range","min":10,"max":22,"step":1,"default":14,"unit":"u","section":"Shape"},"frontLift":{"editor":"range","min":6,"max":18,"step":1,"default":12,"unit":"u","section":"Shape"},"radius":{"editor":"range","min":0,"max":5,"step":0.5,"default":3,"unit":"u","section":"Shape"},"$preview":{"width":1200,"height":760}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const signal = this.props.signal ?? '#56d5c9';
+    const light = this.props.wordmarkLight ?? 'ACT';
+    const backLift = this.props.backLift ?? 14;
+    const frontLift = this.props.frontLift ?? 12;
+    const r = this.props.radius ?? 3;
+    const inset = r * (2 - Math.SQRT2);
+    const slab = (cy) => ({ cy: cy, f: cy - 6, f4: cy - 2, xl: 20 + inset, w: 24 - 2 * inset });
+    const gap = backLift - frontLift - 2 + inset;
+    return {
+      signal: signal,
+      wordColon: light === 'colon' ? signal : '#e7edf0',
+      wordColonLight: light === 'colon' ? '#0f8076' : '#14212a',
+      wordAct: light === 'ACT' ? signal : '#e7edf0',
+      wordActLight: light === 'ACT' ? '#0f8076' : '#14212a',
+      backLift: backLift,
+      frontLift: frontLift,
+      r: r,
+      gapLabel: gap.toFixed(1),
+      back: slab(32 - backLift),
+      front: slab(46 - frontLift),
+      favBack: slab(32 - 15),
+      favFront: slab(46 - 11)
+    };
+  }
+}
+</script>
+</body>
+</html>

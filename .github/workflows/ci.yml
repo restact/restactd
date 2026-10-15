@@ -40,7 +40,7 @@ env:
 jobs:
   lint-test:
     name: clippy + unit tests + openapi
-    runs-on: arc-restact   # self-hosted ARC on discovery (see stackumi/infra arc/README.md)
+    runs-on: arc-restact
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-toolchain
@@ -122,7 +122,7 @@ jobs:
 
   suites:
     name: spike-smoke + conformance (JS + Python required)
-    runs-on: arc-restact   # self-hosted ARC on discovery (see stackumi/infra arc/README.md)
+    runs-on: arc-restact
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-toolchain
@@ -387,7 +387,7 @@ jobs:
   # so a wire-surface change breaks CI before it breaks a user's agent.
   plugins-static:
     name: agent plugins — skill lint + vendored drift
-    runs-on: arc-restact   # self-hosted ARC on discovery (see stackumi/infra arc/README.md)
+    runs-on: arc-restact
     steps:
       - uses: actions/checkout@v7
       - name: Install shellcheck
@@ -397,7 +397,7 @@ jobs:
 
   plugins-e2e:
     name: agent plugins — e2e vs local host
-    runs-on: arc-restact   # self-hosted ARC on discovery (see stackumi/infra arc/README.md)
+    runs-on: arc-restact
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-toolchain
@@ -517,7 +517,7 @@ jobs:
     # bound on :0 (never a real collector — CI opens no socket to one, ADR-0100
     # D2 residual) and deploy JS verbs, so the JS runner is built first and
     # RESTACT_REQUIRE_JS=1 turns a missing runner into a failure, not a skip.
-    runs-on: arc-restact   # self-hosted ARC on discovery (see stackumi/infra arc/README.md)
+    runs-on: arc-restact
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-toolchain
@@ -537,7 +537,7 @@ jobs:
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans) + gitleaks
-    runs-on: arc-restact   # self-hosted ARC on discovery (see stackumi/infra arc/README.md)
+    runs-on: arc-restact
     steps:
       - uses: actions/checkout@v7
         with:

@@ -1,3 +1,5 @@
+<img src="docs/images/restact-wordmark.png" width="320" height="64" alt="REST:ACT">
+
 # REST/ACT
 
 > Invoke sandboxed *functionality* over HTTP, not just operate on data.

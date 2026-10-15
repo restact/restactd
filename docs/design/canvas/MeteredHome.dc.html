@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>restact.org — Metered</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Martian+Mono:wght@400;500;700;800&amp;family=Hanken+Grotesk:wght@400;500;600&amp;display=swap">
+<style>
+body{margin:0;background:#111312}
+a{color:#ff6a2b;text-decoration:none}a:hover{color:#ff9466}
+</style>
+</helmet>
+<div style="background: #111312; color: #ecefe9; font-family: 'Hanken Grotesk', system-ui, sans-serif; min-height: 100vh">
+
+  <header style="border-bottom: 1px solid #2a2e2c">
+    <nav aria-label="Primary" style="max-width: 1240px; margin: 0 auto; padding: 16px clamp(16px, 4vw, 40px); display: flex; flex-wrap: wrap; align-items: center; gap: 12px 32px">
+      <a href="#top" aria-label="REST/ACT home" style="display: flex; align-items: center; gap: 10px; color: #ecefe9">
+        <svg viewBox="0 0 64 64" width="30" height="30" aria-hidden="true"><rect x="1" y="1" width="62" height="62" rx="15" fill="#1b1e1d" stroke="#3a3f3c" stroke-width="1.5"></rect><line x1="20" y1="48" x2="44.3" y2="16.2" stroke="#3a3f3c" stroke-width="9" stroke-dasharray="6.4 2"></line><line x1="20" y1="48" x2="34.1" y2="29.6" stroke="{{budget}}" stroke-width="9" stroke-dasharray="6.4 2"></line></svg>
+        <span style="font-family: 'Martian Mono', monospace; font-size: 17px; font-weight: 800; letter-spacing: -0.05em">REST<span style="color: {{budget}}">/</span>ACT</span>
+      </a>
+      <div style="display: flex; flex-wrap: wrap; gap: 4px 24px; font-family: 'Martian Mono', monospace; font-size: 12.5px; letter-spacing: 0.02em; flex: 1">
+        <a href="#sandbox" style="color: #a7aea7">SANDBOX</a>
+        <a href="#meter" style="color: #a7aea7">METERING</a>
+        <a href="#view" style="color: #a7aea7">VIEW</a>
+        <a href="#spec" style="color: #a7aea7">SPEC</a>
+        <a href="#github" style="color: #a7aea7">GITHUB</a>
+      </div>
+      <a href="#start" style="display: inline-flex; align-items: center; height: 40px; padding: 0 16px; border-radius: 10px; border: 1px solid #3a3f3c; color: #ecefe9; font-family: 'Martian Mono', monospace; font-size: 12.5px; font-weight: 500">RUN IT</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section style="max-width: 1240px; margin: 0 auto; padding: clamp(44px, 7vw, 88px) clamp(16px, 4vw, 40px) 72px; display: flex; flex-wrap: wrap; gap: 48px; align-items: center">
+      <div style="flex: 1 1 520px; min-width: 0; display: flex; flex-direction: column; gap: 26px">
+        <h1 style="margin: 0; font-family: 'Martian Mono', monospace; font-size: clamp(34px, 5vw, 64px); line-height: 1.04; font-weight: 800; letter-spacing: -0.05em">Run code from strangers<span style="color: {{budget}}">.</span><br><span style="color: #8a918a">Safely.</span></h1>
+        <p style="margin: 0; font-size: clamp(17px, 1.5vw, 20px); line-height: 1.6; color: #a7aea7; max-width: 580px">REST/ACT lets any service run programs written by anyone — human or AI. Every verb starts with zero access, asks for each capability it needs, and runs on a metered budget. Plugin systems trusted the code and hoped; REST/ACT assumes every upload is hostile and is built so it doesn’t matter.</p>
+        <div style="display: flex; flex-wrap: wrap; gap: 12px">
+          <a href="#spec" style="display: inline-flex; align-items: center; height: 50px; padding: 0 22px; border-radius: 11px; background: {{budget}}; color: #1a0a02; font-family: 'Martian Mono', monospace; font-size: 14px; font-weight: 700">READ THE SPEC</a>
+          <a href="#start" style="display: inline-flex; align-items: center; height: 50px; padding: 0 22px; border-radius: 11px; border: 1px solid #3a3f3c; color: #ecefe9; font-family: 'Martian Mono', monospace; font-size: 14px; font-weight: 500">QUICK START</a>
+        </div>
+      </div>
+
+      <div style="flex: 1 1 460px; min-width: 0; border: 1px solid #2a2e2c; border-radius: 16px; background: #161918; overflow: hidden">
+        <div style="display: flex; justify-content: space-between; padding: 12px 18px; border-bottom: 1px solid #2a2e2c; font-family: 'Martian Mono', monospace; font-size: 11px; letter-spacing: 0.06em; color: #8a918a"><span>A VERB THAT NEVER RETURNS</span><span style="color: {{budget}}">CUT OFF</span></div>
+        <pre style="margin: 0; padding: 20px 20px 14px; font-family: 'Martian Mono', monospace; font-size: clamp(11.5px, 1vw, 13px); line-height: 1.75; color: #a7aea7; overflow-x: auto"><span style="color: #8a918a">// spin.js</span>
+function invoke(input) { while (true) {} }
+
+<span style="color: #8a918a">$</span> curl -X POST localhost:8080/v1/x<span style="color: {{budget}}">:</span>spin
+<span style="color: #ecefe9">HTTP/1.1 <span style="color: {{budget}}">408</span> Request Timeout</span>
+{ "restact_code": "timeout",
+  "detail": "wall-clock deadline exceeded" }</pre>
+        <div style="padding: 0 20px 20px; display: flex; flex-direction: column; gap: 8px">
+          <div style="display: flex; justify-content: space-between; font-family: 'Martian Mono', monospace; font-size: 11px; color: #8a918a"><span>WALL</span><span style="color: #ecefe9">100%</span></div>
+          <div style="position: relative; height: 14px; background-image: repeating-linear-gradient(90deg, {{budget}} 0 10px, transparent 10px 12px)"></div>
+          <div style="display: flex; justify-content: space-between; font-family: 'Martian Mono', monospace; font-size: 10.5px; color: #8a918a"><span>0 ms</span><span>deadline</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="sandbox" style="border-top: 1px solid #2a2e2c; background: #141716">
+      <div style="max-width: 1240px; margin: 0 auto; padding: 72px clamp(16px, 4vw, 40px); display: flex; flex-wrap: wrap; gap: 48px; align-items: flex-start">
+        <div style="flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+          <div style="font-family: 'Martian Mono', monospace; font-size: 11px; letter-spacing: 0.1em; color: {{budget}}">01 · ZERO ACCESS</div>
+          <h2 style="margin: 0; font-family: 'Martian Mono', monospace; font-size: clamp(24px, 2.6vw, 34px); font-weight: 800; letter-spacing: -0.045em; line-height: 1.15">Starts with nothing. Gets only what it’s granted.</h2>
+          <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #a7aea7">Like an app on a phone: a verb declares the capabilities it needs in its WIT world, and the deployer can deny any of them. No ambient authority, no filesystem, no network of its own.</p>
+          <div style="font-family: 'Martian Mono', monospace; font-size: 12.5px; color: #a7aea7; padding: 12px 14px; border: 1px solid #2a2e2c; border-radius: 10px; overflow-wrap: anywhere">POST /v1/modules?verb=notes/{id}<span style="color: {{budget}}">:</span>tag&amp;event=deny&amp;llm=deny</div>
+        </div>
+        <div style="flex: 1 1 460px; min-width: 0; border: 1px solid #2a2e2c; border-radius: 16px; background: #161918; overflow: hidden">
+          <div style="display: grid; grid-template-columns: minmax(0, 1fr) 110px; padding: 12px 20px; border-bottom: 1px solid #2a2e2c; font-family: 'Martian Mono', monospace; font-size: 10.5px; letter-spacing: 0.08em; color: #8a918a"><span>CAPABILITY</span><span>STATE</span></div>
+          <div style="display: grid; grid-template-columns: minmax(0, 1fr) 110px; padding: 14px 20px; border-bottom: 1px solid #222624; align-items: center"><div><div style="font-family: 'Martian Mono', monospace; font-size: 13.5px">object</div><div style="font-size: 13.5px; color: #8a918a">the bound object’s data, ACL-aware</div></div><span style="font-family: 'Martian Mono', monospace; font-size: 12px; color: #63cc9a">● granted</span></div>
+          <div style="display: grid; grid-template-columns: minmax(0, 1fr) 110px; padding: 14px 20px; border-bottom: 1px solid #222624; align-items: center"><div><div style="font-family: 'Martian Mono', monospace; font-size: 13.5px">compose</div><div style="font-size: 13.5px; color: #8a918a">declared calls only, one shared budget</div></div><span style="font-family: 'Martian Mono', monospace; font-size: 12px; color: #63cc9a">● granted</span></div>
+          <div style="display: grid; grid-template-columns: minmax(0, 1fr) 110px; padding: 14px 20px; border-bottom: 1px solid #222624; align-items: center"><div><div style="font-family: 'Martian Mono', monospace; font-size: 13.5px">identity</div><div style="font-size: 13.5px; color: #8a918a">who the caller is — read-only</div></div><span style="font-family: 'Martian Mono', monospace; font-size: 12px; color: #a7aea7">○ ambient</span></div>
+          <div style="display: grid; grid-template-columns: minmax(0, 1fr) 110px; padding: 14px 20px; border-bottom: 1px solid #222624; align-items: center"><div><div style="font-family: 'Martian Mono', monospace; font-size: 13.5px">event</div><div style="font-size: 13.5px; color: #8a918a">publish to topics</div></div><span style="font-family: 'Martian Mono', monospace; font-size: 12px; color: {{budget}}">✕ denied</span></div>
+          <div style="display: grid; grid-template-columns: minmax(0, 1fr) 110px; padding: 14px 20px; align-items: center"><div><div style="font-family: 'Martian Mono', monospace; font-size: 13.5px">llm</div><div style="font-size: 13.5px; color: #8a918a">model calls through a connector</div></div><span style="font-family: 'Martian Mono', monospace; font-size: 12px; color: {{budget}}">✕ denied</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="meter" style="max-width: 1240px; margin: 0 auto; padding: 72px clamp(16px, 4vw, 40px); display: flex; flex-direction: column; gap: 32px">
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 16px">
+        <div style="display: flex; flex-direction: column; gap: 14px; max-width: 640px">
+          <div style="font-family: 'Martian Mono', monospace; font-size: 11px; letter-spacing: 0.1em; color: {{budget}}">02 · METERED LIKE ELECTRICITY</div>
+          <h2 style="margin: 0; font-family: 'Martian Mono', monospace; font-size: clamp(24px, 2.6vw, 34px); font-weight: 800; letter-spacing: -0.045em; line-height: 1.15">Every call gets a budget. Every budget has a line.</h2>
+        </div>
+        <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #a7aea7; max-width: 440px">An uploader may ask for limits; the server clamps them to its ceilings. Calls that compose share one budget, so a whole call tree costs about one call.</p>
+      </div>
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px">
+        <div style="padding: 22px; border: 1px solid #2a2e2c; border-radius: 14px; background: #161918; display: flex; flex-direction: column; gap: 12px">
+          <div style="display: flex; justify-content: space-between; font-family: 'Martian Mono', monospace; font-size: 13px"><span>fuel</span><span style="color: #8a918a">CPU work</span></div>
+          <div style="height: 12px; background-image: repeating-linear-gradient(90deg, #2a2e2c 0 10px, transparent 10px 12px)"></div>
+          <div style="font-size: 14px; color: #a7aea7; line-height: 1.5">Over budget → <span style="font-family: 'Martian Mono', monospace; color: #ecefe9">429 cpu-budget</span></div>
+        </div>
+        <div style="padding: 22px; border: 1px solid #2a2e2c; border-radius: 14px; background: #161918; display: flex; flex-direction: column; gap: 12px">
+          <div style="display: flex; justify-content: space-between; font-family: 'Martian Mono', monospace; font-size: 13px"><span>wall</span><span style="color: #8a918a">clock time</span></div>
+          <div style="height: 12px; background-image: repeating-linear-gradient(90deg, #2a2e2c 0 10px, transparent 10px 12px)"></div>
+          <div style="font-size: 14px; color: #a7aea7; line-height: 1.5">Past the deadline → <span style="font-family: 'Martian Mono', monospace; color: #ecefe9">408 timeout</span></div>
+        </div>
+        <div style="padding: 22px; border: 1px solid #2a2e2c; border-radius: 14px; background: #161918; display: flex; flex-direction: column; gap: 12px">
+          <div style="display: flex; justify-content: space-between; font-family: 'Martian Mono', monospace; font-size: 13px"><span>memory</span><span style="color: #8a918a">linear memory</span></div>
+          <div style="height: 12px; background-image: repeating-linear-gradient(90deg, #2a2e2c 0 10px, transparent 10px 12px)"></div>
+          <div style="font-size: 14px; color: #a7aea7; line-height: 1.5">Over the cap → <span style="font-family: 'Martian Mono', monospace; color: #ecefe9">507 memory-limit</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view" style="border-top: 1px solid #2a2e2c; background: #141716">
+      <div style="max-width: 1240px; margin: 0 auto; padding: 72px clamp(16px, 4vw, 40px); display: flex; flex-wrap: wrap; gap: 48px; align-items: center">
+        <div style="flex: 1 1 400px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+          <div style="font-family: 'Martian Mono', monospace; font-size: 11px; letter-spacing: 0.1em; color: {{budget}}">03 · REST/ACT/VIEW</div>
+          <h2 style="margin: 0; font-family: 'Martian Mono', monospace; font-size: clamp(24px, 2.6vw, 34px); font-weight: 800; letter-spacing: -0.045em; line-height: 1.15">Even the screen is sandboxed.</h2>
+          <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #a7aea7">A view verb returns nodes from a closed catalog, never markup. The client builds text nodes only, checks every route before it fetches, and renders anything it doesn’t recognise as an inert box.</p>
+        </div>
+        <div style="flex: 1 1 460px; min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px">
+          <div style="padding: 18px; border: 1px solid #2a2e2c; border-radius: 12px; background: #161918; display: flex; flex-direction: column; gap: 8px"><div style="font-family: 'Martian Mono', monospace; font-size: 11px; color: #8a918a">VERB SENDS</div><div style="font-family: 'Martian Mono', monospace; font-size: 13px; color: #ecefe9; overflow-wrap: anywhere">{"type":"text", "value":"&lt;img onerror=…&gt;"}</div></div>
+          <div style="padding: 18px; border: 1px solid #2a2e2c; border-radius: 12px; background: #161918; display: flex; flex-direction: column; gap: 8px"><div style="font-family: 'Martian Mono', monospace; font-size: 11px; color: #8a918a">CLIENT SHOWS</div><div style="font-size: 15px; color: #ecefe9">&lt;img onerror=…&gt;</div><div style="font-size: 12.5px; color: #8a918a">as text — never parsed</div></div>
+          <div style="padding: 18px; border: 1px solid #2a2e2c; border-radius: 12px; background: #161918; display: flex; flex-direction: column; gap: 8px"><div style="font-family: 'Martian Mono', monospace; font-size: 11px; color: #8a918a">VERB SENDS</div><div style="font-family: 'Martian Mono', monospace; font-size: 13px; color: #ecefe9">{"type":"marquee"}</div></div>
+          <div style="padding: 18px; border: 1px dashed #3a3f3c; border-radius: 12px; background: #131615; display: flex; flex-direction: column; gap: 8px"><div style="font-family: 'Martian Mono', monospace; font-size: 11px; color: #8a918a">CLIENT SHOWS</div><div style="font-size: 15px; color: #a7aea7">Unsupported block</div><div style="font-size: 12.5px; color: #8a918a">inert placeholder</div></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="start" style="max-width: 1240px; margin: 0 auto; padding: 72px clamp(16px, 4vw, 40px)">
+      <div style="border: 1px solid #2a2e2c; border-radius: 18px; background: #161918; padding: clamp(24px, 4vw, 44px); display: flex; flex-wrap: wrap; gap: 32px; align-items: center; justify-content: space-between">
+        <div style="flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 12px">
+          <h2 style="margin: 0; font-family: 'Martian Mono', monospace; font-size: clamp(22px, 2.4vw, 30px); font-weight: 800; letter-spacing: -0.045em">One command to a running host.</h2>
+          <p style="margin: 0; font-size: 16px; color: #a7aea7; line-height: 1.55">The Rust reference host, with the JavaScript and Python tiers built in.</p>
+        </div>
+        <pre style="flex: 1 1 420px; min-width: 0; margin: 0; padding: 18px 20px; border-radius: 12px; background: #0d0f0e; border: 1px solid #2a2e2c; font-family: 'Martian Mono', monospace; font-size: 12.5px; line-height: 1.8; color: #a7aea7; overflow-x: auto"><span style="color: #8a918a">$</span> make docker-build &amp;&amp; make docker-run
+<span style="color: #8a918a">$</span> curl -X POST --data-binary 'count w x y z' \
+    localhost:8080/v1/demo<span style="color: {{budget}}">:</span>run           <span style="color: #8a918a"># 4</span></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer style="border-top: 1px solid #2a2e2c">
+    <div style="max-width: 1240px; margin: 0 auto; padding: 36px clamp(16px, 4vw, 40px) 48px; display: flex; flex-wrap: wrap; gap: 20px 48px; align-items: center; justify-content: space-between">
+      <div style="display: flex; align-items: center; gap: 10px">
+        <svg viewBox="0 0 64 64" width="24" height="24" aria-hidden="true"><rect x="1" y="1" width="62" height="62" rx="15" fill="#1b1e1d" stroke="#3a3f3c" stroke-width="1.5"></rect><line x1="20" y1="48" x2="44.3" y2="16.2" stroke="#3a3f3c" stroke-width="9" stroke-dasharray="6.4 2"></line><line x1="20" y1="48" x2="34.1" y2="29.6" stroke="{{budget}}" stroke-width="9" stroke-dasharray="6.4 2"></line></svg>
+        <span style="font-family: 'Martian Mono', monospace; font-size: 14px; font-weight: 800; letter-spacing: -0.05em">REST/ACT</span>
+        <span style="font-family: 'Martian Mono', monospace; font-size: 11px; color: #8a918a; margin-left: 8px">restact.org</span>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; gap: 8px 24px; font-family: 'Martian Mono', monospace; font-size: 12px">
+        <a href="#spec" style="color: #a7aea7">SPEC</a>
+        <a href="#view" style="color: #a7aea7">VIEW</a>
+        <a href="#start" style="color: #a7aea7">HOST</a>
+        <a href="#spec" style="color: #a7aea7">SECURITY</a>
+        <a href="#github" style="color: #a7aea7">GITHUB</a>
+      </div>
+    </div>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"budget":{"editor":"color","default":"#ff6a2b","options":["#ff6a2b","#ffb020","#d4f04a"]},"$preview":{"width":1440,"height":2700}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return { budget: this.props.budget ?? '#ff6a2b' };
+  }
+}
+</script>
+</body>
+</html>
