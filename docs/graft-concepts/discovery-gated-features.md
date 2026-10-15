@@ -1,0 +1,42 @@
+---
+slug: discovery-gated-features
+name: 'Discovery-gated optional features: small core + advertised extensions'
+type: concept
+sources:
+  - path: host/src/discovery.rs
+  - path: host/src/openapi_doc.rs
+  - path: conformance/src/main.rs
+  - path: conformance/src/client.rs
+  - path: mcp/src/discovery.rs
+  - path: openapi/x-restact-extension.schema.json
+  - path: openapi/scripts/validate.py
+  - path: spec/draft-byrd-restact-protocol-00.md
+  - path: spec/decisions/0054-discovery-advertised-openapi.md
+links:
+  - to: http-surface
+    relation: relates
+  - to: verbsmith-bridge
+    relation: relates
+---
+
+# Discovery-gated optional features
+
+REST/ACT is a small mandatory core plus OPTIONAL features, each advertised as a token in the
+discovery document's `service.features` (`GET /.well-known/restact`). `host/src/discovery.rs`
+builds it — `service_config_json` assembles the `service` block, and the feature list is computed
+from the live configuration, so a feature whose env switch is off (events, schedules, egress, CAS
+under `atomic-invocation`, ...) is simply NOT advertised. A verb may require a feature; an
+unsupported one is a `501`.
+
+**Rule for every change:** a new capability is optional and advertised, never assumed. The
+normative definition is the Internet-Draft source `spec/draft-byrd-restact-protocol-00.md`
+(unindexed); the discovery document's concrete schema is
+`openapi/x-restact-extension.schema.json` (strict, `additionalProperties: false`, extended via
+new `$defs`, checked by `openapi/scripts/validate.py` — both unindexed).
+
+`conformance/src/main.rs` is the executable definition of "compliant": each check is gated on the
+advertised features (an unadvertised optional feature is skipped, not failed;
+`RESTACT_CONFORMANCE_REQUIRE_FEATURES` names tokens whose skip becomes a failure). `host/src/openapi_doc.rs`
+serves `GET /openapi.json` (ADR-0054) from the same descriptor source discovery redacts from, so it
+never reveals more than unauthenticated discovery. Downstream, verbsmith (`mcp/src/discovery.rs`)
+treats unadvertised features as absent too.

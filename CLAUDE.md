@@ -40,8 +40,12 @@ one.
 - **The host binds `127.0.0.1:8080`.** Only one instance at a time; restart by killing whatever is
   *listening on that port* — `lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill` — **never**
   `pkill -f target/debug/restact-host`: that regex matches by binary path, not port, so it kills
-  every restact-host on the machine, including other sessions' hosts on unrelated ports. Run it
-  in the background when you need it to persist across steps.
+  every restact-host on the machine, including other sessions' hosts on unrelated ports (`make
+  kill` kills by port: `RESTACT_BIND`'s, default 8080). Run it in the background when you need it to persist across steps.
+  **On pathfinder the k3d `dev` load balancer owns `:8080`**, so run a local host on
+  `RESTACT_BIND=127.0.0.1:9180`. The black-box scripts hard-code `:8080`, and a dozen of them
+  `pkill -f` the host binary, so locally they fail or kill other sessions' hosts (restact#300). The
+  `verify-green` and `run-host` skills give the workarounds.
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
   **excluded from the Cargo workspace** (the workspace is `host` + `conformance` + `mcp` — the
   vendored verbsmith MCP bridge, see `mcp/CLAUDE.md`).
@@ -481,3 +485,83 @@ features and runs against any compliant server.
   fallback); the pinned release tag/shas live in `verbsmith-pins.env`, updated per the release ritual
   in `plugins/README.md` via `plugins/tools/update-mcp-pins.sh <tag>`. If you change the HTTP surface,
   update the affected `plugins/**/references/*.md` cheat-sheets in the same PR.
+- **Secrets never reach a commit.** `.githooks/pre-commit` runs gitleaks (pinned in `mise.toml`,
+  rules in `.gitleaks.toml`) over the staged changes; `make bootstrap` sets `core.hooksPath`, or
+  run `git config core.hooksPath .githooks`. `make secrets-scan` (in `make ci`, and CI's
+  `supply-chain` job) scans the whole history; the 7 reviewed test-fixture findings are
+  fingerprinted in `.gitleaksignore` (restact#301). Never `--no-verify` past a finding: a real
+  secret is unstaged and rotated; a false positive gets an inline `gitleaks:allow` or a
+  `.gitleaksignore` fingerprint, with Chris's OK.
+
+## Orchestration
+
+- The main session is the **orchestrator**: it brainstorms, plans, dispatches specialists,
+  reviews their work and integrates it. It does not implement beyond trivial single-file fixes.
+  Each specialist gets a self-contained brief, never the conversation history. Prefer subagents
+  for research, exploration, test runs and verification, so only conclusions come back.
+- **TDD by dispatch order:** test-engineer writes the failing tests before an implementer is
+  dispatched, and the implementer makes them pass without weakening them. **code-reviewer**
+  reviews every task's diff before it is done; findings are fixed and re-reviewed. docs-keeper
+  updates docs as part of every program close, not after.
+- **Model tiers:** implementers run on sonnet; design, review and board work (architect,
+  code-reviewer, `board-*`) runs on Opus at `effort: xhigh`. **No agent runs on Fable** (Chris,
+  2026-09-08: Fable is for the main session only). Each agent file pins its `model:`. A dispatch
+  of a non-roster type (general-purpose, Explore, Plan) must set `model:` explicitly, or it
+  inherits the main session's model.
+- **Scope a dispatch to about 150 turns** (one implementer per file cluster or failing-test group).
+  A larger task becomes two dispatches, with a state brief written by the agent that finishes the
+  first (done, not done, `git diff --stat`, the exact next command). Split between invariant units,
+  never inside one. `maxTurns: 400` is a runaway guard, not a budget.
+- **Context hygiene, here and in every brief:** read logs with
+  `grep -niE 'fail|error|panic|mismatch|EXIT=' LOG | tail -50`, never `cat`; search with `rg`,
+  never `grep -r` from the root, which crawls `target/`, `examples/*/target/` and `.superpowers/`;
+  read big docs (this file, the draft, `docs/configuration.md`) by heading. Each agent file
+  carries the full block.
+- **Issues and PRs are kept managed** (Chris, 2026-10-08). Every fix has an issue and every PR
+  names the issues it touches (`Closes #N` full fix / `Part of #N` partial or stacked / `Refs #N`
+  related). A follow-up found in review becomes an issue. A stacked PR, whose base is a feature
+  branch, closes nothing. After every merge, confirm the linked issues closed. Keep labels, the
+  Program field and the Project column current. Sign every body and comment "Posted by Claude (AI
+  assistant) on behalf of Chris Byrd".
+- **Standard changes escalate.** A change to the draft, `wit/`, the x-restact schema or a
+  registry needs Chris's approval, and so does contradicting an accepted ADR. An agent that needs
+  one stops and escalates to the orchestrator; it never works around the standard. Send a major
+  proposal through the `expert-board` skill when Chris asks for a board review.
+- **Graft first for code-structure questions** ("where is X / who calls Y") over
+  `.rs`/`.js`/`.ts`/`.py`, before a broad `rg` sweep: `graft callers` / `graft ask` / `graft map`
+  (the CLI, or the MCP server in `.mcp.json`) and `graft/INDEX.md`'s `## Concepts` nodes. `callers`
+  is exact, while `ask` is keyword-ranked, so treat its hits as leads. Shell scripts, `spec/`,
+  `docs/`, `wit/`, `openapi/` and the `Makefile` are unindexed, so "no hits" there means
+  not-indexed. `graft/` is a gitignored local cache (Chris, 2026-10-14). Run `make graft-build`
+  once per checkout, never bare `graft build`. The six hand-authored concept nodes are tracked
+  in `docs/graft-concepts/`, and the build copies them in. When a seam one describes moves, edit
+  it there in the same change.
+- **Session continuity.** Each session keeps its own handoff file
+  (`.claude/HANDOFF-<program>.md` or `.superpowers/sdd/<program>/HANDOFF*.md`). One of its first
+  3 lines must say `session <first 8 hex of the session id>` (the id is in the scratchpad path).
+  `.claude/HANDOFF.md` is only the shared pointer index. Rewrite the handoff (don't append) when
+  a task or phase completes, when a subagent is dispatched or returns, after an unplanned
+  decision, and before a long build. Auto-compaction is held until the handoff is less than
+  30 minutes old (`.claude/hooks/pre-compact.sh`; it fails open after 15 minutes). Past ~250K
+  tokens a PostToolUse reminder asks for the rewrite. After a reset, the SessionStart hook prints
+  the handoff: resume from its "Next" line. `bash .claude/hooks/selftest.sh` pins all of this.
+
+| Agent | Role | When to dispatch |
+|---|---|---|
+| `architect` | Design, plans, ADR drafts, trade-offs; never code. | Before implementation of anything cross-cutting or ADR-worthy. |
+| `host-engineer` | `host/`, `conformance/`, `wit/` (additive), `sdk/`, `examples/` incl. the runner TCBs. | Any host, capability, store, auth or SDK change. |
+| `mcp-engineer` | `mcp/` (verbsmith bridge). | Any bridge change. |
+| `test-engineer` | Failing tests first: cargo, `scripts/*-test.sh`, spike-smoke, conformance, `mcp/scripts/m*`. | Before every implementer dispatch. |
+| `code-reviewer` | Diff vs invariants, the standard, the brief and test quality. | After every implementation, before done. |
+| `docs-keeper` | README, CLAUDE.md, `docs/`, ADRs, plugin cheat-sheets. | Every program close; after non-obvious decisions. |
+| `board-*` (6 experts + researcher) | The expert board. | Only via the `expert-board` skill. |
+
+Skills: `verify-green` (which gate to run, flake triage), `run-host` (a local host on :9180),
+`expert-board`, `graft`.
+
+# Compact instructions
+
+When compacting, preserve verbatim: Chris's rulings in force; every open PR number with its CI
+state; every active agent's name, brief path and last reported state; the SDD ledger path under
+`.superpowers/sdd/`; and the "Next" line of this session's handoff. Drop tool output, file
+contents and exploration before dropping any of these.

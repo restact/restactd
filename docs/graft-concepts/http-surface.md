@@ -1,0 +1,51 @@
+---
+slug: http-surface
+name: >-
+  HTTP surface: router, invocation, management, data plane, registrations,
+  egress
+type: concept
+sources:
+  - path: host/src/lib.rs
+  - path: host/src/app_state.rs
+  - path: host/src/invoke.rs
+  - path: host/src/management.rs
+  - path: host/src/data_plane.rs
+  - path: host/src/object_list.rs
+  - path: host/src/registrations.rs
+  - path: host/src/egress.rs
+  - path: host/src/http_util.rs
+  - path: host/src/site.rs
+  - path: docs/http-api.md
+  - path: spec/decisions/0001-url-verb-convention.md
+  - path: spec/decisions/0094-mediated-outbound-call.md
+links:
+  - to: restact-execution-engine
+    relation: relates
+  - to: capability-confinement
+    relation: relates
+  - to: discovery-gated-features
+    relation: relates
+---
+
+# HTTP surface
+
+`host/src/lib.rs` is the library root and the embedding boundary: `run` / `run_default` (an
+embedder builds a `HostBuilder` with native verbs and custom routes, then calls `run`),
+`build_router` (the route table), `custom_route_handler` (adapts embedder routes and resolves the
+request's principal ONCE, before the handler runs — ADR-0094 amendment A1), and `handle_v1`, the
+`/v1/...` dispatcher. Handlers are split per concern over the shared `AppState`
+(`host/src/app_state.rs`):
+
+- `invoke.rs` — `GET /v1/obj:fn` (function) and `POST /v1/obj:action`, idempotency, async
+  operations, per-verb `produces` + nosniff/CSP hardening.
+- `management.rs` — `POST /v1/modules` upload and the `:verb/{code,policy,meta,props}` plane.
+- `data_plane.rs` — the bare-object noun `GET`/`PUT`/`PATCH`/`DELETE /v1/<obj>`, accessor-verb
+  dispatch, lifecycle hooks under registrant authority.
+- `object_list.rs` — `GET /v1`, ACL-filtered (listing ⊆ readable), paginated.
+- `registrations.rs` — `/v1/schedules` and `/v1/subscriptions` plus their firing loops.
+- `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), the only
+  caller of `SecretsBackend::resolve()`.
+
+Errors are RFC 9457 problem documents via `host/src/http_util.rs`. The practical surface is
+documented in `docs/http-api.md` (unindexed); when it changes, the vendored cheat-sheets under
+`plugins/**/references/*.md` change in the same PR.

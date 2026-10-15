@@ -46,3 +46,20 @@ node_modules/
 
 # Business brainstorm dossiers (local-only)
 /ideas/
+
+# graft (2026-10-14): graft/ is a local, regenerable cache, as graft's own README recommends
+# (Chris, 2026-10-14). Each checkout runs `make graft-build`, and queries refresh the graph
+# themselves. The hand-authored concept nodes can't be regenerated, so their source is tracked in
+# docs/graft-concepts/, and `make graft-build` copies them in. They don't live here because a build
+# rewrites each node's `covers:` block with live line spans.
+# (stackumi commits every card because its docs site publishes them; restact has no such consumer,
+# and the cards copy the fake test JWTs verbatim, which gitleaks would flag.)
+/graft/
+# graft persists --follow-submodules/--follow-nested-repos choices here; machine-local.
+/.graft/
+
+# Claude Code local state: session handoff snapshots + transcripts (.claude/hooks/pre-compact.sh),
+# per-user settings, and agent worktrees. The hooks, agents, skills and settings.json are tracked.
+.claude/handoffs/
+.claude/settings.local.json
+.claude/worktrees/

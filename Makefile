@@ -67,9 +67,20 @@ run-release: ## Run the host (release) on :8080, with the built-in site
 	RESTACT_BUILTIN_SITE=1 cargo run -p restact-host --release
 
 .PHONY: kill
-kill: ## Stop any locally-running host instance (debug or release)
-	-pkill -f target/debug/restact-host
-	-pkill -f target/release/restact-host
+kill: ## Stop the host listening on RESTACT_BIND's port (default 8080) — by port, never by binary path
+	@# Never `pkill -f target/debug/restact-host`: that matches by binary path, so it kills EVERY
+	@# restact-host on the machine, including other sessions' hosts on unrelated ports. Only a
+	@# restact-host listener is killed; anything else holding the port is reported and left alone.
+	@port=$${RESTACT_BIND:-127.0.0.1:8080}; port=$${port##*:}; \
+	command -v lsof >/dev/null || { echo "kill: lsof not found; can't find the listener on :$$port"; exit 1; }; \
+	pids=$$(lsof -tiTCP:$$port -sTCP:LISTEN 2>/dev/null); \
+	[ -n "$$pids" ] || echo "kill: nothing is listening on :$$port"; \
+	for p in $$pids; do \
+	  case "$$(ps -o comm= -p $$p)" in \
+	    restact-host*) kill $$p && echo "kill: stopped restact-host (pid $$p) on :$$port";; \
+	    *) echo "kill: :$$port is held by $$(ps -o comm= -p $$p) (pid $$p), not restact-host; left alone";; \
+	  esac; \
+	done
 
 ##@ Test / lint / CI gates
 .PHONY: test
@@ -127,6 +138,11 @@ deny: ## cargo-deny over the workspace + both runner TCBs + the restact-sdk (adv
 	cargo deny --manifest-path $(PY_MANIFEST) check --config deny.toml
 	cargo deny --manifest-path $(SDK_MANIFEST) check --config deny.toml
 
+.PHONY: secrets-scan
+secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job runs it (the pre-commit hook scans only staged changes; config .gitleaks.toml)
+	@gl="$$(mise which gitleaks 2>/dev/null || command -v gitleaks)" || { echo "secrets-scan: gitleaks not found -- run 'mise install' (pinned in mise.toml)"; exit 1; }; \
+	"$$gl" git --redact --no-banner --verbose --log-opts=HEAD
+
 .PHONY: check-toolchain-pin
 check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Cargo.toml rust-version == its major.minor
 	./scripts/check-toolchain-pin.sh
@@ -144,7 +160,7 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 	./scripts/check-bindings.sh
 
 .PHONY: ci
-ci: check-toolchain-pin clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny plugins-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: check-toolchain-pin clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny secrets-scan plugins-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -315,6 +331,14 @@ seed-docs: ## Over REST: PUT docs/*.md as object data + deploy docs:renderHTML (
 .PHONY: render-draft
 render-draft: ## Regenerate the Internet-Draft (.txt/.html) via kramdown-rfc + xml2rfc
 	./scripts/render-draft.sh
+
+##@ Codebase graph (graft — .claude/skills/graft/SKILL.md; graft comes from mise.toml)
+.PHONY: graft-build
+graft-build: ## Build/refresh the LOCAL graft/ graph + cards (gitignored; tree-sitter, no API key, no model calls). Copies in the hand-authored concept nodes from docs/graft-concepts/ first. Run once per fresh checkout. NOT in ci.
+	@# The concept nodes' source lives in docs/graft-concepts/ (tracked) because a build rewrites the
+	@# copies under graft/: it regenerates each node's `covers:` frontmatter with live line spans.
+	mkdir -p graft && rm -f graft/*.md && cp docs/graft-concepts/*.md graft/
+	GRAFT_NO_GITIGNORE=1 GRAFT_NO_IGNORE=1 DO_NOT_TRACK=1 graft build
 
 ##@ Docker
 .PHONY: docker-build
