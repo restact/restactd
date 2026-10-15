@@ -34,17 +34,17 @@ a{color:#56d5c9}a:hover{color:#8ee6dc}
         <polygon points="46,33 58,39 46,45 34,39" fill="#1a242a" stroke="#36444d" stroke-width="0.8"></polygon>
         <polygon points="32,26 44,32 32,38 20,32" fill="none" stroke="#4a5963" stroke-width="0.8" stroke-dasharray="1.6 1.6"></polygon>
         <polygon points="32,40 44,46 32,52 20,46" fill="none" stroke="#4a5963" stroke-width="0.8" stroke-dasharray="1.6 1.6"></polygon>
-        <polygon points="20,14 32,20 32,24 20,18" fill="#2a9e93"></polygon>
-        <polygon points="32,20 44,14 44,18 32,24" fill="#1f7a72"></polygon>
-        <polygon points="32,8 44,14 32,20 20,14" fill="{{signal}}"></polygon>
-        <polygon points="20,36 32,42 32,46 20,40" fill="#2a9e93"></polygon>
-        <polygon points="32,42 44,36 44,40 32,46" fill="#1f7a72"></polygon>
-        <polygon points="32,30 44,36 32,42 20,36" fill="{{signal}}"></polygon>
+        <polygon points="{{back.left}}" fill="#2a9e93"></polygon>
+        <polygon points="{{back.right}}" fill="#1f7a72"></polygon>
+        <polygon points="{{back.top}}" fill="{{signal}}"></polygon>
+        <polygon points="{{front.left}}" fill="#2a9e93"></polygon>
+        <polygon points="{{front.right}}" fill="#1f7a72"></polygon>
+        <polygon points="{{front.top}}" fill="{{signal}}"></polygon>
       </svg>
       <div style="position: absolute; left: 18px; top: 16px; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8794a0; line-height: 1.7">
         <div>isometric 2:1 · tiles 24×12u · gap 2u</div>
-        <div>slabs 4u thick · colon gap 6u</div>
-        <div>back tile lifts 18u (as 7) · front 10u</div>
+        <div>slabs 4u thick · colon gap {{gap}}u</div>
+        <div>back lifts {{backLift}}u (Mark 7: 18u) · front {{frontLift}}u</div>
       </div>
       <div style="position: absolute; right: 26px; top: 108px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{signal}}; text-align: right; line-height: 1.5">ACT<br><span style="color: #8794a0">the verb, rising</span></div>
       <div style="position: absolute; left: 26px; bottom: 84px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #a3b0b8; line-height: 1.5">REST<br><span style="color: #8794a0">the plane, unchanged</span></div>
@@ -52,7 +52,7 @@ a{color:#56d5c9}a:hover{color:#8ee6dc}
         <span>7</span>
         <svg viewBox="4 6 56 48" width="34" height="29" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#2a3740"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#2a3740"></polygon><polygon points="32,40 44,46 32,52 20,46" fill="#2a3740"></polygon><polygon points="20,14 32,20 32,24 20,18" fill="#2a9e93"></polygon><polygon points="32,20 44,14 44,18 32,24" fill="#1f7a72"></polygon><polygon points="32,8 44,14 32,20 20,14" fill="{{signal}}"></polygon></svg>
         <span>the front tile follows →</span>
-        <svg viewBox="4 6 56 48" width="34" height="29" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#2a3740"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#2a3740"></polygon><polygon points="20,14 32,20 32,24 20,18" fill="#2a9e93"></polygon><polygon points="32,20 44,14 44,18 32,24" fill="#1f7a72"></polygon><polygon points="32,8 44,14 32,20 20,14" fill="{{signal}}"></polygon><polygon points="20,36 32,42 32,46 20,40" fill="#2a9e93"></polygon><polygon points="32,42 44,36 44,40 32,46" fill="#1f7a72"></polygon><polygon points="32,30 44,36 32,42 20,36" fill="{{signal}}"></polygon></svg>
+        <svg viewBox="4 6 56 48" width="34" height="29" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#2a3740"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#2a3740"></polygon><polygon points="{{back.left}}" fill="#2a9e93"></polygon><polygon points="{{back.right}}" fill="#1f7a72"></polygon><polygon points="{{back.top}}" fill="{{signal}}"></polygon><polygon points="{{front.left}}" fill="#2a9e93"></polygon><polygon points="{{front.right}}" fill="#1f7a72"></polygon><polygon points="{{front.top}}" fill="{{signal}}"></polygon></svg>
         <span>7b</span>
       </div>
     </div>
@@ -60,18 +60,18 @@ a{color:#56d5c9}a:hover{color:#8ee6dc}
     <div style="display: flex; flex-direction: column; gap: 14px">
       <div style="border: 1px solid #26323a; border-radius: 16px; background: #141c21; padding: 22px 24px; display: flex; flex-direction: column; gap: 16px">
         <div style="display: flex; align-items: center; gap: 14px">
-          <svg viewBox="4 6 56 48" width="58" height="50" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="32,26 44,32 32,38 20,32" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="32,40 44,46 32,52 20,46" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="20,14 32,20 32,24 20,18" fill="#2a9e93"></polygon><polygon points="32,20 44,14 44,18 32,24" fill="#1f7a72"></polygon><polygon points="32,8 44,14 32,20 20,14" fill="{{signal}}"></polygon><polygon points="20,36 32,42 32,46 20,40" fill="#2a9e93"></polygon><polygon points="32,42 44,36 44,40 32,46" fill="#1f7a72"></polygon><polygon points="32,30 44,36 32,42 20,36" fill="{{signal}}"></polygon></svg>
+          <svg viewBox="4 6 56 48" width="58" height="50" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="32,26 44,32 32,38 20,32" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="32,40 44,46 32,52 20,46" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="{{back.left}}" fill="#2a9e93"></polygon><polygon points="{{back.right}}" fill="#1f7a72"></polygon><polygon points="{{back.top}}" fill="{{signal}}"></polygon><polygon points="{{front.left}}" fill="#2a9e93"></polygon><polygon points="{{front.right}}" fill="#1f7a72"></polygon><polygon points="{{front.top}}" fill="{{signal}}"></polygon></svg>
           <span style="font-size: 42px; font-weight: 700; letter-spacing: -0.035em">REST<span style="color: {{wordColon}}">:</span>ACT</span>
         </div>
         <div style="display: flex; align-items: center; gap: 12px">
-          <svg viewBox="4 6 56 48" width="38" height="33" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="32,26 44,32 32,38 20,32" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="32,40 44,46 32,52 20,46" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="20,14 32,20 32,24 20,18" fill="#2a9e93"></polygon><polygon points="32,20 44,14 44,18 32,24" fill="#1f7a72"></polygon><polygon points="32,8 44,14 32,20 20,14" fill="{{signal}}"></polygon><polygon points="20,36 32,42 32,46 20,40" fill="#2a9e93"></polygon><polygon points="32,42 44,36 44,40 32,46" fill="#1f7a72"></polygon><polygon points="32,30 44,36 32,42 20,36" fill="{{signal}}"></polygon></svg>
+          <svg viewBox="4 6 56 48" width="38" height="33" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="32,26 44,32 32,38 20,32" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="32,40 44,46 32,52 20,46" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="{{back.left}}" fill="#2a9e93"></polygon><polygon points="{{back.right}}" fill="#1f7a72"></polygon><polygon points="{{back.top}}" fill="{{signal}}"></polygon><polygon points="{{front.left}}" fill="#2a9e93"></polygon><polygon points="{{front.right}}" fill="#1f7a72"></polygon><polygon points="{{front.top}}" fill="{{signal}}"></polygon></svg>
           <span style="font-size: 26px; font-weight: 700; letter-spacing: -0.035em">REST<span style="color: {{wordColon}}">:</span>VIEW</span>
           <span style="margin-left: auto; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #8794a0">one lit colon per lockup: the mark’s</span>
         </div>
       </div>
 
       <div style="border: 1px solid #d5dce2; border-radius: 16px; background: #f4f6f8; padding: 16px 24px; display: flex; align-items: center; gap: 16px; color: #14212a">
-        <svg viewBox="4 6 56 48" width="52" height="45" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#ffffff" stroke="#b3bfc8" stroke-width="1.2"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#ffffff" stroke="#b3bfc8" stroke-width="1.2"></polygon><polygon points="32,26 44,32 32,38 20,32" fill="none" stroke="#8a97a1" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="32,40 44,46 32,52 20,46" fill="none" stroke="#8a97a1" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="20,14 32,20 32,24 20,18" fill="#138a7f"></polygon><polygon points="32,20 44,14 44,18 32,24" fill="#0c6d64"></polygon><polygon points="32,8 44,14 32,20 20,14" fill="#2fb3a6"></polygon><polygon points="20,36 32,42 32,46 20,40" fill="#138a7f"></polygon><polygon points="32,42 44,36 44,40 32,46" fill="#0c6d64"></polygon><polygon points="32,30 44,36 32,42 20,36" fill="#2fb3a6"></polygon></svg>
+        <svg viewBox="4 6 56 48" width="52" height="45" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#ffffff" stroke="#b3bfc8" stroke-width="1.2"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#ffffff" stroke="#b3bfc8" stroke-width="1.2"></polygon><polygon points="32,26 44,32 32,38 20,32" fill="none" stroke="#8a97a1" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="32,40 44,46 32,52 20,46" fill="none" stroke="#8a97a1" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="{{back.left}}" fill="#138a7f"></polygon><polygon points="{{back.right}}" fill="#0c6d64"></polygon><polygon points="{{back.top}}" fill="#2fb3a6"></polygon><polygon points="{{front.left}}" fill="#138a7f"></polygon><polygon points="{{front.right}}" fill="#0c6d64"></polygon><polygon points="{{front.top}}" fill="#2fb3a6"></polygon></svg>
         <span style="font-size: 34px; font-weight: 700; letter-spacing: -0.035em">REST<span style="color: {{wordColonLight}}">:</span>ACT</span>
         <span style="margin-left: auto; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #57646f">light · white tiles, deeper cyan slabs</span>
       </div>
@@ -80,10 +80,10 @@ a{color:#56d5c9}a:hover{color:#8ee6dc}
         <div style="border: 1px solid #26323a; border-radius: 16px; background: #141c21; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px">
           <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.14em; color: #8794a0">SIZES</div>
           <div style="display: flex; align-items: flex-end; gap: 14px">
-            <svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="32,26 44,32 32,38 20,32" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="32,40 44,46 32,52 20,46" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="20,14 32,20 32,24 20,18" fill="#2a9e93"></polygon><polygon points="32,20 44,14 44,18 32,24" fill="#1f7a72"></polygon><polygon points="32,8 44,14 32,20 20,14" fill="{{signal}}"></polygon><polygon points="20,36 32,42 32,46 20,40" fill="#2a9e93"></polygon><polygon points="32,42 44,36 44,40 32,46" fill="#1f7a72"></polygon><polygon points="32,30 44,36 32,42 20,36" fill="{{signal}}"></polygon></svg>
-            <svg viewBox="0 0 64 64" width="40" height="40" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#2a3740"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#2a3740"></polygon><polygon points="20,14 32,20 32,24 20,18" fill="#2a9e93"></polygon><polygon points="32,20 44,14 44,18 32,24" fill="#1f7a72"></polygon><polygon points="32,8 44,14 32,20 20,14" fill="{{signal}}"></polygon><polygon points="20,36 32,42 32,46 20,40" fill="#2a9e93"></polygon><polygon points="32,42 44,36 44,40 32,46" fill="#1f7a72"></polygon><polygon points="32,30 44,36 32,42 20,36" fill="{{signal}}"></polygon></svg>
-            <svg viewBox="0 0 16 16" width="24" height="24" aria-hidden="true"><polygon points="8,11.6 13,14 8,16 3,14" fill="#2a3740"></polygon><polygon points="4.8,2.6 8,4.2 8,5.2 4.8,3.6" fill="#2a9e93"></polygon><polygon points="8,4.2 11.2,2.6 11.2,3.6 8,5.2" fill="#1f7a72"></polygon><polygon points="8,1 11.2,2.6 8,4.2 4.8,2.6" fill="{{signal}}"></polygon><polygon points="4.8,8.2 8,9.8 8,10.8 4.8,9.2" fill="#2a9e93"></polygon><polygon points="8,9.8 11.2,8.2 11.2,9.2 8,10.8" fill="#1f7a72"></polygon><polygon points="8,6.6 11.2,8.2 8,9.8 4.8,8.2" fill="{{signal}}"></polygon></svg>
-            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><polygon points="8,11.6 13,14 8,16 3,14" fill="#2a3740"></polygon><polygon points="4.8,2.6 8,4.2 8,5.2 4.8,3.6" fill="#2a9e93"></polygon><polygon points="8,4.2 11.2,2.6 11.2,3.6 8,5.2" fill="#1f7a72"></polygon><polygon points="8,1 11.2,2.6 8,4.2 4.8,2.6" fill="{{signal}}"></polygon><polygon points="4.8,8.2 8,9.8 8,10.8 4.8,9.2" fill="#2a9e93"></polygon><polygon points="8,9.8 11.2,8.2 11.2,9.2 8,10.8" fill="#1f7a72"></polygon><polygon points="8,6.6 11.2,8.2 8,9.8 4.8,8.2" fill="{{signal}}"></polygon></svg>
+            <svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="32,26 44,32 32,38 20,32" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="32,40 44,46 32,52 20,46" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="{{back.left}}" fill="#2a9e93"></polygon><polygon points="{{back.right}}" fill="#1f7a72"></polygon><polygon points="{{back.top}}" fill="{{signal}}"></polygon><polygon points="{{front.left}}" fill="#2a9e93"></polygon><polygon points="{{front.right}}" fill="#1f7a72"></polygon><polygon points="{{front.top}}" fill="{{signal}}"></polygon></svg>
+            <svg viewBox="0 0 64 64" width="40" height="40" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#2a3740"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#2a3740"></polygon><polygon points="{{back.left}}" fill="#2a9e93"></polygon><polygon points="{{back.right}}" fill="#1f7a72"></polygon><polygon points="{{back.top}}" fill="{{signal}}"></polygon><polygon points="{{front.left}}" fill="#2a9e93"></polygon><polygon points="{{front.right}}" fill="#1f7a72"></polygon><polygon points="{{front.top}}" fill="{{signal}}"></polygon></svg>
+            <svg viewBox="0 0 16 16" width="24" height="24" aria-hidden="true"><polygon points="8,11.6 13,14 8,16 3,14" fill="#2a3740"></polygon><polygon points="4.8,2.6 8,4.2 8,5.2 4.8,3.6" fill="#2a9e93"></polygon><polygon points="8,4.2 11.2,2.6 11.2,3.6 8,5.2" fill="#1f7a72"></polygon><polygon points="8,1 11.2,2.6 8,4.2 4.8,2.6" fill="{{signal}}"></polygon><polygon points="4.8,7.6 8,9.2 8,10.2 4.8,8.6" fill="#2a9e93"></polygon><polygon points="8,9.2 11.2,7.6 11.2,8.6 8,10.2" fill="#1f7a72"></polygon><polygon points="8,6 11.2,7.6 8,9.2 4.8,7.6" fill="{{signal}}"></polygon></svg>
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><polygon points="8,11.6 13,14 8,16 3,14" fill="#2a3740"></polygon><polygon points="4.8,2.6 8,4.2 8,5.2 4.8,3.6" fill="#2a9e93"></polygon><polygon points="8,4.2 11.2,2.6 11.2,3.6 8,5.2" fill="#1f7a72"></polygon><polygon points="8,1 11.2,2.6 8,4.2 4.8,2.6" fill="{{signal}}"></polygon><polygon points="4.8,7.6 8,9.2 8,10.2 4.8,8.6" fill="#2a9e93"></polygon><polygon points="8,9.2 11.2,7.6 11.2,8.6 8,10.2" fill="#1f7a72"></polygon><polygon points="8,6 11.2,7.6 8,9.2 4.8,7.6" fill="{{signal}}"></polygon></svg>
           </div>
           <div style="font-size: 12.5px; color: #8794a0; line-height: 1.45">Holds up better than 7 when small: at 16 px it’s two lit diamonds, the lower one sitting just above a base.</div>
         </div>
@@ -95,7 +95,7 @@ a{color:#56d5c9}a:hover{color:#8ee6dc}
               <span style="font-family: 'Sora', sans-serif; font-weight: 700; font-size: 18px; letter-spacing: -0.025em"><span style="color: #ecc07a">stack</span>umi</span>
             </div>
             <div style="display: flex; align-items: center; gap: 10px">
-              <svg viewBox="4 6 56 48" width="46" height="40" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="32,26 44,32 32,38 20,32" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="32,40 44,46 32,52 20,46" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="20,14 32,20 32,24 20,18" fill="#2a9e93"></polygon><polygon points="32,20 44,14 44,18 32,24" fill="#1f7a72"></polygon><polygon points="32,8 44,14 32,20 20,14" fill="{{signal}}"></polygon><polygon points="20,36 32,42 32,46 20,40" fill="#2a9e93"></polygon><polygon points="32,42 44,36 44,40 32,46" fill="#1f7a72"></polygon><polygon points="32,30 44,36 32,42 20,36" fill="{{signal}}"></polygon></svg>
+              <svg viewBox="4 6 56 48" width="46" height="40" aria-hidden="true"><polygon points="18,33 30,39 18,45 6,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="46,33 58,39 46,45 34,39" fill="#1a242a" stroke="#36444d" stroke-width="1.2"></polygon><polygon points="32,26 44,32 32,38 20,32" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="32,40 44,46 32,52 20,46" fill="none" stroke="#4a5963" stroke-width="1.2" stroke-dasharray="2 2"></polygon><polygon points="{{back.left}}" fill="#2a9e93"></polygon><polygon points="{{back.right}}" fill="#1f7a72"></polygon><polygon points="{{back.top}}" fill="{{signal}}"></polygon><polygon points="{{front.left}}" fill="#2a9e93"></polygon><polygon points="{{front.right}}" fill="#1f7a72"></polygon><polygon points="{{front.top}}" fill="{{signal}}"></polygon></svg>
               <span style="font-size: 18px; font-weight: 700; letter-spacing: -0.03em">REST<span style="color: {{wordColon}}">:</span>ACT</span>
             </div>
           </div>
@@ -111,15 +111,27 @@ a{color:#56d5c9}a:hover{color:#8ee6dc}
   </div>
 </div>
 </x-dc>
-<script type="text/x-dc" data-dc-script data-props='{"signal":{"editor":"color","default":"#56d5c9","options":["#56d5c9","#6cc6f0","#7fd9a0"]},"wordmarkColonLit":{"editor":"boolean","default":false},"$preview":{"width":1200,"height":760}}'>
+<script type="text/x-dc" data-dc-script data-props='{"signal":{"editor":"color","default":"#56d5c9","options":["#56d5c9","#6cc6f0","#7fd9a0"]},"wordmarkColonLit":{"editor":"boolean","default":false},"backLift":{"editor":"range","min":14,"max":26,"step":1,"default":18,"unit":"u","section":"Lift"},"frontLift":{"editor":"range","min":6,"max":18,"step":1,"default":13,"unit":"u","section":"Lift"},"$preview":{"width":1200,"height":760}}'>
 class Component extends DCLogic {
   renderVals() {
     const signal = this.props.signal ?? '#56d5c9';
     const lit = this.props.wordmarkColonLit ?? false;
+    const backLift = this.props.backLift ?? 18;
+    const frontLift = this.props.frontLift ?? 13;
+    const slab = (cy) => ({
+      top: `32,${cy - 6} 44,${cy} 32,${cy + 6} 20,${cy}`,
+      left: `20,${cy} 32,${cy + 6} 32,${cy + 10} 20,${cy + 4}`,
+      right: `32,${cy + 6} 44,${cy} 44,${cy + 4} 32,${cy + 10}`
+    });
     return {
       signal: signal,
       wordColon: lit ? signal : '#e7edf0',
-      wordColonLight: lit ? '#0f8076' : '#14212a'
+      wordColonLight: lit ? '#0f8076' : '#14212a',
+      backLift: backLift,
+      frontLift: frontLift,
+      gap: backLift - frontLift - 2,
+      back: slab(32 - backLift),
+      front: slab(46 - frontLift)
     };
   }
 }

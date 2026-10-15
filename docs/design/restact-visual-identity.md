@@ -112,8 +112,9 @@ cyan; favicon cuts go solid on a slate ground, as stackumi's does.
    it was. It is the most technical and dimensional of the four and animates naturally on invoke.
    Watch: the detail goes below 24 px, so it needs its own favicon drawing.
 7b. **Lift, rising colon.** Mark 7 with the front tile lifted as well, but less than the back
-   one. The back tile keeps Mark 7's 18u lift and the front tile rises 10u, so the two line up as
-   a colon just above the plane (6u apart), each leaving its place outlined. The colon is built
+   one. The back tile keeps Mark 7's 18u lift and the front tile rises 13u, so the two line up as
+   a colon just clear of the plane (3u apart), each leaving its place outlined. Both lifts are
+   Tweaks sliders on the board. The colon is built
    from the plane's own tiles, not typed, and reads as "the verb rises out of the data". It holds
    better than 7 at 16 px (two lit diamonds, the lower one just above a base). Because the colon
    is back, the lockup sets the wordmark's colon in ink so there is one lit colon per lockup (a
