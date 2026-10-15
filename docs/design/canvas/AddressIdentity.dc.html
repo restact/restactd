@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>REST:ACT — identity</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Sora:wght@700&amp;display=swap">
+<style>
+body{margin:0;background:#0d1418}
+a{color:#56d5c9}a:hover{color:#8ee6dc}
+</style>
+</helmet>
+<div style="width: 1200px; height: 860px; box-sizing: border-box; padding: 44px 56px; background: #0d1418; color: #e7edf0; font-family: 'Space Grotesk', system-ui, sans-serif; display: flex; flex-direction: column; gap: 26px">
+
+  <div style="display: flex; justify-content: space-between; align-items: baseline">
+    <div style="display: flex; flex-direction: column; gap: 8px">
+      <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; letter-spacing: 0.16em; color: {{signal}}">A′ · REST:ACT — SIGNAL, RENAMED</div>
+      <h1 style="margin: 0; font-size: 38px; font-weight: 700; letter-spacing: -0.025em">Noun, colon, verb.</h1>
+    </div>
+    <div style="font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #8794a0">segment = name [ <span style="color: {{signal}}">":"</span> verb ]</div>
+  </div>
+
+  <div style="display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 24px">
+    <div style="border: 1px solid #26323a; border-radius: 18px; background-color: #0f171c; background-image: linear-gradient(#162027 1px, transparent 1px), linear-gradient(90deg, #162027 1px, transparent 1px); background-size: 30px 30px; padding: 40px 44px 30px; display: flex; flex-direction: column; gap: 22px">
+      <div style="display: flex; align-items: flex-start; justify-content: center; font-size: 132px; font-weight: 700; letter-spacing: -0.045em; line-height: 0.9">
+        <sc-if value="{{lead}}" hint-placeholder-val="{{ false }}">
+          <div style="display: flex; flex-direction: column; gap: 18px">
+            <span style="color: #6b7a84; padding-right: 4px">/</span>
+            <div style="border-top: 2px solid #36444d; padding: 10px 4px 0 0; font-family: 'JetBrains Mono', monospace; font-size: 12px; letter-spacing: 0; line-height: 1.4; color: #a3b0b8; font-weight: 400">an<br>address</div>
+          </div>
+        </sc-if>
+        <div style="display: flex; flex-direction: column; gap: 18px">
+          <span>{{n.rest}}</span>
+          <div style="border-top: 2px solid #36444d; padding: 10px 4px 0; font-family: 'JetBrains Mono', monospace; font-size: 12px; letter-spacing: 0; line-height: 1.4; color: #a3b0b8; font-weight: 400">the noun<br>— data, as REST has it</div>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 18px">
+          <span style="color: {{signal}}; padding: 0 6px">:</span>
+          <div style="border-top: 2px solid {{signal}}; padding: 10px 4px 0; font-family: 'JetBrains Mono', monospace; font-size: 12px; letter-spacing: 0; line-height: 1.4; color: {{signal}}; font-weight: 400">the<br>joint</div>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 18px">
+          <span>{{n.act}}</span>
+          <div style="border-top: 2px solid #36444d; padding: 10px 4px 0; font-family: 'JetBrains Mono', monospace; font-size: 12px; letter-spacing: 0; line-height: 1.4; color: #a3b0b8; font-weight: 400">the verb<br>— what it can do</div>
+        </div>
+      </div>
+      <div style="font-size: 15px; line-height: 1.55; color: #a3b0b8; max-width: 660px">The colon is the one character REST:ACT adds to a URL, and now it sits in the middle of the name. Four letters, the joint, three letters: the name balances on the thing it describes.</div>
+    </div>
+
+    <div style="display: flex; flex-direction: column; gap: 14px; border: 1px solid #26323a; border-radius: 18px; background: #141c21; padding: 24px">
+      <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.16em; color: #8794a0">MARK · THE COLON</div>
+      <div style="display: flex; justify-content: center; padding: 4px 0">
+        <svg viewBox="0 0 64 64" width="128" height="128" role="img" aria-label="REST:ACT mark: a lit colon on a rounded tile">
+          <rect x="1" y="1" width="62" height="62" rx="15" fill="#1a242a" stroke="#36444d" stroke-width="1"></rect>
+          <circle cx="32" cy="32" r="21" fill="{{signal}}" opacity="0.08"></circle>
+          <rect x="25" y="14" width="14" height="14" rx="4" fill="{{signal}}"></rect>
+          <rect x="25" y="36" width="14" height="14" rx="4" fill="{{signal}}"></rect>
+        </svg>
+      </div>
+      <div style="font-size: 14px; line-height: 1.5; color: #a3b0b8">The name’s only punctuation, lit — the same squares as A’s colon, enlarged. A’s slash-and-colon tile still works beside it as the icon for the wire.</div>
+      <div style="display: flex; gap: 12px; align-items: flex-end; margin-top: auto">
+        <svg viewBox="0 0 64 64" width="40" height="40" aria-hidden="true"><rect x="1" y="1" width="62" height="62" rx="15" fill="#1a242a" stroke="#36444d" stroke-width="1.5"></rect><rect x="25" y="14" width="14" height="14" rx="4" fill="{{signal}}"></rect><rect x="25" y="36" width="14" height="14" rx="4" fill="{{signal}}"></rect></svg>
+        <svg viewBox="0 0 16 16" width="24" height="24" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#1a242a"></rect><rect x="6.1" y="3.2" width="3.8" height="3.8" rx="1" fill="{{signal}}"></rect><rect x="6.1" y="9" width="3.8" height="3.8" rx="1" fill="{{signal}}"></rect></svg>
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect width="16" height="16" rx="4" fill="#1a242a"></rect><rect x="6.1" y="3.2" width="3.8" height="3.8" rx="1" fill="{{signal}}"></rect><rect x="6.1" y="9" width="3.8" height="3.8" rx="1" fill="{{signal}}"></rect></svg>
+        <span style="width: 1px; height: 34px; background: #26323a; margin: 0 4px"></span>
+        <svg viewBox="0 0 64 64" width="40" height="40" aria-hidden="true"><rect x="1" y="1" width="62" height="62" rx="15" fill="#1a242a" stroke="#36444d" stroke-width="1.5"></rect><line x1="18" y1="47" x2="32" y2="17" stroke="#e7edf0" stroke-width="7" stroke-linecap="round"></line><rect x="40" y="20" width="9" height="9" rx="2.6" fill="{{signal}}"></rect><rect x="40" y="35" width="9" height="9" rx="2.6" fill="{{signal}}"></rect></svg>
+      </div>
+    </div>
+  </div>
+
+  <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; flex: 1">
+
+    <div style="border: 1px solid #26323a; border-radius: 16px; background: #141c21; padding: 20px 22px; display: flex; flex-direction: column; gap: 14px">
+      <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.16em; color: #8794a0">FAMILY · VIEWS ARE VERBS</div>
+      <div style="display: flex; flex-direction: column; gap: 4px">
+        <div style="font-size: 30px; font-weight: 700; letter-spacing: -0.035em"><sc-if value="{{lead}}" hint-placeholder-val="{{ false }}"><span style="color: #6b7a84">/</span></sc-if>{{n.rest}}<span style="color: {{signal}}">:</span>{{n.act}}</div>
+        <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8794a0">the protocol</div>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 4px">
+        <div style="font-size: 30px; font-weight: 700; letter-spacing: -0.035em"><sc-if value="{{lead}}" hint-placeholder-val="{{ false }}"><span style="color: #6b7a84">/</span></sc-if>{{n.rest}}<span style="color: {{signal}}">:</span>{{n.view}}</div>
+        <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8794a0">presentation verbs</div>
+      </div>
+      <div style="font-size: 13.5px; line-height: 1.5; color: #a3b0b8; margin-top: auto">REST/ACT/VIEW put VIEW <em>under</em> ACT. In the spec a view is a sibling — a function verb that returns a UI document — so it takes the colon too.</div>
+    </div>
+
+    <div style="border: 1px solid #26323a; border-radius: 16px; background: #141c21; padding: 20px 22px; display: flex; flex-direction: column; gap: 12px">
+      <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.16em; color: #8794a0">THREE SPELLINGS</div>
+      <div style="display: flex; gap: 12px; align-items: baseline">
+        <span style="font-size: 21px; font-weight: 700; letter-spacing: -0.03em; width: 132px; flex: none">REST<span style="color: #a3b0b8">/</span>ACT</span>
+        <span style="font-size: 13px; line-height: 1.45; color: #a3b0b8">Today’s name. The slash reads as “and/or”; the colon, the one thing the protocol adds, is missing.</span>
+      </div>
+      <div style="display: flex; gap: 12px; align-items: baseline">
+        <span style="font-size: 21px; font-weight: 700; letter-spacing: -0.03em; width: 132px; flex: none"><span style="color: #6b7a84">/</span>REST<span style="color: {{signal}}">:</span>ACT</span>
+        <span style="font-size: 13px; line-height: 1.45; color: #a3b0b8">Heavy on the left; looks like a chat command at the start of a sentence; <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px">ACT</span> isn’t a legal verb (§5.1: verbs start a–z).</span>
+      </div>
+      <div style="display: flex; gap: 12px; align-items: baseline">
+        <span style="font-size: 21px; font-weight: 700; letter-spacing: -0.03em; width: 132px; flex: none">REST<span style="color: {{signal}}">:</span>ACT</span>
+        <span style="font-size: 13px; line-height: 1.45; color: #e7edf0">Balanced. A name, not a path, so it makes no grammar claim. Same in prose as in the logo.</span>
+      </div>
+    </div>
+
+    <div style="border: 1px solid #26323a; border-radius: 16px; background: #141c21; padding: 20px 22px; display: flex; flex-direction: column; gap: 12px">
+      <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.16em; color: #8794a0">IN USE</div>
+      <div style="font-size: 15px; line-height: 1.5">REST:ACT lets any website safely run programs written by strangers, human or AI.</div>
+      <div style="font-size: 15px; line-height: 1.5; color: #a3b0b8">REST:ACT’s capability model is deny-by-default.</div>
+      <div style="font-family: 'JetBrains Mono', monospace; font-size: 12.5px; color: #a3b0b8">restact.org · github.com/stackumi/restact</div>
+      <div style="display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 700; letter-spacing: -0.03em; margin-top: auto">
+        <span>REST<span style="color: {{signal}}">:</span>ACT</span>
+        <span style="color: #36444d; font-weight: 400">·</span>
+        <span style="font-family: 'Sora', sans-serif; letter-spacing: -0.025em"><span style="color: #ecc07a">stack</span>umi</span>
+      </div>
+    </div>
+
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"form":{"editor":"enum","options":["REST:ACT","/REST:ACT"],"default":"REST:ACT"},"casing":{"editor":"enum","options":["upper","lower"],"default":"upper"},"signal":{"editor":"color","default":"#56d5c9","options":["#56d5c9","#6cc6f0","#7fd9a0"]},"$preview":{"width":1200,"height":860}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const lower = (this.props.casing ?? 'upper') === 'lower';
+    return {
+      signal: this.props.signal ?? '#56d5c9',
+      lead: (this.props.form ?? 'REST:ACT') === '/REST:ACT',
+      n: lower ? { rest: 'rest', act: 'act', view: 'view' } : { rest: 'REST', act: 'ACT', view: 'VIEW' }
+    };
+  }
+}
+</script>
+</body>
+</html>
