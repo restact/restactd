@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>restact.org — REST:ACT</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0d1418}
+a{color:#56d5c9;text-decoration:none}a:hover{color:#8ee6dc}
+</style>
+</helmet>
+<div style="background: #0d1418; color: #e7edf0; font-family: 'Space Grotesk', system-ui, sans-serif; min-height: 100vh">
+
+  <header style="border-bottom: 1px solid #1d282f">
+    <nav aria-label="Primary" style="max-width: 1200px; margin: 0 auto; padding: 18px clamp(16px, 4vw, 40px); display: flex; flex-wrap: wrap; align-items: center; gap: 12px 28px">
+      <a href="#top" aria-label="REST:ACT home" style="display: flex; align-items: center; gap: 10px; color: #e7edf0">
+        <svg viewBox="0 0 64 64" width="30" height="30" aria-hidden="true"><rect x="1" y="1" width="62" height="62" rx="15" fill="#1a242a" stroke="#36444d" stroke-width="1.5"></rect><rect x="25" y="14" width="14" height="14" rx="4" fill="{{signal}}"></rect><rect x="25" y="36" width="14" height="14" rx="4" fill="{{signal}}"></rect></svg>
+        <span style="font-size: 20px; font-weight: 700; letter-spacing: -0.025em"><sc-if value="{{lead}}" hint-placeholder-val="{{ false }}"><span style="color: #6b7a84">/</span></sc-if>{{n.rest}}<span style="color: {{signal}}">:</span>{{n.act}}</span>
+      </a>
+      <div style="display: flex; flex-wrap: wrap; gap: 4px 22px; font-size: 15px; flex: 1">
+        <a href="#spec" style="color: #a3b0b8">Specification</a>
+        <a href="#concepts" style="color: #a3b0b8">Concepts</a>
+        <a href="#view" style="color: #a3b0b8">REST:VIEW</a>
+        <a href="#docs" style="color: #a3b0b8">Docs</a>
+        <a href="#github" style="color: #a3b0b8">GitHub</a>
+      </div>
+      <a href="#start" style="display: inline-flex; align-items: center; height: 40px; padding: 0 16px; border: 1px solid #36444d; border-radius: 10px; color: #e7edf0; font-size: 15px; font-weight: 500">Quick start</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section style="max-width: 1200px; margin: 0 auto; padding: clamp(48px, 8vw, 96px) clamp(16px, 4vw, 40px) 72px; display: flex; flex-wrap: wrap; gap: 48px; align-items: center">
+      <div style="flex: 1 1 440px; min-width: 0; display: flex; flex-direction: column; gap: 24px">
+        <div style="display: inline-flex; align-self: flex-start; align-items: center; gap: 10px; padding: 6px 12px; border: 1px solid #26323a; border-radius: 999px; font-family: 'JetBrains Mono', monospace; font-size: 12.5px; color: #a3b0b8">
+          <span style="width: 7px; height: 7px; border-radius: 2px; background: {{signal}}"></span>
+          Internet-Draft · draft-byrd-restact-protocol-00
+        </div>
+        <h1 style="margin: 0; font-size: clamp(44px, 6.4vw, 80px); line-height: 0.98; font-weight: 700; letter-spacing: -0.04em">Every noun<br>can act.</h1>
+        <p style="margin: 0; font-size: clamp(17px, 1.6vw, 20px); line-height: 1.55; color: #a3b0b8; max-width: 540px">REST:ACT adds one character to REST. After the colon, name a <span style="color: #e7edf0">verb</span> — a small sandboxed program anyone can upload. It starts with no access, runs as the caller, and is metered on every call.</p>
+        <div style="display: flex; flex-wrap: wrap; gap: 12px">
+          <a href="#spec" style="display: inline-flex; align-items: center; height: 48px; padding: 0 22px; border-radius: 11px; background: {{signal}}; color: #062320; font-size: 16px; font-weight: 700">Read the specification</a>
+          <a href="#start" style="display: inline-flex; align-items: center; height: 48px; padding: 0 22px; border-radius: 11px; border: 1px solid #36444d; background: #141c21; color: #e7edf0; font-size: 16px; font-weight: 500">Run it locally</a>
+        </div>
+      </div>
+
+      <div style="flex: 1 1 500px; min-width: 0; border: 1px solid #26323a; border-radius: 18px; background: #111a1f; padding: clamp(20px, 3vw, 36px); overflow-x: auto">
+        <div style="display: grid; grid-template-columns: max-content max-content max-content; justify-content: center; column-gap: 6px; row-gap: 14px; align-items: baseline; min-width: 400px">
+          <div style="text-align: right; font-size: clamp(44px, 5vw, 64px); font-weight: 700; letter-spacing: -0.04em; line-height: 1">REST</div>
+          <div style="font-size: clamp(44px, 5vw, 64px); font-weight: 700; color: {{signal}}; line-height: 1">:</div>
+          <div style="font-size: clamp(44px, 5vw, 64px); font-weight: 700; letter-spacing: -0.04em; line-height: 1">ACT</div>
+
+          <div style="grid-column: 1 / -1; height: 1px; background: #1d282f; margin: 4px 0"></div>
+
+          <div style="text-align: right; font-family: 'JetBrains Mono', monospace; font-size: 15px; color: #a3b0b8"><span style="color: {{signal}}; font-weight: 600">GET</span>  /v1/docs/123</div>
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 15px; color: {{signal}}; font-weight: 600">:</div>
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 15px">wordCount</div>
+
+          <div style="text-align: right; font-family: 'JetBrains Mono', monospace; font-size: 15px; color: #a3b0b8"><span style="color: #f2906f; font-weight: 600">POST</span>  /v1/docs/123</div>
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 15px; color: {{signal}}; font-weight: 600">:</div>
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 15px">summarize</div>
+
+          <div style="text-align: right; font-family: 'JetBrains Mono', monospace; font-size: 15px; color: #a3b0b8"><span style="color: {{signal}}; font-weight: 600">GET</span>  /v1/notes/42</div>
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 15px; color: {{signal}}; font-weight: 600">:</div>
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 15px">view</div>
+
+          <div style="text-align: right; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8794a0; padding-top: 6px">the noun · data</div>
+          <div></div>
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8794a0; padding-top: 6px">the verb · code</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="concepts" style="border-top: 1px solid #1d282f; border-bottom: 1px solid #1d282f; background: #0f171c">
+      <div style="max-width: 1200px; margin: 0 auto; padding: 64px clamp(16px, 4vw, 40px); display: flex; flex-wrap: wrap; gap: 40px; align-items: center">
+        <div style="flex: 1 1 360px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
+          <h2 style="margin: 0; font-size: clamp(28px, 3.2vw, 40px); font-weight: 700; letter-spacing: -0.03em; line-height: 1.08">The method carries the safety.</h2>
+          <p style="margin: 0; font-size: 16px; color: #a3b0b8; line-height: 1.6">Same methods, status codes and headers as REST. A <span style="color: {{signal}}">GET</span> verb is a function — side-effect-free and cacheable. A <span style="color: #f2906f">POST</span> verb is an action. The bare noun is still just its data.</p>
+        </div>
+        <div style="flex: 1 1 520px; min-width: 0; border: 1px solid #26323a; border-radius: 14px; background: #111a1f; overflow: hidden; font-family: 'JetBrains Mono', monospace; font-size: 14px">
+          <div style="display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 16px 20px; border-bottom: 1px solid #1d282f; align-items: baseline"><span style="color: {{signal}}; font-weight: 600; width: 44px">GET</span><span style="flex: 1 1 220px">/v1/docs/123<span style="color: {{signal}}">:</span>wordCount</span><span style="color: #8794a0; font-size: 12.5px">function · safe</span></div>
+          <div style="display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 16px 20px; border-bottom: 1px solid #1d282f; align-items: baseline"><span style="color: #f2906f; font-weight: 600; width: 44px">POST</span><span style="flex: 1 1 220px">/v1/docs/123<span style="color: {{signal}}">:</span>summarize</span><span style="color: #8794a0; font-size: 12.5px">action</span></div>
+          <div style="display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 16px 20px; align-items: baseline"><span style="color: #a3b0b8; font-weight: 600; width: 44px">GET</span><span style="flex: 1 1 220px">/v1/docs/123</span><span style="color: #8794a0; font-size: 12.5px">the noun’s data</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section style="max-width: 1200px; margin: 0 auto; padding: 72px clamp(16px, 4vw, 40px); display: flex; flex-direction: column; gap: 32px">
+      <h2 style="margin: 0; font-size: clamp(28px, 3.2vw, 40px); font-weight: 700; letter-spacing: -0.03em; max-width: 760px">Built for uploads you don’t trust — human or AI.</h2>
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px">
+        <div style="padding: 24px; border: 1px solid #26323a; border-radius: 14px; background: #141c21; display: flex; flex-direction: column; gap: 10px">
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{signal}}">01</div>
+          <h3 style="margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.01em">Deny by default</h3>
+          <p style="margin: 0; font-size: 15px; line-height: 1.55; color: #a3b0b8">A verb declares the capabilities it needs in its WIT world. It gets those and nothing else — no ambient authority.</p>
+        </div>
+        <div style="padding: 24px; border: 1px solid #26323a; border-radius: 14px; background: #141c21; display: flex; flex-direction: column; gap: 10px">
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{signal}}">02</div>
+          <h3 style="margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.01em">Metered</h3>
+          <p style="margin: 0; font-size: 15px; line-height: 1.55; color: #a3b0b8">Fuel, wall-clock and memory limits on every call, against per-tenant quotas. A runaway verb is cut off.</p>
+        </div>
+        <div style="padding: 24px; border: 1px solid #26323a; border-radius: 14px; background: #141c21; display: flex; flex-direction: column; gap: 10px">
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{signal}}">03</div>
+          <h3 style="margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.01em">Runs as the caller</h3>
+          <p style="margin: 0; font-size: 15px; line-height: 1.55; color: #a3b0b8">Verbs compose under one shared budget, each frame with the caller’s authority — never more than they could do themselves.</p>
+        </div>
+        <div style="padding: 24px; border: 1px solid #26323a; border-radius: 14px; background: #141c21; display: flex; flex-direction: column; gap: 10px">
+          <div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{signal}}">04</div>
+          <h3 style="margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.01em">Bound to its noun</h3>
+          <p style="margin: 0; font-size: 15px; line-height: 1.55; color: #a3b0b8">Through the gated object capability, a verb reads and writes the data it’s bound to — ACL- and scope-aware.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="view" style="border-top: 1px solid #1d282f; background: #0f171c">
+      <div style="max-width: 1200px; margin: 0 auto; padding: 72px clamp(16px, 4vw, 40px); display: flex; flex-wrap: wrap; gap: 40px; align-items: flex-start">
+        <div style="flex: 1 1 340px; min-width: 0; display: flex; flex-direction: column; gap: 18px">
+          <div style="font-size: 22px; font-weight: 700; letter-spacing: -0.03em"><sc-if value="{{lead}}" hint-placeholder-val="{{ false }}"><span style="color: #6b7a84">/</span></sc-if>{{n.rest}}<span style="color: {{signal}}">:</span>{{n.view}}</div>
+          <h2 style="margin: 0; font-size: clamp(28px, 3.2vw, 40px); font-weight: 700; letter-spacing: -0.03em; line-height: 1.08">Views are verbs too.</h2>
+          <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #a3b0b8">A presentation verb is a GET-safe function that returns <span style="font-family: 'JetBrains Mono', monospace; font-size: 14px; color: #e7edf0">application/vnd.restact.ui+json</span> — a tree of nodes from a closed catalog. A generic client renders it. Deploy one and a new screen appears, with no client release.</p>
+          <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #a3b0b8">The catalog is the trust boundary: text nodes only, every route validated before any fetch, unknown nodes rendered inert.</p>
+        </div>
+        <div style="flex: 2 1 560px; min-width: 0; display: flex; flex-wrap: wrap; gap: 14px">
+          <pre style="flex: 1 1 280px; min-width: 0; margin: 0; padding: 20px; border: 1px solid #26323a; border-radius: 14px; background: #0b1114; font-family: 'JetBrains Mono', monospace; font-size: 12.5px; line-height: 1.65; color: #a3b0b8; overflow-x: auto"><span style="color: #8794a0">GET /v1/lists/7</span><span style="color: {{signal}}">:</span><span style="color: #8794a0">view</span>
+{
+  <span style="color: #e7edf0">"type"</span>: <span style="color: {{signal}}">"page"</span>,
+  <span style="color: #e7edf0">"title"</span>: "Reading list",
+  <span style="color: #e7edf0">"blocks"</span>: [
+    { <span style="color: #e7edf0">"type"</span>: <span style="color: {{signal}}">"grid"</span>, "items": [
+      { "type": "stat", "value": 12,
+        "label": "saved" },
+      { "type": "stat", "value": 3,
+        "label": "unread" } ] },
+    { <span style="color: #e7edf0">"type"</span>: <span style="color: {{signal}}">"card"</span>,
+      "title": "The REST:ACT draft",
+      "subtitle": "spec · 18 min",
+      "badges": [{ "label": "unread",
+                   "tone": "warn" }] }
+  ]
+}</pre>
+          <div style="flex: 1 1 240px; min-width: 0; padding: 20px; border: 1px solid #26323a; border-radius: 14px; background: #141c21; display: flex; flex-direction: column; gap: 14px">
+            <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.12em; color: #8794a0">RENDERED BY ANY CLIENT</div>
+            <div style="font-size: 22px; font-weight: 700; letter-spacing: -0.02em">Reading list</div>
+            <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
+              <div style="padding: 14px; border: 1px solid #26323a; border-radius: 10px; background: #1a242a"><div style="font-family: 'JetBrains Mono', monospace; font-size: 24px; font-weight: 600">12</div><div style="font-size: 13px; color: #a3b0b8">saved</div></div>
+              <div style="padding: 14px; border: 1px solid #26323a; border-radius: 10px; background: #1a242a"><div style="font-family: 'JetBrains Mono', monospace; font-size: 24px; font-weight: 600">3</div><div style="font-size: 13px; color: #a3b0b8">unread</div></div>
+            </div>
+            <div style="padding: 14px; border: 1px solid #26323a; border-left: 4px solid #eaa24e; border-radius: 10px; background: #1a242a; display: flex; flex-direction: column; gap: 6px">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px"><div style="font-weight: 500">The REST:ACT draft</div><span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #eaa24e; border: 1px solid #5a4425; border-radius: 6px; padding: 1px 7px">unread</span></div>
+              <div style="font-size: 13px; color: #a3b0b8">spec · 18 min</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="start" style="max-width: 1200px; margin: 0 auto; padding: 72px clamp(16px, 4vw, 40px); display: flex; flex-wrap: wrap; gap: 40px; align-items: center">
+      <div style="flex: 1 1 340px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+        <h2 style="margin: 0; font-size: clamp(28px, 3.2vw, 40px); font-weight: 700; letter-spacing: -0.03em; line-height: 1.08">Write a verb. Deploy it over HTTP.</h2>
+        <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #a3b0b8">JavaScript and Python are interpreted by shared, sandboxed runners — no build step. Anything that compiles to a <span style="font-family: 'JetBrains Mono', monospace; font-size: 14px; color: #e7edf0">wasm32-wasip2</span> component works too.</p>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap; font-family: 'JetBrains Mono', monospace; font-size: 12.5px">
+          <span style="padding: 5px 11px; border-radius: 8px; border: 1px solid {{signal}}; color: {{signal}}">JavaScript</span>
+          <span style="padding: 5px 11px; border-radius: 8px; border: 1px solid #36444d; color: #a3b0b8">Python</span>
+          <span style="padding: 5px 11px; border-radius: 8px; border: 1px solid #36444d; color: #a3b0b8">Rust</span>
+          <span style="padding: 5px 11px; border-radius: 8px; border: 1px solid #36444d; color: #a3b0b8">any WASI component</span>
+        </div>
+      </div>
+      <div style="flex: 2 1 560px; min-width: 0; border: 1px solid #26323a; border-radius: 14px; background: #0b1114; overflow: hidden">
+        <div style="padding: 10px 16px; border-bottom: 1px solid #1d282f; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8794a0">counter.js</div>
+        <pre style="margin: 0; padding: 18px 20px; font-family: 'JetBrains Mono', monospace; font-size: 13px; line-height: 1.7; color: #a3b0b8; overflow-x: auto"><span style="color: #8794a0">// an ACTION: reads its object, writes it back</span>
+<span style="color: {{signal}}">function</span> <span style="color: #e7edf0">invoke</span>(input) {
+  <span style="color: {{signal}}">const</span> n = (parseInt(obj.get(<span style="color: #e7edf0">"count"</span>), 10) || 0) + 1;
+  obj.set(<span style="color: #e7edf0">"count"</span>, String(n));
+  <span style="color: {{signal}}">return</span> JSON.stringify({ count: n });
+}</pre>
+        <div style="height: 1px; background: #1d282f"></div>
+        <pre style="margin: 0; padding: 16px 20px; font-family: 'JetBrains Mono', monospace; font-size: 13px; line-height: 1.75; color: #a3b0b8; overflow-x: auto"><span style="color: #8794a0">$</span> curl -X POST -H 'content-type: text/javascript' --data-binary @counter.js \
+    'localhost:8080/v1/modules?verb=notes/{id}<span style="color: {{signal}}">:</span>counter&amp;kind=action'
+<span style="color: #8794a0">$</span> curl -X POST localhost:8080/v1/notes/42<span style="color: {{signal}}">:</span>counter
+<span style="color: #e7edf0">{"count":1}</span></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer id="docs" style="border-top: 1px solid #1d282f">
+    <div style="max-width: 1200px; margin: 0 auto; padding: 48px clamp(16px, 4vw, 40px) 56px; display: flex; flex-wrap: wrap; gap: 36px 64px">
+      <div style="flex: 1 1 260px; display: flex; flex-direction: column; gap: 12px">
+        <div style="display: flex; align-items: center; gap: 10px">
+          <svg viewBox="0 0 64 64" width="26" height="26" aria-hidden="true"><rect x="1" y="1" width="62" height="62" rx="15" fill="#1a242a" stroke="#36444d" stroke-width="1.5"></rect><rect x="25" y="14" width="14" height="14" rx="4" fill="{{signal}}"></rect><rect x="25" y="36" width="14" height="14" rx="4" fill="{{signal}}"></rect></svg>
+          <span style="font-size: 18px; font-weight: 700; letter-spacing: -0.025em"><sc-if value="{{lead}}" hint-placeholder-val="{{ false }}"><span style="color: #6b7a84">/</span></sc-if>{{n.rest}}<span style="color: {{signal}}">:</span>{{n.act}}</span>
+        </div>
+        <p style="margin: 0; font-size: 14px; color: #8794a0; line-height: 1.55; max-width: 320px">A protocol and a Rust reference implementation for running untrusted verbs over HTTP.</p>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 8px; font-size: 14px"><div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.14em; color: #8794a0">PROTOCOL</div><a href="#spec" style="color: #a3b0b8">Specification</a><a href="#concepts" style="color: #a3b0b8">Concepts</a><a href="#view" style="color: #a3b0b8">REST:VIEW</a><a href="#spec" style="color: #a3b0b8">Decisions</a></div>
+      <div style="display: flex; flex-direction: column; gap: 8px; font-size: 14px"><div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.14em; color: #8794a0">BUILD</div><a href="#start" style="color: #a3b0b8">Quick start</a><a href="#docs" style="color: #a3b0b8">HTTP API</a><a href="#docs" style="color: #a3b0b8">Authoring verbs</a><a href="#docs" style="color: #a3b0b8">Reference host</a></div>
+      <div style="display: flex; flex-direction: column; gap: 8px; font-size: 14px"><div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.14em; color: #8794a0">PROJECT</div><a href="#github" style="color: #a3b0b8">GitHub</a><a href="#docs" style="color: #a3b0b8">Conformance suite</a><a href="#docs" style="color: #a3b0b8">stackumi</a></div>
+    </div>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"form":{"editor":"enum","options":["REST:ACT","/REST:ACT"],"default":"REST:ACT"},"casing":{"editor":"enum","options":["upper","lower"],"default":"upper"},"signal":{"editor":"color","default":"#56d5c9","options":["#56d5c9","#6cc6f0","#7fd9a0"]},"$preview":{"width":1440,"height":2960}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const lower = (this.props.casing ?? 'upper') === 'lower';
+    return {
+      signal: this.props.signal ?? '#56d5c9',
+      lead: (this.props.form ?? 'REST:ACT') === '/REST:ACT',
+      n: lower ? { rest: 'rest', act: 'act', view: 'view' } : { rest: 'REST', act: 'ACT', view: 'VIEW' }
+    };
+  }
+}
+</script>
+</body>
+</html>

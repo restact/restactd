@@ -1,6 +1,6 @@
 # REST/ACT — visual identity (proposal, 2026-10-15)
 
-**Status: four directions to choose from.** Nothing in this repo is restyled by this document. It is
+**Status: four directions, plus a renamed variant of A (A′ · REST:ACT), to choose from.** Nothing in this repo is restyled by this document. It is
 the record of the options for **restact.org** (no site exists yet) and for the protocol's marks. The
 designs themselves are on the Design canvas *REST/ACT Visual Identity*. That canvas is private
 until it is shared from its Share menu. Its sources are copied under [`canvas/`](canvas/) (the
@@ -41,6 +41,31 @@ display face.
   breakdown, four properties, a VIEW JSON → rendered card, and a `counter.js` deploy.
 - **Best if** restact.org should feel like stackumi's closest sibling: same slate, a cool light
   where stackumi has a warm one.
+
+## A′ · REST:ACT — noun, colon, verb (Signal, renamed)
+
+A's identity with the name spelled **REST:ACT**. It sits beside A on the canvas. Tweaks switch
+between `REST:ACT` and `/REST:ACT`, and between upper and lower case.
+
+- **Why the colon.** The colon is the one character the protocol adds to a URL
+  (`segment = name [ ":" verb ]`, draft §5.1), and the name now carries it: the noun, the joint,
+  the verb. REST/ACT used the slash, which on the wire only separates path segments and in prose
+  reads as "and/or".
+- **Why no leading slash.** `/REST:ACT` was tried and dropped. All the weight sits on the left. At
+  the start of a sentence it looks like a chat slash-command. As a path it is also not a valid
+  request, because §5.1's `verb = lalpha …` requires a verb to start a–z (`/rest:act` would be
+  valid). Without the slash, REST:ACT is a name rather than a path, so it makes no grammar claim.
+  The same spelling then works in the logo and in prose.
+- **Family.** `REST:ACT` (the protocol) and `REST:VIEW` (presentation verbs). REST/ACT/VIEW put
+  VIEW *under* ACT; in the spec a view is a sibling, a function verb that returns a UI document.
+  "REST/ACT/VIEW" appears nowhere in `spec/`, so renaming it there costs nothing.
+- **Mark.** The colon alone, lit: two 14×14 r4 squares on A's tile. A's slash-and-colon tile stays
+  available as an icon for the wire.
+- **Homepage.** "Every noun can act." The hero aligns `REST : ACT` over three real requests on the
+  colon, so the name and the wire visibly share one shape.
+- **Cost of the rename.** Prose across the README, spec, docs and stackumi's docs says REST/ACT.
+  The domain, crate, package and draft file names (`restact`, `draft-byrd-restact-protocol`) keep
+  working unchanged.
 
 ## B · Specification — a sealed cell, written like a standard
 
