@@ -97,8 +97,22 @@
     "MarkRisingRound.dc.html": {
       "h": 760,
       "title": "Mark 7c · Rising colon, rounded",
-      "w": 1200,
+      "w": 1281,
       "x": 7720,
+      "y": 7110
+    },
+    "MarkRisingDashed.dc.html": {
+      "h": 760,
+      "title": "Mark 7c · dashed places",
+      "w": 1281,
+      "x": 9081,
+      "y": 7110
+    },
+    "MarkRisingSolid.dc.html": {
+      "h": 760,
+      "title": "Mark 7c · solid plane",
+      "w": 1281,
+      "x": 10442,
       "y": 7110
     },
     "MarkSlot.dc.html": {
@@ -258,7 +272,9 @@
     "MarkLift.dc.html",
     "MarkAperture.dc.html",
     "MarkRising.dc.html",
-    "MarkRisingRound.dc.html"
+    "MarkRisingRound.dc.html",
+    "MarkRisingDashed.dc.html",
+    "MarkRisingSolid.dc.html"
   ],
   "pages": [],
   "title": "REST/ACT Visual Identity"

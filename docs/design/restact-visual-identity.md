@@ -127,6 +127,14 @@ cyan; favicon cuts go solid on a slate ground, as stackumi's does.
    The slab walls are the swept outline, split at the centre line into the two side shades.
    Rounding the facing corners opens about 1.8u between the colon's tiles where 7b's points
    touched. The favicon cut opens the colon to back 15u and front 11u, so the gap survives at 16 px. Tweaks: back lift, front lift, corner radius, and a switch to show the empty places.
+   Two variants of 7c sit beside it on the canvas:
+   - **7c · dashed places.** The two empty places return as rounded dashed outlines: the plane
+     keeps a record of where the colon came from. The dashes hold down to 40 px with a heavier
+     stroke; the 24 and 16 px cuts drop them.
+   - **7c · solid plane.** The two places are drawn exactly like the other plane tiles, so the
+     plane is a complete 2×2 field and the colon is a lit layer rising off it. The data never
+     moves. The whole field holds at every size, but at a glance it reads closer to a generic
+     "blocks" icon than the dashed version.
 8. **Aperture** (plates → walls). Four slate plates in a pinwheel close in on a lit centre. The
    walls are capabilities, limits, quota and identity: the verb is sealed in, reached by nothing
    the host didn't grant. It is balanced and ownable and holds at 16 px. Watch: pinwheels are a
