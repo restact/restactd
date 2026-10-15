@@ -1,12 +1,16 @@
+---
+status: accepted
+summary: >-
+  Conformance is a small mandatory core plus independently advertised optional features. A client
+  must not assume an unadvertised feature, and a server that cannot meet a verb's required features
+  refuses it.
+---
 # ADR-0015 — Conformance: a minimal core + advertised optional features
-
-- Status: accepted
-- Date: 2026-05-29
 
 ## Context
 
-We kept marking features "OPTIONAL" inline (eventing, accessors, JSON:API, non-WASM languages,
-consistency level, …) but had no explicit statement of what the *mandatory* core is, how a minimal
+Features were being marked "OPTIONAL" inline (eventing, accessors, JSON:API, non-WASM languages,
+consistency level, …) with no explicit statement of what the *mandatory* core is, how a minimal
 server stays minimal, or how a client learns what a given server supports. The protocol must be
 implementable across a wide range — a stateless FaaS gateway, a monolithic app, a full real-time
 world server — so a feature like eventing must not be required of every implementor.
@@ -20,15 +24,17 @@ Mandatory core (every conformant server): the addressing grammar + verb invocati
 runs-as-caller authority rule; Problem Details errors; and a discovery document that advertises
 supported optional features and levels.
 
-Everything else is OPTIONAL and independently advertised, including: the object **data** plane and
-its CRUD; verb **code management** and accepted source languages; **composition**; **active
-properties** (accessors); **events/triggers/scheduling**; **async operations**; **conditional
-requests** and the **consistency level** ([ADR-0013]); collection **pagination/filter/field-mask**
-conventions; and the **JSON:API** representation.
+Everything else is OPTIONAL and independently advertised (the draft's §Conformance carries the
+current list): the object **data** plane and its CRUD, verb **code management** and accepted
+source languages, **composition**, **active properties**, **events/triggers/scheduling**,
+**async operations**, **conditional requests** and the **consistency level**
+([ADR-0013](0013-consistency-and-transactions.md)), collection conventions, and the **JSON:API**
+representation.
 
 A client MUST NOT assume an unadvertised feature. A verb MAY declare the features and minimum
-consistency level it requires; a server that cannot meet them MUST refuse the verb (`501` for an
-unsupported feature). The same verb then runs unchanged on any server meeting its requirements.
+consistency level it requires; a server that cannot meet them MUST refuse to deploy or invoke it
+and SHOULD respond `501`. The same verb then runs unchanged on any server meeting its
+requirements.
 
 ## Rationale
 

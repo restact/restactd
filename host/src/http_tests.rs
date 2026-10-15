@@ -5019,7 +5019,7 @@ async fn governed_creation_end_to_end_matrix() {
     );
 
     // Rule 5 unaffected: a marked anchor from an EARLIER, ordinary flow (own
-    // $policy write, same shape as ADR-0062's matrix) still governs exactly as
+    // $policy write, same shape as ADR-0062 rule 5) still governs exactly as
     // without the gate.
     assert_eq!(
         put_json_as(
@@ -5435,7 +5435,7 @@ fn native_verb_dispatches_and_queries_as_caller() {
 
 #[test]
 fn binary_object_value_round_trips_and_native_get_bytes_reads_it() {
-    // ADR-0052 Phase 5: a binary object value stored as a content-addressed blob +
+    // ADR-0053: a binary object value stored as a content-addressed blob +
     // `$blob` reference round-trips via the executor, and a native verb reads it back
     // with `get_bytes` (run-as-caller).
     use crate::store::Store;

@@ -9,7 +9,7 @@
 //!
 //! **No guest verb, and no method on this module's own trait reachable from a
 //! verb or an HTTP response, ever resolves a value.** `resolve()` exists for the
-//! future egress ADR's point-of-use resolution; nothing calls it at this rev.
+//! the mediated-egress splice's point-of-use resolution (ADR-0094), its sole caller.
 //! `put`/`delete`/`ping`/`label` DO have live production callers now — the
 //! mediated mount (D4: `wasm_exec::data`'s `secret_mount_put`/
 //! `secret_mount_delete`, tranche c), whose own authorization/creation-gate/lock
@@ -51,7 +51,7 @@ pub struct SecretMeta {
 /// tranche's job; this trait just takes the derived `key` as a string).
 ///
 /// No method here returns a value to anything reachable from a verb or an HTTP
-/// response — `resolve()` is host-internal only, for the future egress ADR.
+/// response — `resolve()` is host-internal only, called by the mediated-egress splice (ADR-0094).
 pub trait SecretsBackend: Send + Sync {
     /// Create or rotate `key` to `value`: every put bumps the version. Returns
     /// metadata only — never echoes the value back.
@@ -61,8 +61,8 @@ pub trait SecretsBackend: Send + Sync {
     /// Purge `key`. Idempotent: deleting an absent key is not an error (a crashed
     /// half-delete can complete on retry — the R5 posture this trait supports).
     fn delete(&self, key: &str) -> io::Result<()>;
-    /// Resolve `key`'s current value. **Host-internal only** — no caller reaches
-    /// this at the current rev; the future egress consumer will. The returned
+    /// Resolve `key`'s current value. **Host-internal only** — its only
+    /// caller is the mediated-egress splice (ADR-0094). The returned
     /// buffer zeroizes on drop.
     fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
     /// Fail-fast readiness/connectivity check, run at boot (D3): open/parse (file

@@ -1,7 +1,10 @@
+---
+status: accepted
+summary: >-
+  Verbs are encoded with the AIP-136 colon separator, as in POST /v1/docs/123:summarize.
+  GET invokes pure, cacheable functions and POST invokes side-effecting actions.
+---
 # ADR-0001 — Encode verbs with the AIP-136 colon separator
-
-- Status: accepted
-- Date: 2026-05-28
 
 ## Context
 
@@ -32,7 +35,9 @@ The HTTP method conveys safety/idempotency: `GET` for pure **functions** (safe, 
 
 ## Consequences
 
-- The URI grammar (ABNF in the Internet-Draft) must define the `:verb` form precisely.
-- Verb names follow AIP-136 lexical rules: `camelCase`, no standard CRUD words, no prepositions.
-- A small set of older proxies/frameworks mishandle `:` in paths; documented as a known caveat.
+- The URI grammar (ABNF in the Internet-Draft) defines the `:verb` form precisely.
+- Verb names are `camelCase` and avoid prepositions. AIP-136's "no standard CRUD words" rule is
+  relaxed on purpose: [ADR-0012](0012-active-properties-accessor-verbs.md) reserves
+  `get`/`list`/`create`/`update`/`set`/`delete` as accessor verbs.
+- A small set of older proxies and frameworks mishandle `:` in paths.
 - `GET`-functions are cacheable and edge-deployable — a deliberate performance lever.

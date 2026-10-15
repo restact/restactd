@@ -1,13 +1,12 @@
+---
+status: accepted
+amends: [39]
+summary: >-
+  A cursorless SSE subscribe is permitted either to replay the topic's retained events or to begin at the live tail (MAY on both arms). A client that needs only new events MUST be prepared for retained ones and SHOULD coalesce or discard them. Clarifies the draft's SSE section; no new token, no env flag.
+---
 # ADR-0096 — A cursorless SSE subscribe: say what the server may do
 
-- Status: accepted
-- Date: 2026-08-24
-- Amends: [ADR-0039](0039-lifecycle-hooks-and-events.md)
-- Feature token: `event-subscriptions` (unchanged — no new token; this clarifies an existing
-  feature's wording, it does not add behavior)
-- Env flag: none
-- Implementation delta: **none.** The reference host already behaves as this ADR permits, and its
-  existing test already pins that arm. This is a draft-text clarification only.
+- Feature token: `event-subscriptions` (unchanged; a wording clarification, not new behavior)
 
 ## Context
 
@@ -35,13 +34,7 @@ flushes it ahead of the live tail. `sse_delivers_replay_and_honors_last_event_id
 (`host/src/http_tests.rs`) asserts exactly that with **no header sent** — the behavior is pinned by
 test, not incidental.
 
-This was surfaced by the downstream consumer `cognitivegears/tabularasa`, where it was carried for
-a day as a suspected **host conformance defect** before investigation cleared the host and found
-that the draft simply cannot answer the question. That consumer absorbs the burst safely today only
-because its own ADR-0006 went and measured the host's actual behavior and designed a
-debounce-then-signature-dedup path around it — a step the draft never told anyone to take. Its
-behavior matrix records the residue as an accepted cost of one redundant fetch per page open. An
-implementer starting from the draft alone would meet the same surprise with no such warning; the
+A client built from the draft alone therefore mistook replay-on-connect for a host defect, and the
 plausible naive outcome is a visible repaint on every page open.
 
 ## Decision
@@ -66,13 +59,13 @@ Three choices in that wording, each deliberate:
    works against either. This is the same division of labor the section already uses for the `gap`
    signal.
 3. **`SHOULD coalesce or discard`, mechanism unspecified.** Naming the remedy without prescribing
-   one keeps the standard out of client architecture. The consumer's own answer — a short debounce
+   one keeps the standard out of client architecture. An example — a short debounce
    into at most one refetch, then a document-signature comparison that suppresses an identical
    repaint — is one workable design among several, not something this standard should require.
 
 ## Consequences
 
-- **No implementation changes.** The reference host is already conformant under both the old text
+- **No implementation change.** The reference host is already conformant under both the old text
   (which did not address this) and the new (which permits what it does).
   `sse_delivers_replay_and_honors_last_event_id` continues to pin the replaying arm; a server that
   chose the live-tail arm would also be conformant.
@@ -95,6 +88,5 @@ Three choices in that wording, each deliberate:
   overnight, break a pinned test, and remove a genuinely useful behavior — a fresh subscriber
   catching up on recent state is often exactly what a client wants.
 - **Leave the silence and let each server document its own behavior.** Rejected: that is the status
-  quo, and the status quo already produced one false conformance-defect report in a downstream
-  consumer. Per-server documentation does not help an author writing one client against many
+  quo, and the status quo has already produced a false defect report. Per-server documentation does not help an author writing one client against many
   servers.

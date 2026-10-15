@@ -421,7 +421,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
 // D8's "Descriptor" paragraph (ADR-0095): a verb granted ANY typed-connector
 // interface — today just `llm` — reports `networkAccess: "outbound"` instead
 // of the unconditional "none" every other verb still gets; the schema's enum
-// description for that value already covers this (permanent name, narrowed
+// description for that value does not yet say so (the schema text is pending, restact#316; permanent name, narrowed
 // meaning). Derived from the SAME `interfaces` list the caller already
 // assembled (`verb_descriptor_json_inner`'s effective-grant manifest), so
 // this can never disagree with what the descriptor's own `interfaces` array
@@ -463,7 +463,7 @@ fn verb_descriptor_json_inner(state: &AppState, vi: &VerbInfo, redact: bool) -> 
     // Capability manifest. For a hand-written wasm verb the component's imports
     // ARE its per-verb manifest. A source-language verb instead shares the runner
     // (which imports the superset), so advertise its EFFECTIVE (granted) caps —
-    // otherwise every JS verb would over-report plugin-object-compose (ADR-0024 F3).
+    // otherwise every JS verb would over-report plugin-object-compose (ADR-0024).
     let (interfaces, has_compose, has_object) = if vi.source_media_type != "application/wasm" {
         let mut ifaces = vec!["rest-act:plugin/host".to_string()];
         if vi.granted_compose {

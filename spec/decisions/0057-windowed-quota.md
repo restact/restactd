@@ -1,23 +1,19 @@
+---
+status: accepted
+amends: [22]
+summary: >-
+  RESTACT_QUOTA_WINDOW_SECS turns the per-tenant fuel/calls caps into a fixed-window budget: a tally expires that many seconds after its window opened (lazy reset, no sweeper; the DB clock judges rollover on PostgreSQL). Storage is never windowed. A windowed 429 carries an honest Retry-After and names the dimension. Unset or 0 keeps lifetime caps.
+---
 # ADR-0057 — Windowed per-tenant quota (`RESTACT_QUOTA_WINDOW_SECS`)
 
-- Status: accepted
-- Date: 2026-07-13
-- **Disambiguation: this number is used twice.** Two ADRs were numbered 0057 on branches that
-  merged independently. This one is the windowed-quota record; the other is
-  [`0057-presentation-verbs-normative.md`](0057-presentation-verbs-normative.md) (presentation
-  verbs promoted to normative + the UI Catalog Node Types registry, dated 2026-07-14). They are
-  unrelated. **Neither is renumbered** — both are cited by number from other ADRs, the draft, the
-  registries and downstream repos, and renumbering would silently redirect every one of those
-  citations. Cite this one as "ADR-0057 (windowed quota)" where the context does not already make
-  it unambiguous.
+Numbered 0057 alongside the unrelated [ADR-0114](0114-presentation-verbs-normative.md) (presentation verbs, formerly also numbered 0057); a bare "ADR-0057" in code and docs means this record.
 
 ## Context
 
-The per-tenant quota (ADR-0022 / C-3) is a **lifetime cumulative** circuit breaker: fuel and
+The per-tenant quota (a lifetime breaker from the outset; ADR-0022 C3 is the compose boundary-debit, not this) is a **lifetime cumulative** circuit breaker: fuel and
 call tallies only ever grow, so once a tenant crosses `RESTACT_QUOTA_FUEL` /
 `RESTACT_QUOTA_CALLS` they are locked out until a host restart or a full `POST /admin/reset`
-(ADR-0047) — which wipes *all* tenant state, not just quota. `quota.rs` flagged the windowed
-variant as "a later refinement" from day one. On any long-running deployment the lifetime
+(ADR-0047) — which wipes *all* tenant state, not just quota. On any long-running deployment the lifetime
 semantics degenerate into "every active tenant eventually trips, permanently", which is a
 denial-of-wallet *defense* behaving as a denial of *service*.
 
@@ -37,8 +33,7 @@ Design choices, deliberately minimal:
   and the next debit performs the actual zero-and-restamp. A window opens at the tenant's first
   debit, not at a global epoch — tenants roll over independently.
 - **Fixed window, not sliding.** A sliding window needs a per-tenant debit log; the fixed window
-  needs one timestamp. The overshoot semantics of the existing soft cap (MOD-C1,
-  check-then-debit) already tolerate boundary fuzz of this order.
+  needs one timestamp. The overshoot semantics of the existing soft cap (check-then-debit) already tolerate boundary fuzz of this order.
 - **Storage is NOT windowed.** `RESTACT_QUOTA_STORAGE_BYTES` meters a *level* (bytes currently
   stored), not a *rate*; stored blobs don't evaporate with time, so their tally must not either.
   Only fuel/calls — the rate-like dimensions — expire.
@@ -52,7 +47,7 @@ Design choices, deliberately minimal:
   `RESTACT_ISOLATION=process` the parent owns the ledger and debits the reported fuel; the
   worker's own quota state stays ephemeral and unconsulted.
 
-### 429 signaling (audit follow-up)
+### 429 signaling
 
 A budget a tenant recovers from is a budget the tenant must be able to *see*, so the quota
 check returns a `QuotaHit` (which dimension tripped + seconds to rollover) instead of a bool,
@@ -61,7 +56,7 @@ threaded through `InvokeError::Quota` into the response:
 - **`Retry-After` is honest.** A windowed fuel/calls 429 carries the tenant's actual remaining
   window (DB-clock-derived on PostgreSQL, cold-path only). Where waiting genuinely won't help —
   lifetime caps, the storage dimension — the header is **omitted** rather than lying; the
-  pre-existing generic advisory `Retry-After: 1` (MIN-8) still applies to transient
+  generic advisory `Retry-After: 1` still applies to transient
   compute-budget (`cpu-budget`) 429s.
 - **The problem `detail` names the dimension** (`fuel` / `calls` / `storage`) and, when
   windowed, the rollover ("window resets in ~Ns"). A storage 429 says stored bytes don't

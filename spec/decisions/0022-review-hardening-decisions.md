@@ -1,128 +1,90 @@
-# ADR-0022 — Security & robustness hardening from the first full review
-
-- Status: accepted
-- Date: 2026-05-31
+---
+status: accepted
+summary: >-
+  Structural hardening invariants for the host. Policy parsing fails closed, caches are bounded,
+  idempotency keys are route-scoped, locks are poison-free, the shared fuel pool is debited at every
+  compose boundary, and verbs compile lazily by content hash.
+---
+# ADR-0022 — Structural hardening invariants
 
 ## Context
 
-The first comprehensive review of the (un-pushed) reference host surfaced a set of
-security, robustness, and performance issues whose fixes involved non-obvious design
-decisions. Per the repo convention (record non-obvious decisions as ADRs), they are
-captured here together rather than as one ADR each, since they share a theme:
-**converting properties that were maintained by convention into ones enforced by
-structure**, against the standing threat model of untrusted, possibly malicious uploads
-([ADR-0003](0003-untrusted-upload-trust-model.md)).
-
-> **Note (ADR-0024).** Decision 1 below (SEC-C1) hardened the core-module `restact` byte ABI, and
-> decision 8 (PERF-C2) records a `VerbForm` with a `Module` variant for that path. That core-module
-> execution path has since been **retired** ([ADR-0024](0024-js-scripting-embed-interpret.md)) — every
-> verb is now a wasip2 component (the JavaScript tier is *interpreted* by a shared component runner).
-> Those two items are therefore historical for the byte-ABI specifics; the remaining decisions are
-> unaffected.
+Several security, robustness and performance properties of the host are enforced by structure
+rather than by convention, against the standing threat model of untrusted, possibly malicious
+uploads ([ADR-0003](0003-untrusted-upload-trust-model.md)). They share a theme and are recorded
+together rather than as one ADR each.
 
 ## Decisions
 
-1. **Clamp guest-supplied ABI lengths before host allocation (SEC-C1).** The core
-   `restact` byte-ABI host functions read `(ptr, len)` from the guest. `len` is
-   untrusted, and the wasm `ResourceLimiter` governs only guest linear memory, not
-   host-side buffers — so a guest-chosen `len` (e.g. `i32::MAX`) drove an unbounded host
-   allocation / OOM. `read_guest_bytes` now clamps every read to
-   `min(len, guest_memory_size, MAX_ABI_BYTES = 64 MiB)`. (`clamp_abi_len` is a pure,
-   unit-tested fn.) *(This guarded the core-module byte ABI, which ADR-0024 has since
-   retired; components have no such guest-supplied host-buffer length.)*
+1. **Guest-supplied ABI lengths (SEC-C1) — retired.** The core-module `restact` byte ABI clamped
+   guest `(ptr, len)` reads before host allocation. That path no longer exists
+   ([ADR-0024](0024-js-scripting-embed-interpret.md)): every verb is a wasip2 component, which has
+   no guest-supplied host-buffer length. The label survives as an anchor only.
 
-2. **Policy parsing fails closed (SEC-H3).** `Visibility::from_str` mapped any
-   unrecognized token to `Public` (fail-open). A typo in a `PUT …/policy` body
-   (`"Owner"`, `"private"`) could silently make a verb world-executable/writable. Now
-   `Visibility::try_parse` returns `None` for unknown tokens (the management path → 400),
-   and the lenient `from_str` (persisted records) defaults unknown → `Owner` (the more
-   restrictive value), never `Public`.
+2. **Policy parsing fails closed (SEC-H3).** An unrecognized matcher must never widen access. On a
+   write (`PUT …/policy`, deploy) an unknown matcher is rejected `400` (`Subject::try_parse` /
+   `try_parse_verb`); when loading a persisted record the lenient `Subject::parse` maps it to
+   `Never` (deny-all). A typo can therefore never make a verb world-executable or writable.
 
-3. **Fuel quota is enforced under process isolation (SEC-H2).** The worker reports the
-   fuel its whole composition tree consumed (`WireResponse.consumed_fuel`) and the parent
-   debits the tenant. Previously the isolation backend debited 0 fuel — the
-   denial-of-wallet cap held only in-process. The parent owns the quota ledger; the
-   worker's own quota state is ephemeral and is not consulted. (`WasmtimeExecutor::invoke`
-   was split into `invoke` (debits) and `invoke_metered` (returns consumed fuel, no
-   debit) so the worker can report without touching its own ledger.)
+3. **Fuel quota is enforced under process isolation (SEC-H2).** The worker reports the fuel its
+   whole composition tree consumed and the parent debits the tenant; the parent owns the quota
+   ledger and the worker's own quota state is ephemeral and never consulted. The denial-of-wallet
+   cap holds on both backends ([ADR-0019](0019-process-isolation-backend.md)).
 
-4. **Hard parent-side worker timeout (PERF-C1).** The in-worker epoch thread bounds
-   runaway *wasm*, but a worker wedged *outside* wasm (slow store, stalled pipe) could
-   pin a Tokio blocking thread forever. `run_in_worker` now drains the worker's stdout on
-   a dedicated thread and kills the child past `RESTACT_WORKER_TIMEOUT_MS` (default 30 s).
+4. **Hard parent-side worker timeout (PERF-C1).** The worker has a wall-clock deadline
+   (`RESTACT_WORKER_TIMEOUT_MS`) enforced by the parent, so a worker wedged outside wasm cannot
+   pin a blocking thread.
 
-5. **Poison-free locks (SEC-H1).** A panic while holding a `std` `Mutex`/`RwLock` poisons
-   it, after which every `.lock().unwrap()` panics too — turning one transient panic into
-   a permanent, host-wide DoS. `host/src/sync.rs` provides `lock_safe`/`read_safe`/
-   `write_safe` that recover the guard (`into_inner`) on poison; all lock sites use them.
-   Our critical sections never leave shared state logically corrupt on panic.
+5. **Poison-free locks (SEC-H1).** A panic while holding a `std` `Mutex`/`RwLock` poisons it, after
+   which every `.lock().unwrap()` would panic too — one transient panic becoming a permanent
+   host-wide DoS. `host/src/sync.rs` provides `lock_safe`/`read_safe`/`write_safe`, which recover
+   the guard on poison, and all lock sites use them. Critical sections never leave shared state
+   logically corrupt on panic.
 
-6. **Bounded idempotency & operations caches; route-scoped idempotency key (SEC-M1).**
-   Both maps are now `BoundedMap` (FIFO eviction at a fixed cap) so distinct
-   attacker-chosen keys / async POSTs can't grow host memory without limit. The
-   idempotency key is scoped to `principal\0route\0key` (was `principal\0key`), so a key
-   reused on a *different* route re-executes rather than replaying an unrelated verb's
-   result. (Body is intentionally NOT part of the key — same key on the same route
-   replays per the idempotency contract.)
+6. **Bounded idempotency and operations caches; route-scoped idempotency key (SEC-M1).** Both maps
+   are `BoundedMap` (FIFO eviction at a fixed cap) so attacker-chosen keys or async POSTs cannot
+   grow host memory without limit. The idempotency key is scoped to `principal\0route\0key`, so a
+   key reused on a *different* route re-executes instead of replaying an unrelated verb's result.
+   The body is intentionally not part of the key: the same key on the same route replays, per the
+   idempotency contract.
 
-7. **`repo_doc` serves a documentation allowlist only (SEC-H4).** The in-repo doc server
-   (a convenience for the static site) is the axum fallback. It now serves only an
-   allowlist of doc/markup/example-source extensions; lockfiles and build scripts
-   (`.lock`, `.sh`, `.py`) and anything else return 404 even inside a safelisted dir.
+7. **`repo_doc` serves a documentation allowlist only (SEC-H4).** The in-repo doc server is an axum
+   fallback that serves only doc/markup/example-source extensions; lockfiles and build scripts
+   (`.lock`, `.sh`, `.py`) and anything else return 404 even inside a safelisted directory. It is
+   mounted only when the built-in site is on ([ADR-0106](0106-builtin-site-off-by-default.md)).
 
-8. **Lazy verb compilation (PERF-C2).** The registry records a `VerbForm`
-   (then `Component | Module`; `Module` retired with the core-module path in ADR-0024, so a verb is
-   now always a component) rather than a compiled artifact; the runnable artifact is
-   compiled on first invocation and cached by content hash. `imports` is persisted on the
-   `DeploymentRecord` so a verb can be indexed without compiling (backward compatible: an
-   older record without `imports` is recovered by a one-time compile). This makes host
-   startup and an isolation worker O(records) / O(verbs-invoked) instead of
-   O(compile all deployed verbs). See [ADR-0019](0019-process-isolation-backend.md).
+8. **Lazy verb compilation (PERF-C2).** The registry indexes a deployment without compiling it:
+   `imports` is persisted on the `DeploymentRecord`, and the runnable artifact is compiled on first
+   invocation and cached by content hash. Host startup and an isolation worker are therefore
+   O(records) and O(verbs invoked), not O(all deployed verbs)
+   ([ADR-0019](0019-process-isolation-backend.md)).
 
-9. **Removed the global FsStore `state_lock`; atomic shared-fuel debit (PERF-H3 / A-H4).**
-   The store-level lock that serialized *all* attribute I/O was redundant (each write is
-   atomic temp+rename, each object is its own file, and the read-modify-write cycle is
-   serialized by the executor's per-storage-key lock) — removed, so different objects'
-   attribute I/O proceeds concurrently. The shared composition fuel pool is debited with
-   an atomic `fetch_update` (was a non-atomic load+store) so concurrent debits within a
-   tree can't overspend the budget.
+9. **No global `FsStore` state lock; atomic shared-fuel accounting (PERF-H3).** Each attribute
+   write is an atomic temp+rename on its own file and the read-modify-write cycle is serialized by
+   the executor's per-storage-key lock, so different objects' I/O proceeds concurrently. The shared
+   composition fuel pool is reserved and refunded with an atomic `try_update`, so concurrent debits
+   within a tree cannot overspend the budget.
+
+10. **Compose boundary-debit (C3).** The `compose.invoke` import is wrapped manually in
+    `build_linker` rather than generated by bindgen, so the host can read the calling frame's live
+    store fuel and debit the shared pool at each compose call (`HostState.sub_fuel` /
+    `pre_debited`). A call tree is thereby bounded to about one budget instead of about depth times
+    that budget.
+
+11. **Expiring credentials fail closed on an unavailable clock (SEC-M3).** Token validation takes
+    an injected `now`; with the wall clock unavailable (`now == 0`) a token carrying `exp` is
+    rejected rather than silently accepted, in both the HS256 path (`auth.rs`) and the OIDC path
+    (`oidc.rs`).
 
 ## Operational consequences
 
-- New env vars: `RESTACT_WORKER_TIMEOUT_MS` (worker kill deadline, default 30 000),
-  `RESTACT_BIND` (bind address, default `127.0.0.1:8080`), `RESTACT_REQUEST_TIMEOUT_MS`
-  (outer HTTP request timeout, default 60 000; 0 disables), `RESTACT_MAX_INFLIGHT` (global
-  in-flight request cap, default 256; 0 disables).
-- The default configuration remains **open / anonymous-only** (no `RESTACT_JWT_SECRET`) —
-  this is documented as a loud warning in the README (SEC-L4). It is intended for the
-  localhost spike, not exposure.
-- Lints now enforce `unsafe_code = forbid` and clippy `unwrap_used`/`expect_used`/`panic`
-  = deny on production code (tests excepted via `clippy.toml`), so the panic-/unsafe-free
-  property is checked, not just maintained.
-
-## Verification
-
-Rust unit tests cover the auth core (`policy.rs`, `auth.rs` incl. the SEC-M3 clock edge),
-the ABI clamp, `BoundedMap` eviction, registry resolution, and content addressing. The
-black-box suites gained regression checks for SEC-H3 (fail-closed policy), SEC-M1
-(different-route re-execution), SEC-H2 (fuel quota across the worker boundary), and the
-PERF-C2 backward-compat path. All suites stay green on **both** executor backends.
-
-## Still deferred
-
-CI/CD + security scanning (cargo-deny, cargo-fuzz, secret scanning), AOT `.cwasm` cache,
-structured logging/metrics + `/readyz`, containerization, the per-key-lock granularity
-(PERF-H2), and routing quota through a structural choke point (A-C1). Tracked in the
-review output (`.full-review/`) and `DEFERRED.md`.
-
-## Amendment (2026-09-22) — the structured-logging deferral is closed
-
-The "Still deferred" list above names *"structured logging/metrics + `/readyz`"*. `/readyz`
-shipped. Structured logging, metrics and traces are decided by
-[ADR-0100](0100-observability-tracing-otlp.md): `tracing` as the unconditional instrumentation
-API, OpenTelemetry export behind an `otel` Cargo feature that is off by default, and — in the same
-program and landing first — the two hardening items this review's successor found on the
-diagnostic channel itself: `host.log` escaping with the per-tenant limiter the WIT already
-promises, and the access log escaped before its scope is widened. Read that ADR's binding
-principle before treating any telemetry record as evidence: telemetry is never the system of
-record.
+- Host knobs this ADR introduced (`RESTACT_WORKER_TIMEOUT_MS`, `RESTACT_BIND`,
+  `RESTACT_REQUEST_TIMEOUT_MS`, `RESTACT_MAX_INFLIGHT`) are documented with their defaults in
+  [`docs/configuration.md`](../../docs/configuration.md).
+- The default configuration is **open / anonymous-only** (no `RESTACT_JWT_SECRET`): intended for a
+  localhost run, not exposure, and the README carries a loud warning to that effect (SEC-L4).
+- Diagnostics are `tracing` events ([ADR-0100](0100-observability-tracing-otlp.md)); telemetry is
+  never the system of record.
+- Lints enforce `unsafe_code = forbid` and clippy `unwrap_used`/`expect_used`/`panic` = deny on
+  production code (tests excepted via `clippy.toml`), so the panic-/unsafe-free property is checked,
+  not just maintained.

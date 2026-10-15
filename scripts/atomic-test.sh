@@ -59,7 +59,7 @@ TRADE='function invoke(i){ obj.set("gold","10"); obj.setAt("vault/1","holder","a
 # ITSELF performed no compare and no write — independent of the atomic
 # frame's own separate all-or-nothing discard-on-trap mechanism. The host
 # error's structured code rides SOH-delimited inside `e.message` (no `.code`
-# property on either scripting tier — ADR-0061's 2026-07-28 amendment).
+# property on either scripting tier — ADR-0061 §"Distinguishing host errors").
 CAS_REFUSED='function invoke(i){ try { obj.setAtIf("cas/refused","v","X",undefined); return "no-error"; } catch(e){ return String((e&&e.message)||""); } }'
 
 # The ordinary (default-level) CAS verb, unchanged from cas-test.sh's own

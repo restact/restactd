@@ -1,7 +1,9 @@
+---
+status: accepted
+summary: >-
+  A presentation (view) verb is a kind=function verb deployed with produces=application/vnd.restact.ui+json that returns a UI document, a JSON tree drawn from a closed component catalog the trusted client renders (the trust boundary). Hosts advertise the presentation-verbs token and role view on the descriptor. No new VerbKind.
+---
 # ADR-0056 — Presentation verbs: server-authored, untrusted-safe UI via a host-owned component catalog (`application/vnd.restact.ui+json`)
-
-- Status: accepted
-- Date: 2026-07-11
 
 ## Context
 
@@ -14,8 +16,8 @@ shows (a `noteView`-style content lens transforms a post's text), but it cannot 
 UI, add a navigation view, or reshape a collection into a new layout. The client owns rendering with
 hard-coded conventions; changing presentation means editing and redeploying the client.
 
-Prior research (survey of MCP Apps/SEP-1865, server-driven UI — Airbnb Ghost Platform, Shopify,
-Lyft Canvas — A2UI, Adaptive Cards, hypermedia, sandboxed-UI plugins) found **no single existing
+A survey of prior art (MCP Apps, server-driven UI such as Airbnb Ghost Platform, Shopify and Lyft
+Canvas, A2UI, Adaptive Cards, hypermedia, sandboxed-UI plugins) found **no single existing
 standard** that covers "*untrusted* user-extensible presentation for a *fixed, multi-client* server."
 Every server-driven-UI system trusts its UI authors; every untrusted-plugin system (Figma, VS Code
 webviews, Shopify Remote DOM) ships a client SDK the plugin links against. REST/ACT's gap is
@@ -54,12 +56,12 @@ lifecycle-hook verbs are tagged ([ADR-0031](0031-object-policy-inheritance-acces
 ### The media type and component catalog
 
 `application/vnd.restact.ui+json` carries a **UI document**: `{ "type": "page", ... }` at the root,
-a tree of nodes each with a `type` from a fixed catalog (`page`/`section`/`grid`/`list`/`card`/
-`field`/`fieldList`/`table`/`text`/`badge`/`link`/`action`/`form`). String fields are plain text;
-there is **no raw-HTML or script node** — the vocabulary is closed by construction. The normative
-catalog + node shapes live in [`spec/presentation-verbs.md`](../presentation-verbs.md).
+a tree of nodes each with a `type` from a fixed catalog. String fields are plain text; there is
+**no raw-HTML or script node**, so the vocabulary is closed by construction. The normative
+catalog and node shapes live in [`spec/presentation-verbs.md`](../presentation-verbs.md) and
+[`spec/registries/ui-catalog-nodes.md`](../registries/ui-catalog-nodes.md) ([ADR-0114](0114-presentation-verbs-normative.md)).
 
-The catalog is the **trust boundary**. The *authoritative* implementation of the catalog is the
+The catalog is the **trust boundary**. The catalog is enforced by the
 **trusted client renderer**: it maps each node `type` to DOM/native widgets, **escaping every string**
 and **scheme-checking every URL**, and renders an **unknown node type as an inert placeholder** —
 never as markup. Thus an untrusted verb, even a malicious one, can only compose from the catalog; it
@@ -95,29 +97,11 @@ verb is locked to its deploy-time `produces`. A presentation verb therefore comm
 `application/vnd.restact.ui+json` at deploy. Serving both a UI document and, say, `text/html` from one
 object uses **two verb names** (`:detailView` and `:renderHTML`), or a bare-object accessor
 ([ADR-0031](0031-object-policy-inheritance-accessors.md)) named `:get` producing the UI type. A gated
-`request` WIT interface that would let an *uploaded* view negotiate on `Accept` is **deferred**
-(see [`DEFERRED.md`](../../DEFERRED.md)).
+`request` WIT interface that would let an *uploaded* view negotiate on `Accept` is out of scope.
 
 ## Consequences
 
-- **No protocol change.** Presentation verbs work on any host that stamps `produces` + `nosniff`
-  (all of them). The two discovery additions are optional advertising; a client can fall back to the
-  `produces` media type alone.
-- **The trust boundary is the catalog, enforced in the trusted client.** Security review of a view
-  reduces to reviewing the client's renderer (finite, host-owned), not each uploaded verb.
-- **Multi-client reach is bounded by catalog awareness.** A REST/ACT-native, catalog-aware client
-  (the reference [`demo/tabularasa`](../../demo/tabularasa)) renders any view. A *fixed* third-party
-  client (a stock Mastodon app) cannot be structurally reshaped — it has no extension point — and is
-  explicitly out of scope; views target catalog-aware clients.
-- **Reference demo.** [`demo/tabularasa`](../../demo/tabularasa) is a generic, book-agnostic client
-  over a seeded book library whose views + data/actions are untrusted JS verbs, demonstrating the
-  add-a-view / add-a-field payoff end to end.
-
-## Deferred
-
-- A gated **`request`** WIT interface (`accept()` / `set-content-type()`) so an *uploaded* view can
-  negotiate representation, not just native verbs.
-- A **normative, versioned catalog registry** (the catalog is currently defined by the reference
-  client + this spec); a `catalogVersion` in discovery; per-host catalog extensions.
-- **Live view invalidation** beyond the existing SSE eventing ([ADR-0039](0039-lifecycle-hooks-and-events.md)):
-  a view could declare the objects it reads so the host can push a targeted re-render signal.
+- **The trust boundary is the catalog, enforced in the trusted client.** Security review of a view reduces to reviewing the client's renderer (finite, host-owned), not each uploaded verb.
+- **Normativity.** The catalog and media type are normative and registered ([ADR-0114](0114-presentation-verbs-normative.md)); the hosts need no protocol change beyond stamping `produces` and `nosniff`. The two discovery additions are optional advertising, and a client can fall back to the `produces` media type alone.
+- **Multi-client reach is bounded by catalog awareness.** A REST/ACT-native, catalog-aware client renders any view. A *fixed* third-party client (a stock Mastodon app) has no extension point, cannot be structurally reshaped, and is out of scope; views target catalog-aware clients.
+- **Out of scope here:** a gated `request` WIT interface so an *uploaded* view can negotiate representation (#231). Targeted live view invalidation is [ADR-0083](0083-targeted-live-view-invalidation.md).

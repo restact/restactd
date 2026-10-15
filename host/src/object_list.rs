@@ -1,5 +1,5 @@
 //! The object-listing endpoint (`GET /v1`, ADR-0028) and its query refinement
-//! (AIP-160 `filter=` + AIP-161 `read_mask=`, ADR-0029).
+//! (AIP-160 `filter=` + AIP-161 `read_mask=`, ADR-0038).
 //!
 //! Enumerates the client-addressable objects that have stored data, filtered to
 //! those the caller may read — so a listing never reveals a path that
@@ -11,7 +11,7 @@
 //! filter is no information-leak oracle). `read_mask=<a>,<b>` projects each
 //! object's selected **readable** values into a `values` map. Both reuse the same
 //! `object_get` per-property read ACL the data plane enforces, so projection can
-//! never surface a value `GET /v1/<obj>` would withhold (ADR-0029).
+//! never surface a value `GET /v1/<obj>` would withhold (ADR-0038).
 
 use super::*;
 
@@ -22,7 +22,7 @@ pub(crate) const DEFAULT_PAGE_SIZE: usize = 1000;
 /// `FsStore`) per object, so an uncapped enumeration is an asymmetric-cost DoS.
 pub(crate) const MAX_PAGE_SIZE: usize = 1000;
 
-/// A parsed `filter=` query (ADR-0029). The minimal grammar is a single
+/// A parsed `filter=` query (ADR-0038). The minimal grammar is a single
 /// `key=value` equality; richer boolean/relational filters are deferred (the ADR
 /// records why). `None` value means the filter was malformed.
 struct EqFilter {
@@ -51,7 +51,7 @@ impl EqFilter {
 /// An object is included only when `object_get` returns a **non-empty** readable
 /// map for this caller — the same per-property read ACL the data plane enforces —
 /// so the listing is a subset of what `GET /v1/<obj>` would reveal (ADR-0028 /
-/// review: listing ⊆ readable). With `filter` (ADR-0029) an object is included
+/// review: listing ⊆ readable). With `filter` (ADR-0038) an object is included
 /// only when its readable value for the filter key equals the filter value; with
 /// `read_mask` each entry carries a `values` map projecting the requested keys
 /// that are readable. `page_token` resumes strictly *after* the path it names;
@@ -68,7 +68,7 @@ pub(crate) fn list_objects_op(
     let limit = page_size.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE);
 
     // Parse the optional equality filter up front; a malformed filter is a 400
-    // (AIP-160 / ADR-0029) rather than a silently-empty listing.
+    // (AIP-160 / ADR-0038) rather than a silently-empty listing.
     let eq = match filter {
         Some(raw) => match EqFilter::parse(raw) {
             Some(f) => Some(f),

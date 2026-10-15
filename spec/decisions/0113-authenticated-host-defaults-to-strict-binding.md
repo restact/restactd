@@ -1,21 +1,23 @@
-# ADR-0113 — An authenticated host defaults to `strict` object binding (restact#282)
+---
+status: accepted
+amends: [30, 79]
+summary: >-
+  A host with any authentication configured (HS256 secret, OIDC verifier or trusted identity header) defaults
+  RESTACT_OBJECT_BINDING to strict; an unauthenticated host keeps implicit. An explicit implicit is honored with a
+  boot warning. Strict still does not protect an unclaimed ancestor (D7).
+---
+# ADR-0113 — An authenticated host defaults to `strict` object binding
 
-- Status: accepted
-- Date: 2026-10-14
-- Amends: [ADR-0030](0030-object-binding-modes.md) ("`implicit` is the default" becomes
-  posture-dependent); [ADR-0079](0079-fresh-key-deploy-authorization.md) (adopting `strict` moves from
-  downstream configuration to the upstream default)
-- Feature token: none (discovery's `objectBinding` is unchanged and advertises the resolved mode).
-  Env flag: the semantics of `RESTACT_OBJECT_BINDING` change (D2)
-- Driven by: restact#282 (option 1) and Chris's ruling 125, with rulings 130 F3 (the draft says MUST)
-  and F4 (an explicit `implicit` on an authenticated host is a boot `warning:` only)
+Driven by restact#282. Changes ADR-0030's default (`implicit`) to be posture-dependent and moves ADR-0079's
+`strict` adoption from downstream configuration to the upstream default. No feature token: discovery's
+`objectBinding` is unchanged and advertises the resolved mode.
 
 ## Context
 
 Under `implicit`, a verb's binding does not depend on owning the object it is bound under. On a host
 with more than one authenticated principal, any caller could deploy `ws:get` (a reserved accessor),
 a lifecycle hook or a property declaration on an ancestor of another principal's objects and answer or
-observe their requests. stackumi adopted `strict` downstream (T18.13); the reference host did not.
+observe their requests. Downstream deployments already ran `strict`; the reference host did not.
 
 ## Decisions
 
@@ -29,8 +31,8 @@ observe their requests. stackumi adopted `strict` downstream (T18.13); the refer
   explicit choice), else `implicit`. Boot lines key on the reason, never on re-parsing the string.
 - **D3 — Warning.** An explicit `implicit` on an authenticated host boots with one `warning:` on
   stderr (the `TARGET_BOOT` channel) naming the hazard and this ADR. Warning only: no acknowledgement
-  variable and no refusal (F4). It is emitted in the server process only, never on the
-  `RESTACT_WORKER` path, so worker stdout stays clean.
+  variable and no refusal. It is emitted in the server process only, never on the
+  `RESTACT_WORKER` path, so worker stdout stays clean. An unrecognized value also boots with a `warning:` naming the mode it resolved to.
 - **D4 — Existing authenticated hosts.** The resolved mode becomes `strict`: a deploy onto an absent
   object is `409 object-binding`; onto an object the caller does not own, `403`; a route whose
   binding begins with a wildcard (`{id}:verb`) is `409` for everyone, operator included; `DELETE
@@ -49,14 +51,14 @@ observe their requests. stackumi adopted `strict` downstream (T18.13); the refer
   absent object — including one above existing objects owned by someone else — and then own it.
   Measured: alice owns `ws/1`; bob `PUT /v1/ws`, deploys `ws:get` (201) and, with `exec=public`,
   alice's `GET ws/1` is answered by bob's verb. Pre-create every collection root before users reach
-  the host. Closing it (refusing creation above another principal's descendants) is tracked separately.
+  the host. Closing it (refusing creation above another principal's descendants) is restact#292.
 
 ## Alternatives considered
 
 - Leave `implicit` and document it: leaves the #282 hijack one deploy away on every default auth-on host.
-- Require an acknowledgement variable for `implicit` on an authenticated host (stackumi's off-box
-  pattern): rejected for now (F4); `implicit` stays possible with a warning.
-- Make the suite binding-aware first: wanted, but it does not block the default.
+- Require an acknowledgement variable for `implicit` on an authenticated host: rejected for now;
+  `implicit` stays possible with a warning.
+- Make the conformance suite binding-aware first: wanted, but it does not block the default.
 
 ## Consequences
 
@@ -64,7 +66,7 @@ observe their requests. stackumi adopted `strict` downstream (T18.13); the refer
 - `{id}:verb` routes cannot be deployed on a default authenticated host.
 - Seeds must create each collection root before deploying verbs under it.
 
-## Channel reach (ADR-0052)
+## Channel reach
 
 Host-side; identical for every channel that deploys through the HTTP API.
 
@@ -74,4 +76,4 @@ An explicit `implicit` (warned); D7 (unclaimed ancestors).
 
 ## References
 
-restact#282; ADR-0030, ADR-0079, ADR-0112; stackumi ADR-0026.
+restact#282; ADR-0030, ADR-0079, ADR-0112.

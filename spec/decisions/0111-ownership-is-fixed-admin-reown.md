@@ -1,36 +1,24 @@
-# ADR-0111 — Ownership is fixed; an operator-only `admin-reown` recovers it (feature `admin-reown`)
+---
+status: accepted
+amends: [34, 44, 60, 84, 109]
+summary: >-
+  Ownership is fixed: no write changes an object's `$owner` or a verb's policy `owner` (re-sending the current
+  value is a no-op). The only recovery is the operator-only `POST /admin/reown` (feature `admin-reown`, env
+  `RESTACT_ADMIN_REOWN`), which clears `runs_as=owner` and the invoker grant and pauses lifecycle hooks on what it moves.
+---
+# ADR-0111 — Ownership is fixed; an operator-only `admin-reown` recovers it
 
-- Status: accepted
-- Date: 2026-10-08
-- Amends: [ADR-0034](0034-object-ownership-transfer-and-raw-policy.md) (decision 1 withdrawn:
-  `$owner` is no longer client-assignable; decision 2, the raw policy view, is unchanged);
-  [ADR-0044](0044-runs-as-owner.md) (the "Verb-ownership transfer transfers the authority"
-  consequence is withdrawn); [ADR-0060](0060-verb-redeploy-write-acl.md) (the policy body's `owner`
-  member can no longer reassign the owner; D3, policy and deletion are `manage`, is unchanged);
-  [ADR-0109](0109-delegated-tokens.md) (D7's "or transfers it", honest limits 1 and 18, and
-  Questions item 10 describe a transfer that no longer exists; their text is edited when the
-  delegation stack rebases onto this change, see D8)
-- Feature token: `admin-reown` (new, optional). It is advertised only when `RESTACT_ADMIN_REOWN`
-  configures the route. The removal of transfer takes no token (D6)
-- Env flag: `RESTACT_ADMIN_REOWN` (new). Off by default; accepts `sub:` matchers only
-- Record shape: `DeploymentRecord` gains `paused: bool` (serde default `false`, skipped when
-  `false`). An older record reads as unpaused. The filesystem `deployments` JSON and the PostgreSQL
-  `deployments.record` JSONB column need no schema change and no migration
-- Driven by: [restact#254](https://github.com/stackumi/restact/issues/254). Nathan proposed
-  removing transfer outright (2026-10-07). Chris approved on 2026-10-08:
+Driven by [restact#254](https://github.com/stackumi/restact/issues/254). Feature token `admin-reown`
+(optional; advertised only when `RESTACT_ADMIN_REOWN` configures the route; the removal of transfer takes
+no token, D6). Env flag `RESTACT_ADMIN_REOWN` (off by default; `sub:` matchers only). Record shape:
+`DeploymentRecord` gains `paused: bool` (serde default `false`, skipped when `false`); an older record
+reads as unpaused and the filesystem and PostgreSQL stores need no migration.
 
-  > **Decision (Chris approved, 2026-10-08): option 1.** This follows Nathan's direction to remove
-  > transfer, plus one narrow recovery path.
-  > 1. **Ownership transfer is removed for every caller.** A verb's `PUT …:verb/policy` may no
-  >    longer change `owner`. An object write may no longer change `$owner`. Re-sending the
-  >    *current* owner stays a no-op (not a 400), so a GET-then-PUT keeps working.
-  > 2. **An operator-only `admin-reown` is added.** It is gated like `/admin/reset`: an operator
-  >    subject listed in config, never a sub-token or a delegated token. It reassigns ownership of
-  >    what it names. It also turns off `runs_as=owner` and pauses hooks on what it moves, so the
-  >    new owner must opt back in with their own credential.
-  > 3. **This is a REST/ACT standard change.** It ships with the spec text and an ADR; conformance
-  >   cases on both executor backends; host tests on both store backends; regression tests for the
-  >   three sequences on this thread.
+Amends ADR-0034 (decision 1, `$owner` assignment, is withdrawn; decision 2, the raw policy view, stands),
+ADR-0044 (the "verb-ownership transfer transfers the authority" consequence is withdrawn), ADR-0060 (the
+policy body's `owner` member can no longer reassign the owner; D3, policy and deletion are `manage`, stands)
+and ADR-0109 (D7, honest limits 1 and 18 and the alternatives describe no transfer: an agent can share but
+never give away).
 
 ## Context
 
@@ -41,7 +29,7 @@ only check is that the caller is the *current* owner (`Action::Manage`). A lifec
 `runs_as=owner` verb both run as whoever the policy names at the time they run
 (`registrant_principal(dv.policy.owner)`). So once the write lands, the recipient's authority backs
 code the giver wrote, and the giver triggers it with their own ordinary bearer. The recipient never
-asked for the code, never reviewed it, and is never told. #254 reproduces both shapes on an
+asked for the code, never reviewed it, and is never told. Both shapes reproduce on an
 unmodified host:
 
 - **Variant A (`runs_as=owner`).** Bob deploys a public action with `runs_as=owner` that writes
@@ -61,7 +49,7 @@ owner's authority being lent to the code)".
 
 ### Two more sequences on the same mechanism
 
-- **P2, stamp laundering (ADR-0109 U2, not yet merged).** Under Alice's write grant, Bob's agent
+- **Stamp laundering.** Under Alice's write grant, Bob's agent
   deploys a `runs_as=owner` action on Alice's object, and the host stamps it
   `elevatedUnderGrant`. The agent gives the verb to Bob, Bob re-saves it (the owner's re-save clears
   the stamp), Bob gives it back to Alice, and Alice revokes the grant. The action now runs as Alice
@@ -73,19 +61,19 @@ owner's authority being lent to the code)".
 
 ### Why remove rather than gate
 
-Nathan's direction (2026-10-07): "I'm not sure arbitrary assignment of ownership is a good idea
-regardless … share and copy is a pattern I've seen used in other systems." Sharing (`$policy`, a
+Arbitrary assignment of ownership is a hazard regardless of gating; sharing and copying are the safer
+patterns. Sharing (`$policy`, a
 verb's `policy` actions, `sub:`/`role:` matchers) lends access without moving the owner identity,
 and an ordinary object or verb can be copied.
 
-### What removal would freeze (Chris, 2026-10-07)
+### What removal would freeze
 
 With no transfer, nothing owned can change hands, and the host has no other way to recover it.
-On `main` (964d23e), "owner" is the only key to:
+Before this change, "owner" was the only key to:
 
 - deleting a verb and replacing its policy (`Action::Manage`, ADR-0060 D3), which no `$policy`
   entry can grant;
-- replacing a lifecycle hook's code (ADR-0109 D6 c, already on `main`) and setting or keeping
+- replacing a lifecycle hook's code (ADR-0109 D6 c) and setting or keeping
   `runs_as=owner` or the invoker grant (ADR-0044, ADR-0084);
 - deploying under a root on a strict-binding host (the deepest existing ancestor's `$owner`,
   ADR-0030);
@@ -105,17 +93,17 @@ Copying does not help a path-bound resource: a hook at `ws/acme/pages` cannot be
 **Object plane.** A data-plane write carrying `$owner` is admitted only when both hold:
 
 1. the caller is the object's current effective owner (the stored `$owner`, or `anonymous` when
-   none is stored). This is the gate `main` already applies; and
+   none is stored). This is the existing gate; and
 2. the value, after the existing trim, **equals that current effective owner**.
 
 Every other `$owner` member is refused `403` `forbidden` and the write changes nothing. The checks
-run in that order, so a non-owner gets the same refusal as on `main` whatever value it sends, and
+run in that order, so a non-owner gets the same refusal as before whatever value it sends, and
 learns nothing new about who the owner is. The existing `400` `invalid-input` for an empty or
 non-string `$owner` is unchanged and comes first, as it does today.
 
 Consequences of the rule as stated:
 
-- An authenticated caller's creating write that carries `$owner` stays `403`, as on `main`: the
+- An authenticated caller's creating write that carries `$owner` stays `403`: the
   effective owner of an absent object is `anonymous`.
 - On a host that admits anonymous writes, an anonymous creating write may still carry
   `"$owner":"anonymous"` (a no-op), but **no longer** `"$owner":"alice"`. That closes the one place
@@ -141,7 +129,7 @@ Consequences of the rule as stated:
 | a string that differs | `403` `forbidden`, and nothing in the body is applied |
 | present but not a string (`null`, a number, an array, an object) | `400` `invalid-input` |
 
-The last row is a **new tightening**. Today a non-string `owner` is silently ignored. A sender that
+The last row is a **new tightening**. Before this ADR a non-string `owner` was silently ignored. A sender that
 puts something unexpected in that member is told so, rather than having it dropped. Comparison is
 exact: no trimming and no case folding, because `GET …/policy` returns the stored string.
 
@@ -154,7 +142,7 @@ action".
 
 ### D2 — Every owner-only path, and how each is recovered
 
-The brief's requirement is that no owner-only path stays frozen or open. Each row is recovered by
+No owner-only path may stay frozen or open. Each row is recovered by
 `admin-reown` (D3) unless it says otherwise.
 
 | Owner-only path | Who holds it after this change | Recovered by `admin-reown`? |
@@ -201,6 +189,8 @@ the reset and checkpoint lines: `admin reown: on for [sub:…] (POST /admin/reow
    route is on);
 3. authenticate (`authenticate_in_span`; an invalid credential is `401`);
 4. a path-scoped sub-token → `403` (`sub_tokens::deny_unscoped`);
+4b. a delegated token → `403` `delegation-bound` (`deny_surface`; ADR-0109 refuses administrative routes to
+   delegated tokens);
 5. an anonymous `POST` → `401` (`deny_anonymous_mutation`);
 6. a caller matching no configured `sub:` → `403` `forbidden`;
 7. the body (below) → `400` `invalid-input` when invalid.
@@ -208,10 +198,6 @@ the reset and checkpoint lines: `admin reown: on for [sub:…] (POST /admin/reow
 The route has its own body cap of 64 KiB, applied only when the route is on: off is `404` whatever
 the body size, and on with a larger body is `413` (step 2). A `set_policy` that loses a race with a reown
 answers `409` `conflict`, never `500`.
-
-A delegated token cannot reach the handler on `main`, because the host does not authenticate
-delegated tokens yet. When ADR-0109 U2 lands, the route joins that ADR's refused administrative
-routes (`403` `delegation-bound` through its `deny_surface` check, between steps 4 and 5; see D8).
 
 **Body.** It must be `Content-Type: application/json`; any other body is `400` `invalid-input`. The
 reference host authenticates by bearer or trusted header, never by cookie, so this is not a CSRF
@@ -260,6 +246,7 @@ open to a real owner.
 - `owner := to`;
 - `runs_as_owner := false`;
 - `invoker_grant := false`;
+- the delegation stamp (`elevatedUnderGrant`) is cleared: it binds authority the verb no longer lends, and keeping it would leave a `boundVia` naming `from`'s actor on `to`'s verb;
 - `paused := true` when the verb's name is one the server fires as a lifecycle hook
   (`is_lifecycle_hook`: `onCreate`, `onChange`, `onDelete`).
 
@@ -303,8 +290,8 @@ part-way or the blocking work panicked (the panic is caught, audited, then resum
 completed call. The line is written from the blocking work itself, inside the request span, so it
 is recorded (with its `http.server` ancestry, route `/admin/reown`) even if the client drops the
 connection mid-call. Every caller-supplied field goes through
-`egress::escape_field`. When ADR-0109 U3 lands, an object reown is a committed `$owner` mutation, so
-its provenance `updated.subject` is the operator and it carries no `actor` (D8).
+`egress::escape_field`. An object reown is a committed `$owner` mutation, so its provenance `updated.subject` is the operator and
+it carries no `actor`.
 
 ### D4 — `paused`: a hook that does not fire until its owner resumes it
 
@@ -322,7 +309,7 @@ its provenance `updated.subject` is the operator and it carries no `actor` (D8).
   ADR-0109's `boundVia`. It is a meta-only member, absent when false and not in discovery.
 - **Resuming.** `paused` is cleared, in the same record write, by an **owner code act**:
   `PUT …:verb/code`, `POST …:verb/rollback`, or a re-registration through `POST /v1/modules`. For a
-  hook, all three are already owner-only for every caller (ADR-0109 D6 c, on `main`). Redeploying
+  hook, all three are already owner-only for every caller (ADR-0109 D6 c). Redeploying
   the unchanged source is enough.
 - **What does not resume it.** A `policy` write (even an unchanged re-save), a `props` write, and
   every other record rewrite carry `paused` forward unchanged. A GET-then-PUT of a policy, which a
@@ -338,7 +325,7 @@ its provenance `updated.subject` is the operator and it carries no `actor` (D8).
 
 - **Schedules and subscriptions** stay with their registrant and keep firing as the registrant
   (ADR-0045). Moving them would make `to`'s authority back standing work that `from` set up, which
-  is the #254 hazard again. A departed registrant's firings can be stopped by reowning the *target*
+  is that hazard again. A departed registrant's firings can be stopped by reowning the *target*
   verb and narrowing its `execute` policy, or deleting it. Removing the registration itself has no
   operator path short of `/admin/reset` (residual risk 2; restact#271).
 - **Grants and sub-tokens** (ADR-0109, ADR-0092) are the subject's own credentials. They are
@@ -356,18 +343,18 @@ its provenance `updated.subject` is the operator and it carries no `actor` (D8).
 ### D6 — Discovery and wire
 
 - `admin-reown` is a new provisional feature token, advertised exactly when the route is on (D3).
-  It goes into the registry and the `featureToken` enum in this change.
+  It is a row in `spec/registries/feature-tokens.md`.
 - The removal takes **no** token. Transfer was a `MAY` on the object plane and a base-profile rule
   on the verb plane. It never had a token whose contract this change could alter. Every conformant
   server must now refuse a reassignment, so a token would announce the absence of a hole that no
   conformant server may have. The registry rule that "a feature whose contract changes incompatibly
   takes a new token" does not apply. The cost: a client cannot learn from a pre-change server that
-  transfer still works there. That is recorded as Alternative 5 and open question 3.
+  transfer still works there. That is Alternative 5.
 - `paused` is meta-only, like `boundVia`, and gets no `$defs.verb` schema entry, because the schema
   describes the discovery descriptor.
 - No new `restact_code`.
 
-### D7 — Normative text (in this change)
+### D7 — Normative text
 
 The draft (`spec/draft-byrd-restact-protocol-00.md`) changes in these sections:
 
@@ -383,106 +370,67 @@ The draft (`spec/draft-byrd-restact-protocol-00.md`) changes in these sections:
 - §IANA needs no edit: it names the registry file rather than listing tokens, and the `admin-reown`
   row is added to `spec/registries/feature-tokens.md`.
 
-### D8 — Composition with the delegation stack (ADR-0109 U2–U4, PRs #260, #265, #267)
+### D8 — Composition with delegated tokens (ADR-0109)
 
-The stack merges after this change and rebases onto it. Nothing here relies on U2's stamp
-machinery. `paused` is its own field and its own check. On the rebase:
+Nothing here relies on the delegation stamp machinery: `paused` is its own field and its own check.
+The item numbers are cited by code and tests; they are stable labels.
 
-1. **The two ignored tests un-ignore as written.**
-   `deleg_an_owner_swap_does_not_launder_the_stamp` and
-   `deleg_an_owner_swap_without_a_resave_does_not_launder_the_stamp` (`delegation_stamp_tests.rs`)
-   treat a `403`/`409` at any transfer step as closed. Step 2, a delegated `PUT …/policy` naming
-   `owner: bob` on Alice's verb, is now `403` `forbidden` (D1), so the end-state assertion holds on
-   every backend.
-2. **M-5 is rewritten.** `deleg_the_owner_clears_even_when_the_write_gives_the_verb_away` sets
-   `pol["owner"] = carol` and expects `204`. That write is now `403`. Rewrite it to assert the
-   give-away is refused with the stamp left in place. If the existing re-save test does not already
-   cover it, keep a separate assertion that Alice's *unchanged* re-save clears the stamp.
-3. **The `fire_hook` checks sit side by side.** The `paused` check comes first, right after
-   `resolve_def`, and is unconditional; U2's stamp check follows it. Each logs its own line.
-4. **Resuming under delegation.** A delegated owner code act on a paused hook clears `paused`, and
-   is itself a D6 c stamping write. The hook therefore resumes bound by the grant that resumed it,
-   and pauses again when that grant ends. This follows ADR-0052's rule that an agent-side limit
-   needs a path back to parity: a user-approved grant is that path. The stricter reading (only a
-   non-delegated credential may resume) is Alternative 10 and open question 2.
-5. **Reown clears `elevatedUnderGrant` on a verb it moves.** A stamp binds authority the verb no
-   longer lends: `runs_as` is off and the hook is paused. Keeping it would leave a `boundVia`
-   naming `from`'s actor on `to`'s verb. U2 adds the field reset to the D3 record write, plus one
-   test. Restoring an old history entry by rollback still re-applies that entry's recorded grant,
-   per D6 c. That only *restricts* the hook (bounds are denials only), and the test plan pins it.
-6. **`/admin/reown` joins U2's refused administrative routes.** `deny_surface` returns `403`
-   `delegation-bound`. U2 adds the call and one test.
-7. **U3 provenance.** An object reown is a committed `$owner` mutation: `updated.subject` is the
-   operator, with no `actor`. U3 adds one test.
-8. **U4 / D8 `client:`.** The reference host already refuses `to: "client:…"` (D3), and D1
-   refuses both `client:` sequences in #254 with no prefix-specific code. U4 drops its "consumers
-   identify a client only by `actor.kind`" honest limit's reliance on transfer, and its
-   "pre-write-owner" limit (the owner at write time is now the owner at any time).
-9. **ADR-0109 text.** These passages are edited in the rebase, not here, to avoid a conflict with
-   U2–U4's own edits to that file:
-   - D7's "shares the user's object to its own principal, or transfers it";
-   - the "apart from an ownership transfer" sentence that closes D7;
-   - Alternatives' "an ownership transfer" bullet and `may_share` bullet;
-   - honest limit 1's "shares and ownership transfers it made" survival item;
-   - honest limit 18 ("give items away");
-   - Questions item 10.
-
-   Each changes to say an agent can share but never give away. The draft's §Security "Delegation"
-   bullet is fixed **here** (D7), since the draft's delegation text is already on `main`.
+1. **Transfer steps count as closed.** A delegation test that treats a `403`/`409` at any transfer step
+   as closed holds as written: a delegated `PUT …/policy` naming a different `owner` on the caller's verb
+   is `403` `forbidden` (D1) on every backend.
+2. **The M-5 test asserts the give-away is refused.** A delegated write that sets the policy `owner` to a
+   third subject is `403`, and the stamp stays in place. A separate assertion keeps that the owner's
+   *unchanged* re-save clears the stamp.
+3. **Check order.** `fire_hook` checks `paused` first, right after `resolve_def`, unconditionally; the
+   stamp check follows. Each logs its own line.
+4. **Resuming under delegation.** A delegated owner code act on a paused hook clears `paused` and is itself
+   a stamping write. The hook therefore resumes bound by the grant that resumed it and pauses again when
+   that grant ends. A user-approved grant is the agent's path back to parity with the user; the stricter
+   reading (only a non-delegated credential may resume) is Alternative 10. Restoring an old history entry by
+   rollback re-applies that entry's recorded grant, which only restricts the hook.
+5. **Reown clears `elevatedUnderGrant` on a verb it moves.** The stamp binds authority the verb no longer
+   lends (`runs_as` is off, the hook is paused); keeping it would leave a `boundVia` naming `from`'s actor
+   on `to`'s verb.
+6. **`/admin/reown` is refused to delegated tokens** (`deny_surface`, `403` `delegation-bound`; gate step 4b).
+7. **Provenance.** An object reown records the operator as `updated.subject`, with no `actor`.
+8. **`client:`.** The host refuses `to: "client:…"` (D3), and D1 refuses assigning a `client:` subject
+   through either plane with no prefix-specific code. Because the owner at write time is the owner at any
+   time, ADR-0109's "pre-write-owner" limit no longer exists.
+9. **ADR-0109 text.** ADR-0109 says an agent can share but never give away: its D7 no longer lets a
+   delegated principal transfer ownership, and its limits and alternatives drop the ownership-transfer
+   items. The draft's §Security "Delegation" bullet says the same (D7).
 
 ### D9 — Conformance
 
-New checks in `conformance/src/main.rs`, run by `scripts/conformance-test.sh` against both executor
-backends (in-process and `RESTACT_ISOLATION=process`):
-
-- `AUTHZ/OWNER-FIXED-OBJ`: Bob's write naming `$owner: alice` on his own object is `403`; the owner
-  is still Bob (`?meta=policy`).
-- `AUTHZ/OWNER-FIXED-VERB`: Bob's policy write naming `owner: alice` is `403`; his own unchanged
-  re-save is `204`; a non-string `owner` is `400`.
-- `AUTHZ/OWNER-GIVER-CODE`: the #254 variant A end to end. The give-away is `403`, and Bob's invoke
-  still reports `bob` (the `RUNS-AS-OWNER` probe).
-- `AUTHZ/OWNER-CLIENT-SUBJECT`: `owner: "client:abc123"` and `$owner: "client:abc123"` are both
-  `403`.
-- `OPT/ADMIN-REOWN-01` (Level `Optional("admin-reown")`): advertised implies the route exists; an
-  ordinary bearer (Alice) is `403`; the configured operator's `dryRun` is `200` and changes nothing.
-- `OPT/ADMIN-REOWN-02` (Optional): the operator moves Bob's `runs_as=owner` verb and his hook to
-  Alice. `meta` shows no `runsAs` and `paused: true`. A write under the hook's pattern does not run
-  it. Alice redeploying the hook's code clears `paused`.
-
-The runner gains `RESTACT_TOKEN_OPERATOR`. The script mints it and starts both backends with
-`RESTACT_ADMIN_REOWN=sub:<operator>`.
+`AUTHZ/OWNER-FIXED-OBJ`, `-FIXED-VERB`, `-GIVER-CODE` and `-CLIENT-SUBJECT` pin the removal on both planes (including the `client:` subject); `OPT/ADMIN-REOWN-01/02` (gated on `admin-reown`) pin the gate and the per-verb effects. All run on both executor backends.
 
 ## Alternatives considered
 
 1. **Consent-gated transfer (offer, then accept).** It still moves ownership, and the accept step is
-   another owner-authority surface to secure. Nathan's point stands: arbitrary assignment is the
-   hazard. Rejected.
-2. **Keep transfer, but clear `runs_as` and pause hooks on every transfer** (#254's option 2). This
+   another owner-authority surface to secure. Arbitrary assignment is itself the hazard. Rejected.
+2. **Keep transfer, but clear `runs_as` and pause hooks on every transfer** (the minimal-mitigation option). This
    neutralizes the code, but still lets anyone push objects and verbs onto anyone. That includes a
    subject that never authenticates (a denial of control, ADR-0034's own limit) and a reserved
-   `client:` subject (provenance pollution). Rejected per the decision.
-3. **Remove transfer and accept orphaning** (the 2026-10-07 thread's option 2). Recovery would be
-   `/admin/reset` or store surgery only. Rejected per the decision.
+   `client:` subject (provenance pollution). Rejected.
+3. **Remove transfer and accept orphaning.** Recovery would be `/admin/reset` or store surgery only. Rejected.
 4. **Refuse only reserved prefixes (`client:`).** The broader case, assigning a real user, is the
-   one #254 reports. Rejected.
+   one that matters. Rejected.
 5. **A token for the removal** (`owner-fixed`), required alongside the base like ADR-0110's
    `verb-subscriptions-read-gate`. ADR-0110 needed one because it changed the contract of an
    existing optional token. Here, the base protocol changes in a `-00` draft and no token's
-   contract moves (D6). Not adopted; open question 3.
+   contract moves (D6). Not adopted.
 6. **Reown accepting the full admin matcher vocabulary**, like `/admin/reset`. `role:`/`group:`
    would admit anyone an IdP puts in a group, and `public` would reopen transfer to every caller.
-   `sub:` names exactly the operator, which matches the decision's "an operator subject listed in
-   config". Rejected.
+   `sub:` names exactly the operator listed in config. Rejected.
 7. **Reown also moves registrations.** That would make `to`'s authority back `from`'s standing work
-   (the #254 hazard, done by an operator). Rejected (D5).
-8. **Reown as a pure owner swap** (keep `runs_as`, leave hooks firing). That is #254 performed by
+   (that hazard, done by an operator). Rejected (D5).
+8. **Reown as a pure owner swap** (keep `runs_as`, leave hooks firing). That is the hazard performed by
    an operator. Rejected.
-9. **Refuse invocation of a reowned `runs_as=owner` verb instead of downgrading it.** The decision
-   says to turn the flag off. Runs-as-caller is the standard's default and grants the code nothing
+9. **Refuse invocation of a reowned `runs_as=owner` verb instead of downgrading it.** Runs-as-caller is the standard's default and grants the code nothing
    the caller lacks. Rejected.
 10. **Let any owner management write resume a paused hook**, or require a non-delegated credential
     to resume it. The first lets an unrelated GET-then-PUT of a policy resume `from`'s code
-    silently. The second leaves the agents no way back to parity (ADR-0052 decision 5), when a
+    silently. The second leaves the agents no way back to parity when a
     stamped resume is already bounded by the user's grant. Both rejected (D4, D8 item 4).
 11. **A host-wide sweep** (`path` optional). A typo in `from` could move a whole host. Naming a
     root, plus `dryRun`, keeps the blast radius visible. Rejected.
@@ -495,8 +443,7 @@ The runner gains `RESTACT_TOKEN_OPERATOR`. The script mints it and starts both b
 15. **Keep the invoker grant on reown.** The grant is descriptor-visible "precisely so a caller can
     trust who chose it" (`management.rs`'s ADR-0084 note). After a reown the current owner chose
     nothing. Clearing it costs nothing, because it matters only under `runs_as=owner`, which reown
-    also clears. Rejected. This applies the decision's "opt back in" principle to the third owner
-    opt-in; open question 1.
+    also clears. Rejected. This applies the "opt back in" principle to the third owner opt-in.
 
 ## Consequences
 
@@ -504,57 +451,14 @@ The runner gains `RESTACT_TOKEN_OPERATOR`. The script mints it and starts both b
   path with no `$policy`, now admits only the first creator's later writes: the first invoker's
   bound `set` creates the object and owns it, and a second invoker is refused `403`. Before, the
   object stayed ownerless and every caller could write it.
-- **Host.**
-  - `wasm_exec/data.rs` `check_object_write`'s `$owner` block gains the value-equality condition.
-  - `management.rs`'s policy `PUT` gains the `owner` table in D1.
-  - New `admin_reown.rs` (handler), `AppState.reown_policy`, the env parse and boot lines in
-    `lib.rs`, the route, and the discovery token.
-  - A `reown` method on the `Executor` trait, implemented by `WasmtimeExecutor` and delegated by
-    `ProcessExecutor`, as `set_properties` is. It rewrites the stored record in place and re-indexes
-    it, the way `set_properties` does, so nothing is recompiled and no history entry is pushed.
-  - `DeploymentRecord.paused`, carried into `DeployedVerb` (never into `VerbInfo`, so it cannot
-    reach discovery); the `meta` handler inserts it, as ADR-0109 U4 inserts `boundVia`.
-  - The `fire_hook` skip, the `meta` member, and the clearing and carry-forward rules on every
-    record-writing path (`deploy.rs`, `manage.rs`).
-- **Existing tests and scripts that assert transfer change:**
-  - `http_tests.rs`'s `object_ownership_transfer_owner_only`;
-  - the policy-`PUT` setup near `http_tests.rs:11517` that hands a verb to Bob;
-  - `scripts/accessor-test.sh`'s ADR-0034 block;
-  - `scripts/spike-smoke.sh`'s transfer lines.
-- **verbsmith (`mcp/`)** never sent `owner`. Its `set_verb_policy` hint text changes wording only.
-  `put_object` passes a body through, so the host's refusal reaches the model unchanged.
-- **Docs and plugins:**
-  - `docs/http-api.md` (`$owner`, the policy `owner` member, the new admin route);
-  - `docs/configuration.md` (`RESTACT_ADMIN_REOWN`);
-  - the `restact-data-plane` skill and its `objects.md`;
-  - `http-cheatsheet.md`;
-  - re-blessed with `sync-vendored.sh --update-lock`.
-- **Downstream (stackumi).** It never sends a differing owner on purpose:
-  - `client/src/verbFacets.ts` omits `owner`;
-  - `client/src/objectIO.ts` strips `owner` before a policy `PUT`;
-  - its seeds send a plain `owner` *member*, not `$owner`.
+- **verbsmith (`mcp/`)** never sent `owner`; `put_object` passes a body through, so the host's refusal reaches the model unchanged.
+- `RESTACT_ADMIN_REOWN` is documented in `docs/configuration.md` and the route in `docs/http-api.md`.
 
-  Its channel-parity known-gap row for object ownership transfer closes by removal. The stackumi
-  pin bump that carries this change records it in that repo's `docs/spec-changes.md` and
-  `docs/host-changes.md`.
+## Channel reach
 
-## Channel reach (ADR-0052, stackumi)
-
-- **The removal** is enforced by the server, so it is identical in the web UI, the sidecar agent
-  and the plugin agent: no channel can give anything away. Stackumi's parity register row for
-  "transfer an object's ownership" (web UI gap, issue stackumi/stackumi#566) closes as superseded:
-  the outcome no longer exists in any channel.
-- **`admin-reown`** is an operator surface configured outside the product, like `/admin/reset`. No
-  product channel reaches it. Stackumi's deployment guide leaves the admin variables unset, and its
-  reference proxy configurations answer `/admin/*` with `404` (stackumi `docs/deploy.md`). The gap
-  is symmetric across all three channels, so parity holds without an exception row.
-- **Resuming a paused hook** is redeploying its code, which all three channels can do:
-  - the web UI's verb editor;
-  - the sidecar and plugin agents through verbsmith's deploy tools;
-  - under delegation, a stamped resume (D8 item 4).
-
-  **Seeing** `paused` needs a reader of `meta`. Stackumi's Verbs panel does not show it today, a
-  stackumi-side follow-up for the orchestrator to file if stackumi enables reown.
+- **The removal** is enforced by the server, so it is identical in every channel, human or agent: no channel can give anything away.
+- **`admin-reown`** is an operator surface configured outside the product, like `/admin/reset`; no product channel reaches it, so parity holds without an exception.
+- **Resuming a paused hook** is redeploying its code, which every channel can do (a stamped resume under delegation, D8 item 4). Seeing `paused` needs a reader of `meta`.
 
 ## Residual risk, stated
 
@@ -564,9 +468,9 @@ The runner gains `RESTACT_TOKEN_OPERATOR`. The script mints it and starts both b
    lends access, never the owner identity.
 2. **A departed registrant's schedules and subscriptions keep firing as it.** Reown does not stop
    them. The partial recovery is reowning the target and narrowing its `execute` policy, or deleting
-   it. Removing the registration itself needs `/admin/reset`. Follow-up: restact#271.
+   it. Removing the registration itself needs `/admin/reset`. Tracked in restact#271.
 3. **A departed owner's secret slots stay frozen**, except through `/admin/reset`. A moved connector
-   cannot splice them until rewired. Same follow-up, restact#271.
+   cannot splice them until rewired. Also restact#271.
 4. **Reown is not atomic across items.** A failure part-way leaves a partial move; the response's
    counts say how far it got, and a retry completes it. No item is ever half-moved.
 5. **No size bound.** A large subtree is one long request. `dryRun` first is the guidance.
@@ -591,67 +495,13 @@ The runner gains `RESTACT_TOKEN_OPERATOR`. The script mints it and starts both b
    On PostgreSQL a `set_policy` on a peer whose registry is stale re-persists the pre-reown
    `runs_as`/`paused` AND the pre-reown owner, which undoes the move for that verb. A retry of the
    reown or the new owner's re-registration closes these windows.
-
-## Testing (acceptance criteria for the implementing change)
-
-The task plan is
-[`docs/notes/2026-10-08-ownership-is-fixed-plan.md`](../../docs/notes/2026-10-08-ownership-is-fixed-plan.md).
-It names every test. In summary:
-
-- **Removal and the three #254 sequences** run as host tests on every store backend that
-  `grants_tests::backends()` yields (in-memory, filesystem, and PostgreSQL when
-  `RESTACT_DATABASE_URL` is set), and as conformance checks on both executor backends:
-  - variant A and variant B end to end, refused at the give-away;
-  - P2 is pinned on `main` by its stamp-free core (a non-owner-originated give-away refused). The
-    full sequence is pinned by the stack's two un-ignored tests (D8);
-  - `client:abc123` on both planes.
-- **Reown:**
-  - the gate (`404` off, `401`, sub-token `403`, non-operator `403`, and the boot parse refusing
-    every non-`sub:` token, `sub:anonymous`, and an auth-less host);
-  - every body refusal;
-  - selection: the literal prefix, `subtree`, the owner filter, native verbs and secret slots;
-  - each per-verb effect, and the per-object re-check;
-  - `dryRun`, idempotent retry, and the audit line;
-  - the PostgreSQL peer notification (one `notify_registry_change` per moved route).
-- **`paused`:**
-  - not fired, and resolution not continued past it;
-  - direct, scheduled and composed invocation unaffected;
-  - meta;
-  - cleared by each of the three code acts, and carried forward by policy and props writes;
-  - read back after a store reload (the fs/PostgreSQL round trip and the process-isolation worker).
-
-## Follow-up
-
-- An operator path to remove a departed principal's registrations and secret slots:
-  [restact#271](https://github.com/stackumi/restact/issues/271), a sub-issue of #254. It is not
-  designed here.
-
-## Open questions (for Chris; each has a stated default that this ADR implements)
-
-1. **Clearing the invoker grant on reown** (Alternative 15) extends the decision's "turns off
-   `runs_as=owner`" to the third owner opt-in. Default: clear it. Dropping this is a one-line
-   change.
-2. **A delegated owner code act may resume a paused hook**, stamped (D8 item 4). Default: yes. The
-   stricter reading of "with their own credential" is Alternative 10.
-3. **No token for the removal** (D6, Alternative 5). Default: none. The alternative is an
-   `ownership-fixed` token required beside the base.
-4. **Secret slots are skipped** rather than moved (D5). Default: skip.
-
-## Amendments this ADR proposes to earlier records
-
-- **ADR-0034:** a header line saying decision 1 is withdrawn by this ADR; decision 2 stands.
-- **ADR-0044:** a header line; the "Verb-ownership transfer transfers the authority" consequence is
-  withdrawn.
-- **ADR-0060:** a header line; D1's context sentence about the body reassigning `owner` describes
-  the pre-0111 host.
-- **ADR-0109:** the passages in D8 item 9, edited in the delegation stack's rebase.
+10. **Ownerless objects.** A bearer with `sub=anonymous` acts as the owner of every ownerless object, because D1 gates ownerless objects as if `anonymous` owned them (restact#276). `secret_mount_put` still claims a legacy ownerless slot, contrary to D1's rule that no write records an owner on an existing ownerless object (restact#275). Bootstrap re-deploys demo routes as anonymous-owned, so a reown of one reverts on restart (restact#286).
 
 ## References
 
-- [restact#254](https://github.com/stackumi/restact/issues/254): the report, the 2026-10-07
-  analysis, the P2 and `client:` comments, and the 2026-10-08 decision.
+- [restact#254](https://github.com/stackumi/restact/issues/254).
 - ADR-0030 (object binding), ADR-0031/0062 (object policy and inheritance), ADR-0033 (`set-at`),
   ADR-0034, ADR-0044, ADR-0045, ADR-0047 (`/admin/reset`, the gate template), ADR-0050 (PostgreSQL
-  peers), ADR-0052 (stackumi channel parity), ADR-0060, ADR-0084, ADR-0087 (secrets mount),
+  peers), ADR-0060, ADR-0084, ADR-0087 (secrets mount),
   ADR-0089 (history), ADR-0092 (sub-tokens), ADR-0109, ADR-0110 (the required-companion token
   precedent).

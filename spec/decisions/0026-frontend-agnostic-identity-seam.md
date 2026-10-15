@@ -1,7 +1,12 @@
+---
+status: accepted
+summary: >-
+  Identity is an ordered chain tried in `authenticate_request`: trusted forwarded-identity header (no
+  signature, only behind a proxy), then OIDC/JWKS-verified RS256/ES256 bearer, then HS256 bearer, then
+  anonymous. All are deployment config, vendor-neutral, and not advertised in discovery.
+---
 # ADR-0026 — Frontend-agnostic identity seam (trusted forwarded identity)
 
-- Status: accepted
-- Date: 2026-06-02
 
 ## Context
 
@@ -9,14 +14,13 @@ The reference host authenticates with a single source: an `Authorization: Bearer
 against `RESTACT_JWT_SECRET`, falling back to the `anonymous` principal ([ADR-0017]). Many real
 deployments instead place restact behind an authenticating reverse proxy — Cloudflare Access,
 oauth2-proxy, Authelia, Keycloak, Tailscale Serve, Traefik forward-auth — that has *already*
-authenticated the user and forwards the identity in a request header. restact had no way to consume
-that identity, so it stayed `anonymous` even behind a perimeter that knew exactly who the caller was.
+authenticated the user and forwards the identity in a request header. Without a way to consume that
+identity the caller would stay `anonymous` behind a perimeter that knows exactly who it is.
 
-We want restact to accept that forwarded identity **without baking in any vendor**: it must stay
-open-source and integrable with multiple frontends. The reference deployment happens to use
-Cloudflare Access, but no Cloudflare-specific header name or branding belongs in restact — Cloudflare
-is one example among many. We also want to avoid pulling in JWKS/OIDC infrastructure for the first
-step, while leaving a clean path to add cryptographic verification later.
+restact accepts that forwarded identity **without baking in any vendor**: it stays open-source and
+integrable with multiple frontends, and no vendor-specific header name or branding belongs in it.
+Header trust needs no JWKS/OIDC infrastructure, and cryptographic verification is a config-only
+upgrade on the same chain.
 
 ## Decision
 
@@ -24,23 +28,27 @@ step, while leaving a clean path to add cryptographic verification later.
 ([ADR-0017]) shape (`subject`/`scopes`/`roles`/`claims`). The first source that yields a non-anonymous
 principal wins:
 
-1. **Trusted forwarded identity** (this ADR, Phase 1 — no crypto).
-2. **OIDC/JWKS-verified bearer JWT** (this ADR, Phase 2 — RS256/ES256; see Consequences).
-3. **HS256 bearer** ([ADR-0017], unchanged).
-4. **Anonymous** (existing fallback).
+1. **Trusted forwarded identity** (Phase 1 — no crypto).
+2. **OIDC/JWKS-verified bearer JWT** (Phase 2 — RS256/ES256; see Consequences).
+3. **HS256 bearer** ([ADR-0017]).
+4. **Anonymous** (fallback).
+
+Extended later by path-scoped sub-tokens (ADR-0092) and delegated tokens (ADR-0109); a trusted header
+presented together with a delegated-audience bearer is refused.
 
 **Precedence is deliberate: trusted header first.** A configured trusted header represents an
 already-authenticated user from the perimeter, so it is consulted before the bearer path and wins even
 when a (different-subject) bearer token is also presented. An absent or empty trusted header falls
 through to the bearer path — so service tokens still authenticate there — and never errors.
 
-**Phase 1 — trusted forwarded-identity header (no signature).** Three env vars, vendor-neutral, all
+**Phase 1 — trusted forwarded-identity header (no signature).** Four env vars, vendor-neutral, all
 naming *headers* (not values):
 
 - `RESTACT_TRUSTED_IDENTITY_HEADER` — header carrying the subject → `Principal.subject`. **Presence of
   this var is the enable switch**; default unset → feature off.
 - `RESTACT_TRUSTED_ROLES_HEADER` *(optional)* — comma/whitespace-separated → `Principal.roles`.
 - `RESTACT_TRUSTED_SCOPES_HEADER` *(optional)* — whitespace-separated → `Principal.scopes`.
+- `RESTACT_TRUSTED_GROUPS_HEADER` *(optional)* — → `Principal.groups` (ADR-0032).
 
 The header value is taken **at face value** — no signature, no JWT decode. restact trusts it *because
 the deployment guarantees restact is only reachable through the proxy.* The host emits a startup log
@@ -66,7 +74,7 @@ advertised in the discovery document / `service.features`, and there is no confo
 ## Consequences
 
 - `host/src/auth.rs` gains `TrustedHeaders` + `principal_from_trusted_headers`; `AppState` carries the
-  config; `authenticate_request` (`host/src/main.rs`) tries the trusted source first. Auth runs
+  config; `authenticate_request` (`host/src/lib.rs`) tries the trusted source first. Auth runs
   host-side before process-isolation dispatch, so the worker — which reconstructs the principal from
   the wire request and never authenticates — is unaffected, and the header *names* (not secrets) need
   no propagation or stripping.
@@ -77,10 +85,10 @@ advertised in the discovery document / `service.features`, and there is no confo
   (`HeaderMap::get`); restact does not concatenate or prefer the last. A correctly-configured proxy must
   therefore strip any client-supplied copy and set its own — duplication is out-of-contract and only
   arises when the strip half of the trust assumption is misconfigured.
-- **Phase 2: generic cryptographic JWT verification — shipped.** Verify a forwarded JWT, still
+- **Phase 2: generic cryptographic JWT verification.** Verify a forwarded JWT, still
   vendor-neutral: config `RESTACT_OIDC_ISSUER` / `RESTACT_OIDC_JWKS_URL` / `RESTACT_OIDC_AUDIENCE`
   (audience **must** be validated) / `RESTACT_OIDC_JWT_HEADER` / `RESTACT_OIDC_SUBJECT_CLAIM`
-  (+ `RESTACT_OIDC_JWKS_TTL_SECS`). Phase 2 **supersedes** Phase 1's trust assumption: a deployment
+  (+ `RESTACT_OIDC_JWKS_TTL_SECS`). Phase 2 is the verified alternative to Phase 1's trust assumption: a deployment
   runs header-trust for a demo and switches to verification for production by changing config only.
 
   Implemented in `host/src/oidc.rs` (`jsonwebtoken` for signature + JWK decode, `ureq`/rustls for the
@@ -100,16 +108,15 @@ advertised in the discovery document / `service.features`, and there is no confo
     tokens can't amplify into a JWKS-fetch DoS (a minimum interval bounds refetches). The blocking
     fetch sits behind a `JwksProvider` seam (so the crypto + claim logic is unit-tested offline) and
     runs via `spawn_blocking`, so it never stalls the async reactor.
-  - **Precedence + fall-through.** OIDC, when configured, owns its header on *success*; on failure it
-    falls through to the HS256 path (so HS256 service tokens on the same header still authenticate),
-    and a present-but-invalid token never silently becomes anonymous (it yields a 401).
+  - **Precedence + fail-closed.** OIDC, when configured, owns its header on *success*. Only the benign
+    "not an OIDC token" case (e.g. an HS256 service token on the same header) falls through to HS256;
+    a token that IS an OIDC token and fails verification gets an immediate `401` and never silently
+    becomes anonymous.
 
   Like the other auth modes it is **deployment config, not a protocol capability**: not advertised in
-  discovery, no conformance change. Covered by `host/src/oidc.rs` unit tests + `http_tests.rs`
-  integration tests (real RS256/ES256 vectors) and the black-box `scripts/oidc-test.sh` (live JWKS
-  server).
+  discovery, no conformance change.
 
-  Known tradeoffs + follow-ups (from the Phase 2 multi-agent review):
+  Known trade-offs:
   - **JWKS URL must be HTTPS.** A remote plaintext `RESTACT_OIDC_JWKS_URL` is refused at startup
     (`jwks_url_is_secure` in `lib.rs`); only loopback `http://` is allowed (the test harness). The
     JWKS is the trust root — a plaintext fetch is MITM-able into a full auth bypass. Likewise an
@@ -120,10 +127,7 @@ advertised in the discovery document / `service.features`, and there is no confo
   - **Flat subject namespace.** OIDC and HS256 subjects are not issuer-namespaced, so running both on
     overlapping subject spaces lets a (leaked) HS256 token impersonate an OIDC subject. Documented as
     a one-source-per-namespace deployment rule rather than enforced in code.
-  - **Deferred (perf):** the parsed `DecodingKey` is re-derived from the JWK on every verify; caching
-    a parsed `Arc<DecodingKey>` + pinned alg in the JWKS cache would remove that redundant key parse
-    on the hot path. Not done now (changes the `JwksProvider` seam; the path is not perf-critical at
-    this scale). Tracked in `DEFERRED.md`.
+  - **Perf:** the parsed `DecodingKey` is re-derived from the JWK on every verify (restact#202).
 
 [ADR-0008]: 0008-execution-identity-runs-as-caller.md
 [ADR-0017]: 0017-auth-depth-reference-host.md

@@ -380,7 +380,8 @@ pub fn is_valid_call_pattern(token: &str) -> bool {
 }
 
 /// Interface-id prefixes a verb may import: our own interfaces, plus the WASI
-/// interfaces Rust std pulls in (linked but populated empty -> no authority).
+/// interfaces Rust std pulls in (linked; filesystem populated empty -> no
+/// authority, but clocks and random are the host's real ones, see restact#306).
 /// Authority-granting interfaces (`wasi:sockets`, `wasi:http`, ...) are absent,
 /// so a module importing them is rejected at upload.
 pub const ALLOWED_IMPORT_PREFIXES: &[&str] = &[

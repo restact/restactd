@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Binary / blob object values (ADR-0052 Phase 5) end-to-end, on BOTH executor backends.
+# Binary / blob object values (ADR-0053) end-to-end, on BOTH executor backends.
 #
 # A non-JSON Content-Type on a bare-object PUT stores the body as the object's binary
 # representation (content-addressed blob + a `$blob` reference); a GET serves the bytes

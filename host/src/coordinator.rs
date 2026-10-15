@@ -202,8 +202,8 @@ const LOCK_SUBDIR: &str = "locks";
 /// Acquire an exclusive advisory lock on `f`, blocking until it is available.
 ///
 /// `flock(2)` via `rustix` — a SAFE wrapper, because `unsafe_code = "forbid"` is a
-/// workspace lint (and `std::fs::File::lock()` would need Rust 1.89 against a 1.85
-/// floor). Retries `EINTR`: a signal must not be mistaken for "lock unavailable".
+/// workspace lint (chosen before std `File::lock()` was available at the
+/// toolchain floor; it would now also work). Retries `EINTR`: a signal must not be mistaken for "lock unavailable".
 #[cfg(unix)]
 fn lock_file_exclusive(f: &fs::File) -> io::Result<()> {
     use rustix::fs::{flock, FlockOperation};

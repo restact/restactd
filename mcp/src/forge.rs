@@ -599,7 +599,7 @@ async fn read_descriptor(host: &HostCall<'_>, route: &str) -> Result<Value, Call
     )))
 }
 
-/// The plain statement for a 404/405/501 on `POST /v1/modules` (ADR-0108 D13, ruling 14): the
+/// The plain statement for a 404/405/501 on `POST /v1/modules` (ADR-0108 D13): the
 /// host does not offer the reference deployment profile. Said as a refusal, never as a
 /// transient failure, because retrying cannot help.
 fn unsupported_create_note(status: Option<u16>, advertised: bool) -> String {
@@ -2442,7 +2442,7 @@ mod m9_deploy_tests {
         );
     }
 
-    // --- an unsupported create is said plainly (ruling 14, ADR-0108 D13) -------------------
+    // --- an unsupported create is said plainly (ADR-0108 D13) -------------------
 
     #[tokio::test]
     async fn an_unsupported_create_is_a_plain_refusal_naming_the_token_not_a_transient_failure() {

@@ -1,26 +1,27 @@
+---
+status: accepted
+summary: >-
+  UI catalog v0.9 mints two node types: toolbar (a compact horizontal group of controls, with
+  overflow disclosure that preserves order and reachability) and menu (a labeled, closed-by-default
+  disclosure of action/link entries). Submenus are deliberately inexpressible.
+---
 # ADR-0075 — UI catalog v0.9: control grouping — the `toolbar` and `menu` nodes
-
-- Status: accepted
-- Date: 2026-07-31
 
 ## Context
 
 Through v0.8 the catalog can emit every control a view needs — `action` buttons, `form`s,
 `link`s — but has no way to say **"these controls form one compact group"** or **"these commands
-hide behind a trigger."** The driving consumer (`cognitivegears/tabularasa`, its M13 Phase 3
-design-system work, finding P1-12/R18) measured the consequence: a database view's configuration
+hide behind a trigger.**" The consequence: a database view's configuration
 controls (sort, filter, grouping, view switching) render as N identical full-width stacked bars,
 because each `action`/`form` is an independent block-level node and the catalog carries no
-grouping or disclosure semantics. Consumer-side layout mitigation reduces N but cannot state the
+grouping or disclosure semantics. Client-side layout mitigation reduces N but cannot state the
 semantics — a client styling adjacent controls into a row is guessing at an intent the document
 never expressed.
 
-The conformant alternatives were evaluated and rejected in the consumer's ADR-0019 decision 7
-(recorded there with costs): composing `grid`/`columns` around controls (a layout container, not
-a semantic group — no accessible name, no overflow contract, no disclosure), and re-using
-`tabs`/`accordion` as disclosure (content containers with always-rendered panels — a command
-menu's entries must not exist in the document flow while closed). The exact registry text below
-was approved **as written** by the consumer's owner (Chris) on 2026-07-31.
+The conformant alternatives fail: composing `grid`/`columns` around controls (a layout
+container, not a semantic group — no accessible name, no overflow contract, no disclosure), and
+re-using `tabs`/`accordion` as disclosure (content containers with always-rendered panels — a
+command menu's entries must not exist in the document flow while closed).
 
 ## Decision
 
@@ -75,17 +76,12 @@ validation machinery enters the client.
 ## Consequences
 
 - **Docs-only.** No WIT, no OpenAPI, no host code, no js-runner change — nothing to rebuild or
-  resync. Registry node count 34 → 36 (no count is stated in registry or spec prose, so no prose
-  count needed updating).
+  resync. Registry node count 34 → 36.
 - Old-client degradation is the standing valve: a pre-v0.9 client renders either node as an
   inert placeholder naming the unknown type (unknown-type rule) — additive growth by
-  construction. The registering consumer ships client and server in lockstep, where the
-  degradation carries no weight.
-- The conformance reference (tabularasa) transcribes the two entries into its `nodes.json`,
-  skill table, and renderer per its spec-change process (its T3.12–T3.14).
+  construction.
 - Registry permanence applies as always: a registered node type is never removed or redefined —
-  the reason the wording was approved verbatim before being carried upstream, and the reason
-  submenus were left inexpressible rather than half-specified.
+  the reason submenus were left inexpressible rather than half-specified.
 
 [ADR-0070]: 0070-ui-catalog-v08-pager.md
 [ADR-0073]: 0073-component-facet-carriers.md

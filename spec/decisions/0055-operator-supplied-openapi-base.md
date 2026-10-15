@@ -1,7 +1,9 @@
+---
+status: accepted
+summary: >-
+  RESTACT_OPENAPI_SPEC points at an operator-authored OpenAPI 3.1 base document; GET /openapi.json merges the generated live parts into it. x-restact and each deployed verb's descriptor always stay live, a documented-and-deployed verb keeps the operator's operation object, and the base is the only source of data-plane documentation (no inference).
+---
 # ADR-0055 — Operator-supplied OpenAPI base document
-
-- Status: accepted
-- Date: 2026-07-06
 
 ## Context
 
@@ -11,10 +13,7 @@ discovery uses. The bare-object **data plane** (`GET`/`PUT`/`DELETE /v1/<obj>`, 
 per-object schema anywhere: it is real REST, but the host has no registered notion of what properties
 an object "should" have, so there is nothing for a generator to iterate.
 
-This showed up concretely in the book-API demo (root `DEMO.md`, `scripts/seed-demo.sh`): the seeded
-`library/book/{id}` etc. objects are the whole point of the forge-loop exercise, but an agent pointed at
-`/openapi.json` saw no trace of them and fell back to blind curl probing to learn the shape of `title`/
-`pages`/`author`/`series`.
+Concretely, an agent pointed at `/openapi.json` saw no trace of a seeded `library/book/{id}` object and fell back to blind curl probing to learn the shape of its properties.
 
 Two ways to close that gap were considered:
 
@@ -22,7 +21,7 @@ Two ways to close that gap were considered:
    property types). Rejected: guessing from live data is unsound (an absent property isn't
    distinguishable from a null-valued one, types are all strings on the wire, and a sparse/evolving
    object shape would make the inferred schema flicker between requests) and it silently manufactures
-   documentation the operator never reviewed or approved — aliability once an agent starts trusting it.
+   documentation the operator never reviewed or approved — a liability once an agent starts trusting it.
 2. **Let the operator supply a base document** that already describes the data plane by hand (exactly
    the tool a human technical writer would reach for), and have the host merge the ADR-0054 generated
    parts into it. Accepted: the operator is the only party who actually knows the intended shape of
@@ -67,13 +66,9 @@ The merge is pure `serde_json::Value` transformation (`merge_openapi_base` in `o
 is unit-testable without an HTTP round trip. ETag/304 machinery is unchanged — it hashes whatever the
 final merged body is.
 
-### 3. Demo wiring + a worked sample
+### 3. A worked sample
 
-`openapi/examples/library.openapi.yaml` is a new annotated example — modeled on `docs.openapi.yaml` —
-documenting the seeded book/author/series data plane with the seeder's real fields (string-valued;
-`author`/`series` hold another object's slug). It deliberately does NOT document any aggregate verb:
-the forge-loop demo's premise is that the agent must notice the gap and forge that verb itself, so the
-doc must not hand it the answer. Root `DEMO.md` wires `RESTACT_OPENAPI_SPEC` at it.
+`openapi/examples/library.openapi.yaml` is an annotated example, modeled on `docs.openapi.yaml`, documenting a book/author/series data plane (string-valued fields; `author`/`series` hold another object's slug). It deliberately documents no aggregate verb.
 
 ## Rationale
 
@@ -88,29 +83,8 @@ claiming capabilities the server doesn't grant.
 
 ## Consequences
 
-- `host/src/openapi_doc.rs`: `load_openapi_base` (the fallible loader) + `merge_openapi_base` (the pure
-  merge) + `openapi_document` now branches on `AppState::openapi_base`. `host/src/app_state.rs`: new
-  `openapi_base: Option<serde_json::Value>` field. `host/src/lib.rs`: `RESTACT_OPENAPI_SPEC` startup
-  wiring, fatal on load failure. `host/Cargo.toml`: `serde_yaml_ng` dependency (already in the workspace
-  tree via `mcp/`).
-- New `openapi/examples/library.openapi.yaml`; `python3 openapi/scripts/validate.py` covers it.
-- No WIT change, no x-restact schema change (no new fields needed — the merge is host-side behavior,
-  not a new protocol member), no new discovery feature token (`/openapi.json` stays "the one surface
-  with no on/off env var" per the root `CLAUDE.md`; a base document changes what body it serves, not
-  whether it's served).
-- `plugins/restact-client/skills/*/SKILL.md`: an OpenAPI-first lead-block rule (read the OpenAPI
-  document right after discovery, before manual probing) plus updated `references/*.md` cheat-sheets in
-  `restact-http-basics`.
-
-## Verification
-
-Unit tests in `openapi_doc.rs` (x-restact always overwritten; base `info`/`openapi` preserved; the
-collision/insert-beside/insert-whole merge rules; undeployed documented routes untouched; YAML and
-JSON both load; the loader returns `Err` on a missing file or bad syntax — never a panic). An in-crate
-HTTP test (`http_tests.rs`) starts state with a temp base spec and asserts the merged document serves
-the base's data-plane path, a live verb route with an injected descriptor, an overwritten `x-restact`,
-and that `ETag`/304 still works. `scripts/spike-smoke.sh` starts the host with
-`RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml` and asserts the merged document contains
-the base's `/v1/library/book/{id}` path alongside a live verb route, and that `info."x-restact".version`
-matches discovery (the overwrite invariant) — the existing ADR-0054 OpenAPI asserts stay green
-unmodified. `python3 openapi/scripts/validate.py` validates the new example.
+- `openapi_doc.rs` gains `load_openapi_base` (fallible loader) and `merge_openapi_base` (pure merge); `openapi_document` branches on `AppState::openapi_base`. A bad base file is fatal at startup. `.yaml`/`.yml` parses as YAML (`serde_yaml_ng`), else JSON.
+- `openapi/examples/library.openapi.yaml` is a worked example, validated by `python3 openapi/scripts/validate.py`.
+- No WIT change, no x-restact schema change and no new discovery token: `/openapi.json` stays always-on ([ADR-0054](0054-discovery-advertised-openapi.md)); a base document changes what body it serves, not whether it is served.
+- The `restact-client` plugin skills lead with an OpenAPI-first rule (read the document right after discovery, before manual probing).
+- Coverage: unit tests in `openapi_doc.rs` (the merge rules, loader errors), an in-crate HTTP test, and `scripts/spike-smoke.sh` (the merged document, including the overwrite invariant that `info."x-restact".version` matches discovery).
