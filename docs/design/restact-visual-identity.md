@@ -1,217 +1,181 @@
-# REST/ACT — visual identity (proposal, 2026-10-15)
+# REST:ACT — visual identity (2026-10-15)
 
-**Status: four directions, plus a renamed variant of A (A′ · REST:ACT), to choose from.** Nothing in this repo is restyled by this document. It is
-the record of the options for **restact.org** (no site exists yet) and for the protocol's marks. The
-designs themselves are on the Design canvas *REST/ACT Visual Identity*. That canvas is private
-until it is shared from its Share menu. Its sources are copied under [`canvas/`](canvas/) (the
-`.dc.html` files render in the Design canvas, not standalone). Each direction has two artboards: an
-**identity board** (mark, wordmark, colour, type, parts) and a **restact.org homepage**, a fluid
-page that reflows at phone width.
+**Status: adopted.** This is the identity for restact.org and the protocol's own surfaces (README,
+docs, the draft's site). Nothing in the code or the spec is renamed by this document. It lands the
+SVG assets under [`docs/images/`](../images/) and a self-contained brand board,
+[`restact-brand-board.html`](restact-brand-board.html), which renders every decision below in both
+colour schemes. Read the board first; this file is the record of _why_, and the numbers. The
+options that led here are in [`restact-identity-exploration.md`](restact-identity-exploration.md);
+the design canvas sources are in [`canvas/`](canvas/) (the chosen mark is
+`canvas/MarkRisingDashed.dc.html`).
 
-## What every direction shares with stackumi
+## 1. The name
 
-stackumi (`stackumi/docs/design/stackumi-visual-identity.md`) is built on REST/ACT, so the two
-should read as one family with two lights. Every direction keeps:
+- Written **REST:ACT**: capitals, one colon, no spaces. Not `REST/ACT` (the previous spelling),
+  `/REST:ACT`, `Rest:Act` or `RestAct`.
+- **The colon is the protocol.** It is the one character REST:ACT adds to a URL — draft §5.1,
+  `segment = name [ ":" verb ]` — so the name reads the way a request does: the noun, the joint,
+  the verb.
+- **A name, not a path.** There is no leading slash. A leading slash weighed the name to the left,
+  read as a chat slash-command at the start of a sentence, and would have claimed to be a path in
+  which `ACT` is not a legal verb (§5.1: a verb starts a–z). Without it the name makes no grammar
+  claim, and it is spelled the same in the logo and in prose.
+- **REST:VIEW** names presentation verbs (previously "REST/ACT/VIEW"). A view is a sibling of any
+  other verb (a function that returns a UI document), so it takes the colon too. The old term does
+  not appear in `spec/`.
+- **Machine names do not change:** `restact`, `restact.org`, `restact-host`,
+  `draft-byrd-restact-protocol`. Search engines and handles drop the punctuation either way.
+- Changing the prose from REST/ACT to REST:ACT across the README, spec, docs, plugins and
+  stackumi's docs is a separate change with its own checklist (§10). This document does not start
+  it.
 
-- **Slate grounds and a three-weight ink ramp** in stackumi's family (`#0f1519` / `#e8ecef` and
-  near neighbours), and stackumi's light scheme (`#f4f6f8`–`#ffffff`, ink `#121c24`) where a
-  direction is light.
-- **Rounded tiles at stackumi's corner ratio** (~15/64) as the mark's container.
-- **The register rule:** sans for what people write, mono for what the wire says (routes, verbs,
-  status codes, counts).
-- **One lit thing per screen**, and the 4 px left rule for tone instead of tinted grounds. In D,
-  the good/warning/danger colours are stackumi's own semantics: `#63cc9a` · `#eaa24e` · `#ec7373`.
+## 2. Relationship to stackumi
 
-and never takes **topaz, the plate stack, or Sora**. Those stay stackumi's. REST/ACT draws with
-**characters and strokes** (slash, colon, brackets), and each direction picks its own light and
-display face.
+stackumi is built on REST:ACT, and the two identities are designed as one family with two lights.
 
-## A · Signal — the slash addresses, the colon invokes
+**Shared with stackumi:** slate grounds and a three-weight ink ramp (the light-scheme values are
+identical; the dark ones are a slightly cooler slate); rounded plates with corners about a quarter
+of the side; the one-light rule; sans for what people write and mono for what the wire says; the
+4 px left rule for tone; and stackumi's motion curve, 420 ms duration and 60 ms stagger.
 
-- **Idea.** The protocol in two characters: `/v1/docs/123:wordCount`. The slash addresses the
-  noun; the colon is the joint where data becomes behaviour, so the colon carries the light.
-- **Mark.** 64-unit tile (r15), a 7u round-capped slash in ink, a colon of two 9×9 r2.6 squares in
-  signal cyan. Below 24 px the tile loses its hairline and the colon goes solid.
-- **Wordmark.** Space Grotesk Bold, −0.02em, slashes lit: `REST/ACT`, `REST/ACT/VIEW`.
-- **Colour.** Ground `#0d1418` · `#141c21` · `#1a242a`; ink `#e7edf0` · `#a3b0b8` · `#8794a0`;
-  **signal `#56d5c9`** (10.3 : 1 on ground; links, focus, primary, the colon, GET); **action
-  `#f2906f`** (POST method tags only).
-- **Type.** Space Grotesk (display and body) · JetBrains Mono (the wire).
-- **Homepage.** "Every address can act." A request-anatomy hero, the one-move-on-top-of-REST
-  breakdown, four properties, a VIEW JSON → rendered card, and a `counter.js` deploy.
-- **Best if** restact.org should feel like stackumi's closest sibling: same slate, a cool light
-  where stackumi has a warm one.
+**Never shared:** topaz, the rising plate stack and Sora stay stackumi's. REST:ACT's light is
+signal cyan, its plates lie in a plane, and its display face is Space Grotesk.
 
-## A′ · REST:ACT — noun, colon, verb (Signal, renamed)
+**Mirror images, by design.** stackumi lights its _first_ word, `stack`, the platform. REST:ACT
+lights its _last_, `ACT`, the verb. stackumi's plates climb to the upper right; REST:ACT's rise
+straight up out of a plane.
 
-A's identity with the name spelled **REST:ACT**. It sits beside A on the canvas. Tweaks switch
-between `REST:ACT` and `/REST:ACT`, and between upper and lower case.
+## 3. The mark
 
-- **Why the colon.** The colon is the one character the protocol adds to a URL
-  (`segment = name [ ":" verb ]`, draft §5.1), and the name now carries it: the noun, the joint,
-  the verb. REST/ACT used the slash, which on the wire only separates path segments and in prose
-  reads as "and/or".
-- **Why no leading slash.** `/REST:ACT` was tried and dropped. All the weight sits on the left. At
-  the start of a sentence it looks like a chat slash-command. As a path it is also not a valid
-  request, because §5.1's `verb = lalpha …` requires a verb to start a–z (`/rest:act` would be
-  valid). Without the slash, REST:ACT is a name rather than a path, so it makes no grammar claim.
-  The same spelling then works in the logo and in prose.
-- **Family.** `REST:ACT` (the protocol) and `REST:VIEW` (presentation verbs). REST/ACT/VIEW put
-  VIEW *under* ACT; in the spec a view is a sibling, a function verb that returns a UI document.
-  "REST/ACT/VIEW" appears nowhere in `spec/`, so renaming it there costs nothing.
-- **Mark.** The colon alone, lit: two 14×14 r4 squares on A's tile. A's slash-and-colon tile stays
-  available as an icon for the wire.
-- **Homepage.** "Every noun can act." The hero aligns `REST : ACT` over three real requests on the
-  colon, so the name and the wire visibly share one shape.
-- **Cost of the rename.** Prose across the README, spec, docs and stackumi's docs says REST/ACT.
-  The domain, crate, package and draft file names (`restact`, `draft-byrd-restact-protocol`) keep
-  working unchanged.
+**A plane of four tiles. The two on the vertical axis have risen into a colon, lit; their places
+stay on the plane as dashed outlines.**
 
-### Four marks for REST:ACT
+- The plane is REST: objects with addresses and data. The lit colon is ACT: verbs rising out of the
+  data. The data never moves; its place is held while the verb runs.
+- Nothing in the mark repeats the name. The colon is built from the plane's own tiles, not typed.
 
-A's slash-and-colon tile is too close to Slashdot's "/." on a teal square. These four marks
-replace it, and none of them puts a slash beside dots. All four keep A's slate tile (64u, r15),
-signal cyan (`#56d5c9`; `#0f8076` on light grounds), Space Grotesk and the one-light rule. None
-uses stackumi's topaz, rising plate stack or Sora. Each has a detail board on the canvas
-(construction, dark and light lockups, 64/40/24/16 px, beside stackumi).
+**Construction** (64-unit grid; values as in the asset files):
 
-1. **Rest · Act.** A colon of two 14u squares: the upper one an outline (the noun, at rest), the
-   lower one lit (the verb). Read top to bottom it spells the name. The wordmark's colon can take
-   the same two states. It is the simplest of the four and holds at 16 px, though a ring over a
-   dot can read as a toggle.
-2. **Noun : Verb.** A slate plate, an ink colon and a lit plate (a 22% wash and a 1.8u line, the
-   way stackumi lights its top plate). This is the closest family tie, and it balances like the
-   name. It can read as "1:1", and below 24 px the colon drops out.
-3. **Cell.** A lit colon inside a rounded cell (stroke 5u, r12) open only at the upper-right corner,
-   the corner stackumi's deployed functions land from. It tells the deny-by-default story.
-   Tiled, it is the busiest of the four, and its opening must stay at least 2 px wide at 16 px.
-4. **Monogram.** "R:A" in Space Grotesk Bold with the colon lit, shipped as outlines. It is
-   unmistakable but says the least, and below 32 px it needs a colon-only cut.
+| Part | Spec |
+|---|---|
+| Tile | a 12u square, corner radius 3u (stackumi's ¼), drawn with the 2:1 isometric transform `matrix(1 .5 -1 .5 x y)`, where (x, y) is the tile's top vertex |
+| Plane tiles | top vertices (18, 33) and (46, 33); fill `#1a242a`, hairline `#36444d` at 0.9u |
+| Places | top vertices (32, 26) and (32, 40); no fill, `#4a5963` at 0.9u, dashed 1.6/1.6 |
+| Risen tiles | back tile lifted 14u (top vertex 32, 12), front tile lifted 12u (32, 28); slabs 4u thick |
+| Slab colours | top `#56d5c9` (signal); walls split at x = 32, left `#2a9e93`, right `#1f7a72` |
+| Colon gap | at 14u/12u the tiles' points would meet; the 3u corners open about 1.8u between them |
 
-### Four more marks, from stackumi's plates
+**Light scheme:** tiles `#ffffff` with a `#b3bfc8` hairline, places `#8a97a1`, slab top
+`#2fb3a6`, walls `#138a7f` / `#0c6d64`.
 
-Marks 1–4 repeat elements of the name (a colon, letters), which is redundant when the mark sits
-beside the wordmark. These four use none. They start from what stackumi's mark is made of:
-rounded plates with corners about a quarter of the side and a slate fill with a hairline edge,
-exactly one plate lit (a wash and a line), and the upper right as the corner the stack rises to
-and new plates land from. Each keeps those plates and the single light and changes the
-arrangement to show what REST:ACT does. Lit plates use stackumi's wash-and-line treatment in signal
-cyan; favicon cuts go solid on a slate ground, as stackumi's does.
+**Sizes.** The full mark is used from 40 px up (at 40 px the dashes take a heavier stroke). Below
+40 px use the **favicon cut**: a slate ground tile, no hairlines and no dashed places, with the
+colon opened to 15u/11u so the gap survives at 16 px.
 
-5. **Nested** (stacked → nested). Three plates (56/36/18u), each inside the last and drifting
-   toward the upper right; the innermost is lit. The layers are the host, the caller's authority
-   and the verb's own grants. It uses the same parts as stackumi for the opposite purpose: stackumi
-   assembles, REST:ACT confines. Watch: centred, nested rounded squares come close to Square's
-   logo, so the drift must stay.
-6. **Slot** (lands on → slots into). An L-shaped object plate with a lit 24u plate set into its
-   upper-right corner behind a 4u gap: the verb is bound into its object yet sealed off from it.
-   It has the boldest silhouette and holds at 16 px (gap widened to 1.2 px). Watch: if the gap
-   closes it reads as an app icon's notification badge.
-7. **Lift** (flat → in depth). An isometric field of address tiles; one lifts 18u out of the data
-   plane as a lit slab and leaves its place outlined. Any address can act, and the field stays as
-   it was. It is the most technical and dimensional of the four and animates naturally on invoke.
-   Watch: the detail goes below 24 px, so it needs its own favicon drawing.
-7b. **Lift, rising colon.** Mark 7 with the front tile lifted as well, but less than the back
-   one. The back tile keeps Mark 7's 18u lift and the front tile rises 13u, so the two line up as
-   a colon just clear of the plane (3u apart), each leaving its place outlined. Both lifts are
-   Tweaks sliders on the board. The colon is built
-   from the plane's own tiles, not typed, and reads as "the verb rises out of the data". It holds
-   better than 7 at 16 px (two lit diamonds, the lower one just above a base). Because the colon
-   is back, the lockup sets the wordmark's colon in ink so there is one lit colon per lockup (a
-   Tweaks switch restores the lit one). Motion: the back tile rises first, the front one 60 ms
-   later (stackumi's stagger), 420 ms.
-7c. **Rising colon, rounded.** 7b at the lifts chosen by eye (back 14u, front 12u), with the
-   outlined empty places removed and stackumi's corner language carried in. Every tile is a 12u
-   rounded square with r 3u (stackumi's ¼ ratio) drawn with the 2:1 transform
-   `matrix(1 .5 -1 .5 x y)`, so the corners become the soft curves of a plate seen at a slant.
-   The slab walls are the swept outline, split at the centre line into the two side shades.
-   Rounding the facing corners opens about 1.8u between the colon's tiles where 7b's points
-   touched. The favicon cut opens the colon to back 15u and front 11u, so the gap survives at 16 px. Tweaks: back lift, front lift, corner radius, and a switch to show the empty places.
-   **Selected (2026-10-15): 7c with dashed places**, with the wordmark lit the opposite way to
-   stackumi's. stackumi lights its first word, the platform (`stack`); REST:ACT lights its last,
-   the verb (`ACT`), in the colour of the risen tiles. REST and the colon stay ink, so the
-   wordmark still has one light; `REST:VIEW` lights `VIEW` the same way. On light grounds `ACT`
-   takes `#0f8076`. The board's Tweaks can switch the light to the colon or off for comparison.
+**Never:** a lit plane tile; more than two risen tiles; a second colour on the tiles; the colon
+moved off the vertical axis or tilted; sharp corners; dashed places on the favicon; topaz.
 
-   Two variants of 7c sit beside it on the canvas:
-   - **7c · dashed places.** The two empty places return as rounded dashed outlines: the plane
-     keeps a record of where the colon came from. The dashes hold down to 40 px with a heavier
-     stroke; the 24 and 16 px cuts drop them.
-   - **7c · solid plane.** The two places are drawn exactly like the other plane tiles, so the
-     plane is a complete 2×2 field and the colon is a lit layer rising off it. The data never
-     moves. The whole field holds at every size, but at a glance it reads closer to a generic
-     "blocks" icon than the dashed version.
-8. **Aperture** (plates → walls). Four slate plates in a pinwheel close in on a lit centre. The
-   walls are capabilities, limits, quota and identity: the verb is sealed in, reached by nothing
-   the host didn't grant. It is balanced and ownable and holds at 16 px. Watch: pinwheels are a
-   familiar motif, and the centre must read as lit, not as a hole.
+## 4. The wordmark
 
-## B · Specification — a sealed cell, written like a standard
+- **Space Grotesk Bold**, tracking −0.035 em, shaped with HarfBuzz from the font's own kerning and
+  converted to outlines. The assets never contain live text.
+- **REST and the colon in ink; ACT in signal.** The wordmark has one light, and it is the verb.
+  `REST:VIEW` lights `VIEW` the same way. On light grounds ACT is `#0d7a70`.
+- **Lockup:** the mark at 1.55 × the cap height, centred on the cap height; a gap of 0.42 × the cap
+  height; clear space at least half the cap height on every side.
+- **Next to the mark, the colon stays ink.** The mark already carries the lit colon, and a lit
+  colon in the word as well would make two.
+- **In running text** the name is plain text in the surrounding face, with no colour.
 
-- **Idea.** Square brackets are the sandbox; the colon (the verb) is the only thing inside and
-  the only colour. Light-first and document-shaped, with § numbering, the draft's real ABNF, and
-  MUST/MUST NOT in the accent.
-- **Mark.** Bracket strokes 5.5u with square ends; colon of two 8×8 squares in ultramarine. The
-  favicon cut is an ink tile with white brackets and a `#8aa4ff` colon.
-- **Wordmark.** IBM Plex Sans SemiBold, −0.015em, all ink, with an optional mono tag naming the
-  document type (`PROTOCOL`, `DRAFT 00`, `HOST`).
-- **Colour.** Paper `#f4f6f8`, sheet `#ffffff`, ink `#121c24` · `#43505b` · `#5a6772`;
-  **ultramarine `#2147d0`** (7.3 : 1 on white; the verb, GET, links); **vermilion `#b8461f`**
-  (5.3 : 1; POST and normative keywords). Dark scheme: stackumi's slate, ultramarine lifts to
-  `#8aa4ff`.
-- **Type.** IBM Plex Sans · IBM Plex Mono.
-- **Homepage.** "A protocol for running strangers' code over HTTP." A metadata card (invoke,
-  deploy, discover, guest contract), the draft's three design goals, §5.1 grammar, the draft's
-  contents, REST/ACT/VIEW client obligations, and the reference host.
-- **Best if** the first job of restact.org is credibility with standards and platform engineers.
+## 5. Colour
 
-## C · Planes — REST / ACT / VIEW as three layers on one address
+| Role | Dark | Light | Rule |
+|---|---|---|---|
+| Ground | `#0d1418` | `#f4f6f8` | the ground everything sits on |
+| Surfaces | `#141c21` · `#1a242a` | `#ffffff` · `#e9edf1` | raised panels, then the mark's tiles |
+| Lines | `#26323a` · `#36444d` | `#d5dce2` · `#b3bfc8` | hairlines; the strong one edges tiles and controls |
+| Ink | `#e7edf0` · `#a3b0b8` · `#8794a0` | `#14212a` · `#45525e` · `#57646f` | three weights, one hue |
+| Signal, the verb | `#56d5c9` | `#0d7a70` text/stroke · `#2fb3a6` mark top | the risen tiles, ACT, links, focus, the primary action, GET |
+| Action | `#f2906f` | `#b8461f` | POST method tags only |
+| Semantics | `#63cc9a` · `#eaa24e` · `#ec7373` | derived | good / warning / danger, stackumi's, as a 4 px left rule |
 
-- **Idea.** Data, behaviour and presentation as three planes on the same address. Makes the full
-  REST/ACT/VIEW family the headline and gives every diagram a colour code.
-- **Mark.** Three slanted bars (8u wide, 34u tall, slant 10 over 34, 14u pitch) in the plane
-  colours, read left to right: data → behaviour → presentation. The mark always shows all three;
-  the wordmark names as much of the family as the surface is about.
-- **Wordmark.** Instrument Sans Bold, −0.025em; each slash takes the colour of the plane it opens.
-- **Colour.** Ground `#0e1220` · `#151a2b` · `#1c2236`; ink `#e9ebf5` · `#a9afc6` · `#8b92ab`;
-  **REST steel `#7fa6e8`**, **ACT mint `#5fd9a8`**, **VIEW violet `#b39cf4`**, all above 7 : 1 on
-  the ground. A plane colour never stands alone; the plane is always named.
-- **Type.** Instrument Sans · DM Mono.
-- **Homepage.** "One address. Data, behavior, and the view." The hero stacks the three planes of
-  one note (its JSON, its verbs, its rendered view), then explains each plane, the
-  deploy → discover → render flow for a view verb, and a "built on REST/ACT" band for stackumi.
-- **Best if** REST/ACT/VIEW is to be presented as a first-class part of the protocol family.
+**The one-light rule.** Signal marks the verb and what is primary, focused or live, and nothing
+else. A screen has as many lit things as it has live or primary things, usually one. The lockup
+has exactly two (the risen tiles and ACT), and they are the same thing said twice.
 
-## D · Metered — every run on a budget, built for hostile uploads
+Contrast (WCAG 2.x relative luminance, computed from the hex values):
 
-- **Idea.** The slash drawn as a meter: five segments, three lit. Every run gets a fixed budget
-  and stops at the line. The fill is fixed; it is a sign, not a gauge.
-- **Mark.** Graphite tile; a 9u slash dashed 6.4/2 into five segments, the first three in budget
-  orange.
-- **Wordmark.** Martian Mono ExtraBold, −0.05em, slashes lit. The whole identity speaks in the
-  system's voice; Hanken Grotesk carries long reading.
-- **Colour.** Graphite `#111312` · `#1b1e1d`; ink `#ecefe9` · `#a7aea7` · `#8a918a`; **budget
-  orange `#ff6a2b`** (6.5 : 1 on graphite; the used part of a budget, the primary action, a cut-off);
-  stackumi's semantics for ok/warn/danger. One texture: the meter stripe, 10 on / 2 off.
-- **Type.** Martian Mono · Hanken Grotesk.
-- **Homepage.** "Run code from strangers. Safely." The hero shows a verb that never returns getting
-  a `408 timeout`, then the capability table (granted / ambient / denied at deploy), the three
-  meters with their real cut-off codes (`429 cpu-budget`, `408 timeout`, `507 memory-limit`),
-  VIEW's text-only rendering, and a one-command start.
-- **Best if** the security story ("assume every upload is hostile") should lead.
+| Pair | Dark | Light |
+|---|---|---|
+| ink on ground | 15.72 | 15.14 |
+| soft ink on ground | 8.37 | 7.39 |
+| faint ink on raised surface | 5.09 | 6.07 |
+| signal on ground | 10.40 | 4.80 |
+| signal on surface | 9.65 | 5.20 |
+| action on ground | 7.96 | 4.93 |
+| text on the signal fill (buttons) | 9.26 (`#062320`) | 5.20 (white) |
 
-## Facts the designs rely on
+The light signal is `#0d7a70`, not the `#0f8076` the exploration boards used: `#0f8076` came in at
+4.44 : 1 on the light ground, under the 4.5 : 1 floor for body text.
 
-Every route, status code, ceiling and grammar line on the homepages is taken from this repo:
-`README.md` (tagline, quick start), `spec/draft-byrd-restact-protocol-00.md` (§1.1 goals, §5.1
-ABNF, section titles), `spec/presentation-verbs.md` and `spec/registries/ui-catalog-nodes.md` (view
-verbs, `role: "view"`, `page`/`grid`/`stat`/`card`, client obligations), `docs/http-api.md` (deploy
-query shape, JS deploy), `host/src/http_util.rs` (limit error codes), and `CLAUDE.md` (server
-ceilings: wall 30 000 ms, memory 512 MiB, fuel 100 G). The designs make **no licence claim**; the
-licence is pending. Sample response bodies (`{"words": 1834}`, a reading list) are illustrative.
+## 6. Typography
 
-## Next
+1. **Space Grotesk** (brand voice): 700 for the wordmark and headlines, 400/500 for body copy on
+   restact.org.
+2. **JetBrains Mono** (the wire): routes, verbs, methods, status codes, counts, code, and the
+   spec's normative keywords (`MUST`).
 
-Pick a direction (or a mix, e.g. A's mark with C's plane colours for diagrams). The chosen one then
-gets: production SVG assets (mark, wordmark, favicon), light and dark token sets, and the
-restact.org build in the `restact-site` repo.
+stackumi's product never loads either face, and REST:ACT never loads Sora.
+
+## 7. Motion
+
+One movement, and no others.
+
+- **The rise.** When a verb is invoked or deployed, the back tile rises from its place first and
+  the front tile follows 60 ms later: 420 ms, `cubic-bezier(0.2, 0.8, 0.2, 1)`, then both settle.
+  It plays once per event. It never loops and never plays on hover.
+- Under `prefers-reduced-motion: reduce` nothing moves; the mark is complete at rest.
+
+## 8. Voice
+
+Plain and exact. Use the protocol's own nouns (verb, function, action, object), say what the
+system does, and assume the reader is an engineer.
+
+| Say | Don't |
+|---|---|
+| Every noun can act. | Supercharge your API with AI. |
+| REST:ACT · REST:VIEW | REST/ACT · /REST:ACT · Rest:Act · RestAct |
+| Assume every upload is hostile. It doesn't matter. | Military-grade security. |
+| A verb starts with no access and gets only what it declares. | Plugins that just work. |
+
+## 9. Assets
+
+All are SVG made of rects and paths only, with no fonts, filters, rasters or scripts. The mark uses
+one `clipPath` to split the slab walls.
+
+| File | What |
+|---|---|
+| `docs/images/restact-mark.svg` | the mark, for dark grounds |
+| `docs/images/restact-mark-light.svg` | the mark, for light grounds |
+| `docs/images/restact-wordmark.svg` | lockup on a slate plate (README top) |
+| `docs/images/restact-wordmark-light.svg` | lockup on a transparent ground, for light pages |
+| `docs/images/restact-view-wordmark.svg` | the REST:VIEW lockup on a slate plate |
+| `docs/images/restact-favicon.svg` | the favicon cut on a slate tile |
+
+## 10. What changes, in this order
+
+1. **Assets**: this change.
+2. **restact.org**: built from the A′ homepage on the canvas (`canvas/AddressHome.dc.html`), with
+   this mark and the ACT-lit wordmark in place of the older ones those boards still show.
+3. **README**: the lockup image at the top.
+4. **The rename**: REST/ACT → REST:ACT and REST/ACT/VIEW → REST:VIEW in prose across the README,
+   the spec and the draft's title, the docs, `plugins/`, and stackumi's docs. A separate change
+   with its own checklist; machine names stay as they are (§1).
+
+## 11. How the assets were produced
+
+Space Grotesk Bold (Google Fonts, v22 static TTF) was shaped with HarfBuzz (uharfbuzz 0.56) using
+the font's kerning at −35/1000 em tracking, and each glyph was drawn to SVG path data with
+fontTools 4.67 at 64 px, with coordinates rounded to 0.001. The mark is the hand-specified geometry
+in §3, written as rects under the isometric matrix. The generator was a one-off and is not
+committed; the numbers above and in the files are the source of truth.
