@@ -120,6 +120,13 @@ cyan; favicon cuts go solid on a slate ground, as stackumi's does.
    is back, the lockup sets the wordmark's colon in ink so there is one lit colon per lockup (a
    Tweaks switch restores the lit one). Motion: the back tile rises first, the front one 60 ms
    later (stackumi's stagger), 420 ms.
+7c. **Rising colon, rounded.** 7b at the lifts chosen by eye (back 14u, front 12u), with the
+   outlined empty places removed and stackumi's corner language carried in. Every tile is a 12u
+   rounded square with r 3u (stackumi's ¼ ratio) drawn with the 2:1 transform
+   `matrix(1 .5 -1 .5 x y)`, so the corners become the soft curves of a plate seen at a slant.
+   The slab walls are the swept outline, split at the centre line into the two side shades.
+   Rounding the facing corners opens about 1.8u between the colon's tiles where 7b's points
+   touched. The favicon cut opens the colon to back 15u and front 11u, so the gap survives at 16 px. Tweaks: back lift, front lift, corner radius, and a switch to show the empty places.
 8. **Aperture** (plates → walls). Four slate plates in a pinwheel close in on a lit centre. The
    walls are capabilities, limits, quota and identity: the verb is sealed in, reached by nothing
    the host didn't grant. It is balanced and ownable and holds at 16 px. Watch: pinwheels are a
