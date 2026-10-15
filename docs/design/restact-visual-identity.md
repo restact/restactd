@@ -67,6 +67,27 @@ between `REST:ACT` and `/REST:ACT`, and between upper and lower case.
   The domain, crate, package and draft file names (`restact`, `draft-byrd-restact-protocol`) keep
   working unchanged.
 
+### Four marks for REST:ACT
+
+A's slash-and-colon tile is too close to Slashdot's "/." on a teal square. These four marks
+replace it, and none of them puts a slash beside dots. All four keep A's slate tile (64u, r15),
+signal cyan (`#56d5c9`; `#0f8076` on light grounds), Space Grotesk and the one-light rule. None
+uses stackumi's topaz, rising plate stack or Sora. Each has a detail board on the canvas
+(construction, dark and light lockups, 64/40/24/16 px, beside stackumi).
+
+1. **Rest · Act.** A colon of two 14u squares: the upper one an outline (the noun, at rest), the
+   lower one lit (the verb). Read top to bottom it spells the name. The wordmark's colon can take
+   the same two states. It is the simplest of the four and holds at 16 px, though a ring over a
+   dot can read as a toggle.
+2. **Noun : Verb.** A slate plate, an ink colon and a lit plate (a 22% wash and a 1.8u line, the
+   way stackumi lights its top plate). This is the closest family tie, and it balances like the
+   name. It can read as "1:1", and below 24 px the colon drops out.
+3. **Cell.** A lit colon inside a rounded cell (stroke 5u, r12) open only at the upper-right corner,
+   the corner stackumi's deployed functions land from. It tells the deny-by-default story.
+   Tiled, it is the busiest of the four, and its opening must stay at least 2 px wide at 16 px.
+4. **Monogram.** "R:A" in Space Grotesk Bold with the colon lit, shipped as outlines. It is
+   unmistakable but says the least, and below 32 px it needs a colon-only cut.
+
 ## B · Specification — a sealed cell, written like a standard
 
 - **Idea.** Square brackets are the sandbox; the colon (the verb) is the only thing inside and
