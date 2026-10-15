@@ -21,6 +21,7 @@ These docs are the *how*.
 | [Configuration](configuration.md) | Configure and secure a host: every environment variable, the security posture, production checklist. |
 | [Development](development.md) | Build, run, and test the project; toolchain gotchas; conventions; how to extend it. |
 | [Formal Verification](formal-verification.md) | Evaluate formally verifying the host's core security guarantees (C1/C2/C3): a 2026 research report on AI-assisted Rust verification, the host's verification surface, and a tiered feasibility read — future consideration, not started. |
+| [Visual identity (proposal)](design/restact-visual-identity.md) | Compare the four candidate visual identities for REST/ACT and restact.org: marks, palettes, type, and a homepage for each, all built to sit beside stackumi's identity. |
 | [Dependency majors (2026-09)](dependency-majors-2026-09.md) | See which dependencies have a newer major available, what was taken or held and why, and the product-improvement opportunities the newer majors open. A point-in-time audit from the 2026-09 currency pass. |
 
 ## See also

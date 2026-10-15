@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>restact.org — Planes</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=DM+Mono:wght@400;500&amp;family=Sora:wght@700&amp;display=swap">
+<style>
+body{margin:0;background:#0e1220}
+a{color:#b39cf4;text-decoration:none}a:hover{color:#d0c2fa}
+</style>
+</helmet>
+<div style="background: #0e1220; color: #e9ebf5; font-family: 'Instrument Sans', system-ui, sans-serif; min-height: 100vh">
+
+  <header>
+    <nav aria-label="Primary" style="max-width: 1220px; margin: 0 auto; padding: 20px clamp(16px, 4vw, 40px); display: flex; flex-wrap: wrap; align-items: center; gap: 12px 30px">
+      <a href="#top" aria-label="REST/ACT home" style="display: flex; align-items: center; gap: 10px; color: #e9ebf5">
+        <svg viewBox="0 0 64 64" width="30" height="30" aria-hidden="true"><rect x="1" y="1" width="62" height="62" rx="15" fill="#1c2236" stroke="#39425f" stroke-width="1.5"></rect><polygon points="9,49 17,49 27,15 19,15" fill="{{rest}}"></polygon><polygon points="23,49 31,49 41,15 33,15" fill="{{act}}"></polygon><polygon points="37,49 45,49 55,15 47,15" fill="{{view}}"></polygon></svg>
+        <span style="font-size: 20px; font-weight: 700; letter-spacing: -0.025em">REST<span style="color: {{act}}">/</span>ACT</span>
+      </a>
+      <div style="display: flex; flex-wrap: wrap; gap: 4px 24px; font-size: 15px; flex: 1">
+        <a href="#planes" style="color: #a9afc6">Planes</a>
+        <a href="#view" style="color: #a9afc6">VIEW</a>
+        <a href="#spec" style="color: #a9afc6">Specification</a>
+        <a href="#docs" style="color: #a9afc6">Docs</a>
+        <a href="#github" style="color: #a9afc6">GitHub</a>
+      </div>
+      <a href="#start" style="display: inline-flex; align-items: center; height: 40px; padding: 0 16px; border-radius: 10px; background: #e9ebf5; color: #0e1220; font-size: 15px; font-weight: 600">Get started</a>
+    </nav>
+  </header>
+
+  <main id="top">
+    <section style="max-width: 1220px; margin: 0 auto; padding: clamp(40px, 7vw, 88px) clamp(16px, 4vw, 40px) 80px; display: flex; flex-wrap: wrap; gap: 56px; align-items: center">
+      <div style="flex: 1 1 440px; min-width: 0; display: flex; flex-direction: column; gap: 24px">
+        <div style="display: flex; gap: 8px; align-items: center; font-family: 'DM Mono', monospace; font-size: 13px; color: #a9afc6">
+          <span style="color: {{rest}}">REST</span><span>/</span><span style="color: {{act}}">ACT</span><span>/</span><span style="color: {{view}}">VIEW</span>
+        </div>
+        <h1 style="margin: 0; font-size: clamp(42px, 6vw, 76px); line-height: 1.0; font-weight: 700; letter-spacing: -0.04em">One address.<br>Data, behavior,<br>and the view.</h1>
+        <p style="margin: 0; font-size: clamp(17px, 1.5vw, 19px); line-height: 1.6; color: #a9afc6; max-width: 520px">REST gives every object an address. REST/ACT lets anyone attach sandboxed behavior to it. REST/ACT/VIEW lets that behavior bring its own screen — rendered by a client that has never heard of your app.</p>
+        <div style="display: flex; flex-wrap: wrap; gap: 12px">
+          <a href="#start" style="display: inline-flex; align-items: center; height: 48px; padding: 0 22px; border-radius: 12px; background: #e9ebf5; color: #0e1220; font-size: 16px; font-weight: 600">Get started</a>
+          <a href="#spec" style="display: inline-flex; align-items: center; height: 48px; padding: 0 22px; border-radius: 12px; border: 1px solid #39425f; background: #151a2b; color: #e9ebf5; font-size: 16px; font-weight: 500">Read the specification</a>
+        </div>
+      </div>
+
+      <div style="flex: 1 1 500px; min-width: 0; display: grid">
+        <div style="grid-area: 1 / 1; margin: 168px 96px 0 0; padding: 18px 20px 22px; border-radius: 16px; background: #131829; border: 1px solid #283049; border-top: 4px solid {{rest}}; display: flex; flex-direction: column; gap: 10px">
+          <div style="display: flex; justify-content: space-between; font-family: 'DM Mono', monospace; font-size: 12px"><span style="color: {{rest}}">REST · data</span><span style="color: #8b92ab">GET /v1/notes/42</span></div>
+          <pre style="margin: 0; font-family: 'DM Mono', monospace; font-size: 13px; line-height: 1.65; color: #a9afc6; overflow-x: auto">{ "title": "Ship the draft",
+  "due":   "2026-11-02",
+  "done":  false }</pre>
+        </div>
+        <div style="grid-area: 1 / 1; margin: 84px 48px 84px 48px; align-self: start; padding: 18px 20px; border-radius: 16px; background: #171d31; border: 1px solid #2f3854; border-top: 4px solid {{act}}; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 20px 40px -24px rgba(0,0,0,0.7)">
+          <div style="display: flex; justify-content: space-between; font-family: 'DM Mono', monospace; font-size: 12px"><span style="color: {{act}}">ACT · verbs</span><span style="color: #8b92ab">sandboxed · metered</span></div>
+          <div style="display: flex; flex-direction: column; gap: 6px; font-family: 'DM Mono', monospace; font-size: 13px">
+            <div style="display: flex; gap: 12px"><span style="width: 40px; color: #8b92ab">GET</span><span>:wordCount</span><span style="margin-left: auto; color: #8b92ab">function</span></div>
+            <div style="display: flex; gap: 12px"><span style="width: 40px; color: #8b92ab">POST</span><span>:archive</span><span style="margin-left: auto; color: #8b92ab">action</span></div>
+            <div style="display: flex; gap: 12px"><span style="width: 40px; color: #8b92ab">POST</span><span>:assign</span><span style="margin-left: auto; color: #8b92ab">action</span></div>
+          </div>
+        </div>
+        <div style="grid-area: 1 / 1; margin: 0 0 168px 96px; align-self: start; padding: 18px 20px 20px; border-radius: 16px; background: #1c2236; border: 1px solid #39425f; border-top: 4px solid {{view}}; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 24px 48px -24px rgba(0,0,0,0.8)">
+          <div style="display: flex; justify-content: space-between; font-family: 'DM Mono', monospace; font-size: 12px"><span style="color: {{view}}">VIEW · rendered</span><span style="color: #8b92ab">:view</span></div>
+          <div style="display: flex; flex-direction: column; gap: 4px"><div style="font-size: 19px; font-weight: 700; letter-spacing: -0.01em">Ship the draft</div><div style="font-size: 13px; color: #a9afc6">Due 2 Nov · 214 words</div></div>
+          <div style="display: flex; gap: 8px">
+            <button type="button" style="font-family: 'Instrument Sans', sans-serif; font-size: 14px; font-weight: 600; height: 36px; padding: 0 14px; border-radius: 9px; border: 0; background: #e9ebf5; color: #0e1220; cursor: pointer">Archive</button>
+            <button type="button" style="font-family: 'Instrument Sans', sans-serif; font-size: 14px; font-weight: 500; height: 36px; padding: 0 14px; border-radius: 9px; border: 1px solid #39425f; background: transparent; color: #e9ebf5; cursor: pointer">Assign</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="planes" style="border-top: 1px solid #1f2639; background: #11162a">
+      <div style="max-width: 1220px; margin: 0 auto; padding: 72px clamp(16px, 4vw, 40px); display: flex; flex-direction: column; gap: 36px">
+        <h2 style="margin: 0; font-size: clamp(28px, 3.2vw, 40px); font-weight: 700; letter-spacing: -0.03em; max-width: 720px">Three planes. Each one is plain HTTP.</h2>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px">
+          <div style="padding: 26px; border-radius: 16px; background: #151a2b; border: 1px solid #283049; display: flex; flex-direction: column; gap: 12px">
+            <div style="display: flex; align-items: center; gap: 12px"><span style="width: 9px; height: 28px; border-radius: 3px; background: {{rest}}; transform: skewX(-16deg)"></span><span style="font-size: 20px; font-weight: 700">REST</span><span style="font-family: 'DM Mono', monospace; font-size: 12px; color: #8b92ab">the noun</span></div>
+            <p style="margin: 0; font-size: 15.5px; line-height: 1.6; color: #a9afc6">Objects with addresses and data. GET, PUT and DELETE on the object itself — nothing new, nothing removed.</p>
+            <div style="font-family: 'DM Mono', monospace; font-size: 13px; color: #e9ebf5; padding-top: 4px">GET /v1/notes/42</div>
+          </div>
+          <div style="padding: 26px; border-radius: 16px; background: #151a2b; border: 1px solid #283049; display: flex; flex-direction: column; gap: 12px">
+            <div style="display: flex; align-items: center; gap: 12px"><span style="width: 9px; height: 28px; border-radius: 3px; background: {{act}}; transform: skewX(-16deg)"></span><span style="font-size: 20px; font-weight: 700">ACT</span><span style="font-family: 'DM Mono', monospace; font-size: 12px; color: #8b92ab">the verb</span></div>
+            <p style="margin: 0; font-size: 15.5px; line-height: 1.6; color: #a9afc6">Sandboxed programs bound to objects: functions on GET, actions on POST. Deny-by-default, metered, and run as the caller.</p>
+            <div style="font-family: 'DM Mono', monospace; font-size: 13px; color: #e9ebf5; padding-top: 4px">POST /v1/notes/42<span style="color: {{act}}">:archive</span></div>
+          </div>
+          <div style="padding: 26px; border-radius: 16px; background: #151a2b; border: 1px solid #283049; display: flex; flex-direction: column; gap: 12px">
+            <div style="display: flex; align-items: center; gap: 12px"><span style="width: 9px; height: 28px; border-radius: 3px; background: {{view}}; transform: skewX(-16deg)"></span><span style="font-size: 20px; font-weight: 700">VIEW</span><span style="font-family: 'DM Mono', monospace; font-size: 12px; color: #8b92ab">the screen</span></div>
+            <p style="margin: 0; font-size: 15.5px; line-height: 1.6; color: #a9afc6">Presentation verbs return a UI document from a closed catalog. A generic client renders any app without knowing it.</p>
+            <div style="font-family: 'DM Mono', monospace; font-size: 13px; color: #e9ebf5; padding-top: 4px">GET /v1/notes/42<span style="color: {{view}}">:view</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view" style="max-width: 1220px; margin: 0 auto; padding: 80px clamp(16px, 4vw, 40px); display: flex; flex-direction: column; gap: 36px">
+      <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 16px">
+        <h2 style="margin: 0; font-size: clamp(28px, 3.2vw, 40px); font-weight: 700; letter-spacing: -0.03em; line-height: 1.1; max-width: 640px">Change the app without shipping a client.</h2>
+        <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #a9afc6; max-width: 420px">A person or an agent changes both behavior and presentation the same way: one deploy over HTTP.</p>
+      </div>
+      <ol style="margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px">
+        <li style="padding: 22px; border-radius: 16px; border: 1px solid #283049; background: #151a2b; display: flex; flex-direction: column; gap: 12px">
+          <div style="font-family: 'DM Mono', monospace; font-size: 12px; color: {{act}}">01 · DEPLOY</div>
+          <div style="font-size: 17px; font-weight: 600">Upload a view verb</div>
+          <pre style="margin: 0; padding: 12px; border-radius: 10px; background: #0b0e19; font-family: 'DM Mono', monospace; font-size: 12px; line-height: 1.6; color: #a9afc6; white-space: pre-wrap; overflow-wrap: anywhere">POST /v1/modules?verb=notes/{id}<span style="color: {{view}}">:view</span>&amp;kind=function&amp;produces=application/vnd.restact.ui+json</pre>
+        </li>
+        <li style="padding: 22px; border-radius: 16px; border: 1px solid #283049; background: #151a2b; display: flex; flex-direction: column; gap: 12px">
+          <div style="font-family: 'DM Mono', monospace; font-size: 12px; color: {{rest}}">02 · DISCOVER</div>
+          <div style="font-size: 17px; font-weight: 600">It appears in discovery</div>
+          <pre style="margin: 0; padding: 12px; border-radius: 10px; background: #0b0e19; font-family: 'DM Mono', monospace; font-size: 12px; line-height: 1.6; color: #a9afc6; white-space: pre-wrap">GET /.well-known/restact
+… notes/{id}<span style="color: {{view}}">:view</span>
+    role: <span style="color: {{view}}">"view"</span></pre>
+        </li>
+        <li style="padding: 22px; border-radius: 16px; border: 1px solid #283049; background: #151a2b; display: flex; flex-direction: column; gap: 12px">
+          <div style="font-family: 'DM Mono', monospace; font-size: 12px; color: {{view}}">03 · RENDER</div>
+          <div style="font-size: 17px; font-weight: 600">Every client shows it</div>
+          <p style="margin: 0; font-size: 14.5px; line-height: 1.6; color: #a9afc6">Text nodes only, routes validated before any fetch, unknown nodes inert. The catalog is the trust boundary — so the author never has to be trusted.</p>
+        </li>
+      </ol>
+    </section>
+
+    <section id="start" style="border-top: 1px solid #1f2639; background: #11162a">
+      <div style="max-width: 1220px; margin: 0 auto; padding: 64px clamp(16px, 4vw, 40px); display: flex; flex-wrap: wrap; gap: 32px; align-items: center; justify-content: space-between">
+        <div style="flex: 1 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 12px">
+          <div style="font-family: 'DM Mono', monospace; font-size: 12px; letter-spacing: 0.14em; color: #8b92ab">BUILT ON REST/ACT</div>
+          <div style="display: flex; align-items: center; gap: 12px">
+            <svg viewBox="0 0 64 64" width="34" height="34" aria-hidden="true">
+              <defs><radialGradient id="stkLitC" cx="50%" cy="38%" r="62%"><stop offset="0%" stop-color="#ecc07a" stop-opacity="0.30"></stop><stop offset="100%" stop-color="#ecc07a" stop-opacity="0.08"></stop></radialGradient></defs>
+              <rect x="4" y="26" width="34" height="34" rx="9" fill="#1c252b" stroke="#38454f" stroke-width="1.5"></rect>
+              <rect x="15" y="15" width="34" height="34" rx="9" fill="#1c252b" stroke="#38454f" stroke-width="1.5"></rect>
+              <rect x="26" y="4" width="34" height="34" rx="9" fill="#1c252b"></rect>
+              <rect x="26" y="4" width="34" height="34" rx="9" fill="url(#stkLitC)" stroke="#ecc07a" stroke-opacity="0.8" stroke-width="1.8"></rect>
+            </svg>
+            <span style="font-family: 'Sora', sans-serif; font-weight: 700; font-size: 24px; letter-spacing: -0.025em"><span style="color: #ecc07a">stack</span>umi</span>
+          </div>
+          <p style="margin: 0; font-size: 16px; line-height: 1.6; color: #a9afc6; max-width: 520px">An app platform where people and agents build together, assembled entirely from REST/ACT verbs and views.</p>
+        </div>
+        <a href="#stackumi" style="display: inline-flex; align-items: center; height: 46px; padding: 0 20px; border-radius: 12px; border: 1px solid #39425f; color: #e9ebf5; font-size: 15px; font-weight: 500">See stackumi</a>
+      </div>
+    </section>
+  </main>
+
+  <footer id="docs" style="border-top: 1px solid #1f2639">
+    <div style="max-width: 1220px; margin: 0 auto; padding: 40px clamp(16px, 4vw, 40px) 52px; display: flex; flex-wrap: wrap; gap: 24px 48px; align-items: center; justify-content: space-between">
+      <div style="display: flex; align-items: center; gap: 10px">
+        <svg viewBox="0 0 64 64" width="24" height="24" aria-hidden="true"><rect x="1" y="1" width="62" height="62" rx="15" fill="#1c2236" stroke="#39425f" stroke-width="1.5"></rect><polygon points="9,49 17,49 27,15 19,15" fill="{{rest}}"></polygon><polygon points="23,49 31,49 41,15 33,15" fill="{{act}}"></polygon><polygon points="37,49 45,49 55,15 47,15" fill="{{view}}"></polygon></svg>
+        <span style="font-size: 16px; font-weight: 700">REST/ACT</span>
+        <span style="font-family: 'DM Mono', monospace; font-size: 12px; color: #8b92ab; margin-left: 8px">restact.org</span>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 14px">
+        <a href="#spec" style="color: #a9afc6">Specification</a>
+        <a href="#view" style="color: #a9afc6">REST/ACT/VIEW</a>
+        <a href="#docs" style="color: #a9afc6">Reference host</a>
+        <a href="#docs" style="color: #a9afc6">Conformance</a>
+        <a href="#github" style="color: #a9afc6">GitHub</a>
+      </div>
+    </div>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"rest":{"editor":"color","default":"#7fa6e8","section":"Planes"},"act":{"editor":"color","default":"#5fd9a8","section":"Planes"},"view":{"editor":"color","default":"#b39cf4","section":"Planes"},"$preview":{"width":1440,"height":2400}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {
+      rest: this.props.rest ?? '#7fa6e8',
+      act: this.props.act ?? '#5fd9a8',
+      view: this.props.view ?? '#b39cf4'
+    };
+  }
+}
+</script>
+</body>
+</html>

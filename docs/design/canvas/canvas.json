@@ -1,0 +1,36 @@
+{
+  "v": 3,
+  "createdOnFiles": { "v": 1, "at": "2026-10-15T12:00:00Z" },
+  "title": "REST/ACT Visual Identity",
+  "launch": { "view": "canvas" },
+  "pages": [],
+  "boards": {
+    "Main.dc.html": { "x": 0, "y": 0, "w": 1440, "h": 1000, "title": "Overview — four directions" },
+    "SignalIdentity.dc.html": { "x": 0, "y": 1420, "w": 1200, "h": 860, "title": "A · Signal — identity" },
+    "SignalHome.dc.html": { "x": 1280, "y": 1420, "w": 1440, "h": 2960, "title": "A · Signal — restact.org", "expand": "fill" },
+    "SpecIdentity.dc.html": { "x": 0, "y": 4790, "w": 1200, "h": 860, "title": "B · Specification — identity" },
+    "SpecHome.dc.html": { "x": 1280, "y": 4790, "w": 1440, "h": 2960, "title": "B · Specification — restact.org", "expand": "fill" },
+    "PlanesIdentity.dc.html": { "x": 0, "y": 8160, "w": 1200, "h": 860, "title": "C · Planes — identity" },
+    "PlanesHome.dc.html": { "x": 1280, "y": 8160, "w": 1440, "h": 2400, "title": "C · Planes — restact.org", "expand": "fill" },
+    "MeteredIdentity.dc.html": { "x": 0, "y": 10970, "w": 1200, "h": 860, "title": "D · Metered — identity" },
+    "MeteredHome.dc.html": { "x": 1280, "y": 10970, "w": 1440, "h": 2700, "title": "D · Metered — restact.org", "expand": "fill" }
+  },
+  "order": [
+    "Main.dc.html",
+    "SignalIdentity.dc.html",
+    "SignalHome.dc.html",
+    "SpecIdentity.dc.html",
+    "SpecHome.dc.html",
+    "PlanesIdentity.dc.html",
+    "PlanesHome.dc.html",
+    "MeteredIdentity.dc.html",
+    "MeteredHome.dc.html"
+  ],
+  "notes": {
+    "rowA": { "x": 0, "y": 1130, "text": "A · Signal — the slash addresses, the colon invokes", "kind": "title1", "maxW": 2720 },
+    "rowB": { "x": 0, "y": 4500, "text": "B · Specification — a sealed cell, written like a standard", "kind": "title1", "maxW": 2720 },
+    "rowC": { "x": 0, "y": 7870, "text": "C · Planes — REST / ACT / VIEW as three layers on one address", "kind": "title1", "maxW": 2720 },
+    "rowD": { "x": 0, "y": 10680, "text": "D · Metered — every run on a budget, built for hostile uploads", "kind": "title1", "maxW": 2720 }
+  },
+  "designSystems": []
+}

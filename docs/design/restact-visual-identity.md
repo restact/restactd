@@ -1,0 +1,113 @@
+# REST/ACT — visual identity (proposal, 2026-10-15)
+
+**Status: four directions to choose from.** Nothing in this repo is restyled by this document. It is
+the record of the options for **restact.org** (no site exists yet) and for the protocol's marks. The
+designs themselves are on the Design canvas *REST/ACT Visual Identity*. That canvas is private
+until it is shared from its Share menu. Its sources are copied under [`canvas/`](canvas/) (the
+`.dc.html` files render in the Design canvas, not standalone). Each direction has two artboards: an
+**identity board** (mark, wordmark, colour, type, parts) and a **restact.org homepage**, a fluid
+page that reflows at phone width.
+
+## What every direction shares with stackumi
+
+stackumi (`stackumi/docs/design/stackumi-visual-identity.md`) is built on REST/ACT, so the two
+should read as one family with two lights. Every direction keeps:
+
+- **Slate grounds and a three-weight ink ramp** in stackumi's family (`#0f1519` / `#e8ecef` and
+  near neighbours), and stackumi's light scheme (`#f4f6f8`–`#ffffff`, ink `#121c24`) where a
+  direction is light.
+- **Rounded tiles at stackumi's corner ratio** (~15/64) as the mark's container.
+- **The register rule:** sans for what people write, mono for what the wire says (routes, verbs,
+  status codes, counts).
+- **One lit thing per screen**, and the 4 px left rule for tone instead of tinted grounds. In D,
+  the good/warning/danger colours are stackumi's own semantics: `#63cc9a` · `#eaa24e` · `#ec7373`.
+
+and never takes **topaz, the plate stack, or Sora**. Those stay stackumi's. REST/ACT draws with
+**characters and strokes** (slash, colon, brackets), and each direction picks its own light and
+display face.
+
+## A · Signal — the slash addresses, the colon invokes
+
+- **Idea.** The protocol in two characters: `/v1/docs/123:wordCount`. The slash addresses the
+  noun; the colon is the joint where data becomes behaviour, so the colon carries the light.
+- **Mark.** 64-unit tile (r15), a 7u round-capped slash in ink, a colon of two 9×9 r2.6 squares in
+  signal cyan. Below 24 px the tile loses its hairline and the colon goes solid.
+- **Wordmark.** Space Grotesk Bold, −0.02em, slashes lit: `REST/ACT`, `REST/ACT/VIEW`.
+- **Colour.** Ground `#0d1418` · `#141c21` · `#1a242a`; ink `#e7edf0` · `#a3b0b8` · `#8794a0`;
+  **signal `#56d5c9`** (10.3 : 1 on ground; links, focus, primary, the colon, GET); **action
+  `#f2906f`** (POST method tags only).
+- **Type.** Space Grotesk (display and body) · JetBrains Mono (the wire).
+- **Homepage.** "Every address can act." A request-anatomy hero, the one-move-on-top-of-REST
+  breakdown, four properties, a VIEW JSON → rendered card, and a `counter.js` deploy.
+- **Best if** restact.org should feel like stackumi's closest sibling: same slate, a cool light
+  where stackumi has a warm one.
+
+## B · Specification — a sealed cell, written like a standard
+
+- **Idea.** Square brackets are the sandbox; the colon (the verb) is the only thing inside and
+  the only colour. Light-first and document-shaped, with § numbering, the draft's real ABNF, and
+  MUST/MUST NOT in the accent.
+- **Mark.** Bracket strokes 5.5u with square ends; colon of two 8×8 squares in ultramarine. The
+  favicon cut is an ink tile with white brackets and a `#8aa4ff` colon.
+- **Wordmark.** IBM Plex Sans SemiBold, −0.015em, all ink, with an optional mono tag naming the
+  document type (`PROTOCOL`, `DRAFT 00`, `HOST`).
+- **Colour.** Paper `#f4f6f8`, sheet `#ffffff`, ink `#121c24` · `#43505b` · `#5a6772`;
+  **ultramarine `#2147d0`** (7.3 : 1 on white; the verb, GET, links); **vermilion `#b8461f`**
+  (5.3 : 1; POST and normative keywords). Dark scheme: stackumi's slate, ultramarine lifts to
+  `#8aa4ff`.
+- **Type.** IBM Plex Sans · IBM Plex Mono.
+- **Homepage.** "A protocol for running strangers' code over HTTP." A metadata card (invoke,
+  deploy, discover, guest contract), the draft's three design goals, §5.1 grammar, the draft's
+  contents, REST/ACT/VIEW client obligations, and the reference host.
+- **Best if** the first job of restact.org is credibility with standards and platform engineers.
+
+## C · Planes — REST / ACT / VIEW as three layers on one address
+
+- **Idea.** Data, behaviour and presentation as three planes on the same address. Makes the full
+  REST/ACT/VIEW family the headline and gives every diagram a colour code.
+- **Mark.** Three slanted bars (8u wide, 34u tall, slant 10 over 34, 14u pitch) in the plane
+  colours, read left to right: data → behaviour → presentation. The mark always shows all three;
+  the wordmark names as much of the family as the surface is about.
+- **Wordmark.** Instrument Sans Bold, −0.025em; each slash takes the colour of the plane it opens.
+- **Colour.** Ground `#0e1220` · `#151a2b` · `#1c2236`; ink `#e9ebf5` · `#a9afc6` · `#8b92ab`;
+  **REST steel `#7fa6e8`**, **ACT mint `#5fd9a8`**, **VIEW violet `#b39cf4`**, all above 7 : 1 on
+  the ground. A plane colour never stands alone; the plane is always named.
+- **Type.** Instrument Sans · DM Mono.
+- **Homepage.** "One address. Data, behavior, and the view." The hero stacks the three planes of
+  one note (its JSON, its verbs, its rendered view), then explains each plane, the
+  deploy → discover → render flow for a view verb, and a "built on REST/ACT" band for stackumi.
+- **Best if** REST/ACT/VIEW is to be presented as a first-class part of the protocol family.
+
+## D · Metered — every run on a budget, built for hostile uploads
+
+- **Idea.** The slash drawn as a meter: five segments, three lit. Every run gets a fixed budget
+  and stops at the line. The fill is fixed; it is a sign, not a gauge.
+- **Mark.** Graphite tile; a 9u slash dashed 6.4/2 into five segments, the first three in budget
+  orange.
+- **Wordmark.** Martian Mono ExtraBold, −0.05em, slashes lit. The whole identity speaks in the
+  system's voice; Hanken Grotesk carries long reading.
+- **Colour.** Graphite `#111312` · `#1b1e1d`; ink `#ecefe9` · `#a7aea7` · `#8a918a`; **budget
+  orange `#ff6a2b`** (6.5 : 1 on graphite; the used part of a budget, the primary action, a cut-off);
+  stackumi's semantics for ok/warn/danger. One texture: the meter stripe, 10 on / 2 off.
+- **Type.** Martian Mono · Hanken Grotesk.
+- **Homepage.** "Run code from strangers. Safely." The hero shows a verb that never returns getting
+  a `408 timeout`, then the capability table (granted / ambient / denied at deploy), the three
+  meters with their real cut-off codes (`429 cpu-budget`, `408 timeout`, `507 memory-limit`),
+  VIEW's text-only rendering, and a one-command start.
+- **Best if** the security story ("assume every upload is hostile") should lead.
+
+## Facts the designs rely on
+
+Every route, status code, ceiling and grammar line on the homepages is taken from this repo:
+`README.md` (tagline, quick start), `spec/draft-byrd-restact-protocol-00.md` (§1.1 goals, §5.1
+ABNF, section titles), `spec/presentation-verbs.md` and `spec/registries/ui-catalog-nodes.md` (view
+verbs, `role: "view"`, `page`/`grid`/`stat`/`card`, client obligations), `docs/http-api.md` (deploy
+query shape, JS deploy), `host/src/http_util.rs` (limit error codes), and `CLAUDE.md` (server
+ceilings: wall 30 000 ms, memory 512 MiB, fuel 100 G). The designs make **no licence claim**; the
+licence is pending. Sample response bodies (`{"words": 1834}`, a reading list) are illustrative.
+
+## Next
+
+Pick a direction (or a mix, e.g. A's mark with C's plane colours for diagrams). The chosen one then
+gets: production SVG assets (mark, wordmark, favicon), light and dark token sets, and the
+restact.org build in the `restact-site` repo.
