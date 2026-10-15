@@ -1,17 +1,21 @@
+---
+status: accepted
+amends: [17]
+summary: >-
+  Verb policy uses the full canonical matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/
+  `claim:`) as OR-lists per action, sharing `Subject::matches` with property ACLs and `$policy`. A new
+  `group:` matcher reads `Principal.groups`. The wire/storage format accepts a string or an array.
+---
 # ADR-0032 — Canonical verb-policy matchers (`role:`/`group:`/`scope:`/`claim:`) + `Principal.groups`
-
-- Status: accepted
-- Date: 2026-06-07
 
 ## Context
 
 [ADR-0007] set out a rich authorization-subject vocabulary and explicitly said "define rich,
-implement a subset." The subset shipped: **verb policy** ([ADR-0017]) was the MOO simple profile —
-each action (`read`/`execute`/`write`) had a `Visibility` of `public` (anyone) or `owner` (the verb's
-owner). Meanwhile the **canonical subject matchers** (`public`/`owner`/`sub:`/`role:`/`scope:`/
-`claim:`, the `Subject` enum) were implemented and already back **per-property ACLs** ([ADR-0020]) and
-the object-level `$policy` ([ADR-0031]). So a deployer could gate object *data* by role/scope/claim,
-but could only gate a *verb* by public/owner.
+implement a subset." **Verb policy** ([ADR-0017]) was the MOO simple profile: each action
+(`read`/`execute`/`write`) was `public` (anyone) or `owner` (the verb's owner). The **canonical
+subject matchers** (`public`/`owner`/`sub:`/`role:`/`scope:`/`claim:`, the `Subject` enum) already
+back **per-property ACLs** ([ADR-0020]) and the object-level `$policy` ([ADR-0031]), so a deployer
+could gate object *data* by role/scope/claim but a *verb* only by public/owner.
 
 This pairs directly with [ADR-0026] Phase 2 (generic OIDC/JWKS verification): once a real IdP delivers
 genuine `roles`/`groups`/`scopes`, verb policy should be able to use them. Two gaps remained: verb
@@ -25,8 +29,9 @@ write}` change from a single `Visibility` to a `Vec<Subject>`: each action is a 
 matchers, and `Policy::allows(action, principal)` grants iff **some** matcher in the list admits the
 principal (default-deny; an empty list admits no one). This is exactly the model `PropAcl` and
 `ObjectPolicy` already use, so the engine (`Subject::matches`) is shared and the three policy surfaces
-now speak one vocabulary. `public`/`owner` remain the defaults (`read`/`execute` = `[public]`,
-`write` = `[owner]`) and the common case. The external `Policy::allows()` API is unchanged.
+now speak one vocabulary. `public`/`owner` remain the common case. A verb born through `POST /v1/modules` is owner-only for
+`read`, `execute` and `write` (`Policy::owner_only`, ADR-0108); `Policy::default_for` keeps the
+public-read/execute, owner-write profile for other sites.
 
 **2. New `group:<g>` matcher + `Principal.groups`.** A dedicated `groups: Vec<String>` on `Principal`
 (not a scalar claim, since groups are multi-valued), populated from a `groups` claim on both the HS256
@@ -68,18 +73,10 @@ OpenAPI extension gains `group:` (it already governed the per-property ACL / `$p
   `Subject::Owner`); `Policy` holds `Vec<Subject>`; `Subject` gains `Group` + `try_parse` (strict).
   `host/src/auth.rs`: `Principal.groups` + `TrustedHeaders.groups_header`. `host/src/store.rs`:
   `DeploymentRecord` policy fields are `Vec<String>` with `de_string_or_vec`. `management.rs`,
-  `wasm_exec/{deploy,lifecycle}.rs`, `process_exec.rs`, `main.rs` updated accordingly.
-- Covered by `policy.rs`/`auth.rs` unit tests (group matcher, OR-list allow/deny, strict parse,
-  groups extraction), an `http_tests.rs` integration test (role OR-list + group via the management
-  plane + invocation, string↔array round-trip, 400 on bad/empty), and the black-box `auth-test.sh`
-  canonical-matchers section.
-- **Roll-forward only across this change.** A new host writes a multi-matcher action as a JSON array;
-  an *older* binary (whose `DeploymentRecord` field is still a `String`) cannot deserialize that array
-  and will refuse the record (the safe direction — it never misreads an OR-list). So once any verb uses
-  a multi-matcher policy, downgrading the host is unsupported; re-policy affected verbs to a single
-  matcher first, or roll forward. A persisted *empty* action list loads as deny-all (fail-closed,
-  recoverable by the owner via `PUT …/policy` since `write` keeps its own list) rather than
-  re-defaulting open. Both are documented in `docs/configuration.md`.
+  `wasm_exec/{deploy,lifecycle}.rs`, `process_exec.rs` and `lib.rs` carry the list form.
+- A persisted *empty* action list loads as deny-all (fail-closed, recoverable by the owner via
+  `PUT …/policy` since `write` keeps its own list) rather than re-defaulting open; documented in
+  `docs/configuration.md`.
 - A verb owner who re-policies `execute` to a role/group list **no longer implicitly retains execute**
   unless they also match it — `execute:[role:editor]` denies the owner-without-the-role. `write`
   still defaults to `[owner]`, so the owner can always re-policy. This is intended (the policy author

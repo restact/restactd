@@ -1,12 +1,16 @@
+---
+status: accepted
+amends: [19]
+summary: >-
+  An optional postgres Cargo feature, selected by RESTACT_DATABASE_URL, lets N stateless nodes share one PostgreSQL: a Store impl plus Coordinator (advisory-lock write exclusion, LISTEN/NOTIFY, single-fire claims) and SharedState (idempotency, operations, quota) seams. Fails safe on TLS; unset is byte-identical to today.
+---
 # ADR-0050 — Optional PostgreSQL backend for active-active horizontal scaling
 
-- Status: accepted
-- Date: 2026-06-13
 
 ## Context
 
 The reference host is single-node by construction: it binds one address, and every piece of shared
-state lives in-process. `CLAUDE.md` even warns "only one instance at a time." To run REST/ACT
+state lives in-process. To run REST/ACT
 **horizontally scaled in a cloud environment** we need N equal nodes behind a load balancer sharing
 one source of truth.
 
@@ -15,9 +19,9 @@ adds execution capacity with no change. The `Executor` seam ([ADR-0019]) does *n
 backend for this. The entire problem is **shared state + cross-node coordination**. Six mechanisms
 that are correct in one process break under N:
 
-1. **Object-write locks** — `ExecCtx::lock_for` is a per-process `HashMap<String, Arc<Mutex<()>>>`
-   (`wasm_exec.rs`). Object writes are read-modify-write serialized by it; across nodes → lost updates.
-2. **Atomic-invocation commit** — `persist_atomic` ([ADR-0046]) takes sorted per-key `lock_for`
+1. **Object-write locks** — object writes are read-modify-write serialized by per-process locks
+   (a striped array, `coordinator.rs`); across nodes → lost updates.
+2. **Atomic-invocation commit** — `persist_atomic` ([ADR-0046]) takes sorted per-key
    guards and commits the whole write set in one process. In-process locks only.
 3. **Event bus** — `EventBus` (`events.rs`) is an in-process `tokio::broadcast` per topic + a replay
    ring + a global tap + a process-local `seq: AtomicU64`. SSE subscribers and subscription delivery
@@ -55,8 +59,8 @@ object_attrs` (the FS index existed only because state filenames are path hashes
 
 The genuinely-distributed concerns that are *not* behind `Store` today: distributed write locks +
 atomic write-set commit, cross-node publish, schedule single-fire claim, and subscription-fire
-dedupe. The in-process default is exactly today's `lock_for` map + a no-op cross-node path; the PG
-impl uses transaction-scoped advisory locks and `LISTEN`/`NOTIFY`. The three write paths
+dedupe. The in-process default is exactly today's striped locks + a no-op cross-node path; the PG
+impl uses session-scoped `pg_advisory_lock` (not `pg_advisory_xact_lock`, see the mechanism table) and `LISTEN`/`NOTIFY`. The three write paths
 (`persist_object_data`, `persist_atomic`, `buffer_foreign_set`) are refactored to commit through a
 single `Coordinator` entry point so the lock+transaction discipline lives in one place — the PG impl
 then runs the whole write set in **one transaction**.
@@ -65,20 +69,20 @@ then runs the whole write set in **one transaction**.
 
 Idempotency single-flight, async operations, and quota tallies. Default impl = today's `BoundedMap`s
 + `Quotas` HashMap; PG impl = rows. Kept separate from `Coordinator` for clarity; the two always
-co-vary (both in-process or both PG), so `main.rs` selects them together in one branch.
+co-vary (both in-process or both PG), so one branch selects them together (`select_fs_coordinator` in `lib.rs` for the Fs side; the cross-process Fs coordinator is [ADR-0072](0072-cross-process-write-coordination.md)).
 
 The `EventBus` is **extended, not replaced**: a `with_transport(Arc<dyn Coordinator>)` hook and a
 `publish_local(ev)` entry point. SSE rings, broadcast, tap, and capture mode are untouched — the PG
 transport republishes cross-node events onto the local bus, the same mechanism the isolation worker
 already uses.
 
-### Schema (one database, embedded migration)
+### Schema (one database, embedded migrations)
 
-`blobs(sha256 pk, bytes bytea)`, `deployments(route pk, record jsonb)`,
+The tables are illustrative; the migrations in `host/src/pg/migrations/` are the source of truth. `blobs(sha256 pk, bytes bytea)`, `deployments(route pk, record jsonb)`,
 `object_attrs(object_path pk, attrs jsonb)`, `registrations(id pk, record jsonb, kind,
 interval_seconds, last_fired_unix)`, `idempotency(ck pk, state, result bytea, owner, created_at)`,
 `operations(id pk, owner, done, cancelled, result bytea, error jsonb, created_at)`,
-`quota_usage(tenant pk, fuel, calls)`, `event_log(seq bigserial pk, topic, name, data, created_at)`,
+`quota_usage(tenant pk, fuel, calls, window_start)` ([ADR-0057](0057-windowed-quota.md)), `event_log(seq bigserial pk, topic, name, data, created_at)`,
 `subscription_fires(sub_id, ev_seq, fired_at, pk(sub_id,ev_seq))`. Only core Postgres features
 (advisory locks, `LISTEN`/`NOTIFY`, `jsonb`, `bigserial`, `hashtextextended`) — **no extensions**, so
 any managed PG works. Whole records are stored as `jsonb` of the existing serde forms so backward-
@@ -104,8 +108,7 @@ compat (e.g. `de_string_or_vec`) is preserved verbatim.
 calling thread on a sync channel — so unlike `block_on` it is panic-safe from ANY context (an async
 reactor worker, a `spawn_blocking` thread, or the isolation worker's plain OS thread, which has no
 ambient runtime). The recv is bounded by `RESTACT_PG_OP_TIMEOUT_MS` so a wedged runtime/DB can never
-pin the calling thread forever (the server `statement_timeout` should fire first). The LISTEN
-connection is held separately from the query pool.
+pin the calling thread forever (the server `statement_timeout` should fire first).
 
 ### Driver
 
@@ -125,9 +128,8 @@ connection is held separately from the query pool.
   stays per-key last-writer-wins (one short write per key). Note this is *write-set* atomicity +
   isolation, not a single all-encompassing transaction over lock+reload+write; the advisory lock
   (not `pg_advisory_xact_lock`) provides the mutual exclusion and the transaction provides the
-  commit guarantee. (This corrected an earlier draft that claimed "one transaction" / blanket
-  "crash atomicity gained"; the realized guarantee is the multi-key commit, matching FsStore's
-  per-key durability for the single-key `conditional` path.)
+  commit guarantee. The realized guarantee is the multi-key commit, matching FsStore's per-key
+  durability for the single-key `conditional` path.
 - **Connection security is fail-safe.** The host defaults the DB connection to `sslmode=require`
   (never a silent plaintext downgrade) and refuses the downgradeable modes
   (`disable`/`allow`/`prefer`) unless `RESTACT_PG_ALLOW_PLAINTEXT=1` (the loopback/dev opt-out);
@@ -138,7 +140,7 @@ connection is held separately from the query pool.
 - **Per-seam DB-error degradation policy.** On a DB error each seam fails in the safer direction for
   its risk: `claim_subscription_fire` fails **closed** (skip — a missed delivery beats a duplicate
   side effect); `idem_claim` fails **closed** (→ `InProgress`, so the HTTP layer 409s and the client
-  retries — review SEC-H3, *resolved*: a transient blip during a double-submit must not let BOTH
+  retries: a transient blip during a double-submit must not let BOTH
   side-effecting actions run, so a refusal beats a double-execute); `op_create` is fail-closed
   (`Saturated`). Quota is the sole fail-**open** seam — the cumulative cap is a soft circuit breaker,
   so a blip opens it (logged `restact.pg.quota read_failed fail_open=true`) rather than blocking
@@ -150,7 +152,7 @@ connection is held separately from the query pool.
   for write-heavy clusters. A hot key serializes its cluster writers through one advisory lock by
   design (the cross-node lost-update guarantee); `statement_timeout` bounds the worst case.
 - **Bounded growth is mandatory.** Postgres rows lose the `BoundedMap` FIFO cap, reintroducing the
-  SEC-M1 unbounded-table DoS unless a background prune job runs: idempotency keys + settled ops are
+  unbounded-table DoS unless a background prune job runs: idempotency keys + settled ops are
   pruned by `RESTACT_PG_RETENTION_SECS`; the `event_log` is kept to the most-recent
   `RESTACT_PG_EVENT_LOG_CAP` rows by seq — a **GLOBAL** most-recent-N window across all topics, coarser
   than the in-memory per-topic 256-entry ring it replaces (a high-volume topic can evict a quiet
@@ -158,8 +160,7 @@ connection is held separately from the query pool.
   `subscription_fires` marker is dropped only once its event has fallen out of that window (keeping the
   dedup window in lockstep with the replay window — so a delivery delayed-but-still-replayable can't
   re-fire). The prune is **leader-elected** (a `pg_try_advisory_lock` per tick) so exactly one node
-  scans/deletes per interval, not N×. The predicate columns are indexed (migration 0002). These are
-  part of the backend, not optional.
+  scans/deletes per interval, not N×. The predicate columns are indexed. These are part of the backend, not optional.
 - **Quota overshoot widens to cluster scale.** The cap stays a *cumulative circuit breaker*
   (`quota.rs`'s soft-cap stance), now bounded by cluster-wide in-flight rather than per-node — a
   larger but still-bounded overshoot, not a hard rate limit. The cross-node usage read fails **open**
@@ -183,26 +184,11 @@ connection is held separately from the query pool.
   is past its gap fires, a loser records nothing. Schedules use a due-based CAS that **every node
   re-runs each ~1s tick** with no backoff — losers get a single 0-row indexed `UPDATE` (cheap), the
   cost of the failover guarantee; a busy cluster pays N×(schedules) cheap CAS attempts per second.
-- **Deployment / operability.** A bad URL or disallowed TLS mode is fatal immediately, but a
-  *transient* connect failure (a slow/restarting/failing-over DB, a cold instance) is retried with
-  bounded backoff (`RESTACT_PG_CONNECT_ATTEMPTS`) so a node doesn't crash-loop on a DB hiccup. `/readyz`
-  probes the store (`SELECT 1`) so an orchestrator drains a node whose DB link is down (rather than
-  routing to one that would fail-open) — wire it as the k8s **readiness** probe, keeping the static
-  `/healthz` as **liveness**. **Capacity:** size Postgres `max_connections` for the per-node steady
-  state ≈ `RESTACT_PG_POOL_SIZE` (16) + `RESTACT_PG_LOCK_POOL_SIZE` (16) + a small dedicated
-  LISTEN-connection pool, × N nodes, **plus** up to `RESTACT_MAX_WASM_INFLIGHT` worker connections
-  under `RESTACT_ISOLATION=process` (each worker now opens a single lazy connection). Front a large
-  cluster with PgBouncer in **session** mode (transaction-mode pooling breaks the session advisory
-  locks `with_locks` relies on).
-- **Migrations are forward-only + append-only.** `sqlx::migrate!` embeds them; the migrator is
-  advisory-lock-guarded so a cold cluster racing the first apply is safe. NEVER edit an applied
-  migration (sqlx records a checksum — every node then fails to start); add a new file (0002 added the
-  prune/op-cap indexes). No down-scripts: roll back with a new forward migration + the DB's own PITR.
-  Schema uses only core features (advisory locks, LISTEN/NOTIFY, jsonb, bigserial, `hashtextextended`)
-  — **PostgreSQL 12+**, no extensions, so any managed Postgres works.
+- **Deployment / operability.** A bad URL or disallowed TLS mode is fatal immediately, while a transient connect failure is retried with bounded backoff. `/readyz` probes the store (`SELECT 1`) and is the readiness probe. Pooling must be **session** mode, because the session advisory locks `with_locks` relies on break under transaction-mode pooling. Capacity sizing and PgBouncer are in [`docs/configuration.md`](../../docs/configuration.md). Migrations are forward-only and append-only (never edit an applied one; sqlx checksums it, and every node would fail to start). The migrator is advisory-lock-guarded, so a cold cluster racing the first apply is safe. There are no down-scripts: roll back with a new forward migration plus the database's own point-in-time recovery. The schema needs PostgreSQL 12+ with no extensions.
+- **No checkpoint.** `PgStore::checkpoint` refuses and discovery withholds `admin-checkpoint` ([ADR-0048](0048-durable-checkpoints-and-host-events.md)); use the database's own backup tooling.
 - **Not advertised in discovery.** A storage/deployment choice like `RESTACT_DATA_DIR`, it changes no
   protocol behavior, so it does not enter `service.features`; the 501-on-unsupported rule does not apply.
-- **Cross-node verb-registry propagation (control plane) is eventually-consistent — and now wired.**
+- **Cross-node verb-registry propagation (control plane) is eventually-consistent.**
   Each node builds its in-memory `Arc<Registry>` once at startup from the shared `deployments` table.
   The DATA plane is active-active — object reads/writes and invoking already-deployed verbs work
   identically on every node. A runtime *deploy* / *remove* / *policy* / *property* change updates the
@@ -216,9 +202,7 @@ connection is held separately from the query pool.
   guarantees above. The propagation is **eventually-consistent** (a brief window between the deploy on
   one node and the reload on the others) and **best-effort** (the record is already durably committed,
   so a lost NOTIFY only delays convergence to the next reconnect reconcile). The operator clean-reset
-  (ADR-0047) is the one control-plane action not yet fully fanned out: a reset + re-bootstrap on one
-  node re-notifies the bootstrap routes, but user-deployed routes wiped by the reset clear on peers
-  only at their next reconnect reconcile.
+  (ADR-0047) converges the same way: a reset + re-bootstrap on one node re-notifies the bootstrap routes, and user-deployed routes the reset wiped clear on peers at their next reconnect reconcile.
 
 ## Consequences
 
@@ -227,7 +211,7 @@ connection is held separately from the query pool.
 - The default and `FsStore`/`MemStore` paths are untouched (feature-gated, env-selected); the
   existing suites stay green on both executor backends, and a single PG node passes conformance +
   spike-smoke.
-- **Process isolation composes with the backend.** Under `RESTACT_ISOLATION=process` the per-request
+- **Process isolation composes with the backend (Phase 8).** Under `RESTACT_ISOLATION=process` the per-request
   worker subprocess inherits `RESTACT_DATABASE_URL` and re-opens the SAME database (a small,
   migration-skipping pool — the parent migrated; no prune loop or event transport, which the parent
   owns), so a worker's `object.set`/`set-at` commits serialize cluster-wide through the same advisory
@@ -236,9 +220,7 @@ connection is held separately from the query pool.
   events are captured and republished by the parent as before.
 - The `Coordinator`/`SharedState` seams are reusable injection points: a future Redis/etcd or other
   coordinator could implement them without touching the protocol layer (the `Executor`-seam precedent).
-- New black-box proof: `scripts/postgres-test.sh` runs two nodes against one Postgres and asserts the
-  six fixes (shared deploy/state, no lost update under concurrent writers, schedule-fires-once,
-  SSE-crosses-nodes, idempotency-replays-cross-node, shared quota).
+- `scripts/postgres-test.sh` runs two nodes against one Postgres and asserts the six fixes.
 
 [ADR-0013]: 0013-consistency-and-transactions.md
 [ADR-0016]: 0016-persistence-content-addressed-store.md

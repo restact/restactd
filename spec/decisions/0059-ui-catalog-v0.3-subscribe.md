@@ -1,18 +1,18 @@
+---
+status: accepted
+summary: >-
+  The v0.3 catalog adds an optional page.subscribe, a list of object paths a client subscribes to over SSE (when event-subscriptions is advertised) and treats purely as an invalidation signal, re-invoking the view on a lifecycle event or gap. refresh stays the time-based fallback. The draft pins the auto-published system event names to onCreate/onChange/onDelete.
+---
 # ADR-0059 — UI catalog v0.3: `page.subscribe` — SSE-driven view invalidation
-
-- Status: accepted
-- Date: 2026-07-15
 
 ## Context
 
 The v0.2 registry entry for `page.refresh` ([ADR-0058](0058-ui-catalog-v0.2.md)) called itself "a
 stand-in for the deferred SSE-driven re-invalidation ([ADR-0039](0039-lifecycle-hooks-and-events.md));
-a later push transport is an additive upgrade, not a redesign." The driving consumer has now
-designed that upgrade: the tabularasa client (`cognitivegears/tabularasa`, ADR-0006
-`spec/decisions/0006-sse-live-updates.md`, approved 2026-07-15) wants live views without the
-steady-state cost of full-view polling.
+a later push transport is an additive upgrade, not a redesign." This ADR is that upgrade, giving live views
+without the steady-state cost of full-view polling.
 
-The server facility is already complete — this change is **docs-only**: content-negotiated SSE on
+The server facility is already complete, so this change is **docs-only**: content-negotiated SSE on
 the data-plane `GET` with a replay ring and gap signal (ADR-0039), the gated `event.publish`
 capability, registered topic subscriptions delivered off the event-bus tap
 ([ADR-0045](0045-schedules-and-subscriptions.md)), and the `event-subscriptions` feature token.
@@ -22,9 +22,8 @@ Three facts shape the contract:
    cannot hear member writes directly.
 2. **Every event is a named SSE event**, and verb-published names are arbitrary, so a generic
    client cannot enumerate them; it can only key on a fixed name set.
-3. **The auto-published system event names were host behavior, not spec text.** The draft said a
-   server "MAY auto-publish a system event" without naming it; a client keying on
-   `onCreate`/`onChange`/`onDelete` would have relied on an undocumented quirk.
+3. **The auto-published system event names must be spec text.** A client keying on
+   `onCreate`/`onChange`/`onDelete` must not rely on an undocumented host quirk.
 
 ## Decision
 
@@ -48,19 +47,15 @@ Three facts shape the contract:
    `event.publish` publish an event named `onChange` to the anchor after mutating any member — an
    ordinary use of the arbitrary-name publish capability), and the recommendation to declare
    `refresh` alongside `subscribe` when staleness matters on servers without the token.
-3. **Protocol draft, {#event-publish}:** one sentence pinning the auto-published system event
+3. **Protocol draft, event-publish section:** the draft pins the auto-published system event
    names to the corresponding lifecycle hook names (`onCreate`/`onChange`/`onDelete`). The
    auto-publish itself stays MAY; only the naming, when it happens, is pinned. This documents
-   existing host behavior (`host/src/wasm_exec.rs`) and changes no behavior anywhere; without it,
-   the registry's client obligation would key on an undocumented quirk.
+   existing host behavior and changes none.
 
-One correction was made against the driving proposal's draft language during review: it claimed
-"published events do not trigger hooks or subscriptions." Only the hooks half is true — lifecycle
-hooks fire on data-plane mutation, never from the event bus — while a published event **is**
-delivered to any registered topic subscription bound to its topic (the draft's Triggers section;
-`host/src/registrations.rs` `deliver_event`, which deliberately rate-bounds the
-publish→fire→publish loop). The authoring guidance states the accurate form; the tabularasa ADR
-carries a matching erratum.
+Published events do not trigger lifecycle hooks (hooks fire on object writes, never from the event
+bus), but a published event **is** delivered to any registered topic subscription bound to its
+topic (`deliver_event` in `registrations.rs`, which rate-bounds the publish→fire→publish loop).
+The authoring guidance states this form.
 
 ## Consequences
 
@@ -76,7 +71,4 @@ carries a matching erratum.
   authoring guidance rather than papered over with a wildcard-subscribe protocol change.
 - **Custom-named verb events are invisible to a conforming client's fixed listener set.** If a
   real need for arbitrary-name or payload-bearing subscriptions emerges, the additive path is a
-  richer entry form in a later registry rev — deferred, not designed now.
-- **The conformance reference implementation owes an implementation:** the tabularasa client
-  (`client/src/render.ts` and siblings) implements `subscribe` next; the single-file demo does
-  not track v0.3.
+  richer entry form in a later registry revision (out of scope here).

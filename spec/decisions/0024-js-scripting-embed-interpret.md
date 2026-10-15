@@ -1,24 +1,26 @@
+---
+status: accepted
+amends: [10, 22]
+summary: >-
+  JavaScript verbs are interpreted, never compiled: one trusted embedded-QuickJS runner component is
+  framed with the stored script and request input and run under the normal limits. Every verb is a wasip2
+  component; the core-module/AssemblyScript path is gone. Syntax is checked at upload in a compile-only mode.
+---
 # ADR-0024 — JavaScript scripting tier: embed-and-interpret, not compile
-
-- Status: accepted
-- Date: 2026-06-01
 
 ## Context
 
 [ADR-0010](0010-language-agnostic-via-mime.md) reserved the language-agnostic story: the upload
 `Content-Type` declares the source language and a host MAY accept non-`application/wasm` languages,
-storing both a source and an executable representation. Until now the reference host's only
-non-Rust on-ramp was **AssemblyScript compiled in the browser** to a plain core wasm module, run
-through a tiny `restact` byte ABI — a second execution path alongside wasip2 **components**
-([ADR-0020], [ADR-0023]). That path had real costs: it was leaf-only (no composition), it carried a
-hand-rolled `(ptr, len)` ABI with its own clamp/DoS surface ([ADR-0022] SEC-C1), and it required the
-author to run a toolchain (in-browser `npx assemblyscript`) before uploading.
+storing both a source and an executable representation. The earlier non-Rust on-ramp, AssemblyScript
+compiled in the browser to a core module with a hand-rolled `(ptr, len)` byte ABI, was a second
+execution path beside wasip2 **components**: leaf-only (no composition), with its own clamp/DoS
+surface, and it required the author to run a toolchain before uploading.
 
-We want JavaScript — the language an AI assistant most readily writes, and the one a non-expert is
-most likely to paste — to be a **first-class server-side tier** with the *same* behaviors as a wasm
-verb (path inheritance, object data, composition, ACLs, limits, runs-as-caller), and we want it
-without standing up a per-upload **compiler**, because compiling untrusted source on the server is a
-fresh, large attack surface against the standing threat model of untrusted, possibly malicious
+JavaScript — the language an AI assistant most readily writes — should be a **first-class server-side
+tier** with the *same* behaviors as a wasm verb (path inheritance, object data, composition, ACLs,
+limits, runs-as-caller), without a per-upload **compiler**: compiling untrusted source on the server is
+a large fresh attack surface against the standing threat model of untrusted, possibly malicious
 uploads ([ADR-0003](0003-untrusted-upload-trust-model.md)).
 
 ## Decision
@@ -45,10 +47,11 @@ script** — never compiling user source on the host.
   an error, never an out-of-bounds read), `eval`s the script, and calls its `invoke` with the input.
   Because the framing rides the existing `invoke(payload)` argument, the **frozen
   `rest-act:plugin@0.1.0` WIT package is untouched** — no new import is added.
-- **Capabilities mirror a wasm verb.** The runner targets the `plugin-object-compose` world and
-  bridges every host capability to a JS global: `log()` / `console.log()` → `host.log`;
+- **Capabilities mirror a wasm verb.** The runner targets the superset world
+  (`plugin-object-compose-event-llm`) and bridges every host capability to a JS global: `log()` / `console.log()` → `host.log`;
   `compose(verb, input)` → `compose.invoke`; `obj.get(k)` / `obj.set(k, v)` /
-  `obj.getAt(path, k)` → the gated `object` interface ([ADR-0023]). A returned string passes
+  `obj.getAt(path, k)` (and the later `setAt`/`shape`/`query`/`path`, `publish`, `caller.*`, `llm`) → the
+  matching gated interfaces ([ADR-0023]). A returned string passes
   through as the response body; a returned object/array is JSON-stringified; `null`/`undefined`
   is an empty body. So a JS verb has the same behaviors as a hand-written wasm verb and is gated by
   the **same** per-verb `allowed_calls` + declared-property ACLs + capability grants + verb policy.
@@ -68,8 +71,7 @@ script** — never compiling user source on the host.
    host import (in the same package, the way `object` was added in [ADR-0023]) through which the host
    hands the stored source to the runner — replacing the in-band frame with a first-class call. The
    frame's leading magic + mode byte give the envelope a stable, fail-closed shape and room for a
-   future versioning convention, so that transition (or any framing change) is detectable. This
-   refinement is tracked in [`DEFERRED.md`](../../DEFERRED.md).
+   future versioning convention, so that transition (or any framing change) is detectable.
 
 2. **A shared runner means a script's WIT world is no longer a per-verb manifest.** For a
    hand-written wasm verb, the component's imported interfaces *are* an auditable, per-verb
@@ -107,7 +109,7 @@ script** — never compiling user source on the host.
   pre-built, audited component removes that surface entirely: there is nothing to compile, and the
   script runs inside the **same wasmtime sandbox under the same fuel/epoch/memory limits** as any
   verb. The runner is the trusted computing base; the script is just data it reads.
-- **Reuse, not a parallel path.** By targeting `plugin-object-compose` and bridging the existing
+- **Reuse, not a parallel path.** By targeting the superset world and bridging the existing
   capabilities, a JS verb is — from the host's perspective — an ordinary component invocation. The
   gating, attenuation, composition budget, data-property enforcement, and process-isolation parity
   ([ADR-0019]) all apply unchanged, with no new host execution path to secure.
@@ -117,25 +119,16 @@ script** — never compiling user source on the host.
 
 ## Consequences
 
-- **AssemblyScript and the core-module byte-ABI execution path are retired (superseded).**
-  AssemblyScript was the *only* user of the plain core-module path and its `restact` `attr_*` byte
-  ABI; with the JS tier interpreted by a component, **every verb is now a wasip2 component** and the
-  host has a single execution path. The data-property *decision logic* that the core path once shared
-  with components (`prop_read` / `prop_write_check`: scope / `final` / ACL, [ADR-0020]) is unchanged
-  and now reached only through the `object` capability and the bare-object data plane
-  ([ADR-0023]); the byte-ABI I/O and its length clamp ([ADR-0022] SEC-C1) are gone with the path.
-  This supersedes the core-module descriptions in [ADR-0020], [ADR-0021], [ADR-0022], and
-  [ADR-0023] (their *decisions* stand; only the now-false "core module / browser-compiled
-  AssemblyScript" execution-path prose is corrected). The `RESTACT_AS_EXAMPLES_DIR` env var and
-  `scripts/build-as-examples.sh` are removed, and `text/x-assemblyscript` uploads now return `415`
-  (`unsupported-language`).
-- **Operator migration.** A durable store written before this ADR may hold AssemblyScript
-  core-module deployment records. Such a record (no source binding, not a component) is **skipped at
-  load** — `index_record` rejects it with a clear message and the host logs `warning: skip
-  '<route>': …` rather than indexing a landmine that would `500`-trap at invoke (the core-module
-  execution path is gone). Those verbs must be **re-deployed** as `application/wasm` or
-  `text/javascript`. The runner-path rename (`RESTACT_AS_EXAMPLES_DIR` → `RESTACT_JS_RUNNER_WASM`)
-  and removed build script are summarized for operators in [`docs/configuration.md`](../../docs/configuration.md).
+- **AssemblyScript and the core-module byte-ABI execution path are retired.** Every verb is a wasip2
+  component with a single execution path. The data-property decision logic (`prop_read` /
+  `prop_write_check`: scope / `final` / ACL, [ADR-0020]) is unchanged and reached only through the
+  `object` capability and the bare-object data plane ([ADR-0023]). The "core module / browser-compiled
+  AssemblyScript" execution-path prose of ADR-0020, 0021, 0022 and 0023 is corrected; their
+  *decisions* stand. `text/x-assemblyscript` uploads return `415` (`unsupported-language`).
+- **Operator migration.** A durable store may still hold AssemblyScript core-module deployment records.
+  Such a record (no source binding, not a component) is **skipped at load**: `index_record` rejects it
+  and the host logs `warning: skip '<route>': …` rather than indexing a verb that would trap at invoke.
+  Those verbs must be re-deployed as `application/wasm` or `text/javascript`.
 - New env var **`RESTACT_JS_RUNNER_WASM`** (default
   `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm`) overrides the runner path; if the
   runner is absent the host starts **without** the JavaScript tier (discovery omits it; a
@@ -146,18 +139,14 @@ script** — never compiling user source on the host.
   row now describes host-interpretation by the embedded runner; the registry intro is broadened to
   permit a language that is *interpreted by a host-provided runtime targeting a frozen
   `rest-act:plugin@0.1.0` world*, in addition to one compiled/transpiled to a component.
-  `text/x-rust` stays aspirational (server-side Rust compilation is still deferred).
+  `text/x-rust` stays aspirational (server-side Rust compilation is not offered).
 - The `source-languages` feature token and `acceptedSourceLanguages` field are advertised in
   discovery; `415` (`restact_code: unsupported-language`) is returned for an unsupported language.
 
-## Still deferred
+## Scope exclusion
 
-- **Server-side Rust (and other AOT) source compilation** remains deferred: unlike interpreting JS,
-  it genuinely requires compiling untrusted source on the server, which needs a *sandboxed compiler*
-  (a container or microVM build step) before it is safe to accept. Tracked in
-  [`DEFERRED.md`](../../DEFERRED.md).
-- The additive, separately-gated **`script` WIT import** (sub-decision 1) that would replace the
-  in-band frame with a first-class host call.
+Server-side Rust (or other AOT) source compilation is not offered: unlike interpreting JS it requires
+compiling untrusted source, which needs a sandboxed compiler (container or microVM build step) first.
 
 [ADR-0003]: 0003-untrusted-upload-trust-model.md
 [ADR-0009]: 0009-layered-capability-interfaces.md

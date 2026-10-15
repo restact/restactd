@@ -131,7 +131,7 @@ impl NativeCtx {
         self.inner.actor.clone()
     }
 
-    // ---- representation negotiation (ADR-0052 Phase 4) -------------------------
+    // ---- representation negotiation (ADR-0053) -------------------------
 
     /// The request `Accept` header value, if any (present on the ROOT frame only).
     /// A native verb negotiates its representation on this (e.g. `application/activity+json`).
@@ -183,7 +183,7 @@ impl NativeCtx {
         )
     }
 
-    // ---- binary object values (ADR-0052 Phase 5) -------------------------------
+    // ---- binary object values (ADR-0053) -------------------------------
 
     /// Read a stored binary object's `(content_type, bytes)` by path, ACL-gated AS the
     /// caller. The platform's binary-read surface for composing verbs — e.g. an

@@ -299,7 +299,7 @@ pub trait Executor: Send + Sync {
 
     /// Store binary `bytes` (with `content_type`) as object `path`'s representation —
     /// the bytes go to the content-addressed blob store, the attrs hold a `$blob`
-    /// reference (ADR-0052 Phase 5). Gated by the object-level write policy. Returns
+    /// reference (ADR-0053). Gated by the object-level write policy. Returns
     /// whether the object was newly created. `RESTACT_MAX_BLOB_BYTES`-capped.
     fn object_put_blob(
         &self,

@@ -1,32 +1,26 @@
+---
+status: accepted
+summary: >-
+  The v0.2 UI catalog batch adds tabs, accordion, progress, meter, image, upload and slideshow nodes, typed form inputs, confirm, table sort and pagination, and page refresh. Two registry-wide rules govern it: object paths are scheme-free same-origin relative paths, and declared validation is advisory only. upload is the first feature-gated node (binary-values). wizard is cut.
+---
 # ADR-0058 — UI catalog v0.2: typed inputs, structure, feedback, and media nodes
-
-- Status: accepted
-- Date: 2026-07-14
 
 ## Context
 
-The UI Catalog Node Types registry ([ADR-0057](0057-presentation-verbs-normative.md)) launched
-with 18 provisional node types (13 at v0, 5 at v0.1) — enough for the CRUD-shaped reference
-applications (the library demo, the habit tracker), but exercised no further. Designing five
-beyond-CRUD applications in the tabularasa repo (a task board, an expense ledger, an event-booking
-flow, a helpdesk, and a photo library — `cognitivegears/tabularasa`, `docs/plans/m4-apps/`)
-surfaced consistent gaps: no typed form inputs (select/date/number/checkbox/…), no client-side
-structure (tabbed or disclosure layouts), no quantitative feedback (progress, thresholds), no
-media (images, upload, slideshows), no destructive-action confirm, no client-side table sort or
-pagination, and no auto-refresh for time-sensitive views.
+The UI Catalog Node Types registry ([ADR-0114](0114-presentation-verbs-normative.md)) launched
+with 18 provisional node types (13 at v0, 5 at v0.1), enough for CRUD-shaped applications.
+Designing beyond-CRUD applications (a task board, an expense ledger, an event-booking flow, a
+helpdesk, a photo library) surfaced consistent gaps: no typed form inputs (select/date/number/
+checkbox/…), no client-side structure (tabbed or disclosure layouts), no quantitative feedback
+(progress, thresholds), no media (images, upload, slideshows), no destructive-action confirm, no
+client-side table sort or pagination, and no auto-refresh for time-sensitive views.
 
-A six-system prior-art review (tabularasa repo, `docs/notes/ui-catalog-prior-art-review.md`)
-grounded the batch: every proposed item except two has precedent in surveyed
-untrusted-UI-vocabulary systems; `meter` and the client-side table sort are deliberate
-beyond-parity extensions; a `wizard` node was the **only no-precedent item** (every surveyed
-system composes or host-owns multi-step flows). The review also reaffirmed the catalog's regex
-ban — two surveyed systems ship unmitigated author-supplied regex validation; the catalog aligns
-with the systems that have none — and found the proposed image posture (relative object paths
-only, no external URLs, no `data:` URIs) stricter than every surveyed system.
-
-The full proposal, field contracts, per-item traceability to exercising screens, and flag
-resolutions are in the tabularasa repo at `docs/plans/m4-catalog-v02-proposal.md`; it was
-approved 2026-07-14 with three rulings (wizard cut; `image.link` added; the rest as proposed).
+A prior-art review of six untrusted-UI-vocabulary systems grounded the batch: every proposed item
+except two has precedent; `meter` and the client-side table sort are deliberate beyond-parity
+extensions, and a `wizard` node was the only no-precedent item (every surveyed system composes or
+host-owns multi-step flows). The review reaffirmed the catalog's regex ban (two surveyed systems
+ship unmitigated author-supplied regex validation) and found the image posture (relative object
+paths only, no external URLs, no `data:` URIs) stricter than every surveyed system.
 
 ## Decision
 
@@ -61,16 +55,15 @@ all entries Since v0.2, Status provisional, under the additive-only rule:
    `binary-values` feature ([ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md));
    when absent the node renders inert with a visible notice. The gating pattern is documented in
    [`../presentation-verbs.md`](../presentation-verbs.md) §5, and `binary-values` is added to the
-   Internet-Draft's feature-tokens registry seed (it was already advertised by the reference host
-   but missing from the seed list).
+   Internet-Draft's feature-tokens registry seed.
 5. **`wizard` is cut.** It was the batch's only no-precedent item, had a single exercising screen,
    the heaviest renderer obligations (a client step state machine, per-step advisory validation,
    focus management), and the worst old-client degradation (an entire registration flow collapsing
    into one inert placeholder). Its exerciser is buildable today as a single form with
-   `submit.confirm`. Deferred, tracked on the tabularasa side; if a flow primitive is ever needed,
+   `submit.confirm`. If a flow primitive is ever needed,
    the drafted contract (step fields = `form.fields[]` by reference; one submit with a union
    payload) is the starting point.
-6. **`image.link` is included** (approved ruling): a verbatim reuse of the `card.link` contract —
+6. **`image.link` is included** : a verbatim reuse of the `card.link` contract —
    route rule, validated before any fetch, pointer + keyboard activation, inert degradation on an
    invalid route — with the `alt` text as the accessible name of the activation target. Two
    exercising screens; the alternative (composing image + text link) leaves the picture itself a
@@ -101,12 +94,7 @@ on shipped with ADR-0053.
 - **The catalog now has a discovery-coupled node.** `upload` is the precedent for feature-gated
   vocabulary; the inert-with-notice pattern is the documented degradation for capability absence,
   distinct from the unknown-type placeholder for vocabulary absence.
-- **The conformance reference implementation owes an implementation.** The tabularasa client
-  (`client/src/render.ts`) implements v0.2 next; the single-file demo
-  ([`../../demo/tabularasa/ui/app.js`](../../demo/tabularasa/ui/app.js)) remains a minimal example
-  and does not track v0.2.
-- **Three behavior choices were pinned to their simplest deterministic option** during quality
-  review, each contract-visible and now normative in the registry: (a) activating a `table` sort
+- **Three behavior choices are pinned to their simplest deterministic option**, each normative in the registry: (a) activating a `table` sort
   resets a paginated view to the first page (sort operates on the full set, so the prior page index
   is meaningless afterward); (b) an `image` whose `src` is missing/invalid or whose fetch fails
   still renders its `caption` below the alt-text placeholder (the caption does not depend on the
@@ -114,4 +102,4 @@ on shipped with ADR-0053.
   directions (past-last → first, before-first → last), matching how autoplay already advances. Each
   is the least-surprising, fully-deterministic reading; alternatives (freeze the page index, drop
   the caption, clamp at the ends) were rejected as either surprising or under-specified.
-- A `catalogVersion` field in discovery remains deferred (unchanged from ADR-0057).
+- A `catalogVersion` field in discovery remains out of scope (unchanged from ADR-0114).

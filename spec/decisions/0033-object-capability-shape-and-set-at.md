@@ -1,14 +1,19 @@
+---
+status: accepted
+summary: >-
+  The `object` capability gains `set-at` (write another object's property, gated exactly as a data-plane PUT
+  by the same caller: object write grant AND property ACL) and `shape`/`shape-at` (read-only, ACL-filtered
+  properties/children/verbs). Additive in the `0.1.0` package; foreign writes commit synchronously at the default `conditional` level (buffered under `atomic-invocation`, ADR-0046).
+---
 # ADR-0033 — Object-data capability increment: introspection (`shape`) + arbitrary-path write (`set-at`)
 
-- Status: accepted
-- Date: 2026-06-07
 
 ## Context
 
 [ADR-0023] introduced the gated `object` capability so a verb can act on the server-side data of the
 object it is bound to: `get`/`set` on `this` and `get-at` to read another object by path, all ACL- and
-scope-aware against the runs-as-caller principal. Two pieces were deliberately deferred there and held
-**reserved** in the [capability-interfaces registry](../registries/capability-interfaces.md):
+scope-aware against the runs-as-caller principal. Two pieces were held **reserved** in the
+[capability-interfaces registry](../registries/capability-interfaces.md):
 
 - **`set-at`** — the *write* counterpart of `get-at` (write a property on another object by path). It
   was deferred as "the confused-deputy case": a verb writing a foreign object must not become a deputy
@@ -17,8 +22,7 @@ scope-aware against the runs-as-caller principal. Two pieces were deliberately d
   rather than only reading names it already knows.
 
 A verb could therefore *read* the object graph (its own data + `get-at` on others) but could neither
-*write* beyond `this` nor *discover* structure. This ADR adds both. (Binary, non-UTF-8 property values
-— the third ADR-0023 increment — remain deferred; see Consequences.)
+*write* beyond `this` nor *discover* structure. This ADR adds both.
 
 ## Decision
 
@@ -39,7 +43,7 @@ shape-at: func(path: string) -> object-shape;   // another object by path
 ```
 
 (The introspection verbs are named **`shape`/`shape-at`**, not `list`, because `list` is a reserved
-WIT keyword — the `list<T>` type. The record groups the three navigation axes the user asked for —
+WIT keyword — the `list<T>` type. The record groups the three navigation axes —
 properties **and** children **and** verbs — so one call yields an object's full shape.)
 
 **1. `set-at` reuses the data-plane write core (the confused-deputy mitigation).** The bound-object
@@ -51,16 +55,20 @@ write is gated **exactly as a data-plane `PUT /v1/<path>` by the same caller** �
 write-policy intersection. A verb is never a confused deputy: it can only write what its
 runs-as-caller principal could write directly. `set-at` additionally rejects the reserved `@`/`$`
 namespaces (a verb may not set another object's `$policy`/`$owner` or forge `@shared` state) and
-`shared`-scoped declared properties (write those through a bound verb's `set`).
+`shared`-scoped declared properties (write those through a bound verb's `set`). The runs-as-caller
+principal must hold the target object's `write` grant (first-writer-owns and the creation gate
+unchanged) **and** the property's ACL — the ACL only narrows (ADR-0112). The `shared` arm of `get-at`
+is likewise read-gated by the object's `read`.
 
-**2. `set-at` writes commit synchronously**, distinct from the bound-object `set` (which buffers and
+**2. `set-at` writes commit synchronously** (under the default `conditional` level), distinct from the bound-object `set` (which buffers and
 merges only if the whole invocation succeeds, ADR-0023). A foreign-object write is an explicit
 external effect, performed under the target's lock with its own atomic RMW (no lock held across a
 nested invocation, so the deadlock-safety rule holds). The returned `result` is therefore
 authoritative — the guest learns the true outcome synchronously, rather than a buffered write that
 might silently fail at merge. The cost is that foreign writes are not rolled back if the invocation
-later traps; this is acceptable (each write was independently authorized for the caller) and
-documented.
+later traps; this is acceptable (each write was independently authorized for the caller). Under
+`RESTACT_CONSISTENCY=atomic-invocation` ([ADR-0046](0046-atomic-invocation-consistency.md)) a foreign
+`set-at` is instead buffered (`buffer_foreign_set`) and commits with the frame, all-or-nothing.
 
 **3. `shape`/`shape-at` are read-only and ACL-filtered**, reusing the same read core (`object_get`'s
 logic was likewise extracted to `ExecCtx::read_object`, so the data plane and the capability share one
@@ -96,17 +104,10 @@ Both scripting tiers expose the increment: the JavaScript runner gains `obj.setA
   `object_set_at` onto `ExecCtx`; `wasm_exec.rs` implements the `object::Host` methods;
   `registry.rs` adds `resolvable_verbs`. The capability-interfaces registry promotes `set-at`/`list`
   from *reserved* to *provisional*.
-- Covered by `obj-probe` (Rust component) + `http_tests.rs` (`shape`/`set-at` incl. the cross-object
-  ACL denial), and the black-box `spike-smoke.sh` across the JS **and** Python tiers.
-- **Still deferred — binary (non-UTF-8) property values.** The frozen `get`/`set`/`get-at`/`set-at`
-  take/return `string`; binary would need new `*-bytes` methods plus a binary encoding in the
-  attribute store (`BTreeMap<String,String>`) and the data-plane representation. Lower value (most
-  property data is text/JSON) and the most invasive of the three; tracked in `DEFERRED.md`.
-## Amendment (restact#284, ADR-0112): `set-at` also needs the object grant
 
-`set-at`'s per-property write ACL no longer replaces the target object's write policy: the
-runs-as-caller principal must hold the object's `write` grant (first-writer-owns and the creation gate
-unchanged) AND the property's ACL. `get-at`'s `shared` arm gains the object's read gate. See ADR-0112.
+## Residual
 
+Per-property binary (non-UTF-8) values: `get`/`set`/`get-at`/`set-at` take and return `string`. Whole-object
+binary values exist via `get-bytes`/`get-bytes-at` ([ADR-0053](0053-data-plane-enablers-query-negotiation-binary.md)).
 
 [ADR-0023]: 0023-object-data-capability.md

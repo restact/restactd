@@ -1,7 +1,10 @@
-# ADR-0053 — Data-plane enablers for the customizable-platform substrate: ordered query primitive, representation negotiation, and binary object values
+---
+status: accepted
+summary: >-
+  The Store gains an ordered, prefix-scoped query primitive (backing GET /v1, the native query and the uploaded-verb query); a per-request Accept/Content-Type negotiation context for native verbs; binary object values stored as content-addressed blobs behind a $blob reference; and a fixed 4096-stripe per-key lock array. Features binary-values and object-binary.
+---
+# ADR-0053 — Data-plane enablers: ordered query primitive, representation negotiation, binary object values, striped per-key locks
 
-- Status: accepted
-- Date: 2026-06-20
 
 ## Context
 
@@ -23,7 +26,7 @@ three *data-plane* capabilities the host lacked:
    model is UTF-8-strings-only (`BTreeMap<String,String>`), so binary had no home.
 
 These three are independent of native verbs (they touch the store, the data plane, and the invoke
-path) but were delivered as one effort with ADR-0052, so they are recorded together here.
+path) and are recorded together with the striped lock array they ride on.
 
 ## Decision
 
@@ -55,7 +58,7 @@ A per-request `RequestContext` (`request.rs`) carries the `Accept` + method and 
 for a per-invocation response `Content-Type`. It is exposed to the ROOT invocation frame via a
 thread-local (the invoke tree runs synchronously on one blocking-pool thread; composed sub-frames do
 not negotiate). A native verb reads `accept()` / `method()` and may `set_content_type(..)`, overriding
-the deploy-time `produces` (`invoke_op` / `invoke_action` read it back via `produced_response`). So a
+the deploy-time `produces` (`invoke_op` / `invoke_action` read it back via `produced_response_with_read_set`). So a
 native `users/{id}:get` returns `application/activity+json` for an AP client and HTML otherwise.
 
 ### 3. Binary / blob object values
@@ -86,37 +89,8 @@ without a new storage subsystem and without touching the frozen WIT.
 
 ## Consequences
 
-- `store.rs` (`Query`/`QueryRow`/`Cursor`/`QueryObject` + `query`/`finish_query`/`page_from_sorted`),
-  `pg/store.rs` (SQL override), `coordinator.rs` (striped locks), `wasm_exec/data.rs`
-  (`query_objects`, `read_object_from_attrs`, `object_put_blob`/`object_get_blob`), `object_list.rs`
-  (rebase), `request.rs` (new), `invoke.rs` + `data_plane.rs` + `main.rs` (negotiation + binary
-  threading), `executors.rs`/`process_exec.rs` (new trait methods; the data plane runs in the parent
-  so isolation delegates to the in-process executor).
-- **Both backends + isolation**: green on `MemStore`/`FsStore`/`PgStore` and `RESTACT_ISOLATION=process`.
-- New env: `RESTACT_MAX_BLOB_BYTES` (blob cap). New discovery feature: `binary-values`.
-- x-restact schema: `binary-values` added to the `featureToken` enum.
-
-## Verification
-
-`scripts/binary-test.sh` (binary PUT/GET round-trip byte-identical, `Content-Type`, ETag, the
-size-cap `413`, JSON PUT unaffected — both backends); `scripts/native-test.sh` (the native `query`
-capability + `Accept` negotiation in-process); unit tests for `Store::query` (ordered/prefix/predicate/
-cursor identical across `MemStore`/`FsStore`), the striped-lock deadlock-safety, `query_objects` ACL
-scoping, and `object_put_blob`/`object_get_blob`/`get_bytes`. The existing suites (`spike-smoke.sh`,
-`conformance-test.sh`) stay green — the `GET /v1` rebase is behavior-preserving.
-
-## Deferred
-
-- **Query**: `order_by` / richer AIP-160 filter (AND/OR, comparisons) on the `GET /v1` HTTP surface
-  (the primitive supports `order_by`; native verbs use it directly); a FsStore secondary sort index;
-  the JSON:API representation document shape.
-- **Per-key write perf**: a property write still rewrites the whole attribute map (`put_attrs_delta` /
-  FsStore value-sharding) — the striped lock map is the perf fix that landed.
-- **Negotiation**: the request context does not cross to an isolation worker (Accept-negotiation by a
-  native verb is in-process); a read-only request-context **WIT** capability for *uploaded* accessors.
-- **Binary**: `set-bytes` (a verb persisting modified binary); binary in the JS/Python tiers; streaming
-  large media (WASI 0.3); blob garbage-collection of orphaned media. *(Shipped: a WIT
-  **`get-bytes`/`get-bytes-at`** for *uploaded* wasm verbs — additive on the frozen `object` interface,
-  feature `object-binary`, with an `restact-sdk` wrapper; exercised by `obj-probe` in
-  `scripts/binary-test.sh` on both backends. Native verbs already had `NativeCtx::get_bytes`.)* Tracked
-  in [`DEFERRED.md`](../../DEFERRED.md).
+- Behavior is identical on `MemStore`/`FsStore`/`PgStore` and under `RESTACT_ISOLATION=process` (the data plane runs in the parent, so isolation delegates to the in-process executor). The request context does not cross to an isolation worker, so `Accept` negotiation by a native verb is in-process.
+- New env: `RESTACT_MAX_BLOB_BYTES` (blob cap). New discovery features: `binary-values` and `object-binary`; both are in the x-restact `featureToken` enum.
+- The per-key lock structure is the fixed striped array, never cleared ([ADR-0047](0047-admin-clean-reset.md) relies on this).
+- Coverage: `scripts/binary-test.sh` and `scripts/native-test.sh` (both backends), plus unit tests for `Store::query` across backends, the striped-lock deadlock safety and `query_objects` ACL scoping. The `GET /v1` rebase is behavior-preserving.
+- **Out of scope:** `order_by` and richer filters on the `GET /v1` HTTP surface (#226), `set-bytes` and blob garbage collection (#227), a request-context WIT capability for uploaded accessors (#231), and streaming large media.

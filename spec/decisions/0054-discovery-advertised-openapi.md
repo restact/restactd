@@ -1,25 +1,24 @@
+---
+status: accepted
+summary: >-
+  Discovery may advertise service.openapi, a URI reference to an OpenAPI 3.1 document of the live surface, with the openapi-document feature token. The reference host serves it unauthenticated at GET /openapi.json, generated from the same redacted descriptors as discovery (so it never reveals more), with a strong ETag and 304.
+---
 # ADR-0054 — Discovery-advertised OpenAPI document
-
-- Status: accepted
-- Date: 2026-07-05
 
 ## Context
 
 The companion OpenAPI extension (`openapi/x-restact-extension.schema.json`) has always let a REST/ACT
 service be *described* by an OpenAPI 3.1 document carrying `x-restact` / `x-restact-verb` members, and
-the discovery document (`GET /.well-known/restact`, {{discovery}}) is the live, machine-readable
+the discovery document (`GET /.well-known/restact`) is the live, machine-readable
 manifest of the server's features and verbs. But nothing tied the two together at runtime: a generic
 client (an MCP bridge, a code-gen tool, an agent skill) that wanted an OpenAPI view of a *live* server
 had to be handed a hand-written `.yaml` **out of band**, which immediately drifts from the deployed
 surface. The discovery document advertised its own location (`service.discovery`) but not an OpenAPI
 one.
 
-The reference host does serve some repository files in dev mode (`site.rs`'s `repo_doc` static
-fallback, which serves files from the CWD), but that is a developer convenience, not a canonical,
-redaction-aware surface derived from the live registry.
+The reference host's `repo_doc` static fallback (off by default, [ADR-0106](0106-builtin-site-off-by-default.md)) is a developer convenience, not a canonical, redaction-aware surface derived from the live registry.
 
-This ADR resolves the standing "discovery should advertise the OpenAPI location" gap. It does **not**
-resolve the separate, still-tracked gap that per-verb *input schemas* are permissive — see Deferred.
+This ADR does **not** resolve the separate gap that per-verb *input schemas* are permissive.
 
 ## Decision
 
@@ -52,7 +51,7 @@ unauthenticated discovery uses. So the generated document can neither drift from
 more than it. The body is serialized once; a strong content-hash `ETag` (`"<sha256>"`, mirroring the
 data plane) supports `If-None-Match` → `304`.
 
-The dev-mode `repo_doc` static fallback is explicitly NOT the canonical OpenAPI surface — this
+The `repo_doc` static fallback is explicitly NOT the canonical OpenAPI surface — this
 generated, registry-derived, redaction-aware document is.
 
 ## Rationale
@@ -67,26 +66,8 @@ payloads) instead of inventing a shape.
 
 ## Consequences
 
-- `host/src/discovery.rs` (`service_config_json` factored out; `openapi` + `openapi-document` added),
-  new `host/src/openapi_doc.rs` (the generator + `GET /openapi.json` handler), `host/src/lib.rs`
-  (module + route). No WIT change (the frozen contract is untouched).
-- x-restact schema: `serviceConfig.openapi` + the `openapi-document` featureToken; the annotated
-  example (`openapi/examples/docs.openapi.yaml`) exercises the new field.
+- `service_config_json` is factored out of `discovery.rs`; `openapi_doc.rs` holds the generator and handler. No WIT change.
+- x-restact schema: `serviceConfig.openapi` and the `openapi-document` featureToken; `openapi/examples/docs.openapi.yaml` exercises the field.
 - New optional feature `openapi-document`; new unauthenticated route `/openapi.json`.
-
-## Verification
-
-Host unit tests (`service_config_json` advertises `openapi` + the token; the generator's document
-shape, `function`→`get` / `action`→`post` mapping, `x-restact-verb` presence, and `ETag`
-determinism) + an in-crate HTTP test (deploy a function + an action, `GET /openapi.json`, assert the
-paths/methods/`x-restact-verb` and the `If-None-Match` 304). `scripts/spike-smoke.sh` asserts the
-discovery advert + the live document + the 304. A feature-gated `conformance/` check
-(`Level::Optional("openapi-document")`) resolves `service.openapi` against the base URL, fetches it,
-and asserts it parses with an `openapi` member + `info.x-restact` and that every discovery verb route
-appears in `paths`. `python3 openapi/scripts/validate.py` validates the schema + example.
-
-## Deferred
-
-- **Per-verb input schemas** remain permissive (`additionalProperties: true`) — deriving a real
-  request schema per verb (e.g. from declared data properties or a future verb input declaration) is a
-  separately tracked spec gap, not resolved here. Tracked in [`DEFERRED.md`](../../DEFERRED.md).
+- Coverage: a feature-gated conformance check (`Level::Optional("openapi-document")`) resolves `service.openapi`, fetches it and asserts the extension members and that every discovery verb route appears in `paths`; `scripts/spike-smoke.sh` asserts the advert, the live document and the 304.
+- **Out of scope:** per-verb input schemas remain permissive (`additionalProperties: true`); deriving a real request schema per verb is a separate spec gap (#239).

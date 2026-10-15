@@ -1,7 +1,9 @@
+---
+status: accepted
+summary: >-
+  An opt-in operator endpoint, POST /admin/reset (RESTACT_ADMIN_RESET, subject matchers; unset means 404), wipes all tenant state and re-runs the startup bootstrap, equivalent to stopping the process, deleting durable state and restarting. The event seq counter, compile caches and the per-key lock stripes survive. Feature admin-reset.
+---
 # ADR-0047 — Operator clean-reset (`POST /admin/reset`, feature `admin-reset`)
-
-- Status: accepted
-- Date: 2026-06-12
 
 ## Context
 
@@ -9,9 +11,8 @@ A long-lived demo or reference host accumulates tenant state across sessions: up
 their blobs, object data, schedules/subscriptions, event replay rings, quota tallies. The only way
 to discard it all was to stop the process and delete the data dir — disruptive for a host that is
 also serving other users, and sometimes impossible for an operator (or an agent acting for one)
-without kill authority over the process. The MOO demo hit exactly this: stray play-session objects
-could only be groomed away one `DELETE` at a time, and the un-deletable residue (event rings, the
-idempotency cache, quota tallies) had no wipe path at all.
+without kill authority over the process. Objects could only be groomed away one `DELETE` at a time,
+and the un-deletable residue (event rings, the idempotency cache, quota tallies) had no wipe path.
 
 This is a generic operator need, not a demo-specific one: any host used for development, demos,
 CI fixtures, or playground deployments wants "make it like a fresh start" without losing the
@@ -29,15 +30,15 @@ process, delete the durable state, start the process"** — without restarting:
   re-persists the whole ring per publish, so wiping only one side would resurrect old events),
   the idempotency cache, the async-operations table, per-tenant quota tallies, and the script
   runtime/source caches. Then the **same idempotent startup bootstrap re-runs** (factored into
-  `bootstrap_all`, called by `main` and the reset handler alike — reseed drift between startup
+  `bootstrap_all`, called by `run()` and the reset handler alike — reseed drift between startup
   and reset is impossible by construction).
 - **Deliberately survives**: the event `seq` counter (replay filters on `seq > after`; resetting
   it would make every client holding an old `Last-Event-ID` silently skip all post-reset events —
   the same reason `EventBus::with_store` resumes it past the persisted max), the async-op counter
   (id uniqueness), the content-addressed `InstancePre`/wasmtime compile caches (keyed by hash of
   immutable bytes — they can never serve wrong code, and they keep the runners warm), and the
-  per-key lock map (an in-flight frame holds an `Arc<Mutex>` cloned from it; clearing would mint
-  a second mutex for the same key and break write serialization). Auth config, feature flags, and
+  per-key lock stripes (`coordinator.rs`'s fixed striped array, ADR-0053; it is never cleared, so
+  an in-flight frame's lock stays valid). Auth config, feature flags, and
   limiters are untouched.
 - **Gating**: OFF by default — without `RESTACT_ADMIN_RESET` the route (OPTIONS included) answers
   404, indistinguishable from no route. The env var's value is a comma-separated OR-list of the
@@ -54,8 +55,9 @@ process, delete the durable state, start the process"** — without restarting:
 
 ## Consequences
 
-- An operator (e.g. the REST/ACT MOO demo) resets a played-out world with one authenticated POST
-  and re-runs its seed — no process kill, no lost auth/warm-up.
+- An operator resets a world with one authenticated POST and re-runs its seed — no process kill,
+  no lost auth/warm-up. On PostgreSQL the reset truncates the shared tables
+  ([ADR-0050](0050-postgres-active-active-backend.md)); peer nodes converge on reconnect.
 - The reset is **best-effort, not crash-consistent**: a data-plane write racing the wipe (already
   past the registry check and its own lock) can land after the wipe and leave residue — the
   FsStore index read-merge-write will faithfully re-index it. Closing this would need a global

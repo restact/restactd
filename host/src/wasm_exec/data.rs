@@ -105,7 +105,7 @@ impl WasmtimeExecutor {
     }
 
     /// Store binary `bytes` (with `content_type`) as object `path`'s representation
-    /// (ADR-0052 Phase 5). Delegates to [`ExecCtx::object_put_blob`].
+    /// (ADR-0053). Delegates to [`ExecCtx::object_put_blob`].
     pub fn object_put_blob(
         &self,
         path: &str,
@@ -1419,7 +1419,7 @@ impl ExecCtx {
         Ok(was_created)
     }
 
-    /// Store `bytes` as the BINARY representation of object `path` (ADR-0052 Phase 5):
+    /// Store `bytes` as the BINARY representation of object `path` (ADR-0053):
     /// the bytes go to the content-addressed blob store (dedup'd), and the object's
     /// attrs hold a small reference (`$blob`/`$blob-type`/`$blob-size`) — so the per-
     /// object size cap and whole-map rewrite apply only to the tiny reference, not the
@@ -1540,7 +1540,7 @@ impl ExecCtx {
     /// `(content_type, bytes)` from the blob store — gated by the object-level read
     /// policy against `principal`. `None` if the object is absent, not binary, or
     /// read-denied (absent-indistinguishable). Backs the data-plane binary GET and the
-    /// native `get_bytes` (ADR-0052 Phase 5).
+    /// native `get_bytes` (ADR-0053).
     pub(crate) fn object_get_blob(
         &self,
         path: &str,
@@ -2825,7 +2825,7 @@ pub(crate) fn check_object_write(
 
 /// The per-object size caps, applied to the candidate post-merge map (shared by
 /// `write_object_props` and the atomic-invocation buffered/commit paths).
-/// The per-blob size ceiling for binary object values (ADR-0052 Phase 5),
+/// The per-blob size ceiling for binary object values (ADR-0053),
 /// `RESTACT_MAX_BLOB_BYTES` (default 8 MiB). Bounds a single media upload; the bytes
 /// live in the content-addressed blob store, so this is independent of the per-object
 /// attribute-map cap (which only sees the tiny `$blob` reference).

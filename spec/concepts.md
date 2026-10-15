@@ -378,11 +378,6 @@ advertised. A client never assumes an unadvertised feature; a verb MAY declare w
 what lets one implementation be a thin stateless FaaS gateway and another a full transactional
 real-time world server — both conformant, running the same verbs where requirements match.
 
-## 12. Sequencing **[ADR-0004]**
-
-Spike → spec → implementation. The Phase 1 spike is complete (see `spike-findings.md`); the
-Internet-Draft (Phase 2) is written against it.
-
 ## 13. Alignment with Google AIP & JSON:API **[ADR-0011]**
 
 REST/ACT is positioned as a **compatible extension of the Google API Design Guide (AIP)** — it

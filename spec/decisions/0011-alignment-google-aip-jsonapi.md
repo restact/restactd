@@ -1,7 +1,11 @@
+---
+status: accepted
+summary: >-
+  REST/ACT is a compatible extension of Google AIP, inheriting its naming, masks, pagination and
+  operations conventions in camelCase. Errors are RFC 9457, JSON:API is an optional representation,
+  and system fields use a $ prefix.
+---
 # ADR-0011 — Align with Google AIP; RFC 9457 errors; optional JSON:API
-
-- Status: accepted
-- Date: 2026-05-29
 
 ## Context
 
@@ -17,9 +21,12 @@ colon-verb at the *end* of a path and is silent on what follows, so REST/ACT's r
 valid REST/ACT endpoint.
 
 Inherit from AIP: resource naming (122), standard methods → HTTP verbs (131–135), custom-method
-colon + naming + GET/POST rules (136), field masks `update_mask`/`read_mask` (161), pagination
-`page_size`/`page_token` (158), `filter` (160) and `order_by` (132), and the operations object
-fields `done`/`result`/`error`/`metadata` (151) on the async `/operations/{id}` resource.
+colon + naming + GET/POST rules (136), field masks (161), pagination (158), `filter` (160) and
+ordering (132), and the operations object fields `done`/`result`/`error`/`metadata` (151) on the
+async `/operations/{id}` resource. Query parameters and members are spelled **camelCase**, not
+AIP's snake_case: `readMask`, `updateMask`, `pageSize`, `pageToken`, `nextPageToken`, `orderBy`.
+The host also accepts the AIP snake_case spelling of the masks (`read_mask`, as ADR-0038 specifies for
+`GET /v1`).
 
 **Adapt to HTTP-native** where AIP uses body fields (gRPC has no headers): concurrency via `ETag`
 + `If-Match`/`If-None-Match` (RFC 7232, `412` on mismatch) instead of an in-body etag; HATEOAS via
@@ -27,7 +34,7 @@ fields `done`/`result`/`error`/`metadata` (151) on the async `/operations/{id}` 
 
 **Errors: RFC 9457** stays primary; add an `errors` array extension with JSON:API-style
 `source.pointer`/`source.parameter` for multi-field validation. AIP-193's gRPC `Status` is not
-adopted (document a `restact_grpc_code` mapping for interop).
+adopted; an optional `restact_grpc_code` member carries the `google.rpc.Code` name for interop.
 
 **Representations:** native = plain JSON keyed by path. Offer **JSON:API**
 (`application/vnd.api+json`) as an optional, content-negotiated representation for `relationships`
@@ -48,7 +55,5 @@ considered and declined to preserve JSON:API compatibility).
 
 ## Consequences
 
-- Phase 2 Internet-Draft adopts these conventions and closes the prior gaps (concurrency,
-  pagination, partial responses, HATEOAS links).
-- System-field prefix is **`$`** (confirmed 2026-05-29).
-- A `restact_grpc_code` ↔ `google.rpc.Code` mapping table is an informative appendix.
+- The Internet-Draft adopts these conventions (concurrency, pagination, partial responses,
+  HATEOAS links).

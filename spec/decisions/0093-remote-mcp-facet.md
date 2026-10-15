@@ -1,14 +1,13 @@
+---
+status: accepted
+summary: >-
+  An optional MCP facet mounts at /mcp on the host's own router (RESTACT_MCP=1, off by default), speaking Streamable HTTP statelessly via rmcp. It authenticates through the ordinary identity chain, refuses sub-tokens centrally, and exposes a fixed four-tool set (invoke_verb, list_verbs, list_objects, get_object), never per-route tools. Advertised as mcp-facet only when enabled.
+---
 # ADR-0093 — Remote MCP facet (feature `mcp-facet`)
 
-- Status: accepted 2026-08-21 — implemented on branch `adr-0093-remote-mcp-facet-impl`, [PR #82](https://github.com/cognitivegears/restact/pull/82): RESTACT_MCP-gated /mcp via rmcp 3.1 StreamableHttpService, stateless, four coarse tools, identity-chain auth, sub-tokens centrally refused.
-- Date: 2026-08-21
-- Feature token: `mcp-facet` (new; Specification Required registry addition)
+- Feature token: `mcp-facet` (Specification Required registry addition)
 
 ## Context
-
-This is an incoming ask from the downstream consumer (`cognitivegears/tabularasa`, its
-agent-integration program). File:line cites below are at rev `607b170` (the downstream pin,
-2026-08-18).
 
 A REST/ACT server today speaks exactly one machine protocol: its own HTTP plane. An agent
 that wants to drive one has two options, both mediated:
@@ -16,9 +15,8 @@ that wants to drive one has two options, both mediated:
 1. **The verbsmith stdio bridge** (`mcp/`) — a *client-side* MCP server: a local child
    process spawned by the agent harness (stdio transport), holding the host base URL and
    bearer in its own environment, translating MCP `tools/call` into HTTP. It works — the
-   downstream consumer's entire live-agent loop runs through it — but it is structurally
-   local: it requires a checkout and a Rust build next to the agent (`make verbsmith`
-   downstream), it cannot serve a *remote* MCP client at all (stdio has no network story),
+   consumer's entire live-agent loop runs through it — but it is structurally
+   local: it requires a checkout and a Rust build next to the agent (a separate build step), it cannot serve a *remote* MCP client at all (stdio has no network story),
    and each agent deployment carries its own bridge binary and configuration.
 2. **Raw HTTP** — every REST/ACT route is plain HTTP, so any agent could be taught the
    protocol by prompt. In practice this means re-teaching discovery, verb kinds,
@@ -39,36 +37,27 @@ over its existing HTTP listener would be directly usable by any remote MCP clien
 sidecar process, no second port, no second credential story — the same bearer, the same
 authorization evaluation, the same discovery document as ground truth.
 
-Two pieces of downstream evidence shape the tool-surface decision (D4):
+Two pieces of evidence shape the tool-surface decision (D4):
 
-- **Dynamic per-route tools measurably collapse model tool choice.** The downstream
-  consumer's 2026-08-18 credentialed eval (run
-  `eval-2026-08-18T05-46-12-766Z-ccc37ac0…`, recorded in its `agent/evals/results/` and
-  `DEFERRED.md`) scored **1/6 on its capability floor versus an 11/11 baseline** when
-  OpenAPI-enriched dynamic per-route tools were present-but-miswired: the model's tool
-  choice flipped almost entirely onto the enriched per-route tools (a raw-SDK census
-  counted **zero** `invoke_verb` calls) and away from the generic tools that worked. The
-  follow-up run at pin `607b170` (12/12, floor 6/6) recovered with a healthy mix — but the
-  episode demonstrates that a large, generated, per-route tool surface *dominates* model
-  attention and is a reliability liability, not a convenience.
+- **Dynamic per-route tools measurably collapse model tool choice.** A downstream agent
+  evaluation found that present-but-miswired generated per-route tools captured model tool
+  choice and collapsed task success, while the small generic set carried the baseline. A large,
+  generated, per-route tool surface *dominates* model attention and is a reliability liability.
 - **The generic-tool surface is proven.** The verbsmith bridge's small built-in set —
-  `invoke_verb` (route + input, template-aware since PR #79/#80), `list_objects`,
-  `get_object` (`mcp/src/tools.rs:108-149`) — carried the downstream consumer's entire
-  11/11 baseline before any dynamic tool was callable at all.
+  `invoke_verb` (route + input, template-aware), `list_objects`, `get_object` (`mcp/src/tools.rs`)
+  — carried a full agent baseline before any dynamic tool was callable.
 
 ## Decision
 
 **D1 — an optional, env-gated MCP facet mounted at `/mcp` on the host's own router.** When
 enabled, `restact_host::run` mounts an MCP server endpoint at `/mcp` on the same axum
-router (axum 0.8, `host/Cargo.toml:43`) and the same listener as the rest of the host —
+router (axum 0.8) and the same listener as the rest of the host —
 no second port, no second process. Implementation vehicle: the official Rust MCP SDK,
 **rmcp 3.1.x**, whose `StreamableHttpService` (feature `transport-streamable-http-server`)
 is a `tower::Service` mountable directly via `Router::nest_service("/mcp", …)`. The facet
-is **off by default** and enabled by a single env gate (working name `RESTACT_MCP=1`; the
-implementing PR owns the exact spelling). Rationale for opt-in: this is a brand-new ingress
-onto an existing authority surface; an operator should turn a new door on deliberately, and
-the downstream deployment doctrine (acknowledged off-box postures) composes better with an
-explicit switch. This mirrors the events plane's env posture (`RESTACT_DISABLE_EVENTS`)
+is **off by default** and enabled by a single env gate, `RESTACT_MCP=1`. Rationale for opt-in:
+this is a brand-new ingress onto an existing authority surface; an operator should turn a new
+door on deliberately. This mirrors the events plane's env posture (`RESTACT_DISABLE_EVENTS`)
 in mechanism, inverted in default because events ship mature and this ships new.
 
 **D2 — Streamable HTTP transport only, stateless.** The facet speaks the MCP
@@ -93,9 +82,10 @@ unauthenticated caller resolves to the anonymous principal exactly as it would o
 
 - On an anonymous-open host, the facet is anonymous-open too — the same posture, one more
   door. Operators gate the facet with the same perimeter they gate the HTTP plane with.
+- **Delegated tokens ([ADR-0109] D7) are refused at the facet too**, as are the sub-tokens below.
 - **Path-scoped sub-tokens ([ADR-0092], v1-narrowed) are refused at the facet.** A
   sub-token's entire v1 authority is exactly one operation — a direct `GET`/`HEAD` read of
-  an in-scope stored representation — and the amendment's central deny gate already refuses
+  an in-scope stored representation — and the central deny gate already refuses
   sub-tokens on embedder-registered routes precisely because downstream surfaces cannot be
   trusted to re-derive confinement. The facet is the same class of surface: sub-tokens are
   refused centrally, before any MCP dispatch.
@@ -104,21 +94,23 @@ unauthenticated caller resolves to the anonymous principal exactly as it would o
   clients arrive credential-less. This facet's v1 consumers are configured clients that
   already hold a bearer. Adding PRM later is purely additive (a metadata document plus an
   issuer delegation) and changes nothing about D3's enforcement path.
-- Per the MCP transport spec's DNS-rebinding guidance, the facet validates `Origin` when
-  one is present: a browser-origin request is refused unless the deployment's existing CORS
-  configuration ([ADR-0041]) admits that origin. Non-browser MCP clients send no `Origin`
-  and are unaffected.
+- Per the MCP transport spec's DNS-rebinding guidance, the facet is meant to validate `Origin`
+  against the deployment's CORS configuration ([ADR-0041]). **Known gap (restact#324):** with
+  `RESTACT_CORS_ALLOW_ORIGIN` unset or `*` the allowed-origins list is empty, the underlying
+  transport then skips Origin validation, and allowed hosts are disabled, so a default host has
+  no Host/Origin check at `/mcp`. Only a configured specific-origin list gets the check.
+  Non-browser MCP clients send no `Origin`.
 
 **D4 — the tool surface is coarse, stable, and derived from discovery — never per-route.**
 `tools/list` returns a **fixed, small set**, identical for every caller and every
 connection (the 2026-07-28 prohibition on per-connection tool lists makes anything else
-non-conformant; the downstream eval evidence above makes anything else unwise). v1 set,
-mirroring the verbsmith bridge's proven built-ins (`mcp/src/tools.rs:108-149`) by name
+non-conformant; the evaluation evidence above makes anything else unwise). v1 set,
+mirroring the verbsmith bridge's proven built-ins (`mcp/src/tools.rs`) by name
 where a counterpart exists:
 
 - **`invoke_verb`** — invoke any verb by its **concrete** route (`route`, `input`):
   function → GET, action → POST. Kind resolution is template-aware exactly as the bridge's
-  `Catalog::kind_for_route` (PR #79): the caller supplies the concrete instantiation
+  `Catalog::kind_for_route`: the caller supplies the concrete instantiation
   (`ws/w1:rowCreate`), never a template spelling, and the facet resolves it against the
   discovery document's advertised routes — an unknown route refuses without touching the
   data plane.
@@ -140,9 +132,10 @@ Deliberately **absent** from v1: raw data-plane writes (`put_object`/`delete_obj
 deploy-class tools (`deploy_verb`/`delete_verb`). Mutation in a well-formed REST/ACT
 application flows through action verbs, which `invoke_verb` fully reaches under the
 caller's own execute grants; the raw write and deploy planes are the sharpest capabilities
-the host has, and the bridge itself only exposes them behind explicit client-side gates
-(`VERBSMITH_ALLOW_DATA_WRITES`, `VERBSMITH_ALLOW_DEPLOY`, `mcp/src/tools.rs:104-120`). A
-later version MAY add them behind a server-side opt-in; starting without them keeps the new
+the host has, and the bridge itself exposes them behind client-side opt-out gates
+(`VERBSMITH_ALLOW_DATA_WRITES`, `VERBSMITH_ALLOW_DEPLOY`, both default to allowed). The facet has no facet-level connection or request ceiling beyond the principal's
+metering (D6.4), and an anonymous-open host gets the same posture as its HTTP plane
+(operator-gated at the perimeter). A later version MAY add them behind a server-side opt-in; starting without them keeps the new
 ingress's v1 blast radius at "what the caller's verbs already permit."
 
 **D5 — the feature token `mcp-facet`.** Advertised in `service.features` **only when the
@@ -194,9 +187,7 @@ this token or contract-changing under a new one, per D5.
 - Statelessness forgoes MCP's session-resumption and server-push affordances; if a future
   consumer needs server-initiated flows (elicitation, subscriptions), that lands as a
   deliberate stateful extension, likely under a new token.
-- The feature-token registry row and the `x-restact-extension.schema.json` enum entry land
-  with this proposal (the [ADR-0087] filing shape); draft §-text and the `/mcp` route
-  documentation land with the implementing change (the [ADR-0084]/[ADR-0089] sequencing).
+- The registry row for `mcp-facet` in `spec/registries/feature-tokens.md` is the normative token text.
 - Conformance: the facet is optional, so the minimal-core conformance surface
   ([ADR-0015]) is untouched; a facet-enabled host gains facet-specific conformance
   obligations (D2/D3/D4/D6) testable over plain HTTP.
@@ -219,8 +210,7 @@ this token or contract-changing under a new one, per D5.
 - **Dynamic per-route tools at the facet** (the bridge's catalog model). Rejected twice
   over: the 2026-07-28 revision prohibits per-connection tool lists, and per-*principal*
   route visibility would make any honest dynamic list per-connection in effect; and the
-  downstream 2026-08-18 eval measured the failure mode (floor 1/6, tool choice captured by
-  the generated tools). The generic surface is the proven one.
+  evaluation evidence in Context shows the failure mode. The generic surface is the proven one.
 - **Do nothing** (stdio bridge suffices). Rejected: stdio structurally cannot serve a
   remote MCP client, and the class of consumers that motivated this ask (hosted agent
   platforms, MCP connectors) only speak remote transports.
@@ -228,27 +218,7 @@ this token or contract-changing under a new one, per D5.
   and server-push that no v1 flow uses (D7), at the cost of session state that fights the
   process-isolation execution model. Additive later if a consumer materializes.
 
-## Open questions for the upstream maintainer
-
-1. **Env-gate spelling and polarity** — `RESTACT_MCP=1` opt-in is this draft's position
-   (D1 states why); if the project prefers default-on with `RESTACT_DISABLE_MCP`, D5's
-   conditional token advertising absorbs either choice.
-2. **`list_verbs` vs. MCP resources** — v1 serves discovery through a tool because tool
-   support is universal across MCP clients while resource support is not. If the project
-   would rather also (or instead) expose the discovery document as an MCP resource, that
-   is additive and this draft takes no position beyond "the tool must exist."
-3. **Facet-specific rate limiting** — D6.4 inherits the principal's existing metering. Is
-   a facet-level connection/request ceiling (independent of principal quotas) wanted as a
-   DoS courtesy on the new parser surface, and if so, is the quota machinery the home (the
-   [ADR-0092] mint-limit precedent)?
-4. **Anonymous-host posture** — D3 permits the facet on an anonymous-open host (same
-   posture as the HTTP plane, operator-gated at the perimeter). If the project would
-   rather refuse to enable the facet without an authn mode configured, that is a stricter
-   legal position; this draft prefers posture parity with the plane it fronts.
-
 [ADR-0015]: 0015-conformance-minimal-core.md
 [ADR-0041]: 0041-cors-for-browser-clients.md
-[ADR-0084]: 0084-identity-invoker.md
-[ADR-0087]: 0087-secrets-backend-and-mediated-mount.md
-[ADR-0089]: 0089-verb-deployment-history.md
 [ADR-0092]: 0092-path-scoped-sub-tokens.md
+[ADR-0109]: 0109-delegated-tokens.md

@@ -2976,7 +2976,7 @@ fn deny_anonymous_mutation(
 
 /// `GET /v1`: list the caller's readable objects (the noun collection; ADR-0028),
 /// paginated via `?pageSize`/`?pageToken` (AIP-158) and optionally refined with
-/// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0029.
+/// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0038.
 /// Mirrors the data-plane arm of `handle_v1` — authenticate, then run the listing
 /// (which does synchronous FsStore I/O) off the async runtime thread.
 ///
@@ -3017,7 +3017,7 @@ async fn list_objects_handler_inner(
     }
     let page_size = params.get("pageSize").and_then(|s| s.parse::<usize>().ok());
     let page_token = params.get("pageToken").cloned();
-    // AIP-160 `filter=` and AIP-161 `read_mask=` query refinement (ADR-0029).
+    // AIP-160 `filter=` and AIP-161 `read_mask=` query refinement (ADR-0038).
     let filter = params.get("filter").cloned();
     let read_mask = params
         .get("read_mask")
@@ -3684,13 +3684,12 @@ async fn handle_v1_inner(
                             }
                         };
                         access_log(method.as_str(), &format!("/v1/{path}"), &who, resp.status());
-                        // Returning HERE (an accessor served the CRUD request) is also
-                        // what keeps lifecycle hooks (ADR-0035) from firing on
-                        // accessor-mediated writes — `fire_lifecycle_hook` lives only in
-                        // `data_plane_op` below, which this early return bypasses. That
-                        // (plus capability writes going through `object`, not the data
-                        // plane) is the structural recursion bound: a hook can't trigger
-                        // a hook. Do not move hook firing above this return.
+                        // Returning HERE (an accessor served the CRUD request) means the
+                        // data-plane mutation path (`data_plane_op` below, which fires
+                        // `on_object_write`/`on_object_delete`) is bypassed, so the HTTP
+                        // request itself fires no lifecycle hook (ADR-0039). Hooks DO
+                        // fire on an accessor's own `object.set`/`set-at` writes; the
+                        // hook→write→hook recursion is bounded by `MAX_HOOK_DEPTH`.
                         return resp;
                     }
                 }

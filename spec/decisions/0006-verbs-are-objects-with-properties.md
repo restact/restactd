@@ -1,15 +1,19 @@
+---
+status: accepted
+summary: >-
+  A verb is an object with properties. /obj:verb invokes it, and /obj:verb/<property> operates on
+  a property such as code, policy or meta with ordinary HTTP methods. Property names are
+  recommended and registered, not mandatory.
+---
 # ADR-0006 — Verbs are addressable objects with properties
-
-- Status: accepted
-- Date: 2026-05-29
 
 ## Context
 
 Clients need to operate on a verb's *program* (read/upload/remove code), not just execute it —
 e.g. `GET` the code, `PUT` new code. We considered: (a) hard-coded sub-resources (`/code`,
 `/policy`, `/meta`); (b) a one-slash-distinct definition URI (`/obj/:verb`); (c) method-based
-overloading on `/obj:verb` (GET=code, POST=invoke), which would reverse [ADR-0001]'s
-GET-invokes-a-function.
+overloading on `/obj:verb` (GET=code, POST=invoke), which would reverse
+[ADR-0001](0001-url-verb-convention.md)'s GET-invokes-a-function.
 
 ## Decision
 
@@ -31,13 +35,14 @@ guessed. Each property is governed by the verb's policy (`read-code`, `write-cod
 
 - Collapses "the program's facets" into the same object/property idea already used for nouns —
   one concept instead of a special case.
-- Keeps invocation clean and preserves cacheable `GET`-functions ([ADR-0001] unchanged) while
-  still letting `GET /obj:verb/code` return source.
+- Keeps invocation clean and preserves cacheable `GET`-functions
+  ([ADR-0001](0001-url-verb-convention.md) unchanged) while still letting `GET /obj:verb/code`
+  return source.
 - Convention-not-requirement matches the project's "define rich, implement a subset" principle:
   an execution-only host exposes no properties; a MOO-grade host exposes many.
 
 ## Consequences
 
 - The normative grammar is tiny: `/obj`, `/obj:verb`, `/obj:verb/<prop>`.
-- A registry of well-known verb-property names is an IANA-style deliverable (Phase 3).
-- `OPTIONS` and discovery must report supported properties/methods.
+- The registry of well-known verb-property names is `spec/registries/verb-property-names.md`.
+- `OPTIONS` and discovery report supported properties/methods.

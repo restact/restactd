@@ -1,12 +1,11 @@
+---
+status: accepted
+summary: >-
+  UI catalog v0.13 mints chartView, a single node with four frozen kinds (bar, line, area, scatter) over verb-declared series. Each finite value maps to exactly one mark on a linear scale; clients compute no new information (no binning, stacking, aggregation or trend) and build SVG only from trusted shell code. Declared y bounds widen but never clip. It carries move/remove facets.
+---
 # ADR-0090 — UI catalog v0.13: the `chartView` node
 
-- Status: proposed
-- Date: 2026-08-11
-
 ## Context
-
-This is an incoming ask from the downstream consumer (`cognitivegears/tabularasa`, its M19
-verb-lifecycle milestone), whose owner approved this text on 2026-08-11.
 
 The catalog has no general chart node; `barChart` is single-series and CSS-width-driven.
 Downstream products want agent-shipped visualizations without waiting for (or resorting to) a
@@ -27,8 +26,9 @@ part-of-whole at small n is already served by `progress`/`meter`/`stat`), **hist
 (cumulative summing is client-side arithmetic over multiple values — kept out of v1 to keep
 D3's "no derived information" claim airtight; grouped bars cover the comparison need).
 
-**D2 — the node contract** (all fields subject to the registry's standing rules: additive-only,
-malformed-input never-throw, non-array → `[]`, text rule, identity rule):
+**D2 — the node contract** (the normative field table is in `spec/registries/ui-catalog-nodes.md`;
+all fields are subject to the registry's standing rules: additive-only, malformed-input
+never-throw, non-array → `[]`, text rule, identity rule):
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
@@ -73,7 +73,7 @@ obligation includes emitting **non-text DOM** (SVG elements) from verb data. The
 untouched because no verb string ever reaches markup: strings become text nodes; numbers reach
 attributes only after numeric validation. The normative implementation posture: SVG is built
 exclusively by trusted shell code via `createElementNS`/`setAttribute` against a fixed
-tag/attribute allowlist (the consumer's icon-path discipline); no string-built markup path may
+tag/attribute allowlist (the same discipline icon paths follow); no string-built markup path may
 exist.
 
 **D7 — facets: `move` + `remove` minted at registration.** Unlike `diffView` (toolbar/card
@@ -90,11 +90,11 @@ versioning mechanism; no token, no gate.
 ## Consequences
 
 - Catalog v0.13, 39 node types.
-- Downstream clients that adopt it take on an SVG-builder obligation with an allowlist and a
+- Clients that adopt it take on an SVG-builder obligation with an allowlist and a
   trust-boundary entry; clients that don't stay conforming via the placeholder.
 - The spec is compact by construction (numbers + short strings): a 2-series × 100-point chart
-  is ~2–3 KB of JSON — comfortably inside downstream result-envelope caps; a verb that emits
-  thousands of points hits those caps' own honest overflow handling, which is the intended
+  is ~2–3 KB of JSON — comfortably inside result-envelope caps; a verb that emits thousands
+  of points hits those caps' own honest overflow handling, which is the intended
   pressure toward pre-aggregation in the verb.
 - Docs-only: no WIT, no OpenAPI, no host code, no js-runner change — and **no feature token**
   (catalog nodes don't mint tokens; the unknown-type inert placeholder is the versioning

@@ -144,7 +144,7 @@ pub struct Quotas {
     max_egress_calls: Option<u64>,
     max_egress_bytes: Option<u64>,
     max_egress_wall_ms: Option<u64>,
-    /// Per-tenant cumulative blob-byte cap (`RESTACT_QUOTA_STORAGE_BYTES`), ADR-0053.
+    /// Per-tenant cumulative blob-byte cap (`RESTACT_QUOTA_STORAGE_BYTES`), ADR-0057 (storage is never windowed).
     max_storage: Option<u64>,
     /// Accounting window for fuel/calls (`RESTACT_QUOTA_WINDOW_SECS`), ADR-0057.
     /// `None` (unset/`0`) → lifetime cumulative, the original behavior. Applies only

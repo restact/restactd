@@ -541,7 +541,7 @@ fn produced_response_with_read_set(
     override_ct: Option<&str>,
     read_set: Option<(&crate::request::RequestContext, &Principal)>,
 ) -> Response {
-    // A per-invocation Content-Type the verb negotiated (ADR-0052 Phase 4) wins over
+    // A per-invocation Content-Type the verb negotiated (ADR-0053) wins over
     // the deploy-time `produces`.
     let chosen = override_ct.map(String::from).or_else(|| state.exec.resolve_produces(route));
     let ct = match chosen.and_then(|c| HeaderValue::from_str(&c).ok()) {
