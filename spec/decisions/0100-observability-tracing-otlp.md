@@ -245,7 +245,7 @@ root linked to its kickoff (D8).
 | `restact.egress.outcome` | ADR-0094 D9's taxonomy | span, metric | Shared with `restact.llm.*`. |
 | `restact.worker.exit` | `ok`, `timeout`, `killed`, `decode-failed`, `spawn-failed` | span, metric | `spawn-failed`: the worker never started or the parent lost its handle. A stdin-write failure is classified from what the child then did. |
 | `restact.events.topic_class` | `object`, `anchor` (`gap` on `.dropped`) | metric | `anchor` for an `@host/...` virtual topic, else `object`. |
-| `restact.verb.lifecycle.op`, `.outcome` | `upload`,`code`,`policy`,`props`,`rollback`,`delete` (no `meta`); `ok`,`error` | metric | `code`+`DELETE` classifies as `delete`; any other (prop, method) pair yields no point. |
+| `restact.verb.lifecycle.op`, `restact.verb.lifecycle.outcome` | `upload`,`code`,`policy`,`props`,`rollback`,`delete` (no `meta`); `ok`,`error` | metric | `code`+`DELETE` classifies as `delete`; any other (prop, method) pair yields no point. |
 | `restact.store.outcome`, `restact.schedule.outcome`, `restact.egress.status_class`, `restact.egress.direction`, `restact.llm.outcome`, `restact.llm.direction`, `restact.guest.log.reason` | closed enums (`ok`/`error`; `ok`/`verb-error`/`task-failed`; `1xx`…`5xx`/`other`; `in`/`out`; taxonomy; `in`/`out`; `rate`/`size`) | metric | An out-of-set value drops the point rather than record an unbounded string. |
 
 **Never an attribute, on any signal:** request or response bodies, verb inputs and results, `$secret`
