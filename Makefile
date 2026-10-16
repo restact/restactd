@@ -5,7 +5,8 @@
 # target prints the grouped help below.
 #
 # The host binds 127.0.0.1:8080 and only one instance runs at a time — use
-# `make kill` before restarting. Guest verbs + the JS/Python runners are built
+# `make kill` before restarting (port-scoped; the black-box suites take
+# RESTACT_TEST_PORT=<free port>, e.g. where a k3d load balancer owns :8080). Guest verbs + the JS/Python runners are built
 # with cargo-component (separate from the workspace); `make build-all` does the
 # lot, after which `make run` has the demo / docs / JS / Python tiers available.
 
@@ -67,20 +68,8 @@ run-release: ## Run the host (release) on :8080, with the built-in site
 	RESTACT_BUILTIN_SITE=1 cargo run -p restact-host --release
 
 .PHONY: kill
-kill: ## Stop the host listening on RESTACT_BIND's port (default 8080) — by port, never by binary path
-	@# Never `pkill -f target/debug/restact-host`: that matches by binary path, so it kills EVERY
-	@# restact-host on the machine, including other sessions' hosts on unrelated ports. Only a
-	@# restact-host listener is killed; anything else holding the port is reported and left alone.
-	@port=$${RESTACT_BIND:-127.0.0.1:8080}; port=$${port##*:}; \
-	command -v lsof >/dev/null || { echo "kill: lsof not found; can't find the listener on :$$port"; exit 1; }; \
-	pids=$$(lsof -tiTCP:$$port -sTCP:LISTEN 2>/dev/null); \
-	[ -n "$$pids" ] || echo "kill: nothing is listening on :$$port"; \
-	for p in $$pids; do \
-	  case "$$(ps -o comm= -p $$p)" in \
-	    restact-host*) kill $$p && echo "kill: stopped restact-host (pid $$p) on :$$port";; \
-	    *) echo "kill: :$$port is held by $$(ps -o comm= -p $$p) (pid $$p), not restact-host; left alone";; \
-	  esac; \
-	done
+kill: ## Stop the restact-host listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
+	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"
 
 ##@ Test / lint / CI gates
 .PHONY: test

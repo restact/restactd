@@ -41,7 +41,7 @@ Run from the **workspace root** unless noted:
 
 - `cargo build -p verbsmith` — build the bridge (or `cargo build --workspace` for everything)
 - `cargo test -p verbsmith` — unit tests (run a single test with `cargo test -p verbsmith <name>`)
-- `make mcp-black-box` — the thirteen milestone suites in `mcp/scripts/m<N>-*.sh` (`m0-bridge` … `m8-invoke`, `m9-admin`, `m9-blobs`, `m9-registrations`, `m10-provenance`; m0-m8 hard-code host port 8080, so on a box where something else holds it export `RESTACT_BIND` and `BASE` to a free port); folded into `make suites`
+- `make mcp-black-box` — the thirteen milestone suites in `mcp/scripts/m<N>-*.sh` (`m0-bridge` … `m8-invoke`, `m9-admin`, `m9-blobs`, `m9-registrations`, `m10-provenance`; the suites bind `RESTACT_TEST_PORT` (default 8080), so on a box where something else holds it set `RESTACT_TEST_PORT=<free port>`; m4 also needs `HTTP_PORT` (18080) and port+1 free); folded into `make suites`
 - `cargo clippy -p verbsmith --all-targets -- -D warnings` — must pass clean (or `make clippy` for the whole workspace)
 - `cargo run -p verbsmith` — start the bridge on stdio against `$VERBSMITH_HOST_URL`
 

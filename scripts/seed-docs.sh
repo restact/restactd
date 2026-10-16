@@ -6,14 +6,14 @@
 #   GET /v1/docs/architecture            -> {"document": "...", "title": "..."}
 #   GET /v1/docs/architecture:renderHTML -> text/html (rendered by the verb)
 #
-# Usage: ./scripts/seed-docs.sh            (host on http://localhost:8080)
+# Usage: ./scripts/seed-docs.sh            (host on http://localhost:8080, or :$RESTACT_TEST_PORT)
 #        RESTACT_BASE_URL=https://host ./scripts/seed-docs.sh
 # Note: data persists across restarts only when the host runs with
 # RESTACT_DATA_DIR set; otherwise re-run after each restart.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-B="${RESTACT_BASE_URL:-http://localhost:8080}"
+B="${RESTACT_BASE_URL:-http://localhost:${RESTACT_TEST_PORT:-8080}}"
 RH="examples/render-html/target/wasm32-wasip1/release/render_html.wasm"
 
 if [ ! -f "$RH" ]; then

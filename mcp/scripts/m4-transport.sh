@@ -17,8 +17,10 @@ require_jq
 require_host_bin
 require_js_runner
 
-pkill -f "$VBIN" 2>/dev/null && sleep 0.3
-pkill -f "$HOST_BIN" 2>/dev/null && sleep 0.3
+# Port-scoped (restact#300): only a restact-host listening on RESTACT_TEST_PORT; the old
+# the old by-binary-path kill took out every host/bridge on the machine.
+test_host_kill_port
+test_host_preflight
 
 HTTP_PORT="${HTTP_PORT:-18080}"
 WIZ_JWT=$(mint '{"sub":"wiz","exp":9999999999}')
@@ -28,14 +30,16 @@ RIVAL_JWT=$(mint '{"sub":"rival","exp":9999999999}')
 # assume a single $BASE, so this is suite-local rather than a change to lib.sh's existing
 # helpers, which every earlier milestone suite still relies on staying single-host) -------------
 
-BASE2="http://127.0.0.1:8081"
+PORT2="${RESTACT_TEST_PORT_2:-$((RESTACT_TEST_PORT + 1))}"   # second host: primary port + 1
+BASE2="http://127.0.0.1:$PORT2"
 HOST2_PID=""
 DATA_DIR2=""
 
-# start_host2 [ENV=VAL ...] -> a second restact-host on port 8081. Mirrors lib.sh's start_host
+# start_host2 [ENV=VAL ...] -> a second restact-host on port $PORT2. Mirrors lib.sh's start_host
 # (stale-host guard, temp data dir, healthz poll) parameterized on BASE2/RESTACT_BIND instead of
 # lib.sh's single $BASE/default bind.
 start_host2() {
+  test_host_kill_port "$PORT2"   # reap a leftover host 2 from an interrupted run
   if curl -fsS "$BASE2/healthz" >/dev/null 2>&1; then
     echo "stale host2 already answering $BASE2/healthz before start_host2"
     return 1
@@ -44,7 +48,7 @@ start_host2() {
   env \
     RESTACT_DATA_DIR="$DATA_DIR2" \
     RESTACT_JS_RUNNER_WASM="$JS_RUNNER_WASM" \
-    RESTACT_BIND="127.0.0.1:8081" \
+    RESTACT_BIND="127.0.0.1:$PORT2" \
     "$@" "$HOST_BIN" >"$DATA_DIR2/host.log" 2>&1 &
   HOST2_PID=$!
   for _ in $(seq 1 150); do
@@ -57,7 +61,7 @@ start_host2() {
 }
 
 # stop_host2: same port-release-wait rationale as lib.sh's stop_host (round 4's two sub-rounds
-# reuse port 8081 across restarts).
+# reuse port $PORT2 across restarts).
 stop_host2() {
   if [ -n "$HOST2_PID" ]; then
     kill "$HOST2_PID" 2>/dev/null
@@ -187,6 +191,7 @@ BRIDGE_LOG=""
 start_http_bridge() {
   local port="$1"
   shift
+  test_host_kill_port "$port" 'verbsmith*'   # a stale bridge would satisfy wait_http_listening
   BRIDGE_LOG=$(mktemp)
   env VERBSMITH_LISTEN="127.0.0.1:$port" "$@" "$VBIN" >"$BRIDGE_LOG" 2>&1 &
   BRIDGE_PID=$!

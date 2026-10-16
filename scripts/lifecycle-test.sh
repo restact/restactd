@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 # Lifecycle hooks (ADR-0035 + ADR-0039) — a data-plane mutation fires the bound
 # object's onCreate/onChange/onDelete hook verb (an action, run under REGISTRANT
 # authority — as the hook's owner, not the triggering caller; synchronous +
@@ -25,7 +27,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 HOOK=examples/lifecycle-hook/target/wasm32-wasip1/release/lifecycle_hook.wasm
-B=localhost:8080
+B=localhost:$RESTACT_TEST_PORT
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-lifecycle.log"
 

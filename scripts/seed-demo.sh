@@ -29,7 +29,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TSV="$SCRIPT_DIR/seed-demo-data.tsv"
-BASE="${VERBSMITH_HOST_URL:-${BASE:-http://127.0.0.1:8080}}"
+BASE="${VERBSMITH_HOST_URL:-${BASE:-http://127.0.0.1:${RESTACT_TEST_PORT:-8080}}}"
 MAX_TIME="${SEED_DEMO_MAX_TIME:-10}"
 
 if [ ! -f "$TSV" ]; then

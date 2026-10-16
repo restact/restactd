@@ -19,8 +19,11 @@ NET=examples/netizen/target/wasm32-wasip2/release/netizen.wasm
 COUNTER=site/examples/counter.js  # JavaScript counter fixture (source) for data-properties
 LOG="$(mktemp "${TMPDIR:-/tmp}/restact-conformance.XXXXXX")"
 # The port the host under test binds (loopback). Default 8080 keeps CI unchanged; on a shared
-# box where 8080 belongs to something else, set RESTACT_CONFORMANCE_PORT to a free port.
-PORT="${RESTACT_CONFORMANCE_PORT:-8080}"
+# box where 8080 belongs to something else, set RESTACT_TEST_PORT (alias RESTACT_CONFORMANCE_PORT) to a free port.
+RESTACT_TEST_PORT="${RESTACT_CONFORMANCE_PORT:-${RESTACT_TEST_PORT:-8080}}"   # RESTACT_CONFORMANCE_PORT: alias, wins here
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
+test_host_preflight
+PORT="$RESTACT_TEST_PORT"
 HOST=
 SECRET="conf-secret-$$"
 
@@ -99,9 +102,9 @@ run_against() {
   say "Backend: $label"
   # A host already answering on this port is not ours: refuse rather than taint the run's
   # assertions, and NEVER kill it (this script only ever kills the PID it started itself;
-  # a by-name `pkill` would take down every other restact host on the machine).
+  # a by-name kill would take down every other restact host on the machine).
   if curl -sf "localhost:$PORT/healthz" >/dev/null 2>&1; then
-    echo "something already answers on localhost:$PORT; stop it or set RESTACT_CONFORMANCE_PORT"; exit 2
+    echo "something already answers on localhost:$PORT; stop it or set RESTACT_TEST_PORT"; exit 2
   fi
   RESTACT_BIND="127.0.0.1:$PORT" "$@" >"$LOG" 2>&1 &
   HOST=$!

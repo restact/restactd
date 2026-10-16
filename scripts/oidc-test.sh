@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
+. "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
 # Generic OIDC / JWKS verification test (ADR-0026 Phase 2).
 #
 # Exercises the *live* JWKS-fetch path that the in-process unit tests mock: a
@@ -36,7 +38,6 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 cleanup() {
   [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }
   [ -n "$NODE" ] && { kill "$NODE" 2>/dev/null; wait "$NODE" 2>/dev/null; }
-  pkill -f "$SERVE_JS" 2>/dev/null   # backstop: targeted to this run's unique script path
   rm -rf "$DATA" "$TOK_FILE" "$SERVE_JS"
 }
 trap cleanup EXIT
@@ -112,7 +113,7 @@ start_host() {
   RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
     ./target/debug/restact-host >"$LOG" 2>&1 &
   HOST=$!
-  for _ in $(seq 1 3000); do curl -sf localhost:8080/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
 }
 
@@ -129,7 +130,7 @@ body() {
   case "$out" in *"$want"*) ok "$desc (body ~ '$want')";; *) bad "$desc — body '$out' lacks '$want'";; esac
 }
 
-B=localhost:8080
+B=localhost:$RESTACT_TEST_PORT
 
 say "Build host + example verbs"
 cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }

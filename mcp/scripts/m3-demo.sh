@@ -17,8 +17,10 @@ require_jq
 require_host_bin
 require_js_runner
 
-pkill -f "$VBIN" 2>/dev/null && sleep 0.3
-pkill -f "$HOST_BIN" 2>/dev/null && sleep 0.3
+# Port-scoped (restact#300): only a restact-host listening on RESTACT_TEST_PORT; the old
+# the old by-binary-path kill took out every host/bridge on the machine.
+test_host_kill_port
+test_host_preflight
 
 # -- seed_library: idempotent seeder for the M3 forge-loop demo, inlined here (was the
 # standalone repo's scripts/seed-demo.sh, dropped on this crate's move into the restact

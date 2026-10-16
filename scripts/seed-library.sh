@@ -14,13 +14,13 @@
 # stock host, so /app is served). Idempotent: re-running converges (PUT merges object data;
 # a re-deploy replaces the verb source via PUT .../code).
 #
-# Usage: ./scripts/seed-library.sh                         (host on http://localhost:8080)
+# Usage: ./scripts/seed-library.sh                         (host on http://localhost:8080, or :$RESTACT_TEST_PORT)
 #        RESTACT_BASE_URL=https://host ./scripts/seed-library.sh
 # Data persists across restarts only when the host runs with RESTACT_DATA_DIR set.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-B="${RESTACT_BASE_URL:-http://localhost:8080}"
+B="${RESTACT_BASE_URL:-http://localhost:${RESTACT_TEST_PORT:-8080}}"
 V="demo/tabularasa/verbs"
 # Percent-encoded media types: a literal `+` in a query value decodes to a space
 # (serde_urlencoded), so `application/vnd.restact.ui+json` MUST be encoded here.
@@ -113,5 +113,5 @@ deploy "library:addBookView"           function "$UIJSON" "$V/addBookView.js"
 deploy "library:addBook"               action   "$JSONCT" "$V/addBook.js"
 
 echo
-echo "Seeded. Open the tabularasa client:  http://127.0.0.1:8080/app"
+echo "Seeded. Open the tabularasa client:  http://127.0.0.1:${RESTACT_TEST_PORT:-8080}/app"
 echo "Then run the live-change demo:        ./scripts/tabularasa-demo.sh"

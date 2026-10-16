@@ -4,25 +4,31 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-HOST_BIN="target/debug/restact-host"
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
-if ! pgrep -f "$HOST_BIN" >/dev/null 2>&1; then
-  say "no demo host running — nothing to stop"
+# Port-scoped (restact#300): only a restact-host listening on RESTACT_TEST_PORT (default 8080).
+if [ -z "$(test_host_listeners "$RESTACT_TEST_PORT")" ]; then
+  say "no demo host running on :$RESTACT_TEST_PORT — nothing to stop"
   exit 0
 fi
 
-say "stopping the demo host"
-pkill -f "$HOST_BIN" 2>/dev/null || true
+say "stopping the demo host on :$RESTACT_TEST_PORT"
+test_host_kill_port
 for _ in $(seq 1 50); do
-  pgrep -f "$HOST_BIN" >/dev/null 2>&1 || break
+  [ -z "$(test_host_listeners "$RESTACT_TEST_PORT")" ] && break
   sleep 0.1
 done
 
-if pgrep -f "$HOST_BIN" >/dev/null 2>&1; then
+if [ -n "$(test_host_listeners "$RESTACT_TEST_PORT")" ]; then
   say "host did not exit — sending SIGKILL"
-  pkill -9 -f "$HOST_BIN" 2>/dev/null || true
+  test_host_kill_port "$RESTACT_TEST_PORT" 'restact-host*' KILL
+fi
+
+if [ -n "$(test_host_listeners "$RESTACT_TEST_PORT")" ]; then
+  say "something still listens on :$RESTACT_TEST_PORT (not a restact-host, or it ignored SIGTERM); left alone"
+  exit 1
 fi
 
 say "demo host stopped"

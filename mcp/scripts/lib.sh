@@ -17,7 +17,9 @@ HOST_BIN="${HOST_BIN:-$REPO_ROOT/target/debug/restact-host}"
 # shared WORKSPACE target/ (repo root), not mcp/target/ — unlike the old standalone repo, where
 # the crate root and the build output shared one directory.
 VBIN="${VBIN:-$REPO_ROOT/target/debug/verbsmith}"
-BASE="${BASE:-http://127.0.0.1:8080}"
+# Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080 (shared with scripts/).
+. "$REPO_ROOT/scripts/lib/test-host.sh"
+BASE="${BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
 SECRET="${SECRET:-dev-secret}"
 # The shared QuickJS runner component (ADR-0024): optional at the host level, but every m0+
 # suite here deploys JavaScript verbs, so require_js_runner gates on it up front.
@@ -137,7 +139,7 @@ start_host() {
 # WHY: `kill` only requests termination; it does not wait for the process to actually exit or
 # for the kernel to release the listening socket. Without waiting, the next start_host() in the
 # same suite (often with different env, e.g. a fresh RESTACT_JWT_SECRET for the auth round) can
-# launch while port 8080 is still held by the dying host. The new host then fails to bind, but
+# launch while the host port is still held by the dying host. The new host then fails to bind, but
 # the healthz poll in start_host happily succeeds anyway — against the OLD host, which is still
 # accepting connections during its teardown window. The suite proceeds to assert against a host
 # that was never configured with the new round's env, producing failures far from the real

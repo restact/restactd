@@ -24,7 +24,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
-B="${RESTACT_BASE_URL:-http://localhost:8080}"
+B="${RESTACT_BASE_URL:-http://localhost:${RESTACT_TEST_PORT:-8080}}"
 V="demo/tabularasa/verbs"
 UIJSON="application%2Fvnd.restact.ui%2Bjson"
 JSONCT="application%2Fjson"
