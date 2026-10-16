@@ -1,6 +1,6 @@
 ---
 name: restact-embed-host
-description: Embed the REST/ACT restact-host as a Rust library to build a trusted platform on top of it. Use when the task is to embed restact-host, register native verbs (host-implemented, in-binary trusted verbs), add custom HTTP routes (register_route) for non-/v1 URLs like WebFinger or ActivityPub, or apply the two-tier trusted-platform/untrusted-experience "sigilverse"-style pattern where a Rust binary exposes privileged primitives that sandboxed uploaded verbs compose but cannot bypass. Covers HostBuilder (run, run_default, register_native_verb, register_route), NativeCtx, the deterministic-builder rule under process isolation, and when to embed versus run the stock binary.
+description: Embed the REST:ACT restact-host as a Rust library to build a trusted platform on top of it. Use when the task is to embed restact-host, register native verbs (host-implemented, in-binary trusted verbs), add custom HTTP routes (register_route) for non-/v1 URLs like WebFinger or ActivityPub, or apply the two-tier trusted-platform/untrusted-experience "sigilverse"-style pattern where a Rust binary exposes privileged primitives that sandboxed uploaded verbs compose but cannot bypass. Covers HostBuilder (run, run_default, register_native_verb, register_route), NativeCtx, the deterministic-builder rule under process isolation, and when to embed versus run the stock binary.
 ---
 
 # Embedding restact-host as a Rust library
@@ -26,7 +26,7 @@ installed).
 The platform exposes **primitives**; users **compose** them. A native `feed:candidates`
 does the privileged work (an indexed query over everyone's posts, run as the caller); an
 uploaded `timeline:rank` calls it and re-orders however the user likes — bounded by fuel,
-run as the user, never touching another user's private data. This is what makes REST/ACT a
+run as the user, never touching another user's private data. This is what makes REST:ACT a
 substrate for *user-programmable products*.
 
 ## Setup

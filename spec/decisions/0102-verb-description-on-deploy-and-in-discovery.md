@@ -10,7 +10,7 @@ summary: >-
 - **The schema already has the member.** The x-restact extension schema declares an optional `description` on `$defs.verb`, whose definition is `additionalProperties: false` and calls itself "the source of truth for `meta` … and for the /.well-known/restact discovery document".
 - **Consumers already read it.**
   - The host's own `/mcp` facet (ADR-0093) answers `list_verbs` with the redacted descriptor, passed through verbatim.
-  - The verbsmith bridge deserializes `VerbDescriptor.description` and puts it **first** in every generated tool description, ahead of "REST/ACT {kind} verb at {route}" and "Produces: …".
+  - The verbsmith bridge deserializes `VerbDescriptor.description` and puts it **first** in every generated tool description, ahead of "REST:ACT {kind} verb at {route}" and "Produces: …".
   - Without a populated description, a model learns what a verb does from its route name alone.
 - **Two model-facing surfaces, one datum.** The bridge and the `/mcp` facet share no verb prose; a descriptor field is the one datum both render.
 - **The draft's shape.** §"Verb declaration (deployment profile)" lists the declarations a server MUST let a deployer set and reflect in discovery. §Discovery fixes a minimum descriptor and says "A server MAY add further fields; clients MUST ignore unknown ones".

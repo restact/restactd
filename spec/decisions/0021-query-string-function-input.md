@@ -45,7 +45,7 @@ delivers the URL-decoded value of `v` to the verb as its input bytes, exactly as
 
 ## Rationale
 
-- **Browsers are first-class clients.** REST/ACT pitches "invoke a verb over plain HTTP"; a function
+- **Browsers are first-class clients.** REST:ACT pitches "invoke a verb over plain HTTP"; a function
   that can't take input from a browser breaks that promise. The query string is the only input
   channel a browser can attach to a `GET`.
 - **No contract change.** The frozen WIT world is untouched — *how the host sources the `input`

@@ -1,4 +1,4 @@
-# REST/ACT Source Languages registry
+# REST:ACT Source Languages registry
 
 A verb has a **source representation** (in some programming language) and an **executable
 representation** (a WebAssembly component). This registry maps the source media type supplied on

@@ -359,7 +359,7 @@ pub async fn deploy_impl(
             let result = deploy_success_result(&route, &tool_name, body, created, &warnings);
             Ok((result, true))
         }
-        // A REST/ACT problem is the deploy attempt having run and failed at the host
+        // A REST:ACT problem is the deploy attempt having run and failed at the host
         // (unregistered language, invalid source, ...) — a tool-level error the caller
         // should see, same posture as a regular verb call's `Invocation::Problem` in
         // `bridge::call_tool`. No catalog change happened, so `false`.
@@ -728,7 +728,7 @@ fn deploy_success_result(
     // M8 section). The invoke_verb pointer is what turns "deployed but uncallable"
     // into a one-call self-verification for a caching client.
     let text = format!(
-        "Deployed '{route}' to the REST/ACT host. It is now callable as MCP tool \
+        "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
          '{tool_name}' once tools/list_changed has been picked up — or immediately \
          via the invoke_verb tool with route '{route}' (no tools/list round-trip \
          needed; use that if '{tool_name}' does not appear in your tool list)."
@@ -753,7 +753,7 @@ fn deploy_success_result(
 
 fn delete_success_result(route: &str, tool_name: &str) -> CallToolResult {
     let text = format!(
-        "Deleted '{route}' from the REST/ACT host. MCP tool '{tool_name}' will stop \
+        "Deleted '{route}' from the REST:ACT host. MCP tool '{tool_name}' will stop \
          being listed once tools/list_changed has been picked up."
     );
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);

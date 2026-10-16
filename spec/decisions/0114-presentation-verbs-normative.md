@@ -25,7 +25,7 @@ only in code.
    unresolvable route), inert unknown-node placeholders, unknown-field tolerance, safe-scheme URL
    restriction, a `page` root, and `kind=function` for UI-producing verbs.
 2. **Split the node vocabulary into a registry:**
-   [`spec/registries/ui-catalog-nodes.md`](../registries/ui-catalog-nodes.md), the **REST/ACT UI
+   [`spec/registries/ui-catalog-nodes.md`](../registries/ui-catalog-nodes.md), the **REST:ACT UI
    Catalog Node Types registry**: all entries **provisional**, registration policy **Specification
    Required**, and **additive-only** (a registered node type is never removed or redefined; inert
    unknown-type degradation is the versioning mechanism). Each entry states the fields a conforming

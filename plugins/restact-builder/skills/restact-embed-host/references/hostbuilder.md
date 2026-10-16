@@ -35,7 +35,7 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
   .with_builtin_site() -> Self                     // opt-in (ADR-0106); off by default
 ```
 
-- `route` is a REST/ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`).
+- `route` is a REST:ACT route id (`"feed:candidates"`, `"users/{id}/avatar:get"`).
 - `register_route` `method` is one of `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`;
   an unparseable or unsupported method (e.g. `CONNECT`/`TRACE`) is **warned to stderr and
   skipped**, never silently downgraded. `path` is an axum route pattern

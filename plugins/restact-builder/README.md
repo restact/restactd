@@ -1,7 +1,7 @@
 # restact-builder
 
-Agent Skills for **building** REST/ACT systems — the platform-builder's side of the
-protocol. REST/ACT extends REST so clients invoke sandboxed WebAssembly (or JavaScript /
+Agent Skills for **building** REST:ACT systems — the platform-builder's side of the
+protocol. REST:ACT extends REST so clients invoke sandboxed WebAssembly (or JavaScript /
 Python) **verbs** over HTTP: `GET /v1/obj:fn` (function, safe/cacheable) and
 `POST /v1/obj:action` (side-effecting). Verbs are capability-confined, metered, compose
 under one shared budget, and run as the caller.
@@ -24,7 +24,7 @@ builds on those mechanics rather than repeating them.
 - **restact-rust-verb-sdk** — author a verb in Rust with `restact-sdk`: the `Verb` trait,
   `export_verb!`, Cargo features → WIT worlds, plain `cargo build --target wasm32-wasip2`,
   and the deploy handoff.
-- **restact-conformance-validation** — validate any REST/ACT implementation: the cheap
+- **restact-conformance-validation** — validate any REST:ACT implementation: the cheap
   discovery-vs-schema check, then the full black-box conformance suite; the
   advertised-features SKIP model.
 - **restact-host-config-deploy** — configure the host with `RESTACT_*` env vars; the six

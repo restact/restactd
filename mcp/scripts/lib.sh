@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared black-box helpers for verbsmith milestone suites — adapted from
-# the sigilverse repo's scripts/lib.sh (curl-assert idioms against a real REST/ACT host) plus a new
+# the sigilverse repo's scripts/lib.sh (curl-assert idioms against a real REST:ACT host) plus a new
 # MCP-over-stdio layer, since verbsmith's black box is a JSON-RPC bridge, not an HTTP host: a
 # milestone script starts the reference host, seeds it via curl, then drives the bridge as an
 # MCP client over a persistent bash coproc and asserts on the JSON-RPC traffic.
@@ -70,7 +70,7 @@ mint() {
   printf '%s.%s.%s' "$h" "$p" "$s"
 }
 
-# --- plain curl helpers against the REST/ACT host (seeding + direct HTTP assertions) ----------
+# --- plain curl helpers against the REST:ACT host (seeding + direct HTTP assertions) ----------
 
 # req <METHOD> <URL> [DATA] [BEARER] -> sets RC (status) and BODY.
 req() {

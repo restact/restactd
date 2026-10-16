@@ -10,7 +10,7 @@ summary: >-
 ## Context
 
 The reference host is single-node by construction: it binds one address, and every piece of shared
-state lives in-process. To run REST/ACT
+state lives in-process. To run REST:ACT
 **horizontally scaled in a cloud environment** we need N equal nodes behind a load balancer sharing
 one source of truth.
 

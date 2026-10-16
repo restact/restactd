@@ -1,5 +1,5 @@
 // library:addBook — an ACTION verb (the functional-mutation half). Bound to the `library`
-// object. It creates a new `library/book/<id>` object (a real REST/ACT noun, for drill-down)
+// object. It creates a new `library/book/<id>` object (a real REST:ACT noun, for drill-down)
 // AND appends the record to the denormalized `library.books` index the collection views read.
 // Deployed kind=action, produces=application/json. Runs as the caller, so its writes are
 // authorized as the caller.

@@ -19,7 +19,7 @@ never reconciled, so you can deploy and invoke `zzz:yyy` on an object that `GET 
 The protocol text ([draft §Conformance](../draft-byrd-restact-protocol-00.md)) explicitly allows this:
 "verb existence … is independent of whether the server stores object data." That is correct for a
 function-as-a-service deployment, where a verb is a free-standing program and the object an addressing
-handle. It is wrong for the object-oriented lineage REST/ACT draws on — a **MOO**, where you create an
+handle. It is wrong for the object-oriented lineage REST:ACT draws on — a **MOO**, where you create an
 object (it gets an identity) *before* you can define a verb on it, and the object **owns** its verbs.
 The protocol had no vocabulary for that, and the reference host no knob.
 

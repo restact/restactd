@@ -1,6 +1,6 @@
 # Reference host
 
-`restact-host` — the Rust reference server (axum + Wasmtime). It implements the REST/ACT protocol:
+`restact-host` — the Rust reference server (axum + Wasmtime). It implements the REST:ACT protocol:
 a **management plane** (upload, the `:verb/{code,policy,meta,props}` sub-resources, discovery), an
 **invocation plane** (run a verb as `GET` function / `POST` action, under hard limits, with
 composition and runs-as-caller), and the bare-object **data plane** (`GET`/`PUT /v1/<obj>` — the

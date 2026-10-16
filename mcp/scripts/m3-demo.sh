@@ -27,7 +27,7 @@ test_host_preflight
 # workspace at mcp/ — it also backed a human-runnable DEMO.md walkthrough that doesn't
 # apply in-repo; both live on in the archived standalone verbsmith repo's git history).
 # 8 `library/book/<n>` objects, each `{title, pages}` (pages as a numeric STRING —
-# REST/ACT property values are strings; the forged JS verb below does the
+# REST:ACT property values are strings; the forged JS verb below does the
 # `Number(...)` parse, the same idiom as every other JS verb in this repo, e.g.
 # m0-bridge.sh's GREET_JS reading `body.name`). `PUT /v1/<path>` is an upsert (draft's
 # data-plane semantics), so re-running this against an already-seeded host just

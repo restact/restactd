@@ -1,5 +1,5 @@
 {
   "name": "restact-builder",
   "version": "0.2.0",
-  "description": "Build REST/ACT systems: embed the restact-host Rust crate, build applications from verbs/objects, author Rust SDK verbs, run the conformance suite, configure and deploy hosts."
+  "description": "Build REST:ACT systems: embed the restact-host Rust crate, build applications from verbs/objects, author Rust SDK verbs, run the conformance suite, configure and deploy hosts."
 }

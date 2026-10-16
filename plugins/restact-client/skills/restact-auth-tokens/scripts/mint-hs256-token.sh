@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mint-hs256-token.sh — mint an HS256 bearer JWT for a REST/ACT server that uses
+# mint-hs256-token.sh — mint an HS256 bearer JWT for a REST:ACT server that uses
 # shared-secret auth (RESTACT_JWT_SECRET). Needs only openssl + coreutils.
 #
 #   mint-hs256-token.sh --sub <subject> [options]

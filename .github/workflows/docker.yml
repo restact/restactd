@@ -1,4 +1,4 @@
-# Build + publish the REST/ACT host container image to GHCR — on version tags
+# Build + publish the REST:ACT host container image to GHCR — on version tags
 # ONLY (releases). PRs and main pushes no longer build the image: the Docker
 # build compiles the whole workspace + QuickJS from C (~the most expensive job
 # in the repo), and the Dockerfile itself changes rarely. Use the manual

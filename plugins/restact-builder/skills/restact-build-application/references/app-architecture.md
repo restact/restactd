@@ -1,11 +1,11 @@
-# Application architecture on REST/ACT
+# Application architecture on REST:ACT
 
 Design guidance for modeling an app as objects + verbs + policies. Read before writing the
 seed — the object model drives everything downstream.
 
 ## Objects first
 
-Everything in a REST/ACT app hangs off **objects** — server-side data at `/v1/<path>`, a plain
+Everything in a REST:ACT app hangs off **objects** — server-side data at `/v1/<path>`, a plain
 noun you `GET`/`PUT`/`DELETE`. Model the domain as an object tree before you think about verbs:
 
 - **Prototype/collection nodes** (`app`, `app/widget`) hold shared config and are the anchor for

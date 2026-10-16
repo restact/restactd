@@ -1,6 +1,6 @@
 //! The `Executor` seam.
 //!
-//! REST/ACT keeps its protocol/HTTP layer independent of *where* a verb's
+//! REST:ACT keeps its protocol/HTTP layer independent of *where* a verb's
 //! WebAssembly actually runs. The HTTP layer holds an `Arc<dyn Executor>`; the
 //! reference in-process [`WasmtimeExecutor`](crate::wasm_exec::WasmtimeExecutor)
 //! implements it today, and a process- or microVM-isolated backend (ADR-0018)

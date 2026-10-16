@@ -11,7 +11,7 @@ summary: >-
 
 Stateful applications — and especially user-built worlds (LambdaMOO/Second Life) — need a defined
 consistency model: persistent shared state, atomic multi-object changes, isolation under concurrency.
-But REST/ACT must also run across a wide implementation range: from a **stateless
+But REST:ACT must also run across a wide implementation range: from a **stateless
 function-as-a-service** deployment backed by eventually-consistent external storage, to a
 **monolithic** server with a serializable transactional store.
 

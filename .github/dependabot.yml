@@ -1,4 +1,4 @@
-# Dependabot configuration for REST/ACT.
+# Dependabot configuration for REST:ACT.
 #
 # Goals: keep dependencies (and the CI / container supply chain) current and let
 # SECURITY updates open PRs reliably, WITHOUT (a) churning the deliberately-pinned

@@ -1,9 +1,9 @@
 ---
 name: restact-http-basics
-description: Interact with any live REST/ACT (restact) server over HTTP. Use whenever the user gives a REST/ACT server URL or mentions restact, /.well-known/restact discovery, invoking verbs (GET /v1/obj:fn, POST /v1/obj:action), sigilverse-style servers, or debugging restact_code problem+json errors. Covers discovery-first workflow, addressing grammar, invocation, and error triage; the entry point for the other restact-client skills.
+description: Interact with any live REST:ACT (restact) server over HTTP. Use whenever the user gives a REST:ACT server URL or mentions restact, /.well-known/restact discovery, invoking verbs (GET /v1/obj:fn, POST /v1/obj:action), sigilverse-style servers, or debugging restact_code problem+json errors. Covers discovery-first workflow, addressing grammar, invocation, and error triage; the entry point for the other restact-client skills.
 ---
 
-# REST/ACT over HTTP — the basics
+# REST:ACT over HTTP — the basics
 
 > **Prefer the bundled MCP tools when available.** This plugin ships the
 > `restact` MCP server (the verbsmith bridge, launched via `.mcp.json`) —
@@ -25,7 +25,7 @@ description: Interact with any live REST/ACT (restact) server over HTTP. Use whe
 > read it right after discovery, before reaching for curl to guess at a
 > request/response shape. Use curl only for what neither document answers.
 
-REST/ACT extends REST: an object (`/v1/<obj>`) holds data (the noun), and
+REST:ACT extends REST: an object (`/v1/<obj>`) holds data (the noun), and
 **verbs** (`/v1/<obj>:<verb>`) are sandboxed programs deployed onto it. A
 **function** is pure → invoked with `GET` (safe, cacheable). An **action** has
 side effects → invoked with `POST`. The host enforces the method (`405` on a
@@ -123,4 +123,4 @@ before concluding a misbehaving server is *your* fault.
 - `restact-publish-verbs` — deploy/update/manage verbs (JS, Python, wasm)
 - `restact-data-plane` — object data CRUD, `$policy`/`$owner`, listing, SSE
 - `restact-schedules-events` — async operations, schedules, subscriptions
-- `restact-builder` plugin (if installed) — building/embedding/validating REST/ACT systems
+- `restact-builder` plugin (if installed) — building/embedding/validating REST:ACT systems

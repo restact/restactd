@@ -1,4 +1,4 @@
-//! `HostClient` — all HTTP traffic to one REST/ACT host lives here. verbsmith is a pure
+//! `HostClient` — all HTTP traffic to one REST:ACT host lives here. verbsmith is a pure
 //! HTTP client (see CLAUDE.md): this is the only module that opens a socket to the
 //! host, and every call forwards the caller's bearer token verbatim (runs-as-caller
 //! end to end — the bridge itself holds no authority of its own).
@@ -84,7 +84,7 @@ impl std::error::Error for RequestTimedOut {}
 /// never gets this typed entry, so callers degrade to the env-configured bearer with
 /// no transport-specific branching of their own.
 ///
-/// Only the `Bearer` scheme is honored: REST/ACT's HTTP surface speaks Bearer only
+/// Only the `Bearer` scheme is honored: REST:ACT's HTTP surface speaks Bearer only
 /// (`docs/http-api.md`), so a `Basic`/`Digest`/other-scheme `Authorization`
 /// header is treated as absent rather than forwarded raw — the host would never accept
 /// that scheme anyway, and silently mangling it into a "bearer" would be worse than
@@ -119,7 +119,7 @@ pub struct HostClient {
 }
 
 /// The outcome of invoking a verb: either a (possibly non-2xx-but-still-JSON... no,
-/// only 2xx) successful call, or a REST/ACT problem the caller should see. Transport
+/// only 2xx) successful call, or a REST:ACT problem the caller should see. Transport
 /// failures (connection refused, DNS, etc.) are not represented here — they bubble as
 /// `anyhow::Error` from `invoke` itself, since they mean the bridge couldn't reach the
 /// host at all, not that the host answered with an error.
@@ -180,7 +180,7 @@ impl HostClient {
     }
 
     /// `GET {base}/.well-known/restact` — the discovery manifest this bridge builds
-    /// its whole tool catalog from (see CLAUDE.md's MCP↔REST/ACT mapping). Every
+    /// its whole tool catalog from (see CLAUDE.md's MCP↔REST:ACT mapping). Every
     /// caller (production and test) goes through `with_bearer`/`HostCall` (see
     /// `with_bearer` below) — this method (and its siblings below: `invoke`,
     /// `read_object`, `list_objects`, `put_code`, `post_module`, `delete_code`) is
@@ -210,7 +210,7 @@ impl HostClient {
         Ok(doc)
     }
 
-    /// Invoke one verb, following the normative REST/ACT method mapping (draft
+    /// Invoke one verb, following the normative REST:ACT method mapping (draft
     /// §Addressing / §taxonomy): a `function` is GET-safe and cacheable, so it's called
     /// with GET; an `action` may have side effects, so it's called with POST. `input`,
     /// when given, is sent as a JSON body either way — GET-with-body is unusual HTTP
@@ -364,7 +364,7 @@ impl HostClient {
 
     /// `POST {base}/v1/modules?verb=<route>&kind=<kind>&lang=<language>[&calls=<csv>]
     /// [&produces=<media>]` — deploy a NEW route (management surface bridging
-    /// `deploy_verb`; draft §Addressing). `verb` is REST/ACT's own query parameter name
+    /// `deploy_verb`; draft §Addressing). `verb` is REST:ACT's own query parameter name
     /// for the target route (distinct from `VerbDescriptor.name`). Query values can
     /// contain `:`/`/` (the route) or `/` (media types), so these go through reqwest's
     /// `.query()` — which percent-encodes via `serde_urlencoded` — rather than raw
@@ -587,7 +587,7 @@ impl HostClient {
             // mandate every function/action to `produce` JSON — `produces` may name
             // any media type). Wrap it under `$raw` rather than failing so the caller
             // still gets *something* structured back; `$raw` is namespaced with `$`
-            // because REST/ACT reserves that prefix for system fields (ADR-0020), so it
+            // because REST:ACT reserves that prefix for system fields (ADR-0020), so it
             // can never collide with a real verb output field.
             let parsed: Result<Value, _> = serde_json::from_slice(&bytes);
             let is_json = parsed.is_ok();

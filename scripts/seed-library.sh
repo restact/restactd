@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Seed the tabularasa book-library demo into a RUNNING host, entirely over the REST/ACT API
+# Seed the tabularasa book-library demo into a RUNNING host, entirely over the REST:ACT API
 # (ADR-0056, demo/tabularasa). It:
 #   1. preflights discovery for the JavaScript tier + the `presentation-verbs` feature,
 #   2. PUTs the `library` object (title + a denormalized `books` index) and one

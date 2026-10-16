@@ -6,8 +6,8 @@ workspace. See the root [`CLAUDE.md`](../CLAUDE.md) for the workspace as a whole
 
 ## What this is
 
-verbsmith is an MCP bridge for REST/ACT hosts, written in Rust. It is a **pure HTTP client** of a
-REST/ACT host — it embeds nothing and grants nothing; its whole authority is the bearer token it
+verbsmith is an MCP bridge for REST:ACT hosts, written in Rust. It is a **pure HTTP client** of a
+REST:ACT host — it embeds nothing and grants nothing; its whole authority is the bearer token it
 forwards (runs-as-caller end to end). The mapping it implements:
 
 - MCP `tools/list` ← the host's `/.well-known/restact` discovery document
@@ -21,7 +21,7 @@ forwards (runs-as-caller end to end). The mapping it implements:
 
 ## The standard — verbsmith must stay compliant
 
-verbsmith exists to *demonstrate* the REST/ACT standard, so compliance with it is a hard requirement, not a preference. The authoritative sources live in this same workspace:
+verbsmith exists to *demonstrate* the REST:ACT standard, so compliance with it is a hard requirement, not a preference. The authoritative sources live in this same workspace:
 
 - `spec/draft-byrd-restact-protocol-00.md` — **the normative protocol** (Internet-Draft source): addressing, function/action taxonomy, capabilities, errors (RFC 9457), discovery, authorization, consistency. When bridge behavior and the draft disagree, the draft wins.
 - `spec/concepts.md` — the conceptual model and rationale; start here for the "why".
@@ -33,7 +33,7 @@ verbsmith exists to *demonstrate* the REST/ACT standard, so compliance with it i
 
 ### Tracking gaps in the standard
 
-If development surfaces a gap in the standard — something the bridge needs that the draft doesn't specify, an ambiguity, or a place where MCP semantics and REST/ACT semantics don't line up — do **not** silently work around it. Record it in `mcp/SPEC-GAPS.md`: what was needed, the recommended change and why, and the interim workaround verbsmith uses. Entries here should be updated when the spec/host resolves them.
+If development surfaces a gap in the standard — something the bridge needs that the draft doesn't specify, an ambiguity, or a place where MCP semantics and REST:ACT semantics don't line up — do **not** silently work around it. Record it in `mcp/SPEC-GAPS.md`: what was needed, the recommended change and why, and the interim workaround verbsmith uses. Entries here should be updated when the spec/host resolves them.
 
 ## Commands
 
@@ -45,7 +45,7 @@ Run from the **workspace root** unless noted:
 - `cargo clippy -p verbsmith --all-targets -- -D warnings` — must pass clean (or `make clippy` for the whole workspace)
 - `cargo run -p verbsmith` — start the bridge on stdio against `$VERBSMITH_HOST_URL`
 
-Running the bridge, `make mcp-black-box`, or the M3 demo suite requires a REST/ACT host: `cargo build -p restact-host` from the workspace root (`make build`). The black-box suites additionally need `jq` and `shellcheck` on `PATH`, plus the JS runner built once (`make build-js-runner`; needs `cargo-component` + `wasm32-wasip2`, network-dependent — see the root `CLAUDE.md`'s toolchain gotchas). `mcp/scripts/lib.sh` resolves `HOST_BIN`/`JS_RUNNER_WASM` relative to the workspace root automatically (both remain overridable via env).
+Running the bridge, `make mcp-black-box`, or the M3 demo suite requires a REST:ACT host: `cargo build -p restact-host` from the workspace root (`make build`). The black-box suites additionally need `jq` and `shellcheck` on `PATH`, plus the JS runner built once (`make build-js-runner`; needs `cargo-component` + `wasm32-wasip2`, network-dependent — see the root `CLAUDE.md`'s toolchain gotchas). `mcp/scripts/lib.sh` resolves `HOST_BIN`/`JS_RUNNER_WASM` relative to the workspace root automatically (both remain overridable via env).
 
 ## Configuration surface
 
@@ -55,6 +55,6 @@ Bridge config is env-only: `VERBSMITH_HOST_URL` (default `http://127.0.0.1:8080`
 
 - Strict lint posture, inherited from the workspace root (`[workspace.lints]` in the root `Cargo.toml`, picked up here via `[lints] workspace = true` in `mcp/Cargo.toml`; the root `clippy.toml` applies by directory walk, so this crate has none of its own): `unsafe_code` forbidden; `clippy::all`, `unwrap_used`, `expect_used`, and `panic` denied in production code. `unwrap`/`expect`/`panic!` **are** allowed inside `#[cfg(test)]` modules.
 - Pure Rust, no wasm target: agent-authored verbs run on the host's interpreted JS/Python tiers, so the bridge never builds components.
-- Tests are the source of truth: any change to observable behavior should extend the black-box milestone suites (`mcp/scripts/m<N>-*.sh`, one per milestone). Suites start a REST/ACT host plus the bridge and assert over MCP.
+- Tests are the source of truth: any change to observable behavior should extend the black-box milestone suites (`mcp/scripts/m<N>-*.sh`, one per milestone). Suites start a REST:ACT host plus the bridge and assert over MCP.
 - Record non-obvious design decisions in comments, the way the rest of this workspace does (see the existing comments in `mcp/Cargo.toml` for the style).
 - License is provisionally `Apache-2.0 OR MIT`, matching the workspace; confirm before any public release.

@@ -1,6 +1,6 @@
 ---
 name: restact-rust-verb-sdk
-description: Author a REST/ACT verb in Rust with the restact-sdk crate. Use when writing a wasm component verb for a restact host — a cdylib depending on restact-sdk, implementing the Verb trait plus one export_verb! line, built with plain `cargo build --target wasm32-wasip2` (no cargo-component). Covers Cargo features mapping to WIT capability worlds (compose, object, event → plugin-compose / plugin-object / plugin-object-event), the log/compose/publish/object/caller helpers, function vs action, the artifact path (target/wasm32-wasip2/release/<crate>.wasm), and the deploy handoff (Content-Type: application/wasm → POST /v1/modules or PUT :verb/code). Prefer this over the raw cargo-component bindings path.
+description: Author a REST:ACT verb in Rust with the restact-sdk crate. Use when writing a wasm component verb for a restact host — a cdylib depending on restact-sdk, implementing the Verb trait plus one export_verb! line, built with plain `cargo build --target wasm32-wasip2` (no cargo-component). Covers Cargo features mapping to WIT capability worlds (compose, object, event → plugin-compose / plugin-object / plugin-object-event), the log/compose/publish/object/caller helpers, function vs action, the artifact path (target/wasm32-wasip2/release/<crate>.wasm), and the deploy handoff (Content-Type: application/wasm → POST /v1/modules or PUT :verb/code). Prefer this over the raw cargo-component bindings path.
 ---
 
 # Authoring a Rust verb with restact-sdk

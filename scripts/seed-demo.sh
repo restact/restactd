@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # seed-demo.sh — idempotent seeder for the M7 book-API demo (DEMO.md): a small
-# library of REAL books/authors/series, PUT as REST/ACT objects at
+# library of REAL books/authors/series, PUT as REST:ACT objects at
 # library/book/<n>, library/author/<slug>, library/series/<slug>.
 #
 # STANDALONE (unlike the black-box suites): plain curl, no lib.sh sourcing — this
@@ -13,7 +13,7 @@
 # unique author across all rows becomes a library/author/<slug> object, every
 # unique non-empty series becomes a library/series/<slug> object (its `author`
 # is the author of that series' FIRST row in the TSV). All property values are
-# JSON STRINGS, including `pages` — the REST/ACT data-plane idiom (object
+# JSON STRINGS, including `pages` — the REST:ACT data-plane idiom (object
 # properties round-trip as strings; a consuming verb does its own `Number(...)`
 # parse, the same idiom scripts/seed-docs.sh and the archived verbsmith demo's
 # seeder used).

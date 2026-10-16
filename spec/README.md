@@ -1,6 +1,6 @@
 # Specification
 
-The REST/ACT protocol specification and its supporting design records.
+The REST:ACT protocol specification and its supporting design records.
 
 ## Contents
 

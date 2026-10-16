@@ -1,6 +1,6 @@
 # Conformance suite
 
-`restact-conformance` — a black-box runner that drives *any* REST/ACT server over HTTP and asserts
+`restact-conformance` — a black-box runner that drives *any* REST:ACT server over HTTP and asserts
 spec behavior. It is the executable definition of "compliant" and doubles as the reference host's
 integration tests.
 

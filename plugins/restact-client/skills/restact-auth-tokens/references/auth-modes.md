@@ -1,6 +1,6 @@
-# How REST/ACT servers authenticate (and how to tell which mode you face)
+# How REST:ACT servers authenticate (and how to tell which mode you face)
 
-A REST/ACT server resolves the caller through an **ordered chain**; the first
+A REST:ACT server resolves the caller through an **ordered chain**; the first
 source yielding a non-anonymous principal wins:
 
 1. **Trusted forwarded-identity header** — a perimeter proxy (oauth2-proxy,

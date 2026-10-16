@@ -9,7 +9,7 @@ summary: >-
 
 ## Context
 
-REST/ACT's motivating vision is end users (and their AI assistants) uploading verbs that run
+REST:ACT's motivating vision is end users (and their AI assistants) uploading verbs that run
 server-side, invoked by *other* users. We could have started with a lighter "operator-curated
 modules" model and deferred the abuse surface. We chose not to.
 

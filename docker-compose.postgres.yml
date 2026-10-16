@@ -1,4 +1,4 @@
-# Local active-active demo (ADR-0050): one PostgreSQL + TWO REST/ACT host nodes
+# Local active-active demo (ADR-0050): one PostgreSQL + TWO REST:ACT host nodes
 # sharing it, so object state, schedules, idempotency, async operations, quota, and
 # SSE all span both nodes.
 #

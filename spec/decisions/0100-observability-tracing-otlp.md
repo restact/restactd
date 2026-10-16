@@ -660,7 +660,7 @@ sake: a diagnostic site converts only if its stderr bytes are preserved. No clai
 - **Child exports its own spans / returns spans in `WireResponse`** (D9 A/B). Cost and wire growth.
 - **Truncating an over-cap guest log line** instead of dropping it. Re-opens the forgery.
 - **Widening `RESTACT_ACCESS_LOG` in place.** Changes shipped log volume.
-- **Telemetry as REST/ACT objects.** High-volume and operator-facing; the objects stay authoritative.
+- **Telemetry as REST:ACT objects.** High-volume and operator-facing; the objects stay authoritative.
 - **A parent-based sampler honouring inbound `sampled`.** A 100× amplification primitive (D8).
 - **`set_parent`/`add_link` at span creation for D8.** Infeasible with `tracing-opentelemetry` 0.34.
 - **Link for every request** (D8; the dissent). Its case: the rule's strength would not depend on the

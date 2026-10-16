@@ -1,4 +1,4 @@
-//! `word-count` — the simplest end-to-end REST/ACT verb.
+//! `word-count` — the simplest end-to-end REST:ACT verb.
 //!
 //! A pure FUNCTION: it counts the whitespace-delimited words in the (UTF-8)
 //! input payload and returns the count. No side effects, no composition — it

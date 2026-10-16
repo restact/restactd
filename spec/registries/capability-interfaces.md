@@ -1,4 +1,4 @@
-# REST/ACT Capability Interfaces registry
+# REST:ACT Capability Interfaces registry
 
 A *capability interface* is a host interface a verb's WebAssembly component may import. A verb has
 **no ambient authority**: any interface it does not import is unreachable (draft §Capability Model,

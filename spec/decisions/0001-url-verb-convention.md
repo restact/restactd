@@ -8,7 +8,7 @@ summary: >-
 
 ## Context
 
-REST/ACT needs a URL convention for invoking a verb ("action") on a resource ("noun"). The
+REST:ACT needs a URL convention for invoking a verb ("action") on a resource ("noun"). The
 convention is the single most foundational protocol decision: it shapes the URI grammar, every
 example, and tooling. Candidates considered:
 
@@ -26,7 +26,7 @@ The HTTP method conveys safety/idempotency: `GET` for pure **functions** (safe, 
 ## Rationale
 
 - The `:` is a natural linguistic separator between the resource noun and the action verb, and
-  it maps directly onto REST/ACT's "verbs for nouns" model.
+  it maps directly onto REST:ACT's "verbs for nouns" model.
 - Avoids the sub-resource ambiguity (`/docs/123/archive` reads like a GET-able/DELETE-able
   sub-resource, not an action).
 - Avoids OData's verbosity and its coupling to an EDM metadata system.

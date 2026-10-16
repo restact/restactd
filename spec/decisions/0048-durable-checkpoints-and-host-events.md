@@ -7,13 +7,13 @@ summary: >-
 
 ## Context
 
-A durable REST/ACT host persists every write as it happens (`FsStore`, ADR-0016), so in one sense
+A durable REST:ACT host persists every write as it happens (`FsStore`, ADR-0016), so in one sense
 "the store is always the checkpoint." But continuous persistence is not the same as a **recoverable
 moment**: there was no way to capture a point-in-time copy of the world ("before the upgrade",
 "end of the open-house session"), no way to roll back to one, and no way for the *world itself* to
 observe that a save happened. LambdaMOO had all three — `dump_database()`, the `$dump_interval`
 checkpoint loop, and the in-DB `#0:checkpoint_started/finished` hooks worlds used to announce
-"the dust settles for a moment…". This ADR gives REST/ACT the analogue.
+"the dust settles for a moment…". This ADR gives REST:ACT the analogue.
 
 A second LambdaMOO lesson rides along: its dump format was famously **un-self-identifying** (a
 loader had to guess at versions from shape), which made every restore-into-a-different-server a

@@ -1,6 +1,6 @@
 ---
 slug: verbsmith-bridge
-name: 'verbsmith: the MCP bridge as a pure HTTP client of a REST/ACT host'
+name: 'verbsmith: the MCP bridge as a pure HTTP client of a REST:ACT host'
 type: concept
 sources:
   - path: mcp/src/main.rs
@@ -22,7 +22,7 @@ links:
 
 # verbsmith: the MCP bridge
 
-`mcp/` (crate `verbsmith`) is an MCP server that is a **pure HTTP client** of any REST/ACT host:
+`mcp/` (crate `verbsmith`) is an MCP server that is a **pure HTTP client** of any REST:ACT host:
 it embeds nothing and grants nothing; its whole authority is the bearer it forwards
 (runs-as-caller end to end). There are NO in-process call edges between `mcp/src` and
 `host/src` — every hop is HTTP, so the wiring graph cannot connect them; this node does.

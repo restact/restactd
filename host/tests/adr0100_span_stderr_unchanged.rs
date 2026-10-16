@@ -272,7 +272,7 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
         .lines()
         .filter(|l| {
             !l.starts_with("telemetry:")
-                && !l.starts_with("REST/ACT host")
+                && !l.starts_with("REST:ACT host")
                 && !l.starts_with("[guest ")
                 // A fixed, environment-fact boot warning: this worktree has no
                 // built wasm DEMO artifact (confirmed before writing this

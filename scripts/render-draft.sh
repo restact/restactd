@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Render the REST/ACT Internet-Draft: kramdown-rfc -> xml2rfc -> .txt + .html.
+# Render the REST:ACT Internet-Draft: kramdown-rfc -> xml2rfc -> .txt + .html.
 #
 #   ./scripts/render-draft.sh [path/to/draft.md]
 #

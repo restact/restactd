@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# REST/ACT Phase 1 spike — adversarial exit-criteria smoke test.
+# REST:ACT Phase 1 spike — adversarial exit-criteria smoke test.
 #
 # Builds the host + example guests, starts the host, and asserts the security
 # spine contains hostile input. Exits non-zero if any check fails.

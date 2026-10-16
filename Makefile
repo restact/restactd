@@ -1,4 +1,4 @@
-# REST/ACT — consolidated developer commands.
+# REST:ACT — consolidated developer commands.
 #
 # Wraps the canonical cargo invocations, the scripts/ black-box suites, the
 # OpenAPI/supply-chain gates, and the Docker image build/run. `make` with no
@@ -136,6 +136,10 @@ secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job ru
 check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Cargo.toml rust-version == its major.minor
 	./scripts/check-toolchain-pin.sh
 
+.PHONY: check-old-name
+check-old-name: ## Fail if the retired name REST/ACT reappears (scripts/rebrand)
+	python3 scripts/rebrand/rebrand.py --set prose --check
+
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
 	@for p in wit/*.wit; do \
@@ -149,7 +153,7 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 	./scripts/check-bindings.sh
 
 .PHONY: ci
-ci: check-toolchain-pin clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny secrets-scan plugins-check adr-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: check-toolchain-pin check-old-name clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny secrets-scan plugins-check adr-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -389,7 +393,7 @@ clean: ## cargo clean the workspace (host build artifacts; leaves example/runner
 
 .PHONY: help
 help: ## Show this help
-	@awk 'BEGIN {FS = ":.*##"; printf "\nREST/ACT — make targets\n  usage: make \033[36m<target>\033[0m\n"} \
+	@awk 'BEGIN {FS = ":.*##"; printf "\nREST:ACT — make targets\n  usage: make \033[36m<target>\033[0m\n"} \
 		/^[a-zA-Z0-9_-]+:.*?##/ { printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2 } \
 		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
 	@printf "\nvars: IMAGE=%s TAG=%s PORT=%s DATA_VOL=%s\n" "$(IMAGE)" "$(TAG)" "$(PORT)" "$(DATA_VOL)"

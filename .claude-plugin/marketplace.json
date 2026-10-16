@@ -3,12 +3,12 @@
   "owner": {
     "name": "Nathan Byrd"
   },
-  "description": "AI-agent skills for REST/ACT: use a live REST/ACT server (publish verbs, invoke, data plane) or build REST/ACT systems (embed the host, author verbs, validate conformance).",
+  "description": "AI-agent skills for REST:ACT. Use a live REST:ACT server (publish verbs, invoke, data plane) or build REST:ACT systems (embed the host, author verbs, validate conformance).",
   "plugins": [
     {
       "name": "restact-client",
       "source": "./plugins/restact-client",
-      "description": "Interact with any live REST/ACT server over HTTP: discovery, auth tokens, publishing JS/Python/wasm verbs, invoking, object data, schedules and events. Bundles a live MCP bridge (verbsmith).",
+      "description": "Interact with any live REST:ACT server over HTTP: discovery, auth tokens, publishing JS/Python/wasm verbs, invoking, object data, schedules and events. Bundles a live MCP bridge (verbsmith).",
       "version": "0.2.0",
       "author": {
         "name": "Nathan Byrd"
@@ -17,7 +17,7 @@
     {
       "name": "restact-builder",
       "source": "./plugins/restact-builder",
-      "description": "Build REST/ACT systems: embed the restact-host Rust crate, build applications from verbs/objects, author Rust SDK verbs, run the conformance suite, configure and deploy hosts.",
+      "description": "Build REST:ACT systems: embed the restact-host Rust crate, build applications from verbs/objects, author Rust SDK verbs, run the conformance suite, configure and deploy hosts.",
       "version": "0.2.0",
       "author": {
         "name": "Nathan Byrd"

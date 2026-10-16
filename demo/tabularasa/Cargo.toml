@@ -1,7 +1,7 @@
 [package]
 name = "tabularasa"
 version = "0.0.0"
-description = "Presentation-verbs demo: a generic REST/ACT client that renders server-authored UI (ADR-0056)"
+description = "Presentation-verbs demo: a generic REST:ACT client that renders server-authored UI (ADR-0056)"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -10,10 +10,10 @@ publish = false
 [lints]
 workspace = true
 
-# A thin embedding binary over the REST/ACT host: it registers the `/app` SPA routes and
+# A thin embedding binary over the REST:ACT host: it registers the `/app` SPA routes and
 # calls `restact_host::run` (ADR-0052 embedding seam). The book library + its presentation
 # verbs are seeded over the ordinary HTTP surface by `scripts/seed-library.sh`, so the demo
-# is standard REST/ACT with no forked host code.
+# is standard REST:ACT with no forked host code.
 [[bin]]
 name = "tabularasa"
 path = "src/main.rs"

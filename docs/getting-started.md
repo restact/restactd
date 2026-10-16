@@ -3,7 +3,7 @@
 This guide takes you from a fresh checkout to invoking your own sandboxed verb over HTTP. It
 should take about ten minutes.
 
-> **What you're building toward.** REST/ACT lets clients invoke sandboxed WebAssembly *verbs*
+> **What you're building toward.** REST:ACT lets clients invoke sandboxed WebAssembly *verbs*
 > over plain HTTP: `GET /v1/obj:fn` for a pure function and `POST /v1/obj:action` for a
 > side-effecting action. By the end of this guide you'll have uploaded a verb and called it.
 

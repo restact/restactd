@@ -2,7 +2,7 @@
 
 A record of **every direct dependency, in every manifest, that has a newer major (or
 semver-incompatible 0.x) release available**, what was done about it, and what the new major would
-buy REST/ACT if it were taken. Written during the 2026-09 dependency-currency pass
+buy REST:ACT if it were taken. Written during the 2026-09 dependency-currency pass
 (`chore/deps-2026-09`), which took every semver-compatible update across all ten lockfiles and moved
 the toolchain to `stable` = **1.98.1**.
 
@@ -57,7 +57,7 @@ Classes, as used in the table:
 
 `cargo update` moves a transitive package across a major when a parent's requirement permits it.
 Six did so here. None is a direct dependency of any manifest in this repo, and none reaches
-REST/ACT's own compiled code:
+REST:ACT's own compiled code:
 
 | Crate | From → To | Pulled by | Note |
 |---|---|---|---|
@@ -70,7 +70,7 @@ REST/ACT's own compiled code:
 
 ## Product-improvement opportunities
 
-Concrete capabilities the newer majors add that REST/ACT could use. Numbered so backlog items can
+Concrete capabilities the newer majors add that REST:ACT could use. Numbered so backlog items can
 cite them. Ordered roughly by value to the host.
 
 **O1 — `tower-http`: total-transfer body deadlines (`DeadlineBody`, `RequestBodyDeadlineLayer`,
@@ -200,7 +200,7 @@ own task: regenerate, read the delta against `wit/`, and add a drift guard so it
   rustfmt 1.98.1 a `cargo fmt --all --check` reports **1,091 diff sites across 49 files**, which is
   the documented expectation ("default rustfmt would rewrite ~every function in every file"), not a
   regression. Reformatting remains a separate deliberate decision.
-- **The REST/ACT standard.** No change to `spec/`, `openapi/` or `wit/`. Nothing in this pass was
+- **The REST:ACT standard.** No change to `spec/`, `openapi/` or `wit/`. Nothing in this pass was
   spec-visible; had a bump forced a spec change it would have been held.
 - **Host security behaviour.** The one bump with an observable HTTP-surface effect is tower-http's
   narrowed CORS `Vary`, described in the table.

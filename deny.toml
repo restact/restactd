@@ -1,4 +1,4 @@
-# cargo-deny configuration — supply-chain gate for REST/ACT (review 4B-F7).
+# cargo-deny configuration — supply-chain gate for REST:ACT (review 4B-F7).
 #
 # Run by CI (and locally via `cargo deny check`). Two scopes, because the JS
 # runner — the untrusted-code TCB that embeds QuickJS — is EXCLUDED from the
@@ -56,7 +56,7 @@ ignore = [
 ]
 
 [licenses]
-# Permissive licenses only — REST/ACT itself is "Apache-2.0 OR MIT". This is the
+# Permissive licenses only — REST:ACT itself is "Apache-2.0 OR MIT". This is the
 # union actually seen across the axum/tokio/wasmtime/serde/jsonwebtoken/sha2/
 # rquickjs trees; CI will flag any addition, which is then a deliberate review.
 allow = [

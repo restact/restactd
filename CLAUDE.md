@@ -5,7 +5,7 @@ Guidance for working in this repo. See [`README.md`](README.md) for the pitch an
 
 ## What this is
 
-**REST/ACT** — a protocol (and Rust reference implementation) that extends REST so clients invoke
+**REST:ACT** — a protocol (and Rust reference implementation) that extends REST so clients invoke
 sandboxed WebAssembly **verbs** over HTTP: `GET /v1/obj:fn` (function, safe/cacheable) and
 `POST /v1/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
 compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023,

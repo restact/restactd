@@ -16,7 +16,7 @@ functionality as verbs.
 
 The motivating shape is
 **safe extensibility**: a host application — an ActivityPub server, a Salesforce-style CRM, a social
-platform letting users shape their own feed — embeds REST/ACT so its *own users and third parties*
+platform letting users shape their own feed — embeds REST:ACT so its *own users and third parties*
 can extend it with untrusted code that runs against the platform's data, scoped per user. For that to
 work the platform's primitives must be **addressable as verbs** so untrusted verbs can `compose` them
 under run-as-caller + attenuation:
@@ -33,12 +33,12 @@ platform's **trusted** code. Two things are missing in the core:
 1. **A verb whose implementation is a host function** — resolved and invoked like any verb
    (`compose`, the data plane, accessor dispatch, hooks, schedules), under the same run-as-caller /
    ACL / quota / attenuation machinery, but backed by Rust rather than uploaded content.
-2. **An embedding seam.** `restact-host` is a *binary*; an embedding application needs REST/ACT as a
+2. **An embedding seam.** `restact-host` is a *binary*; an embedding application needs REST:ACT as a
    *library* it can register extensions into (native verbs, custom routes, the builtin site) — not a fork of `host/src/`.
 
 This is the **inbound** half of the extensibility story (the platform exposing itself); the outbound
 half is [ADR-0094](0094-mediated-outbound-call.md)'s `RouteContext::mediated_call`. It is the prerequisite that turns
-REST/ACT from "a server you upload verbs to" into "a substrate you embed to make *your* product
+REST:ACT from "a server you upload verbs to" into "a substrate you embed to make *your* product
 programmable."
 
 ## Decision
@@ -126,7 +126,7 @@ Reusing the *entire* verb machinery — one resolution path, run-as-caller, ACLs
 attenuated budget — means native and uploaded verbs are uniform to every caller and to `compose`, so
 the platform's surface and a user's extension interoperate seamlessly and safely. Keeping native
 dispatch host-side leaves the frozen WIT untouched (additive, like every capability before it). And
-the library/`HostBuilder` boundary is what makes REST/ACT the *reusable substrate* for safe
+the library/`HostBuilder` boundary is what makes REST:ACT the *reusable substrate* for safe
 extensibility — the embedding platform wraps its extension points instead of forking the host, which
 is the whole Salesforce/Facebook-style value proposition. It generalises a pattern that already
 exists (`bootstrap.rs` seeds verbs at startup) rather than inventing a new one.

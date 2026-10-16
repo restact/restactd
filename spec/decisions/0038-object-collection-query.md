@@ -20,7 +20,7 @@ The most common question an object-graph application asks — *"what objects are
 every path (N+1) and filter client-side, or maintain a central reverse index, which reintroduces
 exactly the cross-object writes the per-object design exists to avoid.
 
-[ADR-0011](0011-alignment-google-aip-jsonapi.md) already commits REST/ACT to Google AIP alignment,
+[ADR-0011](0011-alignment-google-aip-jsonapi.md) already commits REST:ACT to Google AIP alignment,
 including AIP-158 (pagination, ADR-0028), **AIP-160 (filtering)** and **AIP-161 (field masks)**. The
 missing primitive is not new protocol surface — it completes an alignment the spec already states.
 

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 #
-# REST/ACT host image. Multi-stage:
+# REST:ACT host image. Multi-stage:
 #   builder  — rust:1-bookworm: native host binary + the wasm verb guests / the
 #              shared JS & Python runner components (cargo-component).
 #   runtime  — debian:bookworm-slim: same glibc as the builder, non-root, with

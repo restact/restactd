@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run-conformance.sh — run the REST/ACT black-box conformance suite against a live server.
+# run-conformance.sh — run the REST:ACT black-box conformance suite against a live server.
 # Locates the rest_act repo (which carries the `restact-conformance` crate), then runs
 # `cargo run -p restact-conformance`, passing the base URL + optional token/fixtures through.
 #

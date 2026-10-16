@@ -1,6 +1,6 @@
 {
   "name": "restact-client",
   "version": "0.2.0",
-  "description": "Interact with any live REST/ACT server over HTTP: discovery, auth tokens, publishing JS/Python/wasm verbs, invoking, object data, schedules and events.",
+  "description": "Interact with any live REST:ACT server over HTTP: discovery, auth tokens, publishing JS/Python/wasm verbs, invoking, object data, schedules and events.",
   "mcpServers": "./.mcp.json"
 }

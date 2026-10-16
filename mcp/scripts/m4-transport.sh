@@ -26,7 +26,7 @@ HTTP_PORT="${HTTP_PORT:-18080}"
 WIZ_JWT=$(mint '{"sub":"wiz","exp":9999999999}')
 RIVAL_JWT=$(mint '{"sub":"rival","exp":9999999999}')
 
-# --- second REST/ACT host (round 4 needs two hosts alive at once; lib.sh's start_host/stop_host
+# --- second REST:ACT host (round 4 needs two hosts alive at once; lib.sh's start_host/stop_host
 # assume a single $BASE, so this is suite-local rather than a change to lib.sh's existing
 # helpers, which every earlier milestone suite still relies on staying single-host) -------------
 
@@ -438,7 +438,7 @@ run_http_auth_round() {
 }
 
 # =================================================================================================
-# Round 4 — multi-host: two REST/ACT hosts, tool-name prefixing, per-host call routing,
+# Round 4 — multi-host: two REST:ACT hosts, tool-name prefixing, per-host call routing,
 # resources/list merge, deploy_verb's host arg, and per-host bearer env resolution. Transport-
 # orthogonal, so this drives the bridge over stdio (the existing coproc client), not HTTP.
 # =================================================================================================

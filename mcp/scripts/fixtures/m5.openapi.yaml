@@ -12,7 +12,7 @@ openapi: 3.1.0
 info:
   title: M5 black-box fixture service
   version: 1.0.0
-  summary: Minimal REST/ACT service description for scripts/m5-affordances.sh.
+  summary: Minimal REST:ACT service description for scripts/m5-affordances.sh.
   x-restact:
     version: "0.1.0"
     discovery: /.well-known/restact

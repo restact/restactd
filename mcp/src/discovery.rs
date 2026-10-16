@@ -1,4 +1,4 @@
-//! Serde model of `GET /.well-known/restact`, the REST/ACT discovery document.
+//! Serde model of `GET /.well-known/restact`, the REST:ACT discovery document.
 //!
 //! Authoritative source: `openapi/x-restact-extension.schema.json`
 //! (`$defs.serviceConfig` for `service`, `$defs.verb` for each `verbs[].verb`). The

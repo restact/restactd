@@ -1,6 +1,6 @@
 "use strict";
 /*
- * tabularasa — a GENERIC REST/ACT client for presentation verbs (ADR-0056).
+ * tabularasa — a GENERIC REST:ACT client for presentation verbs (ADR-0056).
  *
  * This app knows nothing about books, or any domain. On boot it fetches the discovery
  * document, finds every *view verb* (role == "view", i.e. a function that produces
@@ -452,7 +452,7 @@ function pollTick() {
 function emptyState() {
   return h("div", { class: "empty" },
     h("h1", null, "No views deployed yet"),
-    h("p", { class: "t-muted" }, "This is a generic REST/ACT client. It renders view verbs it discovers from the server."),
+    h("p", { class: "t-muted" }, "This is a generic REST:ACT client. It renders view verbs it discovers from the server."),
     h("p", { class: "t-muted" }, "Seed the demo: run scripts/seed-library.sh, then reload."));
 }
 

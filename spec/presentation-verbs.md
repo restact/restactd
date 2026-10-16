@@ -11,7 +11,7 @@ capitals.*
 
 ## 1. Problem
 
-REST/ACT lets an untrusted client change an application's **functionality** by uploading a sandboxed
+REST:ACT lets an untrusted client change an application's **functionality** by uploading a sandboxed
 verb. It has no equivalent for **presentation**: a verb can transform the data a client displays, but
 cannot add a field, add a view, or reshape a layout — the client owns rendering. Presentation verbs
 close that gap **without a protocol change**: a verb returns a *declarative UI document* drawn from a
@@ -20,7 +20,7 @@ the client escapes everything, an untrusted verb can shape presentation without 
 
 ## 2. A presentation verb
 
-A **presentation verb** (informally a *view verb*) is an ordinary REST/ACT verb with three properties:
+A **presentation verb** (informally a *view verb*) is an ordinary REST:ACT verb with three properties:
 
 1. **`kind=function`** — GET-safe, cacheable, side-effect-free (it is invoked with `GET /v1/<obj>:<verb>`).
 2. **`produces=application/vnd.restact.ui+json`** — declared at deploy (`POST /v1/modules?…&produces=…`).
@@ -59,7 +59,7 @@ which a client renders only under the registry's
 [*markdown rendering contract*](registries/ui-catalog-nodes.md#markdown-rendering-contract-since-v018),
 never as HTML. There is **no node that carries raw HTML or script.**
 
-The node vocabulary is defined by the **REST/ACT UI Catalog Node Types registry**
+The node vocabulary is defined by the **REST:ACT UI Catalog Node Types registry**
 ([`registries/ui-catalog-nodes.md`](registries/ui-catalog-nodes.md)). The registry is
 **additive-only**: a registered node type is never removed or redefined, and new capability enters
 the catalog only as new node types or new optional fields. Each registry entry states the fields a
@@ -185,7 +185,7 @@ catalog's first feature-gated node, and the pattern generalizes: a node whose be
 an optional server feature is gated on that feature's discovery token and degrades to
 inert-with-notice when the token is absent — the node is known, the capability is not.
 
-## 6. Relationship to other REST/ACT features
+## 6. Relationship to other REST:ACT features
 
 - **`render-html` ([ADR-0023](decisions/0023-object-data-capability.md))** is the precedent: a pure
   function reading object data and returning a typed body. A presentation verb differs only in
@@ -217,7 +217,7 @@ inert-with-notice when the token is absent — the node is known, the capability
   server's existing rate-limit and quota bounds.
 - **Native verbs + embedding ([ADR-0052](decisions/0052-native-verbs-and-embedding-api.md))**: the
   demo client is served by an embedding binary; the demo's book data and views are seeded over the
-  ordinary HTTP surface, so the whole demo is standard REST/ACT.
+  ordinary HTTP surface, so the whole demo is standard REST:ACT.
 
 ## 7. Out of scope
 

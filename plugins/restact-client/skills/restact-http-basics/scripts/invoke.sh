@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# invoke.sh — invoke a REST/ACT verb with the curl details handled:
+# invoke.sh — invoke a REST:ACT verb with the curl details handled:
 # `-g` (route patterns like {id} must not be glob-expanded), method-by-kind
 # (function=GET, action=POST), input via body or ?input=, bearer auth,
 # Idempotency-Key, and RFC 9457 problem+json decoding on failure.

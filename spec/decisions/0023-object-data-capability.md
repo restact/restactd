@@ -10,7 +10,7 @@ summary: >-
 ## Context
 
 A verb could only `log` and (gated) `compose`. It could not read or write the data of the object it is
-bound to. That makes verbs pure input-to-output functions and omits the property that makes REST/ACT
+bound to. That makes verbs pure input-to-output functions and omits the property that makes REST:ACT
 more than a FaaS gateway: code that **acts on server-side data** — its own object (`this`), and
 ultimately its ancestors and other ACL-permitted paths. This is the "world" / object-graph capability
 tier anticipated in [`concepts.md`](../concepts.md) §6 and

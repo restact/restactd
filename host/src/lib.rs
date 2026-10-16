@@ -1,4 +1,4 @@
-//! REST/ACT reference host.
+//! REST:ACT reference host.
 //!
 //! Management plane:  `POST /v1/modules?verb=<id>&calls=<a,b>` — validate,
 //! import-allow-list, content-address, persist, and register an uploaded
@@ -1640,7 +1640,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // parser of this line (readiness uses `/healthz` and discovery) and
     // every `RESTACT_BIND` it sets is an IP literal.
     let bound_addr = listener.local_addr()?;
-    println!("REST/ACT host (spike) on http://{bound_addr}");
+    println!("REST:ACT host (spike) on http://{bound_addr}");
     // Connect info: the delegation token endpoints rate-limit per source address
     // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
     axum::serve(
@@ -2251,7 +2251,7 @@ fn is_sse_subscribe(req: &axum::extract::Request) -> bool {
 ///   yields a layer that simply matches no origin.
 ///
 /// The method + request-header + exposed-header allowlists are fixed (they cover the
-/// REST/ACT surface). `allow_credentials` is intentionally NEVER set: auth is by
+/// REST:ACT surface). `allow_credentials` is intentionally NEVER set: auth is by
 /// bearer token, not cookies, so no credentials are reflected — which is what keeps
 /// `*` legal (the CORS spec forbids `*` together with credentials).
 fn cors_layer(
@@ -2311,7 +2311,7 @@ fn cors_layer(
             Method::DELETE,
             Method::OPTIONS,
         ])
-        // Request headers a browser client may send on a REST/ACT call: bearer
+        // Request headers a browser client may send on a REST:ACT call: bearer
         // auth, the body type, the idempotency key, and the conditional/prefer
         // headers the data + invocation planes honor.
         .allow_headers([

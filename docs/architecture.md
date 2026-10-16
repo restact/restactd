@@ -7,7 +7,7 @@ behind these choices, see [`spec/concepts.md`](../spec/concepts.md) and the
 
 ## Repository layout (components)
 
-REST/ACT is a protocol *and* a Rust reference implementation. The repo is organized so the
+REST:ACT is a protocol *and* a Rust reference implementation. The repo is organized so the
 protocol artifacts (spec, contract, schema, conformance) are independent of the particular server
 that implements them.
 
@@ -122,7 +122,7 @@ the tree). The host mediates every edge, deny-by-default:
    denial-of-wallet defense).
 4. **Bounds** — max depth, max fan-out, and host-side cycle detection (a cycle → `508`).
 5. **Side-effect rule** — functions chain freely; actions chain only when declared.
-6. **Cross-server composition** is just REST/ACT calling REST/ACT over HTTP — the protocol is
+6. **Cross-server composition** is just REST:ACT calling REST:ACT over HTTP — the protocol is
    recursive.
 
 ### Identity: runs-as-caller

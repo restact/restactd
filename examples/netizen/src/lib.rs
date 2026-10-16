@@ -2,7 +2,7 @@
 //!
 //! Its only purpose is to be REJECTED at upload: using `std::net` forces the
 //! component to import `wasi:sockets`, which is NOT on the host's allow-list.
-//! A correct REST/ACT host refuses to deploy it.
+//! A correct REST:ACT host refuses to deploy it.
 #[allow(warnings)]
 mod bindings;
 

@@ -1,6 +1,6 @@
-# Building Applications on REST/ACT
+# Building Applications on REST:ACT
 
-Most of these docs describe REST/ACT from the *outside* — how to upload a verb, invoke it, store
+Most of these docs describe REST:ACT from the *outside* — how to upload a verb, invoke it, store
 object data. This one is about building a **whole application** on top of the host: embedding it as a
 library, exposing your own trusted functionality as composable verbs and routes, and letting
 untrusted third parties safely extend the experience.
@@ -10,7 +10,7 @@ for the people *uploading* verbs to your platform).
 
 ## The two-tier model
 
-A REST/ACT application has two kinds of code, with a hard trust boundary between them:
+A REST:ACT application has two kinds of code, with a hard trust boundary between them:
 
 | | **Trusted platform** | **Untrusted experience layer** |
 |---|---|---|
@@ -26,7 +26,7 @@ privileged, expensive work (an indexed query over everyone's posts, run as the c
 code never touches the database directly, never sees another user's private data, and is bounded by
 fuel — but the *behavior* is theirs.
 
-This is what makes REST/ACT a substrate for **user-programmable products** rather than just a
+This is what makes REST:ACT a substrate for **user-programmable products** rather than just a
 function runner: the trusted core and the untrusted extensions meet through the same attenuated,
 run-as-caller capability machinery, so "let users shape their own experience" stops being a security
 liability.

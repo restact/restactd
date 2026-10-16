@@ -1,4 +1,4 @@
-# REST/ACT LLM Providers registry
+# REST:ACT LLM Providers registry
 
 A typed `rest-act:plugin/llm` connector ([ADR-0095](../decisions/0095-typed-connectors-llm.md))
 names the wire protocol the host speaks to its destination through a **registered, versioned

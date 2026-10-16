@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M8 — the static generic invoker. Built-in `invoke_verb` MCP tool: invoke ANY verb by its raw
-# REST/ACT route (function -> GET, action -> POST), kind resolved from the host's discovery
+# REST:ACT route (function -> GET, action -> POST), kind resolved from the host's discovery
 # document with a one-shot re-discovery when the route isn't in the bridge's catalog yet. The
 # tool exists because the bridge cannot control CLIENT-side tool-list caching: an MCP client
 # that snapshots tools/list at connect time never surfaces a dynamic tool registered after

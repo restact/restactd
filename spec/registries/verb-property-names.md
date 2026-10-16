@@ -1,4 +1,4 @@
-# REST/ACT Verb Property Names registry
+# REST:ACT Verb Property Names registry
 
 A *verb property* is a facet of a verb addressed as `/{object}:{verb}/{property}` and operated on
 with ordinary HTTP methods (draft §Verb properties, [ADR-0006](../decisions/0006-verbs-are-objects-with-properties.md)).

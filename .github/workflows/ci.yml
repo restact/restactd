@@ -1,4 +1,4 @@
-# CI for the REST/ACT reference implementation (review 4B-F1/F2/F3, 4B-F7).
+# CI for the REST:ACT reference implementation (review 4B-F1/F2/F3, 4B-F7).
 #
 # Gates, in three parallel jobs:
 #   lint-test    — clippy (-D warnings), unit tests (workspace + the js-runner
@@ -57,6 +57,8 @@ jobs:
           python-version: '3.x'
       - name: toolchain pin agrees across mise.toml, rust-toolchain.toml, Cargo.toml
         run: make check-toolchain-pin
+      - name: the retired name REST/ACT has not reappeared
+        run: make check-old-name
       - name: clippy (workspace, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
       # The `openbao` feature has its own lint surface (secrets_openbao.rs); the

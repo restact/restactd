@@ -11,7 +11,7 @@
 //! file's header comment. This helper is the other side of that gap: it
 //! hands the child a literal `:0` and trusts the boot line to report the
 //! real bound port — possible since ruling B (`lib.rs`'s
-//! `println!("REST/ACT host (spike) on http://{bound_addr}")` prints
+//! `println!("REST:ACT host (spike) on http://{bound_addr}")` prints
 //! `listener.local_addr()`, the address the OS actually bound, not the
 //! configured string).
 //!
@@ -84,7 +84,7 @@ pub fn free_port() -> u16 {
 
 /// Poll a live-growing stdout buffer (from a child spawned with
 /// `RESTACT_BIND=127.0.0.1:0` and piped stdout) for the
-/// `"REST/ACT host (spike) on http://..."` boot line, and return the REAL
+/// `"REST:ACT host (spike) on http://..."` boot line, and return the REAL
 /// port the OS bound — never a port a harness reserved-and-dropped itself
 /// (hardening fix round 1, I-4, 2026-09-28). This is the ONE shared home
 /// for that parsing: every `adr0100_*` harness in this suite that boots a
@@ -107,7 +107,7 @@ pub fn wait_for_bound_port(
     let deadline = Instant::now() + timeout;
     loop {
         let text = String::from_utf8_lossy(&stdout_log.lock().expect("stdout mutex")).into_owned();
-        if let Some(line) = text.lines().find(|l| l.starts_with("REST/ACT host (spike) on http://")) {
+        if let Some(line) = text.lines().find(|l| l.starts_with("REST:ACT host (spike) on http://")) {
             return line
                 .rsplit(':')
                 .next()
@@ -150,7 +150,7 @@ pub struct BoundHost {
     /// The literal `RESTACT_BIND` value this host was started with —
     /// carried for assertion messages, not parsed.
     pub bind_literal: String,
-    /// The exact `"REST/ACT host (spike) on http://..."` line, once seen.
+    /// The exact `"REST:ACT host (spike) on http://..."` line, once seen.
     pub boot_line: String,
     /// The REAL port parsed out of `boot_line`'s own text — `None` if the
     /// line never carried a `:<digits>` suffix at all (a harness failure,
@@ -186,7 +186,7 @@ impl BoundHost {
         let deadline = Instant::now() + Duration::from_secs(30);
         let boot_line = loop {
             let text = String::from_utf8_lossy(&stdout.lock().expect("stdout mutex")).into_owned();
-            if let Some(line) = text.lines().find(|l| l.starts_with("REST/ACT host (spike) on http://")) {
+            if let Some(line) = text.lines().find(|l| l.starts_with("REST:ACT host (spike) on http://")) {
                 break line.to_string();
             }
             if let Ok(Some(st)) = child.try_wait() {

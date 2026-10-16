@@ -183,7 +183,7 @@ pub(crate) fn openapi_document(state: &AppState) -> serde_json::Value {
         None => serde_json::json!({
             "openapi": "3.1.0",
             "info": {
-                "title": "REST/ACT service",
+                "title": "REST:ACT service",
                 "version": EXT_VERSION,
                 // The service-wide serviceConfig — the SAME value the discovery
                 // document publishes under `service` (ADR-0054), so the two cannot
@@ -234,7 +234,7 @@ pub(crate) fn merge_openapi_base(
         .cloned()
         .unwrap_or_default();
     info.entry("title".to_string())
-        .or_insert_with(|| serde_json::json!("REST/ACT service"));
+        .or_insert_with(|| serde_json::json!("REST:ACT service"));
     info.entry("version".to_string())
         .or_insert_with(|| serde_json::json!(EXT_VERSION));
     // Always overwritten (ADR-0055): the live service config, never a stale
@@ -462,7 +462,7 @@ mod tests {
         let base = serde_json::json!({ "paths": {} });
         let merged = merge_openapi_base(&base, serde_json::json!({}), &serde_json::Map::new());
         assert_eq!(merged["openapi"], "3.1.0");
-        assert_eq!(merged["info"]["title"], "REST/ACT service");
+        assert_eq!(merged["info"]["title"], "REST:ACT service");
         assert_eq!(merged["info"]["version"], EXT_VERSION);
     }
 

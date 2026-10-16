@@ -8,7 +8,7 @@ summary: >-
 
 ## Context
 
-REST/ACT verbs and object data are addressed over plain HTTP, so the most natural client for a
+REST:ACT verbs and object data are addressed over plain HTTP, so the most natural client for a
 verb is a browser: a single-page app authors, deploys, and invokes verbs and reads/writes object
 data. The bundled site + playground (`site/`, served by the host) call the API **same-origin**, so
 they need no CORS, so CORS is off by default (no `Access-Control-*` headers: a strict
@@ -17,10 +17,10 @@ same-origin-only posture).
 That posture breaks the moment a browser client is served from a **different origin** than the API.
 Two deployment shapes matter:
 
-1. **Local reverse-proxy** — the SPA and the REST/ACT API are reverse-proxied under one origin
+1. **Local reverse-proxy** — the SPA and the REST:ACT API are reverse-proxied under one origin
    (`/` → static client, `/v1` → host). Same-origin; no CORS needed. Simple to run locally.
 2. **Direct cross-origin** — the SPA is hosted on its own origin (a static-site host, a different
-   port) and talks to the REST/ACT host directly. The browser's same-origin policy then **blocks the
+   port) and talks to the REST:ACT host directly. The browser's same-origin policy then **blocks the
    verb calls** unless the host returns CORS headers (and answers the preflight `OPTIONS`).
 
 Mode (2) is the realistic production shape for a decoupled front end, and the only way to support it
@@ -40,7 +40,7 @@ layers (request timeout / concurrency cap):
   origins (each parsed to a `HeaderValue`). A path-scoped sub-token's `Origin: null` is additionally
   admitted ([ADR-0092](0092-path-scoped-sub-tokens.md) D6).
 
-Fixed allowlists cover the REST/ACT surface and live in `cors_layer()`; later ADRs extend them
+Fixed allowlists cover the REST:ACT surface and live in `cors_layer()`; later ADRs extend them
 (`last-event-id` as a request header, the read-set headers of
 [ADR-0083](0083-targeted-live-view-invalidation.md) as exposed headers). At the outset:
 
@@ -82,10 +82,10 @@ quotas): CORS does not change who may *call* the API, only whether a browser on 
 
 ## Consequences
 
-- A decoupled front end on its own origin can call a REST/ACT host directly by setting one env var;
+- A decoupled front end on its own origin can call a REST:ACT host directly by setting one env var;
   the local reverse-proxy shape remains the zero-config default (CORS off).
 - The default posture is same-origin only: the bundled playground emits no CORS headers.
-- The allowlists are fixed to the REST/ACT surface; a new request/response header used by a future
+- The allowlists are fixed to the REST:ACT surface; a new request/response header used by a future
   feature must be added to `cors_layer()` to be reachable from a cross-origin browser client.
 - Because it is deployment config (not advertised, not a conformance feature), there is no discovery
   or schema change, and the frozen WIT world is untouched.

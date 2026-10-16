@@ -207,7 +207,7 @@ run_auth_round() {
   # Anonymous against the SAME now-read-restricted URI on the JWT host.
   #
   # Empirical + spec finding (this deviates from a plain-401 assumption, verified against both the
-  # live host and the protocol draft): a REST/ACT object-level read denial is NOT surfaced as
+  # live host and the protocol draft): a REST:ACT object-level read denial is NOT surfaced as
   # 401/403 at all. draft-byrd-restact-protocol-00.md's `$policy` member definition is explicit —
   # "`read` gates retrieval (a denied read behaves as not-found)" — and the reference host's GET
   # data-plane handler (`host/src/data_plane.rs`) has no 401/403 branch: `object_get`/
