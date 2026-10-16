@@ -25,7 +25,7 @@ the design canvas sources are in [`canvas/`](canvas/) (the chosen mark is
   record proposed `REST:VIEW`; it was dropped, and "REST/ACT/VIEW" is retired too.
 - **Machine names mostly do not change:** `restact`, `restact.org`, `draft-byrd-restact-protocol`.
   Search engines and handles drop the punctuation either way. The one exception is the reference
-  host, which becomes `restactd` (crate, binary, image and repo), decided with the rename.
+  host, which becomes `restactd` (crate, binary, image and repo; Chris, 2026-10-15, stackumi/restact#346).
 - Changing the prose from REST/ACT to REST:ACT across the README, spec, docs, plugins and
   stackumi's docs is a separate change, tracked in
   [stackumi/restact#346](https://github.com/stackumi/restact/issues/346). This document does not
@@ -173,7 +173,7 @@ that do not render SVG.
    stackumi.com placeholder (one static Astro page with the mark and wordmark, `noindex`).
 3. **restact.org, the real site**: built from the A′ homepage on the canvas
    (`canvas/AddressHome.dc.html`), with this mark and the ACT-lit wordmark in place of the older
-   ones those boards still show.
+   ones those boards still show, and without the board's `REST:VIEW` navigation label (§1).
 4. **README**: done — the PNG lockup at the top of `README.md`.
 5. **The rename**: REST/ACT → REST:ACT in prose across the README, the spec and the draft's title,
    the docs, `plugins/`, and stackumi's docs; `restact-host` → `restactd`; the spec documents move
