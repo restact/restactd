@@ -24,7 +24,7 @@ object they're bound to** (read/write `this`, read up the tree, ACL- and scope-a
 ADR-0027, ungated, like `log`). The threat
 model is **untrusted, possibly malicious uploads from day one**.
 
-This repository contains the protocol specification **and** a Rust reference implementation.
+This repository contains the Rust reference implementation of the protocol, whose specification is in [stackumi/restact-specs](https://github.com/stackumi/restact-specs).
 
 ## Why
 
@@ -94,8 +94,8 @@ Full walkthrough: **[docs/getting-started.md](docs/getting-started.md)**.
 | [Configuration](docs/configuration.md) | Every environment variable, security posture, prod checklist. |
 | [Development](docs/development.md) | Build, run, test, conventions, how to extend the host. |
 
-Deeper background: the conceptual model in [`spec/concepts.md`](spec/concepts.md), the normative
-wire format in the [Internet-Draft](spec/draft-byrd-restact-protocol-00.md), and the design
+Deeper background: the conceptual model in [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md), the normative
+wire format in the [Internet-Draft](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md), and the design
 decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0054).
 
 **Using an AI coding agent?** [`plugins/`](plugins/) ships two Agent-Skills plugins —
@@ -111,7 +111,7 @@ existing tool can.
 
 | Path | What |
 |---|---|
-| [`spec/`](spec/) | Protocol specification (Internet-Draft), `concepts.md`, ADRs, registries. |
+| [`spec/decisions/`](spec/decisions/) | The ADRs. The protocol specification lives in [stackumi/restact-specs](https://github.com/stackumi/restact-specs). |
 | [`wit/`](wit/) | The frozen `rest-act:plugin@0.1.0` WIT world - the host/guest contract. |
 | [`openapi/`](openapi/) | The `x-restact` OpenAPI 3.1 extension for describing verbs + its schema. |
 | [`host/`](host/) | Rust reference server (axum + Wasmtime): management + invocation planes. |

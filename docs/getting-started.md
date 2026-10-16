@@ -134,4 +134,4 @@ keys, and async operations.
 - **Write a real verb** → [Authoring Verbs](authoring-verbs.md)
 - **Understand the moving parts** → [Architecture](architecture.md)
 - **Secure a deployment** → [Configuration](configuration.md)
-- **The conceptual model and the protocol grammar** → [`spec/concepts.md`](../spec/concepts.md)
+- **The conceptual model and the protocol grammar** → [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)

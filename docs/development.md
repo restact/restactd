@@ -35,9 +35,6 @@ This installs (idempotently): the Rust toolchain and wasm target, the WebAssembl
   `scripts/build-js-runner.sh` (needs `cargo-component` + the `wasm32-wasip2` target; the `rquickjs`
   build fetches a WASI SDK and compiles QuickJS from C). A checkout that skips it just starts without
   the JS tier (discovery omits it; `PUT text/javascript` → `415`).
-- **Spec rendering** (`scripts/render-draft.sh`) needs `kramdown-rfc` (Ruby gem) and `xml2rfc` in a
-  venv built from Homebrew Python (the pyenv Python here lacks `blake2`). The rendered
-  `spec/*.{xml,html,txt}` are **gitignored build artifacts** — regenerate, don't hand-edit.
 - **`curl` + bound-verb routes:** `{id}` must be passed with `-g` (globoff) or URL-encoded as
   `%7Bid%7D`, or curl's glob expansion mangles the path.
 
@@ -193,8 +190,8 @@ curl localhost:8080/healthz          # -> ok
 
 ## Where things live
 
-- **Concepts / the why** → [`spec/concepts.md`](../spec/concepts.md)
-- **Normative wire format** → [`spec/draft-byrd-restact-protocol-00.md`](../spec/draft-byrd-restact-protocol-00.md)
+- **Concepts / the why** → [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)
+- **Normative wire format** → [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)
 - **Design decisions** → [`spec/decisions/`](../spec/decisions/)
 - **Deferred work** → [GitHub issues](https://github.com/stackumi/restactd/issues), ranked in the [Stackumi roadmap](https://github.com/orgs/stackumi/projects/1); old rows: [`deferred-issue-map.md`](deferred-issue-map.md)
 - **Repo working notes** → [`CLAUDE.md`](../CLAUDE.md)

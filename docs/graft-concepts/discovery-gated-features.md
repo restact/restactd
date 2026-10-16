@@ -10,7 +10,6 @@ sources:
   - path: mcp/src/discovery.rs
   - path: openapi/x-restact-extension.schema.json
   - path: openapi/scripts/validate.py
-  - path: spec/draft-byrd-restact-protocol-00.md
   - path: spec/decisions/0054-discovery-advertised-openapi.md
 links:
   - to: http-surface
@@ -29,7 +28,7 @@ under `atomic-invocation`, ...) is simply NOT advertised. A verb may require a f
 unsupported one is a `501`.
 
 **Rule for every change:** a new capability is optional and advertised, never assumed. The
-normative definition is the Internet-Draft source `spec/draft-byrd-restact-protocol-00.md`
+normative definition is the Internet-Draft ([source](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md))
 (unindexed); the discovery document's concrete schema is
 `openapi/x-restact-extension.schema.json` (strict, `additionalProperties: false`, extended via
 new `$defs`, checked by `openapi/scripts/validate.py` — both unindexed).

@@ -16,7 +16,7 @@ file the host *interprets* through a shared runner component (no toolchain;
 - **Run-as-caller.** Your verb executes with the caller's authority, intersected with what it
   declared and what the target's policy allows. It can never do something the caller couldn't.
 
-See [`spec/concepts.md`](../spec/concepts.md) for the full model.
+See [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) for the full model.
 
 ## The worlds
 
@@ -470,7 +470,7 @@ The host stores the original source (and, for the compile path, the compiled WAS
 content-addressed); `GET …:verb/code` honors `Accept` to return the source. Discovery advertises
 which source languages a host accepts; an unsupported one returns `415`. See
 [ADR-0010](../spec/decisions/0010-language-agnostic-via-mime.md) and the
-[source-languages registry](../spec/registries/).
+[source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/).
 
 ## Describing a verb (OpenAPI)
 

@@ -23,9 +23,9 @@ forwards (runs-as-caller end to end). The mapping it implements:
 
 verbsmith exists to *demonstrate* the REST:ACT standard, so compliance with it is a hard requirement, not a preference. The authoritative sources live in this same workspace:
 
-- `spec/draft-byrd-restact-protocol-00.md` — **the normative protocol** (Internet-Draft source): addressing, function/action taxonomy, capabilities, errors (RFC 9457), discovery, authorization, consistency. When bridge behavior and the draft disagree, the draft wins.
-- `spec/concepts.md` — the conceptual model and rationale; start here for the "why".
-- `spec/decisions/` — ADRs recording the hard-to-reverse choices; `spec/registries/` — IANA-style registries (verb property names, capability interfaces, source languages).
+- [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md) — **the normative protocol** (Internet-Draft source): addressing, function/action taxonomy, capabilities, errors (RFC 9457), discovery, authorization, consistency. When bridge behavior and the draft disagree, the draft wins.
+- [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) — the conceptual model and rationale; start here for the "why".
+- `spec/decisions/` — ADRs recording the hard-to-reverse choices; [`registries/`](https://github.com/stackumi/restact-specs/blob/main/registries/) — IANA-style registries (verb property names, capability interfaces, source languages).
 - `openapi/` — the concrete schema of the discovery document and verb descriptors. This is what `tools/list` is built from — keep the bridge's parsing aligned with it, not with what the reference host happens to emit.
 - `docs/http-api.md` (and the rest of `docs/`) — practical HTTP surface documentation.
 - `conformance/` — the black-box conformance runner, **the executable definition of "compliant"**. It encodes the "small core + advertised optional features" model: verbsmith must likewise treat unadvertised optional features as absent (degrade, don't fail) and never depend on reference-host quirks.

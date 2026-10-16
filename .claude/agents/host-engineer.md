@@ -11,7 +11,7 @@ reference host and the guest-side crates around it.
 **Consult Graft first for code-structure questions** — "where is X / who calls Y / what does
 this module touch" over `.rs`/`.js`/`.ts`/`.py` — via `graft ask` / `graft callers` / `graft map` (MCP
 tools or CLI) before any broad Explore or `grep` sweep, remembering that it indexes only those
-four languages, so a "no hits" for `scripts/*.sh`, `spec/`, `docs/`, `wit/`, `openapi/` or the
+four languages, so a "no hits" for `scripts/*.sh`, `spec/decisions/`, `docs/`, `wit/`, `openapi/` or the
 `Makefile` means unindexed, never absent (CLAUDE.md §"Orchestration").
 
 ## Scope
@@ -52,7 +52,7 @@ writing the failing tests first (test-engineer does that; you make them pass, un
   `docs/http-api.md`/`docs/configuration.md`, and `CLAUDE.md`'s env-var list in the same change.
 - Never kill a host with `pkill -f target/debug/restactd` — kill by port (CLAUDE.md "Toolchain
   gotchas"). On pathfinder the k3d load balancer owns `:8080`; run local hosts on another port.
-- If the task needs a spec change (draft, WIT, x-restact schema, registry) or contradicts an
+- If the task needs a spec change (draft or registry: a PR to stackumi/restact-specs; WIT; x-restact schema) or contradicts an
   accepted ADR, stop and escalate to the orchestrator — never work around the standard.
 
 ## Definition of done
@@ -77,7 +77,7 @@ writing the failing tests first (test-engineer does that; you make them pass, un
   `.superpowers/`, and returns build-artifact hits as noise. `graft/`'s generated cards are
   gitignored, so `rg` skips them. Reach for Graft first for
   "where is X / who calls Y" questions about `.rs`/`.js`/`.ts`/`.py` code.
-- Read a big doc (`CLAUDE.md`, `spec/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
+- Read a big doc (`CLAUDE.md`, `/home/chris/code/restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up

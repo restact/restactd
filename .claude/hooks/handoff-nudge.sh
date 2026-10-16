@@ -10,7 +10,7 @@ INPUT=$(cat)
 [ -n "$(echo "$INPUT" | jq -r '.agent_id // empty')" ] && exit 0
 ROOT="${CLAUDE_PROJECT_DIR:-$PWD}"
 . "$(dirname "$0")/handoff-lib.sh"
-WARN_AT=${HANDOFF_NUDGE_TOKENS:-250000}
+WARN_AT=${HANDOFF_NUDGE_TOKENS:-200000}
 EVERY=${HANDOFF_NUDGE_EVERY:-600}
 SID=$(echo "$INPUT" | jq -r '.session_id // empty')
 TRANSCRIPT=$(echo "$INPUT" | jq -r '.transcript_path // empty')

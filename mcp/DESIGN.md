@@ -204,7 +204,7 @@ feature list rather than assuming either capability exists.
 
 - `object-listing` absent → `resources/list` degrades to an empty list, not an error. A host that
   only implements the small core (function-as-a-service, no object data plane at all — the draft
-  explicitly allows a server to omit it, see `spec/draft-byrd-restact-protocol-00.md`
+  explicitly allows a server to omit it, see [the draft](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)
   around the object-collection-listing section) is still a valid bridge target; it just exposes no
   resources.
 - `data-plane` absent → `resources/read` fails with a clear error naming the missing feature,

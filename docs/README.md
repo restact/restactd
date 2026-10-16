@@ -3,9 +3,9 @@
 This directory is the practical, task-oriented documentation for working *with* and *on*
 REST:ACT. It complements — but does not replace — the two canonical sources:
 
-- **The conceptual model** lives in [`spec/concepts.md`](../spec/concepts.md) (the *why*).
+- **The conceptual model** lives in [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) (the *why*).
 - **The normative wire format** lives in the Internet-Draft,
-  [`spec/draft-byrd-restact-protocol-00.md`](../spec/draft-byrd-restact-protocol-00.md) (the *what*).
+  [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md) (the *what*).
 
 These docs are the *how*.
 

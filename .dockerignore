@@ -28,7 +28,7 @@ site/dist/
 site/.cache/
 
 # Rendered Internet-Draft output (regenerated; not needed at runtime).
-# NB: spec/concepts.md and spec/.refcache/ are tracked source and ARE kept.
+# NB: https://github.com/stackumi/restact-specs/blob/main/concepts.md and spec/.refcache/ are tracked source and ARE kept.
 spec/*.xml
 spec/*.txt
 spec/*.html

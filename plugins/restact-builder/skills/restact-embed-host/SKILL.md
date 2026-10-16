@@ -5,7 +5,7 @@ description: Embed the REST:ACT restactd as a Rust library to build a trusted pl
 
 # Embedding restactd as a Rust library
 
-> If the rest_act repo is checked out, prefer its canonical docs (`docs/`, `spec/`) — the references bundled here are self-contained distillations for when it is not.
+> If the rest_act repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
 
 Embed the host when your platform must do something an *uploaded* verb can't be handed
 directly: talk to another server (federation, outbound HTTP), serve a non-`/v1` URL

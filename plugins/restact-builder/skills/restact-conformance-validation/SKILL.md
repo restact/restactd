@@ -5,7 +5,7 @@ description: Validate a REST:ACT implementation against the spec. Use when check
 
 # Validating a REST:ACT implementation
 
-> If the rest_act repo is checked out, prefer its canonical docs (`docs/`, `spec/`) — the references bundled here are self-contained distillations for when it is not.
+> If the rest_act repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
 
 Conformance is defined **black-box**: a runner drives any REST:ACT server over HTTP, reads its
 `/.well-known/restact` discovery document to learn which optional features it advertises, and

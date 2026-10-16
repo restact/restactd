@@ -11,15 +11,6 @@ Cargo.lock
 *.cwasm
 /host/.module-store/
 
-# RFC tooling output
-/spec/*.xml
-/spec/*.txt
-/spec/*.html
-/spec/*.err
-!/spec/concepts.md
-# Note: spec/.refcache/ (fetched RFC bibxml) IS intentionally tracked so the
-# Internet-Draft renders reproducibly without network access.
-
 # Node / site
 node_modules/
 /site/dist/

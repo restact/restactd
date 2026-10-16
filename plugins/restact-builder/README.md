@@ -35,5 +35,5 @@ builds on those mechanics rather than repeating them.
 
 Every skill distills from the rest_act repo's own docs. When that repo is checked out,
 prefer its canonical material — `docs/building-applications.md`, `docs/configuration.md`,
-`docs/authoring-verbs.md`, `sdk/README.md`, `conformance/README.md`, and `spec/` — over
+`docs/authoring-verbs.md`, `sdk/README.md`, and `conformance/README.md` — over
 the bundled references, which exist for when the repo is not at hand.

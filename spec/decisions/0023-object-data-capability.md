@@ -13,9 +13,9 @@ A verb could only `log` and (gated) `compose`. It could not read or write the da
 bound to. That makes verbs pure input-to-output functions and omits the property that makes REST:ACT
 more than a FaaS gateway: code that **acts on server-side data** — its own object (`this`), and
 ultimately its ancestors and other ACL-permitted paths. This is the "world" / object-graph capability
-tier anticipated in [`concepts.md`](../concepts.md) §6 and
+tier anticipated in [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) §6 and
 [ADR-0009](0009-layered-capability-interfaces.md), reserved by name in the
-[capability-interfaces registry](../registries/capability-interfaces.md). It reuses the property model
+[capability-interfaces registry](https://github.com/stackumi/restact-specs/blob/main/registries/capability-interfaces.md). It reuses the property model
 of [ADR-0020](0020-declared-data-properties.md) (scope `instance`/`shared`, write-once `final`,
 per-property ACLs). Every verb is a component ([ADR-0024](0024-js-scripting-embed-interpret.md)), so the
 capability is exposed through WIT.

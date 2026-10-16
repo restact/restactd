@@ -1,8 +1,8 @@
 # HTTP API
 
 The wire surface of the reference host. This is a practical reference; the normative definitions
-are in the [Internet-Draft](../spec/draft-byrd-restact-protocol-00.md) and the conceptual model in
-[`spec/concepts.md`](../spec/concepts.md).
+are in the [Internet-Draft](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md) and the conceptual model in
+[`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md).
 
 All API routes are under `/v1`. The host also serves `/healthz` and the discovery document
 unconditionally, plus — opt-in via `RESTACT_BUILTIN_SITE=1`
@@ -435,7 +435,7 @@ catalog-aware client renders. Such a verb carries `role: "view"` in its descript
 is a reserved accessor/lifecycle name, where the `produces` type is the equivalent signal), so a
 client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
 templated ones (`library/book/{id}:detailView`) are per-object. See
-[`spec/presentation-verbs.md`](../spec/presentation-verbs.md) and the reference client
+[`presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) and the reference client
 [`demo/tabularasa`](../demo/tabularasa).
 
 ## Cross-cutting semantics

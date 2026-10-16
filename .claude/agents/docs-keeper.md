@@ -20,7 +20,7 @@ truthful.
 - `mcp/SPEC-GAPS.md` when a gap is resolved upstream.
 
 Out of scope: rewriting design intent — you document decisions already made, you don't make new
-architectural calls. Normative spec text (`spec/draft-byrd-restact-protocol-00.md`, `wit/`,
+architectural calls. Normative spec text (`/home/chris/code/restact-specs/draft-byrd-restact-protocol-00.md`, `wit/`,
 `openapi/`) changes only on an approved decision; if something looks undecided or contradictory,
 flag it to the orchestrator instead of guessing.
 
@@ -44,8 +44,6 @@ flag it to the orchestrator instead of guessing.
   filing time — and follow the recent ADRs' structure (header block with Status/Date/Amends/
   Feature token/Driven by, then Context, Decisions, Alternatives considered, Consequences, Channel
   reach, Residual risk, References).
-- The rendered `spec/*.{xml,html,txt}` are gitignored build artifacts — regenerate with
-  `scripts/render-draft.sh`, never hand-edit.
 - Never invent a status, a completion checkmark, or a decision that didn't actually happen — every
   edit must be traceable to something real in the repo or reported by another agent.
 
@@ -71,7 +69,7 @@ flag it to the orchestrator instead of guessing.
   `.superpowers/`, and returns build-artifact hits as noise. `graft/`'s generated cards are
   gitignored, so `rg` skips them. Reach for Graft first for
   "where is X / who calls Y" questions about `.rs`/`.js`/`.ts`/`.py` code.
-- Read a big doc (`CLAUDE.md`, `spec/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
+- Read a big doc (`CLAUDE.md`, `/home/chris/code/restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up

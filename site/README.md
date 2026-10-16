@@ -22,7 +22,7 @@ the repository (or via any static server rooted there).
 
 ## Next
 
-- Embed/serve the rendered spec (`spec/draft-byrd-restact-protocol-00.html`) and the `x-restact`
+- Embed the [specification](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md) and the `x-restact`
   extension reference.
 - A "write your first verb in Rust" tutorial built from [`sdk/`](../sdk/) + [`examples/`](../examples/).
 - The flagship **profile-interaction** narrative (depends on the deferred events/triggers feature).
