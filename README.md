@@ -102,7 +102,7 @@ decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0054).
 `restact-client` (drive any live REST:ACT server: discovery, auth, publishing verbs — and on Claude
 Code, a bundled MCP server with live `mcp__restact__*` tools) and `restact-builder` (embed the
 host, build verb-based apps, validate conformance) — installable in Claude Code (`/plugin
-marketplace add stackumi/restact`), Codex CLI, and Cursor ([`plugins/README.md`](plugins/README.md)).
+marketplace add stackumi/restactd`), Codex CLI, and Cursor ([`plugins/README.md`](plugins/README.md)).
 See **[`DEMO.md`](DEMO.md)** for a live, human-runnable walkthrough: seed a real book library,
 install `restact-client`, and watch an agent forge a new verb over MCP to answer a question no
 existing tool can.
@@ -147,7 +147,7 @@ rendering this project's own docs through a sandboxed verb (`docs/<name>:renderH
 **caller-identity capability**
 ([ADR-0027](spec/decisions/0027-caller-identity-capability.md)) lets a verb read its runs-as-caller
 (`subject`/`roles`/`scopes`/`claim`) across all three tiers, for audit and per-user data. Remaining
-deferred work is tracked as [GitHub issues](https://github.com/stackumi/restact/issues).
+deferred work is tracked as [GitHub issues](https://github.com/stackumi/restactd/issues).
 
 ## Key design choices
 

@@ -8,7 +8,7 @@ summary: >-
 ---
 # ADR-0111 — Ownership is fixed; an operator-only `admin-reown` recovers it
 
-Driven by [restact#254](https://github.com/stackumi/restact/issues/254). Feature token `admin-reown`
+Driven by [restact#254](https://github.com/stackumi/restactd/issues/254). Feature token `admin-reown`
 (optional; advertised only when `RESTACT_ADMIN_REOWN` configures the route; the removal of transfer takes
 no token, D6). Env flag `RESTACT_ADMIN_REOWN` (off by default; `sub:` matchers only). Record shape:
 `DeploymentRecord` gains `paused: bool` (serde default `false`, skipped when `false`); an older record
@@ -499,7 +499,7 @@ The item numbers are cited by code and tests; they are stable labels.
 
 ## References
 
-- [restact#254](https://github.com/stackumi/restact/issues/254).
+- [restact#254](https://github.com/stackumi/restactd/issues/254).
 - ADR-0030 (object binding), ADR-0031/0062 (object policy and inheritance), ADR-0033 (`set-at`),
   ADR-0034, ADR-0044, ADR-0045, ADR-0047 (`/admin/reset`, the gate template), ADR-0050 (PostgreSQL
   peers), ADR-0060, ADR-0084, ADR-0087 (secrets mount),

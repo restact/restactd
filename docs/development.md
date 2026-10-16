@@ -170,7 +170,7 @@ curl localhost:8080/healthz          # -> ok
   `additionalProperties: false`; extend via new `$defs`, then run the validator.
 - **Decisions live in ADRs.** [`spec/decisions/`](../spec/decisions/) (0001–0041). When you make a
   non-obvious design decision, add or extend an ADR. Deferred work is a
-  [GitHub issue](https://github.com/stackumi/restact/issues) (see [`DEFERRED.md`](../DEFERRED.md)).
+  [GitHub issue](https://github.com/stackumi/restactd/issues) (see [`DEFERRED.md`](../DEFERRED.md)).
 - **Worker stdout is sacred.** In the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Never `println!` on that path.
 - **Optional features are discovery-gated.** Advertise them in `service.features`; a verb may
@@ -196,5 +196,5 @@ curl localhost:8080/healthz          # -> ok
 - **Concepts / the why** → [`spec/concepts.md`](../spec/concepts.md)
 - **Normative wire format** → [`spec/draft-byrd-restact-protocol-00.md`](../spec/draft-byrd-restact-protocol-00.md)
 - **Design decisions** → [`spec/decisions/`](../spec/decisions/)
-- **Deferred work** → [GitHub issues](https://github.com/stackumi/restact/issues), ranked in the [Stackumi roadmap](https://github.com/orgs/stackumi/projects/1); old rows: [`deferred-issue-map.md`](deferred-issue-map.md)
+- **Deferred work** → [GitHub issues](https://github.com/stackumi/restactd/issues), ranked in the [Stackumi roadmap](https://github.com/orgs/stackumi/projects/1); old rows: [`deferred-issue-map.md`](deferred-issue-map.md)
 - **Repo working notes** → [`CLAUDE.md`](../CLAUDE.md)

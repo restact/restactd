@@ -27,7 +27,7 @@ These docs are the *how*.
 ## See also
 
 - [`spec/decisions/`](../spec/decisions/) — Architecture Decision Records (ADRs 0001–0053).
-- [GitHub issues](https://github.com/stackumi/restact/issues) — work intentionally postponed and why; old `DEFERRED.md`/`TODO.md` rows map in [`deferred-issue-map.md`](deferred-issue-map.md).
+- [GitHub issues](https://github.com/stackumi/restactd/issues) — work intentionally postponed and why; old `DEFERRED.md`/`TODO.md` rows map in [`deferred-issue-map.md`](deferred-issue-map.md).
 - [`CLAUDE.md`](../CLAUDE.md) — the repo's working notes / agent guidance.
 - [`plugins/`](../plugins/README.md) — AI-agent skills distilled from these docs (Claude Code
   plugin marketplace + Codex/Cursor `.agents/skills`); if you change a doc above, run

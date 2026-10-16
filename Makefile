@@ -142,7 +142,7 @@ check-bin-name: ## Fail unless the host binary is named restactd
 
 .PHONY: check-old-name
 check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate) reappears (scripts/rebrand)
-	python3 scripts/rebrand/rebrand.py --set prose --set crate --check
+	python3 scripts/rebrand/rebrand.py --set prose --set crate --set urls --check
 
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)

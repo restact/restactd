@@ -50,7 +50,7 @@ ignore = [
     # (`RESTACT_OPENAPI_SPEC` at host startup, ADR-0055; the document verbsmith loads) -- never
     # request-path or verb-supplied input -- and no memory-safety bug is known in it. The
     # replacement (a pure-Rust parser such as `serde-saphyr`) needs a differential parse of the
-    # OpenAPI documents, so it is tracked rather than rushed: stackumi/restact#273. DROP THIS
+    # OpenAPI documents, so it is tracked rather than rushed: stackumi/restactd#273. DROP THIS
     # ENTRY when that lands.
     "RUSTSEC-2024-0449",
 ]
