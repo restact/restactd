@@ -2,6 +2,8 @@
 
 Guidance for working in this repo. See [`README.md`](README.md) for the pitch and
 [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) for the conceptual model.
+The specification (draft, concepts, presentation verbs, registries) is the separate repo
+stackumi/restact-specs; agents read it from a sibling checkout `../restact-specs/`.
 
 ## What this is
 
@@ -522,9 +524,9 @@ features and runs against any compliant server.
   branch, closes nothing. After every merge, confirm the linked issues closed. Keep labels, the
   Program field and the Project column current. Sign every body and comment "Posted by Claude (AI
   assistant) on behalf of Chris Byrd".
-- **Standard changes escalate.** A change to the draft or a registry is a PR to
-  stackumi/restact-specs; that, a change to `wit/` or the x-restact schema needs Chris's approval, and so does contradicting an accepted ADR. An agent that needs
-  one stops and escalates to the orchestrator; it never works around the standard. Send a major
+- **Standard changes escalate.** A change to the draft or a registry (a PR to
+  stackumi/restact-specs), to `wit/`, or to the x-restact schema needs Chris's approval, and so
+  does contradicting an accepted ADR. An agent that needs one stops and escalates to the orchestrator; it never works around the standard. Send a major
   proposal through the `expert-board` skill when Chris asks for a board review.
 - **Graft first for code-structure questions** ("where is X / who calls Y") over
   `.rs`/`.js`/`.ts`/`.py`, before a broad `rg` sweep: `graft callers` / `graft ask` / `graft map`

@@ -53,4 +53,4 @@ teeth-tests run during development):
   be functions — draft §Active Properties); a **lifecycle-hook** name begins with `on`.
 
 Names in `capabilities.interfaces`, `properties`, and `sourceMediaType` draw on the IANA-style
-registries in [`registries/`](https://github.com/stackumi/restact-specs/blob/main/registries/).
+registries in [`registries/`](https://github.com/stackumi/restact-specs/tree/main/registries/).

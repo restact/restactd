@@ -320,7 +320,7 @@ plugins-check: ## Lint the agent skills (frontmatter/paths/budgets) + shellcheck
 plugins-e2e: ## Drive the client plugin's scripts end-to-end against a locally built host (needs the JS runner: make build-js-runner)
 	./scripts/plugins-e2e.sh
 
-##@ Docs / spec
+##@ Docs
 .PHONY: seed-docs
 seed-docs: ## Over REST: PUT docs/*.md as object data + deploy docs:renderHTML (needs a running host)
 	./scripts/seed-docs.sh

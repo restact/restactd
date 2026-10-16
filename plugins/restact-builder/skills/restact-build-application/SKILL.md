@@ -5,7 +5,7 @@ description: Build a whole application on a REST:ACT host by seeding it over HTT
 
 # Building an application on REST:ACT
 
-> If the rest_act repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
+> If the restactd repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
 
 An application here is not a monolith — it is **objects** (server-side data at `/v1/<path>`)
 with **verbs** bound to them (`GET /v1/obj:fn`, `POST /v1/obj:action`) plus the **policies**

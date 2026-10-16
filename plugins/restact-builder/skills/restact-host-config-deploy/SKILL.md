@@ -5,7 +5,7 @@ description: Configure and deploy a REST:ACT host. Use when setting RESTACT_ env
 
 # Configuring and deploying a REST:ACT host
 
-> If the rest_act repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
+> If the restactd repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
 
 The reference host is configured **entirely through environment variables**. Embedding a host
 (restact-embed-host) changes nothing here — an embedded host *is* the stock host plus your

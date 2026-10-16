@@ -28,7 +28,7 @@ parameter guidance/validation.
 
 **Recommended:** an OPTIONAL `inputSchema` (JSON Schema, media-type-scoped to the JSON input
 case) field on the verb descriptor, carried in `:meta` and discovery, registered in
-the [registries](https://github.com/stackumi/restact-specs/blob/main/registries/) (verb property or descriptor field) — optional and
+the [registries](https://github.com/stackumi/restact-specs/tree/main/registries/) (verb property or descriptor field) — optional and
 discovery-advertised, per the small-core model ([spec README](https://github.com/stackumi/restact-specs/blob/main/README.md)).
 
 **Interim:** verbsmith advertises `{"type":"object","additionalProperties":true}` and packs the

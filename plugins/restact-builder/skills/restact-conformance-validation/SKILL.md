@@ -5,7 +5,7 @@ description: Validate a REST:ACT implementation against the spec. Use when check
 
 # Validating a REST:ACT implementation
 
-> If the rest_act repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
+> If the restactd repo is checked out, prefer its canonical docs (`docs/`) — the references bundled here are self-contained distillations for when it is not.
 
 Conformance is defined **black-box**: a runner drives any REST:ACT server over HTTP, reads its
 `/.well-known/restact` discovery document to learn which optional features it advertises, and
@@ -33,7 +33,7 @@ alongside this skill.)
 RESTACT_BASE_URL=http://127.0.0.1:8080 scripts/run-conformance.sh
 ```
 
-`run-conformance.sh` locates the rest_act repo (which carries the `restact-conformance` crate),
+`run-conformance.sh` locates the restactd repo (which carries the `restact-conformance` crate),
 then runs `cargo run -p restact-conformance` against the target. Repo discovery: `$RESTACT_REPO`
 if set → walk up from the cwd for `conformance/Cargo.toml` → offer a shallow `git clone` to a
 cache dir (interactive; a non-interactive shell prints the clone command and exits). Needs a Rust
@@ -81,7 +81,7 @@ them against a server that does advertise them.
   `RESTACT_CONFORMANCE_TOKEN` (a bearer — anonymous deploys are `401`). The owner/non-owner/
   anonymous `200`/`401`/`403` assertions additionally need a PAIR of distinct-subject tokens,
   `RESTACT_TOKEN_ALICE` + `RESTACT_TOKEN_BOB` — without them those checks SKIP.
-- **The reference host runs it on both backends.** The rest_act repo's conformance-test.sh wrapper
+- **The reference host runs it on both backends.** The restactd repo's conformance-test.sh wrapper
   runs the suite against the in-process AND process-isolation executors; a change must stay green on both.
 
 ## Related skills

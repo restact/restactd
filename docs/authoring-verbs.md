@@ -470,7 +470,7 @@ The host stores the original source (and, for the compile path, the compiled WAS
 content-addressed); `GET …:verb/code` honors `Accept` to return the source. Discovery advertises
 which source languages a host accepts; an unsupported one returns `415`. See
 [ADR-0010](../spec/decisions/0010-language-agnostic-via-mime.md) and the
-[source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/).
+[source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/source-languages.md).
 
 ## Describing a verb (OpenAPI)
 

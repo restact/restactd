@@ -17,8 +17,7 @@ pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time se
 ```
 
 This installs (idempotently): the Rust toolchain and wasm target, the WebAssembly component tooling
-(`wasm-tools`, `cargo-component`, `wac`, `wkg`), and the RFC authoring tooling (`kramdown-rfc`,
-`xml2rfc`).
+(`wasm-tools`, `cargo-component`, `wac`, `wkg`).
 
 ### Gotchas (read these first)
 
