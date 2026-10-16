@@ -57,7 +57,7 @@ jobs:
           python-version: '3.x'
       - name: toolchain pin agrees across mise.toml, rust-toolchain.toml, Cargo.toml
         run: make check-toolchain-pin
-      - name: the retired name REST/ACT has not reappeared
+      - name: the retired protocol name has not reappeared
         run: make check-old-name
       - name: clippy (workspace, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings

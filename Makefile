@@ -137,7 +137,7 @@ check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Ca
 	./scripts/check-toolchain-pin.sh
 
 .PHONY: check-old-name
-check-old-name: ## Fail if the retired name REST/ACT reappears (scripts/rebrand)
+check-old-name: ## Fail if the retired slash-form protocol name reappears (scripts/rebrand)
 	python3 scripts/rebrand/rebrand.py --set prose --check
 
 .PHONY: check-sdk-wit
