@@ -141,7 +141,7 @@ check-bin-name: ## Fail unless the host binary is named restactd
 	@cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); assert any(t["name"]=="restactd" and "bin" in t["kind"] for p in m["packages"] for t in p["targets"]), "restactd bin missing"'
 
 .PHONY: check-old-name
-check-old-name: ## Fail if the retired slash-form protocol name reappears (scripts/rebrand)
+check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate) reappears (scripts/rebrand)
 	python3 scripts/rebrand/rebrand.py --set prose --set crate --check
 
 .PHONY: check-sdk-wit

@@ -59,6 +59,8 @@ jobs:
         run: make check-toolchain-pin
       - name: the retired protocol name has not reappeared
         run: make check-old-name
+      - name: the host binary is named restactd
+        run: make check-bin-name
       - name: clippy (workspace, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
       # The `openbao` feature has its own lint surface (secrets_openbao.rs); the

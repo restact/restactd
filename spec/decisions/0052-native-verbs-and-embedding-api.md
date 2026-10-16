@@ -33,7 +33,7 @@ platform's **trusted** code. Two things are missing in the core:
 1. **A verb whose implementation is a host function** — resolved and invoked like any verb
    (`compose`, the data plane, accessor dispatch, hooks, schedules), under the same run-as-caller /
    ACL / quota / attenuation machinery, but backed by Rust rather than uploaded content.
-2. **An embedding seam.** `restactd` is a *binary*; an embedding application needs REST:ACT as a
+2. **An embedding seam.** the host was only a *binary*; an embedding application needs REST:ACT as a
    *library* it can register extensions into (native verbs, custom routes, the builtin site) — not a fork of `host/src/`.
 
 This is the **inbound** half of the extensibility story (the platform exposing itself); the outbound

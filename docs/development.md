@@ -157,8 +157,8 @@ curl localhost:8080/healthz          # -> ok
 - The first (cold) build is slow — the JS runner downloads a WASI SDK and compiles QuickJS from C.
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
-- CI builds the image on every PR and publishes it to the private GHCR package
-  `ghcr.io/stackumi/restactd` on pushes to `main` and on `v*` tags
+- CI publishes the image to the private GHCR package `ghcr.io/stackumi/restactd` on `v*`
+  release tags only; `workflow_dispatch` runs a build-only validation
   ([`.github/workflows/docker.yml`](../.github/workflows/docker.yml)). The image targets
   `linux/amd64`.
 
