@@ -1824,9 +1824,9 @@ pub(crate) fn build_router_assembled(
     // `404`) until delegation is advertised.
     router = router.merge(if grants_live { grants::live_routes() } else { grants::dark_routes() });
     // ADR-0106 D4: the site's own `repo_doc` fallback — curated read-only
-    // access to in-repo docs (the rendered Internet-Draft, the OpenAPI
+    // access to in-repo docs (the OpenAPI
     // extension, ADRs, examples, conformance) so the static site's
-    // `../spec/…`, `../openapi/`, etc. links resolve same-origin. Safelisted
+    // `../spec/decisions/`, `../openapi/`, etc. links resolve same-origin. Safelisted
     // top-level dirs only, with canonicalized containment. Mounted only when
     // the site is on; a site-less host gets `site::not_found`, the SAME
     // problem+json shape `repo_doc` already gives for any path outside its

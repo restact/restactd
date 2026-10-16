@@ -13,7 +13,7 @@ summary: >-
 [ADR-0023] introduced the gated `object` capability so a verb can act on the server-side data of the
 object it is bound to: `get`/`set` on `this` and `get-at` to read another object by path, all ACL- and
 scope-aware against the runs-as-caller principal. Two pieces were held **reserved** in the
-[capability-interfaces registry](../registries/capability-interfaces.md):
+[capability-interfaces registry](https://github.com/stackumi/restact-specs/blob/main/registries/capability-interfaces.md):
 
 - **`set-at`** — the *write* counterpart of `get-at` (write a property on another object by path). It
   was deferred as "the confused-deputy case": a verb writing a foreign object must not become a deputy

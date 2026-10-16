@@ -2,7 +2,7 @@
 //!
 //! The health probe, the fixed-filename static assets under `RESTACT_SITE_DIR`,
 //! the use-case detail pages, and the curated read-only access to in-repo docs
-//! (rendered draft, OpenAPI extension, ADRs, examples) so the site's relative
+//! (OpenAPI extension, ADRs, examples, conformance) so the site's relative
 //! links resolve same-origin. All read-only, with traversal-proof path handling
 //! (fixed names / safelisted dirs / canonicalized containment).
 
@@ -70,8 +70,8 @@ pub(crate) async fn site_asset(name: &'static str, ctype: &'static str) -> Respo
 }
 
 /// Serve a curated repository document so the static site's in-repo links
-/// resolve same-origin (the rendered Internet-Draft, the OpenAPI extension, the
-/// ADRs, the examples and conformance sources). Read-only and confined to a
+/// resolve same-origin (the OpenAPI extension, the ADRs, the examples
+/// and conformance sources). Read-only and confined to a
 /// safelist of top-level directories, with a canonicalized containment check —
 /// a request can never escape the repo root via `..` or a symlink.
 pub(crate) async fn repo_doc(uri: Uri) -> Response {

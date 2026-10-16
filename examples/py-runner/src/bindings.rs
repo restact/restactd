@@ -750,7 +750,7 @@ pub mod rest_act {
         /// A verb reads and writes the declared data properties of the object it is
         /// bound to (`this`), ACL- and scope-aware (ADR-0020). This is the first member
         /// of the "world"/object-graph capability tier (concepts.md §6, ADR-0009),
-        /// previously reserved (spec/registries/capability-interfaces.md) and now
+        /// previously reserved (registered in the REST:ACT Capability Interfaces registry) and now
         /// specified.
         ///
         /// Added as a NEW, separately-gated interface in the SAME package: the frozen

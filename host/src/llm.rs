@@ -2,7 +2,7 @@
 //!
 //! Resolves + validates the D2 connector record (`kind:"llm"`, a registered
 //! `provider`, exactly one `secretRefs` entry with NO `splice`), builds the
-//! `anthropic-messages/v1` wire request (`spec/registries/llm-providers.md`),
+//! `anthropic-messages/v1` wire request (`https://github.com/stackumi/restact-specs/blob/main/registries/llm-providers.md`),
 //! and sends it THROUGH THE SAME [`crate::egress`] machinery
 //! [`crate::RouteContext::mediated_call`] uses — the D4 credential splice, the
 //! D5 send (resolver/pinning/TLS/redirect refusal), the D6 bounds, the D7.1
@@ -138,14 +138,14 @@ pub(crate) const MAX_CALLS_PER_TREE: u32 = 4;
 /// could drift against each other).
 const FOLD_HORIZON_WALL_MULTIPLIER: u128 = 3;
 
-/// `spec/registries/llm-providers.md` — the one row this host implements.
+/// the LLM Providers registry — the one row this host implements.
 const ANTHROPIC_MESSAGES_V1: &str = "anthropic-messages/v1";
 const ANTHROPIC_VERSION_HEADER: &str = "anthropic-version";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_CREDENTIAL_HEADER: &str = "x-api-key";
 const ANTHROPIC_PATH: &str = "/v1/messages";
 
-/// `spec/registries/llm-providers.md`'s own row set (fix round 1, I-3). A
+/// the LLM Providers registry's own row set (fix round 1, I-3). A
 /// `provider` value outside this list is UNREGISTERED (`egress-connector-
 /// invalid`); one inside it that this host has no adapter for is
 /// `llm-provider-unsupported`. Exactly one row today.
@@ -868,7 +868,7 @@ fn validate_llm_record(
     let provider = record
         .get("provider")
         .ok_or_else(|| invalid("provider", "no `provider` member".into()))?;
-    // Fix round 1 (I-3): D2's table and `spec/registries/llm-providers.md`'s
+    // Fix round 1 (I-3): D2's table and the LLM Providers registry's
     // own Notes (added by THIS commit) draw a two-arm distinction —
     // unregistered/unversioned ⇒ `egress-connector-invalid`,
     // registered-but-retired ⇒ `llm-provider-unsupported`. Today's registry
@@ -880,7 +880,7 @@ fn validate_llm_record(
             egress::EGRESS_CONNECTOR_INVALID,
             format!(
                 "connector {connector:?} declares provider {provider:?}, which is not a \
-                 registered row in spec/registries/llm-providers.md; rule egress-connector-invalid"
+                 registered row in the REST:ACT LLM Providers registry; rule egress-connector-invalid"
             ),
         ));
     }
@@ -892,7 +892,7 @@ fn validate_llm_record(
             LLM_PROVIDER_UNSUPPORTED,
             format!(
                 "connector {connector:?} declares provider {provider:?}, which this host does \
-                 not implement (only {ANTHROPIC_MESSAGES_V1:?}, spec/registries/llm-providers.md); \
+                 not implement (only {ANTHROPIC_MESSAGES_V1:?}; see the REST:ACT LLM Providers registry); \
                  rule llm-provider-unsupported"
             ),
         ));
@@ -1141,7 +1141,7 @@ fn resolve_model(
     })
 }
 
-/// Build the `anthropic-messages/v1` request body (`spec/registries/llm-providers.md`):
+/// Build the `anthropic-messages/v1` request body (the LLM Providers registry):
 /// `{model, system?, messages[{role, content}], max_tokens, temperature?}`.
 fn build_anthropic_request(
     model: &str,
@@ -1180,7 +1180,7 @@ fn build_anthropic_request(
     })
 }
 
-/// Parse the `anthropic-messages/v1` response (`spec/registries/llm-providers.md`):
+/// Parse the `anthropic-messages/v1` response (the LLM Providers registry):
 /// `{content[{type:"text", text}], model, stop_reason, usage}`. Text content
 /// blocks only — a non-text block is dropped from `text` silently (the
 /// registry's own wording). A non-2xx status, a truncated body (D6), or a
@@ -2115,7 +2115,7 @@ mod tests {
     #[test]
     fn an_unregistered_provider_is_refused() {
         // Fix round 1 (I-3): `openai-chat/v1` is not a row in
-        // `spec/registries/llm-providers.md` at all — UNREGISTERED, not
+        // the LLM Providers registry at all — UNREGISTERED, not
         // merely unimplemented — so this must be `egress-connector-invalid`,
         // not `llm-provider-unsupported` (D2's table + the registry's own
         // Notes, both quoted in the fix-round finding).

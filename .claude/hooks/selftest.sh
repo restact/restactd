@@ -84,8 +84,9 @@ run session-start.sh "$P" "{\"session_id\":\"$NOBODY\",\"hook_event_name\":\"Ses
 has "unowned session is told how to claim a handoff" "$OUT" "session ${NOBODY:0:8}"
 
 echo "# handoff-nudge.sh"
+unset HANDOFF_NUDGE_TOKENS   # pin the built-in 200000 default: 190K stays silent, 210K nudges
 pt() { printf '{"session_id":"%s","hook_event_name":"PostToolUse","tool_name":"Bash","transcript_path":"%s"%s}' "$1" "$2" "${3:-}"; }
-P=$(mkproj); T=$(mktranscript "$P" 260000); touch -d '2 hours ago' "$P/.superpowers/sdd/prog/HANDOFF.md"
+P=$(mkproj); T=$(mktranscript "$P" 210000); touch -d '2 hours ago' "$P/.superpowers/sdd/prog/HANDOFF.md"
 run handoff-nudge.sh "$P" "$(pt $SID "$T")"
 check "nudge exits 0" "$RC" 0
 check "big context + stale handoff -> additionalContext" \
@@ -93,16 +94,16 @@ check "big context + stale handoff -> additionalContext" \
 has "nudge names the file to rewrite" "$OUT" ".superpowers/sdd/prog/HANDOFF.md"
 run handoff-nudge.sh "$P" "$(pt $SID "$T")"
 check "nudge is rate-limited" "$OUT" ""
-P=$(mkproj); T=$(mktranscript "$P" 100000); touch -d '2 hours ago' "$P/.superpowers/sdd/prog/HANDOFF.md"
+P=$(mkproj); T=$(mktranscript "$P" 190000); touch -d '2 hours ago' "$P/.superpowers/sdd/prog/HANDOFF.md"
 run handoff-nudge.sh "$P" "$(pt $SID "$T")"
-check "small context -> silent" "$OUT" ""
-P=$(mkproj); T=$(mktranscript "$P" 260000)
+check "just under the 200K default -> silent" "$OUT" ""
+P=$(mkproj); T=$(mktranscript "$P" 210000)
 run handoff-nudge.sh "$P" "$(pt $SID "$T")"
 check "fresh handoff -> silent" "$OUT" ""
-P=$(mkproj); T=$(mktranscript "$P" 260000); touch -d '2 hours ago' "$P/.superpowers/sdd/prog/HANDOFF.md"
+P=$(mkproj); T=$(mktranscript "$P" 210000); touch -d '2 hours ago' "$P/.superpowers/sdd/prog/HANDOFF.md"
 run handoff-nudge.sh "$P" "$(pt $SID "$T" ',"agent_id":"a1"')"
 check "subagent -> silent" "$OUT" ""
-P=$(mkproj); T=$(mktranscript "$P" 260000)
+P=$(mkproj); T=$(mktranscript "$P" 210000)
 run handoff-nudge.sh "$P" "$(pt $NOBODY "$T")"
 has "unowned session with big context is told to write one" "$OUT" "session ${NOBODY:0:8}"
 

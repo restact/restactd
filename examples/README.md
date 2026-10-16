@@ -40,7 +40,7 @@ bindings` does it without compiling.
 ## Planned
 
 - **`profile-interaction/`** — the flagship social-media demo: a verb the *owner* uploads that runs
-  when a *visitor* interacts (three-party authority, `spec/concepts.md` §7). The authority
+  when a *visitor* interacts (three-party authority, [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) §7). The authority
   *mechanics* are already exercised by `scripts/auth-test.sh` (owner-only execute, anonymous→401,
   non-owner→403); the full demo awaits the events/triggers feature (server-initiated invocation,
   ADR-0014), which is deferred.

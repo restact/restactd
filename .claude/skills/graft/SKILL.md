@@ -21,7 +21,7 @@ description: This repo is indexed by graft/. Use it to trace what calls a
 >
 > 1. **`CLAUDE.md` is this repo's authority**, not this skill. Where the two differ, CLAUDE.md wins.
 > 2. **Graft indexes `.rs`/`.js`/`.ts`/`.py` only.** `scripts/*.sh` (every black-box suite), every `.md`
->    (`spec/` — the Internet-Draft and the ADRs in `spec/decisions/` — and `docs/`), `wit/*.wit` (the
+>    (the ADRs in `spec/decisions/`, and `docs/`), `wit/*.wit` (the
 >    frozen contract), `openapi/` (the x-restact schema), the `Makefile` and the CI workflows are
 >    **not in the graph**. "No hits" over that
 >    material means *not indexed*, never *not present* — fall back to `rg -n` there (never

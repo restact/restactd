@@ -14,7 +14,7 @@ Entry template:
 **Wanted:** what the bridge needs and the MCP surface that needs it.
 
 **Recommended:** the spec/host change and why (prefer optional, discovery-advertised features
-over additions to the mandatory core — see spec/README.md).
+over additions to the mandatory core — see the [spec README](https://github.com/stackumi/restact-specs/blob/main/README.md)).
 
 **Interim:** how verbsmith works around it today, and where in the code.
 ```
@@ -28,8 +28,8 @@ parameter guidance/validation.
 
 **Recommended:** an OPTIONAL `inputSchema` (JSON Schema, media-type-scoped to the JSON input
 case) field on the verb descriptor, carried in `:meta` and discovery, registered in
-`spec/registries` (verb property or descriptor field) — optional and
-discovery-advertised, per the small-core model (`spec/README.md`).
+the [registries](https://github.com/stackumi/restact-specs/tree/main/registries/) (verb property or descriptor field) — optional and
+discovery-advertised, per the small-core model ([spec README](https://github.com/stackumi/restact-specs/blob/main/README.md)).
 
 **Interim:** verbsmith advertises `{"type":"object","additionalProperties":true}` and packs the
 verb description/kind/route/produces into the tool description (`src/tools.rs`). M5 extends the
@@ -234,7 +234,7 @@ working demo verb (`scripts/m3-demo.sh`'s `TOTAL_PAGES_JS`) already used childre
 correctly; the guide's OWN worked example disagreed with the guide's OWN working demo, and cost
 the field agent a deploy-call-redeploy round trip.
 
-**Recommended:** the draft (or `spec/concepts.md`) states explicitly that `shape`/
+**Recommended:** the draft (or [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)) states explicitly that `shape`/
 `shape-at` children are full object paths, one segment below the queried path — not bare
 segments — closing an ambiguity a reference implementation's source is currently the only way to
 resolve. Separately (related, not identical): typed/advisory data properties (so a `pages`

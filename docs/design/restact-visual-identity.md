@@ -5,8 +5,7 @@ docs, the draft's site). Nothing in the code or the spec is renamed by this docu
 SVG assets under [`docs/images/`](../images/) and a self-contained brand board,
 [`restact-brand-board.html`](restact-brand-board.html), which renders every decision below in both
 colour schemes. Read the board first; this file is the record of _why_, and the numbers. The
-options that led here are in [`restact-identity-exploration.md`](restact-identity-exploration.md);
-the design canvas sources are in [`canvas/`](canvas/) (the chosen mark is
+design canvas sources are in [`canvas/`](canvas/) (the chosen mark is
 `canvas/MarkRisingDashed.dc.html`).
 
 ## 1. The name

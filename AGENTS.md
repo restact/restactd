@@ -10,7 +10,7 @@ This file exists only so non-Claude agents pick up the Graft section below.
 
 **What Graft can and cannot see in this repo:** the graph is built by tree-sitter from
 `.rs`/`.js`/`.ts`/`.py` sources only. Shell scripts (`scripts/*.sh`, `mcp/scripts/*.sh` — every
-black-box suite), Markdown (`spec/` — the Internet-Draft and the ADRs — and `docs/`), the WIT
+black-box suite), Markdown (the ADRs in `spec/decisions/`, and `docs/`), the WIT
 contract (`wit/*.wit`), the OpenAPI/x-restact schema (`openapi/`), the `Makefile` and the CI
 workflows are **not parsed** — a "no hits" result over that material means *unindexed*, not
 *absent*.
@@ -22,7 +22,7 @@ seams the wiring graph cannot see (the WIT import boundary into guest code, the 
 wire, verbsmith's HTTP hop to the host) and cite the unindexed `.wit`/`.sh`/`.md` files by path.
 `graft ask` ranks them (tagged `[concept]`); `graft grep` does not search them. Use
 `callers`/`grep`/`skeleton` for symbols and call edges, the concept nodes for architecture, and
-CLAUDE.md and `spec/` as the authority.
+CLAUDE.md and `spec/decisions/` as the authority.
 
 **Build the graph with `make graft-build`, never a bare `graft build`.** `graft/` is a gitignored
 local cache here. The six hand-authored concept nodes are tracked in `docs/graft-concepts/`, and

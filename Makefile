@@ -141,8 +141,8 @@ check-bin-name: ## Fail unless the host binary is named restactd
 	@cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); assert any(t["name"]=="restactd" and "bin" in t["kind"] for p in m["packages"] for t in p["targets"]), "restactd bin missing"'
 
 .PHONY: check-old-name
-check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug) reappears (scripts/rebrand)
-	python3 scripts/rebrand/rebrand.py --set prose --set crate --set urls --check
+check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate, old repo slug, in-repo spec paths) reappears (scripts/rebrand)
+	python3 scripts/rebrand/rebrand.py --set prose --set crate --set urls --set specpaths --check
 
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
@@ -320,14 +320,10 @@ plugins-check: ## Lint the agent skills (frontmatter/paths/budgets) + shellcheck
 plugins-e2e: ## Drive the client plugin's scripts end-to-end against a locally built host (needs the JS runner: make build-js-runner)
 	./scripts/plugins-e2e.sh
 
-##@ Docs / spec
+##@ Docs
 .PHONY: seed-docs
 seed-docs: ## Over REST: PUT docs/*.md as object data + deploy docs:renderHTML (needs a running host)
 	./scripts/seed-docs.sh
-
-.PHONY: render-draft
-render-draft: ## Regenerate the Internet-Draft (.txt/.html) via kramdown-rfc + xml2rfc
-	./scripts/render-draft.sh
 
 ##@ Codebase graph (graft — .claude/skills/graft/SKILL.md; graft comes from mise.toml)
 .PHONY: graft-build

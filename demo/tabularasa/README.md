@@ -4,7 +4,7 @@ A **generic** REST:ACT client that renders **server-authored UI**. tabularasa kn
 books — or any domain. It discovers *view verbs* from the discovery document and renders whatever
 UI documents they return, against a fixed **component catalog** it implements. This is the reference
 implementation of **presentation verbs** ([ADR-0056](../../spec/decisions/0056-presentation-verbs.md),
-[`spec/presentation-verbs.md`](../../spec/presentation-verbs.md)).
+[`presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md)).
 
 ## The idea
 
@@ -92,7 +92,7 @@ green dot in the top-right indicates it's live.
 `page`, `section`, `grid`, `list`, `card`, `field`, `fieldList`, `table`, `text`, `badge`, `link`,
 `action`, `form`, and the dashboard set: `stat`, `barChart`, `columns`, `divider`, `callout`. The
 catalog is defined by the client renderer (`ui/app.js` `renderNode`) and documented in
-[`spec/presentation-verbs.md`](../../spec/presentation-verbs.md); a verb composes from it and can never
+[`presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md); a verb composes from it and can never
 emit markup. The **bar chart** ("collection shape") is the dashboard's signature.
 | `scripts/seed-library.sh` | Seeds book objects + deploys the verbs over `PUT /v1/<obj>` and `POST /v1/modules`. Idempotent. |
 | `scripts/tabularasa-demo.sh` | The live add-a-view / add-a-field payoff. |

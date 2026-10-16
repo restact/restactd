@@ -52,13 +52,6 @@ install_tool wac-cli   # provides the `wac` binary
 install_tool wkg
 
 # ---------------------------------------------------------------------------
-# RFC authoring tooling (kramdown-rfc -> xml2rfc; idnits for linting)
-# ---------------------------------------------------------------------------
-say "RFC authoring tooling"
-command -v gem >/dev/null 2>&1 && gem install --user-install kramdown-rfc || echo "    (ruby/gem missing — skipping kramdown-rfc)"
-command -v pip3 >/dev/null 2>&1 && pip3 install --user xml2rfc || echo "    (pip3 missing — skipping xml2rfc)"
-
-# ---------------------------------------------------------------------------
 # Git hooks: the gitleaks secret scan of staged changes (.githooks/pre-commit; gitleaks is
 # pinned in mise.toml — `mise install`). Never bypass it with --no-verify.
 # ---------------------------------------------------------------------------
@@ -67,4 +60,4 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   git config core.hooksPath .githooks && echo "    core.hooksPath -> .githooks"
 fi
 
-say "Done. Verify: cargo --version && wasm-tools --version && kramdown-rfc --version"
+say "Done. Verify: cargo --version && wasm-tools --version"

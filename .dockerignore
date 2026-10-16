@@ -27,13 +27,6 @@ node_modules/
 site/dist/
 site/.cache/
 
-# Rendered Internet-Draft output (regenerated; not needed at runtime).
-# NB: spec/concepts.md and spec/.refcache/ are tracked source and ARE kept.
-spec/*.xml
-spec/*.txt
-spec/*.html
-spec/*.err
-
 # Screenshots / images at the repo root (design verification artifacts)
 /*.png
 

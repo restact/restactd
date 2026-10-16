@@ -6150,7 +6150,7 @@ async fn adr0106_every_site_path_404s_by_default_site_on_answers_via_handler() {
 #[tokio::test]
 async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
     adr0106_set_cwd_to_repo_root();
-    const SAFE_DIRS: &[&str] = &["spec", "openapi", "examples", "conformance", "wit", "docs"];
+    const SAFE_DIRS: &[&str] = &["spec/decisions", "openapi", "examples", "conformance", "wit", "docs"];
     for dir in SAFE_DIRS {
         let real = std::fs::read_to_string(format!("{dir}/README.md"))
             .unwrap_or_else(|e| panic!("fixture missing: {dir}/README.md: {e}"));

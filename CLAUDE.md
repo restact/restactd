@@ -1,7 +1,11 @@
 # CLAUDE.md
 
 Guidance for working in this repo. See [`README.md`](README.md) for the pitch and
-[`spec/concepts.md`](spec/concepts.md) for the conceptual model.
+[`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) for the conceptual model.
+The specification (draft, concepts, presentation verbs, registries) is the separate repo
+stackumi/restact-specs. Its checkout sits beside the main checkout, so from any worktree it is
+`$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/../restact-specs`; the
+agent files write it as `restact-specs/<file>`.
 
 ## What this is
 
@@ -72,9 +76,6 @@ one.
   `caller.subject()`/`is_anonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`) are host dataclasses whose
   methods bridge to the matching WIT import. (The JS runner exposes the same identity as a `caller`
   global, camelCased: `caller.subject()`/`isAnonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`.)
-- **Spec rendering** (`scripts/render-draft.sh`) needs `kramdown-rfc` (a Ruby gem) and `xml2rfc` in a
-  venv built from Homebrew python (the pyenv python here lacks `blake2`). The rendered
-  `spec/*.{xml,html,txt}` are **gitignored build artifacts** — regenerate, don't hand-edit.
 - **`curl` + bound-verb routes:** `{id}` must be passed with `-g` (globoff) or URL-encoded as
   `%7Bid%7D`, else curl's glob expansion mangles it.
 
@@ -109,7 +110,6 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
 ./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
-./scripts/render-draft.sh       # regenerate the Internet-Draft (.txt/.html)
 make mcp-black-box              # verbsmith MCP bridge's thirteen milestone black-box suites (mcp/scripts/m0..m10); needs the JS runner
 ```
 
@@ -526,14 +526,14 @@ features and runs against any compliant server.
   branch, closes nothing. After every merge, confirm the linked issues closed. Keep labels, the
   Program field and the Project column current. Sign every body and comment "Posted by Claude (AI
   assistant) on behalf of Chris Byrd".
-- **Standard changes escalate.** A change to the draft, `wit/`, the x-restact schema or a
-  registry needs Chris's approval, and so does contradicting an accepted ADR. An agent that needs
-  one stops and escalates to the orchestrator; it never works around the standard. Send a major
+- **Standard changes escalate.** A change to the draft or a registry (a PR to
+  stackumi/restact-specs), to `wit/`, or to the x-restact schema needs Chris's approval, and so
+  does contradicting an accepted ADR. An agent that needs one stops and escalates to the orchestrator; it never works around the standard. Send a major
   proposal through the `expert-board` skill when Chris asks for a board review.
 - **Graft first for code-structure questions** ("where is X / who calls Y") over
   `.rs`/`.js`/`.ts`/`.py`, before a broad `rg` sweep: `graft callers` / `graft ask` / `graft map`
   (the CLI, or the MCP server in `.mcp.json`) and `graft/INDEX.md`'s `## Concepts` nodes. `callers`
-  is exact, while `ask` is keyword-ranked, so treat its hits as leads. Shell scripts, `spec/`,
+  is exact, while `ask` is keyword-ranked, so treat its hits as leads. Shell scripts, `spec/decisions/`,
   `docs/`, `wit/`, `openapi/` and the `Makefile` are unindexed, so "no hits" there means
   not-indexed. `graft/` is a gitignored local cache (Chris, 2026-10-14). Run `make graft-build`
   once per checkout, never bare `graft build`. The six hand-authored concept nodes are tracked
@@ -545,7 +545,7 @@ features and runs against any compliant server.
   `.claude/HANDOFF.md` is only the shared pointer index. Rewrite the handoff (don't append) when
   a task or phase completes, when a subagent is dispatched or returns, after an unplanned
   decision, and before a long build. Auto-compaction is held until the handoff is less than
-  30 minutes old (`.claude/hooks/pre-compact.sh`; it fails open after 15 minutes). Past ~250K
+  30 minutes old (`.claude/hooks/pre-compact.sh`; it fails open after 15 minutes). Past ~200K
   tokens a PostToolUse reminder asks for the rewrite. After a reset, the SessionStart hook prints
   the handoff: resume from its "Next" line. `bash .claude/hooks/selftest.sh` pins all of this.
 

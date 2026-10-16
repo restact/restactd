@@ -2,7 +2,7 @@
 
 This document maps the moving parts: the repository layout, the internals of the reference host,
 the execution and capability model, and how a request flows through the system. For the *why*
-behind these choices, see [`spec/concepts.md`](../spec/concepts.md) and the
+behind these choices, see [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) and the
 [ADRs](../spec/decisions/).
 
 ## Repository layout (components)
@@ -13,7 +13,7 @@ that implements them.
 
 | Path | Component | Role |
 |---|---|---|
-| [`spec/`](../spec/) | **Specification** | The Internet-Draft (`kramdown-rfc` → `xml2rfc`), [`concepts.md`](../spec/concepts.md), the [ADRs](../spec/decisions/), and IANA-style registries. The normative source of truth. |
+| [`spec/decisions/`](../spec/decisions/) | **Decisions** | The ADRs. The protocol specification (Internet-Draft, concepts, registries) lives in [stackumi/restact-specs](https://github.com/stackumi/restact-specs). |
 | [`wit/`](../wit/) | **Contract** | The `rest-act:plugin@0.1.0` WIT world — the frozen host/guest interface every verb implements. |
 | [`openapi/`](../openapi/) | **Description format** | The `x-restact` OpenAPI 3.1 extension for describing verbs (kind, binding, capabilities, call graph), plus a strict JSON Schema and a validator. |
 | [`host/`](../host/) | **Reference server** | The Rust implementation: axum HTTP layer + Wasmtime executor. The management and invocation planes. |
