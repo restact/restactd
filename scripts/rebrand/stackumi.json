@@ -1,13 +1,13 @@
 {
   "exclude": ["*Cargo.lock", "vendor/*", "docs/design/*", "scripts/rebrand/*",
               "scripts/check-name.allow", "scenarios/tasks/*transcript*.json",
-              "docs/benchmarks/*.log"],
+              "*.log"],
   "sets": {
     "prose": {
       "rules": [
         {"from": "REST/ACT(?!/VIEW)", "to": "REST:ACT"}
       ],
-      "near_miss": "(?i)rest\\s*/\\s*act"
+      "near_miss": "(?i)rest\\s*/\\s*act|(?-i:REST:ACT:)"
     },
     "crate": {
       "rules": [
@@ -18,8 +18,7 @@
     },
     "urls": {
       "rules": [
-        {"from": "github\\.com/stackumi/restact(?![\\w-])", "to": "github.com/stackumi/restactd"},
-        {"from": "stackumi/restact(?=#)", "to": "stackumi/restactd"}
+        {"from": "(?<![\\w.-])stackumi/restact(?![\\w-])", "to": "stackumi/restactd"}
       ],
       "near_miss": "stackumi/restact(?![\\w-])"
     },

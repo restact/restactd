@@ -59,7 +59,7 @@ def git(root, *args, check=True):
 
 def changed_lines(root):
     path, n = None, 0
-    for l in git(root, "diff", "-U0", "--no-color").splitlines():
+    for l in git(root, "diff", "HEAD", "-U0", "--no-color").splitlines():
         if l.startswith("+++ "):
             path = l[6:] if l.startswith("+++ b/") else None
         elif l.startswith("@@"):
@@ -69,7 +69,7 @@ def changed_lines(root):
             n += 1
 
 def census(root):
-    out = git(root, "diff", "--no-color", "--word-diff=porcelain",
+    out = git(root, "diff", "HEAD", "--no-color", "--word-diff=porcelain",
               "--word-diff-regex=[A-Za-z0-9_:/-]+|[^[:space:]]")
     c = {}
     for l in out.splitlines():
@@ -113,7 +113,7 @@ def validate(root, paths):
         if parse_ok(k, text, yq):
             ok += 1
             continue
-        _, before = kind(rel, git(root, "show", f":{rel}", check=False))
+        _, before = kind(rel, git(root, "show", f"HEAD:{rel}", check=False))
         if before is not None and not parse_ok(k, before, yq):
             fail.append(f"{rel} [{k}] (pre-existing)")
         else:
