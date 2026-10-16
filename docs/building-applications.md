@@ -40,14 +40,14 @@ liability.
 
 ## The embedding API
 
-The host is published as a Rust **library**, `restactd`, as well as the stock `restactd`
+The host is a Rust **library**, `restactd`, as well as the stock `restactd`
 binary ([ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md) Phase 3). Your
 application is its own crate that depends on it.
 
 ```toml
 # Cargo.toml of your platform crate
 [dependencies]
-restactd = { path = "../rest_act/host" }   # or a git/version dep
+restactd = { path = "../restactd/host" }   # or a git dep; the crate is not on crates.io
 anyhow = "1"
 ```
 

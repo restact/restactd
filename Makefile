@@ -10,10 +10,11 @@
 # with cargo-component (separate from the workspace); `make build-all` does the
 # lot, after which `make run` has the demo / docs / JS / Python tiers available.
 
-# ---- Overridable variables (e.g. `make docker-run PORT=9090 TAG=v0.1.0`) -----
+# PORT is the docker publish address; PORT=0.0.0.0:8080 exposes the container on every interface.
+# ---- Overridable variables (e.g. `make docker-run PORT=127.0.0.1:9090 TAG=v0.1.0`) -----
 IMAGE      ?= ghcr.io/stackumi/restactd
 TAG        ?= dev
-PORT       ?= 8080
+PORT       ?= 127.0.0.1:8080
 DATA_VOL   ?= restact-data
 CONTAINER  ?= restact
 JS_MANIFEST := examples/js-runner/Cargo.toml
@@ -28,7 +29,7 @@ SHELL := /usr/bin/env bash
 
 ##@ Setup
 .PHONY: bootstrap
-bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component, RFC tooling
+bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-component
 	./scripts/bootstrap.sh
 
 ##@ Build
@@ -359,7 +360,7 @@ docker-build-pg: ## Build the image with the optional PostgreSQL backend (ADR-00
 	docker build --build-arg WITH_PG=true -t $(IMAGE):$(TAG)-pg .
 
 .PHONY: docker-run
-docker-run: ## Run the image in the foreground, :$(PORT) -> 8080, persisting to volume $(DATA_VOL), with the built-in site
+docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it), persisting to volume $(DATA_VOL), with the built-in site
 	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-run-d

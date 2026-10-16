@@ -270,15 +270,15 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `null` |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the delegation actor's id (ADR-0109) when a delegation bounds this frame, else `null` |
 
-Deploy the source the same way as a component — the `Content-Type` / `lang` declares the language:
+Deploy the source the same way as a component — the `lang` query parameter declares the language (the host reads it only from `?lang=`, not from `Content-Type`):
 
 ```sh
 # As a new route (POST /v1/modules), declaring the source language:
-curl -X POST -H 'Content-Type: text/javascript' --data-binary @view.js \
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
   'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/javascript'   # -> 201
 
 # Or as a verb's code property after the route exists:
-curl -X PUT -H 'Content-Type: text/javascript' --data-binary @view.js \
+curl -gX PUT -H 'Content-Type: text/javascript' --data-binary @view.js \
   'localhost:8080/v1/profiles/{id}:view/code'                                            # -> 204
 ```
 
@@ -410,15 +410,15 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `caller.roles()`, `caller.scopes()` | `identity.roles`/`scopes` | lists of strings (may be empty) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
 
-Deploy the source the same way as a component — the `Content-Type` / `lang` declares the language:
+Deploy the source the same way as a component — the `lang` query parameter declares the language (the host reads it only from `?lang=`, not from `Content-Type`):
 
 ```sh
 # As a new route (POST /v1/modules), declaring the source language:
-curl -X POST -H 'Content-Type: text/x-python' --data-binary @view.py \
+curl -gX POST -H 'Content-Type: text/x-python' --data-binary @view.py \
   'localhost:8080/v1/modules?verb=profiles/{id}:view&kind=action&lang=text/x-python'   # -> 201
 
-# Or replace an existing verb's code in place (Content-Type selects the language):
-curl -X PUT -H 'Content-Type: text/x-python' --data-binary @view.py \
+# Or replace an existing verb's code in place (here the `Content-Type` selects the language):
+curl -gX PUT -H 'Content-Type: text/x-python' --data-binary @view.py \
   'localhost:8080/v1/profiles/{id}:view/code'                                          # -> 204
 ```
 
@@ -453,7 +453,7 @@ the same properties as the JS tier follow from that design:
 
 ## Language-agnostic uploads
 
-WASM is the substrate, but the upload `Content-Type` declares the *source language* and the host
+WASM is the substrate, but the upload declares the *source language* (`?lang=` on `POST /v1/modules`, `Content-Type` on a `PUT …/code`) and the host
 decides how to store and run it — either compiling the source to a component, or storing it and
 **interpreting** it through a host-provided runtime component:
 

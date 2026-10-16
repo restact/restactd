@@ -59,7 +59,7 @@ fn f_port_fixed_bind_boot_line_is_byte_identical_to_today() {
     let host = BoundHost::start(&format!("127.0.0.1:{port}"), &[]);
     assert_eq!(
         host.boot_line,
-        format!("REST:ACT host (spike) on http://127.0.0.1:{port}"),
+        format!("REST:ACT host on http://127.0.0.1:{port}"),
         "a fixed-port boot line must stay byte-identical to today's text"
     );
 }

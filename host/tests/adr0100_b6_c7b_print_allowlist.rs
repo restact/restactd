@@ -292,7 +292,7 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/lib.rs", r#"println!("openapi: merging operator base spec from {path} (ADR-0055)")"#, "D3 residual: openapi base-spec merge notice"),
     ("src/lib.rs", r#"println!("schedules: on (ADR-0045; RESTACT_DISABLE_SCHEDULES=1 to disable)")"#, "D3 residual: schedules posture (on)"),
     ("src/lib.rs", r#"println!("schedules: off (RESTACT_DISABLE_SCHEDULES)")"#, "D3 residual: schedules posture (off)"),
-    ("src/lib.rs", r#"println!("REST:ACT host (spike) on http://{bound_addr}")"#, "D3 residual: the bind banner"),
+    ("src/lib.rs", r#"println!("REST:ACT host on http://{bound_addr}")"#, "D3 residual: the bind banner"),
     ("src/lib.rs", r#"println!("shutdown complete")"#, "D3 residual: the shutdown banner"),
     ("src/lib.rs", "let mut out = std::io::stdout();", "rule 6: run_worker's response writer -- the ONLY stdout the RESTACT_WORKER path may ever write"),
 ];

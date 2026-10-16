@@ -31,9 +31,14 @@ gotchas.
 ## 2. Build and run the host
 
 ```sh
+./scripts/build-examples.sh      # builds the demo verb (needs cargo-component)
 cargo build -p restactd
 cargo run   -p restactd          # serves the API on http://127.0.0.1:8080
 ```
+
+The host registers the `demo:run` verb at startup only if the demo component exists at
+`examples/demo/target/wasm32-wasip1/release/demo.wasm` (override the path with
+`RESTACT_DEMO_WASM`). Without it the host still starts, with no `demo:run`, and §3 returns `404`.
 
 > Shortcuts: `make build && make run` builds and serves the API, and adds the built-in site
 > (`RESTACT_BUILTIN_SITE=1`, ADR-0106 — a bare `cargo run` above does not). `make docker-run`
@@ -58,7 +63,7 @@ curl localhost:8080/healthz          # -> ok
 
 ## 3. Invoke a verb
 
-The host bootstraps a multi-mode demo verb. Try a pure function-style call (the demo accepts a
+With the demo component built (§2), the host bootstraps a multi-mode demo verb. Try a pure function-style call (the demo accepts a
 small command language: `count`, `echo`, `log`, `loop`, `grow`, `call`):
 
 ```sh
@@ -82,7 +87,7 @@ You can deploy a compiled component via the management plane. The examples build
 component to show the upload + invoke loop:
 
 ```sh
-DEMO=examples/demo/target/wasm32-wasip2/release/demo.wasm   # build with: (cd examples/demo && cargo component build --release)
+DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm   # build with: (cd examples/demo && cargo component build --release)
 
 # Deploy under a route id. ?kind=function makes it a safe, cacheable GET verb.
 curl -X POST --data-binary @"$DEMO" \
@@ -103,7 +108,7 @@ walks *up* the path hierarchy:
 
 ```sh
 # Entity-bound: matches docs/42:wc, docs/anything:wc, ...
-curl -X POST --data-binary @"$DEMO" 'localhost:8080/v1/modules?verb=docs/{id}:wc&kind=function'
+curl -gX POST --data-binary @"$DEMO" 'localhost:8080/v1/modules?verb=docs/{id}:wc&kind=function'
 curl -gX GET --data-binary 'echo bound-ok' localhost:8080/v1/docs/42:wc      # -> bound-ok
 
 # An ancestor verb resolves for descendants too:
