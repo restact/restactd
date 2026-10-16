@@ -19,6 +19,18 @@ class RebrandTest(unittest.TestCase):
             "links.md": "https://github.com/stackumi/restact/issues/1 github.com/stackumi/restact-specs "
                         "ghcr.io/stackumi/restact:latest stackumi/restact#5\n",
             "crlf.md": "REST/ACT\r\n",
+            "sdk/rust/wit/world.wit": "// REST/ACT plugin contract\n",
+            "wit/object.wit": "/// See spec/concepts.md for REST/ACT\n",
+            "examples/a/src/bindings.rs": "// REST/ACT generated spec/concepts.md restact-host\n",
+            ".gitignore": "!/spec/concepts.md\n",
+            "plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.js": "// REST/ACT\n",
+            "tag.md": "guest tag restact-host-error here\n",
+            "refs.md": "REPO=\"stackumi/restact\"\n/plugin marketplace add stackumi/restact\n"
+                       "gh issue create -R stackumi/restact\n[stackumi/restact] stackumi/restact-specs "
+                       "stackumi/restact-site stackumi/restact-sdk\n",
+            "title.md": "title: REST/ACT: the protocol\n",
+            "ref.md": "see spec/concepts.md and ../spec/draft-byrd-restact-protocol-00.md\n",
+            "run.log": "REST/ACT\n",
         }
         for p, t in files.items():
             f = self.d / p; f.parent.mkdir(parents=True, exist_ok=True); f.write_bytes(t.encode())
@@ -27,6 +39,7 @@ class RebrandTest(unittest.TestCase):
         (self.d / "cfg.json").write_text(json.dumps(cfg))
         sh("git", "init", "-q", cwd=self.d)
         sh("git", "add", *files.keys(), cwd=self.d)   # cfg.json stays untracked, as the real config is excluded
+        sh("git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base", cwd=self.d)
 
     def run_tool(self, *args):
         return sh(sys.executable, str(TOOL), "--config", "cfg.json", "--root", ".", *args, cwd=self.d)
@@ -54,11 +67,68 @@ class RebrandTest(unittest.TestCase):
         self.assertIn("restact-hosts", t)                # plural left for the report
 
     def test_excludes_frozen_wit_design_binary_untracked(self):
-        self.run_tool("--set", "prose", "--set", "crate", "--apply")
+        self.run_tool("--set", "prose", "--set", "crate", "--set", "urls", "--set", "specpaths", "--apply")
         self.assertEqual(self.read("wit/world.wit"), "// REST/ACT plugin contract\n")
         self.assertEqual(self.read("docs/design/restact-visual-identity.md"), "REST/ACT was the old name\n")
         self.assertEqual((self.d / "bin.dat").read_bytes(), b"REST/ACT\0binary")
         self.assertEqual(self.read("untracked.md"), "REST/ACT\n")
+        for f in ("sdk/rust/wit/world.wit", "wit/object.wit", "examples/a/src/bindings.rs"):
+            self.assertIn("REST/ACT", self.read(f)); self.assertNotIn("REST:ACT", self.read(f))
+            self.assertNotIn("restactd", self.read(f)); self.assertNotIn("https://", self.read(f))
+        self.assertEqual(self.read(".gitignore"), "!/spec/concepts.md\n")   # left boundary
+        self.assertEqual(self.read("run.log"), "REST/ACT\n")
+        self.assertEqual(self.read("plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.js"), "// REST/ACT\n")
+
+    def test_specpaths_rewrites_plain_refs(self):
+        self.run_tool("--set", "specpaths", "--apply")
+        t = self.read("ref.md")
+        self.assertIn("restact-specs/blob/main/concepts.md", t)
+        self.assertIn("restact-specs/blob/main/draft-byrd-restact-protocol-00.md", t)
+        self.assertNotIn("https://github.com/stackumi/restact-specs/blob/main/https", t)
+
+    def test_urls_bare_slug(self):
+        self.run_tool("--set", "urls", "--apply")
+        t = self.read("refs.md")
+        self.assertIn('REPO="stackumi/restactd"', t)
+        self.assertIn("marketplace add stackumi/restactd\n", t)
+        self.assertIn("-R stackumi/restactd\n", t)
+        self.assertIn("[stackumi/restactd]", t)
+        for keep in ("stackumi/restact-specs", "stackumi/restact-site", "stackumi/restact-sdk"):
+            self.assertIn(keep, t)
+        self.assertNotIn("restactdd", t)
+        before = t
+        self.run_tool("--set", "urls", "--apply")
+        self.assertEqual(self.read("refs.md"), before)
+
+    def test_crate_report_skips_guest_error_tag(self):
+        self.run_tool("--set", "crate", "--apply")
+        self.assertIn("restact-host-error", self.read("tag.md"))
+        self.assertNotIn("tag.md", self.run_tool("--set", "crate", "--report").stdout)
+
+    def test_report_flags_rest_act_colon(self):
+        self.run_tool("--set", "prose", "--apply")
+        self.assertIn("title.md:1:", self.run_tool("--set", "prose", "--report").stdout)
+
+    def test_stackumi_config_excludes_logs(self):
+        cfg = TOOL.parent / "stackumi.json"
+        (self.d / "bench.log").write_text("REST/ACT\n"); (self.d / "docs").mkdir(exist_ok=True)
+        (self.d / "docs/x.log").write_text("REST/ACT\n")
+        sh("git", "add", "bench.log", "docs/x.log", cwd=self.d)
+        r = sh(sys.executable, str(TOOL), "--config", str(cfg), "--root", ".", "--set", "prose", "--apply", cwd=self.d)
+        self.assertEqual(self.read("bench.log"), "REST/ACT\n"); self.assertEqual(self.read("docs/x.log"), "REST/ACT\n")
+        self.assertIn("REST:ACT", self.read("README.md"))
+        r = sh(sys.executable, str(TOOL), "--config", str(cfg), "--root", ".", "--set", "urls", "--apply", cwd=self.d)
+        self.assertIn("stackumi/restactd", self.read("refs.md"))
+        self.assertIn("stackumi/restact-specs", self.read("refs.md"))
+
+    def test_vendored_manifest_dests_excluded(self):
+        manifest = (TOOL.parents[2] / "plugins/tools/vendored.manifest").read_text()
+        cfg = json.loads((TOOL.parent / "restact.json").read_text())["exclude"]
+        import fnmatch
+        for l in manifest.splitlines():
+            if "->" in l and not l.startswith("#"):
+                dest = l.split("->")[1].split()[0]
+                self.assertTrue(any(fnmatch.fnmatchcase(dest, g) for g in cfg), dest)
 
     def test_crlf_preserved(self):
         self.run_tool("--set", "prose", "--apply")
@@ -93,7 +163,9 @@ class RebrandTest(unittest.TestCase):
         (self.d / "bad.json").write_text('{"a": "REST/ACT"\n')   # invalid before AND after
         (self.d / "ok.json").write_text('{"a": "REST/ACT"}\n')
         sh("git", "add", "src/lib.rs", "bad.json", "ok.json", cwd=self.d)
+        sh("git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "more", cwd=self.d)
         self.run_tool("--set", "prose", "--apply")
+        sh("git", "add", "-A", "src", "bad.json", "ok.json", cwd=self.d)   # staged changes are still triaged
         out = self.d.parent / (self.d.name + "-triage.txt")
         r = self.run_tool("--set", "prose", "--triage", str(out))
         pack = out.read_text()
