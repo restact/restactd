@@ -136,6 +136,10 @@ secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job ru
 check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Cargo.toml rust-version == its major.minor
 	./scripts/check-toolchain-pin.sh
 
+.PHONY: check-bin-name
+check-bin-name: ## Fail unless the host binary is named restactd
+	@cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); assert any(t["name"]=="restactd" and "bin" in t["kind"] for p in m["packages"] for t in p["targets"]), "restactd bin missing"'
+
 .PHONY: check-old-name
 check-old-name: ## Fail if the retired slash-form protocol name reappears (scripts/rebrand)
 	python3 scripts/rebrand/rebrand.py --set prose --check
@@ -153,7 +157,7 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 	./scripts/check-bindings.sh
 
 .PHONY: ci
-ci: check-toolchain-pin check-old-name clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny secrets-scan plugins-check adr-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: check-toolchain-pin check-old-name check-bin-name clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny secrets-scan plugins-check adr-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
