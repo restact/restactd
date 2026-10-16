@@ -22,7 +22,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="stackumi/restact"
+REPO="stackumi/restactd"
 CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/restact/verbsmith"
 
 log() { printf 'verbsmith-bootstrap: %s\n' "$*" >&2; }

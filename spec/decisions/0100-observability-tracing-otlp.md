@@ -293,7 +293,7 @@ is bounded.
 | `restact.schedule.fired` | counter | outcome (schedule ticks only) |
 | `restact.verb.lifecycle` | counter | op, outcome, caller kind, **route pattern (view)** |
 | `restact.egress.calls`, `.duration`, `.bytes` | counter, histogram, counter | outcome class, status class; direction (`restact.connector` struck) |
-| `restact.llm.calls`, `.tokens` | counters | outcome; direction (`model` and connector struck; `provider` omitted, [#222](https://github.com/stackumi/restact/issues/222)) |
+| `restact.llm.calls`, `.tokens` | counters | outcome; direction (`model` and connector struck; `provider` omitted, [#222](https://github.com/stackumi/restactd/issues/222)) |
 | `restact.auth.decisions` | counter | mechanism (never `anonymous`), outcome |
 | `restact.policy.decisions` | counter | decision, reason class |
 | `restact.guest.log.dropped` | counter | reason (`rate`, `size`) and nothing else |
