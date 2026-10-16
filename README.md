@@ -4,7 +4,8 @@
 
 restactd is the reference server for [REST:ACT](https://github.com/stackumi/restact-specs), a
 protocol that lets HTTP clients upload small WebAssembly programs, called verbs, and call them at
-a URL. It is written in Rust and runs each call in Wasmtime under fuel, memory and time limits.
+a URL, so an API's clients can add behavior next to the server's data without a server release. It
+is written in Rust and runs each call in Wasmtime under fuel, memory and time limits.
 
 [Quick start](#quick-start) · [Documentation](docs/README.md) · [Specification](https://github.com/stackumi/restact-specs) · [Agent plugins](plugins/README.md)
 
@@ -14,8 +15,8 @@ POST /v1/pages/home:visit           # an action: called with POST, may write dat
 GET  /v1/pages/home                 # the data stored on the object pages/home, as JSON
 ```
 
-There is no tagged release yet and the HTTP surface may change. The WIT package
-`rest-act:plugin@0.1.0` is frozen; new host capabilities arrive as new interfaces. The motivation
+There is no tagged release yet and the HTTP surface may change. `wit/world.wit` is frozen, and the
+`rest-act:plugin@0.1.0` package only grows, so compiled verbs keep linking. The motivation
 is in [The problem](https://github.com/stackumi/restact-specs#the-problem) and
 [Compared with other approaches](https://github.com/stackumi/restact-specs#compared-with-other-approaches)
 in the specification repository.
@@ -24,8 +25,10 @@ in the specification repository.
 
 ### Build from source
 
-You need `rustup`, `git` and `curl`. The checkout pins Rust 1.99.0 and the `wasm32-wasip2` target
-in `rust-toolchain.toml`, and `cargo-component` builds the JavaScript runner.
+You need `rustup` (1.28 or later), `git`, `make`, `curl`, a C toolchain and network access for the
+first build. The checkout pins Rust 1.99.0 and the `wasm32-wasip2` target in `rust-toolchain.toml`,
+and `cargo-component` builds the JavaScript runner; installing it compiles it from source and
+takes a few minutes.
 
 ```sh
 git clone https://github.com/stackumi/restactd
@@ -50,16 +53,16 @@ the example verbs, and `make run` also serves a browser playground at
 ### Run with Docker
 
 <!-- TODO(stackumi/restactd#357): lead with docker run -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd:latest once public -->
-*A published image is coming soon. Until then, build it from a checkout.*
+*No image is published yet; build one from a checkout.*
 
 ```sh
 git clone https://github.com/stackumi/restactd
 cd restactd
 make docker-build                        # ghcr.io/stackumi/restactd:dev, with JavaScript and Python
-make docker-run PORT=127.0.0.1:8080      # data persists in the restact-data volume
+make docker-run                          # data persists in the restact-data volume
 ```
 
-`PORT=127.0.0.1:8080` keeps the port on loopback. Plain `make docker-run` publishes an
+`make docker-run` publishes the port on 127.0.0.1 only. `PORT=0.0.0.0:8080` publishes an
 unauthenticated server on every interface.
 
 With no authentication configured every caller is anonymous and may deploy, replace or delete any
@@ -83,7 +86,7 @@ curl 'localhost:8080/v1/greeter:hello?input=Ada'      # Hello, Ada!
 
 `kind=function` makes the verb a function: callers use GET (a POST returns `405`) and the host
 refuses any write it attempts. The `lang=` parameter selects the language; the request's
-`Content-Type` does not.
+`Content-Type` does not. Verb names are camelCase.
 
 An action bound to every object under `pages/` can write that object's data:
 
@@ -104,7 +107,8 @@ curl localhost:8080/v1/pages/home                     # {"visits":"2"}
 
 `pages/{id}` binds the verb to every object under `pages/`. Inside the verb, `obj` is the object
 the URL names, and its writes are that object's data, readable with a plain GET. `-g` stops curl
-from expanding `{id}`. Verb names are camelCase.
+from expanding `{id}`. Object properties are stored as strings, so the verb returns the number `1`
+and the object holds `"1"`.
 
 A verb that never returns is cut off:
 
@@ -151,24 +155,26 @@ See [JavaScript](docs/authoring-verbs.md#javascript-server-side-no-toolchain),
 
 ## How it works
 
-- A verb is addressed as `/v1/<object>:<verb>`. GET calls a function and POST calls an action.
-- Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
-  defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `408` or `507`. A
-  per-verb request for more is clamped to the `RESTACT_MAX_VERB_*` ceilings.
-- A verb can reach only the `rest-act:plugin@0.1.0` interfaces its WIT world imports, and none of
-  them gives network access. Any other import is refused at upload with `403 disallowed-import`.
-- A verb runs as its caller. Its `object` reads and writes pass the same ACL checks as the
-  caller's own requests.
-- Calls to other verbs, declared with `?calls=`, share the caller's one budget.
-- Optional features are advertised as tokens in the discovery document. A verb that needs a feature
-  the host lacks gets `501`.
+Verbs, objects, capabilities and the shared budget are explained in
+[How it works](https://github.com/stackumi/restact-specs#how-it-works) in the specification README.
+Two things are specific to this host:
 
-See [Architecture](docs/architecture.md) and the specification's
-[concepts](https://github.com/stackumi/restact-specs/blob/main/concepts.md).
+- Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
+  defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `408` or `507`
+  respectively (`429` because exhausted compute is a budget, like a rate limit).
+<!-- TODO(stackumi/restactd#357): add measured per-call latency and cold-compile time from the benchmark run -->
+- A verb that asks for more is clamped to the `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`
+  and `RESTACT_MAX_VERB_WALL_MS` ceilings.
+- Imports are the capability list. A verb may import the `rest-act:plugin@0.1.0` interfaces plus
+  WASI clocks, random, CLI, I/O and an empty filesystem; `wasi:sockets`, `wasi:http` and any other
+  import is refused at upload with `403 disallowed-import`. No interface opens a socket. The
+  optional `llm` interface has the host call an operator-allowlisted model connector.
+
+See [Architecture](docs/architecture.md) for how the host is put together.
 
 ## Configuration
 
-The defaults, as printed in the startup log:
+The defaults:
 
 | Setting | Default | Change with |
 |---|---|---|
@@ -196,9 +202,11 @@ nodes can share one PostgreSQL database through `RESTACT_DATABASE_URL`. See the
 
 ## AI agents and MCP
 
-For Claude Code, install the plugins from the marketplace in this repository:
+For Claude Code, install the plugins from the marketplace in this repository.
+`restact-client` teaches an agent to use a running server, and `restact-builder` teaches it to
+build a REST:ACT system:
 
-```
+```text
 /plugin marketplace add stackumi/restactd
 /plugin install restact-client@restact
 /plugin install restact-builder@restact
@@ -210,15 +218,17 @@ For Codex CLI and Cursor:
 ./plugins/install-skills.sh --plugin restact-client --project /path/to/project
 ```
 
-[`verbsmith`](mcp/README.md) is a stdio MCP server that exposes any REST:ACT server's verbs as
-tools. Setting `RESTACT_MCP=1` mounts a Streamable HTTP MCP endpoint at `/mcp` on restactd itself;
-it is described in [ADR-0093](spec/decisions/0093-remote-mcp-facet.md).
+[`verbsmith`](mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
+REST:ACT server's verbs as tools. Setting `RESTACT_MCP=1` mounts a Streamable HTTP MCP endpoint at `/mcp` on restactd itself;
+it is described in [ADR-0093](spec/decisions/0093-remote-mcp-facet.md) and listed in
+[Configuration](docs/configuration.md#environment-variables).
 
 ## Demos
 
 [`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
-library. `make tabularasa` starts a host with presentation verbs, where a generic client renders UI
-documents that verbs return; see [`demo/tabularasa/README.md`](demo/tabularasa/README.md). Hosted
+library. `make tabularasa` starts a demo host with a generic client at `/app`, and `make tabularasa-seed`
+deploys a book library and its presentation verbs, which return UI documents the client renders;
+see [`demo/tabularasa/README.md`](demo/tabularasa/README.md). Hosted
 demos and projects are listed in the
 [specification README](https://github.com/stackumi/restact-specs#demos-and-projects).
 
@@ -226,7 +236,7 @@ demos and projects are listed in the
 
 restactd is also a Rust library. Your own server adds native verbs and routes with
 `HostBuilder::register_native_verb` and `register_route`, calls `restactd::run(builder)`, and keeps
-every environment variable. The crate is not on crates.io (`publish = false`), so depend on it by
+the stock host's environment variables except `RESTACT_BUILTIN_SITE` and `RESTACT_DEMO_NATIVE`. The crate is not on crates.io (`publish = false`), so depend on it by
 git or path. See [Building applications](docs/building-applications.md).
 
 ## Conformance
@@ -245,27 +255,9 @@ server advertises. `make conformance` runs it against restactd on both executor 
 | [Configuration](docs/configuration.md) | environment variables, security, the production checklist |
 | [Building applications](docs/building-applications.md) | embedding restactd |
 | [Architecture](docs/architecture.md) | how the host is put together |
-| [Development](docs/development.md) | building, testing, Docker |
+| [Development](docs/development.md) | building, testing, Docker, the [repository layout](docs/development.md#repository-layout) |
 | [Decisions](spec/decisions/README.md) | the architecture decision records, with a generated index |
 | [Specification](https://github.com/stackumi/restact-specs) | the draft, concepts and registries |
-
-## Repository layout
-
-| Path | Contents |
-|---|---|
-| `host/` | the `restactd` server crate |
-| `wit/` | the WIT worlds verbs are written against |
-| `sdk/` | `restact-sdk`, the Rust SDK for verbs |
-| `examples/` | example verbs and the JavaScript and Python runner components |
-| `site/` | the built-in static site and playground |
-| `conformance/` | the black-box conformance suite |
-| `mcp/` | the verbsmith MCP bridge |
-| `plugins/` | agent skills for Claude Code, Codex and Cursor |
-| `openapi/` | the `x-restact` OpenAPI extension schema and examples |
-| `demo/` | demo applications |
-| `spec/decisions/` | architecture decision records |
-| `scripts/` | black-box test suites and build scripts |
-| `Makefile`, `Dockerfile` | the build, test and image entry points |
 
 ## Contributing
 
@@ -273,7 +265,7 @@ server advertises. `make conformance` runs it against restactd on both executor 
 hooks. `make help` lists the targets, `make ci` runs the full gate set, `make smoke` runs the fast
 black-box suite and `make suites` runs the rest.
 
-A behaviour change extends `scripts/spike-smoke.sh` and the conformance suite, and both must pass
+A behavior change extends `scripts/spike-smoke.sh` and the conformance suite, and both must pass
 on both executor backends. A non-obvious design decision gets an ADR. See
 [Development](docs/development.md).
 
@@ -282,8 +274,9 @@ on both executor backends. A non-obvious design decision gets an ADR. See
 restactd treats every upload as hostile; [Configuration](docs/configuration.md#security) lists the
 defenses.
 
-<!-- TODO(stackumi/restactd#357): private vulnerability reporting channel -->
-*A private reporting channel will be listed here before the first public release.*
+Report vulnerabilities privately through GitHub private vulnerability reporting (this repository's
+Security tab), not in a public issue. A `SECURITY.md` will follow.
+<!-- TODO(stackumi/restactd#357): link SECURITY.md -->
 
 ## License
 

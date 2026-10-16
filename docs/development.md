@@ -189,6 +189,24 @@ curl localhost:8080/healthz          # -> ok
 | Change auth/policy/quota | `host/src/auth.rs` / `policy.rs` / `quota.rs`. |
 | Add a conformance check | `conformance/src/` (gate it on the discovery document). |
 
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `host/` | the `restactd` server crate |
+| `wit/` | the WIT worlds verbs are written against |
+| `sdk/` | `restact-sdk`, the Rust SDK for verbs |
+| `examples/` | example verbs and the JavaScript and Python runner components |
+| `site/` | the built-in static site and playground |
+| `conformance/` | the black-box conformance suite |
+| `mcp/` | the verbsmith MCP bridge |
+| `plugins/` | agent skills for Claude Code, Codex and Cursor |
+| `openapi/` | the `x-restact` OpenAPI extension schema and examples |
+| `demo/` | demo applications |
+| `spec/decisions/` | architecture decision records |
+| `scripts/` | black-box test suites and build scripts |
+| `Makefile`, `Dockerfile` | the build, test and image entry points |
+
 ## Where things live
 
 - **Concepts / the why** → [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)
