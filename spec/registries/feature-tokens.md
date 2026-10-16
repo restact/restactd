@@ -1,4 +1,4 @@
-# REST/ACT Feature Tokens registry
+# REST:ACT Feature Tokens registry
 
 A *feature token* names an independently-advertised OPTIONAL feature. A conformant server publishes
 the tokens it supports in the `service.features` array of its discovery document (draft

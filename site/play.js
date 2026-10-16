@@ -1,4 +1,4 @@
-// REST/ACT playground — a thin client over the host's HTTP API.
+// REST:ACT playground — a thin client over the host's HTTP API.
 "use strict";
 
 const $ = (id) => document.getElementById(id);

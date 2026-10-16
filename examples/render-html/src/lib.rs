@@ -7,7 +7,7 @@
 //! (declared at deploy via `?produces=text/html`). Deployed on `docs`, it
 //! resolves to every child (`docs/architecture:renderHTML`, …) via the
 //! inheritance walk, so the host's own docs are rendered live by a sandboxed
-//! REST/ACT verb.
+//! REST:ACT verb.
 #[allow(warnings)]
 mod bindings;
 
@@ -91,7 +91,7 @@ fn render_markdown(md: &str) -> String {
     out
 }
 
-// Dark theme matching the REST/ACT site palette (style.css), so the rendered
+// Dark theme matching the REST:ACT site palette (style.css), so the rendered
 // page blends when embedded in the site's docs reader (and reads well stand-alone).
 // Self-contained — system fonts only, so it works under the strict CSP the host
 // sends on text/html responses (no external font/style fetches).
@@ -125,7 +125,7 @@ fn page(title: &str, body_html: &str) -> String {
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
 <title>{title}</title><style>{STYLE}</style></head>\
 <body><article class=\"doc\">{body}</article>\
-<footer class=\"foot\">Rendered by a sandboxed REST/ACT verb — <code>:renderHTML</code> reading this object's <code>document</code> property (ADR-0023).</footer>\
+<footer class=\"foot\">Rendered by a sandboxed REST:ACT verb — <code>:renderHTML</code> reading this object's <code>document</code> property (ADR-0023).</footer>\
 </body></html>",
         title = escape(title),
         body = body_html,
@@ -140,7 +140,7 @@ impl Guest for Component {
             message: "object has no 'document' property to render".to_string(),
         })?;
         // Optional human title; falls back to a generic one.
-        let title = object::get("title").unwrap_or_else(|| "REST/ACT Documentation".to_string());
+        let title = object::get("title").unwrap_or_else(|| "REST:ACT Documentation".to_string());
         let body = render_markdown(&md);
         log(LogLevel::Debug, &format!("rendered {} bytes of markdown", md.len()));
         Ok(page(&title, &body).into_bytes())

@@ -2706,7 +2706,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "restact-host"
+name = "restactd"
 version = "0.0.0"
 dependencies = [
  "anyhow",
@@ -3548,7 +3548,7 @@ name = "tabularasa"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "restact-host",
+ "restactd",
 ]
 
 [[package]]

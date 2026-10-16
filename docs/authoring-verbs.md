@@ -129,7 +129,7 @@ See [HTTP API → Management plane](http-api.md#management-plane) for the full d
 
 ## Acting on object data
 
-A verb that only transforms its input is a glorified function. The thing that makes REST/ACT
+A verb that only transforms its input is a glorified function. The thing that makes REST:ACT
 powerful is a verb that **acts on server-side data** — the object it is bound to (`this`). Target
 the `plugin-object` world and import the gated `object` interface:
 

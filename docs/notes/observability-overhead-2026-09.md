@@ -1,7 +1,7 @@
 # Observability overhead — ADR-0100 B.6
 
 Informational measurements only (ADR-0015 precedent: budgets are reported, not gated). Recipe:
-`scripts/perf/stderr-overhead.sh` — release-built `restact-host`, ephemeral port,
+`scripts/perf/stderr-overhead.sh` — release-built `restactd`, ephemeral port,
 `RESTACT_ACCESS_LOG=1` + `RESTACT_ACCESS_LOG_INVOCATIONS=1`, one deployed `text/javascript` action
 verb that calls `log("host.log")` once, N=2000 sequential invocations over one kept-alive `curl`
 connection, three runs, median reported. See the script's own header comment for why both
@@ -17,7 +17,7 @@ exact-count regression pin at this stage):
 - `wasm_exec::data::tests::b6_step0_span_volume_secret_mount_delete_by_owner`
 - `spans_tests::b6_step0_span_volume_get_v1_listing_of_fifty_objects`
 
-Reproduce both counts with: `cargo test -p restact-host --lib b6_step0_span_volume -- --nocapture`
+Reproduce both counts with: `cargo test -p restactd --lib b6_step0_span_volume -- --nocapture`
 
 ## Before B.6 conversion (2026-09-22, restact main b882f77 + this worktree's B.6 step 0 commits)
 

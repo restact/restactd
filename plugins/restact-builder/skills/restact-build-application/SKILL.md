@@ -1,9 +1,9 @@
 ---
 name: restact-build-application
-description: Build a whole application on a REST/ACT host by seeding it over HTTP — objects, verbs, policies. Use when writing a seed/bootstrap script for a restact deployment, modeling an app as objects plus bound verbs, or working under RESTACT_OBJECT_BINDING=strict where verbs may only bind to existing owned objects. Covers the seeding order invariant (preflight features → create objects owner-first → bind verbs → set property ACLs/policies → idempotent reset), why strict binding forces PUT-then-bind, shared-library concatenation for JS/Python source verbs (no module system), entity/{id} ancestor-walk inheritance, and the moo-style application pattern. Includes a feature-preflight script and an annotated seed template.
+description: Build a whole application on a REST:ACT host by seeding it over HTTP — objects, verbs, policies. Use when writing a seed/bootstrap script for a restact deployment, modeling an app as objects plus bound verbs, or working under RESTACT_OBJECT_BINDING=strict where verbs may only bind to existing owned objects. Covers the seeding order invariant (preflight features → create objects owner-first → bind verbs → set property ACLs/policies → idempotent reset), why strict binding forces PUT-then-bind, shared-library concatenation for JS/Python source verbs (no module system), entity/{id} ancestor-walk inheritance, and the moo-style application pattern. Includes a feature-preflight script and an annotated seed template.
 ---
 
-# Building an application on REST/ACT
+# Building an application on REST:ACT
 
 > If the rest_act repo is checked out, prefer its canonical docs (`docs/`, `spec/`) — the references bundled here are self-contained distillations for when it is not.
 

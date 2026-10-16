@@ -1,4 +1,4 @@
-//! Serde model of `GET /.well-known/restact`, the REST/ACT discovery document.
+//! Serde model of `GET /.well-known/restact`, the REST:ACT discovery document.
 //!
 //! Authoritative source: `openapi/x-restact-extension.schema.json`
 //! (`$defs.serviceConfig` for `service`, `$defs.verb` for each `verbs[].verb`). The
@@ -245,7 +245,7 @@ mod tests {
     }
 
     // Captured from the reference host 2026-07-05 (`GET /.well-known/restact` against
-    // `restact-host`, seeded with the m0-bridge.sh demo verbs). A regression guard that the
+    // `restactd`, seeded with the m0-bridge.sh demo verbs). A regression guard that the
     // serde model above matches what the real host actually emits, not just the hand-written
     // FULL_FIXTURE above — a hand-written fixture can silently drift from reality (e.g. field
     // renamed, nesting changed) while still round-tripping through the same hand-written

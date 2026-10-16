@@ -7,7 +7,7 @@ summary: >-
 
 ## Context
 
-REST/ACT makes an application's **functionality** mutable by an untrusted client or agent: upload a
+REST:ACT makes an application's **functionality** mutable by an untrusted client or agent: upload a
 sandboxed verb and a new function (`GET /v1/library:booksBySeries`) exists over HTTP — capability-
 confined, fuel-metered, run-as-caller ([ADR-0003](0003-untrusted-upload-trust-model.md),
 [ADR-0008](0008-execution-identity-runs-as-caller.md), [ADR-0023](0023-object-data-capability.md)).
@@ -20,11 +20,11 @@ A survey of prior art (MCP Apps, server-driven UI such as Airbnb Ghost Platform,
 Canvas, A2UI, Adaptive Cards, hypermedia, sandboxed-UI plugins) found **no single existing
 standard** that covers "*untrusted* user-extensible presentation for a *fixed, multi-client* server."
 Every server-driven-UI system trusts its UI authors; every untrusted-plugin system (Figma, VS Code
-webviews, Shopify Remote DOM) ships a client SDK the plugin links against. REST/ACT's gap is
+webviews, Shopify Remote DOM) ships a client SDK the plugin links against. REST:ACT's gap is
 precisely the intersection: an untrusted uploaded verb must be able to shape a client's presentation
 without the client trusting the verb.
 
-The insight is that REST/ACT already supplies the hard half — sandboxing, metering, run-as-caller —
+The insight is that REST:ACT already supplies the hard half — sandboxing, metering, run-as-caller —
 so the presentation half needs only two additions: a **declarative UI media type** a verb returns,
 and a **host/client-owned component catalog** the client renders it against. The catalog is the trust
 boundary: an untrusted verb composes from a fixed vocabulary of components; it never emits markup or
@@ -103,5 +103,5 @@ object uses **two verb names** (`:detailView` and `:renderHTML`), or a bare-obje
 
 - **The trust boundary is the catalog, enforced in the trusted client.** Security review of a view reduces to reviewing the client's renderer (finite, host-owned), not each uploaded verb.
 - **Normativity.** The catalog and media type are normative and registered ([ADR-0114](0114-presentation-verbs-normative.md)); the hosts need no protocol change beyond stamping `produces` and `nosniff`. The two discovery additions are optional advertising, and a client can fall back to the `produces` media type alone.
-- **Multi-client reach is bounded by catalog awareness.** A REST/ACT-native, catalog-aware client renders any view. A *fixed* third-party client (a stock Mastodon app) has no extension point, cannot be structurally reshaped, and is out of scope; views target catalog-aware clients.
+- **Multi-client reach is bounded by catalog awareness.** A REST:ACT-native, catalog-aware client renders any view. A *fixed* third-party client (a stock Mastodon app) has no extension point, cannot be structurally reshaped, and is out of scope; views target catalog-aware clients.
 - **Out of scope here:** a gated `request` WIT interface so an *uploaded* view can negotiate representation (#231). Targeted live view invalidation is [ADR-0083](0083-targeted-live-view-invalidation.md).

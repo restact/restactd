@@ -46,7 +46,7 @@ start_host() {  # start_host [extra KEY=VAL env...]
   stop_host; [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-native.XXXXXX")"
   env RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_NATIVE=1 "$@" \
-      ./target/debug/restact-host >"$LOG" 2>&1 &
+      ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to start (see $LOG)"; return 1
@@ -142,7 +142,7 @@ run_auth_scoping() {
   fi
 }
 
-cargo build -q -p restact-host || { echo "build failed"; exit 1; }
+cargo build -q -p restactd || { echo "build failed"; exit 1; }
 run_matrix "in-process"
 run_matrix "process-isolation" RESTACT_ISOLATION=process
 run_auth_scoping

@@ -22,7 +22,7 @@ just never auto-fired.
 
 The gap was the HTTP trigger: `:get`/`:update`/`:create`/`:delete` map cleanly onto the standard
 methods, but `:set` ("set a property") and `:list` ("list the members") have no *new* method to claim —
-REST/ACT addresses objects by path, and a property is a member of an object's representation, not a
+REST:ACT addresses objects by path, and a property is a member of an object's representation, not a
 separate path, so there is no `/v1/<obj>/<prop>` single-property route to hang `:set` on.
 
 ## Decision
@@ -43,7 +43,7 @@ first accessor actually deployed handles the request:
   object is treated as a collection and the verb returns its members. An owner picks the role of a
   GET-able object by *which* accessor they deploy. (The `?meta=…` channel still takes precedence over
   both, as in [ADR-0031].)
-- **`:set` is the partial/property-write PATCH handler.** REST/ACT maps the MOO "set a property" onto
+- **`:set` is the partial/property-write PATCH handler.** REST:ACT maps the MOO "set a property" onto
   HTTP `PATCH` ("set the named members") — the request body names which properties to set, which
   generalizes single-property writes without inventing a property sub-route. `PATCH` prefers `:set`,
   then falls through to `:update`, so a `PATCH` still reaches a `:update`-only object (the pre-ADR-0031

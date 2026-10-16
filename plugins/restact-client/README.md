@@ -1,6 +1,6 @@
 # restact-client
 
-Agent skills for **using a live REST/ACT server** over HTTP — no checkout of
+Agent skills for **using a live REST:ACT server** over HTTP — no checkout of
 the restact repo required, just a server URL (and a credential, if the server
 has auth configured).
 
@@ -39,12 +39,12 @@ in Claude Code's environment before launching.
 | `restact-schedules-events` | Async operations (`watch-operation.sh`), Idempotency-Key, schedules, subscriptions |
 
 Skills follow one discipline: **fetch the discovery document first and gate on
-advertised features** — they work against any compliant REST/ACT server, not
+advertised features** — they work against any compliant REST:ACT server, not
 just the reference host.
 
 Install (Claude Code): `/plugin install restact-client@restact` after adding
 the marketplace. Codex CLI / Cursor: `../install-skills.sh --plugin
 restact-client` from a checkout — see [`../README.md`](../README.md).
 
-Building a REST/ACT *system* (embedding the host, authoring Rust verbs,
+Building a REST:ACT *system* (embedding the host, authoring Rust verbs,
 conformance validation)? That's the sibling **restact-builder** plugin.

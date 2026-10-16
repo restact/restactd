@@ -242,7 +242,7 @@ fn invoke_verb_tool() -> Tool {
     );
     Tool::new(
         INVOKE_VERB_TOOL,
-        "Invokes any deployed REST/ACT verb by its concrete route, with the correct \
+        "Invokes any deployed REST:ACT verb by its concrete route, with the correct \
          method for its kind (function \u{2192} GET, action \u{2192} POST) resolved from \
          this host's own routing — an unknown route refuses without touching the data \
          plane. Runs with the caller's own authority: the SAME authentication, \
@@ -289,7 +289,7 @@ fn list_objects_tool() -> Tool {
     );
     Tool::new(
         LIST_OBJECTS_TOOL,
-        "Lists the REST/ACT objects the caller may read (ACL-filtered, ordered by path, \
+        "Lists the REST:ACT objects the caller may read (ACL-filtered, ordered by path, \
          paginated) — the object data plane's collection view (GET /v1).",
         exact_schema(properties, &[]),
     )
@@ -306,7 +306,7 @@ fn get_object_tool() -> Tool {
     );
     Tool::new(
         GET_OBJECT_TOOL,
-        "Reads one REST/ACT object's stored representation (GET /v1/<path>) — the \
+        "Reads one REST:ACT object's stored representation (GET /v1/<path>) — the \
          properties the caller may read. Not found if the object has no stored data \
          (or the caller may not read any of it).",
         exact_schema(properties, &["path"]),
@@ -339,11 +339,11 @@ impl ServerHandler for RestactMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
-                "restact-host",
+                "restactd",
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "This server IS a REST/ACT host (https://github.com/stackumi/restact) \
+                "This server IS a REST:ACT host (https://github.com/stackumi/restact) \
                  speaking MCP directly over its own HTTP listener (ADR-0093) — there is no \
                  bridge process and no separate credential: the bearer token on THIS request \
                  authenticates exactly as it would against GET/POST /v1/... on the same host, \
@@ -793,7 +793,7 @@ mod tests {
         let state = with_mcp_enabled(fresh_state());
         let (status, body) = mcp_call(&state, None, initialize_body()).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["result"]["serverInfo"]["name"], "restact-host");
+        assert_eq!(body["result"]["serverInfo"]["name"], "restactd");
         assert!(body["result"]["capabilities"]["tools"].is_object());
     }
 

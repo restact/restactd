@@ -1,4 +1,4 @@
-//! `restact-sdk` — ergonomic Rust authoring for REST/ACT verbs.
+//! `restact-sdk` — ergonomic Rust authoring for REST:ACT verbs.
 //!
 //! A verb is a `wasm32-wasip2` component targeting the frozen
 //! `rest-act:plugin@0.1.0` contract. Writing one by hand means a per-crate
@@ -168,7 +168,7 @@ pub fn log(level: LogLevel, message: &str) {
     bindings::rest_act::plugin::host::log(level, message);
 }
 
-/// Invoke another verb by its REST/ACT route id (e.g. `"docs:wordCount"`) under
+/// Invoke another verb by its REST:ACT route id (e.g. `"docs:wordCount"`) under
 /// the shared per-request budget, with the caller's attenuated authority. Only
 /// available with the `compose` feature (the `plugin-compose`/`plugin-object-compose`
 /// world); the host enforces the declared call graph + bounds.

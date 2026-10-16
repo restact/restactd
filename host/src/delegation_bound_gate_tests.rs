@@ -1,7 +1,7 @@
 //! restact#266 / stackumi ruling 61 -- a guest-returned `delegation-bound` is honoured only when
 //! the host really refused somewhere in the invocation tree, and always with the HOST's detail.
 //! Written FIRST (TDD). Child of [`super`] (`delegation_stamp_tests`), reusing its world.
-//! Every test name starts with `d266_`: `cargo test -p restact-host --lib d266_`.
+//! Every test name starts with `d266_`: `cargo test -p restactd --lib d266_`.
 //!
 //! A guest cannot be told apart from the host by its code string (`\u{1}restact-host-error\u{1}
 //! <code>\u{1}<message>` is how a guest throws a reserved code), so the host keeps a per-tree

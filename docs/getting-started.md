@@ -3,7 +3,7 @@
 This guide takes you from a fresh checkout to invoking your own sandboxed verb over HTTP. It
 should take about ten minutes.
 
-> **What you're building toward.** REST/ACT lets clients invoke sandboxed WebAssembly *verbs*
+> **What you're building toward.** REST:ACT lets clients invoke sandboxed WebAssembly *verbs*
 > over plain HTTP: `GET /v1/obj:fn` for a pure function and `POST /v1/obj:action` for a
 > side-effecting action. By the end of this guide you'll have uploaded a verb and called it.
 
@@ -31,8 +31,8 @@ gotchas.
 ## 2. Build and run the host
 
 ```sh
-cargo build -p restact-host
-cargo run   -p restact-host          # serves the API on http://127.0.0.1:8080
+cargo build -p restactd
+cargo run   -p restactd          # serves the API on http://127.0.0.1:8080
 ```
 
 > Shortcuts: `make build && make run` builds and serves the API, and adds the built-in site
@@ -49,7 +49,7 @@ curl localhost:8080/healthz          # -> ok
 
 > Only one instance can bind the port at a time. Before restarting, stop the one listening on
 > it: `lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill` (kill by port, not by binary path — a
-> `pkill -f` on the binary name takes down every restact-host on the machine).
+> `pkill -f` on the binary name takes down every restactd on the machine).
 
 > ⚠️ **The default configuration is OPEN — no access control.** With no `RESTACT_JWT_SECRET`
 > set, every request is the `anonymous` principal and any caller can upload, replace, re-policy,

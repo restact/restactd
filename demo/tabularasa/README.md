@@ -1,6 +1,6 @@
-# tabularasa — presentation verbs for REST/ACT
+# tabularasa — presentation verbs for REST:ACT
 
-A **generic** REST/ACT client that renders **server-authored UI**. tabularasa knows nothing about
+A **generic** REST:ACT client that renders **server-authored UI**. tabularasa knows nothing about
 books — or any domain. It discovers *view verbs* from the discovery document and renders whatever
 UI documents they return, against a fixed **component catalog** it implements. This is the reference
 implementation of **presentation verbs** ([ADR-0056](../../spec/decisions/0056-presentation-verbs.md),
@@ -8,7 +8,7 @@ implementation of **presentation verbs** ([ADR-0056](../../spec/decisions/0056-p
 
 ## The idea
 
-REST/ACT already lets an untrusted client or agent change an application's **functionality**: upload
+REST:ACT already lets an untrusted client or agent change an application's **functionality**: upload
 a sandboxed verb and a new function exists over HTTP. It had no answer for the **presentation** layer.
 A **presentation verb** closes that gap with *no protocol change*:
 
@@ -30,7 +30,7 @@ point: an agent can change both the *functioning* and the *presentation* of an a
 # 1. Build the JS runner (the presentation/data verbs are untrusted JavaScript) + run the demo host.
 make tabularasa            # = build-js-runner + `cargo run -p tabularasa`  (serves /app on :8080)
 
-# 2. In another shell: seed the book library + its presentation verbs (all over the REST/ACT API).
+# 2. In another shell: seed the book library + its presentation verbs (all over the REST:ACT API).
 make tabularasa-seed       # = scripts/seed-library.sh
 
 # 3. Open the generic client.
@@ -43,7 +43,7 @@ client discovered, not from anything hard-coded. Click a book for its detail vie
 ### The payoff — change the app from the API layer, no client change
 
 The demo is a **selectable** set of independent, reversible *changes* — apply or revert each and the
-open client picks it up on its own (no reload). Each is made with nothing but the REST/ACT deploy +
+open client picks it up on its own (no reload). Each is made with nothing but the REST:ACT deploy +
 data surface:
 
 ```sh
@@ -83,7 +83,7 @@ green dot in the top-right indicates it's live.
 
 | Piece | What |
 |---|---|
-| `src/main.rs`, `src/ui.rs` | A thin embedding binary (`restact_host::run`, ADR-0052) that serves the no-build SPA at `/app`. That's the only Rust — everything else is standard REST/ACT over HTTP. |
+| `src/main.rs`, `src/ui.rs` | A thin embedding binary (`restactd::run`, ADR-0052) that serves the no-build SPA at `/app`. That's the only Rust — everything else is standard REST:ACT over HTTP. |
 | `ui/app.js` | The generic client: discovery-driven nav + the **catalog renderer** (`renderNode`) — the authoritative component catalog and the trust boundary. |
 | `verbs/*.js` | The verbs, authored as untrusted JavaScript. Seeded: `homeView`/`detailView`/`addBookView` (presentation) + `addBook` (action) — all **config-driven** (they read flags/data off `library`). Deployed live by the demo: `dashboardView`, `bySeriesView`, and `rate` (the ratings capability action). |
 
@@ -101,7 +101,7 @@ emit markup. The **bar chart** ("collection shape") is the dashboard's signature
 
 - `library` — a collection object: `{ title, books }` where `books` is a JSON **string** (all object
   property values are strings) holding the denormalized index the collection views read.
-- `library/book/<id>` — each book as a real REST/ACT noun (`{ title, author, series, year, pages }`),
+- `library/book/<id>` — each book as a real REST:ACT noun (`{ title, author, series, year, pages }`),
   so drill-down / `detailView` reads its own properties and `DELETE`/policy work per object.
 
 `addBook` writes both (the child noun via `object.set-at` and the `library.books` index) so the demo

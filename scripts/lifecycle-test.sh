@@ -49,7 +49,7 @@ start_host() {
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-lifecycle.XXXXXX")"
   env RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" "$@" \
-      ./target/debug/restact-host >"$LOG" 2>&1 &
+      ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to start (see $LOG)"; return 1
@@ -77,7 +77,7 @@ firing_checks() {
 }
 
 say "Build host + guests"
-cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 ( cd examples/lifecycle-hook && cargo component build --release >/dev/null 2>&1 ) || { echo "lifecycle-hook build failed"; exit 2; }
 

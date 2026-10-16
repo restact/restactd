@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Seed the project's docs into a RUNNING host entirely over the REST/ACT API
+# Seed the project's docs into a RUNNING host entirely over the REST:ACT API
 # (the dogfooding path; the host can also do this at startup via bootstrap_docs).
 # For each docs/*.md it PUTs the markdown as object data at /v1/docs/<name>, then
 # uploads the markdown renderer on docs:renderHTML. Afterwards:
@@ -33,8 +33,8 @@ for f in docs/*.md; do
 import json, sys, urllib.request
 path, name, base = sys.argv[1:4]
 md = open(path, encoding="utf-8").read()
-title = next((l[2:].strip() + " — REST/ACT" for l in md.splitlines() if l.startswith("# ")),
-             name + " — REST/ACT")
+title = next((l[2:].strip() + " — REST:ACT" for l in md.splitlines() if l.startswith("# ")),
+             name + " — REST:ACT")
 body = json.dumps({"document": md, "title": title}).encode()
 req = urllib.request.Request(f"{base}/v1/docs/{name}", data=body, method="PUT",
                              headers={"Content-Type": "application/json"})

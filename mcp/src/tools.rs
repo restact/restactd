@@ -1,6 +1,6 @@
 //! Builds the MCP tool catalog from one or more hosts' discovery documents: name
 //! encoding (route → MCP tool name), collision handling, and the permissive input
-//! schema every REST/ACT verb gets (verbs carry no schema of their own).
+//! schema every REST:ACT verb gets (verbs carry no schema of their own).
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -18,7 +18,7 @@ use crate::guide;
 use crate::host::{HostCall, Invocation};
 use crate::openapi::SchemaIndex;
 
-/// MCP tool names are constrained to a much smaller alphabet than REST/ACT routes
+/// MCP tool names are constrained to a much smaller alphabet than REST:ACT routes
 /// (which contain `:` and `/`), so this encoding is one-way: `by_name` in `Catalog`
 /// carries the reverse mapping back to `(host, route, kind)` — the bridge never tries
 /// to decode a tool name back into a route algorithmically.
@@ -119,7 +119,7 @@ pub(crate) const GET_OBJECT_TOOL_NAME: &str = "get_object";
 pub(crate) const PUT_OBJECT_TOOL_NAME: &str = "put_object";
 pub(crate) const DELETE_OBJECT_TOOL_NAME: &str = "delete_object";
 
-/// The static generic invoker (M8) — invoke ANY verb by its raw REST/ACT route
+/// The static generic invoker (M8) — invoke ANY verb by its raw REST:ACT route
 /// (function → GET, action → POST), independent of whether the route currently has a
 /// dynamic tool in the caller's `tools/list`. Exists because the bridge cannot control
 /// CLIENT-side tool-list caching: an MCP client that snapshots `tools/list` at connect
@@ -238,7 +238,7 @@ impl Catalog {
     }
 }
 
-/// Split a REST/ACT route into its object segments and verb name (draft §Addressing:
+/// Split a REST:ACT route into its object segments and verb name (draft §Addressing:
 /// `<object>:<verb>`, where `<object>` may itself contain `/` and is empty for an
 /// unbound verb like `:bulkImport`; the verb name itself never contains `:` or `/`, so
 /// the split is on the LAST `:`). Shared by [`route_matches_template`]'s two route
@@ -265,7 +265,7 @@ fn is_param_segment(segment: &str) -> bool {
 /// Whether `concrete` is a valid instantiation of `candidate` — same segment count,
 /// identical `:verb` tail, and each of `candidate`'s segments either matches `concrete`'s
 /// same-position segment literally or is a `{param}` placeholder (which matches any
-/// single concrete segment, never zero or more than one — REST/ACT routes have no
+/// single concrete segment, never zero or more than one — REST:ACT routes have no
 /// path-spanning wildcard). `candidate` need not actually contain a placeholder: when it
 /// doesn't, this degrades to plain route equality, so callers may pass any catalog entry
 /// here uniformly without checking for `{` first.
@@ -558,7 +558,7 @@ pub fn build_catalog_with_gates(
         tool.output_schema = route_schemas.and_then(|s| s.output.clone());
         // Pinned annotation map (M5-A brief): functions are read-only + idempotent
         // (host-enforced side-effect-free — see `describe`'s "Pure function" line);
-        // actions get NO annotations at all, since a REST/ACT action may or may not
+        // actions get NO annotations at all, since a REST:ACT action may or may not
         // be either, and the discovery document doesn't say which.
         if matches!(kind, VerbKind::Function) {
             tool = tool.annotate(ToolAnnotations::new().read_only(true).idempotent(true));
@@ -911,7 +911,7 @@ fn deploy_verb_tool(
     Tool::new(
         DEPLOY_VERB_TOOL_NAME,
         format!(
-            "Writes source code to the REST/ACT host as the caller (PUT to redeploy an \
+            "Writes source code to the REST:ACT host as the caller (PUT to redeploy an \
              existing route, POST /v1/modules to create a new one), creating or \
              replacing a verb. On success the newly deployed verb becomes callable as \
              its own MCP tool once a notifications/tools/list_changed notification \
@@ -961,7 +961,7 @@ fn delete_verb_tool(multi_host: bool, host_names: &[&str], verb_conditional: boo
 
     Tool::new(
         DELETE_VERB_TOOL_NAME,
-        "Deletes a verb's code from the REST/ACT host as the caller (DELETE the \
+        "Deletes a verb's code from the REST:ACT host as the caller (DELETE the \
          route's code endpoint). On success the corresponding MCP tool disappears once \
          a notifications/tools/list_changed notification arrives — call tools/list \
          again to see the updated catalog.",
@@ -1018,7 +1018,7 @@ fn invoke_verb_tool(multi_host: bool, host_names: &[&str]) -> Tool {
     Tool::new(
         INVOKE_VERB_TOOL_NAME,
         format!(
-            "Invokes any REST/ACT verb on the host by its route, with the correct \
+            "Invokes any REST:ACT verb on the host by its route, with the correct \
              method for its kind (function \u{2192} GET, action \u{2192} POST), resolved from the \
              host's current discovery document — re-discovering first when the route \
              isn't in the bridge's catalog yet, so a verb deployed moments ago with \
@@ -1100,7 +1100,7 @@ fn list_objects_tool(multi_host: bool, host_names: &[&str]) -> Tool {
     Tool::new(
         LIST_OBJECTS_TOOL_NAME,
         format!(
-            "Lists the REST/ACT objects the caller may read (GET /v1: ACL-filtered, \
+            "Lists the REST:ACT objects the caller may read (GET /v1: ACL-filtered, \
              ordered by path, paginated) — the object data plane's collection view. Each \
              object's own field structure is documented in the server's OpenAPI document, \
              when the operator has supplied one — read the MCP resource {SPEC_URI_BASE} \
@@ -1130,7 +1130,7 @@ fn get_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
     Tool::new(
         GET_OBJECT_TOOL_NAME,
         format!(
-            "Reads one REST/ACT object's stored data (GET /v1/<path>) — the properties \
+            "Reads one REST:ACT object's stored data (GET /v1/<path>) — the properties \
              the caller may read. The object's field schema, when documented, is in the \
              server's OpenAPI document — read the MCP resource {SPEC_URI_BASE} first if \
              you don't already know this object's shape. 404 if the object has no stored \
@@ -1167,7 +1167,7 @@ fn put_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
     Tool::new(
         PUT_OBJECT_TOOL_NAME,
         format!(
-            "Writes an object's data to the REST/ACT host (PUT /v1/<path>). This is an \
+            "Writes an object's data to the REST:ACT host (PUT /v1/<path>). This is an \
              upsert-MERGE, not a replace: `value`'s string-valued fields are merged into \
              the object's existing stored properties, honoring each property's write ACL \
              and any `final` declaration — properties already stored but absent from \
@@ -1200,7 +1200,7 @@ fn delete_object_tool(multi_host: bool, host_names: &[&str]) -> Tool {
     Tool::new(
         DELETE_OBJECT_TOOL_NAME,
         format!(
-            "Permanently deletes an object's stored data from the REST/ACT host (DELETE \
+            "Permanently deletes an object's stored data from the REST:ACT host (DELETE \
              /v1/<path>) — on a host running a coupled object-binding mode this can also \
              cascade to the object's bound verbs and shared state (host-side decision, \
              ADR-0030). This cannot be undone. Read the MCP resource {SPEC_URI_BASE} \
@@ -1322,7 +1322,7 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
 /// `list_objects`'s host-call logic: `GET /v1` (pageSize/pageToken forwarded), then a
 /// bridge-side `prefix` narrowing over the returned page (see `list_objects_tool`'s and
 /// `filter_objects_by_prefix`'s doc comments for why this can't be a real query param
-/// yet). A REST/ACT problem becomes a tool error (`into_tool_error`), matching every
+/// yet). A REST:ACT problem becomes a tool error (`into_tool_error`), matching every
 /// other built-in's error posture — no client-side ACL logic anywhere in this path, only
 /// forwarding the caller's own bearer and reshaping what the host already decided.
 pub async fn list_objects_impl(
@@ -1504,10 +1504,10 @@ fn describe(
     };
     if multi_host {
         parts.push(format!(
-            "REST/ACT {kind_str} verb at {route} on host {host_name}"
+            "REST:ACT {kind_str} verb at {route} on host {host_name}"
         ));
     } else {
-        parts.push(format!("REST/ACT {kind_str} verb at {route}"));
+        parts.push(format!("REST:ACT {kind_str} verb at {route}"));
     }
 
     if let Some(produces) = verb.produces.as_deref() {
@@ -1521,7 +1521,7 @@ fn describe(
     parts.join("\n\n")
 }
 
-/// Every REST/ACT verb accepts an unconstrained JSON object as input — the discovery
+/// Every REST:ACT verb accepts an unconstrained JSON object as input — the discovery
 /// document carries no per-verb input schema (see draft; verbs are typed at the host,
 /// not advertised to callers) — so every tool gets the same maximally permissive
 /// schema.

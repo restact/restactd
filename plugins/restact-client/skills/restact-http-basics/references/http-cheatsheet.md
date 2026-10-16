@@ -1,4 +1,4 @@
-# REST/ACT wire-surface cheat-sheet
+# REST:ACT wire-surface cheat-sheet
 
 Distilled from the reference host's `docs/http-api.md`. Everything here is
 feature-gated: confirm the relevant token in `service.features` (see

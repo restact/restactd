@@ -61,7 +61,7 @@ start_host() {
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-self-path.XXXXXX")"
   # ADR-0113: an authenticated host defaults to strict; this script's fixtures deploy onto absent objects, so pin implicit (measured: 409 on every deploy otherwise)
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restact-host >"$LOG" 2>&1 &
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   curl -sf "$B/healthz" >/dev/null 2>&1 || { bad "host failed to start (see $LOG)"; return 1; }
@@ -142,7 +142,7 @@ matrix() {
 }
 
 say "Build host"
-cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 [ -f "$JS_RUNNER" ] || { echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
 
 say "Discovery advertises the ADR-0080 feature token"

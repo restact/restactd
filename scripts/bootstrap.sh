@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bootstrap the REST/ACT development toolchain.
+# Bootstrap the REST:ACT development toolchain.
 #
 # Idempotent: safe to re-run. Installs the Rust toolchain + wasm targets,
 # the WebAssembly component tooling, and the RFC authoring tooling.

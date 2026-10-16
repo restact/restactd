@@ -1,13 +1,13 @@
-# REST/ACT agent plugins
+# REST:ACT agent plugins
 
 Two plugins of [Agent Skills](https://agentskills.io) (`SKILL.md`) that teach
-AI coding agents to work with REST/ACT — usable from **Claude Code** (plugin
+AI coding agents to work with REST:ACT — usable from **Claude Code** (plugin
 marketplace), **OpenAI Codex CLI**, and **Cursor** (both load `.agents/skills/`).
 
 | Plugin | Audience | Skills |
 |---|---|---|
-| [`restact-client`](restact-client/README.md) | an agent **using** a live REST/ACT server (only needs a URL) | http-basics · auth-tokens · publish-verbs · data-plane · schedules-events |
-| [`restact-builder`](restact-builder/README.md) | an agent **building** a REST/ACT system (embedding the host, apps from verbs, Rust SDK, conformance, deployment) | embed-host · build-application · rust-verb-sdk · conformance-validation · host-config-deploy |
+| [`restact-client`](restact-client/README.md) | an agent **using** a live REST:ACT server (only needs a URL) | http-basics · auth-tokens · publish-verbs · data-plane · schedules-events |
+| [`restact-builder`](restact-builder/README.md) | an agent **building** a REST:ACT system (embedding the host, apps from verbs, Rust SDK, conformance, deployment) | embed-host · build-application · rust-verb-sdk · conformance-validation · host-config-deploy |
 
 Skill names are globally unique, so both plugins coexist in one skills
 directory. Skills are **discovery-driven**: they gate every behavior on the

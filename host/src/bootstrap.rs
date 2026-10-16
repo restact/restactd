@@ -289,17 +289,17 @@ pub(crate) fn bootstrap_py_examples(state: &AppState, dir: &str) {
 fn doc_title(md: &str, stem: &str) -> String {
     for line in md.lines() {
         if let Some(h) = line.trim().strip_prefix("# ") {
-            return format!("{} — REST/ACT", h.trim());
+            return format!("{} — REST:ACT", h.trim());
         }
     }
-    format!("{stem} — REST/ACT")
+    format!("{stem} — REST:ACT")
 }
 
 /// Dogfood the object-data capability (ADR-0023): load the project's own
 /// `docs/*.md` as object data under `docs/<name>` and deploy the markdown
 /// renderer on `docs`. Then `GET /v1/docs/<name>` returns the stored markdown as
 /// JSON and `GET /v1/docs/<name>:renderHTML` returns it rendered to HTML by a
-/// sandboxed REST/ACT verb (resolved on `docs` via the inheritance walk).
+/// sandboxed REST:ACT verb (resolved on `docs` via the inheritance walk).
 /// Skipped gracefully if the renderer wasm or the docs dir is absent (a checkout
 /// that didn't build the example). Honors `RESTACT_DATA_DIR` for persistence.
 pub(crate) fn bootstrap_docs(state: &AppState, docs_dir: &str, render_wasm: &str, pdf_wasm: &str) {
@@ -435,11 +435,11 @@ mod tests {
     #[test]
     fn doc_title_prefers_first_h1_then_falls_back_to_stem() {
         // First H1 (after optional leading whitespace) becomes the title.
-        assert_eq!(doc_title("# Concepts\n\nbody", "concepts"), "Concepts — REST/ACT");
-        assert_eq!(doc_title("intro\n   # Later Heading\n", "x"), "Later Heading — REST/ACT");
+        assert_eq!(doc_title("# Concepts\n\nbody", "concepts"), "Concepts — REST:ACT");
+        assert_eq!(doc_title("intro\n   # Later Heading\n", "x"), "Later Heading — REST:ACT");
         // No H1 → the file stem is used.
-        assert_eq!(doc_title("no heading here", "readme"), "readme — REST/ACT");
+        assert_eq!(doc_title("no heading here", "readme"), "readme — REST:ACT");
         // A `#` without the required trailing space is not an H1.
-        assert_eq!(doc_title("#nospace", "stem"), "stem — REST/ACT");
+        assert_eq!(doc_title("#nospace", "stem"), "stem — REST:ACT");
     }
 }

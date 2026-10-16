@@ -1,6 +1,6 @@
-# REST/ACT — Conceptual Model
+# REST:ACT — Conceptual Model
 
-This document is the canonical, implementation-facing description of the REST/ACT protocol's
+This document is the canonical, implementation-facing description of the REST:ACT protocol's
 ideas. The normative wire format lives in the Internet-Draft (`spec/draft-*.md`); this file
 explains *why* the protocol is shaped the way it is. Decisions marked **[ADR-NNNN]** have a
 record in [`spec/decisions/`](decisions/).
@@ -16,14 +16,14 @@ record in [`spec/decisions/`](decisions/).
 
 ## 1. The core idea: objects, with data and verbs
 
-REST models a system as **resources** (nouns) manipulated through a uniform interface. REST/ACT
+REST models a system as **resources** (nouns) manipulated through a uniform interface. REST:ACT
 treats each resource as an **object** that has both **data** (its representation) and **verbs**
 (units of functionality that run on the server), and lets clients upload and invoke those verbs
 over ordinary HTTP. A verb is to a noun what a method is to an object.
 
 This is deliberately the LambdaMOO object model expressed in REST terms **[ADR-0005]**:
 
-| LambdaMOO | REST/ACT |
+| LambdaMOO | REST:ACT |
 |---|---|
 | object | a resource at a path — `/animals/dogs/fido` |
 | properties (data) | the resource's representation (`GET /animals/dogs/fido`) |
@@ -32,7 +32,7 @@ This is deliberately the LambdaMOO object model expressed in REST terms **[ADR-0
 | `obj:verb` call searching up the parent chain | invocation resolves up the path |
 | owner + r/w/x flags | owner + an authorization policy per object/verb |
 
-REST/ACT operates at **Richardson Maturity Level 2** and *extends* the uniform interface with
+REST:ACT operates at **Richardson Maturity Level 2** and *extends* the uniform interface with
 action and inheritance semantics — an intentional, principled departure from "pure" REST,
 modeled on OData Actions/Functions and Google AIP-136.
 
@@ -131,10 +131,10 @@ defines the recursive grammar. Simple cases never go past `/obj:verb`.
 ### Relationship to Google AIP-136
 The `:verb` convention is adopted **verbatim from Google AIP-136** (custom methods): the colon,
 camelCase verb names, the ban on standard-CRUD verb names and prepositions, and GET-for-pure /
-POST-for-side-effecting. REST/ACT **extends** it: AIP-136 only ever places a colon-verb at the
-*end* of a path and is silent on what follows, whereas REST/ACT treats the verb as a traversable
+POST-for-side-effecting. REST:ACT **extends** it: AIP-136 only ever places a colon-verb at the
+*end* of a path and is silent on what follows, whereas REST:ACT treats the verb as a traversable
 object. This is a non-conflicting superset — **any AIP-136-compliant endpoint is already a valid
-REST/ACT endpoint.** See §13.
+REST:ACT endpoint.** See §13.
 
 ## 5. Cross-cutting protocol semantics
 
@@ -189,7 +189,7 @@ reused per invocation. See [`spike-findings.md`](spike-findings.md) for verified
 recommended default limits.
 
 ### Consistency **[ADR-0013]**
-REST/ACT does **not** mandate one consistency model — it must span stateless FaaS (eventually-
+REST:ACT does **not** mandate one consistency model — it must span stateless FaaS (eventually-
 consistent external storage) to a monolithic transactional store. A server **advertises** its
 **consistency level** (and MUST NOT over-claim), from a defined vocabulary: **eventual** →
 **conditional** (single-resource immediate + `ETag`/`If-Match`) → **atomic-invocation** (a verb's
@@ -296,7 +296,7 @@ Host-mediated, deny-by-default:
    primary denial-of-wallet defense for chains).
 4. **Limits** — max depth, max fan-out, host-side cycle detection.
 5. **Side-effect rule (OData)** — functions chain freely; actions chain only when declared.
-6. **Cross-server composition = REST/ACT calling REST/ACT over HTTP** (the protocol is recursive)
+6. **Cross-server composition = REST:ACT calling REST:ACT over HTTP** (the protocol is recursive)
    — the "verb calls a verb on a remote MCP service" / federation case.
 
 ### Active properties (accessor verbs) **[ADR-0012, ADR-0031]**
@@ -356,7 +356,7 @@ run in-process or be delegated to a cloud sandbox (Cloudflare Workers for Platfo
 tenant-isolation, GCP Cloud Run, Azure Hyperlight-Wasm). The spec stays executor-agnostic: a
 verb's declared limits are normative regardless of backend, mapped onto each backend's knobs at
 deploy time. Pure functions (`GET`) are cacheable/edge-deployable. **Write a verb once; run it on
-any compliant REST/ACT server, on any cloud.**
+any compliant REST:ACT server, on any cloud.**
 
 ## 11. The layered spec (how it stays simple)
 
@@ -380,7 +380,7 @@ real-time world server — both conformant, running the same verbs where require
 
 ## 13. Alignment with Google AIP & JSON:API **[ADR-0011]**
 
-REST/ACT is positioned as a **compatible extension of the Google API Design Guide (AIP)** — it
+REST:ACT is positioned as a **compatible extension of the Google API Design Guide (AIP)** — it
 inherits a large, battle-tested body of convention rather than reinventing it.
 
 **Inherited from AIP (the object-data plane):**
@@ -394,7 +394,7 @@ inherits a large, battle-tested body of convention rather than reinventing it.
 - **Operations**: the async `202 → /operations/{id}` resource carries AIP-151 fields (`done`,
   `result`, `error`, `metadata`).
 
-**Adapted to be HTTP-native** (AIP puts these in the body because gRPC lacks headers; REST/ACT
+**Adapted to be HTTP-native** (AIP puts these in the body because gRPC lacks headers; REST:ACT
 uses real HTTP):
 - **Concurrency**: `ETag` + `If-Match` / `If-None-Match` (RFC 7232), `412` on mismatch — not an
   in-body etag field.
@@ -408,7 +408,7 @@ AIP-193's gRPC `Status` is *not* adopted (a `restact_grpc_code` extension docume
 **Representations**: native = plain JSON keyed by the path (identity is the URL). **JSON:API**
 (`application/vnd.api+json`) is an *optional, content-negotiated* representation for clients
 wanting `relationships` + `included` HATEOAS. HAL is not adopted. When serving JSON:API, avoid
-its `:`-prefixed extension-member mechanism — `:` is REST/ACT's verb separator.
+its `:`-prefixed extension-member mechanism — `:` is REST:ACT's verb separator.
 
 **Object-level policy + inheritance [ADR-0031].** An object carries a baseline authorization policy
 `$policy` (`{read, write, delete}`, canonical matchers) layered under any accessor verb's `execute`
@@ -441,5 +441,5 @@ data. `$` is
 chosen over a leading `_` because JSON:API forbids leading underscore (so `$` preserves JSON:API
 compatibility; HAL's `_links` is the outlier). **User data MUST NOT use `$`-prefixed keys.**
 
-Net effect: this closes REST/ACT's prior gaps — optimistic concurrency, pagination, partial
+Net effect: this closes REST:ACT's prior gaps — optimistic concurrency, pagination, partial
 responses, and HATEOAS links — all in scope for the Phase 2 Internet-Draft.

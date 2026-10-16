@@ -1,4 +1,4 @@
-//! `demo` — a multi-mode REST/ACT verb used by the Phase 1 spike.
+//! `demo` — a multi-mode REST:ACT verb used by the Phase 1 spike.
 //!
 //! The same component is deployed under several routes so a small number of
 //! components can exercise the whole security spine. It branches on a command

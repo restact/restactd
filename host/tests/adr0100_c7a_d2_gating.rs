@@ -20,7 +20,7 @@
 //! drops; a worker that built an exporter and never flushed it would evade
 //! this pin, and the implementer's report should say which holds.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_c7a_d2_gating`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -192,7 +192,7 @@ fn c7a_pin1_iii_worker_with_endpoint_zero_requests() {
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", stub.base_url())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn restact-host as a worker");
+    let mut child = cmd.spawn().expect("spawn restactd as a worker");
     let wire = serde_json::json!({
         "root": "c7aw/w1:touch",
         "input_b64": "",

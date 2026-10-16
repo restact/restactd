@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # deploy-verb.sh — publish a verb (JavaScript / Python / wasm component) to a
-# REST/ACT server, with the sharp edges handled: Content-Type by extension,
+# REST:ACT server, with the sharp edges handled: Content-Type by extension,
 # brace encoding in routes, query-param assembly, shared-lib concatenation for
 # script tiers, and status-code explanation (415/422/409/…).
 #

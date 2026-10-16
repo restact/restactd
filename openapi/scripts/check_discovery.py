@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate a REST/ACT discovery document against the x-restact schema.
+"""Validate a REST:ACT discovery document against the x-restact schema.
 
 Reads the discovery JSON (the body of GET /.well-known/restact) on stdin and
 validates its `service` block against the schema's `serviceConfig` definition

@@ -1,4 +1,4 @@
-# Annotated REST/ACT OpenAPI 3.1 example — the DEMO.md book-API library, an
+# Annotated REST:ACT OpenAPI 3.1 example — the DEMO.md book-API library, an
 # operator-supplied BASE document (ADR-0055, RESTACT_OPENAPI_SPEC).
 #
 # Unlike docs.openapi.yaml (which documents uploaded ACT VERBS), this file
@@ -22,10 +22,10 @@
 #   python3 openapi/scripts/validate.py
 openapi: 3.1.0
 info:
-  title: Library Service (REST/ACT demo)
+  title: Library Service (REST:ACT demo)
   version: 1.0.0
   summary: The seeded book/author/series library DEMO.md's forge loop aggregates over.
-  # Service-wide REST/ACT configuration — a worked example only (see the header
+  # Service-wide REST:ACT configuration — a worked example only (see the header
   # comment above); the reference host overwrites this block live on every
   # request.
   x-restact:
@@ -237,7 +237,7 @@ components:
 
   responses:
     Problem:
-      description: An RFC 9457 Problem Details error with REST/ACT members.
+      description: An RFC 9457 Problem Details error with REST:ACT members.
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }

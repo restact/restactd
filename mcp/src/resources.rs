@@ -1,4 +1,4 @@
-//! REST/ACT object data plane ↔ MCP resource model: URI building/parsing (the
+//! REST:ACT object data plane ↔ MCP resource model: URI building/parsing (the
 //! resource URI IS the object's real URL — draft §Addressing composed onto
 //! `HostClient::base_url`), and the pure `GET /v1` / `GET /v1/<path>` response-body →
 //! MCP mapping. Kept separate from `bridge.rs` so this data-shaping logic — none of it
@@ -69,7 +69,7 @@ pub fn object_to_resource(host_base: &str, entry: &ObjectSummary) -> Resource {
     Resource::new(uri, entry.path.clone())
         .with_mime_type("application/json")
         .with_description(format!(
-            "REST/ACT object ({} caller-readable properties)",
+            "REST:ACT object ({} caller-readable properties)",
             entry.properties
         ))
 }
@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(resource.mime_type.as_deref(), Some("application/json"));
         assert_eq!(
             resource.description.as_deref(),
-            Some("REST/ACT object (2 caller-readable properties)")
+            Some("REST:ACT object (2 caller-readable properties)")
         );
     }
 

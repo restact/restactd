@@ -1,7 +1,7 @@
 //! ADR-0106 test plan step 9 — the stock binary's `RESTACT_BUILTIN_SITE`
 //! wiring, which `configure_host()` (`host/src/lib.rs`) is meant to read
-//! (D2). Process-level/black-box: spawns the REAL `restact-host` binary
-//! (`env!("CARGO_BIN_EXE_restact-host")`) in a temporary working directory,
+//! (D2). Process-level/black-box: spawns the REAL `restactd` binary
+//! (`env!("CARGO_BIN_EXE_restactd")`) in a temporary working directory,
 //! because `repo_doc`'s disclosure surface (`host/src/site.rs`) resolves
 //! relative to the CHILD's own CWD, not this test process's — so this
 //! harness sets `Command::current_dir` explicitly.
@@ -42,7 +42,7 @@ struct HostProc {
 }
 
 impl HostProc {
-    /// Spawn `restact-host` with CWD `cwd`, a fresh data dir, and
+    /// Spawn `restactd` with CWD `cwd`, a fresh data dir, and
     /// `RESTACT_BUILTIN_SITE` scrubbed from the inherited environment unless
     /// `extra_env` sets it (so an ambient shell value never leaks into an
     /// "unset" case).
@@ -52,7 +52,7 @@ impl HostProc {
             let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
             l.local_addr().expect("local_addr").port()
         };
-        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.current_dir(cwd)
             .env("RESTACT_BIND", format!("127.0.0.1:{port}"))
@@ -64,7 +64,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let stderr = child.stderr.take().expect("piped stderr");
         let log = Arc::new(Mutex::new(Vec::new()));
         let log2 = log.clone();
@@ -86,11 +86,11 @@ impl HostProc {
             }
             if let Ok(Some(st)) = child.try_wait() {
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host exited ({st}) before becoming healthy; stderr:\n{so_far}");
+                panic!("restactd exited ({st}) before becoming healthy; stderr:\n{so_far}");
             }
             if Instant::now() > deadline {
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
             std::thread::sleep(Duration::from_millis(50));
         }

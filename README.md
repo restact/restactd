@@ -1,10 +1,10 @@
 <img src="docs/images/restact-wordmark.png" width="320" height="64" alt="REST:ACT">
 
-# REST/ACT
+# REST:ACT
 
 > Invoke sandboxed *functionality* over HTTP, not just operate on data.
 
-**REST/ACT** extends REST so clients can upload and invoke sandboxed WebAssembly **verbs** over
+**REST:ACT** extends REST so clients can upload and invoke sandboxed WebAssembly **verbs** over
 plain HTTP, reusing the existing methods, status codes, and headers. A verb is to a noun what an
 *action* is to a *resource*.
 
@@ -28,41 +28,41 @@ This repository contains the protocol specification **and** a Rust reference imp
 
 ## Why
 
-**The bottom line is this: REST/ACT lets any website safely run programs written by strangers,
+**The bottom line is this: REST:ACT lets any website safely run programs written by strangers,
 human or AI.**
 
 Remember phones before the App Store? They did only what the manufacturer built in. Then Apple let
 anyone write apps for them, and it worked, for one reason: every app starts with zero access and
 has to ask for each thing it wants... your camera, your location, your photos. Websites are still
-pre-2008 phones. REST/ACT is the App Store moment for the web: anyone can add a new ability to a
+pre-2008 phones. REST:ACT is the App Store moment for the web: anyone can add a new ability to a
 service, and just like an app, it starts with nothing and gets only what it's granted.
 
 And this matters now because AI just made everyone an app developer. Millions of people can now ask
 a chatbot to write a genuinely useful program, but until now, there's been no safe way to plug it
-into someone else's service. REST/ACT is that substrate: a social network where your code runs when
+into someone else's service. REST:ACT is that substrate: a social network where your code runs when
 others view your profile; user-defined functions uploaded to a database; custom capabilities pushed
 to a remote MCP service.
 
-So the next time you hear "users can't customize that," remember: REST/ACT is how they could. The
+So the next time you hear "users can't customize that," remember: REST:ACT is how they could. The
 demo is one command away - see the [quick start](#quick-start).
 
-**So what is REST/ACT, actually?** Nearly every app and website you use talks over something called
-REST, a simple convention where every piece of data gets its own web address. REST/ACT extends it
+**So what is REST:ACT, actually?** Nearly every app and website you use talks over something called
+REST, a simple convention where every piece of data gets its own web address. REST:ACT extends it
 with one move: an address can now hold not just data but a small program, called a *verb*, because
 a noun is something a service *has*, and a verb is something it can *do*. Anyone can upload a verb,
 and the service runs it inside WebAssembly, a sealed container invented so web browsers could
 safely run code from total strangers, now doing the same job on the server. Each verb must declare
 up front exactly what it needs, and it gets nothing else... no permission, no power. And every run
 is metered like electricity: a fixed budget of computing time and memory, so even a hostile program
-can't hog the machine - it simply gets cut off. That's what makes REST/ACT different from every
-plugin system before it: those trusted the code and hoped for the best, while REST/ACT assumes
+can't hog the machine - it simply gets cut off. That's what makes REST:ACT different from every
+plugin system before it: those trusted the code and hoped for the best, while REST:ACT assumes
 every upload might be malicious, and is built so that it doesn't matter.
 
 ## Quick start
 
 ```sh
 ./scripts/bootstrap.sh                        # install the toolchain (Rust + wasm tooling)
-RESTACT_BUILTIN_SITE=1 cargo run -p restact-host  # serve the site + API on http://127.0.0.1:8080
+RESTACT_BUILTIN_SITE=1 cargo run -p restactd  # serve the site + API on http://127.0.0.1:8080
 curl localhost:8080/healthz     # -> ok
 
 # invoke the bootstrapped demo verb
@@ -99,7 +99,7 @@ wire format in the [Internet-Draft](spec/draft-byrd-restact-protocol-00.md), and
 decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0054).
 
 **Using an AI coding agent?** [`plugins/`](plugins/) ships two Agent-Skills plugins —
-`restact-client` (drive any live REST/ACT server: discovery, auth, publishing verbs — and on Claude
+`restact-client` (drive any live REST:ACT server: discovery, auth, publishing verbs — and on Claude
 Code, a bundled MCP server with live `mcp__restact__*` tools) and `restact-builder` (embed the
 host, build verb-based apps, validate conformance) — installable in Claude Code (`/plugin
 marketplace add stackumi/restact`), Codex CLI, and Cursor ([`plugins/README.md`](plugins/README.md)).
@@ -118,7 +118,7 @@ existing tool can.
 | [`sdk/`](sdk/) | Guest SDK guidance for writing verbs (Rust first). |
 | [`examples/`](examples/) | Sample verbs - `:wordCount`, `:summarize`, [`render-html`](examples/render-html/) (renders these docs from object data), and the security-spine demos. |
 | [`conformance/`](conformance/) | Black-box conformance suite for any compliant server. |
-| [`mcp/`](mcp/) | verbsmith, the MCP bridge: exposes a REST/ACT host's verbs as MCP tools and its objects as MCP resources ([`mcp/CLAUDE.md`](mcp/CLAUDE.md)). |
+| [`mcp/`](mcp/) | verbsmith, the MCP bridge: exposes a REST:ACT host's verbs as MCP tools and its objects as MCP resources ([`mcp/CLAUDE.md`](mcp/CLAUDE.md)). |
 | [`site/`](site/) | Website + interactive playground (opt-in, `RESTACT_BUILTIN_SITE=1` — `make run` sets it): author, deploy, and load/edit verbs, and browse/seed object data - a full build-and-test loop. |
 | [`scripts/`](scripts/) | Bootstrap, builds, and the black-box test suites. |
 | [`plugins/`](plugins/) | AI-agent skills (Claude Code plugin marketplace + Codex/Cursor `.agents/skills`). |

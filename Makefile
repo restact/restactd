@@ -1,4 +1,4 @@
-# REST/ACT — consolidated developer commands.
+# REST:ACT — consolidated developer commands.
 #
 # Wraps the canonical cargo invocations, the scripts/ black-box suites, the
 # OpenAPI/supply-chain gates, and the Docker image build/run. `make` with no
@@ -11,7 +11,7 @@
 # lot, after which `make run` has the demo / docs / JS / Python tiers available.
 
 # ---- Overridable variables (e.g. `make docker-run PORT=9090 TAG=v0.1.0`) -----
-IMAGE      ?= ghcr.io/stackumi/restact
+IMAGE      ?= ghcr.io/stackumi/restactd
 TAG        ?= dev
 PORT       ?= 8080
 DATA_VOL   ?= restact-data
@@ -34,11 +34,11 @@ bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-compon
 ##@ Build
 .PHONY: build
 build: ## Build the host binary (debug)
-	cargo build -p restact-host
+	cargo build -p restactd
 
 .PHONY: build-release
 build-release: ## Build the host binary (release)
-	cargo build -p restact-host --release
+	cargo build -p restactd --release
 
 .PHONY: build-examples
 build-examples: ## Build the Rust example verbs (render-html/pdf, obj-probe, word-count, summarize)
@@ -61,14 +61,14 @@ build-all: build build-examples build-runners ## Build host + example verbs + bo
 ##@ Run
 .PHONY: run
 run: ## Run the host (debug) on :8080, with the built-in site — build-all first for the demo/docs/JS/Python tiers
-	RESTACT_BUILTIN_SITE=1 cargo run -p restact-host
+	RESTACT_BUILTIN_SITE=1 cargo run -p restactd
 
 .PHONY: run-release
 run-release: ## Run the host (release) on :8080, with the built-in site
-	RESTACT_BUILTIN_SITE=1 cargo run -p restact-host --release
+	RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill
-kill: ## Stop the restact-host listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
+kill: ## Stop the restactd listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
 	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"
 
 ##@ Test / lint / CI gates
@@ -83,8 +83,8 @@ test-runners: ## Unit tests for the workspace-excluded JS + Python runners
 
 .PHONY: coverage
 coverage: ## UNIT line coverage (host crate, default features). Excludes the PostgreSQL backend (not compiled) — it is non-unit-testable; see coverage-functional
-	cargo build -p restact-host  # the standalone bin the process-isolation worker tests spawn
-	cargo llvm-cov --package restact-host --bin restact-host --summary-only
+	cargo build -p restactd  # the standalone bin the process-isolation worker tests spawn
+	cargo llvm-cov --package restactd --bin restactd --summary-only
 
 .PHONY: coverage-functional
 coverage-functional: ## FUNCTIONAL (black-box) line coverage — instruments the host + runs postgres-test + spike-smoke; the ONLY coverage of pg/*.rs + the cross-node wiring
@@ -101,15 +101,15 @@ clippy: ## Clippy across the workspace (warnings are errors) — the enforced st
 # RESTACT_REQUIRE_JS=1 to make a missing runner a failure, not a skip.
 .PHONY: clippy-otel
 clippy-otel: ## Clippy on the host with the ADR-0100 `otel` feature on (warnings are errors)
-	cargo clippy -p restact-host --features otel --all-targets -- -D warnings
+	cargo clippy -p restactd --features otel --all-targets -- -D warnings
 
 .PHONY: test-otel
 test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runner first; set RESTACT_REQUIRE_JS=1)
-	cargo test -p restact-host --features otel
+	cargo test -p restactd --features otel
 
 .PHONY: ci-otel
 ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, RESTACT_REQUIRE_JS=1, umask 022
-	umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+	umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 
 .PHONY: openapi-validate
 openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install pyyaml jsonschema)
@@ -136,6 +136,14 @@ secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job ru
 check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Cargo.toml rust-version == its major.minor
 	./scripts/check-toolchain-pin.sh
 
+.PHONY: check-bin-name
+check-bin-name: ## Fail unless the host binary is named restactd
+	@cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); assert any(t["name"]=="restactd" and "bin" in t["kind"] for p in m["packages"] for t in p["targets"]), "restactd bin missing"'
+
+.PHONY: check-old-name
+check-old-name: ## Fail if a retired name (slash-form protocol name, old host crate) reappears (scripts/rebrand)
+	python3 scripts/rebrand/rebrand.py --set prose --set crate --check
+
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
 	@for p in wit/*.wit; do \
@@ -149,7 +157,7 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 	./scripts/check-bindings.sh
 
 .PHONY: ci
-ci: check-toolchain-pin clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny secrets-scan plugins-check adr-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: check-toolchain-pin check-old-name check-bin-name clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny secrets-scan plugins-check adr-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -238,7 +246,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 
 .PHONY: suites
 suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
-	RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- llm message_cap description
+	RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- llm message_cap description
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
@@ -389,7 +397,7 @@ clean: ## cargo clean the workspace (host build artifacts; leaves example/runner
 
 .PHONY: help
 help: ## Show this help
-	@awk 'BEGIN {FS = ":.*##"; printf "\nREST/ACT — make targets\n  usage: make \033[36m<target>\033[0m\n"} \
+	@awk 'BEGIN {FS = ":.*##"; printf "\nREST:ACT — make targets\n  usage: make \033[36m<target>\033[0m\n"} \
 		/^[a-zA-Z0-9_-]+:.*?##/ { printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2 } \
 		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
 	@printf "\nvars: IMAGE=%s TAG=%s PORT=%s DATA_VOL=%s\n" "$(IMAGE)" "$(TAG)" "$(PORT)" "$(DATA_VOL)"

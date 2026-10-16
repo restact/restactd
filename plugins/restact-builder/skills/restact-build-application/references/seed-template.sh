@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# seed-template.sh — an ANNOTATED SKELETON for seeding a REST/ACT application over plain HTTP.
+# seed-template.sh — an ANNOTATED SKELETON for seeding a REST:ACT application over plain HTTP.
 # Adapted from a real seed script; all app-specific names are placeholders. COPY this into
 # your app, then fill in the object model, the verb list, and the property ACLs. Nothing here
-# is host code — it is all the documented REST/ACT surface: POST /v1/modules (deploy verbs),
+# is host code — it is all the documented REST:ACT surface: POST /v1/modules (deploy verbs),
 # PUT /v1/<obj> (the data plane / nouns), PUT /v1/<obj>:<verb>/props (declared property ACLs),
 # and minted HS256 bearer tokens.
 #

@@ -44,12 +44,12 @@ cargo llvm-cov clean --workspace
 # the suites reuse it (RESTACT_SKIP_BUILD) so a no-feature rebuild can't drop pg/ from the
 # coverage map.
 echo "==> building instrumented host (--features postgres)"
-cargo build -p restact-host --features postgres || { echo "instrumented build failed" >&2; exit 2; }
+cargo build -p restactd --features postgres || { echo "instrumented build failed" >&2; exit 2; }
 # Fail loudly if instrumentation didn't take (e.g. stale up-to-date artifacts not cleaned),
 # rather than silently reporting a 0% functional number.
-if ! nm target/debug/restact-host 2>/dev/null | grep -q "__llvm_prof\|__profc"; then
-  echo "ERROR: target/debug/restact-host is not instrumented (no coverage would be captured)." >&2
-  echo "       Try: cargo clean -p restact-host, then re-run." >&2
+if ! nm target/debug/restactd 2>/dev/null | grep -q "__llvm_prof\|__profc"; then
+  echo "ERROR: target/debug/restactd is not instrumented (no coverage would be captured)." >&2
+  echo "       Try: cargo clean -p restactd, then re-run." >&2
   exit 2
 fi
 export RESTACT_SKIP_BUILD=1

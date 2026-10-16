@@ -5,7 +5,7 @@ Guidance for working in this repo. See [`README.md`](README.md) for the pitch an
 
 ## What this is
 
-**REST/ACT** — a protocol (and Rust reference implementation) that extends REST so clients invoke
+**REST:ACT** — a protocol (and Rust reference implementation) that extends REST so clients invoke
 sandboxed WebAssembly **verbs** over HTTP: `GET /v1/obj:fn` (function, safe/cacheable) and
 `POST /v1/obj:action` (side-effecting). Verbs are capability-confined, metered (fuel/epoch/memory),
 compose under one shared budget, run-as-caller, and — via the gated `object` capability (ADR-0023,
@@ -39,8 +39,8 @@ one.
   every unpinned `-D warnings` clippy run red the day it shipped (2026-10-01).
 - **The host binds `127.0.0.1:8080`.** Only one instance at a time; restart by killing whatever is
   *listening on that port* — `lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill` — **never**
-  `pkill -f target/debug/restact-host`: that regex matches by binary path, not port, so it kills
-  every restact-host on the machine, including other sessions' hosts on unrelated ports (`make
+  `pkill -f target/debug/restactd`: that regex matches by binary path, not port, so it kills
+  every restactd on the machine, including other sessions' hosts on unrelated ports (`make
   kill` kills by port: `RESTACT_BIND`'s, default 8080). Run it in the background when you need it
   to persist across steps. **On pathfinder the k3d `dev` load balancer owns `:8080`**, so run a
   local host on `RESTACT_BIND=127.0.0.1:9180` (the `run-host` skill). The black-box suites
@@ -86,8 +86,8 @@ gate set), `make suites` (the CI `suites` job), `make docker-build` / `make dock
 commands still work:
 
 ```sh
-cargo build -p restact-host                              # make build
-RESTACT_BUILTIN_SITE=1 cargo run -p restact-host          # serves :8080 (site + API) — make run
+cargo build -p restactd                              # make build
+RESTACT_BUILTIN_SITE=1 cargo run -p restactd          # serves :8080 (site + API) — make run
 python3 openapi/scripts/validate.py                      # x-restact schema + examples + docs
 
 ./scripts/spike-smoke.sh        # ~290 black-box assertions; builds+starts its own host
@@ -117,14 +117,14 @@ make mcp-black-box              # verbsmith MCP bridge's thirteen milestone blac
 runners into a slim non-root image that binds `0.0.0.0:8080` and persists to a `/data` volume
 (`make docker-build && make docker-run`). The scripting tiers are on by default
 (`make docker-build-core` omits them). CI (`.github/workflows/docker.yml`) builds + publishes it to the private GHCR
-package `ghcr.io/stackumi/restact` on `v*` release tags only (`linux/amd64`; `latest` tracks
+package `ghcr.io/stackumi/restactd` on `v*` release tags only (`linux/amd64`; `latest` tracks
 the latest release). `workflow_dispatch` runs a build-only validation without pushing.
 
 Host **env vars**: `RESTACT_DATA_DIR` (durable `FsStore`; absent → in-memory, ephemeral),
 `RESTACT_DATABASE_URL` (ADR-0050: the optional **PostgreSQL active-active backend** — N stateless
 nodes behind a load balancer share ONE Postgres so object writes (advisory-lock-serialized — no
 lost updates), schedules (fire once cluster-wide **and** fail over), idempotency + async ops, quota,
-and SSE/events all span nodes. Needs the `postgres` Cargo feature (`cargo build -p restact-host
+and SSE/events all span nodes. Needs the `postgres` Cargo feature (`cargo build -p restactd
 --features postgres`; else it warns + falls back). Takes precedence over `RESTACT_DATA_DIR`; a bad
 URL is fatal. **Fail-safe TLS:** defaults to `sslmode=require`; the downgradeable modes
 (`disable`/`allow`/`prefer`) are REFUSED unless `RESTACT_PG_ALLOW_PLAINTEXT=1` (the loopback/dev
@@ -179,7 +179,7 @@ re-opens whichever the parent uses, ADR-0050), `RESTACT_DEMO_WASM` (demo bootstr
 native verb `sys:objects` (ADR-0052), the custom route `GET /.well-known/demo-webfinger`
 (ADR-0052), and the custom route `POST /demo/egress` (ADR-0094) — the last performs a
 CREDENTIALED outbound call on the caller's own principal, not an inert read like the other two),
-`RESTACT_BUILTIN_SITE` (stock `restact-host` binary only, read in `configure_host()`; set `1`/`true`
+`RESTACT_BUILTIN_SITE` (stock `restactd` binary only, read in `configure_host()`; set `1`/`true`
 → mount the built-in static site's 20 `GET` routes + the `repo_doc` working-directory-disclosure
 fallback, OFF by default — ADR-0106; an embedding binary uses
 `HostBuilder::with_builtin_site()` instead, and this variable has no effect on it),
@@ -326,11 +326,11 @@ a worked example).
 ## Architecture (`host/src/`)
 
 - **`lib.rs`** — the **library crate root** + server wiring: the `run`/`run_default` entry points
-  (ADR-0052 §3 — the embedding boundary: a downstream crate depends on `restact-host`, builds a
+  (ADR-0052 §3 — the embedding boundary: a downstream crate depends on `restactd`, builds a
   `HostBuilder` with its own native verbs + custom routes via `register_native_verb`/`register_route`,
-  and calls `restact_host::run(builder)`), `run_worker`, the `build_router` route table, the
+  and calls `restactd::run(builder)`), `run_worker`, the `build_router` route table, the
   `custom_route_handler` adapter, and the `handle_v1` dispatcher. **`main.rs`** is a thin binary that
-  just calls `restact_host::run_default()` (the stock extension set). The HTTP handlers are split into per-concern sibling modules over
+  just calls `restactd::run_default()` (the stock extension set). The HTTP handlers are split into per-concern sibling modules over
   the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
   (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,

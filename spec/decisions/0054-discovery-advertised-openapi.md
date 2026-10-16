@@ -7,7 +7,7 @@ summary: >-
 
 ## Context
 
-The companion OpenAPI extension (`openapi/x-restact-extension.schema.json`) has always let a REST/ACT
+The companion OpenAPI extension (`openapi/x-restact-extension.schema.json`) has always let a REST:ACT
 service be *described* by an OpenAPI 3.1 document carrying `x-restact` / `x-restact-verb` members, and
 the discovery document (`GET /.well-known/restact`) is the live, machine-readable
 manifest of the server's features and verbs. But nothing tied the two together at runtime: a generic

@@ -1,9 +1,9 @@
 ---
 name: restact-publish-verbs
-description: Publish, update, and manage verbs on a REST/ACT (restact) server. Use when deploying JavaScript, Python, or wasm code to POST /v1/modules, writing a restact verb or lens, replacing verb code, setting verb policy, or debugging 415 unsupported-language / 422 invalid-source deploy errors. Includes a deploy script and JS/Python verb templates.
+description: Publish, update, and manage verbs on a REST:ACT (restact) server. Use when deploying JavaScript, Python, or wasm code to POST /v1/modules, writing a restact verb or lens, replacing verb code, setting verb policy, or debugging 415 unsupported-language / 422 invalid-source deploy errors. Includes a deploy script and JS/Python verb templates.
 ---
 
-# Publishing verbs to a REST/ACT server
+# Publishing verbs to a REST:ACT server
 
 > **Prefer the bundled MCP tools when available.** This plugin ships the
 > `restact` MCP server (the verbsmith bridge, launched via `.mcp.json`) with

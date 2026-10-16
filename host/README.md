@@ -1,6 +1,6 @@
 # Reference host
 
-`restact-host` — the Rust reference server (axum + Wasmtime). It implements the REST/ACT protocol:
+`restactd` — the Rust reference server (axum + Wasmtime). It implements the REST:ACT protocol:
 a **management plane** (upload, the `:verb/{code,policy,meta,props}` sub-resources, discovery), an
 **invocation plane** (run a verb as `GET` function / `POST` action, under hard limits, with
 composition and runs-as-caller), and the bare-object **data plane** (`GET`/`PUT /v1/<obj>` — the
@@ -12,7 +12,7 @@ docs, rendered live by the `docs:renderHTML` verb — opt-in via `RESTACT_BUILTI
 ## Run
 
 ```sh
-cargo run -p restact-host          # serves the API on http://127.0.0.1:8080
+cargo run -p restactd          # serves the API on http://127.0.0.1:8080
 curl localhost:8080/healthz
 ```
 

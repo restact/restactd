@@ -3,7 +3,7 @@
 //!
 //! Why a Rust test that shells out to `cargo tree`, not a `scripts/` check:
 //! it runs in the SAME gate line as every other C.7a pin
-//! (`cargo test -p restact-host --features otel`), so the two mutations it
+//! (`cargo test -p restactd --features otel`), so the two mutations it
 //! exists for — restore `tracing-opentelemetry`'s default features, or let the
 //! exporter's TLS pull in a second crypto provider (`aws-lc-rs`, the C build)
 //! or an OpenSSL — go RED where the implementer is already looking, with
@@ -64,7 +64,7 @@ fn tree(features: Option<&str>) -> Vec<(usize, String)> {
     cmd.current_dir(&repo).args([
         "tree",
         "-p",
-        "restact-host",
+        "restactd",
         "-e",
         "normal",
         "--prefix",
@@ -100,7 +100,7 @@ fn versions_of(features: Option<&str>, name: &str) -> BTreeSet<String> {
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root").to_path_buf();
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(&repo).args([
-        "tree", "-p", "restact-host", "-e", "normal", "--prefix", "none", "--format", "{p}", "--offline",
+        "tree", "-p", "restactd", "-e", "normal", "--prefix", "none", "--format", "{p}", "--offline",
         "--locked",
     ]);
     if let Some(f) = features {

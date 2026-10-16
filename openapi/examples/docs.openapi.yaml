@@ -1,4 +1,4 @@
-# Annotated REST/ACT OpenAPI 3.1 example — a small document service.
+# Annotated REST:ACT OpenAPI 3.1 example — a small document service.
 #
 # Demonstrates all three x-restact placements:
 #   * info.x-restact            — service-wide config + advertised features
@@ -9,10 +9,10 @@
 #   python3 openapi/scripts/validate.py
 openapi: 3.1.0
 info:
-  title: Docs Service (REST/ACT)
+  title: Docs Service (REST:ACT)
   version: 1.0.0
   summary: A document store whose objects expose uploaded ACT verbs.
-  # Service-wide REST/ACT configuration. This is also the machine-readable
+  # Service-wide REST:ACT configuration. This is also the machine-readable
   # source for the /.well-known/restact discovery document.
   x-restact:
     version: "0.1.0"
@@ -358,7 +358,7 @@ components:
 
   responses:
     Problem:
-      description: An RFC 9457 Problem Details error with REST/ACT members.
+      description: An RFC 9457 Problem Details error with REST:ACT members.
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }

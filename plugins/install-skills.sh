@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-skills.sh — install the REST/ACT agent skills for Codex CLI / Cursor
+# install-skills.sh — install the REST:ACT agent skills for Codex CLI / Cursor
 # (or any tool that loads the Agent Skills standard from `.agents/skills/`).
 # Claude Code users don't need this: use the plugin marketplace instead
 # (`/plugin marketplace add <this repo>` → `/plugin install restact-client@restact`).

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# watch-operation.sh — poll a REST/ACT async operation until it settles.
+# watch-operation.sh — poll a REST:ACT async operation until it settles.
 #
 #   watch-operation.sh <base-url> <operation> [options]
 #     <operation>        an id, `/operations/<id>` path, or full URL

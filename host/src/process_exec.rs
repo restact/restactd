@@ -214,7 +214,7 @@ impl ProcessExecutor {
 
     /// Point the worker-spawn at a specific executable. Test-only: a test cannot
     /// use `current_exe()` (that is the libtest harness, which would re-run the
-    /// suite), so it redirects the spawn at the real built `restact-host` binary.
+    /// suite), so it redirects the spawn at the real built `restactd` binary.
     #[cfg(test)]
     pub(crate) fn set_exe(&mut self, exe: PathBuf) {
         self.exe = exe;
@@ -1226,15 +1226,15 @@ mod tests {
         assert!(pe.remove("pe:op").is_none());
     }
 
-    /// Locate the standalone `restact-host` binary to act as the worker,
+    /// Locate the standalone `restactd` binary to act as the worker,
     /// rebuilding it FIRST so it reflects the CURRENT source tree.
     ///
     /// The parent-side `run_in_worker`/`invoke` code we want to exercise
     /// lives in this (instrumented) test binary, so the spawned worker only
     /// has to be a working host — but `cargo test`/`cargo test --lib` does
-    /// NOT rebuild `target/debug/restact-host` as a side effect of building
+    /// NOT rebuild `target/debug/restactd` as a side effect of building
     /// the test binary (measured: its mtime held constant across rebuild
-    /// cycles while `target/debug/deps/restact_host-*` was rewritten each
+    /// cycles while `target/debug/deps/restactd-*` was rewritten each
     /// time). Fix round 1 (I-3): an earlier revision of this function just
     /// located whatever binary happened to be on disk, with no freshness
     /// check — a mutation to `wasm_exec.rs`'s `llm_refusal` (the review's
@@ -1245,7 +1245,7 @@ mod tests {
     /// `make client does not re-embed` failure mode, for a Rust binary
     /// instead of an embedded client asset.
     ///
-    /// `cargo build --bin restact-host` here is idempotent and cheap when
+    /// `cargo build --bin restactd` here is idempotent and cheap when
     /// nothing changed (cargo's own staleness check no-ops) and rebuilds for
     /// real when it did, so this is the single source of truth for "does the
     /// on-disk worker binary match this source tree" — not a separate
@@ -1265,13 +1265,13 @@ mod tests {
     /// comment for why this rebuilds rather than just searching.
     ///
     /// B-1 layer 2 (review-B6-c6.md): this used to run `cargo build --bin
-    /// restact-host` with NO `--features`, unconditionally. In a single
+    /// restactd` with NO `--features`, unconditionally. In a single
     /// `cargo test --features postgres --lib --test <some-integration-test>`
     /// invocation, THIS `--lib` helper's own `cargo build` subprocess is a
     /// SEPARATE cargo invocation from the outer one -- it does not inherit
     /// `--features postgres` -- and it writes to the exact same
-    /// `target/debug/restact-host` path that `env!("CARGO_BIN_EXE_
-    /// restact-host")` resolves to for every integration test in this
+    /// `target/debug/restactd` path that `env!("CARGO_BIN_EXE_
+    /// restactd")` resolves to for every integration test in this
     /// invocation, relinking it as a non-postgres binary out from under any
     /// `#[cfg(feature = "postgres")]`-gated integration test that spawns it
     /// afterward (observed: a mid-run relink, the binary then printing
@@ -1279,7 +1279,7 @@ mod tests {
     /// connect). Forwarding this crate's OWN currently-active features
     /// closes that gap -- whatever `cargo test` was invoked with here is
     /// what gets rebuilt, so the two invocations agree. `postgres`/`openbao`
-    /// are the only features that change `restact-host`'s own runtime
+    /// are the only features that change `restactd`'s own runtime
     /// behavior (`Cargo.toml`'s `[features]`), so both are checked; every
     /// future postgres/openbao-dependent process-level pin (this crate's or
     /// a sibling cluster's) needs this to hold, not just this test.
@@ -1299,15 +1299,15 @@ mod tests {
             features.push("openbao");
         }
         // ADR-0100 C.7a: without this, a `cargo test --features otel` run
-        // rebuilds `target/debug/restact-host` WITHOUT the feature here, and
+        // rebuilds `target/debug/restactd` WITHOUT the feature here, and
         // every later `adr0100_c7a_*` integration binary (which spawns
-        // `CARGO_BIN_EXE_restact-host`) runs against a non-otel host and
+        // `CARGO_BIN_EXE_restactd`) runs against a non-otel host and
         // fails for the wrong reason.
         if cfg!(feature = "otel") {
             features.push("otel");
         }
         let mut cmd = std::process::Command::new(env!("CARGO"));
-        cmd.args(["build", "--bin", "restact-host"]);
+        cmd.args(["build", "--bin", "restactd"]);
         if !features.is_empty() {
             cmd.arg(format!("--features={}", features.join(",")));
         }
@@ -1315,13 +1315,13 @@ mod tests {
             Ok(s) if s.success() => {}
             Ok(s) => {
                 eprintln!(
-                    "host_binary: `cargo build --bin restact-host` exited {s}; skipping subprocess tests"
+                    "host_binary: `cargo build --bin restactd` exited {s}; skipping subprocess tests"
                 );
                 return None;
             }
             Err(e) => {
                 eprintln!(
-                    "host_binary: could not spawn `cargo build --bin restact-host`: {e}; skipping subprocess tests"
+                    "host_binary: could not spawn `cargo build --bin restactd`: {e}; skipping subprocess tests"
                 );
                 return None;
             }
@@ -1333,14 +1333,14 @@ mod tests {
             .and_then(|e| e.parent()?.parent().map(Into::into))
         {
             let dir: std::path::PathBuf = dir;
-            candidates.push(dir.join("restact-host"));
+            candidates.push(dir.join("restactd"));
         }
-        candidates.push(repo.join("target/debug/restact-host"));
-        candidates.push(repo.join("target/release/restact-host"));
+        candidates.push(repo.join("target/debug/restactd"));
+        candidates.push(repo.join("target/release/restactd"));
         let found = candidates.into_iter().find(|p| p.exists())?;
 
         // Freshness diagnostic (I-3, re-fixed T24b.73 re-review m-9): the
-        // `cargo build --bin restact-host` above is the real freshness
+        // `cargo build --bin restactd` above is the real freshness
         // guarantee (it rebuilds whenever the crate's own sources moved);
         // this mtime comparison is a DIAGNOSTIC only, not a second
         // guarantee, and must never `assert!`/panic. A dev-dependency-only
@@ -1393,7 +1393,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restact-host binary not built");
+                eprintln!("  (skip) restactd binary not built");
                 return;
             }
         };
@@ -1443,7 +1443,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restact-host binary not built");
+                eprintln!("  (skip) restactd binary not built");
                 return;
             }
         };
@@ -1612,7 +1612,7 @@ mod tests {
         let host = match host_binary() {
             Some(h) => h,
             None => {
-                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -1724,7 +1724,7 @@ mod tests {
         let host = match host_binary() {
             Some(h) => h,
             None => {
-                eprintln!("  (skip) restact-host binary not built");
+                eprintln!("  (skip) restactd binary not built");
                 return;
             }
         };
@@ -1770,7 +1770,7 @@ mod tests {
         let (mut pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restact-host binary not built");
+                eprintln!("  (skip) restactd binary not built");
                 return;
             }
         };
@@ -1819,7 +1819,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -1856,7 +1856,7 @@ mod tests {
         let (mut pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -1983,7 +1983,7 @@ mod tests {
         let inner = WasmtimeExecutor::new(store).unwrap();
         let mut pe =
             ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
-        let nonexistent = dir.path().join("no-such-restact-host-binary");
+        let nonexistent = dir.path().join("no-such-restactd-binary");
         assert!(!nonexistent.exists(), "fixture bug: path must not exist");
         pe.set_exe(nonexistent);
 
@@ -2088,7 +2088,7 @@ mod tests {
             return;
         };
         let Some((pe, _dir)) = process_executor_with_host() else {
-            eprintln!("  (skip) restact-host binary not built");
+            eprintln!("  (skip) restactd binary not built");
             return;
         };
         pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
@@ -2147,7 +2147,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2201,7 +2201,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2256,7 +2256,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2341,7 +2341,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restact-host binary not built");
+                eprintln!("  (skip) restactd binary not built");
                 return;
             }
         };
@@ -2391,7 +2391,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restact-host binary not built");
+                eprintln!("  (skip) restactd binary not built");
                 return;
             }
         };
@@ -2447,7 +2447,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restact-host binary not built");
+                eprintln!("  (skip) restactd binary not built");
                 return;
             }
         };
@@ -2498,7 +2498,7 @@ mod tests {
         let (mut pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restact-host binary not built");
+                eprintln!("  (skip) restactd binary not built");
                 return;
             }
         };
@@ -2565,7 +2565,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                require_llm_test_artifacts_or_skip("restact-host binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };

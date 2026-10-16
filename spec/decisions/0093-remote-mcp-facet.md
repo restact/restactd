@@ -9,7 +9,7 @@ summary: >-
 
 ## Context
 
-A REST/ACT server today speaks exactly one machine protocol: its own HTTP plane. An agent
+A REST:ACT server today speaks exactly one machine protocol: its own HTTP plane. An agent
 that wants to drive one has two options, both mediated:
 
 1. **The verbsmith stdio bridge** (`mcp/`) — a *client-side* MCP server: a local child
@@ -18,7 +18,7 @@ that wants to drive one has two options, both mediated:
    consumer's entire live-agent loop runs through it — but it is structurally
    local: it requires a checkout and a Rust build next to the agent (a separate build step), it cannot serve a *remote* MCP client at all (stdio has no network story),
    and each agent deployment carries its own bridge binary and configuration.
-2. **Raw HTTP** — every REST/ACT route is plain HTTP, so any agent could be taught the
+2. **Raw HTTP** — every REST:ACT route is plain HTTP, so any agent could be taught the
    protocol by prompt. In practice this means re-teaching discovery, verb kinds,
    `problem+json`, and route validation to every harness separately; MCP exists precisely so
    that this per-harness teaching is not the integration surface.
@@ -32,7 +32,7 @@ tool surface a server advertises must not be fabricated per connection. Remote M
 (hosted agent platforms, other vendors' harnesses, MCP-capable IDEs) connect to an HTTPS
 URL and expect exactly this shape.
 
-The missing piece is therefore a small one: a REST/ACT server that can *itself* answer MCP
+The missing piece is therefore a small one: a REST:ACT server that can *itself* answer MCP
 over its existing HTTP listener would be directly usable by any remote MCP client, with no
 sidecar process, no second port, no second credential story — the same bearer, the same
 authorization evaluation, the same discovery document as ground truth.
@@ -50,7 +50,7 @@ Two pieces of evidence shape the tool-surface decision (D4):
 ## Decision
 
 **D1 — an optional, env-gated MCP facet mounted at `/mcp` on the host's own router.** When
-enabled, `restact_host::run` mounts an MCP server endpoint at `/mcp` on the same axum
+enabled, `restactd::run` mounts an MCP server endpoint at `/mcp` on the same axum
 router (axum 0.8) and the same listener as the rest of the host —
 no second port, no second process. Implementation vehicle: the official Rust MCP SDK,
 **rmcp 3.1.x**, whose `StreamableHttpService` (feature `transport-streamable-http-server`)
@@ -129,7 +129,7 @@ request from the same principal. The facet must never grow a privileged shortcut
 them.
 
 Deliberately **absent** from v1: raw data-plane writes (`put_object`/`delete_object`) and
-deploy-class tools (`deploy_verb`/`delete_verb`). Mutation in a well-formed REST/ACT
+deploy-class tools (`deploy_verb`/`delete_verb`). Mutation in a well-formed REST:ACT
 application flows through action verbs, which `invoke_verb` fully reaches under the
 caller's own execute grants; the raw write and deploy planes are the sharpest capabilities
 the host has, and the bridge itself exposes them behind client-side opt-out gates
@@ -174,7 +174,7 @@ this token or contract-changing under a new one, per D5.
 
 ## Consequences
 
-- Any remote MCP client can drive any REST/ACT server that advertises `mcp-facet`, with
+- Any remote MCP client can drive any REST:ACT server that advertises `mcp-facet`, with
   the same credential it would use for HTTP — no sidecar, no checkout, no build step.
 - The host grows an optional dependency on rmcp 3.1.x behind the enable gate. Off by
   default, the facet contributes no listener behavior, no discovery token, and no attack

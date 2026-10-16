@@ -59,7 +59,7 @@ start_host_same() {
   stop_host
   # ADR-0113: an authenticated host defaults to strict; this script's fixtures deploy onto absent objects, so pin implicit (measured: 409 on every deploy otherwise)
   env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 "$@" \
-      ./target/debug/restact-host >"$LOG" 2>&1 &
+      ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to start (see $LOG)"; return 1
@@ -81,7 +81,7 @@ count() { curl -gs "$B/v1/npc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p'; }
 count_or_zero() { local c; c="$(count)"; echo "${c:-0}"; }
 
 say "Build host"
-cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 [ -f "$JS_RUNNER" ] || { echo "skip: JS runner not built (scripts/build-js-runner.sh)"; exit 0; }
 
 # ---------------------------------------------------------------------------

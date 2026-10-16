@@ -1,4 +1,4 @@
-# cargo-deny configuration — supply-chain gate for REST/ACT (review 4B-F7).
+# cargo-deny configuration — supply-chain gate for REST:ACT (review 4B-F7).
 #
 # Run by CI (and locally via `cargo deny check`). Two scopes, because the JS
 # runner — the untrusted-code TCB that embeds QuickJS — is EXCLUDED from the
@@ -46,7 +46,7 @@ ignore = [
     # `rsa`/Marvin note in CLAUDE.md.
     "RUSTSEC-2023-0071",
     # UNMAINTAINED (not a vulnerability): `unsafe-libyaml` (RUSTSEC-2024-0449), reached via
-    # `serde_yaml_ng` (restact-host and restact-mcp). It only parses operator/developer-supplied OpenAPI documents
+    # `serde_yaml_ng` (restactd and restact-mcp). It only parses operator/developer-supplied OpenAPI documents
     # (`RESTACT_OPENAPI_SPEC` at host startup, ADR-0055; the document verbsmith loads) -- never
     # request-path or verb-supplied input -- and no memory-safety bug is known in it. The
     # replacement (a pure-Rust parser such as `serde-saphyr`) needs a differential parse of the
@@ -56,7 +56,7 @@ ignore = [
 ]
 
 [licenses]
-# Permissive licenses only — REST/ACT itself is "Apache-2.0 OR MIT". This is the
+# Permissive licenses only — REST:ACT itself is "Apache-2.0 OR MIT". This is the
 # union actually seen across the axum/tokio/wasmtime/serde/jsonwebtoken/sha2/
 # rquickjs trees; CI will flag any addition, which is then a deliberate review.
 allow = [

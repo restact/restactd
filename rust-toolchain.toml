@@ -1,4 +1,4 @@
-# Pinned toolchain for the REST/ACT reference implementation.
+# Pinned toolchain for the REST:ACT reference implementation.
 # The version is OWNED by mise.toml (`[tools] rust`) and mirrored here for rustup-only
 # callers (CI, contributors without mise). `make check-toolchain-pin` fails unless the two
 # agree and Cargo.toml's `rust-version` is this version's major.minor. Bump all three together.

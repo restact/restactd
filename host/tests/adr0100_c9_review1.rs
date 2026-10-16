@@ -29,7 +29,7 @@
 //! B's own local receiver count, never the total 3; B5 — `fire()` records
 //! inside the shared function, so a subscription delivery also counts.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_c9_review1`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

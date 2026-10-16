@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared black-box helpers for verbsmith milestone suites — adapted from
-# the sigilverse repo's scripts/lib.sh (curl-assert idioms against a real REST/ACT host) plus a new
+# the sigilverse repo's scripts/lib.sh (curl-assert idioms against a real REST:ACT host) plus a new
 # MCP-over-stdio layer, since verbsmith's black box is a JSON-RPC bridge, not an HTTP host: a
 # milestone script starts the reference host, seeds it via curl, then drives the bridge as an
 # MCP client over a persistent bash coproc and asserts on the JSON-RPC traffic.
@@ -12,7 +12,7 @@ set -u
 # JS_RUNNER_WASM default correctly regardless of the caller's cwd.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-HOST_BIN="${HOST_BIN:-$REPO_ROOT/target/debug/restact-host}"
+HOST_BIN="${HOST_BIN:-$REPO_ROOT/target/debug/restactd}"
 # verbsmith is now a workspace member, so `cargo build -p verbsmith` lands its binary in the
 # shared WORKSPACE target/ (repo root), not mcp/target/ — unlike the old standalone repo, where
 # the crate root and the build output shared one directory.
@@ -46,7 +46,7 @@ require_jq() {
 
 require_host_bin() {
   [ -x "$HOST_BIN" ] && return 0
-  echo "restact-host not built at $HOST_BIN; build: cargo build -p restact-host"
+  echo "restactd not built at $HOST_BIN; build: cargo build -p restactd"
   exit 2
 }
 
@@ -70,7 +70,7 @@ mint() {
   printf '%s.%s.%s' "$h" "$p" "$s"
 }
 
-# --- plain curl helpers against the REST/ACT host (seeding + direct HTTP assertions) ----------
+# --- plain curl helpers against the REST:ACT host (seeding + direct HTTP assertions) ----------
 
 # req <METHOD> <URL> [DATA] [BEARER] -> sets RC (status) and BODY.
 req() {
@@ -105,7 +105,7 @@ deploy_js() {
 
 # --- host lifecycle (sigilverse style: mktemp data dir, background, poll /healthz) ------------
 
-# start_host [ENV=VAL ...] -> launches restact-host over a fresh temp data dir.
+# start_host [ENV=VAL ...] -> launches restactd over a fresh temp data dir.
 start_host() {
   # Defensive check: if a previous round's host is still answering /healthz (e.g. stop_host
   # was skipped, or a prior run leaked), launching another one on the same $BASE would just

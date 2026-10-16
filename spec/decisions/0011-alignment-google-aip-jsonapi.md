@@ -1,7 +1,7 @@
 ---
 status: accepted
 summary: >-
-  REST/ACT is a compatible extension of Google AIP, inheriting its naming, masks, pagination and
+  REST:ACT is a compatible extension of Google AIP, inheriting its naming, masks, pagination and
   operations conventions in camelCase. Errors are RFC 9457, JSON:API is an optional representation,
   and system fields use a $ prefix.
 ---
@@ -10,15 +10,15 @@ summary: >-
 ## Context
 
 The `:verb` syntax comes from Google's API Design Guide (AIP-136). We should determine whether
-REST/ACT can be framed as a compatible *extension* of AIP, and what to adopt from JSON:API, rather
+REST:ACT can be framed as a compatible *extension* of AIP, and what to adopt from JSON:API, rather
 than reinventing resource naming, partial updates, pagination, concurrency, and error formats.
 
 ## Decision
 
-**Position REST/ACT as a compatible extension of Google AIP.** AIP-136 only ever places a
-colon-verb at the *end* of a path and is silent on what follows, so REST/ACT's recursive
+**Position REST:ACT as a compatible extension of Google AIP.** AIP-136 only ever places a
+colon-verb at the *end* of a path and is silent on what follows, so REST:ACT's recursive
 `/obj:verb/prop:verb2` addressing is a **non-conflicting superset** — any AIP-136 endpoint is a
-valid REST/ACT endpoint.
+valid REST:ACT endpoint.
 
 Inherit from AIP: resource naming (122), standard methods → HTTP verbs (131–135), custom-method
 colon + naming + GET/POST rules (136), field masks (161), pagination (158), `filter` (160) and

@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 # tabularasa-demo.sh — a SELECTABLE presentation-verbs demo (ADR-0056). Against a RUNNING,
 # already seeded host (run scripts/seed-library.sh first), it applies/reverts individual,
-# independent "changes" — each made with nothing but the REST/ACT deploy + data surface — and
+# independent "changes" — each made with nothing but the REST:ACT deploy + data surface — and
 # the open tabularasa client picks each up on its own (it live-polls), with ZERO client changes.
 #
 # Changes:
@@ -44,7 +44,7 @@ desc() {
   esac
 }
 
-# ---- REST/ACT helpers -------------------------------------------------------------------
+# ---- REST:ACT helpers -------------------------------------------------------------------
 lib_get() { curl -gfsS "$B/v1/library" | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1],""))' "$1"; }
 lib_set() {
   python3 - "$B" "$1" "$2" <<'PY'

@@ -52,7 +52,7 @@
 //! This file therefore pins `always_off`'s boot and boot line only, and adds
 //! no "always_off records nothing" pin until that conflict is ruled.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_c8_sampler`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

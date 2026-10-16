@@ -34,14 +34,14 @@ code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%
 B=localhost:$RESTACT_TEST_PORT
 
 say "Build host + guests"
-cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 for g in demo word-count summarize; do
   ( cd "examples/$g" && cargo component build --release >/dev/null 2>&1 ) || { echo "$g build failed"; exit 2; }
 done
 
 say "Start host with process isolation (data dir $DATA)"
 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
-  ./target/debug/restact-host >"$LOG" 2>&1 &
+  ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 grep -q 'per-request worker process' "$LOG" && ok "host enabled per-request worker isolation" || bad "isolation not enabled (see $LOG)"
@@ -64,7 +64,7 @@ say "SEC-H2: per-tenant FUEL quota is enforced across the worker boundary"
 # old behavior (debit 0) the cap would never trip and the 2nd call would be 200.
 kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
 RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" RESTACT_QUOTA_FUEL=1 \
-  ./target/debug/restact-host >"$LOG" 2>&1 &
+  ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 code "1st call under fuel cap=1 -> 200"             200 -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"

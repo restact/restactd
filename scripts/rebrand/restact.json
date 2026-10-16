@@ -1,0 +1,47 @@
+{
+  "exclude": ["scripts/rebrand/*", "*Cargo.lock", "*.wasm", "*.log",
+              "wit/*", "sdk/rust/wit/*", "examples/*/src/bindings.rs",
+              "plugins/restact-client/skills/restact-http-basics/references/x-restact-extension.schema.json",
+              "plugins/restact-client/skills/restact-http-basics/references/check_discovery.py",
+              "plugins/restact-builder/skills/restact-conformance-validation/references/x-restact-extension.schema.json",
+              "plugins/restact-builder/skills/restact-conformance-validation/references/check_discovery.py",
+              "plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.js",
+              "plugins/restact-client/skills/restact-publish-verbs/references/templates/hello.py",
+              "plugins/restact-client/skills/restact-publish-verbs/references/templates/counter.js",
+              "plugins/restact-client/skills/restact-publish-verbs/references/templates/counter.py",
+              "plugins/restact-client/skills/restact-publish-verbs/references/templates/whoami.js",
+              "plugins/restact-client/skills/restact-publish-verbs/references/templates/whoami.py",
+              "plugins/restact-builder/skills/restact-conformance-validation/scripts/verify-discovery.sh"],
+  "sets": {
+    "prose": {
+      "rules": [
+        {"from": "REST/ACT(?!/VIEW)", "to": "REST:ACT"}
+      ],
+      "exclude": ["docs/design/*"],
+      "near_miss": "(?i)rest\\s*/\\s*act|(?-i:REST:ACT:)"
+    },
+    "crate": {
+      "rules": [
+        {"from": "restact-host(?![\\w-])", "to": "restactd"},
+        {"from": "restact_host(?!\\w)", "to": "restactd"}
+      ],
+      "exclude": ["docs/design/*"],
+      "near_miss": "restact[-_]host(?!-config-deploy|-error)"
+    },
+    "urls": {
+      "rules": [
+        {"from": "(?<![\\w.-])stackumi/restact(?![\\w-])", "to": "stackumi/restactd"}
+      ],
+      "exclude": ["docs/design/*"],
+      "near_miss": "stackumi/restact(?![\\w-])"
+    },
+    "specpaths": {
+      "rules": [
+        {"from": "(?<![/!])(?:\\.\\./)*spec/(draft-byrd-restact-protocol-00\\.md|concepts\\.md|presentation-verbs\\.md|spike-findings\\.md|registries/|README\\.md)",
+         "to": "https://github.com/stackumi/restact-specs/blob/main/\\1"}
+      ],
+      "exclude": ["spec/*", "docs/design/*"],
+      "near_miss": "spec/(draft|concepts|presentation|registries|spike)"
+    }
+  }
+}

@@ -1,7 +1,7 @@
-# Authoring REST/ACT verbs through verbsmith
+# Authoring REST:ACT verbs through verbsmith
 
-This bridge turns a REST/ACT host's verbs into MCP tools: every tool you can call
-(`tools/list`) is a REST/ACT verb at some `<object>:<verb>` route, and the JSON object
+This bridge turns a REST:ACT host's verbs into MCP tools: every tool you can call
+(`tools/list`) is a REST:ACT verb at some `<object>:<verb>` route, and the JSON object
 you pass as a tool's arguments becomes that verb's input. verbsmith itself holds no
 authority of its own — every call runs as you, forwarding whatever bearer token you
 were given, end to end.

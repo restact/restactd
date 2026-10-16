@@ -1,4 +1,4 @@
-# Annotated REST/ACT OpenAPI 3.1 example — the flagship "netizen" demo.
+# Annotated REST:ACT OpenAPI 3.1 example — the flagship "netizen" demo.
 #
 # A social profile whose owner uploads code that runs when a visitor interacts.
 # Demonstrates the features the docs example does not:
@@ -14,7 +14,7 @@
 # exposes.
 openapi: 3.1.0
 info:
-  title: Netizen (REST/ACT profile demo)
+  title: Netizen (REST:ACT profile demo)
   version: 1.0.0
   x-restact:
     version: "0.1.0"
@@ -175,7 +175,7 @@ components:
 
   responses:
     Problem:
-      description: An RFC 9457 Problem Details error with REST/ACT members.
+      description: An RFC 9457 Problem Details error with REST:ACT members.
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }

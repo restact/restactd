@@ -1,4 +1,4 @@
-// embedding-example.rs — a minimal `src/main.rs` for a crate that EMBEDS restact-host.
+// embedding-example.rs — a minimal `src/main.rs` for a crate that EMBEDS restactd.
 // It mirrors docs/building-applications.md: one native verb (a counter ACTION that reads +
 // bumps a property on its bound object) and one custom route (a WebFinger endpoint).
 //
@@ -10,7 +10,7 @@
 //   edition = "2021"
 //
 //   [dependencies]
-//   restact-host = { path = "../rest_act/host" }   # or a rev-pinned git dep; NOT on crates.io
+//   restactd = { path = "../rest_act/host" }   # or a rev-pinned git dep; NOT on crates.io
 //   anyhow       = "1"
 //   serde_json   = "1"
 //
@@ -18,14 +18,14 @@
 //   RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=dev cargo run
 //
 // Handlers here are CLOSURES passed to `Arc::new(...)`: the error type is inferred from the
-// `NativeHandler` alias and the `?` operator, which compiles against every restact-host
-// version. Current checkouts also re-export `restact_host::InvocationError`, so a named
+// `NativeHandler` alias and the `?` operator, which compiles against every restactd
+// version. Current checkouts also re-export `restactd::InvocationError`, so a named
 // `fn my_handler(ctx: &mut NativeCtx) -> Result<Vec<u8>, InvocationError>` works too —
 // prefer the closure form only if you must support older checkouts without the re-export.
 
 use std::sync::Arc;
 
-use restact_host::{
+use restactd::{
     HostBuilder, NativeCtx, NativeVerbSpec, Policy, RouteContext, RouteError, RouteResponse,
     VerbKind,
 };
@@ -78,5 +78,5 @@ fn main() -> anyhow::Result<()> {
     // run(builder) opens the configured backends, applies the builder, bootstraps, serves.
     // Under RESTACT_ISOLATION=process the worker re-execs this binary and rebuilds the SAME
     // builder — keep every registration deterministic (env-driven is fine; random is not).
-    restact_host::run(builder)
+    restactd::run(builder)
 }

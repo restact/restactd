@@ -1,6 +1,6 @@
 ---
 name: expert-board
-description: Convene the expert board to review a proposal, design, plan, or ADR — six voting experts (Architecture, Engineering, AI, REST/ACT, Developer Experience, Security) plus a non-voting Researcher review the document from both proponent and adversarial standpoints, research open questions, debate each other by name, and vote to consensus, producing a board report and an amended document. Use whenever Chris asks to run something "past the board", "past the experts", get a "consensus review", or wants a major proposal pressure-tested before adoption.
+description: Convene the expert board to review a proposal, design, plan, or ADR — six voting experts (Architecture, Engineering, AI, REST:ACT, Developer Experience, Security) plus a non-voting Researcher review the document from both proponent and adversarial standpoints, research open questions, debate each other by name, and vote to consensus, producing a board report and an amended document. Use whenever Chris asks to run something "past the board", "past the experts", get a "consensus review", or wants a major proposal pressure-tested before adoption.
 ---
 
 # Expert board — convene, debate, vote, conclude

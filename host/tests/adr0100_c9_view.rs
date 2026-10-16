@@ -1,6 +1,6 @@
 //! ADR-0100 C.9 pins 1 and 2 — the D5 route view, proved BY ATTACK through
 //! an in-memory reader over the PRODUCTION meter-provider builder
-//! (`restact_host::telemetry::metrics_probe`, which starts from the same
+//! (`restactd::telemetry::metrics_probe`, which starts from the same
 //! `meter_provider_builder()` the host's exporter uses).
 //!
 //! - **Pin 1 (the bound).** 501 distinct `restact.verb.route` values through
@@ -30,7 +30,7 @@
 //! wrong one does); the limit drifted (499/501/2000) → 1; a key dropped from
 //! or added to an allowlist → 2; the exporter building its own provider → 1c.
 //!
-//! Run: `cargo test -p restact-host --features otel --test adr0100_c9_view`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_c9_view`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -40,7 +40,7 @@ mod c9_d5;
 use std::collections::BTreeSet;
 
 use c9_d5::{OVERFLOW, ROUTE, VIEWED, VIEW_CARDINALITY_LIMIT};
-use restact_host::telemetry::metrics_probe::{Kind, MetricsProbe, Point};
+use restactd::telemetry::metrics_probe::{Kind, MetricsProbe, Point};
 
 const DISTINCT: usize = VIEW_CARDINALITY_LIMIT + 1;
 

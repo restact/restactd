@@ -10,7 +10,7 @@
 //! - graft-buffered: a request-scoped record (real trace id) is held in the
 //!   graft table and released through the `set_log_sink` closure.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_followup_log_resource`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

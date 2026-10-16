@@ -1,6 +1,6 @@
 # The discovery document (`GET /.well-known/restact`)
 
-The single source of truth for what a REST/ACT server supports. Fetch it FIRST;
+The single source of truth for what a REST:ACT server supports. Fetch it FIRST;
 gate every optional behavior on it. Never assume the reference host — any
 compliant server may implement only the small core plus whatever features it
 advertises.

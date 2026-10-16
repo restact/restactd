@@ -644,7 +644,7 @@ mod tests {
     /// [`child_process_entrypoint`]. A lock whose entire purpose is to span
     /// processes cannot be tested with threads, and the spawned process must run
     /// *coordinator* code — so unlike `process_exec.rs`'s `set_exe` seam (which
-    /// redirects at the real `restact-host` binary because the code under test is
+    /// redirects at the real `restactd` binary because the code under test is
     /// the PARENT half), the second process here has to be this binary.
     fn spawn_child(role: &str, dir: &Path, n: usize) -> ChildGuard {
         ChildGuard(

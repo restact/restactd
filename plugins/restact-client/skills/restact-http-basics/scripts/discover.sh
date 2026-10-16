@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# discover.sh — fetch and summarize a REST/ACT server's discovery document.
+# discover.sh — fetch and summarize a REST:ACT server's discovery document.
 #
 #   discover.sh <base-url>          # summary (needs python3; falls back to raw)
 #   discover.sh <base-url> --raw    # the raw JSON
 #
-# Exit: 0 ok, 1 unreachable / not a REST/ACT server.
+# Exit: 0 ok, 1 unreachable / not a REST:ACT server.
 set -euo pipefail
 
 BASE="${1:?usage: discover.sh <base-url> [--raw]}"
@@ -12,7 +12,7 @@ BASE="${BASE%/}"
 MODE="${2:-}"
 
 if ! doc="$(curl -fsS --max-time 15 "$BASE/.well-known/restact")"; then
-  echo "error: no discovery document at $BASE/.well-known/restact — not reachable, or not a REST/ACT server" >&2
+  echo "error: no discovery document at $BASE/.well-known/restact — not reachable, or not a REST:ACT server" >&2
   exit 1
 fi
 

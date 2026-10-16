@@ -1,9 +1,9 @@
 ---
 name: restact-auth-tokens
-description: Authenticate to a REST/ACT (restact) server. Use when a restact request returns 401/403, when you need a bearer token, when minting HS256 JWTs with roles/groups/scope claims (openssl, no dependencies), or when reasoning about restact policy matchers (public, owner, sub:, role:, group:, scope:, claim:) and OIDC-verified servers.
+description: Authenticate to a REST:ACT (restact) server. Use when a restact request returns 401/403, when you need a bearer token, when minting HS256 JWTs with roles/groups/scope claims (openssl, no dependencies), or when reasoning about restact policy matchers (public, owner, sub:, role:, group:, scope:, claim:) and OIDC-verified servers.
 ---
 
-# REST/ACT auth & tokens
+# REST:ACT auth & tokens
 
 > **Prefer the bundled MCP tools when available.** This plugin ships the
 > `restact` MCP server (the verbsmith bridge, launched via `.mcp.json`) — it

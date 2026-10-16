@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>REST/ACT · concepts</title>
-  <meta name="description" content="The REST/ACT model: objects, verbs, functions vs actions, addressing and resolution, capabilities, composition, and the WebAssembly-component substrate with an interpreted JavaScript tier.">
+  <title>REST:ACT · concepts</title>
+  <meta name="description" content="The REST:ACT model: objects, verbs, functions vs actions, addressing and resolution, capabilities, composition, and the WebAssembly-component substrate with an interpreted JavaScript tier.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -35,7 +35,7 @@
     <div class="wrap">
       <div class="eyebrow reveal">Concepts</div>
       <h1 class="reveal d1">The model<br>in six ideas.</h1>
-      <p class="lede reveal d2">REST/ACT adds one thing to REST: resources can expose
+      <p class="lede reveal d2">REST:ACT adds one thing to REST: resources can expose
         <em>verbs</em>, sandboxed functions and actions you invoke over HTTP. Everything else is
         addressing, taxonomy, and confinement around that idea.</p>
     </div>
@@ -44,7 +44,7 @@
   <section id="objects">
     <div class="wrap">
       <h2><span class="num">01</span>Objects, verbs, properties</h2>
-      <p class="section-lede">A REST/ACT service is a tree of <strong>objects</strong> (resources). An
+      <p class="section-lede">A REST:ACT service is a tree of <strong>objects</strong> (resources). An
         object can carry <strong>verbs</strong>, units of behavior, and each verb has
         <strong>properties</strong> you manage like sub-resources:
         <code class="inline">code</code> (the wasm), <code class="inline">policy</code> (who may
@@ -131,7 +131,7 @@ POST /v1/counters/99:increment   → {"count": 1}   <span class="c"># independen
         <code class="inline">identity</code> capability for reading the caller; the gated
         <code class="inline">object</code> interface for verbs that act on data;
         <code class="inline">compose</code> for verbs that call others. The
-        <code class="inline">object</code> tier is what makes REST/ACT more than a
+        <code class="inline">object</code> tier is what makes REST:ACT more than a
         function runner, a verb reads and writes its bound object's declared data properties
         (<code class="inline">get</code>/<code class="inline">set</code>) and reads up the parent chain
         or other ACL-permitted paths (<code class="inline">get-at</code>), all scope- and ACL-aware

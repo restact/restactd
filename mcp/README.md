@@ -1,22 +1,22 @@
 # verbsmith
 
-> Every REST/ACT verb is an MCP tool — and an agent that's missing a tool can forge one.
+> Every REST:ACT verb is an MCP tool — and an agent that's missing a tool can forge one.
 
-**verbsmith** is the MCP bridge for [REST/ACT](https://github.com/stackumi/restact) hosts,
+**verbsmith** is the MCP bridge for [REST:ACT](https://github.com/stackumi/restact) hosts,
 plus the demo that motivates it: an agent that, mid-task, notices the tool it needs doesn't
 exist, **writes it as a verb, deploys it, and uses it** — capability-confined, metered, and
 policy-gated the whole way by the host.
 
 MCP standardizes how an agent *discovers and calls* the functionality a service chose to expose;
-REST/ACT standardizes how a caller *installs new functionality into* a service, safely. verbsmith
-is the mechanical bridge between the two — written **once for every REST/ACT host in existence**,
+REST:ACT standardizes how a caller *installs new functionality into* a service, safely. verbsmith
+is the mechanical bridge between the two — written **once for every REST:ACT host in existence**,
 because the discovery document is uniform. Point it at the reference host, at
 [sigilverse](https://github.com/cognitivegears/sigilverse), or at any compliant server, and the
 service's verbs appear as MCP tools.
 
 ## How the bridge maps
 
-| MCP surface | ← REST/ACT surface |
+| MCP surface | ← REST:ACT surface |
 |---|---|
 | `tools/list` | the `/.well-known/restact` discovery document (verbs, kinds, limits, declared capabilities) |
 | `tools/call` | `GET /v1/<obj>:<fn>` (pure function — host-enforced side-effect-free) / `POST /v1/<obj>:<action>` |
@@ -54,7 +54,7 @@ effects.
 
 ## Agent affordances
 
-An agent that connects to verbsmith cold — no repo, no prior knowledge of REST/ACT — gets more
+An agent that connects to verbsmith cold — no repo, no prior knowledge of REST:ACT — gets more
 than a bare tool list: `initialize`'s `instructions` give a spec-first numbered recipe (read the
 OpenAPI spec resource FIRST, then read/write object data with the built-in data-plane tools, then
 invoke domain-logic verb tools, then — when deploy is allowed — forge one) and name both the
@@ -65,7 +65,7 @@ runtime's `obj.*` surface, and the verb-name grammar; and a `restact-object` res
 the URL shape for the data plane without first listing every object. Discovered tools gain real
 `inputSchema`/`outputSchema` shapes
 wherever an OpenAPI document describes a route, instead of the permissive fallback — and the bridge
-now finds that document on its own (ADR-0054): a REST/ACT host's own discovery-advertised
+now finds that document on its own (ADR-0054): a REST:ACT host's own discovery-advertised
 `service.openapi` (or a conventional `<base>/openapi.json`/`.yaml` probe) is resolved automatically,
 no operator configuration required, with `VERBSMITH_OPENAPI` remaining as an explicit override for
 a host that doesn't advertise one itself, or to pin a specific document. A host that's down when
@@ -98,7 +98,7 @@ the reference host
 `scripts/m4-transport.sh`, 27 in `scripts/m5-affordances.sh`, 9 in
 `scripts/m6-advertised-openapi.sh`, 18 in `scripts/m7-data-tools.sh`, 10 in
 `scripts/m8-invoke.sh`). Milestones (black-box suites
-`scripts/m<N>-*.sh`, one per milestone, mirroring the sigilverse/REST/ACT convention):
+`scripts/m<N>-*.sh`, one per milestone, mirroring the sigilverse/REST:ACT convention):
 
 | Milestone | What |
 |---|---|
@@ -127,7 +127,7 @@ cargo clippy -p verbsmith --all-targets -- -D warnings   # strict lints
 cargo run -p verbsmith                # start the bridge on stdio against $VERBSMITH_HOST_URL
 ```
 
-The demo (M3) needs a running REST/ACT host — `cargo build -p restact-host` from the workspace
+The demo (M3) needs a running REST:ACT host — `cargo build -p restactd` from the workspace
 root (with its prebuilt JS runner, so agent-authored `text/javascript` verbs deploy without a
 toolchain), or the container image. Its scripted form is `scripts/m3-demo.sh` (from `mcp/`, or
 `make mcp-black-box` from the repo root), with its own small inlined seed, independent of any
@@ -140,12 +140,12 @@ a real ~215-record book library.
 
 The black-box milestone suites (`make mcp-black-box` from the repo root, or the individual
 `mcp/scripts/m0-bridge.sh` … `m10-provenance.sh`) are shell scripts that assert over MCP, so
-they additionally need `jq` and `shellcheck` on `PATH`, plus a locally built REST/ACT host and its
+they additionally need `jq` and `shellcheck` on `PATH`, plus a locally built REST:ACT host and its
 JS runner, built once from the workspace root. (`cargo test -p verbsmith` runs only the crate's
 unit tests and needs none of that.)
 
 ```sh
-cargo build -p restact-host
+cargo build -p restactd
 bash scripts/build-js-runner.sh   # needs cargo-component + wasm32-wasip2
 ```
 
@@ -170,7 +170,7 @@ one-time local setup cost, not a per-push one.
 
 **Host(s)**
 
-- `VERBSMITH_HOST_URL` — base URL of the single REST/ACT host to bridge (default
+- `VERBSMITH_HOST_URL` — base URL of the single REST:ACT host to bridge (default
   `http://127.0.0.1:8080`). Ignored when `VERBSMITH_HOSTS` is set.
 - `VERBSMITH_HOSTS` — named multi-host form, e.g. `alpha=http://a:8080,beta=http://b:8080`.
   **Replaces** `VERBSMITH_HOST_URL` entirely when set. Each name must match
@@ -251,11 +251,11 @@ This crate lives at `mcp/` in the restact Cargo workspace (vendored, not a sibli
 
 | Path | What |
 |---|---|
-| `mcp/src/` | the bridge (Rust; matches the REST/ACT family's pure-Rust, strict-lint posture) |
+| `mcp/src/` | the bridge (Rust; matches the REST:ACT family's pure-Rust, strict-lint posture) |
 | `mcp/tests/` | unit tests + `fixtures/` (suite-owned OpenAPI fixtures) |
 | `mcp/scripts/` | black-box milestone suites (`m0-bridge.sh` … `m10-provenance.sh`) + `fixtures/` |
 | `mcp/DESIGN.md` | design rationale, per milestone |
-| `mcp/SPEC-GAPS.md` | tracked gaps in the REST/ACT standard the bridge surfaced |
+| `mcp/SPEC-GAPS.md` | tracked gaps in the REST:ACT standard the bridge surfaced |
 | `mcp/Cargo.toml` | crate manifest (workspace member; `verbsmith` binary) |
 
 ## Contributing

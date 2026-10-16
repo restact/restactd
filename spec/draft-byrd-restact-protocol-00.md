@@ -1,6 +1,6 @@
 ---
-title: "REST/ACT: Invoking Sandboxed Functionality over REST"
-abbrev: "REST/ACT"
+title: "The REST:ACT Protocol: Invoking Sandboxed Functionality over REST"
+abbrev: "REST:ACT"
 docname: draft-byrd-restact-protocol-00
 category: exp
 submissiontype: independent
@@ -77,10 +77,10 @@ informative:
 
 --- abstract
 
-REST/ACT extends the Representational State Transfer (REST) style so that clients can invoke
+REST:ACT extends the Representational State Transfer (REST) style so that clients can invoke
 sandboxed *functionality* ("verbs") on a server, not only operate on data ("nouns"). A verb is an
 uploaded, capability-confined program (canonically a WebAssembly component) that the server runs
-under enforced resource limits. REST/ACT models a server as a tree of objects: each object has a
+under enforced resource limits. REST:ACT models a server as a tree of objects: each object has a
 data representation and a set of verbs; the path hierarchy provides single inheritance; and a verb
 is itself an addressable object with properties. The protocol reuses HTTP methods, status codes,
 and headers, and is defined as a compatible extension of the custom-method conventions of the
@@ -100,9 +100,9 @@ environment in which participants author both content and programming. The wides
 of code-generating AI assistants makes authoring such behavior accessible to non-experts, which
 sharply increases both the demand for, and the untrustworthiness of, uploaded code.
 
-REST/ACT addresses this by adding **verbs** — units of server-side functionality — to the REST
+REST:ACT addresses this by adding **verbs** — units of server-side functionality — to the REST
 **nouns**. A verb is an uploaded program, sandboxed and resource-limited, invoked over ordinary
-HTTP. REST/ACT keeps the HTTP uniform interface (methods, status codes, headers, content
+HTTP. REST:ACT keeps the HTTP uniform interface (methods, status codes, headers, content
 negotiation, caching) and adds a small grammar and a set of conventions for addressing,
 inheriting, invoking, authorizing, and composing verbs.
 
@@ -114,13 +114,13 @@ inheriting, invoking, authorizing, and composing verbs.
    the same protocol.
 2. **Untrusted by default.** Uploaded code is assumed hostile. Execution is capability-confined
    (deny-by-default), resource-limited, and bounded by the invoking principal's own authority.
-3. **Compatible extension of existing practice.** REST/ACT extends the custom-method conventions
+3. **Compatible extension of existing practice.** REST:ACT extends the custom-method conventions
    of the Google API Design Guide {{AIP136}} and reuses HTTP semantics {{RFC9110}}; any
-   AIP-136-compliant custom method is a valid REST/ACT verb invocation.
+   AIP-136-compliant custom method is a valid REST:ACT verb invocation.
 
 ## Relationship to REST
 
-REST/ACT operates at "Level 2" of the Richardson Maturity Model — resources with distinct URIs,
+REST:ACT operates at "Level 2" of the Richardson Maturity Model — resources with distinct URIs,
 correct use of HTTP methods and status codes — and deliberately *extends* the uniform interface
 with action and inheritance semantics, following the precedent of OData Actions and Functions
 {{ODATA}} and AIP-136 custom methods {{AIP136}}. This is an intentional design choice, not an
@@ -167,7 +167,7 @@ Host / Implementation:
 
 # Protocol Overview
 
-A REST/ACT server is a tree of objects addressed by path. Each object has:
+A REST:ACT server is a tree of objects addressed by path. Each object has:
 
 * **Data** — its representation, accessed with the standard HTTP methods on the object's path.
 * **Verbs** — uploaded programs, addressed with the colon separator and invoked over HTTP.
@@ -179,7 +179,7 @@ addressed recursively ({{addressing}}).
 
 # Conformance and Feature Discovery {#conformance}
 
-REST/ACT is designed to be implementable across a wide range of deployments — from a stateless
+REST:ACT is designed to be implementable across a wide range of deployments — from a stateless
 function-as-a-service gateway to a monolithic, transactional, real-time server. To make this
 possible the **mandatory core is small**, and nearly everything else is an **optional feature** that
 a server implements independently and **advertises** in its discovery document ({{discovery}}).
@@ -224,7 +224,7 @@ two planes — treating the object as the entity that owns its verbs — and adv
 
 ## Grammar
 
-REST/ACT paths follow the generic URI path syntax of {{RFC3986}} with one added element: a path
+REST:ACT paths follow the generic URI path syntax of {{RFC3986}} with one added element: a path
 segment MAY carry a verb, introduced by a colon. Using the ABNF of {{RFC5234}}:
 
 ~~~ abnf
@@ -1022,7 +1022,7 @@ server that permits composition MUST enforce all of the following:
    these rules, an action MAY compose actions — for example, a `set` accessor composing child `set`
    accessors.
 
-Composition MAY cross servers: invoking a verb on a remote REST/ACT server is itself a REST/ACT
+Composition MAY cross servers: invoking a verb on a remote REST:ACT server is itself a REST:ACT
 request, and the same rules apply at each server boundary. A cross-server hop starts a fresh budget
 and call stack on the remote server, so the intra-server cycle and depth bounds (rules 4–5) do NOT
 see a cycle that crosses servers (A→B→A) and the shared compute budget does NOT propagate across the
@@ -1824,7 +1824,7 @@ SHOULD be audited by reference PATH — never by value, and never by value lengt
 
 # Consistency {#consistency-txn}
 
-REST/ACT does **not** mandate a single consistency or storage model. An implementation may range
+REST:ACT does **not** mandate a single consistency or storage model. An implementation may range
 from eventually-consistent external storage (typical of a function-as-a-service deployment) to a
 serializable transactional store (typical of a monolithic server), and anything between. Instead of
 prescribing a mechanism, this document defines a vocabulary of **consistency levels** and requires
@@ -1875,7 +1875,7 @@ integrity (cascades and so on) is application-defined, not part of this protocol
 # Collections: Listing, Pagination, Filtering, Field Masks {#collections}
 
 For a `GET` on a collection, servers SHOULD follow the Google API Design Guide query conventions.
-REST/ACT spells the pagination parameters in **camelCase** to match the object listing
+REST:ACT spells the pagination parameters in **camelCase** to match the object listing
 ({{object-listing}}) and the discovery document: `pageSize` and an **opaque** `pageToken`, returning
 `nextPageToken` {{AIP158}}; a `filter` expression {{AIP160}}; and an `orderBy` parameter. A `pageToken`
 is opaque to the client (a server-defined cursor); a client MUST treat it as such and MUST NOT
@@ -2061,7 +2061,7 @@ narrower value than it can justify, since an under-stated read set is silently s
 which is the failure this feature exists to prevent.
 
 Both header names are outside the CORS-safelist, so a server that supports browser clients
-({{security}}) MUST expose them via `Access-Control-Expose-Headers` alongside the other REST/ACT
+({{security}}) MUST expose them via `Access-Control-Expose-Headers` alongside the other REST:ACT
 response headers it exposes. A server that does not advertise `targeted-invalidation` emits neither
 header, and a client that does not see the token MUST NOT rely on them.
 
@@ -2177,7 +2177,7 @@ binding a topic or a time to a target verb) are server-defined; a server that ad
 # Errors {#errors}
 
 Error responses MUST use Problem Details {{RFC9457}} with media type `application/problem+json`.
-REST/ACT defines two extension members: `restact_code`, a stable lower-kebab-case token naming the
+REST:ACT defines two extension members: `restact_code`, a stable lower-kebab-case token naming the
 error condition, and `restact_verb`, the verb route in question (the path from the colon onward,
 e.g. `:summarize`). The defined `restact_code` values and their HTTP status codes are:
 
@@ -2240,7 +2240,7 @@ the discovery document's own URL, naming an OpenAPI document that describes the 
 (conventionally `/openapi.json`). A server that advertises it MUST also advertise the
 `openapi-document` feature token, and the referenced document SHOULD carry the companion extension's
 `x-restact` (service-wide) and `x-restact-verb` (per-operation) members so a generic OpenAPI client
-can recover the REST/ACT semantics. The document MUST NOT reveal more than the unauthenticated
+can recover the REST:ACT semantics. The document MUST NOT reveal more than the unauthenticated
 discovery document does. This lets a client discover the OpenAPI description from the server itself
 rather than being handed it out of band; it is a convenience, not a substitute for the discovery
 document or `OPTIONS`.
@@ -2253,19 +2253,19 @@ which is the per-verb authoritative record.
 
 # Relationship to Google AIP and JSON:API
 
-This section is informative. REST/ACT is a compatible extension of the Google API Design Guide:
+This section is informative. REST:ACT is a compatible extension of the Google API Design Guide:
 its object/collection model follows {{AIP122}}; its data-method semantics follow the standard
 methods; its verb invocation adopts {{AIP136}} custom methods, extending them by treating the
 colon-verb as a traversable object rather than a terminal token (AIP-136 is silent on what follows
 a custom method, so this is a non-conflicting superset). Pagination {{AIP158}}, filtering
 {{AIP160}}, field masks {{AIP161}}, and operations {{AIP151}} are adopted as described above. From
-JSON:API {{JSONAPI}}, REST/ACT borrows the optional relationship/HATEOAS representation and the
-`source.pointer` error convention. REST/ACT does not adopt JSON:API as its native representation,
+JSON:API {{JSONAPI}}, REST:ACT borrows the optional relationship/HATEOAS representation and the
+`source.pointer` error convention. REST:ACT does not adopt JSON:API as its native representation,
 nor gRPC-style status objects.
 
 # Security Considerations {#security}
 
-REST/ACT servers execute untrusted, possibly malicious code on behalf of clients. The following
+REST:ACT servers execute untrusted, possibly malicious code on behalf of clients. The following
 risks are inherent and several have no complete solution; implementers MUST treat the runtime as
 part of the trusted computing base and adopt defense in depth.
 
@@ -2350,24 +2350,24 @@ TLS.
 
 This document requests the following registrations (details to be completed in a later revision).
 
-* **Media type** `application/restact+json` for REST/ACT native representations.
+* **Media type** `application/restact+json` for REST:ACT native representations.
 * **Media type** `application/vnd.restact.ui+json` for presentation-verb UI documents
   (`spec/presentation-verbs.md`).
 * A well-known URI {{RFC8615}} `restact` for the discovery document ({{discovery}}).
-* A **"REST/ACT Verb Property Names"** registry (initial entries `code`, `policy`, `meta`),
+* A **"REST:ACT Verb Property Names"** registry (initial entries `code`, `policy`, `meta`),
   registration policy Specification Required {{RFC8126}}.
-* A **"REST/ACT Capability Interfaces"** registry for standard host interfaces ({{capabilities}}),
+* A **"REST:ACT Capability Interfaces"** registry for standard host interfaces ({{capabilities}}),
   registration policy Specification Required.
-* A **"REST/ACT Source Languages"** registry mapping source media types to handling requirements
+* A **"REST:ACT Source Languages"** registry mapping source media types to handling requirements
   ({{languages}}), registration policy Specification Required.
-* A **"REST/ACT Feature Tokens"** registry naming the optional-feature tokens a server advertises in
+* A **"REST:ACT Feature Tokens"** registry naming the optional-feature tokens a server advertises in
   discovery ({{conformance}}, {{discovery}}), registration policy Specification Required; initial
   entries in `spec/registries/feature-tokens.md`. A token names one independently-observable
   optional behavior, names are permanent, and a feature whose contract changes incompatibly takes a
   new token rather than redefining an existing one. This document deliberately does not restate the
   token list inline: the registry file is the single enumeration, mirrored machine-readably by the
   companion OpenAPI extension's `featureToken` enum.
-* A **"REST/ACT Error Codes"** registry for the `restact_code` tokens ({{errors}}), registration
+* A **"REST:ACT Error Codes"** registry for the `restact_code` tokens ({{errors}}), registration
   policy Specification Required, seeded with the values in the {{errors}} table (including
   `forbidden-side-effect`, `invalid-call-graph`, and the `invalid-input`/`invalid-filter`/
   `object-binding`/`unsupported-feature` conditions).
@@ -2376,7 +2376,7 @@ This document requests the following registrations (details to be completed in a
   `urn:restact:params:oauth:token-type:grant-secret` ({{delegated-tokens}}); and the reserved object
   paths `tokens/grants` (and everything beneath it) and `tokens/exchange` under `/v1/`
   ({{delegated-tokens}}).
-* A **"REST/ACT UI Catalog Node Types"** registry for the presentation-verb component catalog
+* A **"REST:ACT UI Catalog Node Types"** registry for the presentation-verb component catalog
   (`spec/presentation-verbs.md`; initial entries in `spec/registries/ui-catalog-nodes.md`),
   registration policy Specification Required, additive-only.
 

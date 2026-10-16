@@ -170,7 +170,7 @@ fn directory_listing(dir: &std::path::Path, req_path: &str) -> Response {
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-<title>/{title} — REST/ACT repo</title><style>\
+<title>/{title} — REST:ACT repo</title><style>\
 :root{{color-scheme:dark}}\
 body{{margin:0;background:#0a0b0d;color:#e9ebef;font:15px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace;padding:48px 28px}}\
 .wrap{{max-width:760px;margin:0 auto}}\

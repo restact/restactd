@@ -12,11 +12,11 @@
 //! Negative control: the label set of the D5 viewed instruments is unchanged
 //! by the aggregation (same allowlist, same overflow behaviour).
 //!
-//! Run: `cargo test -p restact-host --features otel --test adr0100_followup_histograms`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_followup_histograms`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use restact_host::telemetry::metrics_probe::{Kind, MetricsProbe, Point};
+use restactd::telemetry::metrics_probe::{Kind, MetricsProbe, Point};
 
 const HTTP: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0];
 const LONG: &[f64] = &[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];

@@ -24,7 +24,7 @@
 //! `restact.isolation` / `restact.policy.*` rows do not name `metric`; 3b —
 //! no D5 instrument exists, so none of the required instruments is exported.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_c9_table`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

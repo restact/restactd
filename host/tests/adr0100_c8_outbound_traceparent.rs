@@ -16,7 +16,7 @@
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use restact_host::telemetry::{init, outbound_traceparent, TelemetryConfig};
+use restactd::telemetry::{init, outbound_traceparent, TelemetryConfig};
 
 const INHERITED: &str = "00-c8c8000a000000010000000000000001-5a5a000a00000001-01";
 

@@ -46,13 +46,13 @@ start_host() {
 start_host_same() {
   stop_host
   env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:8085 "$@" \
-      ./target/debug/restact-host >"$LOG" 2>&1 &
+      ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to start (see $LOG)"; return 1
 }
 
-[ -x target/debug/restact-host ] || { echo "build first: cargo build -p restact-host" >&2; exit 1; }
+[ -x target/debug/restactd ] || { echo "build first: cargo build -p restactd" >&2; exit 1; }
 
 # JWT minting (HS256), as in reset-test.sh.
 SECRET=ckpt-test-secret
@@ -136,7 +136,7 @@ say "(5) the format stamp guards the root"
 [ -f "$DATA/format.json" ] && ok "restored root carries format.json" || bad "format.json missing after restore"
 stop_host
 printf '%s' '{"format":"something-else/9"}' > "$DATA/format.json"
-env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:8085 ./target/debug/restact-host >"$LOG" 2>&1 &
+env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:8085 ./target/debug/restactd >"$LOG" 2>&1 &
 FOREIGN=$!; sleep 1
 # ADR-0100's F-2 amendment (2026-09-24): open_backends no longer falls back to an
 # ephemeral MemStore on ANY FsStore::open failure (including this foreign

@@ -1,5 +1,5 @@
 //! ADR-0100 C.7a — the process-level harness every `adr0100_c7a_*.rs` pin
-//! shares: spawn the REAL `restact-host` binary (`CARGO_BIN_EXE_restact-host`,
+//! shares: spawn the REAL `restactd` binary (`CARGO_BIN_EXE_restactd`,
 //! built with `--features otel` when the pins run), capture its stderr, drive
 //! a little data-plane traffic, and stop it by SIGTERM or kill.
 //!
@@ -33,7 +33,7 @@
 //!
 //! The identity check below still matters for a DIFFERENT reason than
 //! before: `lib.rs`'s boot line
-//! (`println!("REST/ACT host (spike) on http://{addr}")`, pinned verbatim by
+//! (`println!("REST:ACT host (spike) on http://{addr}")`, pinned verbatim by
 //! `adr0100_c7a_boot_line_and_query.rs` and the print-allowlist pin) is how
 //! `start_in` learns the real port at all — `wait_for_bound_port` reads it
 //! from OUR OWN child's stdout pipe, which no other process can write into
@@ -114,7 +114,7 @@ pub const STRIPPED_ENV: &[&str] = &[
 ];
 
 pub fn base_command(data: &std::path::Path, port: u16) -> Command {
-    let bin = env!("CARGO_BIN_EXE_restact-host");
+    let bin = env!("CARGO_BIN_EXE_restactd");
     let mut cmd = Command::new(bin);
     cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
         .env("RESTACT_DATA_DIR", data)
@@ -197,7 +197,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let (log, reader) = capture(&mut child);
         let (stdout_log, stdout_reader) = capture_stdout(&mut child);
         let port = bound_port::wait_for_bound_port(&mut child, &stdout_log, &log, Duration::from_secs(45));
@@ -211,11 +211,11 @@ impl HostProc {
             }
             if let Ok(Some(st)) = child.try_wait() {
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host exited ({st}) before becoming healthy; stderr:\n{so_far}");
+                panic!("restactd exited ({st}) before becoming healthy; stderr:\n{so_far}");
             }
             if Instant::now() > deadline {
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -328,7 +328,7 @@ pub fn spawn_expect_exit(extra_env: &[(&str, &str)], timeout: Duration) -> (Stri
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restact-host");
+    let mut child = cmd.spawn().expect("spawn restactd");
     let (log, reader) = capture(&mut child);
     // Drained for the whole spawn even though this function never reads it
     // back: `base_command` pipes stdout (for `start_in`'s boot-line read),

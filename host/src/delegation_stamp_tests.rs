@@ -28,9 +28,9 @@
 //!
 //! **Process isolation.** The `*_under_process_isolation` tests run the same
 //! scenario cores with a [`ProcessExecutor`] over an `FsStore` and the real
-//! `restact-host` binary as the worker (the `process_exec.rs` pattern). Run just
-//! them with `cargo test -p restact-host --lib process_isolation`; the host
-//! binary is rebuilt by the test (`cargo build --bin restact-host`), as in
+//! `restactd` binary as the worker (the `process_exec.rs` pattern). Run just
+//! them with `cargo test -p restactd --lib process_isolation`; the host
+//! binary is rebuilt by the test (`cargo build --bin restactd`), as in
 //! `process_exec::tests::host_binary`.
 //!
 //! **Pins where the ADR is silent** (the implementer follows them; escalate, do
@@ -149,9 +149,9 @@ impl W {
             Some(h) => h,
             None => {
                 if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
-                    panic!("RESTACT_REQUIRE_JS=1 but the restact-host binary could not be built");
+                    panic!("RESTACT_REQUIRE_JS=1 but the restactd binary could not be built");
                 }
-                eprintln!("  (skip) restact-host binary not built");
+                eprintln!("  (skip) restactd binary not built");
                 return None;
             }
         };
@@ -3148,7 +3148,7 @@ async fn deleg_stamp_check_reads_liveness_in_a_worker_per_invocation() {
 
 // ---- host binary for the process worker (the process_exec.rs pattern) --------
 
-/// `cargo build --bin restact-host` once, then locate the binary. Copied from
+/// `cargo build --bin restactd` once, then locate the binary. Copied from
 /// `process_exec::tests::build_and_locate_host_binary` (that helper is private to
 /// its module), minus the freshness diagnostic.
 fn host_binary() -> Option<PathBuf> {
@@ -3169,7 +3169,7 @@ fn host_binary() -> Option<PathBuf> {
                 features.push("otel");
             }
             let mut cmd = std::process::Command::new(env!("CARGO"));
-            cmd.args(["build", "--bin", "restact-host"]);
+            cmd.args(["build", "--bin", "restactd"]);
             if !features.is_empty() {
                 cmd.arg(format!("--features={}", features.join(",")));
             }
@@ -3182,10 +3182,10 @@ fn host_binary() -> Option<PathBuf> {
                 .ok()
                 .and_then(|e| e.parent()?.parent().map(PathBuf::from))
             {
-                candidates.push(dir.join("restact-host"));
+                candidates.push(dir.join("restactd"));
             }
-            candidates.push(repo.join("target/debug/restact-host"));
-            candidates.push(repo.join("target/release/restact-host"));
+            candidates.push(repo.join("target/debug/restactd"));
+            candidates.push(repo.join("target/release/restactd"));
             candidates.into_iter().find(|p| p.exists())
         })
         .clone()

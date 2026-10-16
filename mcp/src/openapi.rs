@@ -1,5 +1,5 @@
 //! OpenAPI-derived input/output schemas for discovered verbs (M5 cold-start
-//! affordance): REST/ACT's discovery document (`discovery.rs`) carries no per-verb
+//! affordance): REST:ACT's discovery document (`discovery.rs`) carries no per-verb
 //! JSON Schema — by design, per the draft, verbs are typed at the host, not advertised
 //! to callers — so every tool got the same maximally permissive schema (`tools::
 //! permissive_schema`). An operator who also publishes an OpenAPI document describing
@@ -42,7 +42,7 @@ use serde_json::{Map, Value};
 use crate::discovery::{DiscoveryDoc, VerbKind};
 use crate::host::HostClient;
 
-/// The two schemas (if any) an OpenAPI document contributes for one REST/ACT route.
+/// The two schemas (if any) an OpenAPI document contributes for one REST:ACT route.
 /// Either half may be `None` on its own — e.g. a function with a documented output but
 /// no `requestBody` still gets `output: Some(..)`, `input: None`.
 #[derive(Debug, Clone, Default)]
@@ -259,7 +259,7 @@ fn resolved_schema_is_object(resolved: &Value) -> bool {
 /// D4 output extraction: `responses."200".content`, preferring
 /// `application/restact+json` then `application/json` — note the REVERSED preference
 /// vs. input (`extract_input` prefers plain `application/json` first): a verb's
-/// *response* is where the REST/ACT-native media type is most likely to appear
+/// *response* is where the REST:ACT-native media type is most likely to appear
 /// (`docs/http-api.md`), whereas request bodies in practice are almost
 /// always plain `application/json`. No "first entry" fallback for output (brief: "else
 /// None") — an unrecognized-media-type response is common (any `produces` value) and
@@ -415,7 +415,7 @@ fn parse_document(text: &str) -> anyhow::Result<Value> {
 /// other config errors (config.rs).
 ///
 /// No bearer token on the URL fetch: an OpenAPI document is a public API description,
-/// not a runs-as-caller REST/ACT call — sending the operator's bearer to whatever URL
+/// not a runs-as-caller REST:ACT call — sending the operator's bearer to whatever URL
 /// happens to be configured here would leak it to a third party this module has no
 /// runs-as-caller relationship with.
 pub async fn load(value: &str) -> anyhow::Result<Option<LoadedDoc>> {
@@ -449,7 +449,7 @@ pub async fn load(value: &str) -> anyhow::Result<Option<LoadedDoc>> {
 }
 
 /// Cap on a fetched OpenAPI document's body size (10 MiB — comfortably above any
-/// legitimate REST/ACT service's discovery-derived OpenAPI doc, which is generated, not
+/// legitimate REST:ACT service's discovery-derived OpenAPI doc, which is generated, not
 /// hand-authored). Enforced by actually counting received bytes as they stream in (see
 /// `read_capped_body`), not by trusting a declared `Content-Length` — a hostile host
 /// controls that header too.
@@ -553,7 +553,7 @@ async fn resolve_advertised(host_base_url: &str, discovery_doc: &DiscoveryDoc) -
 }
 
 /// Resolution chain step 3: try `<base>/openapi.json` then `<base>/openapi.yaml`.
-/// Speculative — probing an arbitrary REST/ACT host that simply doesn't publish either
+/// Speculative — probing an arbitrary REST:ACT host that simply doesn't publish either
 /// conventional path is the ordinary case, not a misconfiguration, so a miss (network
 /// error, non-2xx, unparseable body) at either is SILENT, matching `SchemaIndex`'s own
 /// "degrade, don't warn" posture for anything downstream of a missing document.

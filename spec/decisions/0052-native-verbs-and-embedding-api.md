@@ -2,7 +2,7 @@
 status: accepted
 amends: [29]
 summary: >-
-  A verb may be implemented by a trusted host-registered Rust function (a native verb) that participates in resolution, run-as-caller, quota, composition and dispatch like any verb, and that an uploaded verb at the same key shadows. restact-host is also a library: HostBuilder registers native verbs, custom routes and the builtin site.
+  A verb may be implemented by a trusted host-registered Rust function (a native verb) that participates in resolution, run-as-caller, quota, composition and dispatch like any verb, and that an uploaded verb at the same key shadows. restactd is also a library: HostBuilder registers native verbs, custom routes and the builtin site.
 ---
 # ADR-0052 — Native (host-implemented) verbs + the host embedding API (the extension SDK)
 
@@ -16,7 +16,7 @@ functionality as verbs.
 
 The motivating shape is
 **safe extensibility**: a host application — an ActivityPub server, a Salesforce-style CRM, a social
-platform letting users shape their own feed — embeds REST/ACT so its *own users and third parties*
+platform letting users shape their own feed — embeds REST:ACT so its *own users and third parties*
 can extend it with untrusted code that runs against the platform's data, scoped per user. For that to
 work the platform's primitives must be **addressable as verbs** so untrusted verbs can `compose` them
 under run-as-caller + attenuation:
@@ -33,12 +33,12 @@ platform's **trusted** code. Two things are missing in the core:
 1. **A verb whose implementation is a host function** — resolved and invoked like any verb
    (`compose`, the data plane, accessor dispatch, hooks, schedules), under the same run-as-caller /
    ACL / quota / attenuation machinery, but backed by Rust rather than uploaded content.
-2. **An embedding seam.** `restact-host` is a *binary*; an embedding application needs REST/ACT as a
+2. **An embedding seam.** the host was only a *binary*; an embedding application needs REST:ACT as a
    *library* it can register extensions into (native verbs, custom routes, the builtin site) — not a fork of `host/src/`.
 
 This is the **inbound** half of the extensibility story (the platform exposing itself); the outbound
 half is [ADR-0094](0094-mediated-outbound-call.md)'s `RouteContext::mediated_call`. It is the prerequisite that turns
-REST/ACT from "a server you upload verbs to" into "a substrate you embed to make *your* product
+REST:ACT from "a server you upload verbs to" into "a substrate you embed to make *your* product
 programmable."
 
 ## Decision
@@ -85,14 +85,14 @@ lifecycle (ADR-0023) and never hold a `Store` lock across a `compose`.
 
 The library boundary and `HostBuilder` are "Phase 3" and the custom-route hook "Phase 2" in the code's citations.
 
-The `host` crate is both a library (`restact_host`) and the thin `restact-host` binary
-(`main.rs` calls `restact_host::run_default()`). An external crate depends on `restact-host`, builds a `HostBuilder` and calls `restact_host::run(builder)`. A shared `configure_host()` is consumed by BOTH the parent and the process-isolation worker (`run_worker`, the same binary), so native verbs resolve identically in every process. The curated public surface re-exports `HostBuilder`, `RouteContext`/`RouteResponse`/`RouteHandler`, `NativeCtx`, `NativeVerbSpec`, `VerbKind`, `Policy`, `Principal` and `Executor`, and is a churnable `0.x`. `HostBuilder` has three registration methods, all additive and chainable:
+The `host` crate is both a library (`restactd`) and the thin `restactd` binary
+(`main.rs` calls `restactd::run_default()`). An external crate depends on `restactd`, builds a `HostBuilder` and calls `restactd::run(builder)`. A shared `configure_host()` is consumed by BOTH the parent and the process-isolation worker (`run_worker`, the same binary), so native verbs resolve identically in every process. The curated public surface re-exports `HostBuilder`, `RouteContext`/`RouteResponse`/`RouteHandler`, `NativeCtx`, `NativeVerbSpec`, `VerbKind`, `Policy`, `Principal` and `Executor`, and is a churnable `0.x`. `HostBuilder` has three registration methods, all additive and chainable:
 
 - `register_native_verb(spec)` generalizes `bootstrap.rs`; the only new part is that the implementation is a host fn rather than a built artifact.
 - `register_route(method, path, handler)` (Phase 2) mounts non-`/v1` surfaces (WebFinger, ActivityPub actor/inbox) beside the API. The handler is a synchronous `Fn(RouteContext) -> RouteResponse` run on the blocking pool, with a handle to the `Executor` plus the request method/path/query/headers/body. Routes are mounted only in the parent's router, and a `(path, method)` collision panics at build time. Auth resolution is the handler's own concern, with one exception: `custom_route_handler` resolves the principal once for `RouteContext::mediated_call` and never from `RouteContext.headers` ([ADR-0094](0094-mediated-outbound-call.md) A1).
 - `with_builtin_site()` opts a host into the reference host's own demo static site and its `repo_doc` fallback ([ADR-0106](0106-builtin-site-off-by-default.md)). A plain `HostBuilder::new()` mounts none of the site, so an embedder's `/` and the other site pages are free custom-route territory. `RESTACT_BUILTIN_SITE` is a stock-binary variable read only in `configure_host()`, never in `run()`/`serve()`.
 
-The stock `restact-host` binary is the default no-extensions consumer (plus `RESTACT_DEMO_NATIVE` and `RESTACT_BUILTIN_SITE`). An embedding application is its **own crate**, extracted out-of-tree.
+The stock `restactd` binary is the default no-extensions consumer (plus `RESTACT_DEMO_NATIVE` and `RESTACT_BUILTIN_SITE`). An embedding application is its **own crate**, extracted out-of-tree.
 
 ### Sub-decisions worth recording
 
@@ -126,7 +126,7 @@ Reusing the *entire* verb machinery — one resolution path, run-as-caller, ACLs
 attenuated budget — means native and uploaded verbs are uniform to every caller and to `compose`, so
 the platform's surface and a user's extension interoperate seamlessly and safely. Keeping native
 dispatch host-side leaves the frozen WIT untouched (additive, like every capability before it). And
-the library/`HostBuilder` boundary is what makes REST/ACT the *reusable substrate* for safe
+the library/`HostBuilder` boundary is what makes REST:ACT the *reusable substrate* for safe
 extensibility — the embedding platform wraps its extension points instead of forking the host, which
 is the whole Salesforce/Facebook-style value proposition. It generalises a pattern that already
 exists (`bootstrap.rs` seeds verbs at startup) rather than inventing a new one.
@@ -140,7 +140,7 @@ exists (`bootstrap.rs` seeds verbs at startup) rather than inventing a new one.
 - **`executors.rs`**: native verbs run in-process (parent or worker, as the frame dictates); the
   `Executor` seam is unchanged for callers.
 - **`host` crate**: a public `lib.rs` (`HostBuilder` + registration traits + re-exported types);
-  `run()` and `run_worker` both consume it; `restact-host` stays the default no-extensions consumer.
+  `run()` and `run_worker` both consume it; `restactd` stays the default no-extensions consumer.
 - **Discovery**: a native verb appears as an ordinary verb descriptor with `sourceMediaType: application/x-native`; that grants no protocol semantics and is not required for conformance.
 - **Process-isolation parity** is automatic for store-only native verbs (the worker has the code +
   store); parent-only effects ride the existing capture seams.

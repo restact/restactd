@@ -1,7 +1,7 @@
 ---
 status: accepted
 summary: >-
-  REST/ACT is a single tree of objects addressed by path, and the path hierarchy is the
+  REST:ACT is a single tree of objects addressed by path, and the path hierarchy is the
   inheritance chain. A verb resolves by walking from the leaf to the root, runs bound to the leaf,
   and a descendant overrides an inherited verb.
 ---
@@ -17,7 +17,7 @@ via a parent chain, owner + permission bits) is a proven fit.
 
 ## Decision
 
-Unify REST/ACT on a single tree of **objects** addressed by path:
+Unify REST:ACT on a single tree of **objects** addressed by path:
 
 - A resource at a path is an **object**; its representation is its **data** (properties); verbs
   are addressed off it.

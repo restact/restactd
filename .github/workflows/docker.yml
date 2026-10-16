@@ -1,4 +1,4 @@
-# Build + publish the REST/ACT host container image to GHCR — on version tags
+# Build + publish the REST:ACT host container image to GHCR — on version tags
 # ONLY (releases). PRs and main pushes no longer build the image: the Docker
 # build compiles the whole workspace + QuickJS from C (~the most expensive job
 # in the repo), and the Dockerfile itself changes rarely. Use the manual
@@ -18,7 +18,7 @@
 # The -pg variant still reuses the default build's layers via the job-local
 # buildx builder (the Dockerfile orders the WITH_PG-dependent step last).
 #
-# The image is published to ghcr.io/<owner>/<repo>. Because the repo is private
+# The image is published to ghcr.io/<owner>/restactd. Because the repo is private
 # and the first push uses GITHUB_TOKEN, the package is created PRIVATE by
 # default — no extra configuration needed to keep it private.
 
@@ -31,7 +31,7 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  IMAGE_NAME: ${{ github.repository_owner }}/restactd
 
 jobs:
   build:

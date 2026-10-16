@@ -21,7 +21,7 @@ links:
 
 # Discovery-gated optional features
 
-REST/ACT is a small mandatory core plus OPTIONAL features, each advertised as a token in the
+REST:ACT is a small mandatory core plus OPTIONAL features, each advertised as a token in the
 discovery document's `service.features` (`GET /.well-known/restact`). `host/src/discovery.rs`
 builds it — `service_config_json` assembles the `service` block, and the feature list is computed
 from the live configuration, so a feature whose env switch is off (events, schedules, egress, CAS

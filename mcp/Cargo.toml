@@ -7,7 +7,7 @@ edition = "2021"
 rust-version = "1.99"  # = the workspace pin; see mise.toml
 license = "Apache-2.0 OR MIT"
 publish = false
-description = "MCP bridge for REST/ACT hosts: verbs as tools, objects as resources, and a self-extending-toolset demo"
+description = "MCP bridge for REST:ACT hosts: verbs as tools, objects as resources, and a self-extending-toolset demo"
 
 [[bin]]
 name = "verbsmith"
@@ -52,7 +52,7 @@ http = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # M5: parses operator-supplied OpenAPI documents (`VERBSMITH_OPENAPI[_<NAME>]`) for
-# derived tool schemas (openapi.rs) — canonical REST/ACT OpenAPI artifacts are YAML
+# derived tool schemas (openapi.rs) — canonical REST:ACT OpenAPI artifacts are YAML
 # (see `openapi/examples/*.yaml`). NOT `serde_yaml` (the obvious/original
 # crate): it's archived and carries RUSTSEC-2024-0320 (unmaintained advisory);
 # `serde_yaml_ng` is the maintained fork with the same API. M6 (ADR-0054) widened this
@@ -74,7 +74,7 @@ futures-util = "0.3"
 # Already in the workspace lock (tokio/mio/socket2), so no new crate.
 libc = "0.2"
 
-# Mirror the REST/ACT family's security-critical lint posture (the bridge carries the
+# Mirror the REST:ACT family's security-critical lint posture (the bridge carries the
 # caller's bearer token — trusted code); inherited from the workspace root (unsafe
 # forbidden, clippy::all + unwrap/expect/panic denied in production code — see the
 # root Cargo.toml `[workspace.lints]` and clippy.toml, which this crate picks up by

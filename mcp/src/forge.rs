@@ -359,7 +359,7 @@ pub async fn deploy_impl(
             let result = deploy_success_result(&route, &tool_name, body, created, &warnings);
             Ok((result, true))
         }
-        // A REST/ACT problem is the deploy attempt having run and failed at the host
+        // A REST:ACT problem is the deploy attempt having run and failed at the host
         // (unregistered language, invalid source, ...) — a tool-level error the caller
         // should see, same posture as a regular verb call's `Invocation::Problem` in
         // `bridge::call_tool`. No catalog change happened, so `false`.
@@ -398,7 +398,7 @@ pub async fn deploy_impl(
 
 /// The host's registry key for a route, so two spellings the host treats as one verb compare
 /// equal. Mirrors `host/src/registry.rs` and `host/src/wasm_exec/types.rs` (a copy: `mcp/`
-/// does not depend on `restact-host`): split on the LAST `:` (`split_route`), drop empty
+/// does not depend on `restactd`): split on the LAST `:` (`split_route`), drop empty
 /// object-path segments (`split_segments`), and read every `{...}` segment as the one
 /// wildcard, rendered `{id}` (`parse_pattern`/`render_path`, which is how discovery
 /// prints it). A route with no `:` is a verb on the empty object path.
@@ -728,7 +728,7 @@ fn deploy_success_result(
     // M8 section). The invoke_verb pointer is what turns "deployed but uncallable"
     // into a one-call self-verification for a caching client.
     let text = format!(
-        "Deployed '{route}' to the REST/ACT host. It is now callable as MCP tool \
+        "Deployed '{route}' to the REST:ACT host. It is now callable as MCP tool \
          '{tool_name}' once tools/list_changed has been picked up — or immediately \
          via the invoke_verb tool with route '{route}' (no tools/list round-trip \
          needed; use that if '{tool_name}' does not appear in your tool list)."
@@ -753,7 +753,7 @@ fn deploy_success_result(
 
 fn delete_success_result(route: &str, tool_name: &str) -> CallToolResult {
     let text = format!(
-        "Deleted '{route}' from the REST/ACT host. MCP tool '{tool_name}' will stop \
+        "Deleted '{route}' from the REST:ACT host. MCP tool '{tool_name}' will stop \
          being listed once tools/list_changed has been picked up."
     );
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);

@@ -8,7 +8,7 @@ summary: >-
 
 ## Context
 
-REST/ACT has no credential weaker than a full principal. Every authenticated bearer carries the
+REST:ACT has no credential weaker than a full principal. Every authenticated bearer carries the
 principal's complete authority over everything its policy reaches: `Principal`
 (`host/src/auth.rs`) carries `subject`/`scopes`/`roles`/`groups`/`claims` and no path dimension;
 the identity chain (trusted headers → OIDC/JWKS → HS256 bearer) yields a full principal on every

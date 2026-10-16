@@ -7,7 +7,7 @@ behind these choices, see [`spec/concepts.md`](../spec/concepts.md) and the
 
 ## Repository layout (components)
 
-REST/ACT is a protocol *and* a Rust reference implementation. The repo is organized so the
+REST:ACT is a protocol *and* a Rust reference implementation. The repo is organized so the
 protocol artifacts (spec, contract, schema, conformance) are independent of the particular server
 that implements them.
 
@@ -58,7 +58,7 @@ The reference server has two planes — a **management plane** (deploy and confi
 
 | Module | Responsibility |
 |---|---|
-| **`lib.rs`** | The **library crate root** + axum HTTP layer: the `run`/`run_default` entry points (the embedding boundary — [Building Applications](building-applications.md), [ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md)), `run_worker`, routing/dispatch (`handle_v1`), discovery, the `:verb/{code,policy,meta,props}` management plane, async operations, RFC 9457 error mapping, the static site + curated in-repo doc serving, verb bootstrap, the `HostBuilder` + `register_route` adapter, and the per-concern handler modules (`discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs`, `registrations.rs`). **`main.rs`** is a 3-line binary that calls `restact_host::run_default()`. |
+| **`lib.rs`** | The **library crate root** + axum HTTP layer: the `run`/`run_default` entry points (the embedding boundary — [Building Applications](building-applications.md), [ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md)), `run_worker`, routing/dispatch (`handle_v1`), discovery, the `:verb/{code,policy,meta,props}` management plane, async operations, RFC 9457 error mapping, the static site + curated in-repo doc serving, verb bootstrap, the `HostBuilder` + `register_route` adapter, and the per-concern handler modules (`discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs`, `registrations.rs`). **`main.rs`** is a 3-line binary that calls `restactd::run_default()`. |
 | **`wasm_exec.rs` + `wasm_exec/`** | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm` WIT world). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), the gated `object`/`event`/`identity` capabilities, and data-property enforcement. **Native (host-implemented) verbs** ([ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md)) are a `DeployedVerb` kind `invoke_core` dispatches to a Rust fn via `wasm_exec/native.rs`'s `NativeCtx` — the trusted analogue of the sandbox host state, reusing the same capability cores. The **JavaScript/Python tiers** ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)/[ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md)) register a shared QuickJS / monty **runner** component and *interpret* the stored source under the same limits/capabilities (no per-upload compilation). |
 | **`registry.rs`** | Verb resolution, keyed on `(object-path-pattern, verb)` with an ancestor walk. `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component `hash` (or, for a script verb, the shared runner + a `source_sha256`; or a `native` handle), `imports`, `allowed_calls`, and the `PropertyDef` declarations. A native verb is a **default** an uploaded verb at the same key shadows (`most_specific` ranks `(specificity, is_uploaded)`). |
 | **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, per-object attribute `state/` + an `objects.json` path index; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered `query(prefix/order_by/predicate/cursor)` primitive ([ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md)) backs `GET /v1` + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on PostgreSQL (`pg/store.rs`, feature `postgres`). Binary **object values** reuse the blob store via a `$blob` attribute reference. |
@@ -122,7 +122,7 @@ the tree). The host mediates every edge, deny-by-default:
    denial-of-wallet defense).
 4. **Bounds** — max depth, max fan-out, and host-side cycle detection (a cycle → `508`).
 5. **Side-effect rule** — functions chain freely; actions chain only when declared.
-6. **Cross-server composition** is just REST/ACT calling REST/ACT over HTTP — the protocol is
+6. **Cross-server composition** is just REST:ACT calling REST:ACT over HTTP — the protocol is
    recursive.
 
 ### Identity: runs-as-caller

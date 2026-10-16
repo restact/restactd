@@ -1,7 +1,7 @@
-# Spec gaps — what the MCP bridge wants from REST/ACT
+# Spec gaps — what the MCP bridge wants from REST:ACT
 
-Gaps in the REST/ACT standard surfaced while building verbsmith: things the bridge needs that
-the draft doesn't specify, ambiguities, or places where MCP semantics and REST/ACT semantics
+Gaps in the REST:ACT standard surfaced while building verbsmith: things the bridge needs that
+the draft doesn't specify, ambiguities, or places where MCP semantics and REST:ACT semantics
 don't line up. Convention mirrors the moo-code repo's HOST-REQUESTS.md — each entry states what was
 needed, the recommended spec/host change and why, and the interim workaround the bridge uses;
 entries are updated in place when the spec or host resolves them (cite the ADR/commit).
@@ -21,7 +21,7 @@ over additions to the mandatory core — see spec/README.md).
 
 ## (a) Verb input schemas for tool descriptors — OPEN
 
-**Wanted:** MCP `tools/list` requires a JSON Schema `inputSchema` per tool; REST/ACT verb
+**Wanted:** MCP `tools/list` requires a JSON Schema `inputSchema` per tool; REST:ACT verb
 descriptors (`x-restact-verb`) declare kind/capabilities/callGraph but nothing about the input
 payload shape, so the bridge can only advertise a permissive object schema and agents lose
 parameter guidance/validation.
@@ -66,7 +66,7 @@ both describing.
 **Recommended:** reconcile the two names in the spec sources themselves — either update the
 draft's prose to say `defaultCapabilities` (matching the OpenAPI schema, which is generated and
 harder to informally drift) or update the OpenAPI schema to `limits` (matching the draft's
-narrative section) — whichever the REST/ACT maintainers consider the "real" name going forward,
+narrative section) — whichever the REST:ACT maintainers consider the "real" name going forward,
 recorded via an ADR the way other naming decisions are (`spec/decisions/`).
 
 **Interim:** `openapi/x-restact-extension.schema.json` (`$defs.serviceConfig`) is
@@ -115,7 +115,7 @@ serve itself, or to pin a specific version); it is no longer the ONLY way to get
 
 ## (d) No standardized runtime authoring/binding documentation — OPEN
 
-**Wanted:** a REST/ACT-standard, host-agnostic reference for *how* to author a verb against the
+**Wanted:** a REST:ACT-standard, host-agnostic reference for *how* to author a verb against the
 frozen `rest-act:plugin@0.1.0` WIT contract — the `invoke(input)` entry point, the verb-name
 grammar, the accepted source languages, the `obj`/`caller`/`compose`/`event` interfaces a
 component may import — so an agent (or a human) doesn't have to reverse-engineer it from a
@@ -129,7 +129,7 @@ addressing rules plus trial and error against a live host.
 
 **Interim:** an embedded static markdown resource, `verbsmith:guide/authoring`
 (`src/guide.rs`/`src/guide/*.md`), covering the JS reference tier specifically. This is
-necessarily bridge-authored and JS-tier-specific rather than a REST/ACT-standard, host-agnostic
+necessarily bridge-authored and JS-tier-specific rather than a REST:ACT-standard, host-agnostic
 reference — a Python-tier host, or a future third source language, would need its own section
 added by hand, not derived from anything the spec itself declares.
 

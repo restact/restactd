@@ -70,7 +70,7 @@ if [ -n "$ALICE" ]; then JWT_SECRET_VAL="$SECRET"; else JWT_SECRET_VAL=""; fi
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
 say "Build host, conformance runner, and fixtures"
-cargo build -p restact-host -p restact-conformance >/dev/null 2>&1 || { echo "native build failed"; exit 2; }
+cargo build -p restactd -p restact-conformance >/dev/null 2>&1 || { echo "native build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 ( cd examples/word-count && cargo component build --release >/dev/null 2>&1 ) || { echo "word-count build failed"; exit 2; }
 ( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
@@ -135,13 +135,13 @@ run_against() {
 # restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
 # Backend 1: in-process (default in-memory store), HS256 auth enabled.
 run_against "in-process executor" \
-  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
+  env RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$JWT_SECRET_VAL" RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 
 # Backend 2: per-request worker process isolation (needs a durable data dir).
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
 run_against "process-isolation worker (ADR-0019)" \
   env RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" RESTACT_JWT_SECRET="$JWT_SECRET_VAL" \
-  RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host
+  RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 rm -rf "$DATA"
 
 [ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend (host log kept: $LOG)"

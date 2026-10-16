@@ -1,4 +1,4 @@
-# Formal Verification of the REST/ACT Host — Feasibility Research
+# Formal Verification of the REST:ACT Host — Feasibility Research
 
 **Status:** research report for future consideration — no verification work has been started.
 **Date:** 2026-07-19.
@@ -11,7 +11,7 @@ Confidence labels below are per-claim outcomes of that verification pass.
 
 ## Bottom line
 
-**Formally verifying core security guarantees of the REST/ACT host is technically feasible and
+**Formally verifying core security guarantees of the REST:ACT host is technically feasible and
 practically achievable today — for a specific and valuable subset.** AI-assisted formal
 verification of Rust crossed a practicality threshold in 2024–2026, but only for *pure,
 synchronous, loop-light* code. The host is unusually well-shaped for it: the C1/C2 enforcement
@@ -79,7 +79,7 @@ Hifitime 6), including:
 [Kani Firecracker case study] with the public fix commit `7909c5e`)*: Kani applied to
 Firecracker's **I/O rate limiter** found five bugs, the most significant a **rounding error
 letting guests exceed their prescribed I/O bandwidth** (by up to 0.01%, timing-dependent and
-untestable deterministically) — precisely the bug class REST/ACT's fuel/quota debit arithmetic
+untestable deterministically) — precisely the bug class REST:ACT's fuel/quota debit arithmetic
 could harbor. Kani harnesses on Firecracker's **VirtIO stack** found that an untrusted guest
 could configure a virtio queue partially overlapping the MMIO region, crashing Firecracker on
 boot — a guest-triggered **DoS at the trust boundary** (note: a DoS, *not* a sandbox escape;
@@ -141,7 +141,7 @@ invariant discovery, and choice of mathematical abstractions remain human proof-
 tasks. (The dissent: AI *can* discover invariants on small benchmarks — AutoVerus >90% includes
 invariants; NeuroInv 99.5% on 150 Java programs — but no credible source shows AI performing
 spec design or abstraction selection for real systems software; vericoding benchmarks report
-only 44.2% (Verus) / 26.8% (Lean) for end-to-end spec+proof.) For REST/ACT this means the
+only 44.2% (Verus) / 26.8% (Lean) for end-to-end spec+proof.) For REST:ACT this means the
 expensive step is writing correct specs for properties like C1 ("the object capability never
 exceeds caller authority") or C2 (function purity) — AI then discharges much of the proof labor,
 with the verifier catching AI spec errors inconsistent with the code.
@@ -263,7 +263,7 @@ modules; densest: `store.rs` 28, `oidc.rs` 25, `policy.rs`/`auth.rs`/`registry.r
 
 ---
 
-## Part 3 — Feasibility tiers for the REST/ACT host
+## Part 3 — Feasibility tiers for the REST:ACT host
 
 Synthesis-level inference (confidence: medium — the mapping to this host is judgment layered on
 the verified claims above, not itself a source-verified claim).
@@ -357,7 +357,7 @@ Plain-Kani annotation of existing code — no dialect rewrite, no architecture c
 
 1. **What did the verified access-control precedents actually cost?** No effort-calibration
    claims (Cedar's Lean effort, seL4 person-years, VeriWasm, s2n/HACL*) survived verification —
-   so "person-months for a Cedar-style verified policy kernel over REST/ACT's matcher
+   so "person-months for a Cedar-style verified policy kernel over REST:ACT's matcher
    vocabulary" is unknown.
 2. **Is there any practical tooling for information-flow / non-interference in Rust** — e.g.
    proving a lifecycle hook cannot exfiltrate the triggering caller's identity, or
@@ -369,7 +369,7 @@ Plain-Kani annotation of existing code — no dialect rewrite, no architecture c
    source addresses sound composition for tokio-based hosts.
 4. **How do LLM agents perform on spec *inference* (not proof completion) for unspecified
    production code at repository scale** — i.e. what fraction of the Hifitime workflow transfers
-   to a codebase with cross-module invariants like REST/ACT's registry/policy/store interplay,
+   to a codebase with cross-module invariants like REST:ACT's registry/policy/store interplay,
    where Asterinas showed 10 of 15 state-machine transitions failing on incorrect specs?
 
 ---

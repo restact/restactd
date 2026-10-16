@@ -50,7 +50,7 @@ pub(crate) mod metrics {
 
         fn meter() -> &'static Meter {
             static METER: OnceLock<Meter> = OnceLock::new();
-            METER.get_or_init(|| opentelemetry::global::meter("restact-host"))
+            METER.get_or_init(|| opentelemetry::global::meter("restactd"))
         }
 
         fn poisoned<T>(e: std::sync::PoisonError<T>) -> T {
@@ -474,13 +474,13 @@ fn env_nonempty(key: &str) -> Option<String> {
 /// rather than a single bare `restact` prefix (which would ALSO admit any
 /// future `restact`-*named* third-party dependency, e.g. a hypothetical
 /// `restactor`/`restact_x` crate, with no boundary check at all):
-/// `restact_host=info` admits every `::`-separated module-path target this
-/// crate mints (`"restact_host::…".starts_with("restact_host")`), which is
+/// `restactd=info` admits every `::`-separated module-path target this
+/// crate mints (`"restactd::…".starts_with("restactd")`), which is
 /// every facade span including the router-wide `http.server` span (its
-/// target is `restact_host::telemetry::facade` — the span's NAME is
+/// target is `restactd::telemetry::facade` — the span's NAME is
 /// `http.server`, not its target; no facade `info_span!` overrides
 /// `target:`, so a separate `http.server=info` entry admitted nothing that
-/// `restact_host=info` did not already cover, and is dropped here);
+/// `restactd=info` did not already cover, and is dropped here);
 /// `restact.=info` (the trailing dot is significant — it IS the target,
 /// parsed as a plain `str::starts_with` match against the literal target
 /// `restact.`, exactly what `facade::EXPORT_TARGET_PREFIX` holds) admits
@@ -494,7 +494,7 @@ fn env_nonempty(key: &str) -> Option<String> {
 /// (`host/tests/adr0100_telemetry_boot.rs`) and
 /// `default_filter_restact_dot_prefix_admits_custom_targets_rejects_non_dot_restact_prefix`
 /// (this module's `tests`, below) pin this process-level and unit-level.
-pub const DEFAULT_LOG_FILTER: &str = "warn,restact_host=info,restact.=info";
+pub const DEFAULT_LOG_FILTER: &str = "warn,restactd=info,restact.=info";
 
 impl TelemetryConfig {
     /// Read every ADR-0100 telemetry knob from the process environment.
@@ -945,7 +945,7 @@ fn install_subscriber(config: &TelemetryConfig) -> Result<Installed, TelemetryEr
 /// The module path of every span the facade (`telemetry::facade`) mints —
 /// none of its `info_span!` invocations overrides `target:`, so each one's
 /// target is simply the module path of its call site, evaluated HERE, in the
-/// PARENT module (`restact_host::telemetry`). Hoisted out of
+/// PARENT module (`restactd::telemetry`). Hoisted out of
 /// [`export_filter`] (ADR-0100 ruling 9, C.7b) so the log appender
 /// (`otlp::log_layer`, below) can identify a facade-minted span by the SAME
 /// constant, never a second `concat!` spelling.
@@ -957,7 +957,7 @@ const FACADE_TARGET: &str = concat!(module_path!(), "::facade");
 /// admitted: (1) every span the facade (`telemetry::facade`) mints — none of
 /// its `info_span!` invocations overrides `target:`, so each one's target is
 /// simply the module path of its call site, `concat!(module_path!(),
-/// "::facade")` evaluated here in the PARENT module, `restact_host::telemetry`
+/// "::facade")` evaluated here in the PARENT module, `restactd::telemetry`
 /// — and (2) any event explicitly targeted at `restact.<area>` (today
 /// `restact.access`, `lib.rs`'s `TARGET_ACCESS`, and `restact.sse`,
 /// `lib.rs`'s `TARGET_SSE`; stage C will add more under the same prefix) —
@@ -2770,7 +2770,7 @@ mod otlp {
             SdkTracerProvider::builder()
                 .with_sampler(Sampler::AlwaysOn)
                 .build()
-                .tracer("restact-host")
+                .tracer("restactd")
         }
 
         /// The `TRACEPARENT` a `RESTACT_WORKER` child inherited, parsed
@@ -3269,7 +3269,7 @@ mod otlp {
         pub(super) fn tracer(&self) -> Option<SdkTracer> {
             self.tracer_provider
                 .as_ref()
-                .map(|p| p.tracer("restact-host"))
+                .map(|p| p.tracer("restactd"))
         }
 
         /// ADR-0100 ruling 9 (C.7b): the `SdkLogger` [`log_layer`] emits
@@ -3277,7 +3277,7 @@ mod otlp {
         pub(super) fn logger(&self) -> Option<SdkLogger> {
             self.log_provider
                 .as_ref()
-                .map(|p| p.logger("restact-host"))
+                .map(|p| p.logger("restactd"))
         }
 
         pub(super) fn boot_line(&self) -> &str {
@@ -4373,7 +4373,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(line).expect("valid JSON line");
         assert_eq!(v["message"], "hello world");
         assert_eq!(v["level"], "INFO");
-        assert_eq!(v["target"], "restact_host::telemetry::tests");
+        assert_eq!(v["target"], "restactd::telemetry::tests");
         assert_eq!(v["fields"]["answer"], 42);
         assert_eq!(v["trace_id"], "");
         assert_eq!(v["span_id"], "");
@@ -4416,7 +4416,7 @@ mod tests {
         // Canonical top-level values must be the REAL ones, untouched.
         assert_eq!(v["level"], "INFO", "real level must survive: {v}");
         assert_eq!(
-            v["target"], "restact_host::telemetry::tests",
+            v["target"], "restactd::telemetry::tests",
             "real target must survive: {v}"
         );
         assert_ne!(
@@ -4588,7 +4588,7 @@ mod tests {
     /// subscriber `init` installs (same isolation as the tests above).
     /// Mutation: drop `restact.=info` from `DEFAULT_LOG_FILTER` and this
     /// goes RED, because `restact.access`/`restact.sse`/`restact.worker`
-    /// stop being admitted — `restact_host=info`'s module-path prefix does
+    /// stop being admitted — `restactd=info`'s module-path prefix does
     /// not cover a `.`-separated custom target.
     #[test]
     fn default_filter_restact_dot_prefix_admits_custom_targets_rejects_non_dot_restact_prefix() {
@@ -4633,8 +4633,8 @@ mod tests {
             !text.contains("bare-restact-prefix-no-dot-must-be-rejected"),
             "a target that merely starts with the letters \"restact\" but has no dot and is not \
              this crate's own module path must NOT be admitted by restact.=info — only a literal \
-             \"restact.\" prefix match should pass, and restact_host=info does not cover it \
-             either (it starts with \"restact_host\", not \"restact_other\"): {text:?}"
+             \"restact.\" prefix match should pass, and restactd=info does not cover it \
+             either (it starts with \"restactd\", not \"restact_other\"): {text:?}"
         );
     }
 

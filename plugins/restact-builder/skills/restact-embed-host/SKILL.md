@@ -1,9 +1,9 @@
 ---
 name: restact-embed-host
-description: Embed the REST/ACT restact-host as a Rust library to build a trusted platform on top of it. Use when the task is to embed restact-host, register native verbs (host-implemented, in-binary trusted verbs), add custom HTTP routes (register_route) for non-/v1 URLs like WebFinger or ActivityPub, or apply the two-tier trusted-platform/untrusted-experience "sigilverse"-style pattern where a Rust binary exposes privileged primitives that sandboxed uploaded verbs compose but cannot bypass. Covers HostBuilder (run, run_default, register_native_verb, register_route), NativeCtx, the deterministic-builder rule under process isolation, and when to embed versus run the stock binary.
+description: Embed the REST:ACT restactd as a Rust library to build a trusted platform on top of it. Use when the task is to embed restactd, register native verbs (host-implemented, in-binary trusted verbs), add custom HTTP routes (register_route) for non-/v1 URLs like WebFinger or ActivityPub, or apply the two-tier trusted-platform/untrusted-experience "sigilverse"-style pattern where a Rust binary exposes privileged primitives that sandboxed uploaded verbs compose but cannot bypass. Covers HostBuilder (run, run_default, register_native_verb, register_route), NativeCtx, the deterministic-builder rule under process isolation, and when to embed versus run the stock binary.
 ---
 
-# Embedding restact-host as a Rust library
+# Embedding restactd as a Rust library
 
 > If the rest_act repo is checked out, prefer its canonical docs (`docs/`, `spec/`) — the references bundled here are self-contained distillations for when it is not.
 
@@ -11,7 +11,7 @@ Embed the host when your platform must do something an *uploaded* verb can't be 
 directly: talk to another server (federation, outbound HTTP), serve a non-`/v1` URL
 (WebFinger, an ActivityPub actor document), or expose a privileged primitive (a cross-user
 indexed query) that users may **compose but not bypass**. If everything fits into uploaded
-verbs over object data, do **not** embed — run the stock `restact-host` binary and deploy
+verbs over object data, do **not** embed — run the stock `restactd` binary and deploy
 verbs to it (see the `restact-publish-verbs` skill in the restact-client plugin, if
 installed).
 
@@ -26,21 +26,21 @@ installed).
 The platform exposes **primitives**; users **compose** them. A native `feed:candidates`
 does the privileged work (an indexed query over everyone's posts, run as the caller); an
 uploaded `timeline:rank` calls it and re-orders however the user likes — bounded by fuel,
-run as the user, never touching another user's private data. This is what makes REST/ACT a
+run as the user, never touching another user's private data. This is what makes REST:ACT a
 substrate for *user-programmable products*.
 
 ## Setup
 
-`restact-host` and `restact-sdk` are **not on crates.io** — depend on the repo:
+`restactd` and `restact-sdk` are **not on crates.io** — depend on the repo:
 
 ```toml
 [dependencies]
-restact-host = { path = "../rest_act/host" }   # or a git dep (rev-pinned)
+restactd = { path = "../rest_act/host" }   # or a git dep (rev-pinned)
 anyhow = "1"
 ```
 
 Your binary is a thin entry, exactly like the stock one. The stock binary is literally
-`fn main() -> anyhow::Result<()> { restact_host::run_default() }`.
+`fn main() -> anyhow::Result<()> { restactd::run_default() }`.
 
 See `references/embedding-example.rs` for a minimal `main.rs` (one native verb + one custom
 route) and `references/hostbuilder.md` for the full distilled API.
@@ -50,14 +50,14 @@ route) and `references/hostbuilder.md` for the full distilled API.
 1. **Build a `HostBuilder`** with `HostBuilder::new()`, chaining `.register_native_verb(...)`,
    `.register_route(...)`, and (opt-in) `.with_builtin_site()`. All three are chainable and
    return `Self`.
-2. **Serve** with `restact_host::run(builder)` — it opens the configured backends (the same
+2. **Serve** with `restactd::run(builder)` — it opens the configured backends (the same
    `RESTACT_*` env vars as the stock host), applies your builder, bootstraps, and serves.
    Every operational knob stays in the host config; embedding only *adds* verbs, routes, and
    (opt-in) the reference host's own demo site.
 
 ```rust
 use std::sync::Arc;
-use restact_host::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
+use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
 fn main() -> anyhow::Result<()> {
     let builder = HostBuilder::new()
@@ -66,7 +66,7 @@ fn main() -> anyhow::Result<()> {
             NativeVerbSpec::new(VerbKind::Function, Policy::default_for("anonymous")),
             Arc::new(|ctx: &mut NativeCtx| Ok(b"[]".to_vec())),
         );
-    restact_host::run(builder)
+    restactd::run(builder)
 }
 ```
 

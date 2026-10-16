@@ -60,7 +60,7 @@ start_host() {
   [ "$mode" = "-" ] && bind_env="RESTACT_OBJECT_BINDING_UNSET=1"   # "-" = leave the binding unset (restact#282)
   env -u RESTACT_OBJECT_BINDING "$bind_env" RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
       RESTACT_RENDER_WASM="$RENDER" "$@" \
-      ./target/debug/restact-host >"$LOG" 2>&1 &
+      ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to start (mode=$mode; see $LOG)"; return 1
@@ -161,7 +161,7 @@ fresh_key_gate() {
 }
 
 say "Build host + guests"
-cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 ( cd examples/render-html && cargo component build --release >/dev/null 2>&1 ) || echo "  (warn) render-html build failed — renderHTML checks will skip"
 

@@ -1,5 +1,5 @@
 # Local development harness for the OpenBao secrets backend (ADR-0087 D2,
-# tranche b): ONE OpenBao dev-mode server + one REST/ACT host node configured to
+# tranche b): ONE OpenBao dev-mode server + one REST:ACT host node configured to
 # use it as RESTACT_SECRETS_URL. Deliberately mirrors docker-compose.postgres.yml's
 # shape (same header structure, same "out of CI" posture) — see that file for the
 # active-active demo this one does NOT attempt to be.

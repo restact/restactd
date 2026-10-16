@@ -1,13 +1,13 @@
 ---
 name: restact-conformance-validation
-description: Validate a REST/ACT implementation against the spec. Use when checking protocol compliance of a restact server, validating its /.well-known/restact discovery document against the x-restact schema, or running the black-box conformance suite (restact-conformance, RESTACT_BASE_URL). Covers the two-step ladder — a cheap live discovery-vs-schema check, then the full feature-gated conformance run — and how to read PASS/FAIL/WARN/SKIP results, including why an unadvertised optional feature is a SKIP (not a FAIL) under the small-core / advertised-optional-features model. For any server that speaks REST/ACT, not just the reference host.
+description: Validate a REST:ACT implementation against the spec. Use when checking protocol compliance of a restact server, validating its /.well-known/restact discovery document against the x-restact schema, or running the black-box conformance suite (restact-conformance, RESTACT_BASE_URL). Covers the two-step ladder — a cheap live discovery-vs-schema check, then the full feature-gated conformance run — and how to read PASS/FAIL/WARN/SKIP results, including why an unadvertised optional feature is a SKIP (not a FAIL) under the small-core / advertised-optional-features model. For any server that speaks REST:ACT, not just the reference host.
 ---
 
-# Validating a REST/ACT implementation
+# Validating a REST:ACT implementation
 
 > If the rest_act repo is checked out, prefer its canonical docs (`docs/`, `spec/`) — the references bundled here are self-contained distillations for when it is not.
 
-Conformance is defined **black-box**: a runner drives any REST/ACT server over HTTP, reads its
+Conformance is defined **black-box**: a runner drives any REST:ACT server over HTTP, reads its
 `/.well-known/restact` discovery document to learn which optional features it advertises, and
 asserts the mandatory core plus each advertised feature. It is the executable definition of
 "compliant." Validate in two steps, cheapest first.
@@ -56,7 +56,7 @@ The exit code is non-zero on any **FAIL**. WARN and SKIP do not fail the run.
 
 ## The advertised-features gating model — the key idea
 
-REST/ACT is a **small mandatory core + advertised optional features**. The suite tests an
+REST:ACT is a **small mandatory core + advertised optional features**. The suite tests an
 optional feature **only if the server advertises it** in `service.features`; an unadvertised
 optional feature is **SKIPPED, not FAILED**. This is deliberate and load-bearing:
 

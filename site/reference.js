@@ -1,4 +1,4 @@
-// REST/ACT reference page — the "live" parts: the running host's discovery
+// REST:ACT reference page — the "live" parts: the running host's discovery
 // document, a conformance self-check derived from it, and the frozen WIT
 // contract rendered inline. Same-origin fetches only (the site is served by the
 // host), so no base-URL field is needed.

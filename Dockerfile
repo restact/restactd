@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 #
-# REST/ACT host image. Multi-stage:
+# REST:ACT host image. Multi-stage:
 #   builder  — rust:1-bookworm: native host binary + the wasm verb guests / the
 #              shared JS & Python runner components (cargo-component).
 #   runtime  — debian:bookworm-slim: same glibc as the builder, non-root, with
@@ -102,10 +102,10 @@ ARG WITH_PG=false
 ARG WITH_OPENBAO=false
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build -p restact-host --release \
+    cargo build -p restactd --release \
       $([ "$WITH_PG" = true ] && echo --features postgres) \
       $([ "$WITH_OPENBAO" = true ] && echo --features openbao) && \
-    cp target/release/restact-host /restact-host
+    cp target/release/restactd /restactd
 
 # ---- Runtime: debian:bookworm-slim (same glibc as the builder) ---------------
 FROM debian:bookworm-slim AS runtime
@@ -122,7 +122,7 @@ RUN useradd --system --uid 10001 --create-home --home-dir /home/restact restact
 
 WORKDIR /app
 
-COPY --from=builder /restact-host        /usr/local/bin/restact-host
+COPY --from=builder /restactd        /usr/local/bin/restactd
 
 # wasm artifacts at their natural relative paths so the host's default
 # RESTACT_*_WASM paths resolve with cwd=/app.
@@ -156,7 +156,7 @@ ENV RESTACT_BIND=0.0.0.0:8080 \
     RUST_BACKTRACE=1
 # Process isolation (ADR-0019) is OFF by default. Enable per-request worker
 # isolation with: docker run -e RESTACT_ISOLATION=process ...
-# (RESTACT_DATA_DIR is already set; it re-execs /usr/local/bin/restact-host).
+# (RESTACT_DATA_DIR is already set; it re-execs /usr/local/bin/restactd).
 
 EXPOSE 8080
 
@@ -165,4 +165,4 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=40s --retries=3 \
 
 # cwd stays /app (WORKDIR) so relative default paths resolve, and repo_doc
 # resolves when RESTACT_BUILTIN_SITE=1 is set (ADR-0106).
-ENTRYPOINT ["restact-host"]
+ENTRYPOINT ["restactd"]

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>REST/ACT · reference</title>
-  <meta name="description" content="The REST/ACT developer surface: the live discovery document, the Internet-Draft, the OpenAPI x-restact extension, the frozen WIT contract, the conformance suite, and the ADRs.">
+  <title>REST:ACT · reference</title>
+  <meta name="description" content="The REST:ACT developer surface: the live discovery document, the Internet-Draft, the OpenAPI x-restact extension, the frozen WIT contract, the conformance suite, and the ADRs.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -88,7 +88,7 @@
     <div class="wrap">
       <h2><span class="num">03</span>OpenAPI <code class="inline">x-restact</code> extension</h2>
       <p class="section-lede">An OpenAPI 3.1 extension that lets an ordinary OpenAPI document carry the
-        machine-readable verb declarations REST/ACT needs — aligned field-for-field with the frozen
+        machine-readable verb declarations REST:ACT needs — aligned field-for-field with the frozen
         WIT contract below. The live discovery document in §01 is an instance of its
         <code class="inline">info.x-restact</code> and <code class="inline">x-restact-verb</code>
         shapes.</p>
@@ -162,7 +162,7 @@
     <div class="wrap">
       <h2><span class="num">05</span>Conformance</h2>
       <p class="section-lede"><code class="inline">restact-conformance</code> is a black-box runner that
-        drives <em>any</em> REST/ACT server over HTTP and asserts spec behavior — the executable
+        drives <em>any</em> REST:ACT server over HTTP and asserts spec behavior — the executable
         definition of &ldquo;compliant.&rdquo; It follows the draft's <strong>small core + advertised
         optional features</strong> model: it always checks the mandatory core, then each optional
         feature the server advertises. Unadvertised features are <em>skipped</em>, not failed

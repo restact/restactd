@@ -1,9 +1,9 @@
 ---
 name: restact-data-plane
-description: Read and write object data on a REST/ACT (restact) server — the noun side. Use for PUT/GET/DELETE /v1/<obj>, storing JSON properties or binary blobs, setting object $policy and $owner, listing objects with GET /v1 pageSize/pageToken/filter, ETag conditional requests, or subscribing to live object events over SSE (Accept: text/event-stream).
+description: Read and write object data on a REST:ACT (restact) server — the noun side. Use for PUT/GET/DELETE /v1/<obj>, storing JSON properties or binary blobs, setting object $policy and $owner, listing objects with GET /v1 pageSize/pageToken/filter, ETag conditional requests, or subscribing to live object events over SSE (Accept: text/event-stream).
 ---
 
-# REST/ACT object data (the noun)
+# REST:ACT object data (the noun)
 
 > **Prefer the bundled MCP tools when available.** This plugin ships the
 > `restact` MCP server (the verbsmith bridge, launched via `.mcp.json`) — its

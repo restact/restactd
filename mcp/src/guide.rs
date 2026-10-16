@@ -31,7 +31,7 @@ pub(crate) fn resource() -> rmcp::model::Resource {
     rmcp::model::Resource::new(GUIDE_URI, "verbsmith-authoring-guide")
         .with_mime_type("text/markdown")
         .with_description(
-            "How to author, deploy, and call REST/ACT verbs through this bridge: the \
+            "How to author, deploy, and call REST:ACT verbs through this bridge: the \
              forge workflow, the input/output contract, verb-name grammar, and worked \
              JavaScript examples.",
         )

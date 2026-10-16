@@ -22,7 +22,7 @@
 //!
 //! | Site | Pre-init reachable | Path |
 //! |---|---|---|
-//! | `lib.rs:612` `"restact: register_route ignored -- invalid HTTP method {method:?}"` | **YES** | `HostBuilder::register_route` executes its body IMMEDIATELY when an embedder calls it while building the `HostBuilder` value -- e.g. tabularasa's own `main.rs::build_host_builder()` chains `.register_route(...)` calls BEFORE ever calling `restact_host::run(builder)`. `run()` is the ONLY place `telemetry::init` is called (`lib.rs:916`). So an embedder that passes an unparseable HTTP method string to `.register_route` before calling `run` hits this `eprintln!` with NO subscriber installed -- converting it to a `tracing` event would SILENTLY LOSE the diagnostic (a regression from today's always-printed `eprintln!`), exactly the failure mode ruling P warns about. |
+//! | `lib.rs:612` `"restact: register_route ignored -- invalid HTTP method {method:?}"` | **YES** | `HostBuilder::register_route` executes its body IMMEDIATELY when an embedder calls it while building the `HostBuilder` value -- e.g. tabularasa's own `main.rs::build_host_builder()` chains `.register_route(...)` calls BEFORE ever calling `restactd::run(builder)`. `run()` is the ONLY place `telemetry::init` is called (`lib.rs:916`). So an embedder that passes an unparseable HTTP method string to `.register_route` before calling `run` hits this `eprintln!` with NO subscriber installed -- converting it to a `tracing` event would SILENTLY LOSE the diagnostic (a regression from today's always-printed `eprintln!`), exactly the failure mode ruling P warns about. |
 //! | `lib.rs:620` `"restact: register_route ignored -- unsupported method {parsed} (use GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS)"` | **YES** | Same call site (`HostBuilder::register_route`), the sibling branch (`axum::routing::MethodFilter::try_from` fails). Identical pre-init reachability argument as `:612`. |
 //!
 //! **Recommendation applied by this pin file, and BORNE OUT by the landed
@@ -217,7 +217,7 @@ fn strip_telemetry_env(cmd: &mut Command) {
         .env_remove("RESTACT_PG_ACQUIRE_TIMEOUT_MS");
 }
 
-// ── Harness: spawn the real restact-host binary, capture its stderr/stdout ─
+// ── Harness: spawn the real restactd binary, capture its stderr/stdout ─
 
 struct HostProc {
     child: Child,
@@ -227,14 +227,14 @@ struct HostProc {
 }
 
 impl HostProc {
-    /// Start the real `restact-host` binary with a fresh data dir on its own
+    /// Start the real `restactd` binary with a fresh data dir on its own
     /// ephemeral port, and wait for `/healthz` -- mirrors every sibling
     /// cluster's own `HostProc::start`. `extra_env` entries are applied
     /// AFTER the default `RESTACT_DATA_DIR`, so a caller can override it
     /// (e.g. to point at a pre-made unwritable directory).
     fn start(extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
-        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
@@ -245,7 +245,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -283,7 +283,7 @@ impl HostProc {
             }
             if Instant::now() > deadline {
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -302,7 +302,7 @@ impl HostProc {
     /// `TempDir` guard still cleans up after itself the same way).
     fn start_without_data_dir(extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
-        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env_remove("RESTACT_DATA_DIR")
@@ -314,7 +314,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -352,7 +352,7 @@ impl HostProc {
             }
             if Instant::now() > deadline {
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -405,7 +405,7 @@ impl Drop for HostProc {
 /// load).
 fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, String) {
     let data = tempfile::tempdir().expect("tempdir");
-    let bin = env!("CARGO_BIN_EXE_restact-host");
+    let bin = env!("CARGO_BIN_EXE_restactd");
     // `:0` is a syntactically valid RESTACT_BIND that is never actually
     // bound on this pre-bind-refusal path (this function's own doc comment
     // above) — no reserve-and-drop needed (hardening fix round 1, I-4).
@@ -419,7 +419,7 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restact-host");
+    let mut child = cmd.spawn().expect("spawn restactd");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     let log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
@@ -442,7 +442,7 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
             let _ = child.wait();
             let _ = reader.join();
             let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-            panic!("restact-host did not exit within {deadline:?}; stderr so far:\n{so_far}");
+            panic!("restactd did not exit within {deadline:?}; stderr so far:\n{so_far}");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -803,10 +803,10 @@ fn database_url_bogus_fatal_line() -> &'static str {
 /// (`pg/mod.rs`'s own tunables) makes the failure fast and deterministic.
 /// Layer 2: `build_and_locate_host_binary` (`process_exec.rs`, this crate's
 /// own `#[cfg(test)]` worker-spawn helper, run by the `--lib` suite) used to
-/// run `cargo build --bin restact-host` with NO `--features`, which -- in a
+/// run `cargo build --bin restactd` with NO `--features`, which -- in a
 /// single `cargo test --features postgres --lib --test
-/// adr0100_b6_c6_lib_boot` invocation -- relinks `target/debug/restact-host`
-/// as a NON-postgres binary (the SAME path `CARGO_BIN_EXE_restact-host`
+/// adr0100_b6_c6_lib_boot` invocation -- relinks `target/debug/restactd`
+/// as a NON-postgres binary (the SAME path `CARGO_BIN_EXE_restactd`
 /// resolves to for this integration test) before this test spawns it,
 /// producing the `built without the \`postgres\` feature` warning instead of
 /// the fatal line. Fixed by making that helper forward the crate's own
@@ -1238,7 +1238,7 @@ struct PipedHostProc {
 impl PipedHostProc {
     fn start(extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
-        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
@@ -1249,7 +1249,7 @@ impl PipedHostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_buf = Arc::new(Mutex::new(Vec::new()));
@@ -1279,7 +1279,7 @@ impl PipedHostProc {
             }
             if Instant::now() > deadline {
                 let so_far = String::from_utf8_lossy(&stderr_buf.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
             std::thread::sleep(Duration::from_millis(50));
         }

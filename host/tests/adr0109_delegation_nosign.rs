@@ -1,5 +1,5 @@
 //! ADR-0109 D12 (fix round 2, N1) - a node that cannot sign PAUSES delegated
-//! code, and does not revoke. The real `restact-host` binary over one fs data dir:
+//! code, and does not revoke. The real `restactd` binary over one fs data dir:
 //!
 //! 1. boot ON with a signing secret: alice governs an object owner-only, grants
 //!    bob, bob (delegated) deploys a stamped `runs_as=owner exec=public` action;
@@ -15,7 +15,7 @@
 //! (`RESTACT_DELEGATION=on|off` on the spawn); a worker that re-derived it from
 //! the switch alone would run the stamped code as alice.
 //!
-//! Run with `umask 022 && cargo test -p restact-host --test adr0109_delegation_nosign`.
+//! Run with `umask 022 && cargo test -p restactd --test adr0109_delegation_nosign`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
@@ -72,7 +72,7 @@ struct Host {
 impl Host {
     fn boot(data: &std::path::Path, with_secret: bool, process: bool) -> Host {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-host"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
         cmd.current_dir(repo)
             .env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data)

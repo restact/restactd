@@ -168,7 +168,7 @@ The open direction is a payload-delivery mechanism that carries **its own** resp
   outright: author code with the embedder's origin can read the bearer, `localStorage`, and
   shell DOM. The entire point is the opaque origin; this alternative is the hole this node is
   defined to be the opposite of.
-- **A client-local node (no registry entry)** — a client-specific node other REST/ACT clients
+- **A client-local node (no registry entry)** — a client-specific node other REST:ACT clients
   render as the inert unknown placeholder (safe, but non-portable). Not preferred, because the
   security envelope belongs in the shared standard so every client contains it identically.
 - **No iframe at all (ship only `chartView`)** — leaves the genuinely-inexpressible

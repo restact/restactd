@@ -1,5 +1,5 @@
 //! ADR-0109 D6 a / D9 / D10 (U3 Task 7) -- the delegation record over the WORKER WIRE.
-//! The real `restact-host` binary over one fs data dir, run twice: in-process (the
+//! The real `restactd` binary over one fs data dir, run twice: in-process (the
 //! control) and under `RESTACT_ISOLATION=process`, where frames execute in a re-exec'd
 //! worker that has no request, no grant and no `Principal` field to carry the record --
 //! only what `process_exec.rs` puts on the wire (`host/src/lib.rs` ~L2350-2361 notes it
@@ -18,7 +18,7 @@
 //!    crossed the wire, not the invoker's);
 //! 5. no grant id appears in the facet.
 //!
-//! Run with `umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0109_delegation_frames_worker`.
+//! Run with `umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0109_delegation_frames_worker`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
@@ -88,7 +88,7 @@ struct Host {
 impl Host {
     fn boot(data: &std::path::Path, with_secret: bool, process: bool) -> Host {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-host"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
         cmd.current_dir(repo)
             .env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data)

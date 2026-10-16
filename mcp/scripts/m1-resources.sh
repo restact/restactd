@@ -16,7 +16,7 @@ cd "$(dirname "$0")/.." || exit 1
 require_jq
 require_host_bin
 
-# Port-scoped (restact#300): only a restact-host listening on RESTACT_TEST_PORT; the old
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
 # the old by-binary-path kill took out every host/bridge on the machine.
 test_host_kill_port
 test_host_preflight
@@ -207,7 +207,7 @@ run_auth_round() {
   # Anonymous against the SAME now-read-restricted URI on the JWT host.
   #
   # Empirical + spec finding (this deviates from a plain-401 assumption, verified against both the
-  # live host and the protocol draft): a REST/ACT object-level read denial is NOT surfaced as
+  # live host and the protocol draft): a REST:ACT object-level read denial is NOT surfaced as
   # 401/403 at all. draft-byrd-restact-protocol-00.md's `$policy` member definition is explicit —
   # "`read` gates retrieval (a denied read behaves as not-found)" — and the reference host's GET
   # data-plane handler (`host/src/data_plane.rs`) has no 401/403 branch: `object_get`/

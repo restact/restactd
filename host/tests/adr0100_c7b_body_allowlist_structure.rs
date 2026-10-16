@@ -56,7 +56,7 @@
 //! or `static`, any visibility, `&str` or `&'static str`), or a literal
 //! containing a `\` escape → the pin 5 hardening test.
 //!
-//! Run: `cargo test -p restact-host --features otel --test
+//! Run: `cargo test -p restactd --features otel --test
 //! adr0100_c7b_body_allowlist_structure`. Textual, but gated on `otel` like
 //! the rest of C.7b: the list only governs what the otel log signal exports,
 //! and the default-feature suite must stay green while C.7b is RED.

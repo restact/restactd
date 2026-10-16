@@ -32,7 +32,7 @@ start_host() {  # start_host [extra KEY=VAL env...]
   stop_host; [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-binary.XXXXXX")"
   env RESTACT_DATA_DIR="$DATA" RESTACT_MAX_BLOB_BYTES=1048576 "$@" \
-      ./target/debug/restact-host >"$LOG" 2>&1 &
+      ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to start (see $LOG)"; return 1
@@ -100,7 +100,7 @@ run_matrix() {  # run_matrix <label> [extra env...]
   fi
 }
 
-cargo build -q -p restact-host || { echo "build failed"; exit 1; }
+cargo build -q -p restactd || { echo "build failed"; exit 1; }
 # Build obj-probe (cargo-component) for the verb-level get-bytes assertions; if it is
 # unavailable (fresh checkout without cargo-component), skip those assertions only.
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm

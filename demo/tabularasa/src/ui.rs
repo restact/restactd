@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use restact_host::{RouteContext, RouteError, RouteHandler, RouteResponse};
+use restactd::{RouteContext, RouteError, RouteHandler, RouteResponse};
 
 const INDEX_HTML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/index.html"));
 const APP_JS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/app.js"));

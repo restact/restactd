@@ -1,6 +1,6 @@
 ---
 name: restact-schedules-events
-description: Automate a REST/ACT (restact) server — async operations, timers, and event-driven verbs. Use for 202 Accepted responses and /operations/{id} polling, Idempotency-Key retry-safe actions, registering schedules (POST /v1/schedules with intervalSeconds), or event subscriptions (POST /v1/subscriptions) that fire a verb when an object publishes.
+description: Automate a REST:ACT (restact) server — async operations, timers, and event-driven verbs. Use for 202 Accepted responses and /operations/{id} polling, Idempotency-Key retry-safe actions, registering schedules (POST /v1/schedules with intervalSeconds), or event subscriptions (POST /v1/subscriptions) that fire a verb when an object publishes.
 ---
 
 # Async, schedules & subscriptions

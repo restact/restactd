@@ -13,7 +13,7 @@
 //! tabularasa and the C.7a harness (`support/c7a_host.rs`) parse this exact
 //! line.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0100_hardening_f_port_bound_addr`.
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0100_hardening_f_port_bound_addr`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "support/bound_port.rs"]
@@ -59,7 +59,7 @@ fn f_port_fixed_bind_boot_line_is_byte_identical_to_today() {
     let host = BoundHost::start(&format!("127.0.0.1:{port}"), &[]);
     assert_eq!(
         host.boot_line,
-        format!("REST/ACT host (spike) on http://127.0.0.1:{port}"),
+        format!("REST:ACT host (spike) on http://127.0.0.1:{port}"),
         "a fixed-port boot line must stay byte-identical to today's text"
     );
 }

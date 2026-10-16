@@ -20,14 +20,16 @@ the design canvas sources are in [`canvas/`](canvas/) (the chosen mark is
   read as a chat slash-command at the start of a sentence, and would have claimed to be a path in
   which `ACT` is not a legal verb (§5.1: a verb starts a–z). Without it the name makes no grammar
   claim, and it is spelled the same in the logo and in prose.
-- **REST:VIEW** names presentation verbs (previously "REST/ACT/VIEW"). A view is a sibling of any
-  other verb (a function that returns a UI document), so it takes the colon too. The old term does
-  not appear in `spec/`.
-- **Machine names do not change:** `restact`, `restact.org`, `restact-host`,
-  `draft-byrd-restact-protocol`. Search engines and handles drop the punctuation either way.
+- **One name.** Presentation verbs are an optional extension of REST:ACT and carry no name of
+  their own: they are "REST:ACT presentation verbs" (Chris, 2026-10-15). An earlier draft of this
+  record proposed `REST:VIEW`; it was dropped, and "REST/ACT/VIEW" is retired too.
+- **Machine names mostly do not change:** `restact`, `restact.org`, `draft-byrd-restact-protocol`.
+  Search engines and handles drop the punctuation either way. The one exception is the reference
+  host, which becomes `restactd` (crate, binary, image and repo; Chris, 2026-10-15, stackumi/restact#346).
 - Changing the prose from REST/ACT to REST:ACT across the README, spec, docs, plugins and
-  stackumi's docs is a separate change with its own checklist (§10). This document does not start
-  it.
+  stackumi's docs is a separate change, tracked in
+  [stackumi/restact#346](https://github.com/stackumi/restact/issues/346). This document does not
+  start it.
 
 ## 2. Relationship to stackumi
 
@@ -80,7 +82,7 @@ moved off the vertical axis or tilted; sharp corners; dashed places on the favic
 - **Space Grotesk Bold**, tracking −0.035 em, shaped with HarfBuzz from the font's own kerning and
   converted to outlines. The assets never contain live text.
 - **REST and the colon in ink; ACT in signal.** The wordmark has one light, and it is the verb.
-  `REST:VIEW` lights `VIEW` the same way. On light grounds ACT is `#0d7a70`.
+  On light grounds ACT is `#0d7a70`.
 - **Lockup:** the mark at 1.55 × the cap height, centred on the cap height; a gap of 0.42 × the cap
   height; clear space at least half the cap height on every side.
 - **Next to the mark, the colon stays ink.** The mark already carries the lit colon, and a lit
@@ -144,7 +146,7 @@ system does, and assume the reader is an engineer.
 | Say | Don't |
 |---|---|
 | Every noun can act. | Supercharge your API with AI. |
-| REST:ACT · REST:VIEW | REST/ACT · /REST:ACT · Rest:Act · RestAct |
+| REST:ACT · REST:ACT presentation verbs | REST/ACT · /REST:ACT · Rest:Act · RestAct · REST:VIEW |
 | Assume every upload is hostile. It doesn't matter. | Military-grade security. |
 | A verb starts with no access and gets only what it declares. | Plugins that just work. |
 
@@ -161,7 +163,6 @@ that do not render SVG.
 | `docs/images/restact-wordmark.svg` | lockup on a slate plate with a hairline edge, 64 px tall (cap height 34) — the README form, as stackumi’s |
 | `docs/images/restact-wordmark.png` | the same at 2× (641 × 128), shown at the top of `README.md` at 320 × 64 |
 | `docs/images/restact-wordmark-light.svg` | lockup on a transparent ground, for light pages |
-| `docs/images/restact-view-wordmark.svg` | the REST:VIEW lockup, in the same README form |
 | `docs/images/restact-favicon.svg` | the favicon cut on a slate tile |
 
 ## 10. What changes, in this order
@@ -172,11 +173,12 @@ that do not render SVG.
    stackumi.com placeholder (one static Astro page with the mark and wordmark, `noindex`).
 3. **restact.org, the real site**: built from the A′ homepage on the canvas
    (`canvas/AddressHome.dc.html`), with this mark and the ACT-lit wordmark in place of the older
-   ones those boards still show.
+   ones those boards still show, and without the board's `REST:VIEW` navigation label (§1).
 4. **README**: done — the PNG lockup at the top of `README.md`.
-5. **The rename**: REST/ACT → REST:ACT and REST/ACT/VIEW → REST:VIEW in prose across the README,
-   the spec and the draft's title, the docs, `plugins/`, and stackumi's docs. A separate change
-   with its own checklist; machine names stay as they are (§1).
+5. **The rename**: REST/ACT → REST:ACT in prose across the README, the spec and the draft's title,
+   the docs, `plugins/`, and stackumi's docs; `restact-host` → `restactd`; the spec documents move
+   to a private `restact-specs` repo. Tracked in
+   [stackumi/restact#346](https://github.com/stackumi/restact/issues/346).
 
 ## 11. How the assets were produced
 

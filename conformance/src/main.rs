@@ -1,6 +1,6 @@
-//! REST/ACT black-box conformance suite.
+//! REST:ACT black-box conformance suite.
 //!
-//! Drives any REST/ACT server over HTTP, reads its `/.well-known/restact`
+//! Drives any REST:ACT server over HTTP, reads its `/.well-known/restact`
 //! discovery document to learn which OPTIONAL features it advertises, and
 //! asserts the spec's mandatory core + each advertised optional feature. Every
 //! check has an id and a draft reference. Exit code is non-zero on any failure.

@@ -3,7 +3,7 @@
 # plugins/*/skills/*/SKILL.md for:
 #   - YAML frontmatter with `name:` == the skill directory name
 #   - a non-empty single-line `description:` (≤1024 chars) containing a
-#     "restact"/"REST/ACT" trigger word (Codex/Cursor match skills on it)
+#     "restact"/"REST:ACT" trigger word (Codex/Cursor match skills on it)
 #   - a body within the progressive-disclosure budget (≤200 lines)
 #   - every references/, scripts/ and ../restact-* path mentioned in the body
 #     actually existing on disk
@@ -54,8 +54,8 @@ lint_skill() {
   else
     [ "${#description}" -le 1024 ] || fail "$rel: description exceeds 1024 chars (${#description})"
     case "$(printf '%s' "$description" | tr '[:upper:]' '[:lower:]')" in
-      *restact*|*rest/act*) ;;
-      *) fail "$rel: description lacks a restact/REST-ACT trigger word" ;;
+      *restact*|*rest/act*|*rest:act*) ;;
+      *) fail "$rel: description lacks a restact/REST:ACT trigger word" ;;
     esac
   fi
 

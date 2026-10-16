@@ -31,7 +31,7 @@
 //! Mutations these catch: count anonymous requests → 5; add a route label to
 //! the drop counter → 6; drop an op arm / count by concrete path → 7.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_c9_sites`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

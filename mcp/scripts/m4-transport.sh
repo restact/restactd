@@ -17,7 +17,7 @@ require_jq
 require_host_bin
 require_js_runner
 
-# Port-scoped (restact#300): only a restact-host listening on RESTACT_TEST_PORT; the old
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
 # the old by-binary-path kill took out every host/bridge on the machine.
 test_host_kill_port
 test_host_preflight
@@ -26,7 +26,7 @@ HTTP_PORT="${HTTP_PORT:-18080}"
 WIZ_JWT=$(mint '{"sub":"wiz","exp":9999999999}')
 RIVAL_JWT=$(mint '{"sub":"rival","exp":9999999999}')
 
-# --- second REST/ACT host (round 4 needs two hosts alive at once; lib.sh's start_host/stop_host
+# --- second REST:ACT host (round 4 needs two hosts alive at once; lib.sh's start_host/stop_host
 # assume a single $BASE, so this is suite-local rather than a change to lib.sh's existing
 # helpers, which every earlier milestone suite still relies on staying single-host) -------------
 
@@ -35,7 +35,7 @@ BASE2="http://127.0.0.1:$PORT2"
 HOST2_PID=""
 DATA_DIR2=""
 
-# start_host2 [ENV=VAL ...] -> a second restact-host on port $PORT2. Mirrors lib.sh's start_host
+# start_host2 [ENV=VAL ...] -> a second restactd on port $PORT2. Mirrors lib.sh's start_host
 # (stale-host guard, temp data dir, healthz poll) parameterized on BASE2/RESTACT_BIND instead of
 # lib.sh's single $BASE/default bind.
 start_host2() {
@@ -438,7 +438,7 @@ run_http_auth_round() {
 }
 
 # =================================================================================================
-# Round 4 — multi-host: two REST/ACT hosts, tool-name prefixing, per-host call routing,
+# Round 4 — multi-host: two REST:ACT hosts, tool-name prefixing, per-host call routing,
 # resources/list merge, deploy_verb's host arg, and per-host bearer env resolution. Transport-
 # orthogonal, so this drives the bridge over stdio (the existing coproc client), not HTTP.
 # =================================================================================================

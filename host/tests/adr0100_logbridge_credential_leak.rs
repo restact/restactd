@@ -13,7 +13,7 @@
 //! prints a resolved credential to stderr.
 //!
 //! This is a **process-level, black-box** reproduction — it spawns the real
-//! `restact-host` binary (`env!("CARGO_BIN_EXE_restact-host")`) exactly as
+//! `restactd` binary (`env!("CARGO_BIN_EXE_restactd")`) exactly as
 //! `adr0100_telemetry_boot.rs` does, drives the full production path a real
 //! deployment would use (an HS256 bearer JWT, a governed connector + a
 //! governed secret reference bound to it, the file secrets backend, the
@@ -113,7 +113,7 @@ fn spawn_stub_upstream(port: u16, seen: Arc<Mutex<Option<String>>>) {
     });
 }
 
-// ── Spawn the real restact-host binary, capture its stderr (mirrors
+// ── Spawn the real restactd binary, capture its stderr (mirrors
 // adr0100_telemetry_boot.rs's `HostProc`, copied rather than shared) ────────
 
 struct HostProc {
@@ -133,7 +133,7 @@ impl HostProc {
     fn start(extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
         let secrets_dir = tempfile::tempdir().expect("secrets tempdir");
-        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
@@ -148,7 +148,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
         let stdout_log2 = stdout_log.clone();
@@ -184,7 +184,7 @@ impl HostProc {
             }
             if Instant::now() > deadline {
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
             std::thread::sleep(Duration::from_millis(50));
         }

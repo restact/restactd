@@ -14,7 +14,7 @@ curated in-repo documentation.
 
 ## Addressing
 
-REST/ACT defines exactly three addressing forms (the grammar is recursive — a verb is itself an
+REST:ACT defines exactly three addressing forms (the grammar is recursive — a verb is itself an
 object with properties):
 
 ```
@@ -442,7 +442,7 @@ templated ones (`library/book/{id}:detailView`) are per-object. See
 
 ### Errors — RFC 9457 Problem Details
 
-Errors use `application/problem+json` with REST/ACT extension members (`restact_code`,
+Errors use `application/problem+json` with REST:ACT extension members (`restact_code`,
 `restact_verb`). Status codes reuse standard HTTP:
 
 | Code | Meaning |

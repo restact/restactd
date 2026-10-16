@@ -3,7 +3,7 @@
 # measurement of the stderr write path, never a pass/fail gate (ADR-0015
 # precedent: "budgets are reported, not gated").
 #
-# Boots the real (release-built) restact-host binary on an EPHEMERAL port
+# Boots the real (release-built) restactd binary on an EPHEMERAL port
 # with RESTACT_ACCESS_LOG=1 AND RESTACT_ACCESS_LOG_INVOCATIONS=1 — the
 # second knob matters: without it a verb POST invocation logs NOTHING via
 # `RESTACT_ACCESS_LOG` alone (docs/configuration.md), so the one call site
@@ -65,7 +65,7 @@
 # ephemeral port — the same benign-race convention
 # `host/tests/adr0100_telemetry_boot.rs`'s `free_port()` uses: bind, read
 # back the port, close, and race the small window until this script's own
-# `restact-host` binds it for real), and coreutils (`date`, `awk`, `sort`,
+# `restactd` binds it for real), and coreutils (`date`, `awk`, `sort`,
 # `wc`, `env`, `tail`), all already required elsewhere in this repo's own
 # scripts/.
 set -euo pipefail
@@ -101,10 +101,10 @@ command -v python3 >/dev/null 2>&1 || {
   exit 2
 }
 
-echo "building release restact-host…" >&2
-cargo build --release -p restact-host >&2
+echo "building release restactd…" >&2
+cargo build --release -p restactd >&2
 
-BIN="$ROOT/target/release/restact-host"
+BIN="$ROOT/target/release/restactd"
 [ -x "$BIN" ] || {
   echo "release binary not found at $BIN" >&2
   exit 2
@@ -135,7 +135,7 @@ cleanup() {
     wait "$HOST_PID" 2>/dev/null || true
   fi
   if [ "$BOOT_FAILED" -eq 1 ] && [ -s "$STDERR_LOG" ]; then
-    echo "restact-host stderr (last 40 lines, printed before cleanup removes the file):" >&2
+    echo "restactd stderr (last 40 lines, printed before cleanup removes the file):" >&2
     tail -n 40 "$STDERR_LOG" >&2
   fi
   rm -rf "$DATA_DIR"
@@ -158,12 +158,12 @@ HOST_PID=$!
 deadline=$((SECONDS + 45))
 until curl -sf "$BASE/healthz" >/dev/null 2>&1; do
   if ! kill -0 "$HOST_PID" 2>/dev/null; then
-    echo "restact-host exited during boot" >&2
+    echo "restactd exited during boot" >&2
     BOOT_FAILED=1
     exit 1
   fi
   if [ "$SECONDS" -ge "$deadline" ]; then
-    echo "restact-host did not become healthy in time" >&2
+    echo "restactd did not become healthy in time" >&2
     BOOT_FAILED=1
     exit 1
   fi

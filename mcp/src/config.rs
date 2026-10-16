@@ -2,7 +2,7 @@
 //! server-side config lives here: host knobs keep their `RESTACT_*` names and live in
 //! the host, not in verbsmith.
 
-/// One REST/ACT host the bridge talks to. Single-host (`VERBSMITH_HOST_URL`, one entry
+/// One REST:ACT host the bridge talks to. Single-host (`VERBSMITH_HOST_URL`, one entry
 /// named `"default"`) is the M0–M3 shape; M4's `VERBSMITH_HOSTS` populates real
 /// multiple named entries — the field was already `Vec` so `tools::build_catalog`
 /// didn't need to change shape when M4 landed.

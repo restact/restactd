@@ -580,7 +580,7 @@ impl VerbsmithServer {
                 // `into_tool_error` uses, rather than raw `{:?}` Debug formatting of
                 // the `Option` fields.
                 Ok(Invocation::Problem(problem)) => Err(McpError::internal_error(
-                    format!("REST/ACT problem listing objects: {}", problem.summary()),
+                    format!("REST:ACT problem listing objects: {}", problem.summary()),
                     None,
                 )),
                 Err(err) => Err(McpError::internal_error(
@@ -617,7 +617,7 @@ impl VerbsmithServer {
                 Ok(Invocation::Problem(problem)) => {
                     return Err(McpError::internal_error(
                         format!(
-                            "REST/ACT problem listing objects on host '{host_name}': {}",
+                            "REST:ACT problem listing objects on host '{host_name}': {}",
                             problem.summary()
                         ),
                         None,
@@ -660,7 +660,7 @@ impl VerbsmithServer {
             templates.push(
                 ResourceTemplate::new(format!("{host_base}/v1/{{+path}}"), "restact-object")
                     .with_description(format!(
-                        "A REST/ACT object's data on host '{}' — the same URI shape \
+                        "A REST:ACT object's data on host '{}' — the same URI shape \
                          `resources/list` returns real entries for; `{{+path}}` is the \
                          object's path (draft §Addressing).",
                         self.host_names[idx]
@@ -706,7 +706,7 @@ impl VerbsmithServer {
     /// threading `bearer` through.
     ///
     /// M5: the `verbsmith:` scheme is dispatched BEFORE `resources::parse_uri` gets a
-    /// look-in — none of verbsmith's own resources are real REST/ACT object URLs, so
+    /// look-in — none of verbsmith's own resources are real REST:ACT object URLs, so
     /// trying to parse one as such would just fail `parse_uri`'s host-prefix match
     /// anyway; checking first is clearer than relying on that fallthrough.
     ///
@@ -734,7 +734,7 @@ impl VerbsmithServer {
 
         let (host_idx, path_and_query) =
             resources::parse_uri(&self.hosts, uri).ok_or_else(|| {
-                McpError::invalid_params(format!("not a REST/ACT object resource URI: {uri}"), None)
+                McpError::invalid_params(format!("not a REST:ACT object resource URI: {uri}"), None)
             })?;
         // `parse_uri` only ever returns indices into `self.hosts`.
         let host = &self.hosts[host_idx];
@@ -768,7 +768,7 @@ impl VerbsmithServer {
             // See `list_resources_impl`'s matching arm: same `Problem::summary` reuse,
             // same "no tool-error channel here" reasoning.
             Ok(Invocation::Problem(problem)) => Err(McpError::internal_error(
-                format!("REST/ACT problem reading {uri}: {}", problem.summary()),
+                format!("REST:ACT problem reading {uri}: {}", problem.summary()),
                 None,
             )),
             Err(err) => Err(McpError::internal_error(
@@ -1113,7 +1113,7 @@ impl VerbsmithServer {
             // Shared with `invoke_verb` (M8) and the data-plane reads — the one
             // success shape for a JSON host response (see `tools::json_success_result`).
             Ok(Invocation::Ok { body, .. }) => Ok(tools::json_success_result(body)),
-            // A REST/ACT problem is the tool having run and failed — a tool-level
+            // A REST:ACT problem is the tool having run and failed — a tool-level
             // error the caller should see, not a protocol error (see the
             // `ServerHandler::call_tool` doc comment on the two MCP failure modes).
             // The bridge itself stays healthy; only this one call is reported failed.
@@ -1146,8 +1146,8 @@ impl ServerHandler for VerbsmithServer {
             "list_objects/get_object (read-only here: VERBSMITH_ALLOW_DATA_WRITES=false)"
         };
         let mut instructions = format!(
-            "This server bridges a REST/ACT host (see \
-             https://github.com/stackumi/restact): each MCP tool is a REST/ACT \
+            "This server bridges a REST:ACT host (see \
+             https://github.com/stackumi/restact): each MCP tool is a REST:ACT \
              verb discovered from the host's /.well-known/restact manifest, invoked \
              with the caller's own authority (verbsmith holds no credentials of its \
              own — it forwards the bearer token it was given, end to end). Workflow: \
@@ -1157,7 +1157,7 @@ impl ServerHandler for VerbsmithServer {
              touching it; \
              2) read and write object data with {data_tools} rather than guessing at a \
              raw HTTP call; \
-             3) invoke domain logic through the discovered verb tools, each a REST/ACT \
+             3) invoke domain logic through the discovered verb tools, each a REST:ACT \
              function (GET, side-effect-free) or action (POST) — and whenever a verb \
              is MISSING from your tool list (tool lists are often cached at connect \
              time), call it anyway with the always-present invoke_verb tool, passing \
@@ -2967,7 +2967,7 @@ mod tests {
         );
     }
 
-    /// A REST/ACT problem response surfaces exactly as it would from the route's own
+    /// A REST:ACT problem response surfaces exactly as it would from the route's own
     /// dynamic tool: a tool error (`isError: true`) carrying the problem document as
     /// structured content, with the bridge session staying healthy.
     #[tokio::test]

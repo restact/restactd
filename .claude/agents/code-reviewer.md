@@ -1,6 +1,6 @@
 ---
 name: code-reviewer
-description: Reviews a task's diff against CLAUDE.md invariants, the REST/ACT standard, the task brief's spec, and test quality before the task is considered done. Dispatch after every implementer agent finishes, before integrating its work. Findings are fixed and re-reviewed, not merged as-is.
+description: Reviews a task's diff against CLAUDE.md invariants, the REST:ACT standard, the task brief's spec, and test quality before the task is considered done. Dispatch after every implementer agent finishes, before integrating its work. Findings are fixed and re-reviewed, not merged as-is.
 model: opus
 effort: xhigh
 ---

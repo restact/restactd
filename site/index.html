@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>REST/ACT · run sandboxed code over HTTP</title>
+  <title>REST:ACT · run sandboxed code over HTTP</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
-  <meta name="description" content="REST/ACT extends REST so clients can invoke sandboxed functionality (verbs) on a server, not just operate on data. Upload WebAssembly, invoke over plain HTTP.">
+  <meta name="description" content="REST:ACT extends REST so clients can invoke sandboxed functionality (verbs) on a server, not just operate on data. Upload WebAssembly, invoke over plain HTTP.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Hanken+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
@@ -66,7 +66,7 @@
   <section id="why">
     <div class="wrap">
       <h2><span class="num">01</span>Why</h2>
-      <p class="section-lede">AI now lets non-experts author code. REST/ACT is the substrate for
+      <p class="section-lede">AI now lets non-experts author code. REST:ACT is the substrate for
         safely accepting and running it, a social network where your code runs when others view your
         profile, user-defined functions uploaded to a database, custom capabilities pushed to a
         remote MCP service. It assumes <strong style="color:var(--act)">untrusted, possibly
@@ -130,16 +130,16 @@
         server-side), deploy it, and invoke it against the live sandbox, all same-origin:</p>
       <pre><span class="c"># build the toolchain, then run the host on :8080</span>
 ./scripts/bootstrap.sh
-cargo run -p restact-host
+cargo run -p restactd
 <span class="c"># then visit</span>
 <span class="p">http://localhost:8080/</span></pre>
       <div class="cta" style="margin-top:18px;"><a class="btn primary" href="playground.html">Open the playground →</a>
-        <a class="btn ghost" href="why.html">Why REST/ACT?</a></div>
+        <a class="btn ghost" href="why.html">Why REST:ACT?</a></div>
       <p class="section-lede" style="margin-top:26px;">Or see the protocol dogfood itself: this
         project's documentation is stored as object data and rendered to HTML on request by a
         sandboxed verb (<code class="inline">docs/architecture:renderHTML</code>) that reads each
-        object's <code class="inline">document</code> property. The docs about REST/ACT are served
-        <em>by</em> REST/ACT.</p>
+        object's <code class="inline">document</code> property. The docs about REST:ACT are served
+        <em>by</em> REST:ACT.</p>
       <div class="cta" style="margin-top:14px;"><a class="btn primary" href="docs.html">Read the live docs →</a></div>
     </div>
   </section>

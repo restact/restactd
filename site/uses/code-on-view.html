@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>REST/ACT · code-on-view profiles</title>
+  <title>REST:ACT · code-on-view profiles</title>
   <meta name="description" content="A profile that runs its owner's code when someone views it, a live status, a visit counter, a tiny game, with thousands of untrusted authors safely confined.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230a0b0d'/%3E%3Ctext x='16' y='24' font-family='monospace' font-size='25' font-weight='700' fill='%234fd1c5' text-anchor='middle'%3E/%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -46,7 +46,7 @@
     <div class="wrap">
       <h2><span class="num">01</span>The idea</h2>
       <p class="section-lede">"Run a stranger's code when another stranger loads a page" is about the
-        most hostile environment there is; it's why user scripting died on the social web. REST/ACT
+        most hostile environment there is; it's why user scripting died on the social web. REST:ACT
         makes it tractable: a profile's verb reaches only its own object's state, has no network or
         host access, and runs under a tight budget, so a malicious profile can't attack the viewer, the
         host, or anybody else's page. The worst it can do is be boring.</p>
@@ -104,7 +104,7 @@ POST /v1/profiles/lin:view    <span class="p">→</span> ...lin's verb, lin's vi
         <code class="inline">profiles/{id}</code> keeps its <em>own</em> <code class="inline">views</code>,
         so one profile can't touch another's state. But sometimes you want the opposite, a single
         site-wide hit counter that every visitor, on every page, increments together. Allowing that by
-        accident would be dangerous, so REST/ACT makes you <strong style="color:var(--fn)">declare
+        accident would be dangerous, so REST:ACT makes you <strong style="color:var(--fn)">declare
         it</strong>: a data property marked <code class="inline">shared</code> stores one value on the
         defining object instead of one per instance.</p>
       <pre><span class="c"># declaring it IS the safety: shared, global state is opt-in</span>

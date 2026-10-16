@@ -4,7 +4,7 @@
 //!
 //! A native verb needs an embedder `HostBuilder`, so this test re-executes ITSELF as the
 //! embedding host: the parent spawns `current_exe() --exact host_child` with
-//! `ACTOR_NATIVE_CHILD=1`; the child runs `restact_host::run(builder)` (one native verb
+//! `ACTOR_NATIVE_CHILD=1`; the child runs `restactd::run(builder)` (one native verb
 //! registered, a stock JS runner for the guest verb) and the parent drives it over HTTP.
 //! No fixed port: the child binds `127.0.0.1:0` and the parent reads the bound port off
 //! the boot line.
@@ -19,7 +19,7 @@
 //! the subject's own call -> none; the actor's own bearer -> none; the delegated token ->
 //! bob. The two verbs must agree on every row.
 //!
-//! Run with `umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0109_actor_native`.
+//! Run with `umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0109_actor_native`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
@@ -30,7 +30,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
-use restact_host::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
+use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 use sha2::Sha256;
 
 #[path = "support/bound_port.rs"]
@@ -57,7 +57,7 @@ fn host_child() {
     if std::env::var("ACTOR_NATIVE_CHILD").as_deref() != Ok("1") {
         return;
     }
-    restact_host::run(builder()).expect("host run");
+    restactd::run(builder()).expect("host run");
 }
 
 fn have_runner() -> bool {

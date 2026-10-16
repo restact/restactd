@@ -28,7 +28,7 @@
 //! the A2 refusal instead (see their own doc comments there for the
 //! supersession rationale).
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features openbao \
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features openbao \
 //! --test adr0100_hardening_openbao_plaintext_warn`.
 #![cfg(feature = "openbao")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

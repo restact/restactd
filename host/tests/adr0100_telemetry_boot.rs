@@ -3,8 +3,8 @@
 //!
 //! Per the ADR's D1/D2/D3/D9 and the "Testing" section's acceptance
 //! criterion 3 ("process-level, not return-value-level, for every stderr
-//! grammar"), every test below spawns the REAL `restact-host` binary via
-//! `env!("CARGO_BIN_EXE_restact-host")` and reads its captured stderr —
+//! grammar"), every test below spawns the REAL `restactd` binary via
+//! `env!("CARGO_BIN_EXE_restactd")` and reads its captured stderr —
 //! mirroring `host/tests/adr0100_guestlog_accesslog.rs`'s `HostProc` harness
 //! shape. Per the test-engineer brief for this increment, this harness is
 //! copied (not imported — `cargo test` compiles each `tests/*.rs` as its own
@@ -15,7 +15,7 @@
 //! suite does (`RESTACT_JS_RUNNER_WASM` env var, else
 //! `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm` relative
 //! to `CARGO_MANIFEST_DIR`) — every other test here needs no wasm artifact at
-//! all and runs with nothing but the built `restact-host` binary.
+//! all and runs with nothing but the built `restactd` binary.
 //!
 //! Run with `cd host && umask 022 && cargo test --test adr0100_telemetry_boot
 //! -- --test-threads=1` (each test spawns its own host on its own ephemeral
@@ -84,7 +84,7 @@ macro_rules! require_js_runner {
     };
 }
 
-// ── Harness: spawn the real restact-host binary, capture its stderr ────────
+// ── Harness: spawn the real restactd binary, capture its stderr ────────
 
 #[path = "support/bound_port.rs"]
 mod bound_port;
@@ -119,12 +119,12 @@ struct HostProc {
 }
 
 impl HostProc {
-    /// Start the real `restact-host` binary with a fresh data dir on its own
+    /// Start the real `restactd` binary with a fresh data dir on its own
     /// ephemeral port, and wait for `/healthz` to answer — i.e. for a normal
     /// (non-fatal) boot to complete.
     fn start(runner: Option<&PathBuf>, extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
-        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
@@ -138,7 +138,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -176,7 +176,7 @@ impl HostProc {
             }
             if Instant::now() > deadline {
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -269,7 +269,7 @@ impl Drop for HostProc {
 /// (`serve()`'s governed-creation interlock, `host/src/lib.rs`).
 fn spawn_expect_fast_exit(extra_env: &[(&str, &str)]) -> (String, ExitStatus) {
     let data = tempfile::tempdir().expect("tempdir");
-    let bin = env!("CARGO_BIN_EXE_restact-host");
+    let bin = env!("CARGO_BIN_EXE_restactd");
     // `:0` is a syntactically valid RESTACT_BIND that is never actually
     // bound on this pre-bind-refusal path (this function's own doc comment
     // above) — no reserve-and-drop needed (hardening fix round 1, I-4).
@@ -283,7 +283,7 @@ fn spawn_expect_fast_exit(extra_env: &[(&str, &str)]) -> (String, ExitStatus) {
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restact-host");
+    let mut child = cmd.spawn().expect("spawn restactd");
     let stderr = child.stderr.take().expect("piped stderr");
     let log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
@@ -307,7 +307,7 @@ fn spawn_expect_fast_exit(extra_env: &[(&str, &str)]) -> (String, ExitStatus) {
             let _ = child.wait();
             let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
             panic!(
-                "restact-host did not exit within 15s; expected a fast fatal refusal. \
+                "restactd did not exit within 15s; expected a fast fatal refusal. \
                  stderr so far:\n{so_far}"
             );
         }
@@ -586,7 +586,7 @@ fn adr0100_t3ii_fatal_boot_refusal_line_is_byte_identical_baseline() {
         "the governed-creation boot interlock must still refuse to boot; full stderr:\n{stderr}"
     );
     // R-B4-8 (review M5): line-anchored, not a substring — a substring
-    // check would still pass if the formatter prepended `restact_host: `
+    // check would still pass if the formatter prepended `restactd: `
     // or a target/span prefix, exactly the regression T3 exists to catch.
     assert!(
         stderr.lines().any(|l| l.starts_with(

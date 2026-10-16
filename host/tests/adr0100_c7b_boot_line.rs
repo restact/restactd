@@ -19,7 +19,7 @@
 //! change (this file's `c7b_boot_line_generic_endpoint_names_all_three` is
 //! the authority).
 //!
-//! Run: `cargo test -p restact-host --features otel --test adr0100_c7b_boot_line`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_c7b_boot_line`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

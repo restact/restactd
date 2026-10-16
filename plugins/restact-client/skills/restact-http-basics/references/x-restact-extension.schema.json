@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://restact.dev/schema/openapi/x-restact/0.1.0.json",
-  "title": "REST/ACT OpenAPI extension (x-restact-*) v0.1.0",
-  "description": "Specification extensions that describe REST/ACT ACT verbs inside an OpenAPI 3.1 document. Three placements are defined: `info.x-restact` (service-wide config + advertised features), operation-level `x-restact-verb` (one verb), and `components.x-restact-verbs` (reusable verb definitions). Field names align with the frozen `rest-act:plugin@0.1.0` WIT contract and with draft-byrd-restact-protocol-00. Applying this schema to a whole OpenAPI document validates only the x-restact-* keywords; everything else passes through.",
+  "title": "REST:ACT OpenAPI extension (x-restact-*) v0.1.0",
+  "description": "Specification extensions that describe REST:ACT ACT verbs inside an OpenAPI 3.1 document. Three placements are defined: `info.x-restact` (service-wide config + advertised features), operation-level `x-restact-verb` (one verb), and `components.x-restact-verbs` (reusable verb definitions). Field names align with the frozen `rest-act:plugin@0.1.0` WIT contract and with draft-byrd-restact-protocol-00. Applying this schema to a whole OpenAPI document validates only the x-restact-* keywords; everything else passes through.",
   "type": "object",
   "additionalProperties": true,
   "properties": {
@@ -120,7 +120,7 @@
       "enum": ["plugin", "plugin-compose", "plugin-identity", "plugin-object", "plugin-object-compose", "plugin-object-event", "plugin-object-compose-event"]
     },
     "verbProperty": {
-      "description": "A verb-property name from the REST/ACT Verb Property Names registry (e.g. code, policy, meta).",
+      "description": "A verb-property name from the REST:ACT Verb Property Names registry (e.g. code, policy, meta).",
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]*$"
     },
@@ -169,7 +169,7 @@
       }
     },
     "capabilityInterface": {
-      "description": "A capability interface id from the REST/ACT Capability Interfaces registry, e.g. `rest-act:plugin/host` or `rest-act:plugin/compose`.",
+      "description": "A capability interface id from the REST:ACT Capability Interfaces registry, e.g. `rest-act:plugin/host` or `rest-act:plugin/compose`.",
       "type": "string",
       "pattern": "^[a-z0-9-]+:[a-z0-9-]+/[a-z0-9-]+(@[0-9]+\\.[0-9]+\\.[0-9]+)?$"
     },
@@ -488,7 +488,7 @@
       }
     },
     "serviceConfig": {
-      "description": "info.x-restact: service-wide REST/ACT configuration and the machine-readable feature manifest that backs /.well-known/restact.",
+      "description": "info.x-restact: service-wide REST:ACT configuration and the machine-readable feature manifest that backs /.well-known/restact.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -652,7 +652,7 @@
       "not": { "required": ["result", "error"] }
     },
     "problem": {
-      "description": "An RFC 9457 Problem Details object with the REST/ACT extension members (draft §Errors). Served as application/problem+json. Extension members beyond these are permitted.",
+      "description": "An RFC 9457 Problem Details object with the REST:ACT extension members (draft §Errors). Served as application/problem+json. Extension members beyond these are permitted.",
       "type": "object",
       "additionalProperties": true,
       "properties": {

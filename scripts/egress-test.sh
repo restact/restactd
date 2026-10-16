@@ -135,8 +135,8 @@ done
 [ -n "$ORIGIN_PORT" ] || { echo "origin stub failed to start"; exit 2; }
 echo "origin stub on 127.0.0.1:$ORIGIN_PORT"
 
-cargo build -p restact-host --quiet || { echo "build failed"; exit 2; }
-HOST_BIN="$ROOT/target/debug/restact-host"
+cargo build -p restactd --quiet || { echo "build failed"; exit 2; }
+HOST_BIN="$ROOT/target/debug/restactd"
 
 DATA=""; SECRETS=""; HOST_PID=""; HOST_LOG=""
 start_host() { # $1 = extra env assignments (as a string), $2 = isolation

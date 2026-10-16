@@ -1,4 +1,4 @@
-# REST/ACT UI Catalog Node Types registry
+# REST:ACT UI Catalog Node Types registry
 
 A *catalog node* is one entry in the closed component vocabulary of the
 `application/vnd.restact.ui+json` media type: a JSON object whose `type` field names a registered

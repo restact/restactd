@@ -1,4 +1,4 @@
-# REST/ACT error triage
+# REST:ACT error triage
 
 Errors are RFC 9457 Problem Details (`application/problem+json`) with extension
 members `restact_code` (stable machine code) and `restact_verb`. Read `title`/

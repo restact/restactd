@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# REST/ACT Phase 1 spike — adversarial exit-criteria smoke test.
+# REST:ACT Phase 1 spike — adversarial exit-criteria smoke test.
 #
 # Builds the host + example guests, starts the host, and asserts the security
 # spine contains hostile input. Exits non-zero if any check fails.
@@ -94,7 +94,7 @@ say "Building host + guests"
 # rebuild here would replace the instrumented binary. The example/runner builds below are
 # left intact so the JS/Python checks still run.
 if [ -z "${RESTACT_SKIP_BUILD:-}" ]; then
-  cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+  cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 fi
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 ( cd examples/netizen && cargo component build --release --target wasm32-wasip2 >/dev/null 2>&1 ) || { echo "netizen build failed"; exit 2; }
@@ -116,8 +116,8 @@ if ! ./scripts/build-py-runner.sh >/dev/null 2>&1; then
 fi
 
 say "Starting host"
-# Defensive: a leftover restact-host on the suite's port (from an interrupted prior run) would
-# taint this run's assertions. Kill only a restact-host LISTENING on RESTACT_TEST_PORT (restact#300);
+# Defensive: a leftover restactd on the suite's port (from an interrupted prior run) would
+# taint this run's assertions. Kill only a restactd LISTENING on RESTACT_TEST_PORT (restact#300);
 # anything else holding the port is a hard preflight failure.
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_kill_port
@@ -126,7 +126,7 @@ LOG="${TMPDIR:-/tmp}/restact-spike.log"
 # RESTACT_OPENAPI_SPEC (ADR-0055): merges the sample library base document into
 # /openapi.json alongside the live generated parts — exercised below.
 RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml \
-  ./target/debug/restact-host >"$LOG" 2>&1 &
+  ./target/debug/restactd >"$LOG" 2>&1 &
 HOST=$!
 # SIGTERM (graceful) on exit. Under RESTACT_TEST_GRACEFUL (the coverage harness) also WAIT
 # for the host to finish draining + writing its profraw, so an instrumented binary's
@@ -847,7 +847,7 @@ else
   DA="$(d_mint alice)"; DBOB="$(d_mint bob)"
   DLOG="${TMPDIR:-/tmp}/restact-spike-deleg.log"
   test_host_kill_port "$DPORT"   # reap a leftover delegation host from an interrupted run (different secret)
-  RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restact-host >"$DLOG" 2>&1 &
+  RESTACT_BIND="127.0.0.1:$DPORT" RESTACT_JWT_SECRET="$DSECRET" ./target/debug/restactd >"$DLOG" 2>&1 &
   DHOST=$!
   for _ in $(seq 1 600); do curl -sf "$DB/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
   d_json() { python3 -c "import sys,json; d=json.load(sys.stdin); print($1)" 2>/dev/null; }

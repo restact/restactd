@@ -13,7 +13,7 @@
 //! Mutations this file must catch: dropping the `on_record` carry of either key,
 //! or the `on_event` copy of either key.
 //!
-//! Run: `cargo test -p restact-host --features otel --test adr0100_deleg_appender`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_deleg_appender`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -23,17 +23,17 @@ mod otlp_stub;
 use std::time::Duration;
 
 use otlp_stub::{log_records, OtlpStub};
-use restact_host::telemetry::{self, LogFormat, TelemetryConfig, DEFAULT_LOG_FILTER};
+use restactd::telemetry::{self, LogFormat, TelemetryConfig, DEFAULT_LOG_FILTER};
 
 /// `telemetry::FACADE_TARGET`: `module_path!()` of the telemetry module + `::facade`.
-const FACADE: &str = "restact_host::telemetry::facade";
+const FACADE: &str = "restactd::telemetry::facade";
 
 fn request(actor: Option<(&str, &str)>, marker: &str) {
-    let root = tracing::info_span!(target: "restact_host::telemetry::facade", "http.server");
+    let root = tracing::info_span!(target: "restactd::telemetry::facade", "http.server");
     let _r = root.enter();
     {
         let auth = tracing::info_span!(
-            target: "restact_host::telemetry::facade",
+            target: "restactd::telemetry::facade",
             "restact.auth",
             "enduser.id" = tracing::field::Empty,
             "restact.auth.actor" = tracing::field::Empty,
@@ -50,7 +50,7 @@ fn request(actor: Option<(&str, &str)>, marker: &str) {
 
 #[test]
 fn the_log_appender_carries_the_delegated_actor_and_grant_id() {
-    assert!(FACADE.starts_with("restact_host::"));
+    assert!(FACADE.starts_with("restactd::"));
     let stub = OtlpStub::start();
     for k in ["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_SDK_DISABLED", "RESTACT_WORKER"] {
         std::env::remove_var(k);
