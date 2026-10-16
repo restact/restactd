@@ -175,7 +175,7 @@ nothing, and `Clone` carries the field.
   caller's behaviour, and this decision gives up that benefit (see Consequences).
 - **Off in the library, on in the stock binary** (`configure_host()` enables the site unless
   `RESTACT_BUILTIN_SITE=0`). This would have kept the first-run experience of
-  `cargo run -p restact-host` unchanged. But the stock binary is the form operators run. The binary and its image would keep the disclosure on by
+  `cargo run -p restactd` unchanged. But the stock binary is the form operators run. The binary and its image would keep the disclosure on by
   default, which is exactly what this decision turns off.
 - **Honour `RESTACT_BUILTIN_SITE` in `run()` for every embedder.** Rejected in D2: it lets an
   operator re-open an embedder's working directory, and it makes an embedder's `GET /` panic at
@@ -214,7 +214,7 @@ Pinned by `host/tests/adr0106_builtin_site_env.rs` and the router tests beside `
   - **It changes the default for everyone.** An embedder or operator that relied on the site gets
     `404`s at `/` and on repo-doc paths after upgrading. Nothing warns at boot (D7). This is
     acceptable on the churnable `0.x` surface.
-  - **The first run changes.** A bare `cargo run -p restact-host` or `docker run` now shows no
+  - **The first run changes.** A bare `cargo run -p restactd` or `docker run` now shows no
     playground, so the quick-start docs have to say how to turn it on.
   - **Methods.** On a default host, a wrong-method request to a site path gets `404` where it used
     to get `405`.

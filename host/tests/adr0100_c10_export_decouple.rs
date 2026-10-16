@@ -37,7 +37,7 @@
 //! pin 1 RED; drop the `LevelFilter::INFO` ceiling at the two export layer
 //! call sites → pin 2 RED.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_c10_export_decouple`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

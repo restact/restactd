@@ -254,7 +254,7 @@ impl HostProc {
     /// stays imported, for the deliberately-closed-port controls elsewhere
     /// in this file.
     fn start_at(data_dir: &Path, extra_env: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-host"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data_dir)
             .stdin(Stdio::null())
@@ -264,7 +264,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let err = spawn_reader(child.stderr.take().expect("piped stderr"));
         let out = spawn_reader(child.stdout.take().expect("piped stdout"));
         let port = wait_for_bound_port(&mut child, &out, &err, Duration::from_secs(45));
@@ -276,11 +276,11 @@ impl HostProc {
             }
             if let Ok(Some(status)) = child.try_wait() {
                 let so_far = String::from_utf8_lossy(&err.lock().expect("log mutex")).into_owned();
-                panic!("restact-host exited ({status}) before becoming healthy; stderr:\n{so_far}");
+                panic!("restactd exited ({status}) before becoming healthy; stderr:\n{so_far}");
             }
             if Instant::now() > deadline {
                 let so_far = String::from_utf8_lossy(&err.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -426,7 +426,7 @@ fn body_of(r: Result<ureq::Response, ureq::Error>) -> (u16, String) {
 fn run_to_exit(extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
     let data = tempfile::tempdir().expect("tempdir");
     let port = free_port();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-host"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
     cmd.env("RESTACT_BIND", format!("127.0.0.1:{port}"))
         .env("RESTACT_DATA_DIR", data.path())
         .stdin(Stdio::null())
@@ -436,7 +436,7 @@ fn run_to_exit(extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restact-host");
+    let mut child = cmd.spawn().expect("spawn restactd");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let err_t = std::thread::spawn(move || {
@@ -458,7 +458,7 @@ fn run_to_exit(extra_env: &[(&str, &str)]) -> (Option<i32>, String, String) {
             let _ = child.kill();
             let _ = child.wait();
             let e = String::from_utf8_lossy(&err_t.join().expect("stderr reader")).into_owned();
-            panic!("restact-host did not exit within 60s; stderr:\n{e}");
+            panic!("restactd did not exit within 60s; stderr:\n{e}");
         }
         std::thread::sleep(Duration::from_millis(50));
     };

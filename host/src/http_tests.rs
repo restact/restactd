@@ -8657,9 +8657,9 @@ fn llm_egress_config() -> crate::egress::EgressConfig {
 /// and `llm.rs`'s own `executor_with` combined.
 /// Fix round 1 (I-8): the ADR-0095 part 4 conformance tests below silently
 /// skipped in EVERY hosted CI job — none of them runs `cargo test -p
-/// restact-host` after building the js-runner artifact (`lint-test`'s
+/// restactd` after building the js-runner artifact (`lint-test`'s
 /// `cargo test --workspace` runs before any runner build; `postgres`'s
-/// `cargo test -p restact-host --features postgres` likewise). A CI leg that
+/// `cargo test -p restactd --features postgres` likewise). A CI leg that
 /// opts in (`RESTACT_REQUIRE_JS=1`, the SAME env var
 /// `spike-smoke.sh`/`conformance-test.sh` already use for this exact
 /// purpose) gets a hard failure instead of a silent skip when the artifact

@@ -14,7 +14,7 @@
 //!   `fatal:` line names the variable, never its value; nothing reaches the
 //!   stub. Control: the same endpoints without the query/fragment boot.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_c7a_boot_line_and_query`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

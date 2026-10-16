@@ -4,7 +4,7 @@ Verified against `Dockerfile`, `docker-compose.postgres.yml`, and `docs/configur
 
 ## The image
 
-Published to the private GHCR package `ghcr.io/stackumi/restact` (built on every PR,
+Published to the private GHCR package `ghcr.io/stackumi/restactd` (built on every PR,
 published on `main` / `v*` tags, `linux/amd64`). It is a self-contained multi-stage build: the
 native host + example verbs + both scripting runners, in a slim non-root (uid 10001) image.
 
@@ -29,7 +29,7 @@ docker run -d -p 8080:8080 \
   -e RESTACT_ISOLATION=process \
   -e RESTACT_QUOTA_FUEL=1000000000 -e RESTACT_QUOTA_CALLS=10000 \
   -v restact-data:/data \
-  ghcr.io/stackumi/restact:latest
+  ghcr.io/stackumi/restactd:latest
 ```
 
 ### The volume-ownership gotcha

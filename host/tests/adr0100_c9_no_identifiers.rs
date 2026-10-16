@@ -35,7 +35,7 @@
 //! `llm.*` label; `enduser.id` or a concrete-path-valued key added to any
 //! instrument; the egress refusal arm labelled with `req.connector`.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_c9_no_identifiers`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

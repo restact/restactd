@@ -2,7 +2,7 @@
 //! outside the path-free allowlist (P-2 option A, ruling 9) and no event
 //! field ever becomes a log-record attribute (§6-3, §6-6).
 //!
-//! Process-level: the REAL `restact-host` binary (built `--features otel`)
+//! Process-level: the REAL `restactd` binary (built `--features otel`)
 //! against the in-repo stub OTLP `http/json` receiver (`support/otlp_stub.rs`),
 //! through C.7a's harness (`support/c7a_host.rs` — a host is accepted only
 //! after its OWN child printed its post-bind line).
@@ -39,7 +39,7 @@
 //! `EXPORT_BODY_TARGETS` → pin 1; set the body unconditionally → pin 1; copy
 //! every event field as an attribute → pin 2.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_c7b_p2_exfiltration`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

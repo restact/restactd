@@ -50,7 +50,7 @@ Two pieces of evidence shape the tool-surface decision (D4):
 ## Decision
 
 **D1 — an optional, env-gated MCP facet mounted at `/mcp` on the host's own router.** When
-enabled, `restact_host::run` mounts an MCP server endpoint at `/mcp` on the same axum
+enabled, `restactd::run` mounts an MCP server endpoint at `/mcp` on the same axum
 router (axum 0.8) and the same listener as the rest of the host —
 no second port, no second process. Implementation vehicle: the official Rust MCP SDK,
 **rmcp 3.1.x**, whose `StreamableHttpService` (feature `transport-streamable-http-server`)

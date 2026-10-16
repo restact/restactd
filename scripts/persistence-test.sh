@@ -29,7 +29,7 @@ cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; rm -rf "$DATA"; }
 trap cleanup EXIT
 
 start_host() {
-  RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restact-host >"$LOG" 2>&1 &
+  RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
@@ -39,7 +39,7 @@ stop_host() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
 B=localhost:$RESTACT_TEST_PORT
 
 say "Building host + demo"
-cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 
 say "First host — upload persist:echo (data dir = $DATA)"

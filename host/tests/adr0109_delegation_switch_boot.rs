@@ -1,15 +1,15 @@
 //! ADR-0109 D12 - the stock binary's `RESTACT_DELEGATION` boot wiring, which
 //! `serve()` (`host/src/lib.rs`) must call before the first request. The unit
 //! tests call `grants::boot_delegation_switch` directly, so deleting the call
-//! site would survive them; these spawn the REAL `restact-host` binary
-//! (`env!("CARGO_BIN_EXE_restact-host")`), like `adr0106_builtin_site_env.rs`.
+//! site would survive them; these spawn the REAL `restactd` binary
+//! (`env!("CARGO_BIN_EXE_restactd")`), like `adr0106_builtin_site_env.rs`.
 //!
 //! - an unrecognised value (`maybe`) refuses boot: non-zero exit, stderr names
 //!   the variable;
 //! - `off` over an fs data dir that holds a grant leaves the grant gone once the
 //!   host is healthy; `on` over the same kind of dir keeps it.
 //!
-//! Run with `umask 022 && cargo test -p restact-host --test adr0109_delegation_switch_boot`.
+//! Run with `umask 022 && cargo test -p restactd --test adr0109_delegation_switch_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Read;
@@ -24,7 +24,7 @@ use bound_port::wait_for_bound_port;
 type Log = Arc<Mutex<Vec<u8>>>;
 
 fn spawn(data: &std::path::Path, delegation: &str) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_restact-host"))
+    Command::new(env!("CARGO_BIN_EXE_restactd"))
         .env("RESTACT_JWT_SECRET", "serve-wiring-test-secret-0123456789abcdef")
         .env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", data)
@@ -34,7 +34,7 @@ fn spawn(data: &std::path::Path, delegation: &str) -> Child {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn restact-host")
+        .expect("spawn restactd")
 }
 
 fn drain(mut stream: impl Read + Send + 'static) -> (Log, std::thread::JoinHandle<()>) {

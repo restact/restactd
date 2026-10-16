@@ -1495,7 +1495,7 @@ changes what a create grants rather than what the echo says, and goes to the orc
 **Route aliases.** The host keys verbs by a normalized route (empty object segments dropped, every
 `{...}` segment one wildcard, discovery printing it `{id}`), so `demo/`, `/demo` and
 `things/{wsid}` name the verbs `demo:..` and `things/{id}:..`. The bridge compares canonical forms
-(`forge::canonical_route`, a copy of the host's rules: `mcp/` does not depend on `restact-host`)
+(`forge::canonical_route`, a copy of the host's rules: `mcp/` does not depend on `restactd`)
 and addresses the verb by the route discovery names. A raw string compare let an alias reach the
 create path, whose `POST /v1/modules` replaces the verb with its policy reset to public.
 

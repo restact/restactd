@@ -87,7 +87,7 @@ Exactly **one module**, `host/src/telemetry.rs`, knows OpenTelemetry exists, and
 is the only place a span-attribute key or metric-instrument name is minted. `pub fn init(config:
 TelemetryConfig) -> Result<TelemetryGuard, TelemetryError>` is the **public embedder API**: idempotent
 (a second call returns a guard that owns nothing), safe in the `RESTACT_WORKER` child, and it installs
-the subscriber. It is public because an embedder may print boot diagnostics before `restact_host::run()`
+the subscriber. It is public because an embedder may print boot diagnostics before `restactd::run()`
 and a subscriber installed inside `run()` would miss them; for the same reason `init` must be
 worker-safe. A late call (after `run()` started) is undefined rather than refused.
 
@@ -156,7 +156,7 @@ and can never shadow a canonical key. It is the **only** format in which a corre
 on stderr (which is why D9's child has none in the default format).
 
 **`RESTACT_LOG` filters stderr only** (C10-dec-1). The default, when unset, is
-`warn,restact_host=info,restact.=info`: this crate's own targets at `info` (its `::` module paths and
+`warn,restactd=info,restact.=info`: this crate's own targets at `info` (its `::` module paths and
 its `.`-separated custom targets), everything else at `warn`. Third-party INFO and below therefore
 stay off stderr while third-party WARN/ERROR still shows; `log`-crate records never reach stderr (D1).
 An explicit value is taken verbatim. Each export layer carries its own `export_filter` plus the fixed
@@ -186,7 +186,7 @@ events. `enduser=raw` states D4's subject posture. The worker prints nothing.
 
 **Residuals.** (a) The process-level snapshot harness is slower and load-sensitive and belongs in a
 serial lane. (b) At the default filter a converted site silently vanishes from stderr if it lands below
-`info` or on a target outside `restact_host`/`restact.`; every converted `eprintln!` therefore keeps
+`info` or on a target outside `restactd`/`restact.`; every converted `eprintln!` therefore keeps
 level `info` or higher and a `restact.<area>` target, unless diagnostic-only disappearance is stated.
 (c) An explicit `RESTACT_LOG` can silence pinned grammars and boot refusals converted to events
 (`restact.egress`, `restact.boot`, `restact.secrets`); the default never does. The directive spellings

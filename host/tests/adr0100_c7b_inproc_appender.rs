@@ -1,7 +1,7 @@
 //! ADR-0100 C.7b — the log appender's per-event rules, driven IN PROCESS.
 //!
 //! This test binary installs the host's real subscriber through the public
-//! `restact_host::telemetry::init` (with the generic endpoint pointed at the
+//! `restactd::telemetry::init` (with the generic endpoint pointed at the
 //! in-repo stub OTLP receiver), then emits `tracing` events ITSELF — shapes
 //! no production site emits today, which is exactly why they need an
 //! in-process pin — drops the guard (the bounded shutdown flush), and reads
@@ -42,7 +42,7 @@
 //! copied → M-10 / §6-3; `export_filter()` removed from the appender → D6;
 //! `set_timestamp` removed from `on_event` → m-1.
 //!
-//! Run: `cargo test -p restact-host --features otel --test adr0100_c7b_inproc_appender`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_c7b_inproc_appender`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -52,7 +52,7 @@ mod otlp_stub;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use otlp_stub::{log_records, needle_hits, severity_for, LogRec, OtlpStub};
-use restact_host::telemetry::{self, LogFormat, TelemetryConfig, DEFAULT_LOG_FILTER};
+use restactd::telemetry::{self, LogFormat, TelemetryConfig, DEFAULT_LOG_FILTER};
 
 /// Every variable the SDK or the host's `otlp` module reads — removed so
 /// the ambient shell never leaks one into this process's install.

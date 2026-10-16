@@ -1312,7 +1312,7 @@ async fn spawn_blocking_carries_the_calling_span_into_the_blocking_closure() {
 
     // Explicit `restact.` target (never the module-path default): this
     // probe span/event is synthetic test scaffolding, not a facade span, so
-    // without an explicit target its default (`restact_host::spans_tests`)
+    // without an explicit target its default (`restactd::spans_tests`)
     // would be REJECTED by `export_filter()` — the same production filter
     // `install_capture()` now runs under (see its own doc comment) — and
     // `outer.id()` below would be `None` (a fully-disabled span has no id),

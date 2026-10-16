@@ -30,7 +30,7 @@
 //! that test, not this one (review-C10.md B-2(a); verified live,
 //! state-C10.md §Mutations).
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_c10_misconfigured_endpoint`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

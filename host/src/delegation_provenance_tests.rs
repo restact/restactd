@@ -7,7 +7,7 @@
 //! Compiled as a child of [`super`] (`delegation_stamp_tests`) so it reuses that
 //! module's world (`W`, the verb sources, `pair`, `finish`, `bk`) without widening any
 //! visibility. Every test name starts with `prov_` so one filter selects the file:
-//! `cargo test -p restact-host --lib prov_` (CI: see the `prov_` steps in ci.yml).
+//! `cargo test -p restactd --lib prov_` (CI: see the `prov_` steps in ci.yml).
 //!
 //! **How the tests observe anything.** Only over HTTP (`GET /v1/<obj>?meta=provenance`,
 //! reads, deploys) and the executor's event bus (the payload a subscriber would receive:
@@ -85,7 +85,7 @@ impl Pw {
         }
         let Some(host) = host_binary() else {
             if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
-                panic!("RESTACT_REQUIRE_JS=1 but the restact-host binary could not be built");
+                panic!("RESTACT_REQUIRE_JS=1 but the restactd binary could not be built");
             }
             // Silent skip: the B.6 c7b print scanner only exempts a `#[cfg(test)] mod`
             // declaration it can resolve, and this file is a `#[path]` child of one.

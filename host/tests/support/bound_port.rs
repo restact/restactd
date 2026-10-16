@@ -1,4 +1,4 @@
-//! F-PORT harness: spawn the real `restact-host` binary with a LITERAL
+//! F-PORT harness: spawn the real `restactd` binary with a LITERAL
 //! `RESTACT_BIND` string (e.g. `"127.0.0.1:0"`) and read the port the OS
 //! actually chose off the post-bind boot line on stdout — never a port this
 //! harness guessed itself.
@@ -117,13 +117,13 @@ pub fn wait_for_bound_port(
         if let Ok(Some(st)) = child.try_wait() {
             let err = String::from_utf8_lossy(&stderr_log.lock().expect("stderr mutex")).into_owned();
             panic!(
-                "restact-host exited ({st}) before printing its boot line; stdout:\n{text}\nstderr:\n{err}"
+                "restactd exited ({st}) before printing its boot line; stdout:\n{text}\nstderr:\n{err}"
             );
         }
         if Instant::now() > deadline {
             let err = String::from_utf8_lossy(&stderr_log.lock().expect("stderr mutex")).into_owned();
             panic!(
-                "restact-host never printed its boot line within {timeout:?}; stdout so far:\n{text}\nstderr so far:\n{err}"
+                "restactd never printed its boot line within {timeout:?}; stdout so far:\n{text}\nstderr so far:\n{err}"
             );
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -163,13 +163,13 @@ pub struct BoundHost {
 }
 
 impl BoundHost {
-    /// Spawn `restact-host` with `RESTACT_BIND=<bind_literal>` (passed
+    /// Spawn `restactd` with `RESTACT_BIND=<bind_literal>` (passed
     /// through byte-for-byte — `"127.0.0.1:0"` for the `:0` pins,
     /// `"127.0.0.1:<n>"` for the fixed-port control) and block (bounded)
     /// until the boot line appears on stdout.
     pub fn start(bind_literal: &str, extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
-        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", bind_literal)
             .env("RESTACT_DATA_DIR", data.path())
@@ -179,7 +179,7 @@ impl BoundHost {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let (stdout, stdout_reader) = spawn_reader(child.stdout.take().expect("piped stdout"));
         let (stderr, stderr_reader) = spawn_reader(child.stderr.take().expect("piped stderr"));
 
@@ -193,7 +193,7 @@ impl BoundHost {
                 let out = String::from_utf8_lossy(&stdout.lock().expect("stdout mutex")).into_owned();
                 let err = String::from_utf8_lossy(&stderr.lock().expect("stderr mutex")).into_owned();
                 panic!(
-                    "restact-host exited ({st}) before printing its boot line \
+                    "restactd exited ({st}) before printing its boot line \
                      (RESTACT_BIND={bind_literal}); stdout:\n{out}\nstderr:\n{err}"
                 );
             }
@@ -201,7 +201,7 @@ impl BoundHost {
                 let out = String::from_utf8_lossy(&stdout.lock().expect("stdout mutex")).into_owned();
                 let err = String::from_utf8_lossy(&stderr.lock().expect("stderr mutex")).into_owned();
                 panic!(
-                    "restact-host never printed its boot line within 30s \
+                    "restactd never printed its boot line within 30s \
                      (RESTACT_BIND={bind_literal}); stdout:\n{out}\nstderr:\n{err}"
                 );
             }

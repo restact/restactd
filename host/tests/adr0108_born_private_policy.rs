@@ -11,7 +11,7 @@
 //! `Subject` is not exported, so the lists are compared through `Debug`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use restact_host::Policy;
+use restactd::Policy;
 
 #[test]
 fn owner_only_is_owner_only_for_every_action() {

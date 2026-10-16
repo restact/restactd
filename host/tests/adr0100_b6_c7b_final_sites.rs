@@ -175,7 +175,7 @@
 //! artifact is absent and `RESTACT_REQUIRE_JS` is unset -- the state of
 //! hosted CI's `cargo test --workspace` step (`lint-test` job, before any
 //! runner build). Close-out (2026-09-24, review-B6-c7b.md m-7): `ci.yml`'s
-//! `suites` job now runs `RESTACT_REQUIRE_JS=1 cargo test -p restact-host
+//! `suites` job now runs `RESTACT_REQUIRE_JS=1 cargo test -p restactd
 //! --test adr0100_b6_c7b_final_sites --test adr0100_b6_c7a_secrets_bootstrap
 //! -- --test-threads=4` after its required js-runner build, so the rule-8
 //! sentinel twins and the worker pin run for real in hosted CI.
@@ -287,7 +287,7 @@ impl HostProc {
 
     /// Boot over a caller-owned data dir (restart and pre-seeded-store pins).
     fn start_at(data_dir: &Path, extra_env: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_restact-host"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_restactd"));
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data_dir)
             .stdin(Stdio::null())
@@ -297,7 +297,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let err = spawn_reader(child.stderr.take().expect("piped stderr"));
         let out = spawn_reader(child.stdout.take().expect("piped stdout"));
         // I-4: read the OS-chosen port off the boot line instead of
@@ -311,7 +311,7 @@ impl HostProc {
             }
             if Instant::now() > deadline {
                 let so_far = String::from_utf8_lossy(&err.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
             std::thread::sleep(Duration::from_millis(50));
         }

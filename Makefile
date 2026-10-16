@@ -11,7 +11,7 @@
 # lot, after which `make run` has the demo / docs / JS / Python tiers available.
 
 # ---- Overridable variables (e.g. `make docker-run PORT=9090 TAG=v0.1.0`) -----
-IMAGE      ?= ghcr.io/stackumi/restact
+IMAGE      ?= ghcr.io/stackumi/restactd
 TAG        ?= dev
 PORT       ?= 8080
 DATA_VOL   ?= restact-data
@@ -34,11 +34,11 @@ bootstrap: ## Idempotent dev setup: Rust toolchain + wasm32-wasip2, cargo-compon
 ##@ Build
 .PHONY: build
 build: ## Build the host binary (debug)
-	cargo build -p restact-host
+	cargo build -p restactd
 
 .PHONY: build-release
 build-release: ## Build the host binary (release)
-	cargo build -p restact-host --release
+	cargo build -p restactd --release
 
 .PHONY: build-examples
 build-examples: ## Build the Rust example verbs (render-html/pdf, obj-probe, word-count, summarize)
@@ -61,14 +61,14 @@ build-all: build build-examples build-runners ## Build host + example verbs + bo
 ##@ Run
 .PHONY: run
 run: ## Run the host (debug) on :8080, with the built-in site — build-all first for the demo/docs/JS/Python tiers
-	RESTACT_BUILTIN_SITE=1 cargo run -p restact-host
+	RESTACT_BUILTIN_SITE=1 cargo run -p restactd
 
 .PHONY: run-release
 run-release: ## Run the host (release) on :8080, with the built-in site
-	RESTACT_BUILTIN_SITE=1 cargo run -p restact-host --release
+	RESTACT_BUILTIN_SITE=1 cargo run -p restactd --release
 
 .PHONY: kill
-kill: ## Stop the restact-host listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
+kill: ## Stop the restactd listening on RESTACT_BIND's port (default 8080) — port-scoped, leaves other hosts/processes alone
 	@p="$${RESTACT_BIND##*:}"; p="$${p:-$${RESTACT_TEST_PORT:-8080}}"; . scripts/lib/test-host.sh; test_host_kill_port "$$p"
 
 ##@ Test / lint / CI gates
@@ -83,8 +83,8 @@ test-runners: ## Unit tests for the workspace-excluded JS + Python runners
 
 .PHONY: coverage
 coverage: ## UNIT line coverage (host crate, default features). Excludes the PostgreSQL backend (not compiled) — it is non-unit-testable; see coverage-functional
-	cargo build -p restact-host  # the standalone bin the process-isolation worker tests spawn
-	cargo llvm-cov --package restact-host --bin restact-host --summary-only
+	cargo build -p restactd  # the standalone bin the process-isolation worker tests spawn
+	cargo llvm-cov --package restactd --bin restactd --summary-only
 
 .PHONY: coverage-functional
 coverage-functional: ## FUNCTIONAL (black-box) line coverage — instruments the host + runs postgres-test + spike-smoke; the ONLY coverage of pg/*.rs + the cross-node wiring
@@ -101,15 +101,15 @@ clippy: ## Clippy across the workspace (warnings are errors) — the enforced st
 # RESTACT_REQUIRE_JS=1 to make a missing runner a failure, not a skip.
 .PHONY: clippy-otel
 clippy-otel: ## Clippy on the host with the ADR-0100 `otel` feature on (warnings are errors)
-	cargo clippy -p restact-host --features otel --all-targets -- -D warnings
+	cargo clippy -p restactd --features otel --all-targets -- -D warnings
 
 .PHONY: test-otel
 test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runner first; set RESTACT_REQUIRE_JS=1)
-	cargo test -p restact-host --features otel
+	cargo test -p restactd --features otel
 
 .PHONY: ci-otel
 ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, RESTACT_REQUIRE_JS=1, umask 022
-	umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+	umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 
 .PHONY: openapi-validate
 openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install pyyaml jsonschema)
@@ -142,7 +142,7 @@ check-bin-name: ## Fail unless the host binary is named restactd
 
 .PHONY: check-old-name
 check-old-name: ## Fail if the retired slash-form protocol name reappears (scripts/rebrand)
-	python3 scripts/rebrand/rebrand.py --set prose --check
+	python3 scripts/rebrand/rebrand.py --set prose --set crate --check
 
 .PHONY: check-sdk-wit
 check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the canonical wit/ (ADR-0036)
@@ -246,7 +246,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 
 .PHONY: suites
 suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
-	RESTACT_REQUIRE_JS=1 cargo test -p restact-host --lib -- llm message_cap description
+	RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- llm message_cap description
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh

@@ -111,7 +111,7 @@ start_host() {
   RESTACT_OIDC_JWKS_URL="http://127.0.0.1:$JWKS_PORT/jwks" \
   RESTACT_OIDC_AUDIENCE="$OIDC_AUD" \
   RESTACT_DATA_DIR="$DATA" RESTACT_DEMO_WASM="$DEMO" \
-    ./target/debug/restact-host >"$LOG" 2>&1 &
+    ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && return 0; sleep 0.1; done
   return 1
@@ -133,7 +133,7 @@ body() {
 B=localhost:$RESTACT_TEST_PORT
 
 say "Build host + example verbs"
-cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 ( cd examples/identity-probe && cargo component build --release >/dev/null 2>&1 ) || { echo "identity-probe build failed"; exit 2; }
 

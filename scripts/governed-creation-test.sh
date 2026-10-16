@@ -70,7 +70,7 @@ start_host() {
   stop_host
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-governed-creation.XXXXXX")"
-  env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restact-host >"$LOG" 2>&1 &
+  env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to start (see $LOG)"; return 1
@@ -119,7 +119,7 @@ off_leg() {
 }
 
 say "Build host"
-cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 
 say "Backend: in-process (gate on)"
 start_host RESTACT_POLICY_INHERITANCE=1 RESTACT_GOVERNED_CREATION=1 && suite "in-process"
@@ -134,7 +134,7 @@ say "D2 boot interlock — the gate without inheritance refuses to start"
 stop_host
 [ -n "$DATA" ] && rm -rf "$DATA"
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-governed-creation.XXXXXX")"
-env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_GOVERNED_CREATION=1 ./target/debug/restact-host >"$LOG" 2>&1 &
+env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" RESTACT_GOVERNED_CREATION=1 ./target/debug/restactd >"$LOG" 2>&1 &
 BOOT_PID=$!
 # Give it a moment to either bind :8080 or exit; a misconfigured process must
 # exit non-zero WITHOUT ever answering /healthz.

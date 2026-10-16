@@ -11,7 +11,7 @@ run against a live host while writing this file; nothing here is aspirational.
 Build the host and the MCP bridge:
 
 ```sh
-cargo build -p restact-host -p verbsmith
+cargo build -p restactd -p verbsmith
 ```
 
 The host needs its JS runner wasm on `RESTACT_JS_RUNNER_WASM` so `text/javascript` verbs can
@@ -29,7 +29,7 @@ Start the host on a scratch data dir, pointed at the sample OpenAPI base documen
 RESTACT_DATA_DIR=$(mktemp -d) \
 RESTACT_JS_RUNNER_WASM=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm \
 RESTACT_OPENAPI_SPEC=openapi/examples/library.openapi.yaml \
-  target/debug/restact-host &
+  target/debug/restactd &
 ```
 
 Wait for it to answer, then seed the library (160 real books by 35 authors across 20 series,
@@ -158,5 +158,5 @@ bash mcp/scripts/m3-demo.sh
 ## Cleanup
 
 ```sh
-kill %1   # the backgrounded restact-host started above
+kill %1   # the backgrounded restactd started above
 ```

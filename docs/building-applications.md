@@ -32,7 +32,7 @@ run-as-caller capability machinery, so "let users shape their own experience" st
 liability.
 
 > **When do I need to embed at all?** If everything your platform does can be expressed as uploaded
-> verbs over object data, you don't — run the stock `restact-host` binary and deploy verbs to it.
+> verbs over object data, you don't — run the stock `restactd` binary and deploy verbs to it.
 > Embed when the platform itself needs to *do* something untrusted code can't be given directly:
 > talk to another server (federation, outbound HTTP), serve a non-`/v1` URL (WebFinger, an
 > ActivityPub actor document), or expose a privileged primitive (a cross-user indexed query) as a
@@ -40,21 +40,21 @@ liability.
 
 ## The embedding API
 
-The host is published as a Rust **library**, `restact_host`, as well as the stock `restact-host`
+The host is published as a Rust **library**, `restactd`, as well as the stock `restactd`
 binary ([ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md) Phase 3). Your
 application is its own crate that depends on it.
 
 ```toml
 # Cargo.toml of your platform crate
 [dependencies]
-restact-host = { path = "../rest_act/host" }   # or a git/version dep
+restactd = { path = "../rest_act/host" }   # or a git/version dep
 anyhow = "1"
 ```
 
 ```rust
 // src/main.rs of your platform crate — a thin entry, exactly like the stock binary.
 use std::sync::Arc;
-use restact_host::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
+use restactd::{HostBuilder, NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
 fn main() -> anyhow::Result<()> {
     let builder = HostBuilder::new()
@@ -66,14 +66,14 @@ fn main() -> anyhow::Result<()> {
                 Ok(b"[]".to_vec())
             }),
         );
-    restact_host::run(builder)
+    restactd::run(builder)
 }
 ```
 
-`restact_host::run(builder)` is the embedding entry point: it opens the configured backends (the same
+`restactd::run(builder)` is the embedding entry point: it opens the configured backends (the same
 `RESTACT_DATA_DIR` / `RESTACT_DATABASE_URL` / isolation / auth env vars as the stock host), applies
 your `HostBuilder`, bootstraps, and serves. The stock binary is literally
-`fn main() { restact_host::run_default() }` — `run_default()` is `run(configure_host())` with the
+`fn main() { restactd::run_default() }` — `run_default()` is `run(configure_host())` with the
 default extension set. **Your binary keeps every operational knob in [Configuration](configuration.md)**;
 embedding only *adds* native verbs and routes — and, opt-in, the reference host's own built-in
 static site (`HostBuilder::with_builtin_site()`, [ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)).
@@ -114,7 +114,7 @@ backed by a Rust function instead of a wasm component, and is protocol-invisible
 tell). It consumes no fuel (it's TCB code) and is bounded by wall-time + the per-tenant quota.
 
 ```rust
-use restact_host::{NativeCtx, NativeVerbSpec, Policy, VerbKind};
+use restactd::{NativeCtx, NativeVerbSpec, Policy, VerbKind};
 
 // A native ACTION that reads + bumps a counter property on its bound object.
 let mut spec = NativeVerbSpec::new(VerbKind::Action, Policy::default_for("anonymous"));
@@ -161,7 +161,7 @@ Native verbs live under `/v1`. To serve URLs the protocol doesn't define — a W
 ActivityPub actor document or inbox, an OAuth callback — register a plain HTTP route:
 
 ```rust
-use restact_host::{RouteContext, RouteError, RouteResponse};
+use restactd::{RouteContext, RouteError, RouteResponse};
 
 builder = builder.register_route(
     "GET",
@@ -315,7 +315,7 @@ fn main() -> anyhow::Result<()> {
         .register_route("GET",  "/.well-known/webfinger", Arc::new(webfinger))
         .register_route("GET",  "/users/{id}",            Arc::new(actor_document)) // Accept-negotiated
         .register_route("POST", "/users/{id}/inbox",      Arc::new(inbox));         // verifies HTTP sigs
-    restact_host::run(b)
+    restactd::run(b)
 }
 ```
 

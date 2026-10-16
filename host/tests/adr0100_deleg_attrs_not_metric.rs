@@ -15,7 +15,7 @@
 //!
 //! GREEN at Task 6 test time (it guards the implementer from widening the view).
 //!
-//! Run: `cargo test -p restact-host --features otel --test adr0100_deleg_attrs_not_metric`.
+//! Run: `cargo test -p restactd --features otel --test adr0100_deleg_attrs_not_metric`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -23,7 +23,7 @@
 mod c9_d5;
 
 use c9_d5::VIEWED;
-use restact_host::telemetry::metrics_probe::{Kind, MetricsProbe};
+use restactd::telemetry::metrics_probe::{Kind, MetricsProbe};
 
 const NEW: &[(&str, &str)] = &[
     ("restact.auth.actor", "deleg-actor-sentinel"),

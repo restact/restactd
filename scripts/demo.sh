@@ -20,7 +20,7 @@ cd "$(dirname "$0")/.."
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 
 BASE="${BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
-HOST_BIN="target/debug/restact-host"
+HOST_BIN="target/debug/restactd"
 LOG="${TMPDIR:-/tmp}/restact-demo.log"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -31,7 +31,7 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 # ---------------------------------------------------------------------------
 if [ ! -x "$HOST_BIN" ]; then
   say "building the host (first run)"
-  cargo build -p restact-host
+  cargo build -p restactd
 fi
 if [ ! -f examples/demo/target/wasm32-wasip1/release/demo.wasm ]; then
   say "building the example verbs (first run)"

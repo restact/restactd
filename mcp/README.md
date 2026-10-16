@@ -127,7 +127,7 @@ cargo clippy -p verbsmith --all-targets -- -D warnings   # strict lints
 cargo run -p verbsmith                # start the bridge on stdio against $VERBSMITH_HOST_URL
 ```
 
-The demo (M3) needs a running REST:ACT host — `cargo build -p restact-host` from the workspace
+The demo (M3) needs a running REST:ACT host — `cargo build -p restactd` from the workspace
 root (with its prebuilt JS runner, so agent-authored `text/javascript` verbs deploy without a
 toolchain), or the container image. Its scripted form is `scripts/m3-demo.sh` (from `mcp/`, or
 `make mcp-black-box` from the repo root), with its own small inlined seed, independent of any
@@ -145,7 +145,7 @@ JS runner, built once from the workspace root. (`cargo test -p verbsmith` runs o
 unit tests and needs none of that.)
 
 ```sh
-cargo build -p restact-host
+cargo build -p restactd
 bash scripts/build-js-runner.sh   # needs cargo-component + wasm32-wasip2
 ```
 

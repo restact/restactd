@@ -66,7 +66,7 @@ start_host() {
   stop_host
   [ -n "$DATA" ] && rm -rf "$DATA"
   DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-policy-inherit.XXXXXX")"
-  env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restact-host >"$LOG" 2>&1 &
+  env RESTACT_JWT_SECRET="$SECRET" RESTACT_DATA_DIR="$DATA" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to start (see $LOG)"; return 1
@@ -141,7 +141,7 @@ off_leg() {
 }
 
 say "Build host"
-cargo build -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 
 say "Backend: in-process (flag on)"
 start_host RESTACT_POLICY_INHERITANCE=1 && suite "in-process"

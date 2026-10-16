@@ -1,6 +1,6 @@
 ---
 name: restact-host-config-deploy
-description: Configure and deploy a REST:ACT host. Use when setting RESTACT_ environment variables, choosing a security posture, deploying restact via Docker, running the PostgreSQL active-active cluster, or working through the production checklist. Covers the config decision tree (local demo → durable+auth → hardened exposed → behind a reverse proxy → OIDC/JWKS → Postgres cluster), the critical anonymous-open default warning (no RESTACT_JWT_SECRET means anyone can upload/replace/delete any verb), storage and isolation and quota knobs, CORS, the ghcr.io/stackumi/restact image, docker-compose.postgres.yml, and /readyz vs /healthz probes.
+description: Configure and deploy a REST:ACT host. Use when setting RESTACT_ environment variables, choosing a security posture, deploying restact via Docker, running the PostgreSQL active-active cluster, or working through the production checklist. Covers the config decision tree (local demo → durable+auth → hardened exposed → behind a reverse proxy → OIDC/JWKS → Postgres cluster), the critical anonymous-open default warning (no RESTACT_JWT_SECRET means anyone can upload/replace/delete any verb), storage and isolation and quota knobs, CORS, the ghcr.io/stackumi/restactd image, docker-compose.postgres.yml, and /readyz vs /healthz probes.
 ---
 
 # Configuring and deploying a REST:ACT host
@@ -25,12 +25,12 @@ Six worked profiles, each a superset of the last. Pick the row that matches your
 
 **1. Local demo** — open, ephemeral, localhost only. What you get out of the box.
 ```sh
-cargo run -p restact-host
+cargo run -p restactd
 ```
 
 **2. Durable + authenticated** (still localhost) — survives restart; auth on.
 ```sh
-RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=dev-secret cargo run -p restact-host
+RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=dev-secret cargo run -p restactd
 ```
 
 **3. Hardened, exposed** — bind public, isolate per request, cap denial-of-wallet.
@@ -38,7 +38,7 @@ RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=dev-secret cargo run -p restact-host
 RESTACT_BIND=0.0.0.0:8080 RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_DATA_DIR=/var/lib/restact RESTACT_ISOLATION=process \
 RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
-  cargo run -p restact-host --release
+  cargo run -p restactd --release
 ```
 
 **4. Behind an authenticating reverse proxy** — trust the identity the proxy forwards. **Only
@@ -47,7 +47,7 @@ copies of the header** (no signature check — a direct client could otherwise s
 ```sh
 RESTACT_TRUSTED_IDENTITY_HEADER=X-Auth-Request-Email \
 RESTACT_TRUSTED_ROLES_HEADER=X-Auth-Request-Groups \
-RESTACT_DATA_DIR=/var/lib/restact cargo run -p restact-host --release
+RESTACT_DATA_DIR=/var/lib/restact cargo run -p restactd --release
 ```
 
 **5. Cryptographically verified OIDC/JWKS tokens** — vendor-neutral, no reachability assumption
@@ -57,7 +57,7 @@ validation is mandatory; the JWKS URL must be HTTPS; allow egress to the issuer 
 RESTACT_OIDC_ISSUER="https://tenant.example.com/" \
 RESTACT_OIDC_JWKS_URL="https://tenant.example.com/.well-known/jwks.json" \
 RESTACT_OIDC_AUDIENCE="restact-api" \
-RESTACT_DATA_DIR=/var/lib/restact cargo run -p restact-host --release
+RESTACT_DATA_DIR=/var/lib/restact cargo run -p restactd --release
 ```
 
 **6. Active-active PostgreSQL cluster** — N stateless nodes behind a load balancer sharing one
@@ -65,7 +65,7 @@ Postgres. Needs the `postgres` Cargo feature; use `sslmode=verify-full`; wire `/
 ```sh
 RESTACT_DATABASE_URL="postgres://u:p@db:5432/restact?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem" \
 RESTACT_JWT_SECRET="$SECRET" RESTACT_ISOLATION=process \
-  cargo run -p restact-host --release --features postgres
+  cargo run -p restactd --release --features postgres
 ```
 
 ## The knobs, by concern

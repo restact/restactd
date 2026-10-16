@@ -83,7 +83,7 @@ green dot in the top-right indicates it's live.
 
 | Piece | What |
 |---|---|
-| `src/main.rs`, `src/ui.rs` | A thin embedding binary (`restact_host::run`, ADR-0052) that serves the no-build SPA at `/app`. That's the only Rust — everything else is standard REST:ACT over HTTP. |
+| `src/main.rs`, `src/ui.rs` | A thin embedding binary (`restactd::run`, ADR-0052) that serves the no-build SPA at `/app`. That's the only Rust — everything else is standard REST:ACT over HTTP. |
 | `ui/app.js` | The generic client: discovery-driven nav + the **catalog renderer** (`renderNode`) — the authoritative component catalog and the trust boundary. |
 | `verbs/*.js` | The verbs, authored as untrusted JavaScript. Seeded: `homeView`/`detailView`/`addBookView` (presentation) + `addBook` (action) — all **config-driven** (they read flags/data off `library`). Deployed live by the demo: `dashboardView`, `bySeriesView`, and `rate` (the ratings capability action). |
 

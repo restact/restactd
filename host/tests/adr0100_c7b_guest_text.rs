@@ -18,7 +18,7 @@
 //! Mutation this file must catch: remove `export_filter()` from the
 //! appender layer → the `restact.guest` scope check.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --features otel
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
 //! --test adr0100_c7b_guest_text`.
 #![cfg(feature = "otel")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

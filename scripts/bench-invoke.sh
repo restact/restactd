@@ -21,12 +21,12 @@ C="${2:-8}"
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 
 echo "building host + demo guest (release host)…"
-cargo build --release -p restact-host >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
+cargo build --release -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 ( cd examples/demo && cargo component build --release >/dev/null 2>&1 ) || { echo "demo build failed"; exit 2; }
 
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_preflight
-./target/release/restact-host >/dev/null 2>&1 &
+./target/release/restactd >/dev/null 2>&1 &
 HOST=$!
 trap 'kill $HOST 2>/dev/null' EXIT
 for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done

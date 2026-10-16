@@ -62,7 +62,7 @@ every upload might be malicious, and is built so that it doesn't matter.
 
 ```sh
 ./scripts/bootstrap.sh                        # install the toolchain (Rust + wasm tooling)
-RESTACT_BUILTIN_SITE=1 cargo run -p restact-host  # serve the site + API on http://127.0.0.1:8080
+RESTACT_BUILTIN_SITE=1 cargo run -p restactd  # serve the site + API on http://127.0.0.1:8080
 curl localhost:8080/healthz     # -> ok
 
 # invoke the bootstrapped demo verb

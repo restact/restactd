@@ -15,7 +15,7 @@ builds on those mechanics rather than repeating them.
 
 ## Skills
 
-- **restact-embed-host** — embed the `restact-host` Rust crate; register native (trusted,
+- **restact-embed-host** — embed the `restactd` Rust crate; register native (trusted,
   in-binary) verbs and custom HTTP routes with `HostBuilder`; the two-tier
   trusted-platform / untrusted-experience model.
 - **restact-build-application** — seed a whole application onto a host: preflight required

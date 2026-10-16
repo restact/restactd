@@ -172,7 +172,7 @@ struct HostProc {
 impl HostProc {
     fn start(runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
-        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
@@ -184,7 +184,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -222,7 +222,7 @@ impl HostProc {
             }
             if Instant::now() > deadline {
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -263,7 +263,7 @@ impl Drop for HostProc {
     }
 }
 
-/// Spawn `restact-host` and wait for it to EXIT rather than become healthy —
+/// Spawn `restactd` and wait for it to EXIT rather than become healthy —
 /// `egress.rs:1196`'s `EgressBoot::Fatal` arm prints its message and calls
 /// `std::process::exit(1)` before the server ever binds, so there is no
 /// `/healthz` to poll. Bounded by `deadline`: a broken interlock would boot
@@ -272,7 +272,7 @@ impl Drop for HostProc {
 /// clear panic instead of a hang.
 fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, String) {
     let data = tempfile::tempdir().expect("tempdir");
-    let bin = env!("CARGO_BIN_EXE_restact-host");
+    let bin = env!("CARGO_BIN_EXE_restactd");
     // `:0` is a syntactically valid RESTACT_BIND that is never actually
     // bound on this pre-bind-refusal path (see this function's own doc
     // comment above) — no reserve-and-drop needed (hardening fix round 1, I-4).
@@ -286,7 +286,7 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restact-host");
+    let mut child = cmd.spawn().expect("spawn restactd");
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
     let log = Arc::new(Mutex::new(Vec::new()));
     let log2 = log.clone();
@@ -309,7 +309,7 @@ fn run_to_exit(extra_env: &[(&str, &str)], deadline: Duration) -> (Option<i32>, 
             let _ = child.wait();
             let _ = reader.join();
             let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-            panic!("restact-host did not exit within {deadline:?}; stderr so far:\n{so_far}");
+            panic!("restactd did not exit within {deadline:?}; stderr so far:\n{so_far}");
         }
         std::thread::sleep(Duration::from_millis(50));
     };

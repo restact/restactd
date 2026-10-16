@@ -2,7 +2,7 @@
 //! authentication configured defaults `RESTACT_OBJECT_BINDING` to `strict`; an
 //! explicit `implicit` stays possible and boots with a `warning:`; an unrecognized
 //! value on an authenticated host falls back CLOSED (`strict`). Black-box: each case
-//! boots the real `restact-host` binary and reads the advertised mode from discovery
+//! boots the real `restactd` binary and reads the advertised mode from discovery
 //! (`objectBinding`) and the boot diagnostics from stderr.
 //!
 //! "Authentication configured" is the draft's own phrase (§Authorization), i.e. ANY

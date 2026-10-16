@@ -1,6 +1,6 @@
 ---
 name: run-host
-description: Start, check, and stop a local restact-host for manual testing (curl, the verbsmith bridge, a browser on the built-in site) without colliding with k3d's :8080 or killing other sessions' hosts. Use whenever you need a live host that a black-box script isn't starting for you.
+description: Start, check, and stop a local restactd for manual testing (curl, the verbsmith bridge, a browser on the built-in site) without colliding with k3d's :8080 or killing other sessions' hosts. Use whenever you need a live host that a black-box script isn't starting for you.
 ---
 
 # run-host
@@ -12,9 +12,9 @@ On pathfinder the k3d `dev` load balancer owns `:8080`, so a local host uses **`
 taken — `lsof -iTCP:9180 -sTCP:LISTEN` first.
 
 ```sh
-cargo build -p restact-host                       # or: make build
+cargo build -p restactd                       # or: make build
 RESTACT_BIND=127.0.0.1:9180 RESTACT_BUILTIN_SITE=1 \
-  ./target/debug/restact-host >"$SCRATCHPAD/host-9180.log" 2>&1
+  ./target/debug/restactd >"$SCRATCHPAD/host-9180.log" 2>&1
 ```
 
 Run the second command as a **background** Bash command so it survives across steps (the harness
@@ -45,9 +45,9 @@ so curl doesn't glob-expand `{id}`.
 Kill **by port**, never by binary path:
 
 ```sh
-RESTACT_BIND=127.0.0.1:9180 make kill     # kills only a restact-host listening on :9180
+RESTACT_BIND=127.0.0.1:9180 make kill     # kills only a restactd listening on :9180
 # or: lsof -tiTCP:9180 -sTCP:LISTEN | xargs -r kill
 ```
 
-Never `pkill -f target/debug/restact-host`: it kills every restact-host on the machine, including
+Never `pkill -f target/debug/restactd`: it kills every restactd on the machine, including
 other sessions' hosts on unrelated ports.

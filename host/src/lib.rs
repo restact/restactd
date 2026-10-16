@@ -10,7 +10,7 @@
 //!
 //! This is the library crate root + server wiring: the [`run`]/[`run_default`]
 //! entry points, `run_worker`, the `build_router` route table, and the `handle_v1`
-//! dispatcher. The thin `restact-host` binary (`main.rs`) just calls [`run_default`];
+//! dispatcher. The thin `restactd` binary (`main.rs`) just calls [`run_default`];
 //! a downstream crate embeds the host by building a [`HostBuilder`] and calling
 //! [`run`] (ADR-0052 Phase 3). The HTTP handlers `build_router` dispatches to live in
 //! per-concern sibling modules — [`discovery`], [`management`] (upload + verb-property
@@ -947,7 +947,7 @@ fn configure_host() -> HostBuilder {
 /// Run the host with the stock extension set ([`configure_host`] — the native demo
 /// verbs gated by `RESTACT_DEMO_NATIVE`, otherwise nothing; the built-in static
 /// site + repo-doc fallback gated by `RESTACT_BUILTIN_SITE`, ADR-0106, otherwise
-/// off). The `restact-host` binary's entry point.
+/// off). The `restactd` binary's entry point.
 pub fn run_default() -> anyhow::Result<()> {
     run(configure_host())
 }
@@ -963,7 +963,7 @@ pub fn run_default() -> anyhow::Result<()> {
 ///
 /// ```no_run
 /// use std::sync::Arc;
-/// use restact_host::{
+/// use restactd::{
 ///     HostBuilder, NativeCtx, NativeVerbSpec, Policy, RouteContext, RouteResponse, VerbKind,
 /// };
 ///
@@ -986,7 +986,7 @@ pub fn run_default() -> anyhow::Result<()> {
 ///         }),
 ///     );
 ///
-/// restact_host::run(builder)?;
+/// restactd::run(builder)?;
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn run(builder: HostBuilder) -> anyhow::Result<()> {
@@ -2415,7 +2415,7 @@ fn build_oidc_config() -> Option<oidc::OidcConfig> {
 ///
 /// Decided entirely by `url::Url::parse` — the SAME parser **ureq 2** (the
 /// crate version that actually fetches the JWKS today) uses internally;
-/// `cargo tree -i url` resolves both `restact-host` and `ureq` to one `url`
+/// `cargo tree -i url` resolves both `restactd` and `ureq` to one `url`
 /// version in the dependency graph. A hand-written string scan previously
 /// did this job and disagreed with `url::Url::parse` on what a URL's
 /// *authority* is whenever the input carried a `#` fragment, a `?` query, or

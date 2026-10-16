@@ -339,7 +339,7 @@ impl ServerHandler for RestactMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
-                "restact-host",
+                "restactd",
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
@@ -793,7 +793,7 @@ mod tests {
         let state = with_mcp_enabled(fresh_state());
         let (status, body) = mcp_call(&state, None, initialize_body()).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["result"]["serverInfo"]["name"], "restact-host");
+        assert_eq!(body["result"]["serverInfo"]["name"], "restactd");
         assert!(body["result"]["capabilities"]["tools"].is_object());
     }
 

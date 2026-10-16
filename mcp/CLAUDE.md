@@ -45,7 +45,7 @@ Run from the **workspace root** unless noted:
 - `cargo clippy -p verbsmith --all-targets -- -D warnings` — must pass clean (or `make clippy` for the whole workspace)
 - `cargo run -p verbsmith` — start the bridge on stdio against `$VERBSMITH_HOST_URL`
 
-Running the bridge, `make mcp-black-box`, or the M3 demo suite requires a REST:ACT host: `cargo build -p restact-host` from the workspace root (`make build`). The black-box suites additionally need `jq` and `shellcheck` on `PATH`, plus the JS runner built once (`make build-js-runner`; needs `cargo-component` + `wasm32-wasip2`, network-dependent — see the root `CLAUDE.md`'s toolchain gotchas). `mcp/scripts/lib.sh` resolves `HOST_BIN`/`JS_RUNNER_WASM` relative to the workspace root automatically (both remain overridable via env).
+Running the bridge, `make mcp-black-box`, or the M3 demo suite requires a REST:ACT host: `cargo build -p restactd` from the workspace root (`make build`). The black-box suites additionally need `jq` and `shellcheck` on `PATH`, plus the JS runner built once (`make build-js-runner`; needs `cargo-component` + `wasm32-wasip2`, network-dependent — see the root `CLAUDE.md`'s toolchain gotchas). `mcp/scripts/lib.sh` resolves `HOST_BIN`/`JS_RUNNER_WASM` relative to the workspace root automatically (both remain overridable via env).
 
 ## Configuration surface
 

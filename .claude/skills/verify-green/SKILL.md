@@ -33,16 +33,16 @@ default port fails its preflight (exit 2, naming the process that holds the port
 1. Point the suite at a free port: `RESTACT_TEST_PORT=9181 make <suite>` (every script under
    `scripts/` and `mcp/scripts/` honours it; `RESTACT_CONFORMANCE_PORT` still wins for
    conformance). Use 9181 or higher: 9180 is the `run-host` skill's port, and a suite reaps a
-   restact-host it finds on its own port. Some suites also use port+1 (postgres node B, m4's
+   restactd it finds on its own port. Some suites also use port+1 (postgres node B, m4's
    second host) or fixed ports (spike-smoke's delegation host on 8087, m4's HTTP bridge on
    18080), so check those are free too.
 2. Push the branch and let CI run `suites` on `arc-restact` — that is the authoritative run.
 3. Only with Chris's OK: `k3d cluster stop dev` (it holds the local registry and app-run deploy
    targets, so leaving it up is the default).
 
-Suite cleanup is port-scoped (`scripts/lib/test-host.sh`): a suite kills only a restact-host
+Suite cleanup is port-scoped (`scripts/lib/test-host.sh`): a suite kills only a restactd
 (or, for m4, a verbsmith) listening on a port it owns, never a host elsewhere on the machine, and
-never anything that is not a restact-host (restact#300). Two sessions still must not run suites on
+never anything that is not a restactd (restact#300). Two sessions still must not run suites on
 the same port at the same time.
 
 ## When a leg goes red
@@ -51,7 +51,7 @@ the same port at the same time.
    (schedule firing, SSE, quota windows, worker kill deadlines, PostgreSQL failover) fail at high
    load for reasons unrelated to the change. If load is high, wait or run the single leg alone.
 2. **Re-run the smallest thing that covers it** — the single suite or the single cargo test
-   (`cargo test -p restact-host <name> -- --exact`), not all of `make suites`.
+   (`cargo test -p restactd <name> -- --exact`), not all of `make suites`.
 3. **Passes standalone, fails in the batch → suspect interference** (a leftover host on the port,
    a shared `RESTACT_DATA_DIR`, a sibling session's host) before touching code.
 4. **Fails standalone, repeatedly → it is a real break.** Don't retry a third time hoping; debug it.

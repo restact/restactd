@@ -1,5 +1,5 @@
 //! ADR-0100 C.8 — helpers every `adr0100_c8_*.rs` pin shares, on top of the
-//! C.7a harness (`c7a_host.rs`: the real `restact-host` child, accepted only
+//! C.7a harness (`c7a_host.rs`: the real `restactd` child, accepted only
 //! once its OWN stdout prints the post-bind line) and the in-repo OTLP
 //! `http/json` stub (`otlp_stub.rs`).
 //!
@@ -514,7 +514,7 @@ pub fn run_worker(data: &std::path::Path, extra_env: &[(&str, &str)], root: &str
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().expect("spawn restact-host as a worker");
+    let mut child = cmd.spawn().expect("spawn restactd as a worker");
     let wire = serde_json::json!({
         "root": root,
         "input_b64": base64::engine::general_purpose::STANDARD.encode(input.as_bytes()),

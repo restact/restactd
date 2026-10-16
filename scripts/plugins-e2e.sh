@@ -44,13 +44,13 @@ command -v jq >/dev/null 2>&1 || {
 }
 
 say "build + start host (HS256 auth, strict object binding)"
-cargo build -p restact-host -p verbsmith || exit 1
+cargo build -p restactd -p verbsmith || exit 1
 DATA_DIR="$(mktemp -d)"
 env RESTACT_JWT_SECRET="$SECRET" \
     RESTACT_OBJECT_BINDING=strict \
     RESTACT_DATA_DIR="$DATA_DIR" \
     RESTACT_JS_RUNNER_WASM="$JS_RUNNER" \
-    ./target/debug/restact-host >"$DATA_DIR/host.log" 2>&1 &
+    ./target/debug/restactd >"$DATA_DIR/host.log" 2>&1 &
 HOST_PID=$!
 cleanup() {
   if [ -n "${MCP_SRV_PID:-}" ]; then

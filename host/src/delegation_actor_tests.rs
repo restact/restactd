@@ -7,7 +7,7 @@
 //!
 //! Compiled as a child of [`super`] (`delegation_stamp_tests`), like `prov`, reusing its
 //! world (`W`, `pair`, `bk`, `finish`). Every test name starts with `idactor_` so one filter
-//! selects the file: `cargo test -p restact-host --lib idactor_` (CI: the `idactor_` steps in ci.yml).
+//! selects the file: `cargo test -p restactd --lib idactor_` (CI: the `idactor_` steps in ci.yml).
 //! The native-verb test lives in `host/tests/adr0109_actor_native.rs` (it needs an embedder
 //! `HostBuilder`; keeping it out of the lib keeps this file compiling before `NativeCtx::actor`
 //! exists).
@@ -40,7 +40,7 @@ fn process_world() -> Option<W> {
     }
     let Some(host) = host_binary() else {
         if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
-            panic!("RESTACT_REQUIRE_JS=1 but the restact-host binary could not be built");
+            panic!("RESTACT_REQUIRE_JS=1 but the restactd binary could not be built");
         }
         return None;
     };

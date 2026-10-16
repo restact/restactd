@@ -11,7 +11,7 @@ publish = false
 workspace = true
 
 # A thin embedding binary over the REST:ACT host: it registers the `/app` SPA routes and
-# calls `restact_host::run` (ADR-0052 embedding seam). The book library + its presentation
+# calls `restactd::run` (ADR-0052 embedding seam). The book library + its presentation
 # verbs are seeded over the ordinary HTTP surface by `scripts/seed-library.sh`, so the demo
 # is standard REST:ACT with no forked host code.
 [[bin]]
@@ -19,5 +19,5 @@ name = "tabularasa"
 path = "src/main.rs"
 
 [dependencies]
-restact-host = { path = "../../host" }
+restactd = { path = "../../host" }
 anyhow = "1"

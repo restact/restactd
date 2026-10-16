@@ -51,13 +51,13 @@ start_host() {
 start_host_same() {
   stop_host
   env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:8085 "$@" \
-      ./target/debug/restact-host >"$LOG" 2>&1 &
+      ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
   bad "host failed to start (see $LOG)"; return 1
 }
 
-[ -x target/debug/restact-host ] || { echo "build first: cargo build -p restact-host" >&2; exit 1; }
+[ -x target/debug/restactd ] || { echo "build first: cargo build -p restactd" >&2; exit 1; }
 [ -f "$JS_RUNNER" ] || { echo "JS runner missing ($JS_RUNNER) — build it: scripts/build-js-runner.sh" >&2; exit 1; }
 
 COUNTER='function invoke(i){ var n = parseInt(obj.get("n")||"0",10)+1; obj.set("n", String(n)); return String(n); }'

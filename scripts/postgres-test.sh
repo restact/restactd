@@ -58,7 +58,7 @@ stop_hosts() {
   fi
   for p in ${PG_PIDS[@]+"${PG_PIDS[@]}"}; do kill -KILL "$p" 2>/dev/null; done
   PG_PIDS=()
-  test_host_kill_port "$PORT_A" 'restact-host*' KILL; test_host_kill_port "$PORT_B" 'restact-host*' KILL
+  test_host_kill_port "$PORT_A" 'restactd*' KILL; test_host_kill_port "$PORT_B" 'restactd*' KILL
 }
 
 cleanup() {
@@ -107,9 +107,9 @@ start_two() { # $1... extra env for both hosts
   # hit a stale binary.
   stop_hosts
   sleep 1
-  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
+  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
   local ha=$!; PG_PIDS+=("$ha")
-  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restact-host >"$LOGB" 2>&1 &
+  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restactd >"$LOGB" 2>&1 &
   local hb=$!; PG_PIDS+=("$hb")
   # Disown so bash doesn't print "Killed: 9" job-control noise when they're later
   # replaced/cleaned (they're killed by port, not job control).
@@ -124,7 +124,7 @@ start_two() { # $1... extra env for both hosts
 start_one() { # $1... extra env for the single node (A) — used for the isolation phase
   stop_hosts
   sleep 1
-  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restact-host >"$LOGA" 2>&1 &
+  env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
   local ha=$!; PG_PIDS+=("$ha")
   disown "$ha" 2>/dev/null || true
   for _ in $(seq 1 3000); do
@@ -138,7 +138,7 @@ say "Building host (--features postgres)"
 # RESTACT_SKIP_BUILD lets scripts/coverage-functional.sh pre-build ONE instrumented host
 # (with the postgres feature) and have this suite reuse it rather than rebuild.
 if [ -z "${RESTACT_SKIP_BUILD:-}" ]; then
-  cargo build -p restact-host --features postgres >/dev/null 2>&1 || { echo "build failed"; exit 2; }
+  cargo build -p restactd --features postgres >/dev/null 2>&1 || { echo "build failed"; exit 2; }
 fi
 ALICE=$(mint alice); BOB=$(mint bob); CHARLIE=$(mint charlie)
 

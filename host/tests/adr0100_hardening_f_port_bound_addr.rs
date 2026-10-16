@@ -13,7 +13,7 @@
 //! tabularasa and the C.7a harness (`support/c7a_host.rs`) parse this exact
 //! line.
 //!
-//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restact-host --test adr0100_hardening_f_port_bound_addr`.
+//! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0100_hardening_f_port_bound_addr`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "support/bound_port.rs"]

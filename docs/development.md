@@ -24,10 +24,10 @@ This installs (idempotently): the Rust toolchain and wasm target, the WebAssembl
 
 - **The host binds `127.0.0.1:8080`.** Only one instance at a time — restart by killing whatever
   is listening on that port (`lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill`), never
-  `pkill -f target/debug/restact-host`, which matches by binary path and kills every restact-host
+  `pkill -f target/debug/restactd`, which matches by binary path and kills every restactd
   on the machine. Run it in the background when it must persist across steps. The black-box
   suites take `RESTACT_TEST_PORT=<free port>` (default 8080; `RESTACT_CONFORMANCE_PORT` is an alias
-  for `conformance-test.sh`) and clean up only a restact-host listening on that port.
+  for `conformance-test.sh`) and clean up only a restactd listening on that port.
 - **The workspace is just `host` + `conformance`.** `examples/` and `sdk/` are **excluded** — they
   build for `wasm32-wasip2` with `cargo-component`, not the host toolchain.
 - **The JavaScript tier** ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)) is
@@ -49,9 +49,9 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 
 | Target | Runs |
 |---|---|
-| `make build` / `make build-release` | `cargo build -p restact-host` (debug / release) |
+| `make build` / `make build-release` | `cargo build -p restactd` (debug / release) |
 | `make build-all` | host + the example verbs + both scripting-tier runners |
-| `make run` | `cargo run -p restact-host` (`make kill` stops a running instance) |
+| `make run` | `cargo run -p restactd` (`make kill` stops a running instance) |
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | the full CI gate set locally (clippy + tests + OpenAPI + cargo-deny) |
 | `make smoke` / `make conformance` | the headline black-box suites |
@@ -63,8 +63,8 @@ Variables are overridable, e.g. `make docker-run PORT=9090 TAG=v0.1.0`.
 ## Build / run
 
 ```sh
-cargo build -p restact-host          # or: make build
-cargo run   -p restact-host          # serves the API on :8080; `make run` adds the site
+cargo build -p restactd          # or: make build
+cargo run   -p restactd          # serves the API on :8080; `make run` adds the site
                                       # (RESTACT_BUILTIN_SITE=1, ADR-0106)
 ```
 
@@ -143,7 +143,7 @@ host plus the example verbs and both scripting-tier runners; the runtime image i
 **non-root** Debian that binds `0.0.0.0:8080` and persists to a `/data` volume.
 
 ```sh
-make docker-build                    # docker build -t ghcr.io/stackumi/restact:dev .
+make docker-build                    # docker build -t ghcr.io/stackumi/restactd:dev .
 make docker-run                      # -p 8080:8080, persisting to the `restact-data` volume
 # raw equivalents:
 docker build -t restact:dev .
@@ -158,7 +158,7 @@ curl localhost:8080/healthz          # -> ok
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
 - CI builds the image on every PR and publishes it to the private GHCR package
-  `ghcr.io/stackumi/restact` on pushes to `main` and on `v*` tags
+  `ghcr.io/stackumi/restactd` on pushes to `main` and on `v*` tags
   ([`.github/workflows/docker.yml`](../.github/workflows/docker.yml)). The image targets
   `linux/amd64`.
 

@@ -1276,7 +1276,7 @@ impl crate::RouteContext {
     /// ```compile_fail
     /// // A1, pinned at COMPILE time: no downstream crate can build a
     /// // `RouteContext`, so none can supply its own principal.
-    /// # use restact_host::{RouteContext, RouteExecutor};
+    /// # use restactd::{RouteContext, RouteExecutor};
     /// fn forge(exec: RouteExecutor) -> RouteContext {
     ///     RouteContext {
     ///         exec,
@@ -1291,8 +1291,8 @@ impl crate::RouteContext {
     ///
     /// ```compile_fail
     /// // ... and none can read or write the resolved principal.
-    /// # use restact_host::RouteContext;
-    /// fn peek(rc: &RouteContext) -> &restact_host::Principal {
+    /// # use restactd::RouteContext;
+    /// fn peek(rc: &RouteContext) -> &restactd::Principal {
     ///     &rc.principal
     /// }
     /// ```
@@ -5769,7 +5769,7 @@ mod tests {
             // (192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4) were implemented but
             // UNPINNED — no address in any of them appeared in this table, so
             // `if false &&` on all three blocks left `cargo test -p
-            // restact-host --lib egress::` at 87/87 green.
+            // restactd --lib egress::` at 87/87 green.
             ("192.0.0.1", "protocol-assignments"),
             ("198.18.0.1", "benchmarking"),
             ("198.19.255.1", "benchmarking"),

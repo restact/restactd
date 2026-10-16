@@ -11,11 +11,11 @@ k3d load balancer on the dev box), pick a free port: `RESTACT_TEST_PORT=9181 ./s
 (`RESTACT_CONFORMANCE_PORT` remains an alias for `conformance-test.sh`; seed/demo scripts default
 their target URL to the same port). The shared helper is [`lib/test-host.sh`](lib/test-host.sh):
 
-- `test_host_kill_port [port [comm-glob [signal]]]` stops **only** a `restact-host*` process (command basename)
+- `test_host_kill_port [port [comm-glob [signal]]]` stops **only** a `restactd*` process (command basename)
   listening on that port; anything else is reported and left alone. Suites never kill by binary
   path (it takes out every host on the machine, other sessions' included).
 - `test_host_preflight` exits **2** at once, naming the holder, when the port is held by something
-  that is not a restact-host, instead of the suite waiting out its healthz timeout against it.
+  that is not a restactd, instead of the suite waiting out its healthz timeout against it.
 - Secondary ports: `postgres-test.sh` node B = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_B`);
   `mcp/scripts/m4-transport.sh` host 2 = `RESTACT_TEST_PORT+1` (override `RESTACT_TEST_PORT_2`);
   `spike-smoke.sh`'s delegation host `RESTACT_SPIKE_DELEG_PORT` (8087), `egress-test.sh` (OS-chosen),

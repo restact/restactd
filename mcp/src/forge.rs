@@ -398,7 +398,7 @@ pub async fn deploy_impl(
 
 /// The host's registry key for a route, so two spellings the host treats as one verb compare
 /// equal. Mirrors `host/src/registry.rs` and `host/src/wasm_exec/types.rs` (a copy: `mcp/`
-/// does not depend on `restact-host`): split on the LAST `:` (`split_route`), drop empty
+/// does not depend on `restactd`): split on the LAST `:` (`split_route`), drop empty
 /// object-path segments (`split_segments`), and read every `{...}` segment as the one
 /// wildcard, rendered `{id}` (`parse_pattern`/`render_path`, which is how discovery
 /// prints it). A route with no `:` is a verb on the empty object path.

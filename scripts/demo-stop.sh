@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
-# Port-scoped (restact#300): only a restact-host listening on RESTACT_TEST_PORT (default 8080).
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT (default 8080).
 if [ -z "$(test_host_listeners "$RESTACT_TEST_PORT")" ]; then
   say "no demo host running on :$RESTACT_TEST_PORT — nothing to stop"
   exit 0
@@ -23,11 +23,11 @@ done
 
 if [ -n "$(test_host_listeners "$RESTACT_TEST_PORT")" ]; then
   say "host did not exit — sending SIGKILL"
-  test_host_kill_port "$RESTACT_TEST_PORT" 'restact-host*' KILL
+  test_host_kill_port "$RESTACT_TEST_PORT" 'restactd*' KILL
 fi
 
 if [ -n "$(test_host_listeners "$RESTACT_TEST_PORT")" ]; then
-  say "something still listens on :$RESTACT_TEST_PORT (not a restact-host, or it ignored SIGTERM); left alone"
+  say "something still listens on :$RESTACT_TEST_PORT (not a restactd, or it ignored SIGTERM); left alone"
   exit 1
 fi
 

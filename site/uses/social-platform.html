@@ -74,7 +74,7 @@ let b = HostBuilder::new()
     .register_route(<span class="p">"GET"</span>,  <span class="p">"/.well-known/webfinger"</span>, Arc::new(webfinger))
     .register_route(<span class="p">"GET"</span>,  <span class="p">"/users/{id}"</span>, Arc::new(actor_document))  <span class="c">// Accept-negotiated</span>
     .register_route(<span class="p">"POST"</span>, <span class="p">"/users/{id}/inbox"</span>, Arc::new(inbox));     <span class="c">// verifies HTTP sigs</span>
-restact_host::run(b)</pre>
+restactd::run(b)</pre>
     </div>
   </section>
 

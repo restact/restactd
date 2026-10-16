@@ -9,10 +9,10 @@
 //! scripts actually depend on."* `access_log` (`host/src/lib.rs`) and the
 //! guest `host.log` `eprintln!` (`host/src/wasm_exec.rs:1021`) are both
 //! private to their modules, and no existing test spawns the built
-//! `restact-host` binary and reads its stderr (only `egress.rs`'s in-crate
+//! `restactd` binary and reads its stderr (only `egress.rs`'s in-crate
 //! `audit_line()` tests assert a *returned string* — the ADR explicitly says
 //! that is the wrong level for this program). So every test below spawns the
-//! REAL binary via `env!("CARGO_BIN_EXE_restact-host")`, deploys a small guest
+//! REAL binary via `env!("CARGO_BIN_EXE_restactd")`, deploys a small guest
 //! verb over HTTP, and greps the child's captured stderr — mirroring the
 //! `scripts/*-test.sh` house convention, but as a `cargo test`-able harness.
 //!
@@ -100,7 +100,7 @@ fn mint_hs256(secret: &str, sub: &str) -> String {
     format!("{signing_input}.{sig}")
 }
 
-// ── Harness: spawn the real restact-host binary, capture its stderr ────────
+// ── Harness: spawn the real restactd binary, capture its stderr ────────
 
 fn js_runner_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("RESTACT_JS_RUNNER_WASM") {
@@ -156,13 +156,13 @@ struct HostProc {
 }
 
 impl HostProc {
-    /// Start the real `restact-host` binary with a fresh data dir on its own
+    /// Start the real `restactd` binary with a fresh data dir on its own
     /// ephemeral port. `extra_env` is layered over a baseline that explicitly
     /// UNSETS every ADR-0100 knob this file exercises, so one test's env
     /// never leaks into another's expectations by inheritance from the shell.
     fn start(runner: &PathBuf, extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("tempdir");
-        let bin = env!("CARGO_BIN_EXE_restact-host");
+        let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
@@ -181,7 +181,7 @@ impl HostProc {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn restact-host");
+        let mut child = cmd.spawn().expect("spawn restactd");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdout_log = Arc::new(Mutex::new(Vec::new()));
@@ -219,7 +219,7 @@ impl HostProc {
             }
             if Instant::now() > deadline {
                 let so_far = String::from_utf8_lossy(&log.lock().expect("log mutex")).into_owned();
-                panic!("restact-host did not become healthy in time; stderr so far:\n{so_far}");
+                panic!("restactd did not become healthy in time; stderr so far:\n{so_far}");
             }
             std::thread::sleep(Duration::from_millis(50));
         }

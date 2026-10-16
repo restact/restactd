@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M0 — bridge core. Discovery → tools/list, invoke → tools/call, RFC 9457 problems → MCP tool
-# errors. Needs the restact-host build + js-runner (repo root).
+# errors. Needs the restactd build + js-runner (repo root).
 set -u
 cd "$(dirname "$0")/.." || exit 1
 # shellcheck source=SCRIPTDIR/lib.sh
@@ -10,7 +10,7 @@ require_jq
 require_host_bin
 require_js_runner
 
-# Port-scoped (restact#300): only a restact-host listening on RESTACT_TEST_PORT; the old
+# Port-scoped (restact#300): only a restactd listening on RESTACT_TEST_PORT; the old
 # the old by-binary-path kill took out every host/bridge on the machine.
 test_host_kill_port
 test_host_preflight

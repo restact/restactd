@@ -1682,7 +1682,7 @@ pub(crate) const TARGET_AUTH: &str = "restact.auth";
 /// ADR-0100 C.8's R2 graft decision (`otlp::graft::decide`) — the
 /// pre-decision event and the correlation event it pairs with both fire on
 /// this target, DECLARED here rather than left at the module's default
-/// (`restact_host::telemetry::otlp::graft`) so pin 11's stderr fixture can
+/// (`restactd::telemetry::otlp::graft`) so pin 11's stderr fixture can
 /// pin an exact value instead of a module path that would move if the code
 /// were ever reorganized, and so a line on an OpenTelemetry-crate-family target
 /// (that crate's own diagnostics, e.g. its lazy first-instrument creation
