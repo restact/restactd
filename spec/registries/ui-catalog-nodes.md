@@ -6,7 +6,7 @@ node type and whose remaining fields are that type's properties, as returned by 
 verb and rendered by a trusted, generic client. The normative description of presentation verbs,
 the media type, and the document model is [`../presentation-verbs.md`](../presentation-verbs.md);
 the vocabulary is tracked by [ADR-0056](../decisions/0056-presentation-verbs.md),
-[ADR-0057](../decisions/0057-presentation-verbs-normative.md),
+[ADR-0114](../decisions/0114-presentation-verbs-normative.md),
 [ADR-0058](../decisions/0058-ui-catalog-v0.2.md),
 [ADR-0059](../decisions/0059-ui-catalog-v0.3-subscribe.md),
 [ADR-0063](../decisions/0063-ui-catalog-v04-block-editing.md),

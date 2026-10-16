@@ -1,19 +1,21 @@
+---
+status: accepted
+summary: >-
+  CORS is off by default and enabled by one env var, RESTACT_CORS_ALLOW_ORIGIN (an origin, a comma-separated list, or *), via a tower_http CorsLayer with a fixed method and header allowlist. Credentials are never allowed (auth is bearer-token). Deployment config: not advertised in discovery.
+---
 # ADR-0041 — Env-gated CORS for browser clients on another origin
 
-- Status: accepted
-- Date: 2026-06-09
 
 ## Context
 
 REST/ACT verbs and object data are addressed over plain HTTP, so the most natural client for a
 verb is a browser: a single-page app authors, deploys, and invokes verbs and reads/writes object
 data. The bundled site + playground (`site/`, served by the host) call the API **same-origin**, so
-they need no CORS — and historically the host emitted no `Access-Control-*` headers at all, keeping
-a strict same-origin-only posture.
+they need no CORS, so CORS is off by default (no `Access-Control-*` headers: a strict
+same-origin-only posture).
 
 That posture breaks the moment a browser client is served from a **different origin** than the API.
-A world-building application on REST/ACT (a multiplayer MOO, now maintained as a separate demo repo)
-surfaced this with two deployment shapes:
+Two deployment shapes matter:
 
 1. **Local reverse-proxy** — the SPA and the REST/ACT API are reverse-proxied under one origin
    (`/` → static client, `/v1` → host). Same-origin; no CORS needed. Simple to run locally.
@@ -32,13 +34,15 @@ Add an **environment-gated** `tower_http::cors::CorsLayer`, controlled by a sing
 `RESTACT_CORS_ALLOW_ORIGIN`, applied in `run()` between `build_router` and the outer hardening
 layers (request timeout / concurrency cap):
 
-- **Unset or empty → CORS off** (no layer, no `Access-Control-*` headers — the same same-origin-only
-  behavior as before; fully backward compatible).
+- **Unset or empty → CORS off** (no layer, no `Access-Control-*` headers).
 - **`*` → allow any origin** (`AllowOrigin::any()`).
-- **A specific origin** (e.g. `http://localhost:8090`), or a comma-separated list, → allow exactly
-  those origins (each parsed to a `HeaderValue`).
+- **A specific origin** (e.g. `http://localhost:8090`), or a comma-separated list, → allow those
+  origins (each parsed to a `HeaderValue`). A path-scoped sub-token's `Origin: null` is additionally
+  admitted ([ADR-0092](0092-path-scoped-sub-tokens.md) D6).
 
-Fixed allowlists cover the REST/ACT surface:
+Fixed allowlists cover the REST/ACT surface and live in `cors_layer()`; later ADRs extend them
+(`last-event-id` as a request header, the read-set headers of
+[ADR-0083](0083-targeted-live-view-invalidation.md) as exposed headers). At the outset:
 
 - **Methods:** `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`.
 - **Request headers:** `authorization`, `content-type`, `idempotency-key`, `if-match`,
@@ -80,8 +84,7 @@ quotas): CORS does not change who may *call* the API, only whether a browser on 
 
 - A decoupled front end on its own origin can call a REST/ACT host directly by setting one env var;
   the local reverse-proxy shape remains the zero-config default (CORS off).
-- The default posture is unchanged — existing same-origin deployments and the bundled playground emit
-  no CORS headers and behave exactly as before.
+- The default posture is same-origin only: the bundled playground emits no CORS headers.
 - The allowlists are fixed to the REST/ACT surface; a new request/response header used by a future
   feature must be added to `cors_layer()` to be reachable from a cross-origin browser client.
 - Because it is deployment config (not advertised, not a conformance feature), there is no discovery

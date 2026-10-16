@@ -63,7 +63,7 @@ use crate::store::ObjectPolicyRecord;
 //
 // Codes marked (+) are additions this implementation owns beyond D9's table:
 // D9 has no row for a method outside the six D2 admits, for a typed connector
-// reaching this untyped surface before ADR-0095 lands, for the unimplemented
+// reaching this untyped surface (ADR-0095 typed connectors use their own interface), for the unimplemented
 // send seam, for the worker-role refusal D2.2 requires, or for a resolved
 // value too short for D7.1's scrub to ever protect.
 // ---------------------------------------------------------------------------

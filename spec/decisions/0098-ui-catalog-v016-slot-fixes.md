@@ -1,67 +1,60 @@
-# ADR-0098 — UI catalog v0.16: fixes to existing slots (card chips and link label, pre-formatted prose, upload ergonomics, callout controls, format hints, option values, muted code, read-only embeds, typed entries)
-
-- Status: proposed
-- Date: 2026-09-08
+---
+status: accepted
+summary: >-
+  UI catalog v0.16 fixes ten existing slots without adding node types: tone on card chips, card.link.label, text style pre, richer upload then/multiple, callout actions and dismiss, format hints, {label,value} options, muted code, viewEmbed chrome readonly, and the typed-entry rule. Additive-only.
+---
+# ADR-0098 — UI catalog v0.16: fixes to existing slots
 
 ## Context
 
 [ADR-0097](0097-ui-catalog-v015-semantic-tone.md) (v0.15) gave the catalog a way to say what a
-chip, a note or a button *means*. The registering consumer (`cognitivegears/tabularasa`) then ran
-its second AppBench round — three more applications built and reviewed end to end
-(`docs/benchmarks/appbench/runs/2026-09-03-*.md` in that repo) — and its product-backlog board
-(`docs/plans/product-backlog-2026-09.md` §3 Tier 4, concluded 2026-09-08) sorted every remaining
-catalog gap into two proposals: **v0.16, fixes to slots that already exist**, and v0.17, new
-surfaces. This ADR is v0.16. Its ruling of record is that backlog's §6 decision 2, option (b), as
-ruled by the consumer's owner on 2026-09-08: one version = one upstream ADR, additive-only between
-versions.
+chip, a note or a button *means*. A second round of building and reviewing applications end to end
+found the remaining gaps, and sorted them into two proposals: **v0.16, fixes to slots that already
+exist**, and later versions, new surfaces. This ADR is v0.16. One version is one upstream ADR, and
+changes between versions are additive-only.
 
 Every item below is a slot the registry already has, doing less than a real application needed
 it to do. The recurring shape is the one v0.15 stopped one element short of: **the vocabulary
 has the concept, but not on the slot the author actually reached for.**
 
-- **`card.badges` cannot carry a tone** (findings T1-F4, T5-P4, T1-P5 — Major). `badge.tone`
+- **`card.badges` cannot carry a tone**. `badge.tone`
   shipped in v0.15, but a card's chip row is `string[]`, so a card's chips still hash their hue
   while a `badge` node in the same card's `fields` renders its meaning: `AAPL` in the client's
   danger color directly above a green `tone:"ok"` chip — on a market page, a red ticker is a
   claim about the stock. One card, two color systems.
-- **`card.link.label` is silently discarded** (T5-F11 — Major). An application wrote
+- **`card.link.label` is silently discarded**. An application wrote
   `link: {label: "Open room", view: ...}` — the obvious shape, since the `link` node has a
   `label` — and the card rendered a chevron and nothing else. The card's link is `{view}` only.
-- **No block preserves line structure without being `code`** (T3-F6 — Major; T3-F21). A verb with
+- **No block preserves line structure without being `code`**. A verb with
   pre-formatted *prose* (retrieved context, an address, a poem, a log excerpt written for people)
   must emit `code`, which brings monospace, `white-space: pre`, and a 1,659 px line in a 521 px
   pane.
-- **`upload` hands its registering verb only `{path}`** (T3-P2, T3-F13, and the consumer's
-  shell-fix rows 6–7). The client already computed the content type it sent and knows the byte
+- **`upload` hands its registering verb only `{path}`**. The client already computed the content type it sent and knows the byte
   count it transferred; the verb has to re-declare both by hand, and cannot check what was
-  uploaded without pulling the file into the runner's 24 MiB heap — so a PNG can be registered as
+  uploaded without pulling the file into the runner's memory — so a PNG can be registered as
   a video. The `then` submit cannot be marked principal, and a user uploading six photos does it
   six times.
-- **`callout` carries a title and a body, and nothing a reader can do about it** (F26, T5-F19's
-  shell half). A note that says "you are not a member of this room" cannot offer "Join", and one
+- **`callout` carries a title and a body, and nothing a reader can do about it**. A note that says "you are not a member of this room" cannot offer "Join", and one
   that says "3 items need review" cannot be put away.
-- **Every application re-implements date and number formatting** (lessons-learned §2 item 28,
-  the "gap 7 / gap 6" of two pilots): each prelude slices an ISO string by hand, so users read
+- **Every application re-implements date and number formatting**: each prelude slices an ISO string by hand, so users read
   `2026-09-04 01:35 UTC` and `01:52:10 UTC` where they expected "1:35 AM" in their own clock.
   This is the batch's widest-breadth item, and the reason it rides in batch one rather than with
   the new surfaces — it is a hint on existing slots.
-- **`formField.options` has no label/value split** (the consumer's deferred row D-358). A select
+- **`formField.options` has no label/value split**. A select
   submits exactly what it displays, so a column picker that must show names can never submit an
   id — and when two columns share a name the server rightly refuses to guess, leaving an error
   whose own advice ("reference the column by its field id") cannot be followed from the product.
-- **A stale dashboard tile cannot be de-emphasized** (deferred row D-410, RE-7). `text` has
+- **A stale dashboard tile cannot be de-emphasized**. `text` has
   `style: "muted"`; the `code` block a cell's output renders in has no style at all, so an
   out-of-date tile is either shown at full weight or hidden.
 - **`viewEmbed.chrome: "none"` strips the title and toolbars but not the editing chrome**
-  (deferred row D-255's residual, the "fuller embed read-mode" [ADR-0078](0078-viewembed-chrome-none.md)
+  (the "fuller embed read-mode" [ADR-0078](0078-viewembed-chrome-none.md)
   itself deferred). A dashboard of embedded tiles still shows every edit, compose, move and remove
   affordance of every embedded block.
-- **Three typed entry lists have no stated disposition for a wrongly-typed entry** (the
-  consumer's `DEFERRED.md` `requiredType` rider). `card.actions` is typed `action`[] with no
+- **Three typed entry lists have no stated disposition for a wrongly-typed entry**. `card.actions` is typed `action`[] with no
   sentence for a non-`action` entry; `gridColumn.menu` and `boardColumn.add` say "expected to be
   `action`" and "degrades under the route/node-position/unknown-type rules", which admits two
-  readings — render the foreign node as itself, or render it inert. The consumer's transcription
-  (`requiredType: "action"`) and its client took the strict reading; the registry should say which
+  readings — render the foreign node as itself, or render it inert. One client took the strict reading; the registry should say which
   is right so the two sides cannot drift.
 
 Three registry properties again make every item safe by construction: the **unknown-field rule**
@@ -78,7 +71,7 @@ count is **unchanged (40)**. Every new string is governed by the text rule; ever
 value is a strict whitelist with a documented fallback; no value in this batch participates in a
 route, a path, a fetch, or a payload key other than the two D4 names the client itself writes.
 
-### D1 — `card.badges` admits `{label, tone}` entries (finding T1-F4)
+### D1 — `card.badges` admits `{label, tone}` entries
 
 `card.badges` becomes `(string | {label, tone?})[]`, per element.
 
@@ -104,11 +97,11 @@ narrower and exact: two *untoned* carriers — a string entry here and a `badge`
 **Old-client degradation (stated honestly).** A pre-v0.16 client renders an object entry per the
 malformed-input rule's "any other value is stringified" — visibly, as `[object Object]`. That is
 the one place in this batch where degradation is a visible defect rather than lost emphasis.
-Authors shipping to mixed-version clients emit strings; the registering consumer ships client and
-server in lockstep, where it carries no weight. D11 records the parallel-array alternative that
+Authors shipping to mixed-version clients emit strings; a deployment that ships client and
+server in lockstep is unaffected. D11 records the parallel-array alternative that
 would have degraded cleanly, and why it lost.
 
-### D2 — `card.link` gains `label` (finding T5-F11)
+### D2 — `card.link` gains `label`
 
 `card.link` becomes `{view: string, label?: string}`.
 
@@ -128,7 +121,7 @@ its visible text below, and no finding asks for a third. A transcription that mo
 carriers as one embedded shape must either split it or document `label` as present-but-unconsumed
 on `image.link` (unknown-field rule) — the registry does not.
 
-### D3 — `text.style` gains `pre` (finding T3-F6)
+### D3 — `text.style` gains `pre`
 
 The enum becomes `"body" | "muted" | "heading" | "pre"`, default `body` unchanged, the same
 strict-whitelist row.
@@ -138,19 +131,18 @@ run of whitespace in the displayed text as rendered whitespace, MUST wrap a line
 container (never a horizontal scroll, and never an overflow that widens the page) — **including a
 single unbroken run of non-whitespace characters longer than the container, which MUST also wrap**:
 a client that preserves whitespace without also breaking long unbroken runs (a 400-character URL, a
-base64 blob, a stack frame) has not satisfied this obligation, and T3-F6's 1,659 px line was exactly
-that — and renders in the body register — the same face and size as `body`, **not** monospace. The
+base64 blob, a stack frame) has not satisfied this obligation — and renders in the body register — the same face and size as `body`, **not** monospace. The
 style applies to whichever text the node displays (`value`, or `runs` when consumed), and nothing in
 it is ever parsed as markup. Whitespace-only lines are content and MUST NOT be collapsed. A
 pre-v0.16 client falls back to `body` by its own row: the words render, the line structure collapses
 — lost layout, never lost content.
 
-Why `text.style` and not a `wrap` flag on `code` (T3-F6's other suggestion): the finding is about
+Why `text.style` and not a `wrap` flag on `code`: the finding is about
 prose that was forced into `code` to keep its lines; giving `code` a wrap would keep the monospace
 and the "this is code" reading the author never meant. `code` stays what it is — a verbatim
 monospace block — and gains one unrelated style member in D8.
 
-### D4 — `upload`: a principal `then`, a richer `then` input, and `multiple` (findings T3-F13, T3-P2)
+### D4 — `upload`: a principal `then`, a richer `then` input, and `multiple`
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
@@ -170,7 +162,7 @@ receives `{path}` only and MUST tolerate their absence — and, like every decla
 **advisory, never a security control** (advisory-validation rule): a verb MUST NOT treat
 `contentType` as proof of content.
 
-### D5 — `callout` gains `actions` and `dismiss` (finding F26)
+### D5 — `callout` gains `actions` and `dismiss`
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
@@ -181,7 +173,7 @@ receives `{path}` only and MUST tolerate their absence — and, like every decla
 consumable state and no plausible second member (a "dismiss for a day" would be server-held
 preference, which is an ordinary `action`).
 
-### D6 — Format hints on value slots (lessons-learned §2 item 28)
+### D6 — Format hints on value slots
 
 A new shared definition, **Format hints (Since v0.16)**, and a `format` field on four slots:
 `field.format`, `fieldList.fields[].format`, `stat.format`, and `table.columnFormats` (an array
@@ -234,7 +226,7 @@ deliberately **not** in scope: a grid's `date` and `number` columns are editable
 display over an edit value is a second contract (what the editor shows, what it submits) this
 batch does not need.
 
-### D7 — `formField.options` admits `{label, value}` entries (deferred row D-358)
+### D7 — `formField.options` admits `{label, value}` entries
 
 `fields[].options` becomes `(string | {label?, value})[]`, per element.
 
@@ -253,13 +245,13 @@ The server's own validation (advisory-validation rule: the server validates all 
 backstop, as it is for every hand-typed value; authors shipping to mixed-version clients emit
 strings.
 
-### D8 — `code.style` gains `muted` (deferred row D-410, RE-7)
+### D8 — `code.style` gains `muted`
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
 | `style` | `"default"` \| `"muted"` | no (default `default`) | Strict whitelist: any other value — absent, non-string, or unrecognized — MUST fall back to `default`, and the raw value MUST never reach a class name or attribute (text rule). `muted` de-emphasizes the block in the client's own muted treatment (the `text.style: "muted"` treatment's monospace counterpart; palette and contrast non-normative) — for output that is stale, secondary, or superseded and should stay legible without competing. Presentational only: it MUST NOT change the text, the whitespace preservation, the monospace face, or the `language` label, and MUST NOT hide the block. |
 
-### D9 — `viewEmbed.chrome` gains `readonly` (deferred row D-255; ADR-0078's deferred read-mode)
+### D9 — `viewEmbed.chrome` gains `readonly` (ADR-0078's deferred read-mode)
 
 The whitelist becomes `"none" | "readonly"`. The row's ignore-on-unknown disposition is
 unchanged — it is the valve ADR-0078 minted for exactly this addition.
@@ -275,7 +267,7 @@ on that surface**, and the suppression **MUST NOT cross the surface boundary** �
 surface and every other surface render their facets as always, and the flag dies where `none`'s
 does (an embed never nests further). Invoking nodes (`action`, `form`, `upload`) and navigation
 (`link`, `externalLink`, `pageTree`'s navigation) are **content, not chrome**, and render
-unchanged — an author who wants them out of an embed omits them from the view; `sandboxIframe`
+unchanged, except the collection controls ADR-0105 D4 suppresses (and ADR-0107 extends with `cell.settings`) — an author who wants them out of an embed omits them from the view; `sandboxIframe`
 renders unchanged.
 
 `readonly` is **presentational only and never an authorization control**: the server's policy
@@ -291,11 +283,11 @@ and renders full chrome — an author targeting mixed-version clients keeps `non
 
 Why a member and not a second field (`facets: "none"`): ADR-0078 designed `chrome` as the single
 "the embedder knows, the verb does not" field with ignore-on-unknown as its growth valve, and
-every use of a read-only embed the consumer has recorded also wants the title and toolbars gone.
+every recorded use of a read-only embed also wants the title and toolbars gone.
 The orthogonal cell — keep the title, drop the facets — is inexpressible in v0.16 and is left for a
 finding to justify.
 
-### D10 — The typed-entry rule (the `requiredType` rider)
+### D10 — The typed-entry rule
 
 A new registry-wide rule, and three rows brought under it.
 
@@ -308,17 +300,15 @@ generalized). **The rule is carried as normative prose in each row; no pre-exist
 column changes.** `card.actions` was typed `action`[] since v0 and gains the sentence it lacked;
 `gridColumn.menu` and `boardColumn.add` stay `node[]` and their "expected to be `action` …
 degrades under the route/node-position/unknown-type rules" sentence is resolved, in prose, to the
-inert-placeholder reading — the one the consumer's transcription (`requiredType: "action"`) and
-client already implement. `callout.actions` (D5) is born under it. `toolbar.items` and
+inert-placeholder reading — the one existing clients already implement. `callout.actions` (D5) is born under it. `toolbar.items` and
 `menu.items` are unchanged: `toolbar` is deliberately `node`[] (a badge in a toolbar is content),
 and `menu` already states the strict disposition in its own words.
 
-The prose-only form is chosen so that v0.16 stays **strictly additive** under the consumer's
-owner's constraint: nothing is removed or redefined in a Type column, and the sentence resolves an
+The prose-only form is chosen so that v0.16 stays **strictly additive** as an additive-only rule: nothing is removed or redefined in a Type column, and the sentence resolves an
 ambiguity the existing text left open rather than replacing a declared type. What it can change —
 a `link` inside a column menu on a client that had chosen to render it as a link — has no known
 implementation. Narrowing the two Type columns to `action`[] is recorded as a rejected alternative
-the owner may upgrade to explicitly.
+a later amendment could carry.
 
 ### D11 — A v0.16 mint, not a dated amendment; deliberate scope
 
@@ -332,21 +322,15 @@ additive). And as in v0.15, the tier needs a name: "a pre-v0.16 client" is what 
 author reasons about when deciding whether an object entry in `badges` or `options` is safe to
 emit.
 
-**Why one version for ten items.** The consumer's board weighed one proposal against two
-(backlog §6 decision 2) and chose two *by kind* — fixes to existing slots now, new surfaces
-later — explicitly rejecting one version per item (its memo A5: fifteen data points say each
-catalog version has carried a batch). Each item here is S-sized and none depends on another;
-they share a version because they share a shape.
+**Why one version for ten items.** Fixes to existing slots ship now and new surfaces later, rather than
+one version per item. Each item here is small and none depends on another; they share a version
+because they share a shape.
 
-**Deliberately not in v0.16** (each is v0.17 or unruled, by the same ruling): a declared nav
-label and suppressible tab per view (backlog 4.2 — its home, catalog or registry, is unruled);
-compact row tiers and sticky composers (4.3); `table.rowActions` and column hints (4.7); a
-download affordance for stored files (4.9); `page.filter` / a view that takes input (4.10, last
-in v0.17 with its four constraints); a nav-tab count badge (4.11); the registration of the
-action-outcome channel (`route`/`focusTarget`/`focusCaret`/`message`/`tone` on an action's 2xx
-body); and **a navigation role for linked `table` rows** (T3-F10's shell half — `tr.row-link`'s
-`role="button"` with no visual affordance), which the 2026-09-08 ruling assigned to v0.17 as a new
-surface rather than a slot fix.
+**Out of scope for v0.16:** a declared nav label and suppressible tab per view; compact row tiers
+and sticky composers; `table.rowActions` and column hints; a download affordance for stored files;
+a view that takes input; a nav-tab count badge; the registration of the action-outcome channel
+(`route`/`focusTarget`/`focusCaret`/`message`/`tone` on an action's 2xx body); and a navigation role
+for linked `table` rows (the table-row link role landed later, in ADR-0101).
 
 **Not changed.** The route rule's list (no new route-bearing field: `callout.actions` entries are
 `action`/`link` nodes governed by their own rows), the path rule, the external-link rule, the text
@@ -376,9 +360,7 @@ unconditionally.
   *perfectly* on an old client (the parallel array is simply ignored) where D1/D7's object
   entries degrade to `[object Object]`. Rejected on ergonomics and error shape: an index-paired
   array drifts silently when an author inserts one entry and not the other, which for `options`
-  submits the wrong id with no visible symptom; an object keeps each pair together. The
-  consumer ships in lockstep, so the degradation the parallel form would have bought is not
-  paid for; recorded because it is the honest trade.
+  submits the wrong id with no visible symptom; an object keeps each pair together. Recorded because it is the honest trade.
 - **`card.badges` entries as full `badge` nodes** (`{type: "badge", label, tone}`). The chip row
   is a compact, non-interactive slot; a node there would inherit `edit`/`move`/`remove` facets
   no card chip can carry. A descriptor object with two fields says exactly what the slot is.
@@ -386,8 +368,7 @@ unconditionally.
   destination — a double-navigation hazard and a second focus stop for every card — for no gain
   over the card's existing pointer-and-keyboard activation. Display only, by rule.
 - **Synthesize a card link label when absent** ("Open", the route text). Invents copy the author
-  did not write and, for the route, prints an internal identifier the consumer's own authoring
-  rules forbid. The card's title is already the accessible name; absence stays exactly today.
+  did not write and, for the route, prints an internal identifier authoring rules forbid. The card's title is already the accessible name; absence stays exactly today.
 - **A `wrap` flag on `code` for pre-formatted prose.** Keeps the monospace and the "this is code"
   reading; the finding's content is prose. D3 puts the member where the content belongs.
 - **A dedicated `pre` node** instead of a `text.style` member. Mints a node type (registry 40 →
@@ -417,17 +398,15 @@ unconditionally.
   therefore more expressive; rejected because ADR-0078 built `chrome` with ignore-on-unknown as
   its growth valve for exactly this, and every recorded read-mode want also wants the title and
   toolbars gone. The orthogonal cell waits for a finding.
-- **Loosen the consumer's transcription instead of tightening the registry (D10).** Would make a
+- **Loosen client implementations instead of tightening the registry (D10).** Would make a
   `link` in `card.actions` render as a link on one client and inert on another, which is the
   drift the rider exists to prevent; and a card's action row typed `action`[] since v0 was never
   meant to be a general node slot — `card.fields` (v0.10) is.
 - **Narrow `gridColumn.menu` and `boardColumn.add` from `node[]` to `action`[] in their Type
-  columns (D10).** The tidier statement of the same disposition, and this ADR's first draft did
-  it. Withdrawn because it is the batch's one non-additive edit: the registry's own rule says a
+  columns (D10).** The tidier statement of the same disposition. Rejected because it is the batch's one non-additive edit: the registry's own rule says a
   registered type is "never removed or redefined", a client that today renders a `badge` in a
-  column menu as a badge is conforming and would stop being so, and the consumer's owner's
-  constraint for this batch is additive-only — so the prose form ships and the narrowing waits for
-  his explicit upgrade, which a later dated amendment can carry.
+  column menu as a badge is conforming and would stop being so, and this batch is
+  additive-only — so the prose form ships and the narrowing waits for an explicit later change.
 
 ## Consequences
 
@@ -441,8 +420,7 @@ unconditionally.
   members by rules it has implemented since v0.1. The exceptions are the two element-type
   widenings: an **object** entry in `card.badges` (D1) or `formField.options` (D7) is stringified
   by an old client to `[object Object]` — a visible chip in the first case, a submitted payload
-  value in the second. Authors targeting mixed-version clients emit strings; the registering
-  consumer ships in lockstep.
+  value in the second. Authors targeting mixed-version clients emit strings.
 - **Old-client degradation is otherwise loss of emphasis or layout, never loss of a control or
   of content.** A `pre` text collapses its lines; a `readonly` embed shows its edit affordances;
   a `muted` code block renders at full weight; a formatted value renders as the raw ISO string; a
@@ -458,32 +436,8 @@ unconditionally.
 - **Nothing here is a security control, stated where it matters.** `readonly` does not gate a
   write; `dismiss` does not acknowledge anything; `contentType`/`bytes` do not prove content;
   `then.emphasis` changes no behavior. The server enforces every precondition regardless.
-- **The consumer's next steps** (its own spec-change process, after approval): transcribe these
-  rows into `spec/catalog/nodes.json` (`catalogVersion` 0.16, `source.rev` → this merge), its
-  authoring skill's node table, its validator (which must split or annotate the shared
-  `cardLink` shape per D2, and widen two element kinds), and its renderer — including the
-  parked RED tests for D2 that this ADR's wording was written to satisfy exactly.
 - Residual, accepted: D6's locale-dependence means two conforming clients render different text
   for one document, and a screenshot-comparing test across locales cannot pass; named so it is a
   known limit. D9's inexpressible orthogonal cell (title kept, facets dropped) is named in D9.
   D1/D7's old-client `[object Object]` is named twice above because it is the one place this
   batch's degradation is a defect and not a demotion.
-
-## Provenance
-
-Driven by `cognitivegears/tabularasa`'s second AppBench round and its product-backlog board:
-findings **T1-F4 / T5-P4 / T1-P5** (`card.badges`), **T5-F11** (`card.link.label`, with that
-repo's parked RED tests `client/tests/render-card-link-label.test.ts` as the exact semantics),
-**T3-F6 / T3-F21** (pre-formatted prose), **T3-F13 / T3-P2** and shell-fix rows 6–7 (`upload`),
-**F26 / T5-F19** (`callout`), lessons-learned §2 item 28 (format hints), and deferred rows
-**D-358**, **D-410** (RE-7), **D-255** and the `requiredType` rider — all in
-`docs/benchmarks/appbench/runs/2026-09-0{2,3}-*.md`, `docs/plans/product-backlog-2026-09.md` §3
-Tier 4 and `DEFERRED.md` of that repo. Batch shape ruled by that consumer's owner on 2026-09-08
-(backlog §6 decision 2, option (b)).
-
-Registry permanence applies as always, and this ADR is filed **proposed** for that reason: per the
-consumer's own protocol (its `CLAUDE.md` §"Changing the REST/ACT standard"), the exact wording
-above is recorded in that repo's `docs/spec-changes.md` as **PROPOSED — awaiting its owner** and
-returns to him for verbatim approval, which is what flips this record to `accepted` and unblocks
-the merge — the [ADR-0097](0097-ui-catalog-v015-semantic-tone.md) posture. **Nothing downstream
-is built against this text until then.**

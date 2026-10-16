@@ -1,12 +1,11 @@
+---
+status: accepted
+summary: >-
+  The object capability gains path(), returning the CONCRETE path of the bound object (never the
+  deployed {id} route pattern), or none for an unbound verb or one without the object grant;
+  advertised as feature object-self-path. Per-frame under composition; the Python runner lags.
+---
 # ADR-0080 — A verb self-path (`object.path`, feature `object-self-path`)
-
-- Status: **accepted 2026-08-08** (a stale status line, not a fresh ruling: shipped in full and
-  advertised long before this flip — the `object-self-path` token is pushed unconditionally by
-  `host/src/discovery.rs`, `object.path` is in `wit/object.wit` with an `obj.path()` js-runner
-  binding and a `restact_sdk::object::path` wrapper, the draft's §Object Data Access carries the
-  concrete-never-the-pattern rule, and `scripts/self-path-test.sh` pins every ruled corner case on
-  both executor backends in CI's `suites` job. Batch-flipped with ADR-0071 and ADR-0078.)
-- Date: 2026-08-04
 
 ## Context
 
@@ -29,24 +28,19 @@ read and write its own properties, but it cannot name itself — so it cannot:
 
 ### What consumers do instead, and what it costs
 
-The downstream driver measured the workaround. Tabularasa's block model has **nine** verbs that
-create blocks, and every one of them **stamps** the block's own coordinates (`ws`, `page`, `id`) into
-the block object at creation time — eight call sites across seven verbs at last count — for no reason
-other than that `cellView` must later address its own topic to refresh itself. The stamp is:
+Consumers stamp an object's own coordinates (`ws`, `page`, `id`) into it at creation so a pattern
+verb can later address its own topic. The stamp is:
 
 - **redundant** — it re-encodes, as mutable data, the path the object already has;
-- **not enforceable** — a block created by a plain data-plane `PUT /v1/ws/w1/pages/p3/blocks/b7` (the
-  protocol's own noun, [ADR-0023](0023-object-data-capability.md)) stamps nothing, so it is *permanently*
-  unable to address itself. The consumer documents this as "unstamped and stays subscribe-less —
-  degraded, never broken", which is a fair description of a hole the protocol opened;
-- **a forgery surface** — the stamp is an ordinary writable property, so a caller who may write the
-  block may write a *different* object's coordinates into it. The verb then acts on an address it was
-  handed rather than the one it was invoked at. Nothing catastrophic follows (every downstream call
-  is still ACL-gated against the runs-as-caller, so the confused-deputy door stays shut), but the
-  verb's idea of "me" is caller-controlled, which is a strictly worse position than reading it from
-  the host;
+- **not enforceable** — an object created by a plain data-plane `PUT` (the protocol's own noun,
+  [ADR-0023](0023-object-data-capability.md)) stamps nothing, so it is *permanently* unable to
+  address itself;
+- **a forgery surface** — the stamp is an ordinary writable property, so a caller who may write
+  the object may write a *different* object's coordinates into it. Every downstream call is still
+  ACL-gated against the runs-as-caller, so the confused-deputy door stays shut, but the verb's idea
+  of "me" is caller-controlled — strictly worse than reading it from the host;
 - **a per-consumer reinvention** — the alternative is passing the object's own path in as verb
-  *input*, which every caller must then get right, and which a `GET` accessor dispatch
+  *input*, which every caller must get right, and which a `GET` accessor dispatch
   ([ADR-0031](0031-object-policy-inheritance-accessors.md)) cannot do at all: nobody constructs that call.
 
 The host already knows the answer with certainty. `invoke_core` splits the concrete route
@@ -133,7 +127,7 @@ fall out.
   `page.cursor` for the same reason, in the same runner.
 - **Rust guest SDK** — `restact_sdk::object::path() -> Option<String>`, matching the
   `get_bytes`/`set_at_if`/`query` wrapper convention.
-- **Python (monty) runner** — deliberately **lagged**, matching this repo's own precedent for
+- **Python (monty) runner** — deliberately **lagged** (its `obj` bridge has no `path`, `query` or `set_at_if` yet), matching this repo's own precedent for
   `get_bytes` (ADR-0053), `set_at_if` (ADR-0061) and `query` (ADR-0071). The py-runner `obj` bridge
   can add `path` in a later increment with no protocol change.
 
@@ -156,16 +150,9 @@ switch off that the `object` grant does not already gate per verb.
   identically; the js-runner globals are a superset; hosts omitting the token stay conformant.
 - **The `object` grant is unchanged as the authority boundary.** No new grant, no new policy
   surface, no new configuration, no new error code. A verb without the grant reads `none`.
-- **A real js-runner rebuild.** The runner changed, so `js_runner.wasm` and its sha256 must be
-  rebuilt and every downstream vendored copy resynced at the rev bump (the standing checklist — the
-  ADR-0061/ADR-0071 shape, not a no-op).
 - **WIT growth costs linkability against older hosts,** which is exactly what the token exists to
   let a client detect before deploying.
-- **A consumer can retire its stored self-references.** The downstream driver's nine block-creating
-  verbs can stop stamping `ws`/`page`/`id`, and — more importantly — a block created by a plain
-  data-plane `PUT` stops being second-class. That migration is the consumer's to sequence (existing
-  stamped objects keep working; the stamp simply stops being read), and it is not a protocol
-  concern.
+- **A consumer can retire its stored self-references**; objects created by a plain data-plane `PUT` stop being second-class. Existing stamped objects keep working.
 - **It does not make a verb self-aware beyond its object.** `path()` answers "which object", not
   "which verb", "which route pattern", or "which definition path". See Alternatives.
 
@@ -197,25 +184,8 @@ switch off that the `object` grant does not already gate per verb.
 
 ## Testing
 
-- **Host in-crate tests** (`host/src/http_tests.rs`, six tests, over the real JS runner and the real
-  HTTP surface — the value is only observable end to end, so unit-testing `HostState::path` in
-  isolation would test nothing the integration does not):
-  `self_path_is_the_concrete_invoked_object_not_the_route_pattern` (two instances of ONE deployed
-  `{id}` verb read two different concrete paths; a multi-segment pattern resolves whole; `{id}` never
-  surfaces); `self_path_is_none_when_there_is_no_bound_object` (unbound verb → `null`; `?object=deny`
-  → `null`; **plus a positive control** — the identical script bound and granted returns a path, so
-  the test is not satisfied by a `path()` that always returns `none`);
-  `self_path_is_a_usable_address_for_get_at_and_query` (the returned string round-trips through
-  `getAt` and scopes a subtree `query`); `self_path_is_per_frame_under_composition` (outer and inner
-  frames report their own objects in one response); `self_path_is_unchanged_by_runs_as_owner` (bob's
-  invoke runs as alice and still reads the object bob addressed);
-  `self_path_under_accessor_dispatch_and_a_lifecycle_hook`.
-- **Black-box `scripts/self-path-test.sh`** (`make self-path-test`, folded into `make suites` and the
-  CI suites job), **63 assertions**, the full matrix on **both** executor backends: discovery
-  advertises `object-self-path`; concrete-not-pattern; the two `none` cases each with their positive
-  control; the address round-trip through `getAt`/`query` and a durable `setAt` of a verb's own path;
-  per-frame composition; accessor dispatch; a lifecycle hook recording the mutated object; and, under
-  HS256 auth, `runs_as=owner` leaving the bound object untouched while the principal switches.
-- **No conformance case.** Exercising the binding requires deploying a verb, and the conformance
-  suite cannot assume a scripting tier — the same reason ADR-0061 and ADR-0071 gave conformance cases
-  to their HTTP-plane siblings but not to their verb-tier ones.
+Tests are the source of truth: six HTTP tests in `host/src/http_tests.rs` (`self_path_*`, each with
+a positive control where the result is `none`) and `scripts/self-path-test.sh` (`make
+self-path-test`, part of `make suites`) on both executor backends. There is no conformance case:
+exercising the binding requires deploying a verb, and the conformance suite cannot assume a
+scripting tier.

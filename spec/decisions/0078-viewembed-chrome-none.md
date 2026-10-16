@@ -1,11 +1,13 @@
-# ADR-0078 — `viewEmbed` gains `chrome: "none"` (amends ADR-0068; a dated v0.10 amendment, no version bump)
-
-- Status: **accepted 2026-08-08** (a stale status line, not a fresh ruling: both conditions the
-  old line named were met on 2026-08-04 — the consumer's owner approved the exact wording verbatim
-  and this repo merged it as PR #42 / `ce181f3`, landing the `chrome` row, the "Embedded chrome"
-  paragraph and the Since tag in `spec/registries/ui-catalog-nodes.md`. Only the status line was
-  left behind. Batch-flipped with ADR-0071 and ADR-0080.)
-- Date: 2026-08-04
+---
+status: accepted
+amends: [68]
+summary: >-
+  viewEmbed gains an optional chrome field. "none" suppresses, on the embed's own nested surface
+  only, the embedded root page's title (and its titleEdit) and every toolbar that is a direct block
+  of the root page; absent or unknown values are ignored. ADR-0098 D9 registers "readonly" as a
+  second value.
+---
+# ADR-0078 — `viewEmbed` gains `chrome: "none"` (a v0.10 amendment, no version bump)
 
 ## Context
 
@@ -20,20 +22,14 @@ the whole page**: its root `page` title, and its top-level control tier (since v
 `toolbar`). Embedded, those are a second title and a second control bar stacked inside a document
 that already has its own. A dashboard of four embedded tiles renders four redundant headers.
 
-The registering consumer (tabularasa) hit this in its M13 review as finding R18 and, per this
-registry's requirement-1 discipline ("can existing vocabulary or shell chrome carry it
-conformantly?"), **first solved it without a spec change**: its ADR-0019 decision 5 re-apportions
-the tiers — the title belongs to the *embedding* surface (the wrapper page's own title, or
-`viewEmbed.label`), and the view verb demotes its own title emission and slims its control tier.
-That shipped. A `chrome` field was, at that time, explicitly recorded as the **rejected**
-alternative.
-
-**What re-opened it.** Re-apportionment moves the tier for *every* rendering of that view, because
-a view is one route and the verb cannot tell whether it is being fetched as a page or as an embed.
-So the standalone view loses the title and controls the embed didn't want, or the embed keeps the
-ones the standalone view needs. The consumer's owner ruled on 2026-08-04 to raise it upstream after
-weighing "every dashboard pays this" against "design it together with a fuller embed read-mode
-later" — the decision record is that repo's M14 docket Q12.
+The no-spec-change fix was tried first (per the registry's requirement-1 discipline, "can
+existing vocabulary or shell chrome carry it conformantly?"): re-apportion the tiers so the title
+belongs to the *embedding* surface (the wrapper page's own title, or `viewEmbed.label`) and the
+view verb demotes its own title emission and slims its control tier. That fails in general:
+re-apportionment moves the tier for *every* rendering of that view, because a view is one route
+and the verb cannot tell whether it is being fetched as a page or as an embed. So the standalone
+view loses the title and controls the embed didn't want, or the embed keeps the ones the
+standalone view needs.
 
 The gap in catalog terms is precise and small: **the embed knows it is an embed; the embedded verb
 does not.** Only the embedder can say so.
@@ -44,7 +40,7 @@ does not.** Only the embedder can say so.
 
 | Field | Type | Required | Client obligation |
 |---|---|---|---|
-| `chrome` | `"none"` | no | Strict whitelist; `"none"` is the only registered value in this version. Absent, non-string, or unrecognized → **the field is ignored** and the embed renders with full chrome (the `editFacet.kind` ignore-on-unknown posture — the forward-compatibility valve by which later versions register further values without breaking older clients). |
+| `chrome` | `"none"` | no | Strict whitelist; registered values are `"none"` and `"readonly"` ([ADR-0098](0098-ui-catalog-v016-slot-fixes.md) D9). Absent, non-string, or unrecognized → **the field is ignored** and the embed renders with full chrome (the `editFacet.kind` ignore-on-unknown posture — the forward-compatibility valve by which later versions register further values without breaking older clients). |
 
 **Behavior when `"none"` is consumed.** The client renders the embedded document on its nested
 surface exactly as it does today, with **two** elements suppressed and nothing else:
@@ -69,7 +65,7 @@ never-nest-further rule) ignores `chrome`, as it ignores `view`'s render obligat
 what looks like chrome. A generic client has no way to tell a "header" from content except by
 position and type, and a rule it must guess at is a rule two clients will implement differently —
 which is the failure mode a closed vocabulary exists to prevent. The two elements named are exactly
-the two tiers the consumer's finding identified (title tier, top-level control tier), both are
+the two tiers identified (title tier, top-level control tier), both are
 addressable structurally, and both are safe to suppress in the direction that matters: suppression
 only ever removes affordances, never grants one.
 
@@ -77,11 +73,11 @@ only ever removes affordances, never grants one.
 an author targeting embeds should not put load-bearing status in the top-level control tier. This
 is guidance, not a client obligation.
 
-### D3 — A dated v0.10 amendment, not a v0.11 bump
+### D3 — A v0.10 amendment, not a v0.11 bump
 
 No node type and no embedded shape is minted; one optional field is added to one existing node.
 That is the [ADR-0069](0069-viewembed-block-facets.md) shape (fields added to `viewEmbed` itself, no
-bump) and the [ADR-0073](0073-component-facet-carriers.md) shape (carrier membership, a dated
+bump) and the [ADR-0073](0073-component-facet-carriers.md) shape (carrier membership, an
 amendment at larger scale). [ADR-0075](0075-ui-catalog-v09-toolbar-menu.md)'s bump reasoning —
 "a version bump because it **mints vocabulary**" — cuts the other way here.
 
@@ -105,7 +101,7 @@ additive.
   the closed vocabulary is what the vocabulary is *for*. (Registering `viewEmbed.input` on its own
   merits, for verb input unrelated to chrome, remains open and is not foreclosed by this ADR.)
 - **A second, chrome-less route per view.** Doubles the deploy surface and splits saved-view
-  identity — recorded as rejected in the consumer's ADR-0019 decision 5 and still rejected.
+  identity — rejected.
 - **Client-side heuristics** ("suppress the first block if it looks like a header"). Two clients,
   two behaviors; the failure mode D2 exists to prevent.
 - **A boolean `chromeless: true`.** Closes the door on later values (`"minimal"`, a title-only
@@ -115,9 +111,10 @@ additive.
   `divider`s…). Unbounded and unstable; each addition to the catalog would silently change what an
   existing `chrome: "none"` embed renders. The enumeration is deliberately closed at two.
 - **A render-surface "read mode"** that also suppresses editing facets throughout the embedded
-  document. A larger and genuinely separate feature (the consumer tracks it as a deferred embed
-  read-mode); conflating it with chrome would ship an untested authorization-adjacent behavior
-  under a presentational name.
+  document. Rejected here as a larger and genuinely separate feature; conflating it with
+  `"none"` would ship an untested authorization-adjacent behavior under a presentational name.
+  It was later adopted as its own value, `chrome: "readonly"` (ADR-0098 D9; registry Since
+  v0.16), a superset of `"none"` — the field's forward-compatibility valve working as designed.
 
 ## Consequences
 
@@ -129,12 +126,3 @@ additive.
 - Residual: an author who moves status into the top-level control tier loses it inside a
   `chrome: "none"` embed. Named above as author guidance rather than fixed by widening the rule,
   because widening the rule is D2's rejected direction.
-
-## Provenance
-
-Driven by tabularasa M13 review finding **R18** (the `viewEmbed` chrome residual) and ruled into
-its M14 upstream batch by the consumer's owner on 2026-08-04 (that repo's M14 docket **Q12**),
-overriding the docket's own stays-deferred recommendation. Because this is a change to the REST/ACT
-standard, the consumer's protocol applies on top of the batch approval: **the exact field wording
-is recorded in that repo's `docs/spec-changes.md` and returns to its owner for approval before this
-PR merges.**

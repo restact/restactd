@@ -1,7 +1,12 @@
+---
+status: accepted
+amends: [65]
+summary: >-
+  UI catalog v0.10 mints the externalLink node and one shared external-href gate (absolute URL,
+  https/http only, no userinfo, non-empty host, rendered from the canonical parse) used by url grid
+  cells and externalLink (text.markdown links added by ADR-0103); card.fields widens to node[].
+---
 # ADR-0076 — UI catalog v0.10: the `externalLink` node and the shared external-href gate
-
-- Status: accepted
-- Date: 2026-08-01
 
 ## Context
 
@@ -11,8 +16,7 @@ Through v0.9 the catalog can express exactly one external hyperlink: the Externa
 the route rule's grammar cannot match an absolute URL, and the path rule states "External URLs
 and `data:` URIs are unrepresentable by design."
 
-The driving consumer (`cognitivegears/tabularasa`, its M13 Phase 3 finding — the T3.8 ruling)
-measured the consequence: a `url`-typed table field is a live anchor on the grid but inert plain
+The consequence: a `url`-typed table field is a live anchor on the grid but inert plain
 text on board and gallery cards, because no **node** carries an external href — `link.view` is a
 verb route by contract, and a `link` built from a URL fails route validation into an inert span,
 strictly worse than text. The gap is precisely that the card surfaces cannot express a link and
@@ -23,17 +27,10 @@ forms (`https://evil@good.com` renders as a live link today), and the authored b
 DOM as `href`, so IDN-confusable hosts present their confusable glyphs in the environment's
 destination preview.
 
-The consumer's owner (Chris) proposed evaluating a structured-decomposition wire form — the URL
-crossing the boundary as individually validated pieces (scheme from a closed allowlist, fqdn,
-path). The evaluation (recorded in the consumer's
-`docs/plans/external-link-upstream-proposal.md`) adopted its substance — component-level
-validation against client-fixed allowlists — and rejected its wire form: the decomposer is
-untrusted code, so piece validation is mandatory regardless and the transmitted pieces buy no
-trust; client-side reconstruction is itself an injection surface (delimiter smuggling across
-pieces); and a hand-grammar validator whose output the navigator re-parses guarantees a
-validator-vs-navigator parser differential, the classic URL-validation vulnerability class. The
-exact registry text below was approved as written by the consumer's owner before being carried
-upstream.
+A structured-decomposition wire form — the URL crossing the boundary as individually validated
+pieces (scheme from a closed allowlist, fqdn, path) — was evaluated; its substance
+(component-level validation against client-fixed allowlists) is adopted and its wire form
+rejected (see *Rejected alternatives*).
 
 ## Decision
 
@@ -42,8 +39,8 @@ upstream.
 carriage widening.**
 
 **1. The external-href gate** (replacing the v0.5 External-link rule's prefix check; the rule now
-names **two** sanctioned surfaces — url grid cells and the `externalLink` node — consuming one
-gate). A candidate passes iff: it is a string of at most 2048 characters; it parses as an
+names sanctioned surfaces — url grid cells and the `externalLink` node, plus `text.markdown`
+links as extended by [ADR-0103](0103-ui-catalog-v018-text-markdown.md) — consuming one gate). A candidate passes iff: it is a string of at most 2048 characters; it parses as an
 **absolute** URL under the URL implementation the client's rendering environment itself navigates
 with (for web clients, the WHATWG URL parser), with **no base URL supplied** — a relative
 reference fails; the parsed scheme is exactly a member of the client-fixed allowlist
@@ -80,8 +77,7 @@ form preserved verbatim: an entry bearing a string `type` renders per the node-p
 **type-less `{label, value}` object**, or a nullish or malformed entry, renders as a label/value
 pair, empty where members are missing — every pre-v0.10 emission renders unchanged. This is the
 carriage that lets a gallery card (a `card` in a `grid`) hold an `externalLink`; board cards need
-nothing (`boardCard.fields` is already `node[]`). It also aligns the registry with its named
-conformance reference, whose renderer and transcription already implement this reading.
+nothing (`boardCard.fields` is already `node[]`).
 
 **Deliberate scope:**
 
@@ -114,19 +110,15 @@ with no author intent — the inverse of the catalog's posture).
 - **One deliberate non-additive edge, fail-closed:** url grid cells under the shared gate stop
   rendering userinfo-bearing and malformed-after-prefix values as links (inert text instead), and
   the rendered `href` becomes the canonical serialization rather than the authored bytes. No
-  value gains linkness. The consumer re-rules its pinning assertions with the change.
+  value gains linkness.
 - The trust boundary gains one crossing (the node's `href` → anchor), governed by the same gate
   as the existing grid-cell crossing — one validator, not two.
 - Old-client degradation: unknown-type inert placeholder for the node; ignored fields for the
-  facets; the `card.fields` widening renders the v0 form byte-identically. The registering
-  consumer ships client and server in lockstep, where degradation carries no weight.
-- The conformance reference (tabularasa) transcribes the node, the gate, and the rule into its
-  `nodes.json`, skill table, validator, and renderer per its spec-change process.
+  facets; the `card.fields` widening renders the v0 form byte-identically.
 - Registry permanence applies as always: a registered node type is never removed or redefined —
-  the reason the wording was approved verbatim before being carried upstream, and the reason the
-  gate's constants (scheme set, 2048 cap) were fixed by the consumer's owner rather than left
-  client-discretionary.
+  the reason the gate's constants (scheme set, 2048 cap) are fixed, never client-discretionary.
 
 [ADR-0070]: 0070-ui-catalog-v08-pager.md
 [ADR-0073]: 0073-component-facet-carriers.md
 [ADR-0075]: 0075-ui-catalog-v09-toolbar-menu.md
+[ADR-0103]: 0103-ui-catalog-v018-text-markdown.md

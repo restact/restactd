@@ -1,7 +1,11 @@
+---
+status: accepted
+summary: >-
+  REST/ACT is a single tree of objects addressed by path, and the path hierarchy is the
+  inheritance chain. A verb resolves by walking from the leaf to the root, runs bound to the leaf,
+  and a descendant overrides an inherited verb.
+---
 # ADR-0005 — Objects, verbs, and the path tree (inheritance)
-
-- Status: accepted
-- Date: 2026-05-29
 
 ## Context
 
@@ -19,23 +23,25 @@ Unify REST/ACT on a single tree of **objects** addressed by path:
   are addressed off it.
 - The **path hierarchy is the inheritance chain.** Invoking `/a/b/c:verb` resolves the verb by
   searching `c`, then `b`, then `a`, then `/`, and runs the first match **bound to `c`** (`this`
-  = c). Verbs (and, by convention, properties) are inherited from ancestors.
+  = c). Within one level the most specific match wins (a literal segment beats `{id}`) —
+  refined by [ADR-0029](0029-resolution-most-specific-match.md). Verbs (and, by convention,
+  properties) are inherited from ancestors.
 - Writing a verb/property on a descendant **overrides** the inherited one (prototype semantics).
 
 ## Rationale
 
 - One organizing structure (the object tree) serves both trivial APIs (shallow, no inheritance)
   and rich worlds (deep hierarchies with shared behavior) — no separate "framework" needed.
-- The inheritance walk is exactly the user's stated requirement: `/animals/dogs/fido:noise` runs
-  `noise` on `fido` if present, else `dogs`, else `animals`.
+- `/animals/dogs/fido:noise` runs `noise` on `fido` if present, else `dogs`, else `animals`.
 - It maps cleanly onto the WASI capability model: a verb is granted a handle to `this` and
   perm-checked access up the parent chain.
 
 ## Consequences
 
-- Verb resolution is an ordered walk; the spec must define it precisely (first-match, bound-to-
-  leaf, override-on-write) in the Internet-Draft.
+- Verb resolution is an ordered walk; the Internet-Draft defines it precisely (first-match,
+  bound-to-leaf, override-on-write).
 - The rich "object-graph" access (read/write `this`, traverse parents, list children, call other
-  verbs) is provided by a *layered* capability interface ([ADR-0009]), not the core, so simple
-  hosts stay simple.
-- Pairs with [ADR-0006] (verbs are themselves addressable objects with properties).
+  verbs) is provided by a *layered* capability interface
+  ([ADR-0009](0009-layered-capability-interfaces.md)), not the core, so simple hosts stay simple.
+- Pairs with [ADR-0006](0006-verbs-are-objects-with-properties.md) (verbs are themselves
+  addressable objects with properties).

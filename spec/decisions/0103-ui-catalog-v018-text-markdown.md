@@ -1,7 +1,10 @@
+---
+status: accepted
+amends: [63]
+summary: >-
+  Catalog v0.18 adds `text.markdown`, rendered by clients under a normative markdown rendering contract (CommonMark 0.31.2 plus four extensions, a closed output element set, no raw HTML, bounded work, structural conformance, a shared fixture corpus). No discovery token is added.
+---
 # ADR-0103 — UI catalog v0.18: `text.markdown` and the markdown rendering contract
-
-- Status: proposed
-- Date: 2026-09-23
 
 ## Context
 
@@ -11,11 +14,10 @@ markup shorthand": rich text reaches the client only as the `runs` data model, a
 shorthand-to-runs parsing is the verb's job. [ADR-0063](0063-ui-catalog-v04-block-editing.md)
 listed "client-side markdown/shorthand rendering or parsing" among its rejected alternatives.
 
-Chris ruled on 2026-09-23, for the registering consumer (`cognitivegears/tabularasa`), that
-markdown must be displayed for catalog types as well as for its agent chat, and that HTML never
-may be ("markdown needs to be supported … for other catalog types. We can never have HTML code").
+Requirement: markdown must be displayed for catalog types as well as in agent chat, and HTML never
+may be.
 
-Verb-side parsing into `runs` cannot carry that ruling:
+Verb-side parsing into `runs` cannot meet that requirement:
 - it cannot express block structure inside one node — there is no strike mark, no nested list,
   and no table inside prose;
 - it costs the verb's heap and fuel on every render;
@@ -42,7 +44,10 @@ It states:
 - line breaks inside a paragraph render as line breaks;
 - the output is a closed element set, and **a client MUST NOT create any element or attribute from
   markdown content except through that set**;
-- raw HTML, images, reference definitions, footnotes and math render as their literal characters;
+- raw HTML, images, reference definitions and footnotes render as their literal characters;
+- front matter and math have no special meaning: CommonMark 0.31.2 has neither, so their characters
+  are interpreted by the rules above (a `---` line can render as a thematic break and `$…$` text can
+  contain emphasis), and the corpus pins both cases as CommonMark parses them;
 - an image's source is never fetched;
 - links follow the external-href gate or the route rule, else inert;
 - titles are not rendered;
@@ -76,7 +81,7 @@ It states:
 
 ### D5 — ADR-0063 is amended, not replaced
 
-A dated amendment note: "The rejected alternative 'client-side markdown rendering' is superseded
+An amendment note: "The rejected alternative 'client-side markdown rendering' is superseded
 for *display* by ADR-0103; editing capture and shorthand serialization remain as ruled."
 
 ### D6 — A v0.18 mint; deliberate scope
@@ -86,7 +91,7 @@ change, no OpenAPI change, no host code change, and **no discovery token**: a ma
 client capability, and the host neither produces nor interprets catalog documents beyond stamping
 the media type, so there is no server feature to gate on — ADR-0063 D4's reasoning.
 
-### D7 — Grammar reference (addition A)
+### D7 — Grammar reference
 
 "Markdown source is interpreted per CommonMark 0.31.2 with exactly these extensions: GFM tables,
 GFM strikethrough with a double tilde only, GFM task-list item markers, and literal autolinks for
@@ -95,14 +100,14 @@ Parsers differ on exactly these extension edges, and the cut line already refuse
 constructs; this makes the edges normative. The contract names a grammar and a structure, never a
 parser.
 
-### D8 — Conformance means structure (addition B)
+### D8 — Conformance means structure
 
 "For any input within the author floor, conforming clients produce the same structure: the same
 element kinds from the closed set, the same nesting, the same text content and the same link
 classification. Class names, styling and the heading-level offset are client choices." Without
 this, "conformant" cannot be tested across parsers.
 
-### D9 — A shared corpus, upstream (addition C)
+### D9 — A shared corpus, upstream
 
 A fixture set in the spec repo, [`spec/registries/fixtures/markdown/`](../registries/fixtures/markdown/),
 holds inputs and the expected structure in a small JSON form (documented in its `README.md`). It
@@ -111,14 +116,14 @@ floor carries the outcome "renders, or falls back to the verbatim source". No ti
 in the spec. Any consuming client can run it; it is the parser-independence mechanism. The corpus
 is non-normative: where it and the contract disagree, the contract governs.
 
-### D10 — Bounded work covers editing (addition D)
+### D10 — Bounded work covers editing
 
 The limits item gains: "a client that renders a markdown field while it is being edited MUST keep
 the editor responsive for any content, and MUST apply the same limit decision to the whole field as
 it does for display." Non-normative note: some published markdown parsers are super-linear on runs
 of emphasis delimiters and on nested brackets, and the corpus includes such inputs.
 
-### D11 — The editing clause (addition E)
+### D11 — The editing clause
 
 The registry's `edit`-facet "Editing behavior" paragraph and `presentation-verbs.md` §4's
 inline-editing bullet gain:
@@ -136,23 +141,9 @@ inline-editing bullet gain:
 Without this clause a live-preview editor breaks the "control value or text node" rule. The clause
 also rules out WYSIWYG serializers in every client; that consequence is deliberate.
 
-### D12 — Front matter and math are ordinary markdown (review ruling)
-
-The review of this ADR found a contradiction: D2's cut line listed front matter and math among the
-constructs that render as literal characters, but D7 admits exactly four extensions to CommonMark
-0.31.2, which has neither. A client could render them literally only by recognizing them — an
-extension D7 forbids. CommonMark parses `---\ntitle: x\n---` as a thematic break followed by a
-level-2 setext heading, and `$a *b* c$` as text, emphasis and text.
-
-Chris ruled on 2026-09-23 that front matter and math are ordinary markdown. The registry's
-"Renders as literal characters" item drops both from its list and gains: "Front matter and math
-have no special meaning: their characters are interpreted by the rules above, so a `---` line can
-render as a thematic break and `$…$` text can contain emphasis." This supersedes D2's mention of
-math. The corpus pins both cases as CommonMark parses them.
-
 ## Registry text
 
-The exact text lands in the same change as this ADR:
+The registry text lives in:
 - [`spec/registries/ui-catalog-nodes.md`](../registries/ui-catalog-nodes.md) — the header's ADR
   list; the text, route and external-link rules; the new **Markdown rendering contract (Since
   v0.18)** section after **Format hints** (D2, D7, D8, D10); the `edit` facet's **Markdown source
@@ -193,9 +184,3 @@ The exact text lands in the same change as this ADR:
   corpus, never a named parser (D7–D9).
 - **No WYSIWYG serializer.** An editor for a markdown field may preview, but the committed value is
   the author's source characters, never a serialized document model (D11).
-
-## Provenance
-
-Chris's ruling of 2026-09-23 drives this ADR, and Chris approved the wording of every normative
-change listed above on the same date: D1–D6 first, then the editor research's additions A–E
-(D7–D11), approved as worded later that day.

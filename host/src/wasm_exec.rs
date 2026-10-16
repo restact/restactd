@@ -749,7 +749,7 @@ struct HostState {
     /// lock is held across `call_invoke` or a nested compose, so a
     /// composition-capable data verb cannot deadlock against its own tree.
     data: Option<ObjData>,
-    /// Representation-negotiation context (ADR-0052 Phase 4): the request's `Accept` +
+    /// Representation-negotiation context (ADR-0053): the request's `Accept` +
     /// method, plus a channel to set the response `Content-Type`. Present only on the
     /// ROOT frame (a composed sub-verb does not negotiate); `None` otherwise.
     request: Option<Arc<crate::request::RequestContext>>,
@@ -2578,7 +2578,7 @@ fn invoke_core(
         .resolve_def_route(object_path, verb)
         .ok_or(InvokeError::NotFound)?;
 
-    // Representation-negotiation context (ADR-0052 Phase 4): only the ROOT frame (the
+    // Representation-negotiation context (ADR-0053): only the ROOT frame (the
     // request the HTTP layer invoked, i.e. an empty call stack) negotiates a
     // representation; a composed sub-verb gets `None`.
     let request = if call_stack.lock_safe().is_empty() {

@@ -3,7 +3,7 @@
 *This document specifies the `application/vnd.restact.ui+json` media type and the
 presentation-verb contract. Status: **normative**, tracked by
 [ADR-0056](decisions/0056-presentation-verbs.md) and
-[ADR-0057](decisions/0057-presentation-verbs-normative.md). The key words "MUST", "MUST NOT",
+[ADR-0114](decisions/0114-presentation-verbs-normative.md). The key words "MUST", "MUST NOT",
 "SHOULD", "SHOULD NOT", and "MAY" are to be interpreted as described in
 [RFC 2119](https://www.rfc-editor.org/info/rfc2119) and
 [RFC 8174](https://www.rfc-editor.org/info/rfc8174) when, and only when, they appear in all

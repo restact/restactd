@@ -1,4 +1,4 @@
-//! Per-request representation-negotiation context (ADR-0052 Phase 4) and the
+//! Per-request representation-negotiation context (ADR-0053) and the
 //! ADR-0083 half-1 read-set collector.
 //!
 //! Carries the request's `Accept` + method — the read-only inputs a native verb

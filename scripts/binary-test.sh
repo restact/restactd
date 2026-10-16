@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Port knob + port-scoped cleanup (restact#300): RESTACT_TEST_PORT, default 8080.
 . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"; test_host_preflight
-# Binary / blob object values (ADR-0052 Phase 5) end-to-end, on BOTH executor backends.
+# Binary / blob object values (ADR-0053) end-to-end, on BOTH executor backends.
 #
 # A non-JSON Content-Type on a bare-object PUT stores the body as the object's binary
 # representation (content-addressed blob + a `$blob` reference); a GET serves the bytes

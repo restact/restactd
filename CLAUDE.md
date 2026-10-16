@@ -20,7 +20,7 @@ pattern, so a verb can address itself without a stored self-reference; ADR-0080)
 a plain noun (`GET`/`PUT /v1/<obj>`). They can also **read their
 runs-as-caller** via the *ambient* `identity` capability (ADR-0027: `subject`/`is-anonymous`/
 `roles`/`scopes`/`groups`/`claim` — ungated, like `log`, since it grants no authority; `groups` is
-the ADR-0027-addendum addition, feature `caller-groups`). Every verb is a wasip2
+the ADR-0027 addition, feature `caller-groups`). Every verb is a wasip2
 component; a JavaScript tier (ADR-0024) is *interpreted* server-side by a shared embedded-QuickJS
 runner component, and a Python tier (ADR-0025) likewise by a shared embedded-**monty** runner (both
 no per-upload compilation). The threat model is **untrusted, possibly malicious uploads** from day
@@ -132,7 +132,7 @@ opt-out — the test harness + compose set it; a throwaway `postgres:16` has no 
 `sslmode=verify-full` for MITM protection. **Degradation:** the idempotency claim **fails closed**
 (→ 409) and the cross-node quota read **fails open** (`restact.pg.quota read_failed fail_open=true`)
 on a DB error; the prune is **leader-elected** (one node/tick via `pg_try_advisory_lock`). **Composes
-with `RESTACT_ISOLATION=process`** (Phase 8): the worker inherits the URL + shares the DB via ONE
+with `RESTACT_ISOLATION=process`**: the worker inherits the URL + shares the DB via ONE
 lazy connection (no data dir needed; the parent owns the prune loop / event transport / quota debit).
 **Ops:** wire `GET /readyz` (`SELECT 1`) as the k8s readiness probe + `/healthz` as liveness; size
 `max_connections` ≈ N × (`PG_POOL_SIZE` + `PG_LOCK_POOL_SIZE` + a few LISTEN conns) + up to
@@ -168,15 +168,16 @@ restact is reachable solely via that proxy; absent → off) /
 `RESTACT_OIDC_ISSUER` / `RESTACT_OIDC_JWKS_URL` / `RESTACT_OIDC_AUDIENCE` (ADR-0026 Phase 2: enable
 generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT — all three required together or
 OIDC stays off; consulted between the trusted header and HS256; alg pinned from the JWK, audience
-mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` validated fail-closed; on failure falls through to HS256;
+mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` validated fail-closed; a token that isn't an OIDC token (not a JWT, or
+no `kid`) falls through to HS256, while a failed OIDC verification is `401`;
 `oidc.rs`) / `RESTACT_OIDC_JWT_HEADER` (optional, default `Authorization`) /
 `RESTACT_OIDC_SUBJECT_CLAIM` (optional, default `sub`) / `RESTACT_OIDC_JWKS_TTL_SECS` (optional,
 default 3600), `RESTACT_ISOLATION=process`
 (per-request worker isolation, requires `RESTACT_DATA_DIR` *or* `RESTACT_DATABASE_URL` — the worker
-re-opens whichever the parent uses, ADR-0050 Phase 8), `RESTACT_DEMO_WASM` (demo bootstrap path),
+re-opens whichever the parent uses, ADR-0050), `RESTACT_DEMO_WASM` (demo bootstrap path),
 `RESTACT_DEMO_NATIVE` (set `1` → register THREE demo surfaces, none present on a default host: the
 native verb `sys:objects` (ADR-0052), the custom route `GET /.well-known/demo-webfinger`
-(ADR-0052 Phase 2), and the custom route `POST /demo/egress` (ADR-0094) — the last performs a
+(ADR-0052), and the custom route `POST /demo/egress` (ADR-0094) — the last performs a
 CREDENTIALED outbound call on the caller's own principal, not an inert read like the other two),
 `RESTACT_BUILTIN_SITE` (stock `restact-host` binary only, read in `configure_host()`; set `1`/`true`
 → mount the built-in static site's 20 `GET` routes + the `repo_doc` working-directory-disclosure
@@ -208,8 +209,10 @@ ceiling is the real CPU-time bound, so the fuel ceiling stays high; an overflowi
 off (same-origin only, the default, fully backward compatible); set to an exact origin (e.g.
 `http://localhost:8090`, or a comma-separated list) or `*` → emit `Access-Control-*` headers + answer
 preflight so a browser client served from another origin can call the API. Methods GET/POST/PUT/PATCH/
-DELETE/OPTIONS; request headers authorization/content-type/idempotency-key/if-match/if-none-match/prefer;
-exposes etag/location. **No credentials are reflected** — auth is bearer-token, not cookies, so `*`
+DELETE/OPTIONS; request headers authorization/content-type/idempotency-key/if-match/if-none-match/prefer/
+last-event-id; exposes etag/location/restact-read-set/restact-read-set-coarse (ADR-0083). A configured
+origin list additionally admits `Origin: null` for a path-scoped sub-token's cross-origin read (ADR-0092 D6).
+**No credentials are reflected** — auth is bearer-token, not cookies, so `*`
 stays legal and CORS grants no new authority; deployment config, not advertised in discovery),
 `RESTACT_REQUEST_TIMEOUT_MS` (outer HTTP request timeout, default 60000; 0 disables — the SSE
 *subscribe* path (a bare-object `GET` with `Accept: text/event-stream`) is exempt, scoped so a verb
@@ -236,7 +239,7 @@ of committing mid-invocation) commits together under sorted per-key locks at fra
 discarded in full on a trap or any commit-time refusal; reaches the isolation worker via env, so both
 backends commit identically; crash atomicity (an FsStore journal) is deferred. At `atomic-invocation`
 the host REFUSES `set-at-if` (`unsupported-consistency`, no compare, no write) and withdraws the
-`object-cas` discovery token — ADR-0046's 2026-08-08 amendment; a synchronous CAS commit cannot join
+`object-cas` discovery token — ADR-0046 (`set-at-if` at this level); a synchronous CAS commit cannot join
 a buffered frame, and re-admission awaits the write-intent journal),
 `RESTACT_ADMIN_RESET` (ADR-0047: enable the operator clean-reset `POST /admin/reset` for the
 comma-separated subject matchers, e.g. `role:admin` or `public`; unset → the route 404s and the
@@ -266,7 +269,7 @@ data unchanged. Advertised as `service.accessorDispatch` + the `active-propertie
 object policy `$policy` (`{read,write,delete}`, canonical matchers — gates CRUD, default = public-read/
 owner-write/owner-delete, feature `object-policy`), and a per-property `inherit` flag for opt-in value
 inheritance up the object ancestry (feature `property-inheritance`)),
-`RESTACT_LIFECYCLE_HOOKS` (ADR-0035 + ADR-0039: whether a data-plane mutation fires the bound object's
+`RESTACT_LIFECYCLE_HOOKS` (ADR-0039: whether a data-plane mutation fires the bound object's
 **lifecycle-hook** verb if deployed — `PUT`→`onCreate` (new object) / `onChange` (existing), `DELETE`→
 `onDelete`; reserved hook names must be **actions**, resolved up the ancestry/`{id}` chain, run under
 **registrant authority** (ADR-0039: as the hook's OWNER, charged to the owner's quota, with the owner's
@@ -323,7 +326,7 @@ a worked example).
 ## Architecture (`host/src/`)
 
 - **`lib.rs`** — the **library crate root** + server wiring: the `run`/`run_default` entry points
-  (ADR-0052 Phase 3 — the embedding boundary: a downstream crate depends on `restact-host`, builds a
+  (ADR-0052 §3 — the embedding boundary: a downstream crate depends on `restact-host`, builds a
   `HostBuilder` with its own native verbs + custom routes via `register_native_verb`/`register_route`,
   and calls `restact_host::run(builder)`), `run_worker`, the `build_router` route table, the
   `custom_route_handler` adapter, and the `handle_v1` dispatcher. **`main.rs`** is a thin binary that
@@ -333,9 +336,9 @@ a worked example).
   `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
   idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
   **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /v1/<obj>` — the noun,
-  ADR-0023; `DELETE` + the coupled-mode verb cascade are ADR-0030; `fire_lifecycle_hook` fires the
-  bound object's `onCreate`/`onChange`/`onDelete` hook after a successful mutation under registrant
-  authority, ADR-0035 + ADR-0039), and
+  ADR-0023; `DELETE` + the coupled-mode verb cascade are ADR-0030; after a successful mutation the
+  engine's `on_object_write`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
+  `onCreate`/`onChange`/`onDelete` hook under registrant authority, ADR-0039), and
   **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
   ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`; feature
   `object-listing`, ADR-0028), and **`registrations.rs`** (ADR-0045: schedules + topic subscriptions
@@ -360,12 +363,11 @@ a worked example).
   Tier-0 metering and the `egress-audit:` line. Its principal is **not** a parameter and is **never** re-derived from
   `RouteContext.headers` — that field is `pub` and the context is owned by the handler, so a handler
   could otherwise name any principal. `custom_route_handler` resolves it once from the request's own
-  headers, before the handler runs, and carries it in a `pub(crate)` field (ADR-0094's 2026-09-02
-  amendment A1: a native route that could name a principal could spend any principal's credential).
+  headers, before the handler runs, and carries it in a `pub(crate)` field (ADR-0094 A1: a native route that could name a principal could spend any principal's credential).
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
-  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event` WIT world). Fuel/epoch/memory
+  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm` WIT world). Fuel/epoch/memory
   limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
   in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
   and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),
@@ -465,7 +467,7 @@ features and runs against any compliant server.
   components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0057); deferred work is a GitHub issue (`gh issue create`: one type label, an `area:*` label, the Project's Program field; never a markdown row or a `D-` id; close with `Closes #n`; see `DEFERRED.md`). When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0114; frontmatter + a generated index, `make adr-check`); deferred work is a GitHub issue (`gh issue create`: one type label, an `area:*` label, the Project's Program field; never a markdown row or a `D-` id; close with `Closes #n`; see `DEFERRED.md`). When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

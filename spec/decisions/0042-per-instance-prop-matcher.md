@@ -1,18 +1,20 @@
+---
+status: accepted
+summary: >-
+  A prop:<name> subject matcher admits the principal whose subject equals the value of THIS object's stored <name> attribute (fail closed: missing attribute, anonymous or no instance context never match). Valid in property ACLs and object $policy; rejected 400 in verb policy. Feature prop-matchers.
+---
 # ADR-0042 — Per-instance `prop:<name>` subject matcher
 
-- Status: accepted
-- Date: 2026-06-11
+Interaction with [ADR-0112](0112-property-acl-only-narrows.md): a property ACL only narrows the object grant, so `prop:` admission is additionally subject to the effective `$policy.read`/`write`.
 
 ## Context
 
 The canonical matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`,
 ADR-0007/ADR-0032) resolves every matcher against the *principal* and a single static *owner*. No
 matcher could name a subject **per concrete object**, so "this letter is readable only by its
-addressee" was inexpressible as a declared ACL: the MOO demo's mailbox had to gate letters in an
-accessor verb (`:get` shadowing the bare GET), and documented a residual where a `read_mask`
-projection on the `GET /v1` LISTING could still surface raw property values to other authenticated
-users. The demo's HOST-REQUESTS.md asked for "declared property ACLs that resolve a matcher per
-concrete object (e.g. `read: [prop:for]`)".
+addressee" was inexpressible as a declared ACL and had to be gated in an accessor verb, leaving a
+residual where a `read_mask` projection on the `GET /v1` LISTING could surface raw values to other
+authenticated users.
 
 ## Decision
 
@@ -20,7 +22,7 @@ Add one matcher: **`prop:<name>`** — admits a principal whose **subject equals
 THIS concrete object's stored `<name>` attribute.
 
 ```json
-[{"name":"body","acl":{"read":["prop:for","owner"],"write":["public"]}}]
+[{"name":"body","acl":{"read":["prop:for","owner"],"write":["owner"]}}]
 ```
 
 declared once on `mail/{id}` makes each letter's `body` host-hidden from everyone but that letter's
@@ -59,14 +61,10 @@ attrs read error fails closed to `None` either way.
 
 ### Mechanics
 
-`Subject::Prop(String)` + `matches_ctx(principal, owner, attrs: Option<&BTreeMap>)`, with the old
-`matches` delegating as `attrs: None`. `PropAcl`/`ObjectPolicy` gain `_ctx` variants; the old
-methods delegate `None` so untouched call sites stay behaviorally identical. Every evaluation site
-that has the instance map passes it: `read_object` (per-prop filter + inheritance loop + the
-`$policy.read` gate), `write_object_props` (declared ACL + undeclared `$policy.write` gate),
-`object_get_at`, `buffered_prop_read`/`buffered_prop_write_check`, `prop_read`/`prop_write_check`,
-`object_read_allowed`, `object_delete`'s `$policy.delete`, `object_policy`'s manage gate, and the
-under-lock racing re-check in `persist_object_data` (MOD-A3).
+`Subject::Prop(String)` with `matches_ctx(principal, owner, attrs)`; the context-free `matches`
+delegates with no attrs. Every evaluation site that has the instance map passes it (the data-plane
+read and write cores, the `object` capability's buffered read/write checks, `$policy` gates, and the
+under-lock racing re-check in `persist_object_data`).
 
 Advertised as feature **`prop-matchers`**; the x-restact `subjectMatcher` pattern gains
 `prop:[a-zA-Z][a-zA-Z0-9_-]*`.
@@ -75,19 +73,12 @@ Advertised as feature **`prop-matchers`**; the x-restact `subjectMatcher` patter
 
 - **The documented listing leak closes for free.** `GET /v1` (and its `read_mask` projection,
   ADR-0038) filters values through `object_get` → `read_object`, which now applies the per-instance
-  gate — a projection can no longer surface a value the bare GET would withhold. Covered by a
-  regression assertion.
+  gate — a projection can no longer surface a value the bare GET would withhold.
 - The capability path (C1) keeps parity: `buffered_prop_read`/`write_check` apply the same
   per-instance decision, so a verb cannot be used to bypass the addressee gate.
 - A `prop:`-gated property's *ACL input* (`for`) is itself an ordinary property: whoever its own
-  write ACL admits can re-address the letter. Declarations should make the naming property
-  `final` or owner-writable when re-addressing matters (the mailbox case: `write:["public"]` on
-  `for` is the demo's choice — the sender addresses the letter once at creation; combine with
-  `final:true` to freeze it).
+  write ACL admits (and the object grant allows, ADR-0112) can re-address the letter. Declarations
+  should make the naming property `final` or owner-writable when re-addressing matters.
 - Evaluation stays O(list length): the attrs map is already loaded at every site; no extra I/O —
   except the one `get-at` shared-branch read noted above.
-- Coverage: `policy.rs` unit tests (parse/round-trip/fail-closed/exact-match),
-  `buffered_read_honors_prop_matcher` (capability path), `prop_matcher_per_instance_acl`
-  (in-crate HTTP end-to-end: per-instance resolution, listing-leak regression, verb-policy 400,
-  `$policy` gating), conformance `ACL/PROP-MATCHER` gated on `prop-matchers`, and the discovery
-  token in `spike-smoke.sh`.
+- Coverage: `policy.rs` unit tests, the capability-path and HTTP end-to-end tests, conformance `ACL/PROP-MATCHER` gated on `prop-matchers`.

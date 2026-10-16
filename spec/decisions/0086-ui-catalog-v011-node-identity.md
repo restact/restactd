@@ -1,7 +1,12 @@
+---
+status: accepted
+summary: >-
+  UI catalog v0.11 adds a registry-wide Identity rule: any node may carry an optional opaque string
+  id, a rendering-stability key clients may use only to match nodes across refreshes (scoped
+  repaint, preserved focus). It never reaches the DOM, selectors or the network; embedded-shape
+  ids are unrelated. No node types minted.
+---
 # ADR-0086 — UI catalog v0.11: the registry-wide node identity rule (optional `id`)
-
-- Status: accepted
-- Date: 2026-08-08
 
 ## Context
 
@@ -15,9 +20,8 @@ in the previously rendered one — and the catalog has no vocabulary for that. T
 HTML-element-id / virtual-DOM-key family of concern, and it is generic to any client doing
 incremental re-render of a polled or SSE-refreshed document, not a quirk of one consumer.
 
-The registering consumer (`cognitivegears/tabularasa`, its M16 concurrent-editing milestone) hit
-it concretely: its block-scoped repaint machinery keys on a per-entry identity on the page's
-block list, and no block-emitting node may legally carry one — the only `id`s in the registry
+A client doing block-scoped repaint keys on a per-entry identity on the page's block list, and no
+block-emitting node may legally carry one — the only `id`s in the registry
 live on the `treeItem` and `relationChoice` **embedded shapes**, where they are *required commit
 inputs* (move/compose destinations, relation commit tokens), a different concept entirely.
 
@@ -56,7 +60,7 @@ rule and the Text rule:
 > This field is unrelated to `treeItem.id` and `relationChoice.id`, which are required commit
 > inputs on embedded shapes, not node fields, and are unchanged by this rule.
 
-**Why a version mint and not a dated amendment.** [ADR-0078](0078-viewembed-chrome-none.md)
+**Why a version mint and not an amendment.** [ADR-0078](0078-viewembed-chrome-none.md)
 recorded the amendment shape for a new optional field *on one node* ("no version bump, since no
 node type or embedded shape is minted"). This rule is not that shape: it changes the admissible
 field set of **every** node in the registry at once — registry-wide vocabulary, the
@@ -99,22 +103,18 @@ registry-wide statement forecloses).
 
 ## Consequences
 
-- **Docs-only.** No WIT, no OpenAPI, no host code, no js-runner change — nothing to rebuild or
-  resync. Verified at merge time: the host touches `application/vnd.restact.ui+json` only as an
-  opaque media-type constant (discovery advertisement; the ADR-0083 read-set header trigger),
-  and no conformance fixture, spike script, or plugin reads any node's field set.
+- **Docs-only.** No WIT, no OpenAPI, no host code, no js-runner change. The host treats
+  `application/vnd.restact.ui+json` as an opaque media type (discovery advertisement; the ADR-0083
+  read-set header trigger) and never reads any node's field set.
 - **Backward-compatible on the wire by construction:** every conforming client already ignores
   the field (Unknown-field rule); every existing document is already valid v0.11 (the field is
   optional everywhere). Old-client degradation is the weakest possible — identical rendering,
   minus repaint scoping the old client never had.
 - The trust boundary gains **no rendering crossing**: the value is data used as an opaque
   equality key and is barred from the DOM, selectors, and the network by the rule's MUST NOTs.
-- The conformance reference (tabularasa) transcribes the rule into its `nodes.json`
-  (`catalogVersion` 0.11), skill table, and validator per its spec-change process; its emitting
-  verbs choose the actual `id` scheme, which is deliberately unconstrained here beyond
+- Emitting verbs choose the actual `id` scheme, which is deliberately unconstrained here beyond
   string-ness and the SHOULD on distinctness.
-- Registry permanence applies as always: the rule's wording was approved verbatim by the
-  registering consumer's owner (2026-08-08) before being carried upstream.
+- Registry permanence applies as always: the rule's wording cannot be un-shipped, only superseded.
 
 [ADR-0070]: 0070-ui-catalog-v08-pager.md
 [ADR-0075]: 0075-ui-catalog-v09-toolbar-menu.md

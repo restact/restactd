@@ -1,12 +1,9 @@
+---
+status: accepted
+summary: >-
+  Schedules (interval-only) and topic subscriptions are owner-scoped registered resources (/v1/schedules, /v1/subscriptions) that fire a deployed action through the Executor under the registrant's subject-only authority and quota. Subscription topics are read-gated against the registrant (ADR-0110). Features schedules and verb-subscriptions.
+---
 # ADR-0045 — Schedules and topic subscriptions as registered resources
-
-- Status: accepted
-- Date: 2026-06-11
-- Amended by: [ADR-0110](0110-verb-subscriptions-read-gate.md) (2026-10-05, accepted) — a
-  subscription's topic is read-gated against the registrant: registration refuses a topic the
-  requester cannot read with `404 not-found` (`403 forbidden` when only the subject-only registrant
-  is refused), and every delivery is re-checked before the min gap, with a refused delivery
-  skipped, logged and final (it takes the per-event claim), never retried. Feature token `verb-subscriptions-read-gate`.
 
 ## Context
 
@@ -14,11 +11,9 @@
 "specified later": **subscriptions and schedules are ordinary registered resources binding a topic
 (or a recurrence) to a target verb**, run with the **registrant's attenuated authority** captured
 at registration, billed to the registrant, each firing a distinct invocation under the usual
-limits. [ADR-0039] shipped the convention-based half (lifecycle hooks + SSE); the *registered
-resource* half stayed deferred (DEFERRED.md), so ambient autonomous activity still needed an
-external process — the MOO demo's `bot.mjs` tails SSE and POSTs verbs from outside
-(HOST-REQUESTS.md (a)). This ADR specifies and ships the remainder. Recurrence is **interval-only**
-(no cron) to keep the core small; cron can layer on additively later.
+limits. [ADR-0039] is the convention-based half (lifecycle hooks + SSE); this ADR is the *registered
+resource* half, so ambient autonomous activity needs no external process. Recurrence is
+**interval-only** (no cron) to keep the core small; cron can layer on additively.
 
 ## Decision
 
@@ -36,7 +31,8 @@ a registration binds to a *verb route*; object-scoping adds router complexity fo
 
 Static routes, so they shadow objects literally named `schedules`/`subscriptions` (the `modules`
 precedent). One persisted record type (`RegistrationRecord`, `registrations.json` beside
-`deployments.json`, both stores) keeps the `Store` surface small.
+`deployments.json` on the Mem/Fs stores, a `registrations` table on PostgreSQL per
+[ADR-0050](0050-postgres-active-active-backend.md)) keeps the `Store` surface small.
 
 ### Registration validation (fail fast)
 
@@ -46,9 +42,13 @@ precedent). One persisted record type (`RegistrationRecord`, `registrations.json
   with), not the registration request's full token — so registration accurately predicts firing:
   a role-gated target is refused `403` *now* rather than silently never firing.
 - `intervalSeconds` ≥ `RESTACT_SCHEDULE_MIN_INTERVAL_SECS` (default 10) — the per-schedule
-  denial-of-wallet floor. A subscription topic must be an addressable object path.
+  denial-of-wallet floor. A subscription topic must be an addressable object path (or an `@host/…`
+  topic, [ADR-0048](0048-durable-checkpoints-and-host-events.md)).
 - Per-tenant caps: `RESTACT_MAX_SCHEDULES` / `RESTACT_MAX_SUBSCRIPTIONS` (default 32) → `429`.
 - M3: registration is a mutation — anonymous is refused `401` once any auth is configured.
+- **Topic read gate** ([ADR-0110](0110-verb-subscriptions-read-gate.md), feature
+  `verb-subscriptions-read-gate`): registration refuses a topic the requester cannot read with
+  `404 not-found` (`403 forbidden` when only the subject-only registrant is refused).
 
 ### Firing
 
@@ -70,7 +70,9 @@ topic/name/data/seq) — informational, granting nothing.
   publish; worker-captured events reach it on parent republish, so isolation works for free). The
   delivery loop matches **exact topic** (+ the optional event-name filter; no ancestor-prefix
   matching in v1) and fires. Delivery is **live-only** — no replay of the ring on registration —
-  and best-effort (a lagged tap logs how many events were skipped, like SSE).
+  and best-effort (a lagged tap logs how many events were skipped, like SSE). Every delivery is
+  re-checked against the topic read gate before the min gap; a refused delivery is skipped, logged
+  and final (it takes the per-event claim), never retried.
 
 ### Loop bound (publish→fire→publish)
 
@@ -91,22 +93,15 @@ bounded amplification, owner-billed, kill-switchable; the registrant quota is th
 
 ## Consequences
 
-- The MOO demo's ambient NPC routines need no external process: `POST /v1/schedules
-  {"target":"cockatoo:wander","intervalSeconds":300}` replaces `bot.mjs`'s timer half, and a
-  subscription on the room topic replaces its SSE-tailing half.
 - The registrant-authority synthesis is the shared `registrant_principal` (lifecycle hooks,
   runs-as-owner ADR-0044, and now registrations).
 - `last_fired` persistence writes `registrations.json` once per firing — fine at reference scale
   (noted; a per-record store layout would amortize it if registration counts grow).
-- Known divergence inherited from MOD-C2: under process isolation the firing itself meters
+- Known divergence (the in-worker hook under-count): under process isolation the firing itself meters
   correctly (the parent debits), but a hook fired *inside* the worker by the target's capability
   writes is under-counted, as for any invocation.
-- Coverage: `schedules_and_subscriptions_register_and_fire` (in-crate: validation matrix,
-  owner-scoping, deterministic firing via the `fire_due_schedules`/`deliver_event` test seams,
-  event filter, min-gap, delete-stops-firing), `scripts/schedule-test.sh` (black-box: live timer
-  firing, burst-free restart resume, subscription delivery via auto-publish, kill switch, M3 +
-  owner scoping, full process-isolation parity), conformance `REG/SCHEDULE-CRUD` +
-  `REG/SUBSCRIPTION-FIRES` gated on the tokens, and the discovery tokens in `spike-smoke.sh`.
+- Coverage: `scripts/schedule-test.sh` (black-box, both backends) and conformance
+  `REG/SCHEDULE-CRUD` + `REG/SUBSCRIPTION-FIRES` gated on the tokens.
 
 [ADR-0014]: 0014-events-triggers-scheduling.md
 [ADR-0039]: 0039-lifecycle-hooks-and-events.md

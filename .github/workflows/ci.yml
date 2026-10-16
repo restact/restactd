@@ -119,6 +119,9 @@ jobs:
           python openapi/scripts/validate.py
       - name: Playground JS tests (esc() output-encoding / XSS regression)
         run: node --test site/play.test.mjs
+      # Last on purpose: an ADR typo must never hide the clippy / cargo test results above.
+      - name: ADR index + lint
+        run: make adr-check
 
   suites:
     name: spike-smoke + conformance (JS + Python required)

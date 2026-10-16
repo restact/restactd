@@ -1,7 +1,14 @@
+---
+status: accepted
+amends: [10]
+summary: >-
+  Python verbs are interpreted like JS: a second trusted shared runner component (`examples/py-runner/`)
+  embeds the pure-Rust `monty` interpreter under `text/x-python`, reusing the ADR-0024 frame and seam with
+  no host mechanism change. There is no Python preamble; `log`/`compose`/`publish` are external
+  functions and `obj`/`caller` are host dataclasses.
+---
 # ADR-0025 — Python scripting tier: a second embed-and-interpret runner (monty)
 
-- Status: accepted
-- Date: 2026-06-01
 
 ## Context
 
@@ -41,10 +48,8 @@ trusted shared runner component — `examples/py-runner/`, a `wasm32-wasip2` com
 **no new host mechanism** beyond registering a second runtime and lifting the hard-coded
 `"text/javascript"` media-type strings to per-language constants.
 
-Accepted: the engineering path is verified (see *Verification* below) and the maturity risk of a
-pre-1.0, git-only dependency in the untrusted-code TCB (sub-decision 6) is accepted, with the
-mitigations in that sub-decision (exact `rev` pin + committed `Cargo.lock`, a SHA-pinnable runner,
-sandbox containment, CI `RESTACT_REQUIRE_PY=1`, and a `DEFERRED.md` advisory-watch entry).
+The maturity risk of a pre-1.0, git-only dependency in the untrusted-code TCB (sub-decision 6) is
+accepted, with the mitigations in that sub-decision.
 
 ### Sub-decisions
 
@@ -60,17 +65,20 @@ sandbox containment, CI `RESTACT_REQUIRE_PY=1`, and a `DEFERRED.md` advisory-wat
    synchronous JS globals, the Python runner drives monty's iterative execution: `MontyRun::start(…)`
    runs until the VM hits an external function and yields `RunProgress::FunctionCall`, at which point
    the runner dispatches to the matching frozen WIT import and resumes in place —
-   `log()` → `host.log`; `compose(verb, input)` → `compose.invoke`; `obj.get/set/get_at` → the gated
-   `object` interface ([ADR-0023](0023-object-data-capability.md)) — looping until
-   `RunProgress::Complete`. No snapshot is serialized (monty's `postcard` snapshots target
+   `log()` → `host.log`; `compose(verb, input)` → `compose.invoke`; `publish(...)` →
+   `event.publish`; `obj.get/set/get_at` (and the later object methods) → the gated `object` interface
+   ([ADR-0023](0023-object-data-capability.md)); `caller.*` → the ambient `identity` interface
+   ([ADR-0027](0027-caller-identity-capability.md)) — looping until `RunProgress::Complete`. No snapshot is serialized (monty's `postcard` snapshots target
    cross-process durability we do not need; we resume in the same instance). Values cross the boundary
    as `MontyObject`, coerced to/from response bytes on the same rules as the JS tier (string passes
    through; dict/list is JSON-serialized; `None` is an empty body). A host capability error surfaces as
    a catchable Python exception, an uncaught one as a structured invocation error — identical
    semantics to ADR-0024, gated by the **same** per-verb `allowed_calls` + declared-property ACLs +
-   capability grants + verb policy. monty requires **type stubs** for external functions; the runner
-   prepends a fixed stub block (`def compose(verb: str, input: bytes) -> bytes: ...`, etc.) — a static
-   string baked into the runner, not user input.
+   capability grants + verb policy. There is **no injected Python preamble** (monty has no `class`
+   support): `log`/`compose`/`publish` are bare external functions (coercion done host-side), `obj` and `caller` are host-provided
+   dataclasses whose method calls dispatch back to the WIT imports, and `def invoke(input)` is driven
+   by appending a trailing `invoke(__restact_input)` expression so monty's implicit module return
+   carries the result. Deep recursion surfaces as a catchable `RecursionError`.
 
 3. **Compile-only validation is parse-only, consistent with ADR-0024.** `MontyRun::new` parses (and
    would type-check, if enabled) before any execution, so constructing-without-running **is** the
@@ -78,7 +86,7 @@ sandbox containment, CI `RESTACT_REQUIRE_PY=1`, and a `DEFERRED.md` advisory-wat
    `201` that only fails at first invoke, mirroring ADR-0024 sub-decision 3. Validation runs the same
    runner inside the sandbox (no native Python parser is added to the host). It is deliberately
    syntax-only: monty's static type checker is the Astral `ty` layer (salsa-based) that lives in a
-   **separate crate not part of the core build** (see *Verification*), so the runner does parse-only
+   **separate crate not part of the core build**, so the runner does parse-only
    validation with type checking disabled — the same "syntax check, not semantic check" contract the
    JS tier already documents.
 
@@ -86,7 +94,7 @@ sandbox containment, CI `RESTACT_REQUIRE_PY=1`, and a `DEFERRED.md` advisory-wat
    verbatim (`52 41` `RA` magic, mode byte, u32-LE source length, source bytes, request input), so the
    frozen `rest-act:plugin@0.1.0` package is untouched — *how the host assembles the guest's bytes* is
    a host-layer concern ([ADR-0021](0021-query-string-function-input.md)). The runner targets the
-   `plugin-object-compose` superset world like the JS runner. Its only host-interface footprint beyond
+   superset world (`plugin-object-compose-event-llm`) like the JS runner. Its only host-interface footprint beyond
    that world is `wasi:cli/*`, `wasi:io/*`, and `wasi:random/*` (entropy for the VM's hashing) — which
    the host **already** satisfies via `wasmtime_wasi::p2::add_to_linker_sync` with an authority-free
    empty `WasiCtx` and **already** allow-lists (`wasm_exec.rs`'s `ALLOWED_IMPORT_PREFIXES` includes
@@ -100,15 +108,14 @@ sandbox containment, CI `RESTACT_REQUIRE_PY=1`, and a `DEFERRED.md` advisory-wat
    runs-as-caller intersection). The future additive `script` WIT import noted in ADR-0024 would, when
    it lands, serve both runners identically.
 
-6. **monty joins the untrusted-code TCB; pin it and watch it.** `monty` is pre-1.0 (`v0.0.18` at time
-   of writing) and **git-only** — the crates.io `monty` is a placeholder stub, so the dependency is a
-   pinned git commit. Like the vendored QuickJS C behind `rquickjs` ([DEFERRED.md](../../DEFERRED.md)),
+6. **monty joins the untrusted-code TCB; pin it and watch it.** `monty` is pre-1.0 and **git-only** — the crates.io `monty` is a placeholder stub, so the dependency is a
+   pinned git commit. Like the vendored QuickJS C behind `rquickjs`,
    the embedded interpreter is the trusted computing base for untrusted Python, and the wasmtime
    sandbox + limits contain a VM bug to the guest. Two practical costs follow: API churn across
    monty bumps (the runner glue may break and must be re-pinned), and a new advisory-watch obligation
    analogous to the QuickJS one. **This maturity risk is accepted** with those mitigations (the exact
    `rev` pin lives in `examples/py-runner/Cargo.toml` + committed `Cargo.lock`; CI builds the runner
-   and runs the Python suites under `RESTACT_REQUIRE_PY=1`; the advisory-watch entry is in `DEFERRED.md`).
+   and runs the Python suites under `RESTACT_REQUIRE_PY=1`; a standing advisory watch on monty, as for QuickJS).
 
 ## Rationale
 
@@ -121,37 +128,22 @@ sandbox containment, CI `RESTACT_REQUIRE_PY=1`, and a `DEFERRED.md` advisory-wat
   pre-built audited component removes the compile-untrusted-source attack surface entirely; monty
   being pure Rust removes even the C/WASI-SDK build friction the JS runner carries.
 - **Same runtime confinement as any verb.** From the host's perspective a Python verb is an ordinary
-  `plugin-object-compose` component invocation — gating, attenuation, the shared composition budget,
+  component invocation — gating, attenuation, the shared composition budget,
   data-property enforcement, and process-isolation parity ([ADR-0019](0019-process-isolation-backend.md))
   apply with no new execution path to secure.
 
-## Verification
+## Verification posture
 
-The feasibility-critical claims were checked by building monty for the target (a throwaway crate
-depending on `monty` via git, built with the repo's pinned toolchain):
-
-- **monty compiles to `wasm32-wasip2` cleanly, no patches** — resolved `monty v0.0.18` @ commit
-  `4cae0789864668b6b642a02c1b06d352f5a67313` (pulling the `samuelcolvin/ruff` fork), ~40 s cold build,
-  emitting a wasip2 **component** directly.
-- **The core `crates/monty` dependency tree is wasm-safe** — pure Rust (`ruff_*`, `libm`,
-  `fancy-regex`, `num-*`, `postcard`, `chrono`, `jiter`); **no salsa, threads, tokio, or rayon**. The
-  salsa-based type checker is a *separate* crate, hence the parse-only validation in sub-decision 3.
-- **Host-import surface is already satisfied** — a reachable `MontyRun::new(…).run(…)` call links
-  imports `wasi:cli/*`, `wasi:io/*`, `wasi:random/{random,insecure-seed}` and **nothing else** (no
-  `wasi:clocks`, no `wasi:filesystem`, no sockets); all are provided and allow-listed by the existing
-  host (sub-decision 4).
-- **Runner size** — ~5.5 MB unoptimized release (vs ~900 KB for the QuickJS runner); the full Python
-  parser + VM is heavier. `opt-level="z"` + LTO + `wasm-opt -Oz` would reduce it. It is a one-time,
-  content-addressed, shared blob, lazily compiled once into a cached `InstancePre`, so the cost is
-  storage/cold-start, not per-request.
+- The core `crates/monty` dependency tree is pure Rust and wasm-safe (no salsa, threads, tokio or
+  rayon); it builds to a `wasm32-wasip2` component unpatched.
+- The runner's host-import surface is `wasi:cli/*`, `wasi:io/*` and `wasi:random/*` only (no clocks,
+  filesystem or sockets), all already provided and allow-listed by the host.
 
 ## Consequences
 
-On acceptance and implementation:
-
 - New `examples/py-runner/` component (frame parse → `MontyRun` start/resume dispatch loop bridging the
   WIT imports → `MontyObject` ⇄ bytes coercion → a `ResourceTracker` impl → a validate mode), built by
-  a new `scripts/build-py-runner.sh` (pure-Rust `cargo component build`; pins the monty commit). It is
+  `scripts/build-py-runner.sh` (pure-Rust `cargo component build`; pins the monty commit). It is
   **excluded from the Cargo workspace** like the other guests and `js-runner`.
 - New env vars **`RESTACT_PY_RUNNER_WASM`** (default
   `examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm`) and optional **`RESTACT_PY_RUNNER_SHA`**
@@ -165,30 +157,11 @@ On acceptance and implementation:
   [source-languages registry](../registries/source-languages.md) gains a `text/x-python` row describing
   host-interpretation by the embedded monty runner (chosen to match the registry's existing `text/x-rust`
   `x-` convention; there is no IANA-registered `text/python`).
-- Tests: `scripts/spike-smoke.sh` and the conformance suite gain Python cases cloned from the JS ones
-  (deploy, compose, object data, authorization, error mapping), and both must stay green on **both**
-  executor backends per the repo's "tests are the source of truth" convention.
-- [DEFERRED.md](../../DEFERRED.md) gains (a) a monty version/advisory watch entry analogous to the
-  vendored-QuickJS one, and (b) the Python **static type-checking** tier (the salsa/`ty` layer) as a
-  possible future enhancement once it has a wasm-compatible story.
 
-## Implementation notes
+## Scope exclusion
 
-The tier shipped with **full capability parity** (`log` + `compose` + `obj.get/set/get_at`) — the
-suspend/resume bridge was validated against the pinned commit, so the pure-compute-first fallback was
-not needed. Two refinements from implementation: (a) there is **no injected Python preamble** — monty
-has no `class` support, so `log`/`compose` are bare external functions (coercion done host-side) and
-`obj` is a host-provided dataclass whose `get`/`set`/`get_at` method calls dispatch back to the
-`object` interface; (b) `def invoke(input)` is driven by appending a trailing `invoke(__restact_input)`
-expression so monty's implicit module return carries the result. Deep recursion surfaces as a
-catchable `RecursionError` (cleaner than the JS runner's wasm stack trap).
-
-## Still deferred / open
-
-- **In-runner static type checking** — out of scope here (the type checker is not in the wasm build);
-  parse-only validation is the contract, consistent with ADR-0024.
-- The additive, separately-gated **`script` WIT import** (ADR-0024 sub-decision 1) would, when it
-  lands, back both the JS and Python runners.
+In-runner static type checking is out of scope (the type checker is not in the wasm build);
+parse-only validation is the contract, consistent with ADR-0024.
 
 [ADR-0003]: 0003-untrusted-upload-trust-model.md
 [ADR-0009]: 0009-layered-capability-interfaces.md

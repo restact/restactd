@@ -1,17 +1,19 @@
+---
+status: accepted
+summary: >-
+  A verb's declared call list may include one pattern form, *:<verbName> (any object path, fixed verb name), for dynamic dispatch to a caller-chosen destination. Actions only (a function declaring one is a deploy 400); no partial-path globs. Deny-by-default and per-hop execute checks are unchanged. Feature compose-patterns.
+---
 # ADR-0043 — `*:<verbName>` compose-call patterns (dynamic dispatch targets)
 
-- Status: accepted
-- Date: 2026-06-11
 
 ## Context
 
 A verb's declared call graph (`?calls=`, `DeployedVerb.allowed_calls`) is an exact-name allowlist,
 checked deny-by-default at every `compose.invoke`. That makes *dynamic* dispatch inexpressible: the
-MOO demo's `go` verb wants to ask the **caller-chosen** destination's `:accept` before moving
-anything in, but it cannot declare every possible destination route up front. The demo shipped the
-veto as a cooperating-client convention instead (the dispatching SPA asks `GET /v1/<dest>:accept`
-first) — which a rogue client simply skips. HOST-REQUESTS.md (b) asks for verb-side dynamic compose
-targets.
+a dispatcher must ask a **caller-chosen** destination's `:accept` before moving
+anything in, but it cannot declare every possible destination route up front. A client-side
+convention (the SPA asks `GET /v1/<dest>:accept` first) is skipped by a rogue client, so the check
+must live verb-side.
 
 ## Decision
 
@@ -38,17 +40,14 @@ a fixed verb name (the name follows the deployable-verb grammar `[a-z][a-zA-Z0-9
 
 ## Consequences
 
-- The demo's dispatcher becomes verb-side: `go` declares `calls=*:accept` and composes
-  `<dest>:accept` directly; pairs with runs-as-owner (ADR-0044) so the veto runs with the
-  destination owner's authority. A rogue client can no longer bypass it — the dispatch lives on
-  the server.
+- A dispatcher declares `calls=*:accept` and composes `<dest>:accept` directly; this pairs with
+  runs-as-owner (ADR-0044) so the veto runs with the destination owner's authority, and a rogue
+  client cannot bypass it.
 - Authorization is unchanged: each composed hop still resolves the callee and checks its execute
   policy against the runs-as principal (every-hop, ADR-0017), and the C3 shared budget and
   depth/fan-out bounds apply as for any edge. The pattern widens only *which* edges may be
   attempted, never who may execute what.
 - A function's advertised call graph stays statically function-only (the x-restact schema
   constraint holds — patterns can't appear on functions).
-- Coverage: `call_allowed`/`is_valid_call_pattern` unit tests (`wasm_exec/types.rs`), the
-  `wildcard_compose_and_runs_as_owner` in-crate HTTP test (dynamic dispatch, deny-by-default
-  refusal, function-pattern + malformed-glob 400s), the conformance `COMPOSE/PATTERN-RAO` check
-  gated on `compose-patterns`, and the discovery token in `spike-smoke.sh`.
+- Coverage: conformance `COMPOSE/PATTERN-RAO` gated on `compose-patterns`, plus the host's unit and
+  HTTP tests.

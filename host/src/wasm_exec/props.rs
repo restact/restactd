@@ -34,7 +34,7 @@ pub(crate) fn is_reserved_property(name: &str) -> bool {
 /// absent or read-denied. Undeclared properties default to instance-scoped,
 /// public-read (backward compatible). Reserved (`$`-prefixed) names read as None.
 ///
-/// PROPERTY-VALUE INHERITANCE (ADR-0031, feature `property-defaults`): when a
+/// PROPERTY-VALUE INHERITANCE (ADR-0031, feature `property-inheritance`): when a
 /// DECLARED property has no stored value on this object, fall back to the
 /// declaration's `default`. Because the declaration is resolved up the ancestry,
 /// a default set on a prototype is inherited by every descendant until one stores

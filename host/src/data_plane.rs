@@ -204,7 +204,7 @@ pub(crate) fn data_plane_op(
             }
         }
         Method::PUT => {
-            // Binary PUT (ADR-0052 Phase 5): a non-JSON Content-Type stores the body as
+            // Binary PUT (ADR-0053): a non-JSON Content-Type stores the body as
             // the object's binary representation (blob + `$blob` reference, object-write
             // gated, size-capped). A JSON or absent Content-Type is the property-merge
             // noun below. Metered against the per-tenant write quota like a JSON PUT.

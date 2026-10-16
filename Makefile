@@ -149,7 +149,7 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 	./scripts/check-bindings.sh
 
 .PHONY: ci
-ci: check-toolchain-pin clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny secrets-scan plugins-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: check-toolchain-pin clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny secrets-scan plugins-check adr-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -328,6 +328,18 @@ graft-build: ## Build/refresh the LOCAL graft/ graph + cards (gitignored; tree-s
 	@# copies under graft/: it regenerates each node's `covers:` frontmatter with live line spans.
 	mkdir -p graft && rm -f graft/*.md && cp docs/graft-concepts/*.md graft/
 	GRAFT_NO_GITIGNORE=1 GRAFT_NO_IGNORE=1 DO_NOT_TRACK=1 graft build
+
+.PHONY: adr-index-test
+adr-index-test: ## Test the ADR index/lint generator against fixtures (scripts/adr-index.py)
+	./scripts/test-adr-index.sh
+
+.PHONY: adr-check
+adr-check: adr-index-test ## Lint ADR frontmatter + verify the generated README index
+	python3 scripts/adr-index.py --check
+
+.PHONY: adr-index
+adr-index: ## Regenerate the ADR README index (spec/decisions/README.md)
+	python3 scripts/adr-index.py --write
 
 ##@ Docker
 .PHONY: docker-build
