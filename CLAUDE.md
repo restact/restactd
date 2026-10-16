@@ -3,7 +3,9 @@
 Guidance for working in this repo. See [`README.md`](README.md) for the pitch and
 [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) for the conceptual model.
 The specification (draft, concepts, presentation verbs, registries) is the separate repo
-stackumi/restact-specs; agents read it from a sibling checkout `../restact-specs/`.
+stackumi/restact-specs. Its checkout sits beside the main checkout, so from any worktree it is
+`$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/../restact-specs`; the
+agent files write it as `restact-specs/<file>`.
 
 ## What this is
 

@@ -40,8 +40,8 @@ four languages, so a "no hits" for `scripts/*.sh`, `spec/decisions/`, `docs/`, `
   never exceeds the caller's authority. A design that weakens an invariant in `CLAUDE.md` must say
   so explicitly and justify it — never weaken one silently.
 - **The standard is not changed silently.** A change to normative behaviour — the Internet-Draft
-  (`../restact-specs/draft-byrd-restact-protocol-00.md`), the WIT package (`wit/`), the x-restact schema
-  (`openapi/`) or a registry (`../restact-specs/registries/`) — is called out as a spec change requiring
+  (`restact-specs/draft-byrd-restact-protocol-00.md`), the WIT package (`wit/`), the x-restact schema
+  (`openapi/`) or a registry (`restact-specs/registries/`) — is called out as a spec change requiring
   Chris's approval. `wit/world.wit` is frozen: new capabilities are additive in the same package.
 - **New features are optional and discovery-gated** — a `service.features` token, a `501` when
   absent, conformance checks gated on the token. Design the off-switch and the absent-host
@@ -78,7 +78,7 @@ four languages, so a "no hits" for `scripts/*.sh`, `spec/decisions/`, `docs/`, `
   `.superpowers/`, and returns build-artifact hits as noise. `graft/`'s generated cards are
   gitignored, so `rg` skips them. Reach for Graft first for
   "where is X / who calls Y" questions about `.rs`/`.js`/`.ts`/`.py` code.
-- Read a big doc (`CLAUDE.md`, `../restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
+- Read a big doc (`CLAUDE.md`, `restact-specs/draft-byrd-restact-protocol-00.md`, `docs/configuration.md`,
   `docs/http-api.md`) by heading, never whole: `grep -n '^##' FILE` (or `rg -n 'TITLE' FILE`) to
   find the section, then Read with `offset`/`limit` around it.
 - **Deferred work is a GitHub issue, never a markdown row.** A deferred item, residual or follow-up
