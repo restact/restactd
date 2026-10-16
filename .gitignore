@@ -63,3 +63,4 @@ node_modules/
 .claude/handoffs/
 .claude/settings.local.json
 .claude/worktrees/
+scripts/rebrand/__pycache__/

@@ -1,0 +1,37 @@
+{
+  "exclude": ["scripts/rebrand/*", "*Cargo.lock", "*.wasm", "*.log"],
+  "sets": {
+    "prose": {
+      "rules": [
+        {"from": "REST/ACT(?!/VIEW)", "to": "REST:ACT"}
+      ],
+      "exclude": ["wit/*", "sdk/rust/wit/*", "examples/*/src/bindings.rs", "docs/design/*"],
+      "near_miss": "(?i)rest\\s*/\\s*act"
+    },
+    "crate": {
+      "rules": [
+        {"from": "restact-host(?![\\w-])", "to": "restactd"},
+        {"from": "restact_host(?!\\w)", "to": "restactd"}
+      ],
+      "exclude": ["docs/design/*"],
+      "near_miss": "restact[-_]host(?!-config-deploy)"
+    },
+    "urls": {
+      "rules": [
+        {"from": "github\\.com/stackumi/restact(?![\\w-])", "to": "github.com/stackumi/restactd"},
+        {"from": "ghcr\\.io/stackumi/restact(?![\\w-])", "to": "ghcr.io/stackumi/restactd"},
+        {"from": "stackumi/restact(?=#)", "to": "stackumi/restactd"}
+      ],
+      "exclude": ["docs/design/*"],
+      "near_miss": "stackumi/restact(?![\\w-])"
+    },
+    "specpaths": {
+      "rules": [
+        {"from": "(?:\\.\\./)*spec/(draft-byrd-restact-protocol-00\\.md|concepts\\.md|presentation-verbs\\.md|spike-findings\\.md|registries/|README\\.md)",
+         "to": "https://github.com/stackumi/restact-specs/blob/main/\\1"}
+      ],
+      "exclude": ["spec/*", "docs/design/*"],
+      "near_miss": "spec/(draft|concepts|presentation|registries|spike)"
+    }
+  }
+}
