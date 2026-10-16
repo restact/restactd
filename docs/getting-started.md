@@ -24,8 +24,7 @@ should take about ten minutes.
 
 This is idempotent. It pins the Rust toolchain from
 [`rust-toolchain.toml`](../rust-toolchain.toml) (the pinned version + the `wasm32-wasip2` target), installs the
-WebAssembly component tooling (`wasm-tools`, `cargo-component`, `wac`, `wkg`), and the RFC authoring
-tooling. See [Development](development.md#toolchain) for what each tool is for and the known
+WebAssembly component tooling (`wasm-tools`, `cargo-component`, `wac`, `wkg`) and the git hooks. See [Development](development.md#toolchain) for what each tool is for and the known
 gotchas.
 
 ## 2. Build and run the host

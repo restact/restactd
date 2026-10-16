@@ -107,8 +107,8 @@ curl localhost:8080/v1/pages/home                     # {"visits":"2"}
 
 `pages/{id}` binds the verb to every object under `pages/`. Inside the verb, `obj` is the object
 the URL names, and its writes are that object's data, readable with a plain GET. `-g` stops curl
-from expanding `{id}`. Object properties are stored as strings, so the verb returns the number `1`
-and the object holds `"1"`.
+from expanding `{id}`. Object properties are stored as strings, so the verb returns the number `2`
+and the object holds `"2"`.
 
 A verb that never returns is cut off:
 
@@ -157,18 +157,20 @@ See [JavaScript](docs/authoring-verbs.md#javascript-server-side-no-toolchain),
 
 Verbs, objects, capabilities and the shared budget are explained in
 [How it works](https://github.com/stackumi/restact-specs#how-it-works) in the specification README.
-Two things are specific to this host:
+Three things are specific to this host:
 
 - Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
   defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `408` or `507`
-  respectively (`429` because exhausted compute is a budget, like a rate limit).
-<!-- TODO(stackumi/restactd#357): add measured per-call latency and cold-compile time from the benchmark run -->
+  respectively (`429` because the call spent its compute budget, which HTTP treats like a rate limit).
+  <!-- TODO(stackumi/restactd#357): add measured per-call latency and cold-compile time from the benchmark run -->
 - A verb that asks for more is clamped to the `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`
   and `RESTACT_MAX_VERB_WALL_MS` ceilings.
 - Imports are the capability list. A verb may import the `rest-act:plugin@0.1.0` interfaces plus
   WASI clocks, random, CLI, I/O and an empty filesystem; `wasi:sockets`, `wasi:http` and any other
-  import is refused at upload with `403 disallowed-import`. No interface opens a socket. The
-  optional `llm` interface has the host call an operator-allowlisted model connector.
+  import are refused at upload with `403 disallowed-import`. No interface opens a socket. The
+  optional `llm` interface (feature `llm-connector`) asks the host for one bounded model completion
+  through an owner-governed connector, sent only to a destination on the operator's
+  `RESTACT_EGRESS_ALLOW` list.
 
 See [Architecture](docs/architecture.md) for how the host is put together.
 

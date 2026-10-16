@@ -2,7 +2,7 @@
 # Bootstrap the REST:ACT development toolchain.
 #
 # Idempotent: safe to re-run. Installs the Rust toolchain + wasm targets,
-# the WebAssembly component tooling, and the RFC authoring tooling.
+# the WebAssembly component tooling, and the git hooks.
 set -euo pipefail
 # rustup resolves rust-toolchain.toml from the current directory: run from the repo root so
 # the pinned toolchain is what gets installed, wherever this script is invoked from.
