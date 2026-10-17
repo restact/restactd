@@ -3749,10 +3749,18 @@ fn settled_counts(c: &Client, auth: &str, paths: &[&str]) -> Result<Vec<u64>, St
     Ok(last)
 }
 
-/// The grant routes allow 30 writes per principal per minute (ADR-0109 D2); the long cases
-/// below start in a fresh window so the suite's earlier grant traffic cannot 429 them.
-fn fresh_grant_window() {
-    std::thread::sleep(std::time::Duration::from_secs(61));
+/// The grant routes allow 30 writes per SUBJECT per minute (ADR-0109 D2), so a long case that
+/// writes many grants takes its own owner principal (`env`, minted by the harness) and starts in
+/// a fresh bucket. Without that token (a server driven with only alice/bob) it falls back to the
+/// shared owner after waiting out the window, so the case still runs.
+fn own_owner_auth(env: &str, shared: &str) -> String {
+    match std::env::var(env).ok().filter(|s| !s.is_empty()) {
+        Some(t) => format!("Bearer {t}"),
+        None => {
+            std::thread::sleep(std::time::Duration::from_secs(61));
+            shared.to_string()
+        }
+    }
 }
 
 fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_js: bool) {
@@ -4009,7 +4017,8 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     // Timing: the schedule floor is 10 s, so this case takes about a minute.
     if has_js && has_sched && has_subs {
         r.run("AUTHZ/DELEG-REGISTRATION", D, opt, |c| {
-            fresh_grant_window();
+            let own = own_owner_auth("RESTACT_TOKEN_DELEG_REG", ah);
+            let ah = own.as_str();
             let reap = Reap::new();
             let res = (|| {
                 put_obj_as(c, ah, "dgrg/topic", r#"{"x":"0"}"#)?;
@@ -4077,7 +4086,8 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     // the grant and STAYS stopped after alice's re-save (it recorded the grant).
     if has_js && has_sched && has_ro {
         r.run("AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE", D, opt, |c| {
-            fresh_grant_window();
+            let own = own_owner_auth("RESTACT_TOKEN_DELEG_DOOR", ah);
+            let ah = own.as_str();
             let reap = Reap::new();
             let res = (|| {
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
