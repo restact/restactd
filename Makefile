@@ -161,11 +161,15 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh, the docs-only skip decision (restact#365)
 	./scripts/ci/test-classify-changes.sh
 
+# The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
+# both targets run it LAST, so an ADR typo never hides clippy or test results.
+STATIC_GATES := check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-bindings openapi-validate js-test ci-classify-test
+
 .PHONY: ci-static
-ci-static: check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-bindings openapi-validate js-test ci-classify-test adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
+ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
 
 .PHONY: ci
-ci: check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-bindings openapi-validate js-test ci-classify-test clippy clippy-otel test test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) clippy clippy-otel test test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
