@@ -17,7 +17,7 @@
 //! server). This repo's PostgreSQL legs are live-server legs (`make
 //! postgres-test`, CI's `postgres` job); with the feature on and no URL the PG
 //! leg prints a loud SKIP, and `RESTACT_TEST_REQUIRE_PG=1` turns that into a
-//! failure (the CI postgres job should set both).
+//! failure (the CI postgres job sets both).
 //! Tests use unique subjects/ids, so a shared database needs no truncation.
 //!
 //! **Wire pins this file makes** (the ADR leaves them open; the implementer
@@ -637,8 +637,8 @@ async fn deleg_prefixes_refused() {
 /// restore) is NOT LIVE — absent for get/list/patch/delete — while the same
 /// record without `prefixes` is served. Both a list and an empty list make it
 /// not live. Kills the liveness check's `prefixes` clause on every grants route.
-/// (The exchange, authentication and firing legs of this rule are tested
-/// with those surfaces, not here.)
+/// (The exchange and authentication legs are tested with those surfaces;
+/// firing relies on the shared actor-binding check.)
 #[tokio::test(flavor = "multi_thread")]
 async fn stored_prefixes_grant_is_not_live() {
     for b in backends() {
@@ -1105,7 +1105,7 @@ fn b1_handlers_never_upsert_a_grant() {
 
 
 // =========================================================================
-// Fix round 2: E1 (D7 binds an actor only once it has exchanged)
+// E1 (D7 binds an actor only once it has exchanged)
 // =========================================================================
 
 /// E1: a principal merely NAMED as the actor of a live grant is not bound: it

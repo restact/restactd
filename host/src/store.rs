@@ -1318,7 +1318,7 @@ impl GrantPatch {
 
 /// A persisted delegation grant (ADR-0109 D1).
 ///
-/// Room for later work: every member is serde-defaulted on read, so new grant
+/// Room for later work: every optional member is serde-defaulted on read, so new grant
 /// state lands as new defaulted members (or a sibling record keyed by grant
 /// id) with no migration of stored grants.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

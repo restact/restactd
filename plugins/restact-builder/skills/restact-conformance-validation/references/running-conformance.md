@@ -39,13 +39,14 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 |---|---|---|
 | `RESTACT_BASE_URL` | `http://127.0.0.1:8080` | The server under test. |
 | `RESTACT_CONFORMANCE_TOKEN` | *(unset)* | The bearer the runner itself uses for SETUP (fixture deploys, prop declarations). Required once the target host has auth configured — anonymous deploys are `401` and setup aborts. |
-| `RESTACT_TOKEN_ALICE` / `RESTACT_TOKEN_BOB` | *(unset)* | A pair of tokens for two DISTINCT subjects, enabling the **authorization** checks (owner `200`, anonymous `401`, non-owner `403`, invalid token `401`). Empty/unset → those checks SKIP with "no auth tokens". |
+| `RESTACT_TOKEN_ALICE` / `RESTACT_TOKEN_BOB` | *(unset)* | A pair of tokens for two DISTINCT subjects (the delegation checks need them to be literally `alice` and `bob`), enabling the **authorization** checks (owner `200`, anonymous `401`, non-owner `403`, invalid token `401`). Empty/unset → those checks SKIP with "no auth tokens". |
 | `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | *(unset)* | Comma-separated feature tokens (`a,b`). A named feature the server does not advertise FAILS instead of SKIPping. |
 | `RESTACT_TOKEN_OPERATOR` | *(unset)* | The operator's bearer, enabling the admin-plane re-own checks. |
-| `RESTACT_TOKEN_GROUPS` | *(unset)* | A third subject's bearer, enabling the group, delegation and subscription checks. |
+| `RESTACT_TOKEN_GROUPS` | *(unset)* | A bearer whose subject is `gina` with a `groups` claim containing `builders`, enabling the group, delegation and subscription checks. |
 | `RESTACT_TOKEN_CLIENT` | *(unset)* | A bearer whose subject begins `client:`, enabling the delegated client-actor checks. |
 | `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegation secret-value check. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to **skip fixture deployment** — assume the `conf:*` verbs are already deployed. Use when the runner's principal can't deploy, or fixtures are pre-seeded. |
+| `RESTACT_FIX_COUNTER` | *(unset)* | Path to the JavaScript `counter` fixture (source) that increments a `count` attribute; without it the declared-data-property checks (`OPT/DATAPROP-*`) SKIP. |
 | `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). |
 | `RESTACT_FIX_WC` | *(unset)* | Path to the `word-count` fixture component. |
 | `RESTACT_FIX_NET` | *(unset)* | Path to the capability-denial (`net`) fixture component. |
@@ -78,12 +79,23 @@ every discovered verb route, ADR-0054). Internally each carries a `Level`: `Must
   resource-limit triad (wall-clock `408`, compute `429`, memory `507`); discovery + `OPTIONS` +
   descriptor `kind`/`binding` vocabulary; discovery shape + a valid consistency level.
 - **`SHOULD`:** Idempotency-Key replays the original result (a WARN if not).
-- **Authorization** (with a token): owner `200`, anonymous `401`, non-owner `403`, invalid `401`.
-- **Optional (feature-gated):** composition (declared-edge, undeclared `403`, cycle/depth/fan-out
-  `508`, shared budget); capability denial (`403 disallowed-import`); the code/policy/meta
-  management plane; per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, code DELETE
-  round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async operations
-  (`202`/poll/cancel); the discovery-advertised OpenAPI document (`openapi-document`).
+- **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
+  refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
+- **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
+  cycle / depth / fan-out → `508`, shared budget, wildcard targets, runs-as-owner); capability
+  denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
+  replace policy), per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code
+  DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async
+  operations (`202`/poll/cancel); the data plane (object listing, declared data properties,
+  property inheritance, object policy, object binding); the JavaScript and Python tiers; lifecycle
+  hooks, event publish, and schedules and subscriptions; the atomic consistency level; the
+  discovery-advertised OpenAPI document (`service.openapi` + `GET /openapi.json`, `openapi-document`).
+  Also covered: delegated tokens and client actors (`AUTHZ/DELEG-*`); verb subscriptions
+  (`AUTHZ/SUBREG-*`, `AUTHZ/SUBDELIVER-*`); the admin plane (`OPT/ADMIN-*`: re-own, reset, checkpoint);
+  caller identity (groups, invoker, actor); object query, provenance, `readers:`/`prop:` matchers,
+  verb-private-default, verb conditional requests, operations listing, query input and atomic
+  conditional writes. `conformance/src/main.rs` names every check id, and a run prints each check it
+  runs or skips with its outcome.
 
 ## Interpreting a run
 

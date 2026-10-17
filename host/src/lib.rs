@@ -1883,7 +1883,7 @@ pub(crate) fn build_router_assembled(
 }
 
 tokio::task_local! {
-    /// ADR-0109 M8: whether the router serving this request recognises delegated
+    /// ADR-0109 D4: whether the router serving this request recognises delegated
     /// tokens. Set by [`build_router_assembled`]'s layer; absent (outside any
     /// router, e.g. a direct call) reads as `false`, the refusing default.
     static DELEGATION_RECOGNISED: bool;
