@@ -134,6 +134,3 @@ Guidance for working under `host/` (the reference host crate). See the root
   `quota.rs` = per-tenant quotas.
   `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
   (worker subprocess; carries the full principal).
-
-**`conformance/`** is a black-box suite that gates each check on the discovery document's advertised
-features and runs against any compliant server.

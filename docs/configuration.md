@@ -229,7 +229,9 @@ credential into a request to an allowlisted destination.
 | `RESTACT_QUOTA_EGRESS_BYTES` | *(unset)* | Per-principal cap on mediated-call bytes; a principal at or over it is refused. Unset → metered, never gating. |
 | `RESTACT_QUOTA_EGRESS_WALL_MS` | *(unset)* | Per-principal cap on cumulative mediated-call wall-clock milliseconds. Unset → metered, never gating. |
 
-The numeric variables fall back to their default when the value does not parse.
+The numeric variables fall back to their default when the value does not parse. The three
+`RESTACT_QUOTA_EGRESS_*` tallies reset together when `RESTACT_QUOTA_WINDOW_SECS` expires, and they
+are kept in-process per node (never in PostgreSQL), so on a cluster each cap is effectively N×.
 
 ### Observability
 
