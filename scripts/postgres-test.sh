@@ -42,41 +42,49 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 # seconds pass, so a slow runner costs time and not a false FAIL, and a fast one costs nothing.
 # Waits that ARE the measurement (a quiet window proving nothing else fires, a schedule counted
 # over a fixed interval, a restart-replay drain) stay plain sleeps.
-POLL_CAP=15
+POLL_CAP=15   # seconds; a wall-clock deadline ($SECONDS), so slow curls cannot stretch it
 # poll_eq WANT CMD [ARGS...]: run CMD until its stdout equals WANT; POLL_GOT holds the last value.
 poll_eq() {
-  local want="$1" i; shift
+  local want="$1" end=$((SECONDS + POLL_CAP)); shift
   POLL_GOT=""
-  for i in $(seq 1 $((POLL_CAP * 5))); do
+  while :; do
     POLL_GOT=$("$@" 2>/dev/null)
     [ "$POLL_GOT" = "$want" ] && return 0
+    [ "$SECONDS" -ge "$end" ] && return 1
     sleep 0.2
   done
-  return 1
 }
 # poll_ge MIN CMD [ARGS...]: run CMD until its stdout is an integer >= MIN.
 poll_ge() {
-  local min="$1" i; shift
+  local min="$1" end=$((SECONDS + POLL_CAP)); shift
   POLL_GOT=""
-  for i in $(seq 1 $((POLL_CAP * 5))); do
+  while :; do
     POLL_GOT=$("$@" 2>/dev/null)
     case "$POLL_GOT" in ''|*[!0-9]*) ;; *) [ "$POLL_GOT" -ge "$min" ] && return 0;; esac
+    [ "$SECONDS" -ge "$end" ] && return 1
     sleep 0.2
   done
-  return 1
 }
 # poll_file_has FILE PATTERN: wait until a capture file contains PATTERN (grep -a).
 poll_file_has() {
-  local i
-  for i in $(seq 1 $((POLL_CAP * 5))); do
+  local end=$((SECONDS + POLL_CAP))
+  while :; do
     grep -aq "$2" "$1" 2>/dev/null && return 0
+    [ "$SECONDS" -ge "$end" ] && return 1
     sleep 0.2
   done
-  return 1
 }
 code_of() { curl -s -m 10 -o /dev/null -w '%{http_code}' "$@"; }
 # Nodes settled: the DB-aware /readyz answers 200 on every node named (replaces "sleep 1 to warm").
-nodes_ready() { local n; for n in "$@"; do poll_eq 200 code_of "$n/readyz" || return 1; done; }
+nodes_ready() {
+  local n
+  for n in "$@"; do
+    poll_eq 200 code_of "$n/readyz" || {
+      echo "node $n not ready after ${POLL_CAP}s (last /readyz='$POLL_GOT'); logs:"; tail -20 "$LOGA" "$LOGB" 2>/dev/null
+      return 1
+    }
+  done
+}
 # Both node ports free again after stop_hosts (replaces a fixed "sleep 1" before re-binding).
 ports_free() {
   local i
@@ -200,8 +208,7 @@ start_two || exit 2
 # 1. Shared state: write on A, read on B.
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"hello":"world"}' "$A/v1/shared/obj" >/dev/null
-rd_shared() { curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/shared/obj"; }
-poll_eq '{"hello":"world"}' rd_shared; got=$POLL_GOT
+got=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/shared/obj")
 case "$got" in *'"hello":"world"'*) ok "object written on A is readable on B ($got)";; *) bad "shared state: B got '$got'";; esac
 
 # 2. No lost update: 20 concurrent distinct-field PUTs split A/B to ONE object.
@@ -242,7 +249,8 @@ pb=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BOB
 # replay AND the live onChange via NOTIFY/LISTEN.
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/room/9" -o /dev/null
 # The topic is visible on B (the bare-object SSE GET streams only an existing object).
-poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/room/9"
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/room/9" \
+  || bad "cross-node SSE setup: room/9 not visible on B (last HTTP '$POLL_GOT')"
 SSEF="${TMPDIR:-/tmp}/restact-pg-sse.txt"; : > "$SSEF"
 ( curl -N -s -m 30 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/v1/room/9" > "$SSEF" ) &
 sse=$!
@@ -309,7 +317,7 @@ case "$wra" in
   1|2|3) ok "windowed 429 Retry-After is DB-clock window-aware ($wra s <= 3s window)" ;;
   *) bad "windowed 429 Retry-After: want 1..3, got '$wra'" ;;
 esac
-poll_eq 200 code_of -H "Authorization: Bearer $DORA" "$B/v1/whoami:me"; w4=$POLL_GOT
+POLL_CAP=5 poll_eq 200 code_of -H "Authorization: Bearer $DORA" "$B/v1/whoami:me"; w4=$POLL_GOT
 [ "$w4" = "200" ] && ok "window elapsed -> recovered on the other node (B:$w4)" \
   || bad "windowed recovery: want 200 on B after the window, got $w4"
 
@@ -356,9 +364,10 @@ base=$(grep -ac '^event:' "$SSEC")
 curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment" -o /dev/null
 for _ in $(seq 1 $((POLL_CAP * 5))); do [ "$(grep -ac '^event:' "$SSEC")" -gt "$base" ] && break; sleep 0.2; done
 kill "$ssec" 2>/dev/null; wait "$ssec" 2>/dev/null
-if grep -aq "^event:" "$SSEC"; then
-  ok "worker-published events reach the parent's SSE bus ($(grep -ac '^event:' "$SSEC") event line(s))"
-else bad "isolation SSE: parent received no worker events"; fi
+nsse=$(grep -ac '^event:' "$SSEC")
+if [ "$nsse" -gt "$base" ]; then
+  ok "worker-published events reach the parent's SSE bus ($nsse event line(s), $base before the increment)"
+else bad "isolation SSE: the increment's event never reached the parent ($nsse event line(s), $base before it)"; fi
 
 # ============================================================================
 # Phase D: cross-node CONTROL-PLANE propagation (ADR-0050). Each node builds its
@@ -444,7 +453,8 @@ TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("coun
 curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$TICK" "$A/v1/modules?verb=sch:tick&kind=action&lang=text/javascript"
 # The target is deployed on BOTH nodes before registering, so both could fire it (the dedup is real).
-poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/sch:tick/code"
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/sch:tick/code" \
+  || bad "schedule setup: sch:tick did not propagate to B (last HTTP '$POLL_GOT')"
 sreg=$(curl -s -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
   -d '{"target":"sch:tick","intervalSeconds":1}' "$A/v1/schedules")
 sid=$(printf '%s' "$sreg" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
@@ -629,7 +639,8 @@ c=$(h3n "$A")
 [ "$c" = "0" ] && ok "H3: E was skipped and claimed (count=$c)" || bad "H3: E was delivered while revoked (count=$c; want 0)"
 curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"2","$policy":{"read":["owner","sub:bob"]}}' "$B/v1/bell/5" -o /dev/null   # re-grant; itself an event
-poll_ge 1 h3n "$A"   # the re-grant's delivery has landed; c0 is the baseline the restart must not move
+poll_ge 1 h3n "$A" \
+  || bad "H3: the re-grant's delivery never landed (count='$POLL_GOT'; want >= 1)"   # c0 is the baseline the restart must not move
 c0=$(h3n "$A")
 # Restart BOTH nodes over the same database: each listener replays the whole event_log from 0
 # (restarting only A would need a per-node handle this script does not keep; both is stricter).
@@ -699,7 +710,9 @@ case "$cpc" in 2*) bad "checkpoint on PG returned $cpc (want non-2xx — unsuppo
 # Reset: state written on A is wiped cluster-wide (wipe_all + SharedState/Quota/RegState reset).
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"k":"v"}' "$A/v1/gone/1" -o /dev/null
-rcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" "$A/admin/reset")
+# The reset TRUNCATEs every table; it measured 2.6-8.3 s on a loaded box (the same with or without
+# the readyz poll), so it gets a generous cap: a 10 s curl timeout reported 000 for a reset that had run.
+rcode=$(curl -s -m 60 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" "$A/admin/reset")
 rgone=""
 for _ in $(seq 1 50); do
   c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/gone/1")
@@ -773,10 +786,13 @@ p2path=$(qB "{\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursorOrder
 
 # ============================================================================
 # Phase M: ADR-0108 D7 (Task 10) — `readers:<path>` is evaluated LIVE against the SHARED
-# store across nodes. The verb is gated on an object; bob's read grant is changed on node A
-# and the very next invoke on node B must reflect it (no per-node cache), then the object is
-# deleted on A and B must fail closed. Needs RESTACT_DATABASE_URL (not runnable on a box
-# whose node ports are taken; CI runs it).
+# store across nodes: bob's read grant is an OBJECT write (data plane, shared store, no per-node
+# cache), so a grant/revoke/delete on A is seen by the next invoke on B. The verb's own POLICY
+# (execute: readers:rdpg/ws) is control plane, which ADR-0050 makes eventually consistent: B reloads
+# it via NOTIFY/LISTEN. The script therefore waits for B to hold that policy first (#364: until it
+# does, B serves the born-owner-only policy and refuses bob whatever the object says), and only
+# then asserts the data-plane grant, revoke and delete as single immediate reads. Needs
+# RESTACT_DATABASE_URL (not runnable on a box whose node ports are taken; CI runs it).
 say "Phase M: readers:<path> evaluated live across nodes (ADR-0108 D7)"
 truncate_all
 start_two || exit 2
@@ -788,17 +804,14 @@ curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content
   --data-binary 'function invoke(i){return "ok";}' "$A/v1/modules?verb=rdpg:run&kind=action&lang=text/javascript"
 curl -s -m 10 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"read":["owner"],"execute":["owner","readers:rdpg/ws"],"write":["owner"]}' "$A/v1/rdpg:run/policy"
-# Wait for the verb registry to propagate to B (NOTIFY/LISTEN reload, as Phase D polls).
-poll_eq 200 rdpost "$B" "$ALICE"
+# Wait for B to hold the verb's readers: policy (not merely the deploy: alice owns the verb and
+# is admitted under the born-owner-only policy too, so an invoke by alice proves nothing).
+rdpol() { curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/rdpg:run/policy" | grep -c 'readers:rdpg/ws'; }
+poll_ge 1 rdpol || bad "readers setup: B never held the readers:rdpg/ws execute policy (${POLL_CAP}s; last count '$POLL_GOT')"
 c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: non-member refused on node B ($c)" || bad "readers: non-member on B got $c (want 403)"
-# The GRANT direction is a bounded poll (#364: B can lag a moment behind A's commit); the elapsed
-# time is printed so a slow convergence is visible. The REVOKE and DELETE directions below stay
-# single immediate reads on purpose: a stale ALLOW after a revoke is the failure they exist to catch.
+# The object grant is data plane: B sees it on the very next invoke (single immediate read).
 rdput '["owner","sub:bob"]' >/dev/null
-t0=$(date +%s.%N)
-if poll_eq 200 rdpost "$B" "$BOB"; then
-  ok "readers: grant on A admits bob on B ($POLL_GOT after $(python3 -c "print(f'{$(date +%s.%N)-$t0:.1f}')")s)"
-else bad "readers: grant on A, B got $POLL_GOT after ${POLL_CAP}s (want 200)"; fi
+c=$(rdpost "$B" "$BOB"); [ "$c" = "200" ] && ok "readers: grant on A admits bob on B immediately ($c)" || bad "readers: grant on A, B got $c (want 200)"
 rdput '["owner"]' >/dev/null
 c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: revoke on A refuses bob on B immediately ($c)" || bad "readers: revoke on A, B got $c (want 403)"
 rdput '["owner","sub:bob"]' >/dev/null
