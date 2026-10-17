@@ -42,7 +42,7 @@ bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 # seconds pass, so a slow runner costs time and not a false FAIL, and a fast one costs nothing.
 # Waits that ARE the measurement (a quiet window proving nothing else fires, a schedule counted
 # over a fixed interval, a restart-replay drain) stay plain sleeps.
-POLL_CAP=15   # seconds; a wall-clock deadline ($SECONDS), so slow curls cannot stretch it
+POLL_CAP=15   # seconds; a wall-clock deadline ($SECONDS): a poll is bounded at POLL_CAP plus one attempt
 # poll_eq WANT CMD [ARGS...]: run CMD until its stdout equals WANT; POLL_GOT holds the last value.
 poll_eq() {
   local want="$1" end=$((SECONDS + POLL_CAP)); shift
@@ -80,7 +80,8 @@ nodes_ready() {
   local n
   for n in "$@"; do
     poll_eq 200 code_of "$n/readyz" || {
-      echo "node $n not ready after ${POLL_CAP}s (last /readyz='$POLL_GOT'); logs:"; tail -20 "$LOGA" "$LOGB" 2>/dev/null
+      echo "node $n not ready after ${POLL_CAP}s (last /readyz='$POLL_GOT'); log:"
+      if [ "$n" = "$B" ]; then tail -20 "$LOGB"; else tail -20 "$LOGA"; fi 2>/dev/null
       return 1
     }
   done
@@ -164,7 +165,7 @@ start_two() { # $1... extra env for both hosts
   # wedged host can survive and hold node A's port, so the new node A fails to bind and requests
   # hit a stale binary.
   stop_hosts
-  ports_free
+  ports_free || echo "warning: node ports still held after stop_hosts"
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
   local ha=$!; PG_PIDS+=("$ha")
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restactd >"$LOGB" 2>&1 &
@@ -181,7 +182,7 @@ start_two() { # $1... extra env for both hosts
 
 start_one() { # $1... extra env for the single node (A) — used for the isolation phase
   stop_hosts
-  ports_free
+  ports_free || echo "warning: node ports still held after stop_hosts"
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
   local ha=$!; PG_PIDS+=("$ha")
   disown "$ha" 2>/dev/null || true
@@ -360,7 +361,10 @@ ssec=$!
 # The counter already exists, so a connected stream replays its retained event(s) at once; that
 # first event proves the subscription is up. Then the increment's event must arrive on top of it.
 poll_file_has "$SSEC" "^event:"
-base=$(grep -ac '^event:' "$SSEC")
+# Settle the replay count: retained events can arrive in separate writes, so take `base` only
+# once two reads 0.4 s apart agree, else a late replayed event would pass for the increment's.
+base=-1; cur=$(grep -ac '^event:' "$SSEC")
+while [ "$cur" != "$base" ]; do base=$cur; sleep 0.4; cur=$(grep -ac '^event:' "$SSEC"); done
 curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment" -o /dev/null
 for _ in $(seq 1 $((POLL_CAP * 5))); do [ "$(grep -ac '^event:' "$SSEC")" -gt "$base" ] && break; sleep 0.2; done
 kill "$ssec" 2>/dev/null; wait "$ssec" 2>/dev/null
@@ -624,8 +628,8 @@ curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
 h3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
   -d '{"target":"subbob5:bump","topic":"bell/5","event":"onChange"}' "$A/v1/subscriptions")
 [ "$h3" = "201" ] && ok "H3: bob registers on bell/5 (201)" || bad "H3 registration: $h3 (want 201)"
-ready=""
-for _ in $(seq 1 50); do
+ready=""; dl=$((SECONDS + POLL_CAP))
+while [ "$SECONDS" -lt "$dl" ]; do
   sc=$(curl -sf -m 10 -H "$BH" "$B/v1/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subbob5:bump'))" 2>/dev/null || echo 0)
   vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "$BH" "$B/v1/subbob5:bump/code")
   { [ "$sc" -ge 1 ] && [ "$vc" = "200" ]; } && { ready=1; break; }; sleep 0.2
@@ -710,8 +714,9 @@ case "$cpc" in 2*) bad "checkpoint on PG returned $cpc (want non-2xx — unsuppo
 # Reset: state written on A is wiped cluster-wide (wipe_all + SharedState/Quota/RegState reset).
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"k":"v"}' "$A/v1/gone/1" -o /dev/null
-# The reset TRUNCATEs every table; it measured 2.6-8.3 s on a loaded box (the same with or without
-# the readyz poll), so it gets a generous cap: a 10 s curl timeout reported 000 for a reset that had run.
+# The reset measured 2.6-8.3 s on a loaded box (the same with or without the readyz poll), mostly
+# the post-reset bootstrap_all (restact#381), so it gets a generous cap: a 10 s curl timeout
+# reported 000 for a reset that had run.
 rcode=$(curl -s -m 60 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" "$A/admin/reset")
 rgone=""
 for _ in $(seq 1 50); do

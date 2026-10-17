@@ -3754,9 +3754,11 @@ fn settled_counts(c: &Client, auth: &str, paths: &[&str]) -> Result<Vec<u64>, St
 /// a fresh bucket. Without that token (a server driven with only alice/bob) it falls back to the
 /// shared owner after waiting out the window, so the case still runs.
 ///
-/// Alice's own grant writes in the cases that remain on her bucket (31 of them, per review)
-/// stay under the limit of 30 per window only because at least 104 s of QUIET/settle waits sit
-/// between her 28th and 29th write. Do not shorten those waits without recounting.
+/// Alice keeps the grant writes of `deleg_grant_checks`, `deleg_edge_checks`, the rest of
+/// `deleg_more_checks`, `deleg_provenance_checks` and `deleg_actor_checks`. Together they stay
+/// under 30 per window only because the QUIET/settle waits in those cases (at least 104 s
+/// between her 28th and 29th write, per review) span a window boundary. Recount over those
+/// functions before shortening any wait.
 fn own_owner_auth(env: &str, shared: &str) -> String {
     match std::env::var(env).ok().filter(|s| !s.is_empty()) {
         Some(t) => format!("Bearer {t}"),
