@@ -55,9 +55,9 @@ lint_skill() {
 import sys, yaml
 d = yaml.safe_load(sys.stdin)
 n, s = d["name"], d["description"]
-assert isinstance(n, str) and isinstance(s, str)
+assert isinstance(n, str) and isinstance(s, str) and "\n" not in n and "\n" not in s
 sys.stdout.write(n + "\x1f" + s)' 2>/dev/null)"; then
-    fail "$rel: frontmatter is not valid YAML with string name and description (quote values containing ': ')"
+    fail "$rel: frontmatter is not valid YAML with single-line string name and description (quote values containing ': ')"
   else
     name="${fields%%$'\x1f'*}"
     description="${fields#*$'\x1f'}"

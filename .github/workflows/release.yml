@@ -62,7 +62,7 @@ jobs:
       - name: Package tarball
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
+          tag="${GITHUB_REF_NAME//\//-}"
           target="${{ matrix.target }}"
           stage="dist/verbsmith-${tag}-${target}"
           mkdir -p "$stage"
@@ -86,12 +86,12 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: verbsmith-${{ matrix.target }}
-          path: verbsmith-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          path: verbsmith-*-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
   release:
     name: publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
