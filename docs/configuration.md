@@ -54,8 +54,8 @@ tables; the `RESTACT_PG_*` knobs below tune it and the connection pools.
 | `RESTACT_PG_RETENTION_SECS` | `3600` | Age after which settled idempotency keys + async operations are pruned. |
 | `RESTACT_PG_EVENT_LOG_CAP` | `10000` | Most-recent-N (by seq) `event_log` rows kept for SSE replay — a **global** window across all topics (coarser than the in-memory per-topic ring: a high-volume topic can evict a quiet topic's `Last-Event-ID` backlog). The `subscription_fires` dedup window tracks it. |
 
-> **Process isolation composes with PostgreSQL.** `RESTACT_ISOLATION=process` no longer
-> needs a data dir under PG: the worker subprocess inherits `RESTACT_DATABASE_URL` and shares
+> **Process isolation composes with PostgreSQL.** `RESTACT_ISOLATION=process` needs
+> no data dir under PG: the worker subprocess inherits `RESTACT_DATABASE_URL` and shares
 > the same database (a single lazy connection), so its `object.set`/`set-at` commits
 > serialize cluster-wide through the same advisory locks. Size `max_connections` accordingly
 > (see the checklist).
@@ -484,20 +484,19 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   mismatch instead DOES name a position — "openbao: unexpected response shape at line {} column
   {}" — because it is parsed from raw bytes off the wire, not from an already-decoded value; only
   the OpenBao *timestamp* check (an RFC3339 parse) is position-free, naming just "not a valid
-  RFC3339 UTC timestamp". **Fixed 2026-09-24 (ADR-0100's F-2 amendment):** a present-but-unparseable
-  filesystem-stored `deployments.json`/`registrations.json` used to be read as silently empty
-  (`unwrap_or_default()`) — the very next deploy or registration write would then serialize that
-  wrongly-empty in-memory map back over the file, permanently destroying every pre-corruption
-  record with no signal at all. `FsStore::open` now REFUSES to load such a file: it returns an
+  RFC3339 UTC timestamp". A present-but-unparseable filesystem-stored
+  `deployments.json`/`registrations.json` is never read as empty (ADR-0100's F-2 amendment): the
+  next deploy or registration write would serialize that wrongly-empty map back over the file and
+  destroy every pre-corruption record with no signal. `FsStore::open` REFUSES to load such a file: it returns an
   error naming the file's path, the serde error's category, and its line/column — never the
   record's own content, which may hold a deployer's route/policy/subject strings — plus the
   remediation (restore from backup, or move the file aside to start with no deployments/
   registrations). `put_deployment`/`delete_deployment`/`put_registration`/`delete_registration`
-  now re-read and parse the on-disk manifest before writing and refuse — leaving the file
+  re-read and parse the on-disk manifest before writing and refuse — leaving the file
   byte-for-byte untouched — if it no longer parses, rather than blindly overwriting a manifest
   corrupted since `open` (external edit, disk corruption, a concurrent process); a missing file is
-  unchanged and still means "no records". **At boot, `FsStore::open`'s error is now a FATAL boot
-  refusal**: `open_backends` no longer falls back
+  unchanged and still means "no records". **At boot, `FsStore::open`'s error is a FATAL boot
+  refusal**: `open_backends` does not fall back
   to an ephemeral `MemStore` for ANY `RESTACT_DATA_DIR`-open failure (unwritable dir, corrupt
   `format.json`, or a corrupt manifest) — a `fatal:` pair on stderr naming the path and the
   failure, then `exit(1)`, matching the already-fatal bad-`RESTACT_DATABASE_URL` path; an operator
@@ -595,7 +594,7 @@ anonymous-open host (no auth).
 Three companion rules close the same hole. (1) **Root scope is the registry's own parse**: an object
 path must be canonical on `POST /v1/modules` and on every `:verb/<prop>` route, so a path with an
 empty segment or a leading or trailing `/` (`/:get`, `//:get`, `/{id}:get`, `%2F:get`, `a//b:zap`) is
-`400 invalid-input` for every caller, the operator included; those spellings used to alias root scope
+`400 invalid-input` for every caller, the operator included; those spellings would otherwise alias root scope
 and dodge the gate under `implicit` binding. (2) **`PUT :verb/props` at root scope is operator-only**
 (`403` for everyone else on an auth-on host): a declared property's ACL is resolved registry-wide, so a
 declaration on a root-scope verb would reshape every object's reads and writes: a property ACL only narrows an object's own policy ([ADR-0112](../spec/decisions/0112-property-acl-only-narrows.md), restact#284), but it can still hide a member, wedge it `final` or inject a default everywhere.
