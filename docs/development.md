@@ -54,7 +54,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make suites` | the CI `suites` job: builds the runners, then smoke + conformance with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
 
-Variables are overridable, e.g. `make docker-run PORT=9090 TAG=v0.1.0`.
+Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090 TAG=v0.1.0`.
 
 ## Build / run
 
@@ -103,9 +103,11 @@ server, run the runner **binary** directly (it honors `RESTACT_BASE_URL`):
 ```sh
 cargo build -p restact-conformance
 RESTACT_BASE_URL=https://your-host ./target/debug/restact-conformance
+# required: RESTACT_FIX_DEMO/_WC/_NET (fixture component paths the runner deploys; it exits 2
+# if one is unset or unreadable)
 # optional: RESTACT_CONFORMANCE_TOKEN=<bearer> (the default client), RESTACT_TOKEN_ALICE/BOB
 # (the AUTHZ checks; empty → skipped), RESTACT_CONFORMANCE_NO_SETUP=1 (pre-deployed fixtures),
-# RESTACT_FIX_DEMO/_WC/_NET/_COUNTER (fixture component paths the runner deploys).
+# RESTACT_FIX_COUNTER (JavaScript fixture; the check is skipped without it).
 ```
 
 ### Coverage
@@ -140,10 +142,10 @@ host plus the example verbs and both scripting-tier runners; the runtime image i
 
 ```sh
 make docker-build                    # docker build -t ghcr.io/stackumi/restactd:dev .
-make docker-run                      # -p 8080:8080, persisting to the `restact-data` volume
+make docker-run                      # -p 127.0.0.1:8080:8080 (loopback; PORT=0.0.0.0:8080 exposes it), persisting to the `restact-data` volume
 # raw equivalents:
-docker build -t restact:dev .
-docker run --rm -p 8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 restact:dev
+docker build -t ghcr.io/stackumi/restactd:dev .
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 ghcr.io/stackumi/restactd:dev
 curl localhost:8080/healthz          # -> ok
 ```
 
@@ -186,6 +188,24 @@ curl localhost:8080/healthz          # -> ok
 | Change storage | `host/src/store.rs` (the `Store` trait). |
 | Change auth/policy/quota | `host/src/auth.rs` / `policy.rs` / `quota.rs`. |
 | Add a conformance check | `conformance/src/` (gate it on the discovery document). |
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `host/` | the `restactd` server crate |
+| `wit/` | the WIT worlds verbs are written against |
+| `sdk/` | `restact-sdk`, the Rust SDK for verbs |
+| `examples/` | example verbs and the JavaScript and Python runner components |
+| `site/` | the built-in static site and playground |
+| `conformance/` | the black-box conformance suite |
+| `mcp/` | the verbsmith MCP bridge |
+| `plugins/` | agent skills for Claude Code, Codex and Cursor |
+| `openapi/` | the `x-restact` OpenAPI extension schema and examples |
+| `demo/` | demo applications |
+| `spec/decisions/` | architecture decision records |
+| `scripts/` | black-box test suites and build scripts |
+| `Makefile`, `Dockerfile` | the build, test and image entry points |
 
 ## Where things live
 

@@ -56,7 +56,7 @@ COPY . .
 # JS runner's WASI-SDK download + QuickJS C compile) and diverge only on the
 # final cargo build.
 
-# 1) demo guest — gates demo:run / demo:other (NOT built by build-examples.sh).
+# 1) demo guest — gates demo:run / demo:other (also built by build-examples.sh).
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     (cd examples/demo && cargo component build --release) && \
     mkdir -p /out/examples/demo/target/wasm32-wasip1/release && \

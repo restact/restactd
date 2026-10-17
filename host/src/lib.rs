@@ -1640,7 +1640,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // parser of this line (readiness uses `/healthz` and discovery) and
     // every `RESTACT_BIND` it sets is an IP literal.
     let bound_addr = listener.local_addr()?;
-    println!("REST:ACT host (spike) on http://{bound_addr}");
+    println!("REST:ACT host on http://{bound_addr}");
     // Connect info: the delegation token endpoints rate-limit per source address
     // (ADR-0109 D3), and the TCP peer is the only source this host trusts.
     axum::serve(

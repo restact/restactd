@@ -33,7 +33,7 @@
 //!
 //! The identity check below still matters for a DIFFERENT reason than
 //! before: `lib.rs`'s boot line
-//! (`println!("REST:ACT host (spike) on http://{addr}")`, pinned verbatim by
+//! (`println!("REST:ACT host on http://{addr}")`, pinned verbatim by
 //! `adr0100_c7a_boot_line_and_query.rs` and the print-allowlist pin) is how
 //! `start_in` learns the real port at all — `wait_for_bound_port` reads it
 //! from OUR OWN child's stdout pipe, which no other process can write into

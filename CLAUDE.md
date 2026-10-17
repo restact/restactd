@@ -53,7 +53,7 @@ one.
   `pkill -f`, and they exit 2 if a non-restact process holds the port (restact#300).
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
   **excluded from the Cargo workspace** (the workspace is `host` + `conformance` + `mcp` — the
-  vendored verbsmith MCP bridge, see `mcp/CLAUDE.md`).
+  vendored verbsmith MCP bridge, see `mcp/CLAUDE.md` — + `demo/tabularasa`, the presentation-verbs demo, ADR-0056).
 - **The `restact-sdk` crate** (`sdk/rust/`, ADR-0036) is the ergonomic alternative to hand-managing a
   `bindings` module: a verb is a `cdylib` depending on `restact-sdk`, implementing the `Verb` trait +
   one `export_verb!` line, with the world chosen by Cargo feature (`compose`/`object`). SDK-authored
@@ -179,6 +179,7 @@ re-opens whichever the parent uses, ADR-0050), `RESTACT_DEMO_WASM` (demo bootstr
 native verb `sys:objects` (ADR-0052), the custom route `GET /.well-known/demo-webfinger`
 (ADR-0052), and the custom route `POST /demo/egress` (ADR-0094) — the last performs a
 CREDENTIALED outbound call on the caller's own principal, not an inert read like the other two),
+`RESTACT_MCP` (ADR-0093: set `1`/`true` → mount the remote MCP facet at `/mcp` (Streamable HTTP, stateless, advertised as `mcp-facet`); off by default and absent from the router when off. Authenticates through the ordinary identity chain, refuses sub-tokens and delegated tokens, and exposes the fixed tools `invoke_verb`/`list_verbs`/`list_objects`/`get_object`; `host/src/mcp_facet.rs`),
 `RESTACT_BUILTIN_SITE` (stock `restactd` binary only, read in `configure_host()`; set `1`/`true`
 → mount the built-in static site's 20 `GET` routes + the `repo_doc` working-directory-disclosure
 fallback, OFF by default — ADR-0106; an embedding binary uses

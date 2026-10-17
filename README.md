@@ -1,168 +1,286 @@
 <img src="docs/images/restact-wordmark.png" width="320" height="64" alt="REST:ACT">
 
-# REST:ACT
+# restactd
 
-> Invoke sandboxed *functionality* over HTTP, not just operate on data.
+restactd is the reference server for [REST:ACT](https://github.com/stackumi/restact-specs), a
+protocol that lets HTTP clients upload small WebAssembly programs, called verbs, and call them at
+a URL, so an API's clients can add behavior next to the server's data without a server release. It
+is written in Rust and runs each call in Wasmtime under fuel, memory and time limits.
 
-**REST:ACT** extends REST so clients can upload and invoke sandboxed WebAssembly **verbs** over
-plain HTTP, reusing the existing methods, status codes, and headers. A verb is to a noun what an
-*action* is to a *resource*.
+[Quick start](#quick-start) · [Documentation](docs/README.md) · [Specification](https://github.com/stackumi/restact-specs) · [Agent plugins](plugins/README.md)
 
 ```http
-GET  /v1/docs/123:wordCount     # a pure FUNCTION  - safe + cacheable
-POST /v1/docs/123:summarize     # a side-effecting ACTION
-GET  /v1/docs/123               # the object's DATA (the noun) - JSON
+GET  /v1/greeter:hello?input=Ada    # a function: called with GET, cannot change state
+POST /v1/pages/home:visit           # an action: called with POST, may write data
+GET  /v1/pages/home                 # the data stored on the object pages/home, as JSON
 ```
 
-The verb is encoded after a `:` separator (Google AIP-136 style); the HTTP method carries the
-safe/idempotent semantics. Every verb is a `wasm32-wasip2` component whose WIT world declares
-exactly which host capabilities it may use - *deny-by-default, no ambient authority*. Verbs are
-sandboxed, time- and memory-limited, metered against per-tenant quotas, compose under a single
-shared budget, and, via the gated `object` capability, **act on the server-side data of the
-object they're bound to** (read/write `this`, read up the tree, ACL- and scope-aware). They can also
-**read their runs-as-caller** via the ambient `identity` capability (`subject`/`roles`/`scopes`/`claim`,
-ADR-0027, ungated, like `log`). The threat
-model is **untrusted, possibly malicious uploads from day one**.
-
-This repository contains the Rust reference implementation of the protocol, whose specification is in [stackumi/restact-specs](https://github.com/stackumi/restact-specs).
-
-## Why
-
-**The bottom line is this: REST:ACT lets any website safely run programs written by strangers,
-human or AI.**
-
-Remember phones before the App Store? They did only what the manufacturer built in. Then Apple let
-anyone write apps for them, and it worked, for one reason: every app starts with zero access and
-has to ask for each thing it wants... your camera, your location, your photos. Websites are still
-pre-2008 phones. REST:ACT is the App Store moment for the web: anyone can add a new ability to a
-service, and just like an app, it starts with nothing and gets only what it's granted.
-
-And this matters now because AI just made everyone an app developer. Millions of people can now ask
-a chatbot to write a genuinely useful program, but until now, there's been no safe way to plug it
-into someone else's service. REST:ACT is that substrate: a social network where your code runs when
-others view your profile; user-defined functions uploaded to a database; custom capabilities pushed
-to a remote MCP service.
-
-So the next time you hear "users can't customize that," remember: REST:ACT is how they could. The
-demo is one command away - see the [quick start](#quick-start).
-
-**So what is REST:ACT, actually?** Nearly every app and website you use talks over something called
-REST, a simple convention where every piece of data gets its own web address. REST:ACT extends it
-with one move: an address can now hold not just data but a small program, called a *verb*, because
-a noun is something a service *has*, and a verb is something it can *do*. Anyone can upload a verb,
-and the service runs it inside WebAssembly, a sealed container invented so web browsers could
-safely run code from total strangers, now doing the same job on the server. Each verb must declare
-up front exactly what it needs, and it gets nothing else... no permission, no power. And every run
-is metered like electricity: a fixed budget of computing time and memory, so even a hostile program
-can't hog the machine - it simply gets cut off. That's what makes REST:ACT different from every
-plugin system before it: those trusted the code and hoped for the best, while REST:ACT assumes
-every upload might be malicious, and is built so that it doesn't matter.
+There is no tagged release yet and the HTTP surface may change. `wit/world.wit` is frozen, and the
+`rest-act:plugin@0.1.0` package only grows, so compiled verbs keep linking. The motivation
+is in [The problem](https://github.com/stackumi/restact-specs#the-problem) and
+[Compared with other approaches](https://github.com/stackumi/restact-specs#compared-with-other-approaches)
+in the specification repository.
 
 ## Quick start
 
-```sh
-./scripts/bootstrap.sh                        # install the toolchain (Rust + wasm tooling)
-RESTACT_BUILTIN_SITE=1 cargo run -p restactd  # serve the site + API on http://127.0.0.1:8080
-curl localhost:8080/healthz     # -> ok
+### Build from source
 
-# invoke the bootstrapped demo verb
-curl -X POST --data-binary 'count w x y z' localhost:8080/v1/demo:run   # -> 4
-```
-
-A [`Makefile`](Makefile) wraps the common commands - `make help` lists them (`make build-all`,
-`make run`, `make ci`, `make smoke`, ...). Or run it in a container, no toolchain needed:
+You need `rustup` (1.28 or later), `git`, `make`, `curl`, a C toolchain and network access for the
+first build. The checkout pins Rust 1.99.0 and the `wasm32-wasip2` target in `rust-toolchain.toml`,
+and `cargo-component` builds the JavaScript runner; installing it compiles it from source and
+takes a few minutes.
 
 ```sh
-make docker-build && make docker-run    # docker build -t restact:dev . &&
-                                        # docker run --rm -p 8080:8080 -v restact-data:/data restact:dev
+git clone https://github.com/stackumi/restactd
+cd restactd
+rustup toolchain install                 # the pinned toolchain from rust-toolchain.toml
+cargo install cargo-component --locked
+make build-js-runner                     # the JavaScript verb tier
+cargo run -p restactd                    # serves http://127.0.0.1:8080
 ```
 
-> ⚠️ **The default configuration is OPEN - no access control.** It binds `127.0.0.1` only and is
-> meant for local use. **Do not expose a host beyond localhost** without reading
-> [docs/configuration.md → Security](docs/configuration.md#security).
+In a second terminal:
 
-Full walkthrough: **[docs/getting-started.md](docs/getting-started.md)**.
+```sh
+curl localhost:8080/healthz              # ok
+```
+
+The first build compiles Wasmtime and takes a few minutes. Startup prints `warning:` lines for
+example verbs that are not built, which is expected. `make build-all` adds the Python runner and
+the example verbs, and `make run` also serves a browser playground at
+`http://127.0.0.1:8080/playground.html`.
+
+### Run with Docker
+
+<!-- TODO(stackumi/restactd#357): lead with docker run -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd:latest once public -->
+*No image is published yet; build one from a checkout.*
+
+```sh
+git clone https://github.com/stackumi/restactd
+cd restactd
+make docker-build                        # ghcr.io/stackumi/restactd:dev, with JavaScript and Python
+make docker-run                          # data persists in the restact-data volume
+```
+
+`make docker-run` publishes the port on 127.0.0.1 only. `PORT=0.0.0.0:8080` publishes an
+unauthenticated server on every interface.
+
+With no authentication configured every caller is anonymous and may deploy, replace or delete any
+verb. The default bind address keeps that to your machine. Read
+[Security](docs/configuration.md#security) before exposing a host.
+
+## Deploy and call a verb
+
+Upload a JavaScript function and call it:
+
+```sh
+cat > hello.js <<'EOF'
+function invoke(input) {
+  return `Hello, ${input || "world"}!`;
+}
+EOF
+curl -X POST --data-binary @hello.js \
+  'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript'
+curl 'localhost:8080/v1/greeter:hello?input=Ada'      # Hello, Ada!
+```
+
+`kind=function` makes the verb a function: callers use GET (a POST returns `405`) and the host
+refuses any write it attempts. The `lang=` parameter selects the language; the request's
+`Content-Type` does not. Verb names are camelCase.
+
+An action bound to every object under `pages/` can write that object's data:
+
+```sh
+cat > visit.js <<'EOF'
+function invoke(input) {
+  const n = Number(obj.get("visits") ?? 0) + 1;
+  obj.set("visits", String(n));
+  return { visits: n };
+}
+EOF
+curl -g -X POST --data-binary @visit.js \
+  'localhost:8080/v1/modules?verb=pages/{id}:visit&kind=action&lang=text/javascript'
+curl -X POST localhost:8080/v1/pages/home:visit       # {"visits":1}
+curl -X POST localhost:8080/v1/pages/home:visit       # {"visits":2}
+curl localhost:8080/v1/pages/home                     # {"visits":"2"}
+```
+
+`pages/{id}` binds the verb to every object under `pages/`. Inside the verb, `obj` is the object
+the URL names, and its writes are that object's data, readable with a plain GET. `-g` stops curl
+from expanding `{id}`. Object properties are stored as strings, so the verb returns the number `2`
+and the object holds `"2"`.
+
+A verb that never returns is cut off:
+
+```sh
+echo 'function invoke(input) { while (true) {} }' > spin.js
+curl -X POST --data-binary @spin.js \
+  'localhost:8080/v1/modules?verb=greeter:spin&kind=function&lang=text/javascript'
+curl -i localhost:8080/v1/greeter:spin                # HTTP/1.1 429 ... "restact_code":"cpu-budget"
+```
+
+Three endpoints show what the host serves:
+
+```sh
+curl localhost:8080/.well-known/restact   # features, languages, default limits, verbs
+curl localhost:8080/openapi.json          # OpenAPI 3.1 of the live surface
+curl localhost:8080/v1                    # the objects you can read
+```
+
+More in [Getting started](docs/getting-started.md) and the [HTTP API](docs/http-api.md).
+
+## Verb languages
+
+| Language | Upload with | Needs |
+|---|---|---|
+| JavaScript | `lang=text/javascript` | the JS runner: `make build-js-runner`, or the Docker image |
+| Python | `lang=text/x-python` | the Python runner: `make build-py-runner`, or the Docker image |
+| Rust with `restact-sdk` | a compiled `.wasm` | plain `cargo build --target wasm32-wasip2`, no runner |
+| Any toolchain that emits WASI 0.2 components against `wit/` | a compiled `.wasm` | no runner |
+
+A compiled component is uploaded without `lang=`:
+
+```sh
+cargo build --release --target wasm32-wasip2 --manifest-path examples/word-count-sdk/Cargo.toml
+curl -X POST --data-binary @examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm \
+  'localhost:8080/v1/modules?verb=text:wordCount&kind=function'
+curl 'localhost:8080/v1/text:wordCount?input=one%20two%20three'    # 3
+```
+
+See [JavaScript](docs/authoring-verbs.md#javascript-server-side-no-toolchain),
+[Python](docs/authoring-verbs.md#python-server-side-no-toolchain),
+[Rust](docs/authoring-verbs.md#authoring-in-rust-the-reference-path) and
+[other languages](docs/authoring-verbs.md#language-agnostic-uploads) in the authoring guide, plus
+[`sdk/README.md`](sdk/README.md) and [`examples/README.md`](examples/README.md).
+
+## How it works
+
+Verbs, objects, capabilities and the shared budget are explained in
+[How it works](https://github.com/stackumi/restact-specs#how-it-works) in the specification README.
+Three things are specific to this host:
+
+- Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
+  defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `408` or `507`
+  respectively (`429` because the call spent its compute budget, which HTTP treats like a rate limit).
+  <!-- TODO(stackumi/restactd#357): add measured per-call latency and cold-compile time from the benchmark run -->
+- A verb that asks for more is clamped to the `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`
+  and `RESTACT_MAX_VERB_WALL_MS` ceilings.
+- Imports are the capability list. A verb may import the `rest-act:plugin@0.1.0` interfaces plus
+  WASI clocks, random, CLI, I/O and an empty filesystem; `wasi:sockets`, `wasi:http` and any other
+  import are refused at upload with `403 disallowed-import`. No interface opens a socket. The
+  optional `llm` interface (feature `llm-connector`) asks the host for one bounded model completion
+  through an owner-governed connector, sent only to a destination on the operator's
+  `RESTACT_EGRESS_ALLOW` list.
+
+See [Architecture](docs/architecture.md) for how the host is put together.
+
+## Configuration
+
+The defaults:
+
+| Setting | Default | Change with |
+|---|---|---|
+| Listen address | `127.0.0.1:8080` | `RESTACT_BIND` |
+| Storage | in memory, lost on exit | `RESTACT_DATA_DIR`, or `RESTACT_DATABASE_URL` with `--features postgres` |
+| Authentication | none | `RESTACT_JWT_SECRET`, or `RESTACT_OIDC_ISSUER` + `RESTACT_OIDC_JWKS_URL` + `RESTACT_OIDC_AUDIENCE` |
+| Process isolation | off | `RESTACT_ISOLATION=process` (needs a data directory or database) |
+| Built-in site | off | `RESTACT_BUILTIN_SITE=1` |
+| MCP endpoint | off | `RESTACT_MCP=1` |
+| JavaScript and Python tiers | on when the runner file exists | `RESTACT_JS_RUNNER_WASM`, `RESTACT_PY_RUNNER_WASM` |
+
+Every variable is listed in [Configuration](docs/configuration.md#environment-variables).
+
+## Running in production
+
+The Docker image runs as a non-root user (uid 10001), binds `0.0.0.0:8080` inside the container,
+keeps data in the `/data` volume and has a `HEALTHCHECK` on `/healthz`. The build arguments
+`WITH_JS` and `WITH_PY` are on by default and `WITH_PG` is off; `make docker-build-core` omits the
+scripting tiers and `make docker-build-pg` adds the PostgreSQL backend.
+
+`/healthz` is the liveness probe and `/readyz` the readiness probe; it checks the store. Several
+nodes can share one PostgreSQL database through `RESTACT_DATABASE_URL`. See the
+[production checklist](docs/configuration.md#production-checklist) and
+[Docker](docs/development.md#docker).
+
+## AI agents and MCP
+
+For Claude Code, install the plugins from the marketplace in this repository.
+`restact-client` teaches an agent to use a running server, and `restact-builder` teaches it to
+build a REST:ACT system:
+
+```text
+/plugin marketplace add stackumi/restactd
+/plugin install restact-client@restact
+/plugin install restact-builder@restact
+```
+
+For Codex CLI and Cursor:
+
+```sh
+./plugins/install-skills.sh --plugin restact-client --project /path/to/project
+```
+
+[`verbsmith`](mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
+REST:ACT server's verbs as tools. Setting `RESTACT_MCP=1` mounts a Streamable HTTP MCP endpoint at `/mcp` on restactd itself;
+it is described in [ADR-0093](spec/decisions/0093-remote-mcp-facet.md) and listed in
+[Configuration](docs/configuration.md#environment-variables).
+
+## Demos
+
+[`DEMO.md`](DEMO.md) walks through an agent writing and deploying a verb over MCP against a book
+library. `make tabularasa` starts a demo host with a generic client at `/app`, and `make tabularasa-seed`
+deploys a book library and its presentation verbs, which return UI documents the client renders;
+see [`demo/tabularasa/README.md`](demo/tabularasa/README.md). Hosted
+demos and projects are listed in the
+[specification README](https://github.com/stackumi/restact-specs#demos-and-projects).
+
+## Embedding restactd
+
+restactd is also a Rust library. Your own server adds native verbs and routes with
+`HostBuilder::register_native_verb` and `register_route`, calls `restactd::run(builder)`, and keeps
+the stock host's environment variables except `RESTACT_BUILTIN_SITE` and `RESTACT_DEMO_NATIVE`. The crate is not on crates.io (`publish = false`), so depend on it by
+git or path. See [Building applications](docs/building-applications.md).
+
+## Conformance
+
+`conformance/` tests any REST:ACT server over HTTP and runs only the checks for the features that
+server advertises. `make conformance` runs it against restactd on both executor backends, and
+[`conformance/README.md`](conformance/README.md) covers pointing it at another server.
 
 ## Documentation
 
-| Doc | What |
+| Document | Covers |
 |---|---|
-| [Getting Started](docs/getting-started.md) | Install, run, upload and invoke your first verb. |
-| [Architecture](docs/architecture.md) | Components, host internals, execution & capability model. |
-| [Authoring Verbs](docs/authoring-verbs.md) | Write a verb in Rust, or in JavaScript (server-side, no toolchain); acting on object data; composition. |
-| [HTTP API](docs/http-api.md) | The wire surface: invocation, management, data plane, discovery, errors, async. |
-| [Configuration](docs/configuration.md) | Every environment variable, security posture, prod checklist. |
-| [Development](docs/development.md) | Build, run, test, conventions, how to extend the host. |
-
-Deeper background: the conceptual model in [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md), the normative
-wire format in the [Internet-Draft](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md), and the design
-decisions in [`spec/decisions/`](spec/decisions/) (ADRs 0001–0054).
-
-**Using an AI coding agent?** [`plugins/`](plugins/) ships two Agent-Skills plugins —
-`restact-client` (drive any live REST:ACT server: discovery, auth, publishing verbs — and on Claude
-Code, a bundled MCP server with live `mcp__restact__*` tools) and `restact-builder` (embed the
-host, build verb-based apps, validate conformance) — installable in Claude Code (`/plugin
-marketplace add stackumi/restactd`), Codex CLI, and Cursor ([`plugins/README.md`](plugins/README.md)).
-See **[`DEMO.md`](DEMO.md)** for a live, human-runnable walkthrough: seed a real book library,
-install `restact-client`, and watch an agent forge a new verb over MCP to answer a question no
-existing tool can.
-
-## Repository layout
-
-| Path | What |
-|---|---|
-| [`spec/decisions/`](spec/decisions/) | The ADRs. The protocol specification lives in [stackumi/restact-specs](https://github.com/stackumi/restact-specs). |
-| [`wit/`](wit/) | The frozen `rest-act:plugin@0.1.0` WIT world - the host/guest contract. |
-| [`openapi/`](openapi/) | The `x-restact` OpenAPI 3.1 extension for describing verbs + its schema. |
-| [`host/`](host/) | Rust reference server (axum + Wasmtime): management + invocation planes. |
-| [`sdk/`](sdk/) | Guest SDK guidance for writing verbs (Rust first). |
-| [`examples/`](examples/) | Sample verbs - `:wordCount`, `:summarize`, [`render-html`](examples/render-html/) (renders these docs from object data), and the security-spine demos. |
-| [`conformance/`](conformance/) | Black-box conformance suite for any compliant server. |
-| [`mcp/`](mcp/) | verbsmith, the MCP bridge: exposes a REST:ACT host's verbs as MCP tools and its objects as MCP resources ([`mcp/CLAUDE.md`](mcp/CLAUDE.md)). |
-| [`site/`](site/) | Website + interactive playground (opt-in, `RESTACT_BUILTIN_SITE=1` — `make run` sets it): author, deploy, and load/edit verbs, and browse/seed object data - a full build-and-test loop. |
-| [`scripts/`](scripts/) | Bootstrap, builds, and the black-box test suites. |
-| [`plugins/`](plugins/) | AI-agent skills (Claude Code plugin marketplace + Codex/Cursor `.agents/skills`). |
-| [`Makefile`](Makefile) | Consolidated commands (`make help`) - build, run, test, CI gates, Docker. |
-| [`Dockerfile`](Dockerfile) | Multi-stage build of a slim, non-root container image of the host. |
-
-## Status
-
-Phases 1–6 are substantially complete: a security-aware reference spike, the Internet-Draft, the
-frozen WIT contract (`rest-act:plugin@0.1.0`) and `x-restact` OpenAPI extension, a feature-complete
-reference host (addressing/resolution, RFC 9457 errors, discovery, durable content-addressed
-storage, OIDC/JWKS bearer-token verification (RS256/ES256, plus HS256 + trusted-header) with a MOO
-policy + runs-as-caller, per-call capability
-attenuation, per-tenant quotas, the `:verb/{code,policy,meta}` management plane, conditional
-requests, idempotency, async operations, a generated OpenAPI 3.1 document of the live surface at
-`GET /openapi.json` ([ADR-0054](spec/decisions/0054-discovery-advertised-openapi.md)), and a
-pluggable `Executor` seam with a process-isolation backend), a black-box conformance suite that
-passes on **both** executor backends, a server-side
-**JavaScript verb tier** interpreted by an embedded QuickJS runner
-([ADR-0024](spec/decisions/0024-js-scripting-embed-interpret.md)), and an interactive website. The
-gated **object-data capability**
-([ADR-0023](spec/decisions/0023-object-data-capability.md)) lets verbs read and write the data of
-the object they're bound to (`get`/`set`/`get-at`) and exposes a minimal data plane, dogfooded by
-rendering this project's own docs through a sandboxed verb (`docs/<name>:renderHTML`; see
-[`/docs.html`](site/docs.html), which needs `RESTACT_BUILTIN_SITE=1`). The ambient
-**caller-identity capability**
-([ADR-0027](spec/decisions/0027-caller-identity-capability.md)) lets a verb read its runs-as-caller
-(`subject`/`roles`/`scopes`/`claim`) across all three tiers, for audit and per-user data. Remaining
-deferred work is tracked as [GitHub issues](https://github.com/stackumi/restactd/issues).
-
-## Key design choices
-
-- **URL convention:** AIP-136 colon separator (`/resource/{id}:verb`).
-- **Runtime:** Wasmtime (WASI 0.2 Component Model), Cranelift, epoch interruption + fuel + memory limits.
-- **Trust model:** untrusted end-user uploads from day one (sandbox + quotas + 3-party authority).
-- **Portability:** an `Executor` seam lets the same verb run in-process or on a cloud sandbox.
+| [Getting started](docs/getting-started.md) | the first run, step by step |
+| [Authoring verbs](docs/authoring-verbs.md) | writing verbs in Rust, JavaScript and Python |
+| [HTTP API](docs/http-api.md) | every route, header and status |
+| [Configuration](docs/configuration.md) | environment variables, security, the production checklist |
+| [Building applications](docs/building-applications.md) | embedding restactd |
+| [Architecture](docs/architecture.md) | how the host is put together |
+| [Development](docs/development.md) | building, testing, Docker, the [repository layout](docs/development.md#repository-layout) |
+| [Decisions](spec/decisions/README.md) | the architecture decision records, with a generated index |
+| [Specification](https://github.com/stackumi/restact-specs) | the draft, concepts and registries |
 
 ## Contributing
 
-Tests are the source of truth - extend [`scripts/spike-smoke.sh`](scripts/) (fast, local) and the
-[conformance suite](conformance/) when you change observable behavior; both must stay green on both
-executor backends. Record non-obvious design decisions as an [ADR](spec/decisions/). See
-[docs/development.md](docs/development.md) for the full workflow and conventions.
+`make bootstrap` installs the toolchain, `cargo-component`, `wasm-tools`, `wac`, `wkg` and the git
+hooks. `make help` lists the targets, `make ci` runs the full gate set, `make smoke` runs the fast
+black-box suite and `make suites` runs the rest.
+
+A behavior change extends `scripts/spike-smoke.sh` and the conformance suite, and both must pass
+on both executor backends. A non-obvious design decision gets an ADR. See
+[Development](docs/development.md).
+
+## Security
+
+restactd treats every upload as hostile; [Configuration](docs/configuration.md#security) lists the
+defenses.
+
+Report vulnerabilities privately through GitHub private vulnerability reporting (this repository's
+Security tab), not in a public issue. A `SECURITY.md` will follow.
+<!-- TODO(stackumi/restactd#357): link SECURITY.md -->
 
 ## License
 
-Provisionally `Apache-2.0 OR MIT` (to be confirmed before public release).
+<!-- TODO(stackumi/restactd#357): add LICENSE -->
+*No license file yet. The crates declare `Apache-2.0 OR MIT`, not yet final.*

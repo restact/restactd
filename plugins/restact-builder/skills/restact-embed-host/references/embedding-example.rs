@@ -10,7 +10,7 @@
 //   edition = "2021"
 //
 //   [dependencies]
-//   restactd = { path = "../rest_act/host" }   # or a rev-pinned git dep; NOT on crates.io
+//   restactd = { path = "../restactd/host" }   # or a rev-pinned git dep; NOT on crates.io
 //   anyhow       = "1"
 //   serde_json   = "1"
 //

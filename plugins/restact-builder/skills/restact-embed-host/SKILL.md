@@ -35,7 +35,7 @@ substrate for *user-programmable products*.
 
 ```toml
 [dependencies]
-restactd = { path = "../rest_act/host" }   # or a git dep (rev-pinned)
+restactd = { path = "../restactd/host" }   # or a git dep (rev-pinned)
 anyhow = "1"
 ```
 
