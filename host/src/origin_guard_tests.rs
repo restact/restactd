@@ -10,19 +10,19 @@ fn parse_allowed_hosts_grammar() {
     for raw in [None, Some(""), Some("  ")] {
         let a = HostAllowlist::parse(raw).unwrap();
         assert!(!a.is_configured(), "{raw:?} must not count as configured");
-        assert!(a.allows("localhost"));
-        assert!(!a.allows("a.example"));
+        assert!(a.permits("localhost"));
+        assert!(!a.permits("a.example"));
     }
     let a = HostAllowlist::parse(Some("a.example, B.Example")).unwrap();
     assert!(a.is_configured());
-    assert!(a.allows("a.example:1"));
-    assert!(a.allows("b.example"));
+    assert!(a.permits("a.example:1"));
+    assert!(a.permits("b.example"));
     for ok in ["[::1]", "[2001:db8::1]", "192.168.1.5"] {
         HostAllowlist::parse(Some(ok)).unwrap_or_else(|e| panic!("{ok:?} must parse: {e}"));
     }
     let star = HostAllowlist::parse(Some("*")).unwrap();
     assert!(star.is_configured());
-    assert!(star.allows("anything.example:9"));
+    assert!(star.permits("anything.example:9"));
     assert!(star.rmcp_hosts().is_none(), "`*` disables rmcp's check");
 
     for bad in [
@@ -41,16 +41,16 @@ fn parse_allowed_hosts_grammar() {
 }
 
 #[test]
-fn allows_matches_host_part_only() {
+fn permits_matches_host_part_only() {
     let a = HostAllowlist::parse(Some("a.example")).unwrap();
-    assert!(a.allows("a.example"));
-    assert!(a.allows("a.example:8080"));
-    assert!(a.allows("A.EXAMPLE:1"));
-    assert!(a.allows("localhost:9"));
-    assert!(a.allows("[::1]:80"));
-    assert!(!a.allows("localhost."), "no trailing-dot stripping");
-    assert!(!a.allows("127.0.0.2"), "only 127.0.0.1 is built in");
-    assert!(!a.allows("b.example"));
+    assert!(a.permits("a.example"));
+    assert!(a.permits("a.example:8080"));
+    assert!(a.permits("A.EXAMPLE:1"));
+    assert!(a.permits("localhost:9"));
+    assert!(a.permits("[::1]:80"));
+    assert!(!a.permits("localhost."), "no trailing-dot stripping");
+    assert!(!a.permits("127.0.0.2"), "only 127.0.0.1 is built in");
+    assert!(!a.permits("b.example"));
 }
 
 #[test]
@@ -77,10 +77,10 @@ fn cors_origins_parse_matches_cors_layer() {
 #[test]
 fn ipv6_entries_are_canonicalized_and_ports_named() {
     let a = HostAllowlist::parse(Some("[2001:0db8::1]")).unwrap();
-    assert!(a.allows("[2001:db8::1]:80"));
+    assert!(a.permits("[2001:db8::1]:80"));
     let m = HostAllowlist::parse(Some("[::ffff:102:304]")).unwrap();
-    assert!(m.allows("[::ffff:102:304]:80"), "the hex form browsers send");
-    assert!(m.allows("[::ffff:1.2.3.4]"));
+    assert!(m.permits("[::ffff:102:304]:80"), "the hex form browsers send");
+    assert!(m.permits("[::ffff:1.2.3.4]"));
     assert!(m.rmcp_hosts().unwrap().iter().any(|h| h == "[::ffff:102:304]"));
     let e = HostAllowlist::parse(Some("[::1]:8080")).expect_err("port after bracket");
     assert!(e.contains("port"), "{e}");

@@ -78,7 +78,7 @@ impl HostAllowlist {
     }
 
     /// May a `Host` / request-target authority (`name[:port]`) be served? Port ignored.
-    pub(crate) fn allows(&self, authority: &str) -> bool {
+    pub(crate) fn permits(&self, authority: &str) -> bool {
         if self.any {
             return true;
         }
@@ -273,7 +273,7 @@ pub(crate) async fn host_guard(State(state): State<Arc<AppState>>, req: Request,
         }
     }
     for a in &authorities {
-        if !list.allows(a) {
+        if !list.permits(a) {
             warn_refused_once("Host", a);
             return problem(
                 StatusCode::FORBIDDEN,
