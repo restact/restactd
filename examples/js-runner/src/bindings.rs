@@ -755,7 +755,7 @@ pub mod rest_act {
         ///
         /// Added as a NEW, separately-gated interface in the SAME package: the frozen
         /// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds
-        /// in world.wit are unchanged, so already-compiled components keep linking (their
+        /// in world.wit keep their contract, so already-compiled components keep linking (their
         /// imports are untouched). Deny-by-default falls out for free: only a verb whose
         /// world IMPORTS `object` can reach it, exactly as for `compose`.
         /// Object-graph data access: read/write the bound object's declared data
