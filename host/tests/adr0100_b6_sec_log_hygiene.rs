@@ -1292,7 +1292,7 @@ fn sec_p1_auto_create_failed_is_one_escaped_record() {
     );
     assert_one_escaped_record(
         &stderr,
-        "warning: auto-create object 'ac/x\\x0afatal\\x20c7sforged' failed: trap: Is a directory (os error #)",
+        "warning: auto-create object 'ac/x\\x0afatal\\x20c7sforged' failed: unavailable: the object store could not be written: Is a directory (os error #)",
         true,
     );
 }
@@ -1304,7 +1304,7 @@ fn sec_p1_auto_create_failed_ordinary_path_byte_identical() {
     }
     let stderr = auto_create_failure("ac/plain:go", "warning: auto-create object 'ac/plain'");
     let expected =
-        "warning: auto-create object 'ac/plain' failed: trap: Is a directory (os error #)";
+        "warning: auto-create object 'ac/plain' failed: unavailable: the object store could not be written: Is a directory (os error #)";
     assert!(
         has_masked_line(&stderr, expected),
         "expected {expected:?} (os-error masked); full stderr:\n{stderr}"

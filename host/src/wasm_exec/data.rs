@@ -2825,14 +2825,41 @@ pub(super) fn acl_owner_of(attrs: &BTreeMap<String, String>, creator: Option<&st
     }
 }
 
+thread_local! {
+    /// `Some` while a caller runs under [`capture_store_fault`]; the inner `Option` is the
+    /// first io cause [`store_fault`] saw.
+    static STORE_FAULT_CAPTURE: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` (synchronous, same thread) with [`store_fault`]'s stderr line suppressed, and return
+/// the first io cause it would have logged. The caller must then log exactly one record that
+/// carries that cause, so a failure is never recorded twice (restact#205).
+pub(crate) fn capture_store_fault<T>(f: impl FnOnce() -> T) -> (T, Option<String>) {
+    let prev = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().replace(None));
+    let out = f();
+    let cause = STORE_FAULT_CAPTURE.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev)).flatten();
+    (out, cause)
+}
+
 /// restact#205: an object-store I/O failure on a non-guest path. The client gets a
 /// fixed `503` message (a store error can name internal hosts); the error goes to the
 /// log with the escaped path and no record content.
 pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeError {
-    tracing::warn!(
-        "object store {op} failed for '{}': {e}",
-        crate::egress::escape_field(path)
-    );
+    // Inside `capture_store_fault` the caller owns the one stderr record for this failure
+    // (the deploy's auto-create warning), so the cause is handed over instead of logged.
+    let captured = STORE_FAULT_CAPTURE.with(|c| match c.borrow_mut().as_mut() {
+        Some(slot) => {
+            slot.get_or_insert_with(|| e.to_string());
+            true
+        }
+        None => false,
+    });
+    if !captured {
+        tracing::warn!(
+            "object store {op} failed for '{}': {e}",
+            crate::egress::escape_field(path)
+        );
+    }
     InvokeError::Unavailable(format!("the object store could not be {}", if op == "read" { "read" } else { "written" }))
 }
 

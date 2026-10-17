@@ -1029,8 +1029,10 @@ async fn upload_module_inner(
         })
         .map_err(GateOrDeploy::Deploy)?;
         if let Some(obj) = auto_obj {
-            let put = crate::delegation::with_request_actor(req_actor, || {
-                exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None)
+            let (put, cause) = crate::wasm_exec::capture_store_fault(|| {
+                crate::delegation::with_request_actor(req_actor, || {
+                    exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None)
+                })
             });
             if let Err(e) = put {
                 // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix B-2(a)):
@@ -1045,7 +1047,12 @@ async fn upload_module_inner(
                 // (`escape_for_audit`, never `.to_string()` echoed raw) so
                 // every embedded newline anywhere in it is closed.
                 let obj = crate::egress::escape_field(&obj);
-                let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
+                // restact#205: the store-fault cause (operators need it) rides this one record.
+                let e = match cause {
+                    Some(c) => format!("{e}: {c}"),
+                    None => e.to_string(),
+                };
+                let e = crate::egress::escape_for_audit(&e).into_owned();
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_MGMT,
                     "warning: auto-create object '{obj}' failed: {e}"
