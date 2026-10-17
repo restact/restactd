@@ -163,10 +163,11 @@ features and runs against any compliant server.
 - **Frozen contract.** The WIT world `rest-act:plugin@0.1.0` (`wit/world.wit`) is frozen — don't
   break it. New capabilities are added **additively** in the same package (e.g. `wit/object.wit`'s
   `object` interface + `plugin-object`/`plugin-object-compose` worlds, ADR-0023) so existing
-  components keep linking; `world.wit` itself stays byte-unchanged. The host binds the superset world.
+  components keep linking. Nothing in `world.wit` changes; comment-only edits are allowed until outside
+  adopters exist, then it is byte-unchanged (ADR-0116). The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.
-- **Decisions** live in `spec/decisions/` (ADRs 0001–0114; frontmatter + a generated index, `make adr-check`); deferred work is a GitHub issue (`gh issue create`: one type label, an `area:*` label, the Project's Program field; never a markdown row or a `D-` id; close with `Closes #n`; see `DEFERRED.md`). When you
+- **Decisions** live in `spec/decisions/` (ADRs 0001–0116; frontmatter + a generated index, `make adr-check`); deferred work is a GitHub issue (`gh issue create`: one type label, an `area:*` label, the Project's Program field; never a markdown row or a `D-` id; close with `Closes #n`; see `DEFERRED.md`). When you
   make a non-obvious design decision, add/extend an ADR.
 - **Worker stdout is sacred:** in the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Don't `println!` on that path.

@@ -54,7 +54,7 @@ Later additive growth: `set-at`/`shape`/`shape-at` ([ADR-0033](0033-object-capab
 
 ### Sub-decisions
 
-1. **Packaging: same package, and `0.1.0` is byte-frozen.** `world.wit` (`rest-act:plugin@0.1.0`) is
+1. **Packaging: same package, and `0.1.0` is frozen** ([ADR-0116](0116-wit-freeze-scope.md) scopes the freeze: contract now, byte-for-byte once outside adopters exist). `world.wit` (`rest-act:plugin@0.1.0`) is
    unchanged; `object` and the new worlds live in `wit/object.wit` **within the same package**. A
    sibling package (`rest-act:object@0.1.0`) validated under `wasm-tools`, but `cargo-component` 0.21
    would not resolve the local cross-package dependency for target-world merging. Bumping `plugin` to
