@@ -3507,7 +3507,8 @@ async fn m4_the_delegated_label_does_not_leak_onto_a_schedule_firing() {
 }
 
 /// Minor 2 / G11: a composition hop of a delegated request is `delegated` too.
-#[tokio::test(flavor = "multi_thread")]
+// Current-thread on purpose: `install_capture` is a thread-local default, so a multi-thread runtime can poll the hop span on a worker that never sees it (restact#339).
+#[tokio::test]
 async fn m4_a_composed_hop_of_a_delegated_request_is_labelled_delegated() {
     let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
     let Some(w) = W::new(store) else {
