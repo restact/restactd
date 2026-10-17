@@ -17,12 +17,16 @@
 #   release — aggregates the four tarballs, generates ONE checksums.txt
 #             (`sha256sum` format), and attaches everything to the GitHub
 #             Release for the tag.
+#
+# workflow_dispatch runs the build matrix only (a runner-image check); the
+# release job runs for `v*` tags alone.
 
 name: release
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -89,6 +93,7 @@ jobs:
 
   release:
     name: publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
