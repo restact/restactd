@@ -165,7 +165,7 @@ ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh, the docs-only 
 ci-static: check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-bindings openapi-validate js-test ci-classify-test adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
 
 .PHONY: ci
-ci: ci-static clippy clippy-otel test test-runners deny secrets-scan plugins-check ## Run the full CI gate set (static + lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-bindings openapi-validate js-test ci-classify-test clippy clippy-otel test test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke

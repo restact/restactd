@@ -8,25 +8,36 @@
 # Anything else — an unknown path, an empty list, a blank line — is `heavy=true`: a mistake here
 # must cost minutes, never a silently skipped gate.
 #
-# Skip-list (each entry verified 2026-10-17 as read by NO heavy job: no `include_str!`, no
-# fixture, no script and no black-box suite reads it; the always-running `static` and
-# `plugins-static` jobs still cover the ones that lint it):
-#   docs/**              prose + design assets; read only by plugins-check (plugins-static, always runs),
-#                        check-old-name (static) and seed-docs.sh (manual; no CI step calls it)
-#   spec/decisions/**    ADRs; read only by adr-check and check-old-name (static)
-#   .claude/**           agent/skill/hook config; read by nothing in CI except check-old-name (static)
-#   *.md at the top level (README, CLAUDE, AGENTS, DEFERRED, DEMO, TODO)   no crate includes them
-#   LICENSE* at the top level
-# Deliberately NOT on the list: mcp/**/*.md (mcp/src/guide.rs include_str!s its guide), plugins/**
-# (plugins-e2e drives the shipped scripts and skills), openapi/**, site/**, wit/**, .github/**,
-# scripts/**, Makefile, Cargo.*, and every source file.
+# Skip-list. Evidence, from an rg sweep of host/, conformance/, mcp/, scripts/, plugins/tools,
+# sdk/, examples/, site/ and the Makefile for readers of each path (2026-10-17):
+#   docs/<subdir>/**    skippable. Nothing opens a docs subdirectory: bootstrap.rs seeds docs/ with
+#                       a NON-recursive read_dir, and no test or script names docs/design, images,
+#                       notes or graft-concepts (the only hits are comments and the rebrand excludes).
+#   spec/decisions/NNNN-*.md   skippable EXCEPT 0100-observability-tracing-otlp.md, which
+#                       host/tests/adr0100_c9_table.rs parses. No other test, script or crate opens
+#                       an ADR; scripts/adr-index.py and test-adr-index.sh read them all, but only in
+#                       the always-running `static` job.
+#   .claude/**          skippable. Nothing reads it except check-old-name (`static`).
+#                       `.claude-plugin/` is a different directory and stays heavy.
+#   top-level *.md, LICENSE, LICENSE.*, LICENSE-*   skippable. No include_str!, read_to_string, cat or
+#                       fixture path names a root-level markdown file.
+# Deliberately HEAVY, because a heavy job reads them:
+#   docs/*.md           bootstrap.rs (boot-time seed of every top-level docs/*.md into each suite
+#                       host), scripts/spike-smoke.sh (renders docs/architecture.md under the 2 s
+#                       deadline) and http_tests.rs (docs/README.md)
+#   spec/decisions/README.md   http_tests.rs adr0106 site-disclosure test
+#   mcp/**/*.md         mcp/src/guide.rs include_str!s its guide
+# and plugins/**, openapi/**, site/**, wit/**, .github/**, scripts/**, Makefile, Cargo.*, sources.
 set -eu
 
 skippable() {
   case "$1" in
-    docs/*|spec/decisions/*|.claude/*) return 0 ;;
-    */*) return 1 ;;                        # any other nested path is heavy
-    *.md|LICENSE|LICENSE.*|LICENSE-*) return 0 ;;   # top-level files only (no '/')
+    \"*) return 1 ;;                                       # a git-quoted path: unusual, so heavy
+    spec/decisions/0100-observability-tracing-otlp.md) return 1 ;;
+    spec/decisions/[0-9][0-9][0-9][0-9]-*.md) case "${1#spec/decisions/}" in */*) return 1 ;; *) return 0 ;; esac ;;
+    docs/*/*|.claude/*) return 0 ;;                        # docs/<subdir>/..., never top-level docs/*.md
+    */*) return 1 ;;                                       # any other nested path is heavy
+    *.md|LICENSE|LICENSE.*|LICENSE-*) return 0 ;;          # top-level files only (no '/')
   esac
   return 1
 }

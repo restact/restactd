@@ -4,8 +4,11 @@
 # Job graph (`make ci-static` mirrors `static`; `make ci` covers every gate here):
 #   classify       arc-light   decides `heavy`: pushes and manual runs are always heavy, a PR is heavy
 #                              unless EVERY changed path is on scripts/ci/classify-changes.sh's skip-list
-#                              (docs, ADRs, top-level *.md, .claude). Docs-only PRs skip the heavy jobs.
-#   static         arc-light   always runs, docs-only PRs included: toolchain-pin / old-name / bin-name /
+#                              (docs/<subdir>/**, ADRs no test reads, .claude/**, top-level *.md and
+#                              LICENSE*; top-level docs/*.md and spec/decisions/README.md stay heavy
+#                              because bootstrap/spike-smoke/tests read them). A classify failure
+#                              runs everything heavy. Docs-only PRs skip the heavy jobs.
+#   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the OpenAPI x-restact validator, the playground
 #                              JS tests, adr-check and the classify self-test. Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
@@ -20,7 +23,8 @@
 #   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container).
 #   otel           arc-restact heavy, needs lint-test: the `otel` feature's clippy + tests.
 #
-# `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
+# The four heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
+# lint-test starts nothing). `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
 # anyway, so a clippy or unit-test failure now stops the ~50 minutes behind it for free.
 #
 # Runners (self-hosted ARC on discovery): the heavy jobs run on `arc-restact` (one runner, 6
@@ -70,33 +74,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0   # a PR diff needs the merge base, not just the tip
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}   # only a PR diff needs the merge base
       - id: c
+        shell: bash
         env:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -eu
-          if [ "$EVENT" != pull_request ]; then
-            echo "heavy=true" | tee -a "$GITHUB_OUTPUT"   # push to main / manual run: always the full gate
-            exit 0
-          fi
-          # --no-renames: a file moved out of a heavy path lists both ends, so the old path counts.
-          # A failed diff (shallow history, force-push) falls through to heavy=true, never a skip.
-          if ! git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" >changed.txt; then
-            echo "::warning::git diff failed; treating the change as heavy"
-            echo "heavy=true" | tee -a "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "changed paths:"; cat changed.txt
-          scripts/ci/classify-changes.sh <changed.txt | tee -a "$GITHUB_OUTPUT"
+        # The decision (push / manual / failed diff => heavy) lives in the script, which
+        # scripts/ci/test-classify-changes.sh covers; a failure here leaves `heavy` unset and the
+        # heavy jobs treat anything but an explicit 'false' as heavy.
+        run: scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
 
   # Static gates (restact#365): nothing here compiles a crate, boots a host or needs Docker, so
   # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
   static:
     name: static guards + openapi + playground + adr-check
     runs-on: arc-light
+    needs: classify
+    if: ${{ !cancelled() }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -148,11 +144,12 @@ jobs:
     name: clippy + unit tests
     runs-on: arc-restact
     needs: [classify]
-    if: needs.classify.outputs.heavy == 'true'
+    if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - name: cpu throttling probe (start)
+        continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -200,17 +197,19 @@ jobs:
         run: cargo test --manifest-path examples/py-runner/Cargo.toml
       - name: cpu throttling probe (end)
         if: always()
+        continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
 
   suites:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: arc-restact
     needs: [classify, lint-test]
-    if: needs.classify.outputs.heavy == 'true'
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: cpu throttling probe (start)
+        continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -467,6 +466,10 @@ jobs:
       # jq is preinstalled on ubuntu-latest.
       - name: mcp bridge black-box suites (mcp/scripts/m0..m10)
         run: make mcp-black-box
+      - name: cpu throttling probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
 
   # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).
   # Two gates: a fast static lint (frontmatter, path references, shellcheck,
@@ -474,15 +477,13 @@ jobs:
   # drives ONLY the shipped plugin scripts (discover/verify/mint/deploy/invoke/
   # preflight + the installer's lock semantics) against a locally built host —
   # so a wire-surface change breaks CI before it breaks a user's agent.
-      - name: cpu throttling probe (end)
-        if: always()
-        run: scripts/ci/cpu-probe.sh end
-
   plugins-static:
     name: agent plugins — skill lint + vendored drift
     # The org's shared light scale set (restact#344): no restactd, no verb, no Docker, so no wall-clock
     # deadline to protect. It fits beside any heavy job, so this no longer queues behind one.
     runs-on: arc-light
+    needs: classify
+    if: ${{ !cancelled() }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -495,11 +496,12 @@ jobs:
     name: agent plugins — e2e vs local host
     runs-on: arc-restact
     needs: [classify, lint-test]
-    if: needs.classify.outputs.heavy == 'true'
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: cpu throttling probe (start)
+        continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -519,6 +521,7 @@ jobs:
         run: make plugins-e2e
       - name: cpu throttling probe (end)
         if: always()
+        continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
 
   postgres:
@@ -534,7 +537,7 @@ jobs:
     # 127.0.0.1:5432 below still means the same thing it meant on a hosted runner.
     runs-on: arc-restact
     needs: [classify, lint-test]
-    if: needs.classify.outputs.heavy == 'true'
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
     timeout-minutes: 25
     services:
       postgres:
@@ -559,6 +562,7 @@ jobs:
         run: docker info
       - uses: actions/checkout@v7
       - name: cpu throttling probe (start)
+        continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -619,6 +623,7 @@ jobs:
         run: bash scripts/postgres-test.sh
       - name: cpu throttling probe (end)
         if: always()
+        continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
 
   otel:
@@ -631,11 +636,12 @@ jobs:
     # RESTACT_REQUIRE_JS=1 turns a missing runner into a failure, not a skip.
     runs-on: arc-restact
     needs: [classify, lint-test]
-    if: needs.classify.outputs.heavy == 'true'
-    timeout-minutes: 25
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - name: cpu throttling probe (start)
+        continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -653,6 +659,7 @@ jobs:
         run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
       - name: cpu throttling probe (end)
         if: always()
+        continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
 
   supply-chain:
@@ -660,6 +667,8 @@ jobs:
     # The shared light scale set, like plugins-static (restact#344): dependency-graph and history
     # scans only, nothing deadline-sensitive.
     runs-on: arc-light
+    needs: classify
+    if: ${{ !cancelled() }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7

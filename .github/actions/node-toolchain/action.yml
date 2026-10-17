@@ -10,7 +10,7 @@ runs:
       shell: bash
       run: |
         set -eu
-        v="$(sed -nE 's/^[[:space:]]*node[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' mise.toml | head -1)"
+        v="$(sed -nE '/^\[tools\]/,/^\[/{s/^[[:space:]]*node[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p}' mise.toml | head -1)"
         if [ -z "$v" ]; then
           echo "::error::no node version found in mise.toml's [tools]" >&2
           exit 1
