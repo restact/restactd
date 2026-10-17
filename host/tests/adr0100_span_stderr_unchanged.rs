@@ -273,6 +273,9 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
         .filter(|l| {
             !l.starts_with("telemetry:")
                 && !l.starts_with("REST:ACT host")
+                // ADR-0119: the compile cache's one boot line ("compile cache: <root>"),
+                // printed once by the parent at boot (workers get the root by hand-off).
+                && !l.starts_with("compile cache: ")
                 && !l.starts_with("[guest ")
                 // A fixed, environment-fact boot warning: this worktree has no
                 // built wasm DEMO artifact (confirmed before writing this
