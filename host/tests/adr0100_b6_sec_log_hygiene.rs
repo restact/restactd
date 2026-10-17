@@ -2812,3 +2812,64 @@ fn sec_f2_http_object_read_never_echoes_a_stored_value() {
         );
     }
 }
+
+/// restact#205: a deploy whose auto-create SUCCEEDS but whose `onCreate` hook hits a store
+/// fault on a foreign object must still log that fault, once. `vault/1`'s state file is a
+/// directory, so the hook's `setAt` fails in the store, not in the guest.
+#[test]
+fn auto_create_ok_but_hook_store_fault_is_still_logged_once() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
+        ("RESTACT_OBJECT_BINDING", "auto-create"),
+    ]);
+    let state = host.data_dir.join("state");
+    std::fs::create_dir_all(state.join(format!("{}.json", sha256_hex(b"vault/1")))).expect("blocker dir");
+    assert_eq!(
+        host.deploy_js(
+            "things/a:onCreate",
+            r#"function invoke(i){ try { obj.setAt("vault/1","k","v"); } catch(e) {} return "ok"; }"#
+        ),
+        201
+    );
+    // Presence control: the auto-create itself succeeded, so no auto-create warning is expected,
+    // and the hook's own store fault names its path.
+    let stderr = host.stderr_when(|s| s.contains("object store") && s.contains("'vault/1'"));
+    let n = stderr
+        .lines()
+        .filter(|l| l.contains("object store ") && l.contains(" failed for 'vault/1'"))
+        .count();
+    assert_eq!(n, 1, "exactly one store-fault record for the hook's write; full stderr:\n{stderr}");
+    assert!(
+        !stderr.contains("warning: auto-create object"),
+        "the auto-create itself succeeded; full stderr:\n{stderr}"
+    );
+}
+
+/// Control for the test above: the same blocked `vault/1` and the same hook body, invoked
+/// OUTSIDE any auto-create capture (a direct POST), logs the store fault. This proves the
+/// fixture really faults, so the red above is the swallowed record and not a dead fixture.
+#[test]
+fn hook_body_store_fault_fixture_logs_outside_the_auto_create_capture() {
+    let Some(runner) = js_runner() else { return };
+    let host = HostProc::start(&[
+        ("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8")),
+        ("RESTACT_OBJECT_BINDING", "implicit"),
+    ]);
+    let state = host.data_dir.join("state");
+    std::fs::create_dir_all(state.join(format!("{}.json", sha256_hex(b"vault/1")))).expect("blocker dir");
+    assert_eq!(
+        host.deploy_js(
+            "things/a:poke",
+            r#"function invoke(i){ try { obj.setAt("vault/1","k","v"); } catch(e) {} return "ok"; }"#
+        ),
+        201
+    );
+    assert_eq!(host.post("things/a:poke", "").0, 200);
+    let stderr = host.stderr_when(|s| s.contains(" failed for 'vault/1'"));
+    let n = stderr
+        .lines()
+        .filter(|l| l.contains("object store ") && l.contains(" failed for 'vault/1'"))
+        .count();
+    assert_eq!(n, 1, "fixture must produce one store-fault record; full stderr:\n{stderr}");
+}

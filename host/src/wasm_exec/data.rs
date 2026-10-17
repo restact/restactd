@@ -6590,4 +6590,101 @@ mod tests {
             assert_eq!(after.get("pub").map(String::as_str), Some("x"), "atomic={atomic}: {after:?}");
         }
     }
+
+    // ---- restact#205: `capture_store_fault` hands over ONLY the failure the caller logs ----
+
+    /// Run `f` under a subscriber that writes every event's formatted message to a buffer
+    /// (the llm.rs `with_default` pattern) and return that text.
+    fn logged(f: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt as _;
+        #[derive(Clone)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mk = {
+            let buf = buf.clone();
+            move || Buf(buf.clone())
+        };
+        let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(mk);
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), f);
+        let bytes = buf.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn io_err(msg: &str) -> std::io::Error {
+        std::io::Error::other(msg.to_string())
+    }
+
+    fn records_for(text: &str, path: &str) -> usize {
+        text.lines()
+            .filter(|l| l.contains(&format!("object store write failed for '{path}'")))
+            .count()
+    }
+
+    /// Finding 1: a fault inside a capture whose closure still returns Ok (e.g. a lifecycle
+    /// hook's `setAt` under the auto-create `put`) is nobody's to absorb: it must still log.
+    #[test]
+    fn capture_store_fault_ok_result_still_logs_the_fault_once() {
+        let text = logged(|| {
+            let (out, _cause) = capture_store_fault(|| {
+                let _ = store_fault("hook/faulted", "write", &io_err("disk gone"));
+                Ok::<(), ()>(())
+            });
+            assert!(out.is_ok());
+        });
+        assert_eq!(records_for(&text, "hook/faulted"), 1, "log was:\n{text}");
+        assert!(text.contains("disk gone"), "the io cause must be in the record:\n{text}");
+    }
+
+    /// Finding 1: the stash keeps only the first cause, so a second fault used to vanish.
+    #[test]
+    fn capture_store_fault_ok_result_logs_every_fault_not_just_the_first() {
+        let text = logged(|| {
+            let (_out, _cause) = capture_store_fault(|| {
+                let _ = store_fault("hook/one", "write", &io_err("first cause"));
+                let _ = store_fault("hook/two", "write", &io_err("second cause"));
+                Ok::<(), ()>(())
+            });
+        });
+        assert_eq!(records_for(&text, "hook/one"), 1, "log was:\n{text}");
+        assert_eq!(records_for(&text, "hook/two"), 1, "log was:\n{text}");
+    }
+
+    /// The property commit e55667b established, kept: a FAILED capture (the closure returns Err)
+    /// logs nothing here and returns its fault's cause for the caller's one record.
+    #[test]
+    fn capture_store_fault_err_result_is_absorbed_into_the_returned_cause() {
+        let text = logged(|| {
+            let (out, cause) = capture_store_fault(|| {
+                let _ = store_fault("auto/failed", "write", &io_err("no space"));
+                Err::<(), ()>(())
+            });
+            assert!(out.is_err());
+            assert!(cause.as_deref().is_some_and(|c| c.contains("no space")), "cause: {cause:?}");
+        });
+        assert_eq!(records_for(&text, "auto/failed"), 0, "log was:\n{text}");
+    }
+
+    /// Finding 2: a panicking closure must not leave the capture installed on a reused
+    /// blocking-pool thread (cf. HookDepthGuard, with_request_actor).
+    #[test]
+    fn capture_store_fault_is_cleared_when_the_closure_panics() {
+        let text = logged(|| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                capture_store_fault(|| -> () { panic!("native hook boom") })
+            }));
+            assert!(r.is_err());
+            let _ = store_fault("after/panic", "write", &io_err("later fault"));
+        });
+        assert_eq!(records_for(&text, "after/panic"), 1, "log was:\n{text}");
+    }
 }

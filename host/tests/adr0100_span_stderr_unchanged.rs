@@ -254,6 +254,21 @@ fn adr0100_b5_whole_tree_request_stderr_matches_the_known_line_prefix_allowlist_
         1,
         "exactly one telemetry: boot line expected; full stderr:\n{stderr}"
     );
+    // ADR-0119: exactly one compile-cache boot line, of the boot shape. A request-path line such
+    // as `compile cache: could not serialize a component: ..` must not pass for it.
+    let cache_lines = lines_starting_with(&stderr, "compile cache: ");
+    assert_eq!(
+        cache_lines.len(),
+        1,
+        "exactly one compile cache: boot line expected; full stderr:\n{stderr}"
+    );
+    let rest = cache_lines[0].strip_prefix("compile cache: ").unwrap_or_default();
+    assert!(
+        rest.starts_with("off") || (rest.starts_with('/') && !rest.contains(": ")),
+        "the compile cache line must be `compile cache: <absolute dir>` or `compile cache: off..`; \
+         got {:?}\nfull stderr:\n{stderr}",
+        cache_lines[0]
+    );
     let guest_lines = lines_starting_with(&stderr, "[guest stderr:logger log");
     assert_eq!(
         guest_lines.len(),
