@@ -177,7 +177,7 @@ pub mod rest_act {
             /// negotiated binary form) is carried at the HTTP layer, not here.
             pub type Payload = _rt::Vec<u8>;
         }
-        /// REST/ACT `llm` typed-connector capability (ADR-0095, part 1 of the
+        /// REST:ACT `llm` typed-connector capability (ADR-0095, part 1 of the
         /// typed-connector framework ADR-0095 D1 re-dispositions `rest-act:plugin/egress`
         /// into: one bounded, synchronous, TEXT-ONLY model completion per call, executed
         /// BY THE HOST through a governed connector object the caller names by path
@@ -188,7 +188,7 @@ pub mod rest_act {
         /// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
         /// package, exactly like `object` (ADR-0023) and `event` (ADR-0039): the frozen
         /// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds in
-        /// world.wit are byte-unchanged, so already-compiled components keep linking.
+        /// world.wit keep their contract, so already-compiled components keep linking.
         /// Deny-by-default falls out for free: only a verb whose world IMPORTS `llm` can
         /// reach it.
         ///
@@ -606,7 +606,7 @@ pub mod rest_act {
                 }
             }
         }
-        /// REST/ACT event-publish capability (ADR-0039, implementing ADR-0014).
+        /// REST:ACT event-publish capability (ADR-0039, implementing ADR-0014).
         ///
         /// A verb publishes a named event on a topic (an object path); the host appends
         /// it to the topic's in-memory event log and pushes it to live subscribers
@@ -617,7 +617,7 @@ pub mod rest_act {
         /// Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
         /// package, exactly like `object` (ADR-0023) and `identity` (ADR-0027): the
         /// frozen `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose`
-        /// worlds in world.wit are byte-unchanged, so already-compiled components keep
+        /// worlds in world.wit keep their contract, so already-compiled components keep
         /// linking. Deny-by-default falls out for free: only a verb whose world IMPORTS
         /// `event` can reach it, exactly as for `compose`/`object`.
         /// Event-publish capability: emit a named event on a topic. GATED — the host
@@ -745,7 +745,7 @@ pub mod rest_act {
                 }
             }
         }
-        /// REST/ACT object-data access capability (ADR-0023).
+        /// REST:ACT object-data access capability (ADR-0023).
         ///
         /// A verb reads and writes the declared data properties of the object it is
         /// bound to (`this`), ACL- and scope-aware (ADR-0020). This is the first member
@@ -755,7 +755,7 @@ pub mod rest_act {
         ///
         /// Added as a NEW, separately-gated interface in the SAME package: the frozen
         /// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds
-        /// in world.wit are unchanged, so already-compiled components keep linking (their
+        /// in world.wit keep their contract, so already-compiled components keep linking (their
         /// imports are untouched). Deny-by-default falls out for free: only a verb whose
         /// world IMPORTS `object` can reach it, exactly as for `compose`.
         /// Object-graph data access: read/write the bound object's declared data
@@ -2141,7 +2141,7 @@ pub mod rest_act {
                 }
             }
         }
-        /// REST/ACT caller-identity capability (ADR-0027).
+        /// REST:ACT caller-identity capability (ADR-0027).
         ///
         /// A read-only view of the authenticated caller (the runs-as-caller `Principal`,
         /// ADR-0008/ADR-0017/ADR-0026): subject, anonymity, roles, scopes, and scalar
@@ -2151,7 +2151,7 @@ pub mod rest_act {
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
         /// like `object` (ADR-0023): the frozen `host`/`compose`/`types` interfaces and
-        /// the `plugin`/`plugin-compose` worlds in world.wit are byte-unchanged, so
+        /// the `plugin`/`plugin-compose` worlds in world.wit keep their contract, so
         /// already-compiled components keep linking.
         ///
         /// AMBIENT, unlike the gated `compose`/`object`: identity reveals no new
@@ -2612,7 +2612,7 @@ pub mod rest_act {
         /// manifest. At runtime the host enforces the declared call graph,
         /// depth/fan-out/cycle limits, a single shared per-request resource budget, and
         /// capability attenuation (the callee receives a SUBSET of the caller's
-        /// authority — never more). See spec/concepts.md §8 and the draft §Composition.
+        /// authority — never more). See https://github.com/stackumi/restact-specs/blob/main/concepts.md §8 and the draft §Composition.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod compose {
             #[used]
@@ -2622,7 +2622,7 @@ pub mod rest_act {
             pub type Payload = super::super::super::rest_act::plugin::types::Payload;
             pub type InvocationError = super::super::super::rest_act::plugin::types::InvocationError;
             #[allow(unused_unsafe, clippy::all)]
-            /// Invoke another verb by its REST/ACT route id (e.g. "docs:wordCount").
+            /// Invoke another verb by its REST:ACT route id (e.g. "docs:wordCount").
             /// Returns the callee's output payload, or a structured error (including
             /// budget-exhausted / depth-exceeded / cycle-detected / not-declared).
             pub fn invoke(verb: &str, input: &[u8]) -> Result<Payload, InvocationError> {

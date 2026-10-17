@@ -106,9 +106,9 @@ The pin the bootstrap script above reads lives at
 is refreshed by hand after each release, not automatically:
 
 1. Push a `v*` tag. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
-   builds `verbsmith` for four targets (linux x86_64/aarch64, macOS
-   x86_64/aarch64, all native — no cross toolchain), packages each as
-   `verbsmith-<tag>-<target>.tar.gz`, and attaches all four tarballs plus one
+   builds `verbsmith` for three targets (linux x86_64/aarch64, macOS
+   aarch64, all native — no cross toolchain), packages each as
+   `verbsmith-<tag>-<target>.tar.gz`, and attaches all three tarballs plus one
    `checksums.txt` to the GitHub Release for that tag.
 2. Run `./plugins/tools/update-mcp-pins.sh <tag>` locally. It downloads the
    release's `checksums.txt` (`gh release download`, falling back to a plain
@@ -137,7 +137,8 @@ against a locally built host (`make plugins-e2e`):
   `check_discovery.py`, verb templates) from their canonical sources per
   [`tools/vendored.manifest`](tools/vendored.manifest). Never edit a vendored
   copy by hand.
-- `make plugins-check` — skill lint (frontmatter, path references, body
+- `make plugins-check` — skill lint (strict YAML frontmatter via PyYAML, which it
+  requires; path references, body
   budget), shellcheck, vendored-copy drift, and the `tools/sources.lock`
   sentinel: when a canonical doc (e.g. `docs/http-api.md`) changes, the check
   fails until the derived cheat-sheets are reviewed and re-blessed with

@@ -69,8 +69,8 @@ optional feature is **SKIPPED, not FAILED**. This is deliberate and load-bearing
 
 What is intrinsically **not** black-box testable and won't appear as a FAIL: MUSTs with no
 observable (a `GET` MUST NOT mutate state; TLS transport), and features the reference host itself
-doesn't advertise (higher consistency levels, JSON:API) — the suite SKIPs those and will exercise
-them against a server that does advertise them.
+doesn't advertise — the suite SKIPs those and will exercise them against a server that does
+advertise them.
 
 ## Non-negotiable rules
 

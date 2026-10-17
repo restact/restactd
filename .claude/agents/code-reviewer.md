@@ -31,7 +31,7 @@ findings go back to the orchestrator for re-dispatch.
 2. **Function purity and composition.** A `function` cannot mutate (`object.set`/`set-at`,
    `event.publish`, a function→action compose edge); shared budget is boundary-debited; limits
    (fuel/epoch/memory/wall) are clamped to the server ceilings, never self-granted.
-3. **Frozen contract and the standard.** `wit/world.wit` byte-unchanged; WIT additions additive;
+3. **Frozen contract and the standard.** no declaration in `wit/` changed (compare with comments stripped, ADR-0116); WIT additions additive;
    `openapi/x-restact-extension.schema.json` extended via `$defs` and validated; no behaviour the
    draft doesn't specify, and any normative change flagged as needing Chris's approval.
 4. **Discovery-gated and fail-closed.** New optional behaviour advertises a feature token, returns

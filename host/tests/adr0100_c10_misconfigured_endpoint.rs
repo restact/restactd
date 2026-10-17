@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use c7a_host::{free_port, HostProc};
 
-/// C.7a ruling 7's 2s shutdown bound + 2s slack for everything else between
+/// ADR-0100 D12's 2s shutdown bound + 2s slack for everything else between
 /// `kill -TERM` and process exit — the same derivation
 /// `adr0100_c7a_shutdown.rs` uses for its own `EXIT_BOUND`.
 const EXIT_BOUND: Duration = Duration::from_secs(4);

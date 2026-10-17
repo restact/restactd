@@ -177,7 +177,7 @@ pub mod rest_act {
             /// negotiated binary form) is carried at the HTTP layer, not here.
             pub type Payload = _rt::Vec<u8>;
         }
-        /// REST/ACT object-data access capability (ADR-0023).
+        /// REST:ACT object-data access capability (ADR-0023).
         ///
         /// A verb reads and writes the declared data properties of the object it is
         /// bound to (`this`), ACL- and scope-aware (ADR-0020). This is the first member
@@ -187,7 +187,7 @@ pub mod rest_act {
         ///
         /// Added as a NEW, separately-gated interface in the SAME package: the frozen
         /// `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds
-        /// in world.wit are unchanged, so already-compiled components keep linking (their
+        /// in world.wit keep their contract, so already-compiled components keep linking (their
         /// imports are untouched). Deny-by-default falls out for free: only a verb whose
         /// world IMPORTS `object` can reach it, exactly as for `compose`.
         /// Object-graph data access: read/write the bound object's declared data
@@ -1573,7 +1573,7 @@ pub mod rest_act {
                 }
             }
         }
-        /// REST/ACT caller-identity capability (ADR-0027).
+        /// REST:ACT caller-identity capability (ADR-0027).
         ///
         /// A read-only view of the authenticated caller (the runs-as-caller `Principal`,
         /// ADR-0008/ADR-0017/ADR-0026): subject, anonymity, roles, scopes, and scalar
@@ -1583,7 +1583,7 @@ pub mod rest_act {
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
         /// like `object` (ADR-0023): the frozen `host`/`compose`/`types` interfaces and
-        /// the `plugin`/`plugin-compose` worlds in world.wit are byte-unchanged, so
+        /// the `plugin`/`plugin-compose` worlds in world.wit keep their contract, so
         /// already-compiled components keep linking.
         ///
         /// AMBIENT, unlike the gated `compose`/`object`: identity reveals no new

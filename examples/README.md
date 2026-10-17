@@ -20,6 +20,9 @@ bindings` does it without compiling.
   `plugin-compose` that **composes** `word-count` (the composition pair): it exercises the declared
   call graph, shared budget, and capability attenuation. `scripts/spike-smoke.sh` deploys both
   (`docs:wordCount`, `docs:summarize`) and asserts the composed result.
+- **[`word-count-sdk/`](word-count-sdk)** and **[`summarize-sdk/`](summarize-sdk)** — the same
+  pair written with the [`restact-sdk`](../sdk/rust) crate ([ADR-0036](../spec/decisions/0036-rust-guest-sdk.md)):
+  a `Verb` impl and one `export_verb!` line. Built with plain `cargo build --target wasm32-wasip2`.
 
 ## Object-data capability
 
@@ -29,18 +32,25 @@ bindings` does it without compiling.
   styled HTML page (`produces=text/html`). The host's `bootstrap_docs` deploys it on `docs` and
   seeds `docs/*.md`, so the project's own documentation is rendered live by this verb (see
   `/docs.html`, which needs `RESTACT_BUILTIN_SITE=1`). Built by `scripts/build-examples.sh`.
+- **[`render-pdf/`](render-pdf)** — the same shape as `render-html`, rendering the `document`
+  property to a PDF (`application/pdf`) with a small hand-written PDF writer.
 
-## Spike test verbs (security spine)
+## Test and diagnostic verbs
 
 - **`demo/`** — a multi-mode verb the spike deploys under several routes to exercise the whole
   security spine (count/echo/log/loop/grow/call): limits, composition, cycle detection, attenuation.
 - **`netizen/`** — a verb that attempts `wasi:sockets`; uploaded only to prove the import
   allow-list rejects it (`403 disallowed-import`).
+- **`obj-probe/`** — a small command language over the `object` capability and composition
+  (`plugin-object-compose`), used to test data access and nested invocation.
+- **`identity-probe/`** — echoes the runs-as-caller principal through the ambient `identity`
+  capability (`plugin-identity`, [ADR-0027](../spec/decisions/0027-caller-identity-capability.md)).
+- **`lifecycle-hook/`** — an `onCreate`/`onChange`/`onDelete` hook that records its event payload on
+  a separate object ([ADR-0035](../spec/decisions/0035-lifecycle-hooks-on-crud.md)).
 
-## Planned
+## Language runners
 
-- **`profile-interaction/`** — the flagship social-media demo: a verb the *owner* uploads that runs
-  when a *visitor* interacts (three-party authority, [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) §7). The authority
-  *mechanics* are already exercised by `scripts/auth-test.sh` (owner-only execute, anonymous→401,
-  non-owner→403); the full demo awaits the events/triggers feature (server-initiated invocation,
-  ADR-0014), which is deferred.
+- **`js-runner/`** — the trusted QuickJS component that interprets uploaded JavaScript
+  ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)); build it with `scripts/build-js-runner.sh`.
+- **`py-runner/`** — the trusted monty component that interprets uploaded Python
+  ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md)); build it with `scripts/build-py-runner.sh`.

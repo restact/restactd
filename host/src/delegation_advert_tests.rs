@@ -2,7 +2,7 @@
 //! Written FIRST (TDD by dispatch order): each test that is not a labelled
 //! CONTROL fails today, on an assertion, for the reason in its doc comment.
 //!
-//! **The switch Task 6 flips.** Recognition (ruling 35), mounting (carry d) and
+//! **The switch Task 6 flips.** Recognition (ADR-0109 D4), mounting (carry d) and
 //! the `delegated-tokens` advertisement move together: they are all on exactly
 //! when the host can sign (`state.jwt_secret` is set) AND the operator has not
 //! switched delegation off. The operator's switch is `AppState.delegation_enabled`

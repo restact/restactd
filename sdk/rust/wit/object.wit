@@ -1,6 +1,6 @@
 package rest-act:plugin@0.1.0;
 
-// REST/ACT object-data access capability (ADR-0023).
+// REST:ACT object-data access capability (ADR-0023).
 //
 // A verb reads and writes the declared data properties of the object it is
 // bound to (`this`), ACL- and scope-aware (ADR-0020). This is the first member
@@ -10,7 +10,7 @@ package rest-act:plugin@0.1.0;
 //
 // Added as a NEW, separately-gated interface in the SAME package: the frozen
 // `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds
-// in world.wit are unchanged, so already-compiled components keep linking (their
+// in world.wit keep their contract, so already-compiled components keep linking (their
 // imports are untouched). Deny-by-default falls out for free: only a verb whose
 // world IMPORTS `object` can reach it, exactly as for `compose`.
 

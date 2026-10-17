@@ -137,7 +137,7 @@ scratch_bootstrap() {
 }
 
 # write_pins <dir> <tag> [sha]  — a pins.env fixture with the SAME sha for
-# all four targets (tests fix the platform to x86_64-unknown-linux-gnu via
+# all three targets (tests fix the platform to x86_64-unknown-linux-gnu via
 # FAKE_UNAME_S/M, so only that one is ever consulted).
 write_pins() {
   local dir="$1" tag="$2" sha="${3:-}"
@@ -145,7 +145,6 @@ write_pins() {
 VERBSMITH_RELEASE_TAG="$tag"
 SHA256_X86_64_UNKNOWN_LINUX_GNU="$sha"
 SHA256_AARCH64_UNKNOWN_LINUX_GNU="$sha"
-SHA256_X86_64_APPLE_DARWIN="$sha"
 SHA256_AARCH64_APPLE_DARWIN="$sha"
 EOF
 }
@@ -287,6 +286,40 @@ if [ -f "$CURL_LOG4" ]; then
   fail "unsupported-platform fallback: curl should never be invoked, but it was: $(cat "$CURL_LOG4")"
 else
   pass "unsupported-platform fallback: curl was never invoked"
+fi
+
+# ============================================================================
+# 4b. Intel macOS (Darwin x86_64) has no prebuilt -> cargo fallback, never a
+#     download, even if a stale pins file carries a sha for that triple.
+# ============================================================================
+S4B="$(scratch_bootstrap s4b-intel-mac)"
+write_pins "$(dirname "$S4B")" "v1.2.3" "deadbeef"
+printf 'SHA256_X86_64_APPLE_DARWIN="deadbeef"\n' >>"$(dirname "$S4B")/verbsmith-pins.env"
+CACHE4B="$(fresh_cache_home s4b-intel-mac)"
+CARGO_LOG4B="$TMP/s4b-cargo.log"
+CURL_LOG4B="$TMP/s4b-curl.log"
+
+out="$(env -i PATH="$STUB_PATH" HOME="$TMP" XDG_CACHE_HOME="$CACHE4B" \
+  CARGO_LOG="$CARGO_LOG4B" CURL_LOG="$CURL_LOG4B" \
+  FAKE_UNAME_S=Darwin FAKE_UNAME_M=x86_64 \
+  "$S4B" 2>"$TMP/s4b.err")"
+
+if [ "$out" = "cargo-fallback-verbsmith-ran" ]; then
+  pass "Darwin x86_64 falls back to cargo (stdout is only the exec'd binary's)"
+else
+  fail "Darwin x86_64 fallback: expected 'cargo-fallback-verbsmith-ran', got '$out' (stderr: $(cat "$TMP/s4b.err"))"
+fi
+if [ -f "$CURL_LOG4B" ]; then
+  fail "Darwin x86_64 fallback: curl should never be invoked, but it was: $(cat "$CURL_LOG4B")"
+else
+  pass "Darwin x86_64 fallback: curl was never invoked"
+fi
+# The reason must be the platform, not a failed download attempt: without gh or a token the
+# download path also lands in cargo, so only the logged reason tells the two apart.
+if grep -q 'unsupported platform (Darwin x86_64)' "$TMP/s4b.err"; then
+  pass "Darwin x86_64 fallback: reason is the unsupported platform"
+else
+  fail "Darwin x86_64 fallback: expected the 'unsupported platform' reason, stderr: $(cat "$TMP/s4b.err")"
 fi
 
 # ============================================================================

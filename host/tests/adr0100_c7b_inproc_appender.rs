@@ -195,7 +195,7 @@ fn c7b_inproc_appender_rules() {
     let before_ns = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos() as u64;
     emit_everything();
     let after_ns = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos() as u64;
-    // The bounded shutdown flush (ruling 7: 2 s) exports every pending batch.
+    // The bounded shutdown flush (ADR-0100 D12: 2 s) exports every pending batch.
     drop(guard);
 
     stub.wait_for(Duration::from_secs(10), |r| {

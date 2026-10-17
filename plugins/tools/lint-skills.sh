@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lint-skills.sh — keep the plugin skills honest. Checks every
 # plugins/*/skills/*/SKILL.md for:
-#   - YAML frontmatter with `name:` == the skill directory name
+#   - strictly valid YAML frontmatter (PyYAML) with `name:` == the skill directory name
 #   - a non-empty single-line `description:` (≤1024 chars) containing a
 #     "restact"/"REST:ACT" trigger word (Codex/Cursor match skills on it)
 #   - a body within the progressive-disclosure budget (≤200 lines)
@@ -44,9 +44,24 @@ lint_skill() {
     return
   fi
 
-  local name description
-  name="$(awk -v end="$fm_end" 'NR>1 && NR<end && /^name:/ {sub(/^name:[ ]*/, ""); print; exit}' "$skill_md")"
-  description="$(awk -v end="$fm_end" 'NR>1 && NR<end && /^description:/ {sub(/^description:[ ]*/, ""); print; exit}' "$skill_md")"
+  # Strict YAML parse (PyYAML): an unquoted `: ` in a description is invalid YAML (restact#350).
+  # name and description come from the parse (so quotes are not counted) and must be strings.
+  # A missing parser is a failure, never a skip.
+  local name description fields
+  name="" description=""
+  if ! python3 -c 'import yaml' 2>/dev/null; then
+    fail "$rel: python3 + PyYAML required for the strict frontmatter parse (apt install python3-yaml / pip install pyyaml)"
+  elif ! fields="$(awk -v end="$fm_end" 'NR>1 && NR<end' "$skill_md" | python3 -c '
+import sys, yaml
+d = yaml.safe_load(sys.stdin)
+n, s = d["name"], d["description"]
+assert isinstance(n, str) and isinstance(s, str) and "\n" not in n and "\n" not in s
+sys.stdout.write(n + "\x1f" + s)' 2>/dev/null)"; then
+    fail "$rel: frontmatter is not valid YAML with single-line string name and description (quote values containing ': ')"
+  else
+    name="${fields%%$'\x1f'*}"
+    description="${fields#*$'\x1f'}"
+  fi
 
   [ "$name" = "$skill_name" ] || fail "$rel: frontmatter name '$name' != directory name '$skill_name'"
   if [ -z "$description" ]; then

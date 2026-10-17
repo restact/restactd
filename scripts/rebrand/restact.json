@@ -1,6 +1,5 @@
 {
   "exclude": ["scripts/rebrand/*", "spec/decisions/0115-*", "*Cargo.lock", "*.wasm", "*.log",
-              "wit/*", "sdk/rust/wit/*", "examples/*/src/bindings.rs",
               "plugins/restact-client/skills/restact-http-basics/references/x-restact-extension.schema.json",
               "plugins/restact-client/skills/restact-http-basics/references/check_discovery.py",
               "plugins/restact-builder/skills/restact-conformance-validation/references/x-restact-extension.schema.json",

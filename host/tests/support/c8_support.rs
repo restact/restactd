@@ -408,7 +408,7 @@ pub fn is_trace_id(tid: &str) -> bool {
 }
 
 /// SIGTERM the host, wait (bounded) for it to exit — its `TelemetryGuard`
-/// drop flushes traces, metrics and logs within ruling 7's 2 s bound — then
+/// drop flushes traces, metrics and logs within ADR-0100 D12's 2 s bound — then
 /// return every request the stub received. Every pin reads the stub through
 /// this, AFTER the host is gone, so no absence assertion races a batch
 /// schedule and no presence assertion depends on one.

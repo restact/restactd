@@ -166,8 +166,8 @@ curl localhost:8080/healthz          # -> ok
   break it. New capabilities arrive as new, individually-gated worlds/interfaces.
 - **Strict `x-restact` schema.** [`openapi/x-restact-extension.schema.json`](../openapi/) is
   `additionalProperties: false`; extend via new `$defs`, then run the validator.
-- **Decisions live in ADRs.** [`spec/decisions/`](../spec/decisions/) (0001–0041). When you make a
-  non-obvious design decision, add or extend an ADR. Deferred work is a
+- **Decisions live in ADRs** in [`spec/decisions/`](../spec/decisions/), indexed in its README. When you
+  make a non-obvious design decision, add or extend an ADR. Deferred work is a
   [GitHub issue](https://github.com/stackumi/restactd/issues) (see [`DEFERRED.md`](../DEFERRED.md)).
 - **Worker stdout is sacred.** In the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Never `println!` on that path.

@@ -15,7 +15,7 @@
 //! run names the missing D6 behaviour and not a broken harness.
 //!
 //! **Which router.** Every request goes through [`crate::grants::test_router`]
-//! (recognition on; ruling 35). Every verb is a JavaScript source verb, so the
+//! (recognition on). Every verb is a JavaScript source verb, so the
 //! JS runner artifact is required (`make build-js-runner`); without it a test
 //! skips loudly, and `RESTACT_REQUIRE_JS=1` makes that a hard failure (the
 //! repo-wide convention).
@@ -1212,7 +1212,7 @@ async fn deleg_stamp_site_registration_firing_under_process_isolation() {
     site_registration(&w).await;
 }
 
-/// Stamped FUNCTIONS and composition hops (D6 c, ruling 14). Read-only pauses
+/// Stamped FUNCTIONS and composition hops (D6 c). Read-only pauses
 /// stamped actions and hooks only: a stamped `runs_as=owner` function keeps
 /// running for bob's `GET`, an anonymous `GET` and a composition hop. A DEAD
 /// grant pauses it for all three: `403 delegation-bound` for the two requests,
@@ -3507,7 +3507,8 @@ async fn m4_the_delegated_label_does_not_leak_onto_a_schedule_firing() {
 }
 
 /// Minor 2 / G11: a composition hop of a delegated request is `delegated` too.
-#[tokio::test(flavor = "multi_thread")]
+// Current-thread keeps the capture on one thread; the flake (restact#339) loses spans process-wide, so `install_capture` also rebuilds tracing's callsite interest cache (a mitigation).
+#[tokio::test]
 async fn m4_a_composed_hop_of_a_delegated_request_is_labelled_delegated() {
     let store: Arc<dyn Store> = Arc::new(crate::store::MemStore::new());
     let Some(w) = W::new(store) else {

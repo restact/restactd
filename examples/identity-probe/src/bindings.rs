@@ -97,7 +97,7 @@ static mut _RET_AREA: _RetArea = _RetArea(
 #[allow(dead_code, clippy::all)]
 pub mod rest_act {
     pub mod plugin {
-        /// REST/ACT caller-identity capability (ADR-0027).
+        /// REST:ACT caller-identity capability (ADR-0027).
         ///
         /// A read-only view of the authenticated caller (the runs-as-caller `Principal`,
         /// ADR-0008/ADR-0017/ADR-0026): subject, anonymity, roles, scopes, and scalar
@@ -107,7 +107,7 @@ pub mod rest_act {
         ///
         /// Added as a NEW interface in the SAME `rest-act:plugin@0.1.0` package, exactly
         /// like `object` (ADR-0023): the frozen `host`/`compose`/`types` interfaces and
-        /// the `plugin`/`plugin-compose` worlds in world.wit are byte-unchanged, so
+        /// the `plugin`/`plugin-compose` worlds in world.wit keep their contract, so
         /// already-compiled components keep linking.
         ///
         /// AMBIENT, unlike the gated `compose`/`object`: identity reveals no new

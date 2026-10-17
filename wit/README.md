@@ -22,11 +22,11 @@ A verb targets exactly one world; the world it targets *is* its capability manif
 | `plugin-object-llm` | `host`, `object`, `identity`, `llm` | `invoke` | data access **and** bounded model completions (`plugin-object` ⊕ gated `llm`; ADR-0095) |
 | `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | `invoke` | the full superset the reference host binds (data access, composition, event publish, **and** bounded model completions) |
 
-The `object` interface and the two `*-object*` worlds are defined additively in
-[`object.wit`](object.wit), the `identity` interface + `plugin-identity` world in
+The `object` interface and the `plugin-object` and `plugin-object-compose` worlds are defined
+additively in [`object.wit`](object.wit), the `identity` interface + `plugin-identity` world in
 [`identity.wit`](identity.wit), and the `llm` typed-connector interface + its three worlds in
 [`llm.wit`](llm.wit), **within the same `rest-act:plugin@0.1.0` package** — `world.wit`
-(the `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds) is byte-unchanged,
+(the `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds) keeps its contract,
 so already-compiled components keep linking. See
 [ADR-0023](../spec/decisions/0023-object-data-capability.md),
 [ADR-0027](../spec/decisions/0027-caller-identity-capability.md), and
@@ -39,9 +39,11 @@ additions rather than a version bump or a sibling package.
   against a compose world, and MUST refuse to link `compose` to a verb without it. Because
   Wasmtime wires only the imports a component declares, deny-by-default falls out for free: a
   verb that never imports `compose` can never reach it.
-- **`object`** — `get`/`set` the bound object's declared data properties; **gated** the same way
-  (ADR-0023). ACL-, scope- (`instance`/`shared`), and `final`-aware, evaluated against the
-  runs-as-caller principal. The first member of the "world"/object-graph capability tier.
+- **`object`** — `get`/`set` the bound object's declared data properties, plus `get-at`/`set-at`/
+  `set-at-if`, `shape`/`shape-at`, `get-bytes`/`get-bytes-at`, `query` and `path` (ADR-0033,
+  ADR-0053, ADR-0061, ADR-0071, ADR-0080); **gated** the same way (ADR-0023). ACL-,
+  scope- (`instance`/`shared`), and `final`-aware, evaluated against the runs-as-caller principal. The first member of the
+  "world"/object-graph capability tier.
 - **`identity`** — read-only view of the runs-as-caller principal (`subject`/`is-anonymous`/
   `roles`/`scopes`/`groups`/`claim`); **ambient** like `host`, not gated (ADR-0027). These reveal
   no new authority — the verb already executes *as* this caller — so they are linked with no
@@ -66,7 +68,7 @@ additions rather than a version bump or a sibling package.
 Targeting `plugin-compose` is therefore the composition declaration itself (it pairs with the
 runtime call-graph/budget/attenuation enforcement of the draft's §Composition and ADR-0009).
 
-Deny-by-default: there is no `wasi:filesystem` or `wasi:sockets` in either world. New capabilities
+Deny-by-default: there is no `wasi:filesystem` or `wasi:sockets` in any world. New capabilities
 (read-only request context, the visitor event object, scoped key-value, allow-listed egress) will
 be added in later versions as separate, individually-gated worlds/interfaces so a verb's world
 stays an exact, auditable capability manifest.
@@ -79,7 +81,7 @@ wasm-tools component wit wit/           # pretty-print / validate the package
 
 ## Versioning
 
-The package is **frozen at `0.1.0`** (Phase 3). The freeze split the earlier combined world — which
+The package is **frozen at `0.1.0`** (Phase 3; scope in [ADR-0116](../spec/decisions/0116-wit-freeze-scope.md)). The freeze split the earlier combined world — which
 imported `compose` unconditionally, contradicting the "composition is optional and gated" design
 (ADR-0009) — into the minimal `plugin` and the composition-enabled `plugin-compose` above. The
 reference host binds the superset (`plugin-object-compose-event-llm`, which transitively imports
