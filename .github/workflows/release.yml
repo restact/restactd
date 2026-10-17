@@ -12,9 +12,9 @@
 # publishes (see "Release ritual" in plugins/README.md) — deliberately not
 # automated here, so a human reviews the sha diff before it's trusted.
 #
-#   build   — matrix: native build (no cross toolchain) for four targets, each
+#   build   — matrix: native build (no cross toolchain) for three targets, each
 #             packaged as verbsmith-<tag>-<target>.tar.gz.
-#   release — aggregates the four tarballs, generates ONE checksums.txt
+#   release — aggregates the three tarballs, generates ONE checksums.txt
 #             (`sha256sum` format), and attaches everything to the GitHub
 #             Release for the tag.
 #
@@ -45,8 +45,6 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
           - target: aarch64-apple-darwin
             os: macos-14
     steps:

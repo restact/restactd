@@ -42,7 +42,7 @@ sha_var_name() {
   printf 'SHA256_%s' "$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')"
 }
 
-# detect_target -> one of the four pinned Rust target triples on stdout, or a
+# detect_target -> one of the three pinned Rust target triples on stdout, or a
 # nonzero exit on an unrecognized OS/arch (caller falls back to cargo).
 detect_target() {
   local os arch
@@ -58,7 +58,6 @@ detect_target() {
       ;;
     Darwin)
       case "$arch" in
-        x86_64) printf 'x86_64-apple-darwin' ;;
         arm64) printf 'aarch64-apple-darwin' ;;
         *) return 1 ;;
       esac
