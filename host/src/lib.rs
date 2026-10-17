@@ -135,6 +135,8 @@ mod delegation_advert_tests;
 #[cfg(test)]
 mod delegation_client_subject_tests;
 #[cfg(test)]
+mod fault_store_tests;
+#[cfg(test)]
 mod http_tests;
 #[cfg(test)]
 mod ownership_tests;
@@ -3344,6 +3346,10 @@ fn sse_subscribe(
             );
         }
     } else if state.exec.object_get(topic, principal).is_none() {
+        // restact#205: a store fault is a 503, not the denial's 404.
+        if state.exec.object_governance_fault(topic) {
+            return data_plane::store_fault_problem(topic);
+        }
         return problem(
             StatusCode::NOT_FOUND,
             "not-found",
@@ -3384,17 +3390,51 @@ fn sse_subscribe(
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
     let (replay, rx) = state.event_bus.subscribe(topic, after);
-    let replay_stream = tokio_stream::iter(replay.into_iter().map(event_to_sse));
-    let live = tokio_stream::wrappers::BroadcastStream::new(rx).map(|r| match r {
-        Ok(ev) => event_to_sse(ev),
+    // The per-event gate does blocking store I/O (a `get_attrs` per delivered event,
+    // plus the ancestor walk under inheritance) on the stream's task; it is bounded by
+    // the `sse_limiter` cap on concurrent streams (`RESTACT_MAX_SSE_STREAMS`).
+    let gate_exec = state.exec.clone();
+    let gate_subscriber = principal.clone();
+    let gate_host_topic = crate::wasm_exec::is_host_topic(topic);
+    let sse_admits = move |ev: &crate::events::Event| -> bool {
+        gate_host_topic
+            || matches!(
+                crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber),
+                Ok(()) | Err("no-pre-delete-snapshot")
+            )
+    };
+    let replay_stream = tokio_stream::iter(
+        // Only `onDelete` is re-gated in the replay: the open check above already made
+        // the read decision for every other event on this topic, and gating each
+        // retained event would multiply store reads by the ring size.
+        replay
+            .into_iter()
+            .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
+            .map(event_to_sse)
+            .collect::<Vec<_>>(),
+    );
+    // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
+    // below already does), so a reader revoked after open stops receiving the topic's
+    // events. Host topics have no backing object and were decided at open. A topic-self
+    // `onDelete` carrying NO pre-delete snapshot (every `onDelete` on PostgreSQL,
+    // ADR-0110 residual 1) is ADMITTED: the subscriber was read-gated at open, which is
+    // today's behavior for its own object's deletion (orchestrator decision; recorded
+    // in ADR-0110's residuals). A snapshot that denies the subscriber still suppresses.
+    let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
+        Ok(ev) => {
+            if !sse_admits(&ev) {
+                return None;
+            }
+            Some(event_to_sse(ev))
+        }
         // MIN-6: the subscriber fell behind and the bus dropped `n` events. Emit a
         // `gap` signal (instead of silently dropping it) so the client knows it
         // missed events and can reconnect with `Last-Event-ID` to replay the ring.
         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
             telemetry::facade::record_events_dropped(n);
-            Ok(axum::response::sse::Event::default()
+            Some(Ok(axum::response::sse::Event::default()
                 .event("gap")
-                .data(n.to_string()))
+                .data(n.to_string())))
         }
     });
     // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —

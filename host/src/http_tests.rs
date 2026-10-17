@@ -19890,3 +19890,384 @@ async fn c1_foreign_set_at_two_declared_members_atomic_invocation() {
     let (_, d) = get_as(&st, "/v1/pfor/1", &alice).await;
     assert!(d.contains("\"a\":\"1\"") && d.contains("\"b\":\"2\""), "{d}");
 }
+
+// =========================================================================
+// restact#205 / #308 pins (sec/object-core)
+// =========================================================================
+
+/// restact#205: an HS256 state with inheritance whose store is a [`FaultStore`].
+fn auth_state_inherit_faulty() -> (Arc<AppState>, Arc<crate::fault_store_tests::FaultStore>) {
+    let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+    let store: Arc<dyn crate::store::Store> = fs.clone();
+    let mut exec = WasmtimeExecutor::new(store).expect("exec");
+    exec.set_policy_inheritance(true);
+    let mut st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    Arc::get_mut(&mut st).expect("sole owner").policy_inheritance = true;
+    (st, fs)
+}
+
+/// restact#205 over HTTP: while a governing ancestor's record errors at the store,
+/// the object plane answers a 5xx (a store fault), never `200` with the public
+/// default and never the misleading `404`; a create under it is not accepted either.
+#[tokio::test]
+async fn issue_205_ancestor_store_fault_answers_5xx_not_the_public_default() {
+    let (st, fs) = auth_state_inherit_faulty();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/p1", &alice, br#"{"body":"SECRET205"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    // Control (no fault): the anchor hides ws/p1 from a stranger; the owner reads it.
+    assert_eq!(get_as(&st, "/v1/ws/p1", &bob).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&st, "/v1/ws/p1").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get_as(&st, "/v1/ws/p1", &alice).await.0, StatusCode::OK);
+
+    fs.fail_get_attrs("ws");
+    for (who, tok) in [("bob", Some(&bob)), ("anonymous", None)] {
+        let (s, body) = match tok {
+            Some(t) => get_as(&st, "/v1/ws/p1", t).await,
+            None => get(&st, "/v1/ws/p1").await,
+        };
+        assert!(!body.contains("SECRET205"), "{who}: the public default leaked the body: {body}");
+        assert!(
+            s.is_server_error(),
+            "{who}: an unreadable ancestor is a store fault (5xx), got {s} {body}"
+        );
+    }
+    assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
+    // A create under the unreadable anchor must not be accepted.
+    let s = put_json_as(&st, "/v1/ws/new1", &bob, br#"{"body":"sneak"}"#).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "a create under an unresolvable anchor is a 503");
+    fs.heal();
+    assert_eq!(get_as(&st, "/v1/ws/new1", &alice).await.0, StatusCode::NOT_FOUND, "nothing was stored");
+}
+
+/// A bodiless request with a bearer token (e.g. `DELETE`); returns the status.
+async fn send_method_as(state: &Arc<AppState>, method: &str, uri: &str, token: &str) -> StatusCode {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    send(state, req).await.0
+}
+
+/// Drain an SSE body until `quiet_ms` passes with no chunk (or it ends).
+async fn sse_drain(stream: &mut axum::body::BodyDataStream, quiet_ms: u64) -> String {
+    use tokio_stream::StreamExt;
+    let mut text = String::new();
+    while let Ok(Some(Ok(chunk))) =
+        tokio::time::timeout(std::time::Duration::from_millis(quiet_ms), stream.next()).await
+    {
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    text
+}
+
+/// Open an authenticated SSE subscribe on `topic` (exact, no `scope=subtree`).
+async fn sse_open_as(st: &Arc<AppState>, topic: &str, token: &str) -> axum::body::BodyDataStream {
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/{topic}"))
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(st).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "subscribe to {topic}");
+    resp.into_body().into_data_stream()
+}
+
+/// restact#308: an open exact-topic stream re-checks read PER EVENT. Bob may read
+/// `room/rev` when he subscribes; alice then revokes him; an event published after
+/// the revocation must not reach his still-open stream, while alice's stream (the
+/// proof the event was published and the stream machinery is live) gets it.
+#[tokio::test]
+async fn issue_308_exact_topic_stream_stops_delivering_after_read_revocation() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/room/rev",
+            &alice,
+            br#"{"k":"v","$policy":{"read":["owner","sub:bob"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let mut bob_stream = sse_open_as(&st, "room/rev", &bob).await;
+    let mut alice_stream = sse_open_as(&st, "room/rev", &alice).await;
+    // Drain the replay of the creating PUT's lifecycle event on both.
+    let _ = sse_drain(&mut bob_stream, 300).await;
+    let _ = sse_drain(&mut alice_stream, 300).await;
+
+    // Control: while bob may read, he receives live events.
+    st.event_bus.publish("room/rev", "before", "{\"n\":1}");
+    let b = sse_drain(&mut bob_stream, 400).await;
+    assert!(b.contains("before"), "control: bob receives events while he may read: {b:?}");
+    let _ = sse_drain(&mut alice_stream, 300).await;
+
+    // Alice revokes bob.
+    assert_eq!(
+        put_json_as(&st, "/v1/room/rev", &alice, br#"{"$policy":{"read":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(get_as(&st, "/v1/room/rev", &bob).await.0, StatusCode::NOT_FOUND, "bob is revoked");
+    // Drop whatever the revoking write itself published, then publish a guest event.
+    let _ = sse_drain(&mut alice_stream, 300).await;
+    let _ = sse_drain(&mut bob_stream, 300).await;
+    st.event_bus.publish("room/rev", "after", "{\"secret\":\"POST_REVOKE\"}");
+
+    // The owner's stream gets it: the intercept is live and the event was published.
+    let a = sse_drain(&mut alice_stream, 600).await;
+    assert!(a.contains("after"), "alice's stream receives the post-revocation event: {a:?}");
+    // The revoked reader's open stream must not.
+    let b = sse_drain(&mut bob_stream, 800).await;
+    assert!(
+        !b.contains("POST_REVOKE") && !b.contains("event: after") && !b.contains("event:after"),
+        "a revoked reader must stop receiving the topic's events: {b:?}"
+    );
+}
+
+/// restact#308 decision (orchestrator): a topic-self `onDelete` carrying NO
+/// pre-delete snapshot (every `onDelete` on PostgreSQL, ADR-0110 residual 1) is
+/// ADMITTED to an exact-topic subscriber who was gated at open. PASSES today and
+/// must keep passing once the per-event gate lands: it pins the carve-out so the
+/// gate cannot regress the subscriber's own object's deletion.
+#[tokio::test]
+async fn issue_308_topic_self_ondelete_without_a_snapshot_is_still_delivered() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/room/gone", &alice, br#"{"k":"v"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let mut bob_stream = sse_open_as(&st, "room/gone", &bob).await;
+    let _ = sse_drain(&mut bob_stream, 300).await;
+    // The object is deleted (as on a PG node, where the origin's own event carries no
+    // snapshot). Nothing reaches `st.event_bus` from this DELETE; the drain is a
+    // harmless guard, and only the hand-published marker frame below can satisfy the
+    // assertion.
+    assert_eq!(
+        send_method_as(&st, "DELETE", "/v1/room/gone", &alice).await,
+        StatusCode::NO_CONTENT
+    );
+    let _ = sse_drain(&mut bob_stream, 600).await;
+    // Now the PG shape: an onDelete with NO carried snapshot and a unique marker. Only
+    // the carve-out admits it (`event_read_gate` alone answers no-pre-delete-snapshot).
+    st.event_bus.publish(
+        "room/gone",
+        "onDelete",
+        "{\"event\":\"onDelete\",\"object\":\"room/gone\",\"tag\":\"pg-shape-308\"}",
+    );
+    let b = sse_drain(&mut bob_stream, 800).await;
+    assert!(
+        b.contains("pg-shape-308"),
+        "a snapshot-less topic-self onDelete must still reach the subscriber: {b:?}"
+    );
+}
+
+/// restact#308: an `onDelete` whose carried snapshot DENIES the subscriber is
+/// suppressed on an exact-topic stream (as `event_read_gate` already does for the
+/// subtree scope), while one whose snapshot admits him is delivered (the control
+/// that proves the intercept fired).
+#[tokio::test]
+async fn issue_308_exact_topic_ondelete_snapshot_gate_matches_the_subtree_branch() {
+    let st = auth_state();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(&st, "/v1/room/snap", &alice, br#"{"k":"v"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let mut bob_stream = sse_open_as(&st, "room/snap", &bob).await;
+    let _ = sse_drain(&mut bob_stream, 300).await;
+    let snap = |read: &str| {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("$owner".to_string(), "alice".to_string());
+        m.insert("$policy".to_string(), format!(r#"{{"read":["{read}"]}}"#));
+        m.insert("k".to_string(), "v".to_string());
+        Arc::new(m)
+    };
+    // Snapshot admits public: delivered (control).
+    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"ADMIT\"}", snap("public"));
+    let b = sse_drain(&mut bob_stream, 500).await;
+    assert!(b.contains("ADMIT"), "control: a snapshot that admits bob is delivered: {b:?}");
+    // Snapshot owner-only: bob may not have read it, so no frame.
+    st.event_bus.publish_delete("room/snap", "onDelete", "{\"tag\":\"DENY\"}", snap("owner"));
+    let b = sse_drain(&mut bob_stream, 800).await;
+    assert!(!b.contains("DENY"), "an onDelete whose snapshot denies bob must be suppressed: {b:?}");
+}
+
+// ---- restact#205 (review I3): every object-plane surface answers a store fault, not a denial ----
+
+/// Seed `ws` (owner-only inherit anchor) + `ws/p1`, then fault `ws`. Returns the state,
+/// fault handle and alice's token (the anchor's owner, who WOULD be admitted healthy).
+async fn faulted_anchor() -> (Arc<AppState>, Arc<crate::fault_store_tests::FaultStore>, String) {
+    let (st, fs) = auth_state_inherit_faulty();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(put_json_as(&st, "/v1/ws/p1", &alice, br#"{"body":"v"}"#).await, StatusCode::NO_CONTENT);
+    fs.fail_get_attrs("ws");
+    (st, fs, alice)
+}
+
+#[tokio::test]
+async fn issue_205_update_under_a_faulted_anchor_is_503_and_changes_nothing() {
+    let (st, fs, alice) = faulted_anchor().await;
+    let s = put_json_as(&st, "/v1/ws/p1", &alice, br#"{"body":"changed"}"#).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fs.injected() > 0, "fault never exercised");
+    fs.heal();
+    let (_, d) = get_as(&st, "/v1/ws/p1", &alice).await;
+    assert!(d.contains("\"body\":\"v\""), "{d}");
+}
+
+/// Review M1: the object's OWN record failing on the reload under the write lock is a
+/// store fault (503), not a "guest trapped" 500 carrying the raw error.
+#[tokio::test]
+async fn issue_205_update_with_an_unreadable_own_record_is_503() {
+    let (st, fs, alice) = faulted_anchor().await;
+    fs.heal();
+    fs.fail_get_attrs("ws/p1");
+    let (s, _, body) = send(
+        &st,
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/ws/p1")
+            .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"body":"x"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    let body = String::from_utf8_lossy(&body);
+    assert!(!body.contains("injected transient"), "the raw store error must not reach the client: {body}");
+    assert!(fs.injected() > 0);
+}
+
+#[tokio::test]
+async fn issue_205_delete_under_a_faulted_anchor_is_503_and_deletes_nothing() {
+    let (st, fs, alice) = faulted_anchor().await;
+    assert_eq!(send_method_as(&st, "DELETE", "/v1/ws/p1", &alice).await, StatusCode::SERVICE_UNAVAILABLE);
+    // The object's OWN record erroring is a fault too, not "absent".
+    fs.heal();
+    fs.fail_get_attrs("ws/p1");
+    assert_eq!(send_method_as(&st, "DELETE", "/v1/ws/p1", &alice).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fs.injected() > 0);
+    fs.heal();
+    assert_eq!(get_as(&st, "/v1/ws/p1", &alice).await.0, StatusCode::OK, "still there");
+}
+
+#[tokio::test]
+async fn issue_205_meta_policy_and_provenance_under_a_faulted_anchor_are_503() {
+    let (st, fs, alice) = faulted_anchor().await;
+    assert_eq!(get_as(&st, "/v1/ws/p1?meta=policy", &alice).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(get_as(&st, "/v1/ws/p1?meta=provenance", &alice).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fs.injected() > 0);
+    fs.heal();
+    assert_eq!(get_as(&st, "/v1/ws/p1?meta=policy", &alice).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn issue_205_sse_open_under_a_faulted_anchor_is_503() {
+    let (st, fs, alice) = faulted_anchor().await;
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/ws/p1")
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {alice}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(&st).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fs.injected() > 0);
+}
+
+/// Listing / query keep omitting rows they cannot resolve (200), as for any unreadable row.
+#[tokio::test]
+async fn issue_205_listing_omits_rows_under_a_faulted_anchor() {
+    let (st, fs, _alice) = faulted_anchor().await;
+    let al = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
+    let rows = |st: &Arc<AppState>| {
+        st.exec.query_objects("ws/", None, false, None, 50, None, &al).0.len()
+    };
+    fs.heal();
+    assert_eq!(rows(&st), 1, "control: the owner lists ws/p1");
+    fs.fail_get_attrs("ws");
+    assert_eq!(rows(&st), 0, "a row whose governance cannot be resolved is omitted");
+    assert!(fs.injected() > 0);
+}
+
+// ---- restact#327 (review I2): the guest's set/set-at is refused AT THE CALL ----
+
+fn js_birth_state(atomic: bool) -> Option<Arc<AppState>> {
+    if !artifact(JS_RUNNER).exists() {
+        require_js_or_skip("js-runner unavailable");
+        return None;
+    }
+    let mut exec = WasmtimeExecutor::new(Arc::new(MemStore::new())).expect("exec");
+    exec.set_atomic_invocation(atomic);
+    exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+    let st = mk_state(Arc::new(exec), Some(TEST_SECRET.to_vec()), Default::default());
+    crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
+    Some(st)
+}
+
+async fn birth_327(atomic: bool, foreign: bool) {
+    let Some(st) = js_birth_state(atomic) else { return };
+    let alice = tok("alice");
+    let src = if foreign {
+        r#"function invoke(i){ obj.setAt("ws/1/connectors/c1","k","v"); return "ok"; }"#
+    } else {
+        r#"function invoke(i){ obj.set("k","v"); return "ok"; }"#
+    };
+    let route = if foreign { "bdrv:go".to_string() } else { "ws/{w}/connectors/{id}:go".to_string() };
+    hb_c1_deploy(&st, &alice, &route, src, r#"[{"name":"k"}]"#).await;
+    let uri = if foreign { "/v1/bdrv:go" } else { "/v1/ws/1/connectors/c1:go" };
+    let (s, b) = post_as(&st, uri, &alice, b"").await;
+    assert!(!s.is_success(), "atomic={atomic} foreign={foreign}: the birth must be refused at the call, got {s} {b}");
+    assert!(b.contains("connector-birth-ungoverned"), "atomic={atomic} foreign={foreign}: {b}");
+    assert_eq!(
+        get_as(&st, "/v1/ws/1/connectors/c1", &alice).await.0,
+        StatusCode::NOT_FOUND,
+        "nothing was created"
+    );
+}
+
+#[tokio::test]
+async fn issue_327_guest_bound_set_create_is_refused_at_the_call() {
+    birth_327(false, false).await;
+    birth_327(true, false).await;
+}
+
+#[tokio::test]
+async fn issue_327_guest_set_at_create_is_refused_at_the_call() {
+    birth_327(false, true).await;
+    birth_327(true, true).await;
+}

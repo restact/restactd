@@ -201,6 +201,8 @@ pub(crate) fn data_plane_op(
                     format!("no object data at /v1/{object_path}"),
                     object_path,
                 ),
+                // restact#205: a store fault fails closed with a 5xx, never a 404.
+                ObjectRepr::Fault => store_fault_problem(object_path),
             }
         }
         Method::PUT => {
@@ -572,6 +574,9 @@ pub(crate) fn meta_op(
                 }
                 json_response(StatusCode::OK, body)
             }
+            None if state.exec.object_governance_fault(object_path) => {
+                store_fault_problem(object_path)
+            }
             None => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
@@ -583,6 +588,9 @@ pub(crate) fn meta_op(
         // exactly as a `GET` of the object does (the same `404` `not-found`).
         "provenance" => match state.exec.object_provenance(object_path, principal) {
             Some(body) => json_response(StatusCode::OK, body),
+            None if state.exec.object_governance_fault(object_path) => {
+                store_fault_problem(object_path)
+            }
             None => problem(
                 StatusCode::NOT_FOUND,
                 "not-found",
@@ -597,6 +605,14 @@ pub(crate) fn meta_op(
             object_path,
         ),
     }
+}
+
+/// restact#205: the `503` a read answers when the object store failed (never a `404`).
+pub(crate) fn store_fault_problem(object_path: &str) -> Response {
+    invoke_error_to_problem(
+        object_path,
+        InvokeError::Unavailable("the object store could not be read".to_string()),
+    )
 }
 
 /// `OPTIONS` for a bare object path: advertise the data-plane methods, plus any

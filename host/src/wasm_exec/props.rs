@@ -21,6 +21,9 @@ pub(crate) enum Deny {
     Forbidden(String),
     /// A write to an already-set `final` (write-once) property → 409.
     PropertyFinal(String),
+    /// A host rule refused the write under its own reserved code (ADR-0094's
+    /// connector birth rule, restact#327).
+    Refused { code: String, detail: String },
 }
 
 /// `$`-prefixed names are RESERVED system fields (concepts.md §13, e.g. `$owner`).

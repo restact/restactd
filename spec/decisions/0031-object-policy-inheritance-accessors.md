@@ -46,7 +46,8 @@ object owner through the data plane — `$policy` is the **one** `$`-prefixed fi
 (a documented exception to the reserved-field rule), gated by the object's current `write` policy. An
 ownerless object's `$policy` write is gated as if `anonymous` owned it (ADR-0111); under
 `RESTACT_POLICY_INHERITANCE=1` a governed descendant's `$policy` is gated by the anchor owner
-(ADR-0062/0064). A malformed policy (unrecognized matcher) is a `400`, fail-closed (`Subject::Never`).
+(ADR-0062/0064). A malformed policy (unrecognized matcher) is a `400`, fail-closed (`Subject::Never`). A stored `$policy`
+that does not parse at all is deny-all, even with inheritance off (ADR-0062, restact#205).
 
 `ObjectPolicy::default()` is `read=[public]`, `write=[owner]`, `delete=[owner]`, with `owner`
 resolving against `$owner`, so the gate is transparent until an owner sets a restrictive `$policy`.

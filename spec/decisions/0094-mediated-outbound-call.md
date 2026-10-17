@@ -95,9 +95,12 @@ accident. Two rules, both host-enforced:
    `$policy` whose `write` and `delete` are each exactly `["owner"]` (rule 3), else the write is
    refused `connector-birth-ungoverned` (422). The ENGINE enforces it inside the object write lock,
    after the write-authorization gates, so it costs no extra store read and an unauthorized writer
-   never learns whether the object existed. Updates of existing objects are untouched. Known gap
-   (restact#327): a buffered create (an `atomic-invocation` `set-at`, or a bound `object.set`) skips
-   the birth check; call-time rules 1 and 3 still refuse such an ungoverned connector. The
+   never learns whether the object existed. Updates of existing objects are untouched. A
+   buffered verb-tier create is refused at the call: the guest's `set`/`set-at` gets
+   `connector-birth-ungoverned`, after the authorization gates and only for a create (no `$owner` yet).
+   The same check repeats at commit as the race backstop (a bound create is dropped, an
+   `atomic-invocation` commit discards the whole write set), so no verb-tier path creates an object
+   under the prefix (restact#327). The
    predicate is positional, not structural: the host cannot tell a connector from any other object
    by its members, so the prefix supplies a **place** whose occupants must be born governed; the
    host learns one prefix and nothing about any individual connector. **At call time:** a call

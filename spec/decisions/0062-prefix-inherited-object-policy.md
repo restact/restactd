@@ -33,13 +33,39 @@ and future descendants, and runtime-created objects need no policy write at all.
 Introduce **prefix inheritance** of object policy, gated by `RESTACT_POLICY_INHERITANCE=1` and
 advertised as `object-policy-inheritance`. `$policy` gains an OPTIONAL boolean marker `inherit`.
 
+### Fail-closed resolution (restact#205)
+
+Resolution never turns "cannot tell" into "no restriction". An unparseable own `$policy`, and a
+store error or malformed `$policy` on any record the rule-2 ancestor walk visits, resolve to
+deny-all (empty `read`, `write` and `delete`). They never fall back to the `read=[public]` default.
+
+The surfaces split by what a caller can still learn:
+
+- `GET`, `PUT`/`PATCH`, `DELETE`, `?meta=policy`, `?meta=provenance`, SSE open, and the creation
+  and governed-`$policy`-write gates answer `503` for a store fault (an own record that cannot be
+  read, or an unresolvable governing policy), never the denial's `404`/`403` and never a `2xx`.
+- Listing and query keep omitting a row whose governance cannot be resolved (`200`), as they
+  already omit any row the caller cannot read.
+- Value inheritance treats an unreadable ancestor as holding no value.
+
+With the feature off there is no ancestor walk, so only the own-`$policy` half applies.
+
+Operator recovery. An object whose own `$policy` is unparseable (corruption or legacy data only,
+since the data plane validates `$policy` on PUT) answers `503` to everyone, its owner included, on
+the single-object surfaces; listing and query omit the row instead. `POST /admin/reown` moves
+`$owner` and does not touch `$policy`, so it cannot repair the record. The operator repairs the
+`$policy` value in place in the store (the object's state file under the filesystem data directory,
+or the PostgreSQL row). Deleting the state file is not enough on the filesystem backend, which may
+leave the `objects.json` index entry.
+
 ### Resolution (the single point every object-plane gate funnels through)
 
 For an object at `path` with own attrs `A`, the **effective** policy is:
 
-1. **Own policy wins.** If `A` holds `$policy` (even an explicit `{}`, or an unparseable one —
-   fail-safe), it self-governs exactly as ADR-0031; `owner`/`prop:` matchers resolve against `A`'s
-   own `$owner`/members. Inheritance is never consulted for an object that stated a policy.
+1. **Own policy wins.** If `A` holds `$policy` (even an explicit `{}`), it self-governs exactly as
+   ADR-0031; `owner`/`prop:` matchers resolve against `A`'s own `$owner`/members. Inheritance is never
+   consulted for an object that stated a policy. (An unparseable own `$policy` is not a policy: see
+   Fail-closed resolution above.)
 2. **Else the nearest marked ancestor governs.** Walk strict ancestors nearest-first; the first
    whose stored `$policy` carries `inherit:true` supplies the WHOLE effective record. Its `owner`/
    `prop:` matchers resolve against the **anchor's** `$owner`/members. An **unmarked** ancestor

@@ -2316,8 +2316,8 @@ fn validate(
 /// one that OMITS the dimension (leaving the host's owner-only default) all
 /// refuse. The bare-string spelling `"write": "owner"` refuses too — and must:
 /// `ObjectPolicyRecord` has no string-or-vec shim, so a bare string fails the
-/// whole record's parse and the stored policy degrades to the public-read
-/// default. Accepting it would admit an ungoverned connector.
+/// whole record's parse (the object plane then resolves it to deny-all, restact#205).
+/// Accepting it would admit an ungoverned connector.
 pub(crate) fn connector_policy(
     raw: Option<String>,
     connector: &str,
@@ -4135,13 +4135,28 @@ mod tests {
     fn a_connector_policy_with_a_bare_string_owner_is_ungoverned() {
         // A3: `write` MUST be a JSON array of exactly one element, the string
         // "owner". `ObjectPolicyRecord` has no string-or-vec shim — a bare
-        // string does not parse and the record falls back to read:[public], so
-        // accepting it would admit an ungoverned connector.
+        // string does not parse. Since restact#205 an unparseable own `$policy`
+        // resolves to deny-all rather than read:[public], so the refusal now
+        // lands one step earlier, at the connector-read rule; it is still a
+        // refusal, and the ungoverned connector is never used.
         let st = state_with_connector(&[(
             "$policy",
             r#"{"read":["owner"],"write":"owner","delete":"owner"}"#,
         )]);
-        refused(&st, &alice(), &req(), EGRESS_CONNECTOR_UNGOVERNED);
+        let e = refused(&st, &alice(), &req(), EGRESS_DENIED);
+        assert!(e.detail.contains("connector-read"), "{e}");
+    }
+
+    /// The shape check itself (rule 3), called directly: a bare-string `write`/`delete`
+    /// is ungoverned regardless of what the object plane does with the record.
+    #[test]
+    fn connector_policy_rejects_a_bare_string_owner_directly() {
+        let e = connector_policy(
+            Some(r#"{"read":["owner"],"write":"owner","delete":"owner"}"#.to_string()),
+            CONN,
+        )
+        .expect_err("a bare-string owner must be ungoverned");
+        assert_eq!(e.code, EGRESS_CONNECTOR_UNGOVERNED, "{e}");
     }
 
     #[test]
