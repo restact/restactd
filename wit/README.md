@@ -26,7 +26,7 @@ The `object` interface and the two `*-object*` worlds are defined additively in
 [`object.wit`](object.wit), the `identity` interface + `plugin-identity` world in
 [`identity.wit`](identity.wit), and the `llm` typed-connector interface + its three worlds in
 [`llm.wit`](llm.wit), **within the same `rest-act:plugin@0.1.0` package** — `world.wit`
-(the `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds) is byte-unchanged,
+(the `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds) is unchanged,
 so already-compiled components keep linking. See
 [ADR-0023](../spec/decisions/0023-object-data-capability.md),
 [ADR-0027](../spec/decisions/0027-caller-identity-capability.md), and
