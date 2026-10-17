@@ -8,13 +8,14 @@ same set.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. `0.0.0.0:8080` to expose — **only with auth on**. |
+| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. `0.0.0.0:8080` to expose — **only with auth on**. A non-loopback bind also needs `RESTACT_ALLOWED_HOSTS` or boot is refused (ADR-0117). |
+| `RESTACT_ALLOWED_HOSTS` | *(unset)* | `Host` names served beyond the always-allowed `localhost`/`127.0.0.1`/`[::1]` (comma list of names or IP literals, IPv6 bracketed, any port). Any other `Host` → `403 forbidden` on every route and `/mcp` (not `/healthz`/`/readyz`); the DNS-rebinding defense. Entries with a port/scheme/path/wildcard are a boot error; `*` alone disables the check (boot warning). **Required** when `RESTACT_BIND` is non-loopback. The image sets `localhost`. Behind a proxy that forwards the public `Host`, list that name. |
 | `RESTACT_DATA_DIR` | *(unset)* | Durable content-addressed FsStore at this path. Absent → in-memory, ephemeral (lost on restart). Set but unopenable/corrupt (unwritable dir, or a corrupt manifest) → **fatal boot refusal, exit 1** — never a silent fallback. |
 | `RESTACT_DATABASE_URL` | *(unset)* | PostgreSQL active-active backend. Precedence over `RESTACT_DATA_DIR`. Needs `--features postgres` (else warns + falls back). Bad URL is fatal. |
 | `RESTACT_OPENAPI_SPEC` | *(unset)* | Path to an operator-authored OpenAPI 3.1 base document (ADR-0055) that `GET /openapi.json` merges with the live generated parts — `x-restact` + each verb's descriptor always stay live, the base is the only source of data-plane documentation. `.yaml`/`.yml` parses as YAML, else JSON. Bad file is fatal. |
 | `RESTACT_SITE_DIR` | `site` | Directory the static site + playground read from when on; the example-verb bootstrap also reads `RESTACT_SITE_DIR/examples` in every mode. |
 | `RESTACT_BUILTIN_SITE` | *(unset)* | Stock binary only. `1`/`true` → mount the built-in site + `repo_doc` in-repo-docs fallback (ADR-0106). **Off by default** (repo_doc is a working-directory disclosure). No effect on an embedding binary — use `HostBuilder::with_builtin_site()` there instead. |
-| `RESTACT_CORS_ALLOW_ORIGIN` | *(unset)* | Unset/empty → CORS off (same-origin). An exact origin / comma list / `*` → emit `Access-Control-*` + answer preflight. Methods GET/POST/PUT/PATCH/DELETE/OPTIONS; request headers `authorization`/`content-type`/`idempotency-key`/`if-match`/`if-none-match`/`prefer`/`last-event-id`; exposes `etag`/`location`/`restact-read-set`/`restact-read-set-coarse`. A configured origin list also admits `Origin: null` for a path-scoped sub-token's cross-origin read. No credentials reflected (bearer auth, not cookies), so `*` is legal. |
+| `RESTACT_CORS_ALLOW_ORIGIN` | *(unset)* | Unset/empty → CORS off (same-origin). An exact origin / comma list / `*` → emit `Access-Control-*` + answer preflight. Methods GET/POST/PUT/PATCH/DELETE/OPTIONS; request headers `authorization`/`content-type`/`idempotency-key`/`if-match`/`if-none-match`/`prefer`/`last-event-id`; exposes `etag`/`location`/`restact-read-set`/`restact-read-set-coarse`. A configured origin list also admits `Origin: null` for a path-scoped sub-token's cross-origin read. No credentials reflected (bearer auth, not cookies), so `*` is legal. The same list gates browser cross-origin `POST`/`PUT`/`PATCH`/`DELETE` and every `/mcp` request (ADR-0117 D3): refused (`403`) unless the origin is listed, or this is `*` and the request needed a preflight (a non-simple `Content-Type` such as JSON, or a non-POST method; an `Authorization` header does not count); a cross-site form/`text/plain` POST is refused even under `*`. Clients sending no `Origin` are unaffected. |
 
 ## Authentication (ordered chain: trusted header → OIDC → HS256 → anonymous)
 
@@ -121,7 +122,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 | `RESTACT_DEMO_NATIVE` | off | `1` → register demo native verb `sys:objects` (exercise the native path). |
 | `RESTACT_BUILTIN_SITE` | off | `1`/`true` → mount the built-in static site + `repo_doc` fallback (ADR-0106; see Core/storage above). |
 | `RESTACT_DEMO_WASM` | *(unset)* | Path to a demo component bootstrapped at startup. |
-| `RESTACT_MCP` | off | `1`/`true` → mount the remote MCP facet at `/mcp` (ADR-0093) and advertise `mcp-facet`; Streamable HTTP, stateless, fixed tools `invoke_verb`/`list_verbs`/`list_objects`/`get_object`. |
+| `RESTACT_MCP` | off | `1`/`true` → mount the remote MCP facet at `/mcp` (ADR-0093) and advertise `mcp-facet`; Streamable HTTP, stateless, fixed tools `invoke_verb`/`list_verbs`/`list_objects`/`get_object`. Checks `Host` (`RESTACT_ALLOWED_HOSTS`) and refuses a cross-origin `Origin` on every method (ADR-0117). |
 | `RESTACT_JS_RUNNER_WASM` | *(built path)* | QuickJS runner for `text/javascript`. Absent → JS tier off (its MIME → `415`). |
 | `RESTACT_PY_RUNNER_WASM` | *(built path)* | monty runner for `text/x-python`. Absent → Python tier off (`415`). |
 | `RESTACT_JS_RUNNER_SHA` / `RESTACT_PY_RUNNER_SHA` | *(unset)* | Optional sha256 pin for the untrusted-script TCB; mismatch → refuse to register (tier off). |

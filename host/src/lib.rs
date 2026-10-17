@@ -74,6 +74,7 @@ mod llm;
 mod management;
 mod mcp_facet;
 mod object_list;
+mod origin_guard;
 mod oidc;
 mod openapi_doc;
 #[cfg(feature = "postgres")]
@@ -138,6 +139,10 @@ mod delegation_client_subject_tests;
 mod fault_store_tests;
 #[cfg(test)]
 mod http_tests;
+#[cfg(test)]
+mod transport_guard_tests;
+#[cfg(test)]
+mod origin_guard_tests;
 #[cfg(test)]
 mod ownership_tests;
 #[cfg(test)]
@@ -1083,6 +1088,31 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         );
         std::process::exit(1);
     }
+    // ADR-0117 D1/D2: the Host allowlist and the non-loopback bind interlock. Early
+    // (before bootstrap and the runner compile) so a misconfigured host fails fast;
+    // parent-only, like every fatal check here (a worker returns through `run_worker`
+    // before `serve`). The authoritative check on the bound address follows the bind.
+    let host_allowlist = match origin_guard::HostAllowlist::parse(std::env::var("RESTACT_ALLOWED_HOSTS").ok().as_deref()) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e} (ADR-0117)");
+            std::process::exit(1);
+        }
+    };
+    if host_allowlist.is_any() {
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_ALLOWED_HOSTS=* turns the Host check off; this host is open to DNS rebinding (ADR-0117)");
+    }
+    let bind_setting = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    if let Ok(sa) = bind_setting.parse::<std::net::SocketAddr>() {
+        if origin_guard::bind_requires_allowlist(&sa) && !host_allowlist.is_configured() {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&bind_setting));
+            std::process::exit(1);
+        }
+    }
+    let cors_origins = origin_guard::CorsOrigins::parse(std::env::var("RESTACT_CORS_ALLOW_ORIGIN").ok().as_deref());
+    if cors_origins.lists_null() {
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_CORS_ALLOW_ORIGIN lists \"null\"; the opaque origin is never treated as listed by the cross-origin check (ADR-0117 D3)");
+    }
     // Secrets backend selection + boot interlock (ADR-0087 D3): a misconfigured
     // RESTACT_SECRETS_URL/RESTACT_SECRETS_MOUNT (partial config, an
     // unreachable/unusable backend, or an OpenBao URL this binary can't yet
@@ -1454,6 +1484,8 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
+        host_allowlist,
+        cors_origins: cors_origins.clone(),
         // ADR-0109 D12: the boot's resolved liveness (switch not off AND able to
         // sign), the same value the executor and the workers were given.
         delegation_enabled,
@@ -1559,6 +1591,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // needs both to fully verify a sub-token bearer (H2), the same source
     // `authenticate_request` itself reads.
     let cors_jwt_secret = state.jwt_secret.clone();
+    let state_host_configured = state.host_allowlist.is_configured();
     let cors_trusted_headers = state.trusted_headers.clone();
     let app = build_router_with(state, custom_routes, builtin_site);
 
@@ -1572,7 +1605,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // grants no new authority (an attacker page could already make these requests
     // from a non-browser client — CORS only governs whether a *browser* lets the
     // page read the response). `*` therefore stays legal.
-    let app = if let Some(cors) = cors_layer(cors_jwt_secret, cors_trusted_headers) {
+    let app = if let Some(cors) = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers) {
         app.layer(cors)
     } else {
         app
@@ -1626,8 +1659,14 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
 
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
-    let addr = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let addr = bind_setting;
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // ADR-0117 D2, authoritative: the address actually bound (covers a name such as
+    // `localhost:8080`), before the boot line and before serving.
+    if origin_guard::bind_requires_allowlist(&listener.local_addr()?) && !state_host_configured {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&addr));
+        std::process::exit(1);
+    }
     // ADR-0100 hardening ruling B (2026-09-25): report the address the OS
     // ACTUALLY bound, via `listener.local_addr()`, never the configured
     // `addr` string verbatim — for a fixed, nonzero port given as a
@@ -1857,6 +1896,10 @@ pub(crate) fn build_router_assembled(
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state, grants_live);
     router
+        // ADR-0117 D5: inside the `http.server` span (a refusal is traced), Host guard
+        // first, then the cross-origin guard, then the handlers. Neither reads the body.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), origin_guard::cross_origin_guard))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), origin_guard::host_guard))
         // ADR-0100 D4: `http.server` is ROUTER-WIDE — "one
         // trace per inbound HTTP request" — applied here at the outermost
         // router (replacing the former `MethodRouter::layer` +
@@ -2259,6 +2302,7 @@ fn is_sse_subscribe(req: &axum::extract::Request) -> bool {
 /// bearer token, not cookies, so no credentials are reflected — which is what keeps
 /// `*` legal (the CORS spec forbids `*` together with credentials).
 fn cors_layer(
+    cors_origins: &origin_guard::CorsOrigins,
     jwt_secret: Option<Vec<u8>>,
     trusted_headers: auth::TrustedHeaders,
 ) -> Option<tower_http::cors::CorsLayer> {
@@ -2268,13 +2312,9 @@ fn cors_layer(
     use axum::http::HeaderName;
     use tower_http::cors::{AllowOrigin, CorsLayer};
 
-    let raw = std::env::var("RESTACT_CORS_ALLOW_ORIGIN").ok()?;
-    let raw = raw.trim();
-    if raw.is_empty() {
+    let origin = if matches!(cors_origins, origin_guard::CorsOrigins::Off) {
         return None;
-    }
-
-    let origin = if raw == "*" {
+    } else if matches!(cors_origins, origin_guard::CorsOrigins::Any) {
         // `*` already matches every origin including `null` (it is a literal
         // wildcard value, not a per-origin reflection — and never legal
         // alongside `allow_credentials`, which this layer never sets), so the
@@ -2285,18 +2325,16 @@ fn cors_layer(
         // NARROW allowance for a path-scoped sub-token's `Origin: null`
         // cross-origin read (the opaque-origin sandboxIframe consumer,
         // ADR-0091) — WITHOUT requiring the operator to add "null" to
-        // RESTACT_CORS_ALLOW_ORIGIN themselves (the documented fallback if
-        // this narrower allowance ever proves impractical). This predicate
+        // RESTACT_CORS_ALLOW_ORIGIN themselves (listing "null" is
+        // pointless: ADR-0117 D3 never treats it as a listed origin). This predicate
         // only ever runs when the layer exists at all, i.e. when
         // RESTACT_CORS_ALLOW_ORIGIN is already configured to something (the
         // early `raw.is_empty()` return above is unchanged) — so a deployment
         // with CORS off entirely is byte-identical to before.
-        let configured: Vec<HeaderValue> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse().ok())
-            .collect();
+        let configured: Vec<HeaderValue> = match cors_origins {
+            origin_guard::CorsOrigins::List(v) => v.clone(),
+            _ => Vec::new(),
+        };
         let secret = jwt_secret.clone();
         let trusted = trusted_headers.clone();
         AllowOrigin::predicate(move |origin_hdr, parts| {
@@ -4011,19 +4049,19 @@ mod cors_tests {
 
         // 1. Unset → no layer.
         std::env::remove_var(VAR);
-        assert!(cors_layer(None, no_trusted()).is_none(), "unset env var → CORS off");
+        assert!(cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).is_none(), "unset env var → CORS off");
 
         // 2. Empty → still no layer.
         std::env::set_var(VAR, "  ");
         assert!(
-            cors_layer(None, no_trusted()).is_none(),
+            cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).is_none(),
             "empty/whitespace env var → CORS off"
         );
 
         // 3. A specific origin → a layer that emits the allow-origin header on a
         //    preflight. Drive it through a tiny router via `oneshot`.
         std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer(None, no_trusted()).expect("set env var → CORS on");
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -4063,7 +4101,7 @@ mod cors_tests {
 
         // 4. `*` → wildcard allow-origin.
         std::env::set_var(VAR, "*");
-        let layer = cors_layer(None, no_trusted()).expect("`*` → CORS on");
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).expect("`*` → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -4098,7 +4136,7 @@ mod cors_tests {
         // all get NO allowance, and credentials are never reflected either
         // way (this layer never calls `.allow_credentials(true)`).
         std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer(Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -4283,7 +4321,7 @@ mod cors_tests {
             subject_header: Some("x-forwarded-user".into()),
             ..Default::default()
         };
-        let layer2 = cors_layer(Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
+        let layer2 = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
         let app2 = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer2);

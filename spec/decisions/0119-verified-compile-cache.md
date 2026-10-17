@@ -1,0 +1,199 @@
+---
+status: proposed
+summary: >-
+  Proposed. The host owns its compile cache instead of wasmtime's per-user cache. Each entry is a
+  serialized component sealed with HMAC-SHA256 over the engine fingerprint, the component's SHA-256 and
+  the artifact, checked in memory before the one unsafe deserialize, which lives in a separate small
+  crate. A failed check recompiles. The key is an operator file or a per-install 0600 key.
+---
+# ADR-0119 — Verified compile cache
+
+Driven by restact#323. **Proposed:** D7 amends ADR-0022's zero-`unsafe` invariant and needs Chris's
+approval before implementation. On acceptance this ADR gains `amends: [16, 22]`; it closes the known
+gap ADR-0016 records about wasmtime's cache.
+
+## Context
+
+- A process-isolation worker (ADR-0019) is a fresh process. Without a disk cache it compiles every
+  component it loads, the JavaScript runner (about 1 MB) and the Python runner (about 3.8 MB) included,
+  on every request. Measured on 2026-10-17 on the development box (debug build, machine shared with
+  other builds, one sample each): boot to `/healthz` took 102 s with an empty cache and 2.7 s with a
+  warm one. The black-box suites boot dozens of hosts, each in a fresh data directory, and depend on
+  that cross-boot reuse.
+- Today `wasmtime::Cache::from_file(None)` reads `$HOME/.config/wasmtime/config.toml` (which can
+  redirect the cache directory) and stores artifacts under `~/.cache/wasmtime`, named by a hash of the
+  compile inputs. On a hit wasmtime loads the stored native code without checking it. Whoever can write
+  either path runs native code inside restactd: the same Unix user, a shared or NFS home, a mounted or
+  restored cache directory (a CI cache restore is one).
+- The draft's Security Considerations: a precompiled artifact MUST be trusted only if the server itself
+  produced it and its integrity is verified before use.
+- wasmtime offers no hook to verify its own cache entries. The only way to load native code the host
+  stored itself is `Component::deserialize`, an `unsafe fn`: the caller promises the bytes came from a
+  compatible `serialize`. The workspace sets `unsafe_code = "forbid"` (ADR-0022).
+- Threat bound: code execution as the restactd user already wins (ptrace, `/proc/<pid>/mem`, the
+  environment, the configuration); no cache design changes that. The target is a filesystem-level
+  attacker who can plant or replace files where the cache lives.
+
+## Decisions
+
+**D1 — wasmtime's cache is off; the host caches compiled components itself.**
+
+- The engine `Config` never calls `Config::cache`, and no wasmtime cache configuration file is read.
+- Every component compile goes through one function on the executor's shared context: the deploy-time
+  compile, `register_script_runtime` for the runners at boot, and the lazy compile in `pre_for_sha` in
+  the parent and in workers. Nothing else calls `Component::from_binary`, and a test pins that.
+
+**D2 — Location.**
+
+- `RESTACT_COMPILE_CACHE_DIR`. Default: `$XDG_CACHE_HOME/restactd` when `XDG_CACHE_HOME` is an absolute
+  path, else `$HOME/.cache/restactd`. The value `off` turns the disk cache off. With neither variable
+  set the disk cache is off and boot prints one warning, worded more strongly under
+  `RESTACT_ISOLATION=process`, where every worker will compile.
+- Layout: `<root>/key` (the default key, D3) and `<root>/v1/<fingerprint prefix>/<component sha256>.cwasm`.
+- The parent creates the directories with mode 0700. At boot it requires the root to be a directory
+  owned by the effective uid with no group or other write bit. Otherwise the disk cache is off, with a
+  warning. This is not fatal: the cache is an optimization, and a planted bad directory must not be able
+  to stop the host.
+- The default is not inside `RESTACT_DATA_DIR`. Suites and fresh deployments start new data
+  directories, and the cache belongs to a node, not to shared state (each PostgreSQL node keeps its
+  own). An operator may point it into the data volume.
+
+**D3 — Key.**
+
+- `RESTACT_COMPILE_CACHE_KEY_FILE` names an operator-provided key, for example a read-only secret mount
+  on a different filesystem from the cache. Its bytes are the key, 32 to 4096 of them. A missing or
+  unreadable file, or a size outside that range, is a fatal boot error: the operator asked for this
+  posture, and quietly falling back to the default key would weaken it. A file readable by group or
+  other is used, with a warning.
+- Unset, the key is `<root>/key`: 32 bytes from the OS random source, created on first boot as a 0600
+  file. It is written to a temporary name and hard-linked into place, so two hosts starting at once
+  agree on one key (the loser reads the winner's file). An existing key file that is not a regular file
+  owned by the effective uid, mode 0600 or stricter and exactly 32 bytes turns the disk cache off with a
+  warning. It is never regenerated in place, since another host sharing the directory may be using it.
+- The trade-off. The default key sits beside the cache, so an attacker who can read the restactd user's
+  files and write the cache can forge entries. What it does stop: entries planted by anyone who cannot
+  read the key, a cache directory copied or restored without its key, the wasmtime configuration-file
+  redirection, torn or corrupted writes, and an artifact of one component served for another. An
+  operator key kept off that filesystem also stops a whole-directory replacement and any reader of the
+  cache's filesystem.
+- The parent resolves the key once and gives it, with the cache root, to each worker in the request it
+  writes to the worker's stdin. It is never put in the environment, and the worker never reads the key
+  file, so a worker cannot diverge from the checks the parent made.
+
+**D4 — Entry format and verification.**
+
+- An entry is a magic-and-version header, a 32-byte tag, then the artifact from `Component::serialize`.
+- The tag is HMAC-SHA256 under the key over: the label `restact-compile-cache-v1`, the engine
+  fingerprint (32 bytes), the SHA-256 of the component bytes (32 bytes), and the artifact.
+  - The fingerprint is a SHA-256 over wasmtime's `Engine::precompile_compatibility_hash()` and a host
+    format constant. It covers the wasmtime version, the target and every code-generation setting
+    (fuel, epoch interruption, the disabled proposals, memory tunables). Because it is inside the tag, an
+    artifact built under other settings, for example without fuel instrumentation, never verifies,
+    whatever wasmtime's own header check decides.
+  - The component SHA-256 is computed inside the load function from the exact bytes being compiled. It
+    is never taken from a caller, so a valid entry for one component cannot stand in for another.
+- Load: read the entry into memory (refusing one larger than 16 times the module size cap), check the
+  header, verify the tag in constant time, then deserialize those same in-memory bytes. Never
+  `deserialize_file`, never a mapping of the path: the bytes that were checked are the bytes loaded.
+- Write: compile with `Component::from_binary`, `serialize`, seal, write a temporary 0600 file with a
+  unique name in the entry's directory, and rename it over the final name. The parent and workers both
+  write, since a worker is the same binary holding the same key. A failed write is logged at debug
+  level and otherwise ignored.
+
+**D5 — A failed check recompiles.**
+
+- An entry that fails any check (header, size, tag, or a deserialize error after a good tag) is never
+  loaded. The host compiles from the content-store bytes, which `get_blob` has already checked against
+  their SHA-256, overwrites the entry, and logs one `warn` per entry path per process. Never fatal.
+
+**D6 — Bounds.**
+
+- At boot the server process (not a worker) sweeps the cache. It removes fingerprint directories other
+  than its own whose newest entry is more than 30 days old. Then, if the current fingerprint's entries
+  exceed `RESTACT_COMPILE_CACHE_MAX_BYTES` (default 2 GiB), it deletes the oldest-modified entries until
+  the total is under three quarters of the cap. Between boots the cache grows by one entry per distinct
+  component compiled.
+
+**D7 — Where the `unsafe` lives (amends ADR-0022).**
+
+- The one `unsafe` call, `Component::deserialize`, goes in a new small workspace crate,
+  `restact-cwasm` at `host/cwasm/`, not in the host crate. The host crate keeps
+  `unsafe_code = "forbid"`.
+- The crate's public API is safe: seal an artifact, open an entry into a `Component`, compute the
+  fingerprint. Open reaches the `unsafe` block only after the tag check passes. The crate does no file
+  I/O; the host does all file handling.
+- The crate copies the workspace lints except `unsafe_code`, which it sets to `deny`, and carries
+  exactly one `#[allow(unsafe_code)]` with a `SAFETY:` comment. A lint step counts the allows and fails
+  on any number but one, so a second `unsafe` needs another visible allow and a review.
+- The crate's own tests: a tampered artifact, header or tag, a wrong key, a wrong fingerprint and a wrong
+  component digest each fail without deserializing; a sealed entry opens.
+
+**D8 — Both executor backends and every store.**
+
+- In-process, the parent's executor uses D1 to D5 directly. Under process isolation the worker builds
+  its engine from the same `Config` (so the same fingerprint), takes root and key from the parent, and
+  reads and writes the same cache.
+- Mem, Fs and PostgreSQL stores are unaffected. The cache is keyed by component content, lives on the
+  node's local disk, and holds nothing but compiled code.
+
+## Alternatives considered
+
+- **Disable the disk cache.** No `unsafe` and no key, but every worker compiles every component on every
+  request, and every boot compiles the runners (102 s against 2.7 s for a debug boot, above). Chris
+  chose a verified cache instead.
+- **A per-boot random key.** The strongest default: only the running process can produce a valid entry.
+  But every restart, and every suite's host boot, pays a full compile. It could be added later as an
+  opt-in key mode.
+- **A digest map held by the parent and passed to workers** (the triage's Option B). The same restart
+  cost as a per-boot key; workers cannot add entries; and the parent does not know which components a
+  worker's composition will load, so every request would carry every digest.
+- **A plain SHA-256 stored next to the artifact.** Catches corruption only. Whoever can write the
+  artifact can write its hash, so it does not show the server produced it.
+- **Keep wasmtime's cache in a private per-boot directory.** No `unsafe`; removes the configuration
+  redirection and pre-planting. But nothing is checked before use, so the MUST is not met, and the
+  restart cost matches a per-boot key. This is the fallback if the ADR-0022 amendment is declined.
+- **Relax the workspace lint to `deny` and put the `unsafe` in a host module.** A smaller diff, but the
+  host crate loses `forbid`, and any later `allow` there compiles.
+- **wasmtime's incremental compilation cache (`CacheStore`).** Its values are native code too and need
+  the same check, and a hit still runs a compile; it only skips per-function code generation.
+- **A reserved name in the ADR-0087 secrets mount for the key.** That mount is the egress credential
+  namespace, and a connector record can name an entry in it. A separate file keeps the key out of every
+  path a verb or a registrant can reach.
+
+## Consequences
+
+- ADR-0016's known gap closes: the host meets the draft's precompiled-artifact MUST.
+- ADR-0022's "zero `unsafe`" becomes "zero `unsafe` in the host crate, and one reviewed `unsafe` call in
+  `restact-cwasm`".
+- The cache moves from `~/.cache/wasmtime` to `~/.cache/restactd`. The first boot after the upgrade
+  compiles everything once. The old directory is left alone for the operator to delete.
+- `$HOME/.config/wasmtime/config.toml` no longer affects restactd.
+- New variables: `RESTACT_COMPILE_CACHE_DIR`, `RESTACT_COMPILE_CACHE_KEY_FILE`,
+  `RESTACT_COMPILE_CACHE_MAX_BYTES`.
+- The worker's stdin request gains the cache root and key. It is internal: parent and worker are the
+  same binary.
+- On acceptance, ADR-0016's known-gap bullet and ADR-0022's lint bullet are rewritten to point here.
+- No discovery, schema, WIT or draft change.
+
+## Channel reach
+
+Host-side and channel-neutral. It changes how the host loads its own compiled code, not any request or
+response. The HTTP API, the verbsmith bridge and the plugins see only boot and first-request latency.
+
+## Residual risk
+
+- With the default key, a reader of the restactd user's files who can also write the cache can forge
+  entries. `RESTACT_COMPILE_CACHE_KEY_FILE` with a key on another filesystem closes that.
+- Code execution as the restactd user defeats any cache design.
+- A sandbox escape in a worker holds the key and could plant entries the parent loads later. Such an
+  escape already has code execution as the restactd user.
+- Between boots, growth is bounded only by the distinct components compiled, which tracks deployed
+  blobs; there is no storage quota yet (restact#183).
+- The fingerprint relies on wasmtime's compatibility hash covering every setting that matters.
+  wasmtime's own header check at deserialize is a second line.
+
+## References
+
+restact#323, restact#183; ADR-0016, ADR-0019, ADR-0022, ADR-0024, ADR-0025, ADR-0087; the draft's
+Security Considerations (precompiled artifacts); wasmtime `Engine::precompile_compatibility_hash`,
+`Component::serialize`, `Component::deserialize`.

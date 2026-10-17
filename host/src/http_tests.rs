@@ -124,6 +124,8 @@ pub(crate) fn mk_state_bound(
     object_binding: crate::policy::ObjectBinding,
 ) -> Arc<AppState> {
     Arc::new(AppState {
+        host_allowlist: crate::origin_guard::HostAllowlist::parse(None).expect("default allowlist"),
+        cors_origins: crate::origin_guard::CorsOrigins::Off,
         delegation_enabled: true,
         exec,
         jwt_secret: jwt,
@@ -264,6 +266,23 @@ pub(crate) fn fresh_state_egress_configured() -> Arc<AppState> {
 pub(crate) fn with_mcp_enabled(state: Arc<AppState>) -> Arc<AppState> {
     let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
     st.mcp_enabled = true;
+    Arc::new(st)
+}
+
+/// The same state with `RESTACT_ALLOWED_HOSTS` set to `hosts` (ADR-0117). Call BEFORE any
+/// router/request holds a second `Arc` reference. `&["*"]` turns the Host guard off.
+pub(crate) fn with_allowed_hosts(state: Arc<AppState>, hosts: &[&str]) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.host_allowlist = crate::origin_guard::HostAllowlist::parse(Some(&hosts.join(",")))
+        .expect("valid test allowlist");
+    Arc::new(st)
+}
+
+/// The same state with `RESTACT_CORS_ALLOW_ORIGIN` parsed from `raw` (ADR-0117). Call BEFORE
+/// any router/request holds a second `Arc` reference.
+pub(crate) fn with_cors_origins(state: Arc<AppState>, raw: &str) -> Arc<AppState> {
+    let mut st = Arc::try_unwrap(state).unwrap_or_else(|_| panic!("state already shared"));
+    st.cors_origins = crate::origin_guard::CorsOrigins::parse(Some(raw));
     Arc::new(st)
 }
 
@@ -554,6 +573,8 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
     exec.set_hooks_enabled(false);
     let event_bus = exec.event_bus();
     Arc::new(AppState {
+        host_allowlist: crate::origin_guard::HostAllowlist::parse(None).expect("default allowlist"),
+        cors_origins: crate::origin_guard::CorsOrigins::Off,
         delegation_enabled: true,
         exec: Arc::new(exec),
         jwt_secret: None,
@@ -9750,6 +9771,8 @@ fn oidc_state() -> Arc<AppState> {
     ));
     let verifier = Arc::new(crate::oidc::OidcVerifier::new(&cfg, provider));
     Arc::new(AppState {
+        host_allowlist: crate::origin_guard::HostAllowlist::parse(None).expect("default allowlist"),
+        cors_origins: crate::origin_guard::CorsOrigins::Off,
         delegation_enabled: true,
         exec: Arc::new(exec),
         jwt_secret: Some(TEST_SECRET.to_vec()),

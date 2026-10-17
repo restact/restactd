@@ -435,6 +435,13 @@ jobs:
       # build-runners step). Mirror of `make suites`.
       - name: verb self-path (ADR-0080)
         run: bash scripts/self-path-test.sh
+      # Host allowlist and cross-origin checks (ADR-0117): a forged Host and a
+      # cross-site unsafe request are refused (403) on the data plane and /mcp, the
+      # trusted-identity-header CSRF exploit is pinned, and a non-loopback bind
+      # without RESTACT_ALLOWED_HOSTS refuses to start, on BOTH backends. Needs the
+      # JS runner. Mirror of `make suites`.
+      - name: host allowlist + cross-origin checks (ADR-0117)
+        run: bash scripts/transport-test.sh
       # Operator clean-reset (ADR-0047): deny-by-default gating (404/401/403),
       # full wipe + idempotent re-bootstrap on BOTH backends, on-disk wipe
       # verified across a restart. Needs the JS runner.

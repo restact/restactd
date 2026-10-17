@@ -68,10 +68,13 @@ there are **no ambient cookies or session credentials**. That is what makes CORS
   client (curl, a server, the conformance suite) could already make these requests. Enabling CORS
   only lets a browser page on the configured origin read the response — it does not bypass the policy
   engine, ownership, ACLs, or quotas, which still gate every request by the caller's bearer identity.
-- **No credentials are reflected.** Because auth is a bearer token the page must explicitly attach
-  (not an ambient cookie the browser sends automatically), there is no CSRF-style "the browser
-  authenticates for the attacker" risk. We never set `allow_credentials`, so the browser never sends
-  cookies on these cross-origin requests and the host never reflects credentials.
+- **No credentials are reflected.** We never set `allow_credentials`, so the browser never sends
+  cookies on a cross-origin request whose response it can read, and the host never reflects
+  credentials. That alone does not rule out cross-site request forgery: a simple cross-site request (a
+  form, a `text/plain` POST) needs no CORS at all, and behind a cookie-session proxy that sets
+  `RESTACT_TRUSTED_IDENTITY_HEADER`, or on an anonymous-open host, it acts with the victim's
+  authority. [ADR-0117](0117-host-allowlist-and-cross-origin-checks.md) D3 refuses those requests,
+  using the same origin list as CORS.
 - **`*` is acceptable.** The CORS spec forbids `*` together with credentials; since we never use
   credentials, `*` stays legal and means exactly "any origin may read a response to a request it was
   already able to make as an anonymous/bearer caller."

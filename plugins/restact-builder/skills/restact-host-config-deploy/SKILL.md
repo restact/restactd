@@ -35,7 +35,8 @@ RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=dev-secret cargo run -p restactd
 
 **3. Hardened, exposed** — bind public, isolate per request, cap denial-of-wallet.
 ```sh
-RESTACT_BIND=0.0.0.0:8080 RESTACT_JWT_SECRET="$SECRET" \
+RESTACT_BIND=0.0.0.0:8080 RESTACT_ALLOWED_HOSTS=restact.example.com \
+RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_DATA_DIR=/var/lib/restact RESTACT_ISOLATION=process \
 RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
   cargo run -p restactd --release
@@ -45,6 +46,7 @@ RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 \
 safe when restact is reachable *solely* through that proxy and the proxy strips client-supplied
 copies of the header** (no signature check — a direct client could otherwise spoof any identity).
 ```sh
+RESTACT_ALLOWED_HOSTS=restact.example.com \
 RESTACT_TRUSTED_IDENTITY_HEADER=X-Auth-Request-Email \
 RESTACT_TRUSTED_ROLES_HEADER=X-Auth-Request-Groups \
 RESTACT_DATA_DIR=/var/lib/restact cargo run -p restactd --release
@@ -80,8 +82,13 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
 - **Denial-of-wallet:** `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_STORAGE_BYTES`;
   per-verb ceilings `RESTACT_MAX_VERB_FUEL` / `_MEMORY_MB` / `_WALL_MS`.
 - **Exposure:** `RESTACT_BIND` (default `127.0.0.1:8080`; `0.0.0.0:8080` to expose) ·
+  `RESTACT_ALLOWED_HOSTS` (the `Host` names served beyond `localhost`/`127.0.0.1`/`[::1]`; any other
+  `Host` → `403`; **required** for a non-loopback bind or the host refuses to start; list the public
+  name behind a proxy — ADR-0117) ·
   `RESTACT_CORS_ALLOW_ORIGIN` (unset → same-origin only; set an origin or `*` for browser clients —
-  no credentials reflected, so `*` grants no new authority).
+  no credentials reflected, so `*` grants no new authority; the same list gates browser cross-origin
+  `POST`/`PUT`/`PATCH`/`DELETE` and `/mcp`, and a cross-site form or `text/plain` POST is refused
+  even under `*`).
 - **Feature switches:** `RESTACT_OBJECT_BINDING` (implicit/auto-create/strict — also what authorizes
   *defining* a verb on a multi-tenant host: only the coupled modes require owning the object the
   route binds to, and a `{id}` route is gated on its deepest concrete ancestor) ·
@@ -105,6 +112,7 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set.
 - [ ] `RESTACT_REQUEST_TIMEOUT_MS` / `RESTACT_MAX_INFLIGHT` / `RESTACT_WORKER_TIMEOUT_MS` reviewed.
 - [ ] `RESTACT_BIND` set deliberately, behind TLS termination.
+- [ ] `RESTACT_ALLOWED_HOSTS` lists exactly the names clients use (avoid `*` unless the proxy pins `Host`).
 - [ ] Management plane reachable only by trusted principals (policy review).
 - [ ] If OIDC: all three vars set, JWKS is HTTPS, audience matches, egress to the issuer on 443 allowed.
 - [ ] If Postgres: `sslmode=verify-full`, `/readyz` as readiness + `/healthz` as liveness,
@@ -113,7 +121,8 @@ Full table with defaults + effects in `references/config-cheatsheet.md`. The ess
 ## Non-negotiable rules
 
 - **Anonymous-open is localhost-only.** Setting `RESTACT_BIND=0.0.0.0` without auth publishes a
-  wide-open control plane. The two go together.
+  wide-open control plane. The two go together. A non-loopback bind also needs
+  `RESTACT_ALLOWED_HOSTS`, or the host refuses to start.
 - **Trusted-header mode has a hard precondition** — restact reachable *only* via the proxy, which
   strips client copies of the header. Prefer OIDC where you can (no such assumption).
 - **`RESTACT_ADMIN_RESET=public` on an exposed host is a wipe-the-world button** — gate it on a

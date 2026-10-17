@@ -236,6 +236,10 @@ cas-test: build ## Atomic conditional writes (If-Match) + verb-tier compare-and-
 query-test: build ## Verb-tier object query (obj.query): order/predicate pushdown, cursor paging, per-call limit cap, ACL parity, both backends (ADR-0071)
 	./scripts/query-test.sh
 
+.PHONY: transport-test
+transport-test: build ## Host allowlist + cross-origin checks + non-loopback bind interlock, both backends (ADR-0117)
+	./scripts/transport-test.sh
+
 .PHONY: self-path-test
 self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
 	./scripts/self-path-test.sh
@@ -275,6 +279,7 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/cas-test.sh
 	./scripts/query-test.sh
 	./scripts/self-path-test.sh
+	./scripts/transport-test.sh
 	./scripts/reset-test.sh
 	./scripts/checkpoint-test.sh
 	./scripts/persistence-test.sh
@@ -371,7 +376,7 @@ docker-build-pg: ## Build the image with the optional PostgreSQL backend (ADR-00
 	docker build --build-arg WITH_PG=true -t $(IMAGE):$(TAG)-pg .
 
 .PHONY: docker-run
-docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it), persisting to volume $(DATA_VOL), with the built-in site
+docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site
 	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-run-d

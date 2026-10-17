@@ -154,6 +154,9 @@ USER restact
 ENV RESTACT_BIND=0.0.0.0:8080 \
     RESTACT_DATA_DIR=/data \
     RUST_BACKTRACE=1
+# The image binds 0.0.0.0 but answers only to loopback Host names until this is
+# overridden with the names clients use (ADR-0117 D2).
+ENV RESTACT_ALLOWED_HOSTS=localhost
 # Process isolation (ADR-0019) is OFF by default. Enable per-request worker
 # isolation with: docker run -e RESTACT_ISOLATION=process ...
 # (RESTACT_DATA_DIR is already set; it re-execs /usr/local/bin/restactd).

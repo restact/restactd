@@ -166,6 +166,7 @@ say "URL grammar / routing"
 check_code "bare path POST -> 405"  405    -X POST --data-binary x "$B/v1/nocolon"
 check_code "bare path GET (no data) -> 404" 404 -X GET "$B/v1/nocolon"
 check_code "unknown verb"           404    -X POST --data-binary x "$B/v1/no:such"
+check_code "forged Host refused (ADR-0117)" 403 -H 'Host: evil.example' "$B/v1"
 
 say "Upload pipeline (untrusted code)"
 check_code "upload demo -> text:wc" 201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc"

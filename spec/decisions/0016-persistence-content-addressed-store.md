@@ -72,4 +72,4 @@ crates already present (`serde`, `serde_json`, `sha2`, `std::fs`).
   cache reads the file named by the hash of the *compile inputs* without checking its content, and
   the default per-user cache directory is writable by any process running as the same user, which
   could plant native code. The host is not compliant with that clause until the cache is verified
-  or replaced.
+  or replaced; [ADR-0119](0119-verified-compile-cache.md) (proposed) designs the replacement.
