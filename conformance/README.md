@@ -32,13 +32,15 @@ ADR-0054).
 - **Authorization** (when test tokens are configured): an owner-only verb admits its owner (`200`),
   refuses an anonymous caller (`401`) and a non-owner (`403`), and rejects an invalid token (`401`).
 - **Optional (feature-gated):** composition (declared-edge, undeclared `403`, all three bounds —
-  cycle / depth / fan-out → `508`, shared budget); capability denial (`403 disallowed-import`); the
-  code/policy/meta management
-  plane (read/replace code, read/replace policy), per-property `OPTIONS` Allow sets, `415`,
-  oversized-upload `413`, and the code DELETE round-trip; conditional requests (`If-None-Match` →
-  `304`, `If-Match` → `412`); async operations (`202`/poll/cancel); the discovery-advertised OpenAPI
-  document (`service.openapi` + `GET /openapi.json` parse and describe every verb route,
-  `openapi-document`).
+  cycle / depth / fan-out → `508`, shared budget, wildcard targets, runs-as-owner); capability
+  denial (`403 disallowed-import`); the code/policy/meta management plane (read/replace code, read/
+  replace policy), per-property `OPTIONS` Allow sets, `415`, oversized-upload `413`, and the code
+  DELETE round-trip; conditional requests (`If-None-Match` → `304`, `If-Match` → `412`); async
+  operations (`202`/poll/cancel); the data plane (object listing, declared data properties,
+  property inheritance, object policy, object binding); the JavaScript and Python tiers; lifecycle
+  hooks, event publish, and schedules and subscriptions; the atomic consistency level; the
+  discovery-advertised OpenAPI document (`service.openapi` + `GET /openapi.json`, `openapi-document`).
+  The runner's own header and `conformance/src/main.rs` list every check id.
 
 ## Run
 
@@ -52,18 +54,16 @@ in-process executor and the process-isolation worker ([ADR-0019](../spec/decisio
 
 Against an arbitrary server: set `RESTACT_BASE_URL`, optionally `RESTACT_CONFORMANCE_TOKEN` (bearer),
 and either let the runner deploy fixtures via the management plane or pre-deploy the `conf:*` verbs
-and pass `RESTACT_CONFORMANCE_NO_SETUP=1`.
+and pass `RESTACT_CONFORMANCE_NO_SETUP=1`. `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns a
+skipped feature into a failure when the server does not advertise it. The authorization checks need
+the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (and `RESTACT_TOKEN_OPERATOR`,
+`RESTACT_TOKEN_GROUPS` for the re-own and group checks); without them they SKIP.
 
-## Status / next
+## Status
 
-Checks across the core, the `SHOULD`s, authorization, and every advertised optional feature — green
-on both the in-process and process-isolation backends. This covers the black-box-testable normative
-surface for what the reference host advertises.
-
-What is left is, by nature, not testable against this host with an HTTP black-box suite:
-- features the reference host does not advertise (the higher consistency levels
-  `atomic-invocation`/`transactional`, JSON:API, collections, active-property dispatch, events) — the
-  suite SKIPs them and will exercise them against a server that advertises them;
+Every check is green on both the in-process and process-isolation backends for what the reference
+host advertises. A check for a feature the host does not advertise SKIPs, and runs against a server
+that does. Not covered by a black-box suite:
 - MUSTs with no black-box observable (a `GET` MUST NOT mutate observable state; TLS transport);
-- in-runner JSON-Schema validation of the discovery document (today `openapi/scripts/check_discovery.py`
-  does it separately; the runner checks the document's structure + vocabulary instead).
+- in-runner JSON-Schema validation of the discovery document (`openapi/scripts/check_discovery.py`
+  does it separately; the runner checks the document's structure and vocabulary instead).
