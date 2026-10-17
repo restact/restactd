@@ -1,0 +1,374 @@
+//! ADR-0119 D1 + D7 -- static pins over the host crate's NON-TEST source.
+//!
+//! - wasmtime's own cache is never configured (`Cache::from_file`, `.cache(Some(`), so
+//!   `$HOME/.config/wasmtime/config.toml` cannot redirect or feed restactd's compiled code;
+//! - every compile goes through the one function in `compile_cache.rs`: `Component::from_binary(`
+//!   (and its siblings `Component::new(`, `Component::from_file(`) appear nowhere else;
+//! - the host crate never deserializes: `Component::deserialize*` and `unsafe` belong to
+//!   `host/cwasm` alone (the crate keeps `unsafe_code = "forbid"`).
+//!
+//! The scan is deliberately independent of the host crate's API, so it runs (and is red today,
+//! on the real wasmtime-cache call in `wasm_exec/lifecycle.rs`) rather than failing to compile.
+//! Run with `cargo test -p restactd --test adr0119_compile_cache_static`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+
+fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            rs_files(&p, out);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// `text` with comments and the contents of string/char literals blanked (newlines kept), so a
+/// needle or a brace inside either can neither match nor unbalance the module skipper.
+fn blank_comments_and_literals(text: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let blank = |out: &mut String, ch: char| out.push(if ch == '\n' { '\n' } else { ' ' });
+    let mut i = 0;
+    while i < c.len() {
+        let rest_is = |s: &str, at: usize| c[at..].iter().take(s.len()).collect::<String>() == s;
+        if rest_is("//", i) {
+            while i < c.len() && c[i] != '\n' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if rest_is("/*", i) {
+            let mut depth = 0;
+            while i < c.len() {
+                if rest_is("/*", i) {
+                    depth += 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if rest_is("*/", i) {
+                    depth -= 1;
+                    out.push_str("  ");
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    blank(&mut out, c[i]);
+                    i += 1;
+                }
+            }
+        } else if c[i] == 'r' && (i == 0 || !(c[i - 1].is_alphanumeric() || c[i - 1] == '_')) && {
+            let mut j = i + 1;
+            while j < c.len() && c[j] == '#' {
+                j += 1;
+            }
+            j < c.len() && c[j] == '"'
+        } {
+            let mut hashes = 0;
+            let mut j = i + 1;
+            while c[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            let close: String = std::iter::once('"').chain(std::iter::repeat_n('#', hashes)).collect();
+            j += 1;
+            while j < c.len() && !rest_is(&close, j) {
+                j += 1;
+            }
+            let end = (j + close.len()).min(c.len());
+            for &ch in &c[i..end] {
+                blank(&mut out, ch);
+            }
+            i = end;
+        } else if c[i] == '"' {
+            let mut j = i + 1;
+            while j < c.len() && c[j] != '"' {
+                j += if c[j] == '\\' { 2 } else { 1 };
+            }
+            let end = (j + 1).min(c.len());
+            for &ch in &c[i..end] {
+                blank(&mut out, ch);
+            }
+            i = end;
+        } else if c[i] == '\'' {
+            // A char literal ('x', '\n', '\u{..}') is blanked; a lifetime ('a) is left alone.
+            let end = if i + 1 < c.len() && c[i + 1] == '\\' {
+                let mut j = i + 2;
+                while j < c.len() && c[j] != '\'' {
+                    j += 1;
+                }
+                Some(j + 1)
+            } else if i + 2 < c.len() && c[i + 2] == '\'' {
+                Some(i + 3)
+            } else {
+                None
+            };
+            match end {
+                Some(e) => {
+                    for _ in i..e.min(c.len()) {
+                        out.push(' ');
+                    }
+                    i = e.min(c.len());
+                }
+                None => {
+                    out.push('\'');
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(c[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The production part of one source file: comment and literal text blanked, every
+/// `#[cfg(test)] mod x;` declaration and `#[cfg(test)] mod y { .. }` block (brace matched,
+/// nested modules included) skipped, and scanning continues after each.
+fn production_text(text: &str) -> String {
+    let blanked = blank_comments_and_literals(text);
+    let lines: Vec<&str> = blanked.lines().collect();
+    let mut kept = String::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "#[cfg(test)]" {
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim_start().starts_with("#[") {
+                j += 1;
+            }
+            let decl = lines.get(j).map(|l| l.trim_start().trim_start_matches("pub(crate) ").trim_start_matches("pub ")).unwrap_or("");
+            if decl.starts_with("mod ") {
+                let mut depth = 0i32;
+                let mut opened = false;
+                let mut k = j;
+                'skip: while k < lines.len() {
+                    for ch in lines[k].chars() {
+                        match ch {
+                            '{' => {
+                                depth += 1;
+                                opened = true;
+                            }
+                            '}' => depth -= 1,
+                            ';' if !opened => break 'skip,
+                            _ => {}
+                        }
+                    }
+                    if opened && depth <= 0 {
+                        break;
+                    }
+                    k += 1;
+                }
+                i = k + 1;
+                continue;
+            }
+        }
+        kept.push_str(lines[i]);
+        kept.push('\n');
+        i += 1;
+    }
+    kept
+}
+
+/// Whether `text` holds `needle`; a needle starting with an identifier character must start at an
+/// identifier boundary, so `Cache::new` does not match `LruCache::new`.
+fn has(text: &str, needle: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let starts_ident = needle.chars().next().is_some_and(ident);
+    text.match_indices(needle).any(|(at, _)| !starts_ident || !text[..at].chars().next_back().is_some_and(ident))
+}
+
+/// Non-test source: skips `*_tests.rs` files and, per file, the bodies of `#[cfg(test)]` modules
+/// (production code before and after them is kept), with comments and literals blanked. Returns
+/// (path relative to host/src, cleaned text).
+fn non_test_sources() -> Vec<(String, String)> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rs_files(&src, &mut files);
+    files.sort();
+    let mut out = Vec::new();
+    for f in files {
+        let rel = f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        let name = f.file_name().unwrap().to_string_lossy().into_owned();
+        if name.ends_with("_tests.rs") || name == "tests.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&f).unwrap();
+        let kept = production_text(&text);
+        out.push((rel, kept));
+    }
+    assert!(out.len() > 20, "the scan found the host sources");
+    out
+}
+
+fn offenders(needle: &str, allow: &[&str]) -> Vec<String> {
+    non_test_sources()
+        .into_iter()
+        .filter(|(rel, text)| has(text, needle) && !allow.contains(&rel.as_str()))
+        .map(|(rel, _)| rel)
+        .collect()
+}
+
+#[test]
+fn wasmtimes_own_cache_is_never_configured() {
+    assert_eq!(offenders("Cache::from_file", &[]), Vec::<String>::new(), "wasmtime::Cache::from_file");
+    assert_eq!(offenders("Cache::new", &[]), Vec::<String>::new(), "wasmtime::Cache::new");
+    assert_eq!(offenders(".cache(Some(", &[]), Vec::<String>::new(), "Config::cache(Some(..))");
+    assert_eq!(offenders("cache_config_load", &[]), Vec::<String>::new(), "Config::cache_config_load*");
+    assert_eq!(offenders("use wasmtime::Cache as", &[]), Vec::<String>::new(), "wasmtime::Cache aliased in");
+    assert_eq!(offenders(".cache(", &[]), Vec::<String>::new(), "Config::cache(..) on a wasmtime Config");
+    assert_eq!(offenders("enable_incremental_compilation", &[]), Vec::<String>::new(), "incremental compilation cache");
+}
+
+#[test]
+fn only_compile_cache_rs_compiles_components() {
+    for needle in ["Component::from_binary(", "Component::new(", "Component::from_file("] {
+        assert_eq!(
+            offenders(needle, &["compile_cache.rs"]),
+            Vec::<String>::new(),
+            "{needle} must appear only in compile_cache.rs (ADR-0119 D1)"
+        );
+    }
+    // And the one function really is there: the pin cannot pass by the file not existing.
+    let present = non_test_sources().iter().any(|(rel, t)| rel == "compile_cache.rs" && t.contains("Component::from_binary("));
+    assert!(present, "compile_cache.rs exists and holds the single Component::from_binary( call");
+}
+
+#[test]
+fn the_host_crate_never_deserializes_compiled_code_and_has_no_unsafe() {
+    for needle in ["Component::deserialize", "deserialize_file", "deserialize_open_file", "Module::deserialize"] {
+        assert_eq!(offenders(needle, &[]), Vec::<String>::new(), "{needle} belongs to restact-cwasm alone (D7)");
+    }
+    for (rel, text) in non_test_sources() {
+        for (n, line) in text.lines().enumerate() {
+            let l = line.trim_start();
+            let is_unsafe = l.starts_with("unsafe ") || l.contains(" unsafe {") || l.contains(" unsafe fn") || l.contains("(unsafe {");
+            assert!(!is_unsafe, "{rel}:{}: unsafe in the host crate: {line}", n + 1);
+        }
+    }
+}
+
+#[test]
+fn the_host_manifest_still_inherits_the_workspace_lints() {
+    let manifest = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    let mut in_lints = false;
+    let mut inherits = false;
+    for line in manifest.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_lints = l == "[lints]";
+        } else if in_lints && l.replace(' ', "") == "workspace=true" {
+            inherits = true;
+        }
+    }
+    assert!(inherits, "host/Cargo.toml must keep `[lints] workspace = true` so unsafe_code = forbid holds");
+    let code: String = manifest.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
+    assert!(!code.contains("unsafe_code"), "the host manifest must not override unsafe_code");
+}
+
+// ---- the scanner itself (review finding, restact#323): it must see ALL production code
+
+#[test]
+fn the_scanner_keeps_production_code_after_a_test_module_declaration_and_block() {
+    let src = "\
+fn before() { MARK_BEFORE }
+#[cfg(test)]
+mod declared_elsewhere;
+fn after_decl() { MARK_AFTER_DECL }
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod inline {
+    fn hidden() { HIDDEN_IN_TEST_MODULE }
+    mod nested {
+        fn deeper() { HIDDEN_NESTED }
+    }
+}
+fn after_block() { MARK_AFTER_BLOCK }
+";
+    let kept = production_text(src);
+    for m in ["MARK_BEFORE", "MARK_AFTER_DECL", "MARK_AFTER_BLOCK"] {
+        assert!(kept.contains(m), "production code ({m}) after a #[cfg(test)] mod must still be scanned:\n{kept}");
+    }
+    for h in ["HIDDEN_IN_TEST_MODULE", "HIDDEN_NESTED"] {
+        assert!(!kept.contains(h), "the test-module body ({h}) must be skipped:\n{kept}");
+    }
+}
+
+#[test]
+fn the_scan_covers_serve_in_the_real_lib_rs() {
+    let lib = non_test_sources().into_iter().find(|(rel, _)| rel == "lib.rs").expect("lib.rs is scanned").1;
+    assert!(lib.contains("async fn serve("), "lib.rs is scanned past its first #[cfg(test)] mod, through serve()");
+}
+
+// ---- compile-time guarantees behind D1 (re-review R4, restact#323; also #384). The substring
+// scans above stay as backstops; these pin the mechanisms that make a bypass a build error.
+
+fn manifest_lines(rel: &str) -> Vec<String> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+    std::fs::read_to_string(&p)
+        .unwrap()
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+#[test]
+fn wasmtime_is_built_without_its_cache_feature_in_every_manifest() {
+    for rel in ["Cargo.toml", "cwasm/Cargo.toml"] {
+        let lines = manifest_lines(rel);
+        let dep: Vec<&String> = lines.iter().filter(|l| l.starts_with("wasmtime ") || l.starts_with("wasmtime=")).collect();
+        assert!(!dep.is_empty(), "{rel}: found the wasmtime dependency line");
+        for l in dep {
+            let flat = l.replace(' ', "");
+            assert!(
+                flat.contains("default-features=false"),
+                "{rel}: wasmtime must set default-features = false (its default features include `cache`): {l}"
+            );
+            assert!(!flat.contains("\"cache\""), "{rel}: wasmtime must not enable the `cache` feature: {l}");
+        }
+    }
+}
+
+#[test]
+fn wasmtimes_cache_crate_is_not_in_the_resolved_dependency_graph() {
+    // `cargo tree -i` exits non-zero with "did not match any packages" when the crate is not in
+    // the graph. Over the whole workspace, so a future member that re-enables the feature (cargo
+    // unifies features across members) is caught. Any other failure is a broken probe, not a pass.
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let out = std::process::Command::new(&cargo)
+        .args(["tree", "--offline", "-e", "normal,build", "--workspace", "-i", "wasmtime-internal-cache"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run cargo tree");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "the workspace still links wasmtime's cache (wasmtime-internal-cache):\n{stdout}"
+    );
+    assert!(
+        stderr.contains("did not match any packages"),
+        "cargo tree failed for another reason, so this proves nothing:\n{stderr}"
+    );
+}
+
+#[test]
+fn clippy_forbids_every_direct_component_compile_outside_the_one_allowed_site() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let text = std::fs::read_to_string(root.join("clippy.toml")).expect("clippy.toml at the workspace root");
+    let doc = text.replace(char::is_whitespace, "");
+    assert!(doc.contains("disallowed-methods"), "clippy.toml has a disallowed-methods table");
+    for path in [
+        "wasmtime::component::Component::from_binary",
+        "wasmtime::component::Component::new",
+        "wasmtime::component::Component::from_file",
+        "wasmtime::CodeBuilder::compile_component",
+    ] {
+        assert!(
+            doc.contains(&format!("\"{path}\"")) || doc.contains(&format!("path=\"{path}\"")),
+            "clippy.toml disallows {path} (the implementer allows the single call in compile_cache.rs)"
+        );
+    }
+}

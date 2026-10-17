@@ -153,6 +153,10 @@ jobs:
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # Compiles host/cwasm with --profile check, so it lives here and not in `static`;
+      # clippy below reuses the wasmtime metadata it builds.
+      - name: the one unsafe call stays the one reviewed call in host/cwasm (ADR-0119 D7)
+        run: make check-unsafe
       - name: clippy (workspace, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
       # The `openbao` feature has its own lint surface (secrets_openbao.rs); the

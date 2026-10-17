@@ -8,7 +8,7 @@
 # workspace (different target, different build tool).
 [workspace]
 resolver = "2"
-members = ["host", "conformance", "mcp", "demo/tabularasa"]
+members = ["host", "host/cwasm", "conformance", "mcp", "demo/tabularasa"]
 exclude = ["sdk", "examples"]
 
 [workspace.package]

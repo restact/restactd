@@ -136,3 +136,5 @@ Guidance for working under `host/` (the reference host crate). See the root
   `quota.rs` = per-tenant quotas.
   `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
   (worker subprocess; carries the full principal).
+  `compile_cache.rs` = the verified on-disk compile cache (ADR-0119): the only place a component is
+  compiled, with the sealed entry format in the `host/cwasm` crate.

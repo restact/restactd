@@ -48,6 +48,14 @@ pub struct WireRequest {
     /// without it is an undelegated request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// ADR-0119 D3: the compile-cache root the parent already checked, or absent for "no disk
+    /// cache". The worker reads and writes the same root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_cache_root: Option<String>,
+    /// ADR-0119 D3: the cache key, base64. It travels on the worker's stdin and never enters
+    /// its environment; the worker never reads the key file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_cache_key_b64: Option<String>,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -253,42 +261,9 @@ impl ProcessExecutor {
         (result, consumed, wire_outcome)
     }
 
-    fn run_in_worker_inner(
-        &self,
-        route: &str,
-        required: Option<VerbKind>,
-        principal: &Principal,
-        input: Vec<u8>,
-    ) -> (
-        Result<Vec<u8>, InvokeError>,
-        u64,
-        crate::telemetry::facade::WorkerExit,
-        // The worker's OWN native classification of
-        // its failure (`WireResponse.outcome`), `None` for every HOST-side
-        // failure this function classifies itself (serialize/spawn/stdin/
-        // stdout/wait/reader/timeout/decode) — those never reached a worker
-        // that could classify anything, so the caller falls back to its own
-        // classification for them, exactly as before this field existed.
-        Option<crate::telemetry::facade::InvokeOutcome>,
-    ) {
-        use crate::telemetry::facade::WorkerExit;
-        let req = WireRequest {
-            root: route.to_string(),
-            input_b64: b64(&input),
-            principal: principal.subject.clone(),
-            required: required.map(|k| k.as_str().to_string()),
-            scopes: principal.scopes.clone(),
-            roles: principal.roles.clone(),
-            groups: principal.groups.clone(),
-            claims: principal.claims.clone(),
-            actor: crate::delegation::invoke_actor(),
-        };
-        let req_json = match serde_json::to_vec(&req) {
-            Ok(j) => j,
-            Err(e) => {
-                return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed, None)
-            }
-        };
+    /// The fully-built worker command, before spawn: `RESTACT_WORKER=1`, the scrubbed
+    /// environment, piped stdio. The cache key is never put in it (ADR-0119 D3).
+    fn worker_command(&self) -> Command {
         let mut cmd = Command::new(&self.exe);
         cmd.env("RESTACT_WORKER", "1")
             .env_remove("RESTACT_ISOLATION")
@@ -322,6 +297,12 @@ impl ProcessExecutor {
             // process itself might have on its own environment — the value
             // below (if any) is the ONLY one the child ever sees.
             .env_remove("TRACEPARENT")
+            // ADR-0119 D3: the worker takes the compile-cache root and key from its stdin
+            // request, never from the environment or the key file, so it cannot diverge from
+            // the checks the parent made.
+            .env_remove("RESTACT_COMPILE_CACHE_DIR")
+            .env_remove("RESTACT_COMPILE_CACHE_KEY_FILE")
+            .env_remove("RESTACT_COMPILE_CACHE_MAX_BYTES")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -339,6 +320,49 @@ impl ProcessExecutor {
         if let Some(tp) = crate::telemetry::outbound_traceparent() {
             cmd.env("TRACEPARENT", tp);
         }
+        cmd
+    }
+
+    fn run_in_worker_inner(
+        &self,
+        route: &str,
+        required: Option<VerbKind>,
+        principal: &Principal,
+        input: Vec<u8>,
+    ) -> (
+        Result<Vec<u8>, InvokeError>,
+        u64,
+        crate::telemetry::facade::WorkerExit,
+        // The worker's OWN native classification of
+        // its failure (`WireResponse.outcome`), `None` for every HOST-side
+        // failure this function classifies itself (serialize/spawn/stdin/
+        // stdout/wait/reader/timeout/decode) — those never reached a worker
+        // that could classify anything, so the caller falls back to its own
+        // classification for them, exactly as before this field existed.
+        Option<crate::telemetry::facade::InvokeOutcome>,
+    ) {
+        use crate::telemetry::facade::WorkerExit;
+        let cache_wire = self.inner.compile_cache_for_worker();
+        let req = WireRequest {
+            root: route.to_string(),
+            input_b64: b64(&input),
+            principal: principal.subject.clone(),
+            required: required.map(|k| k.as_str().to_string()),
+            scopes: principal.scopes.clone(),
+            roles: principal.roles.clone(),
+            groups: principal.groups.clone(),
+            claims: principal.claims.clone(),
+            actor: crate::delegation::invoke_actor(),
+            compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
+            compile_cache_key_b64: cache_wire.map(|(_, k)| k),
+        };
+        let req_json = match serde_json::to_vec(&req) {
+            Ok(j) => j,
+            Err(e) => {
+                return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed, None)
+            }
+        };
+        let mut cmd = self.worker_command();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1008,6 +1032,8 @@ mod tests {
             groups: vec!["platform".to_string(), "oncall".to_string()],
             claims,
             actor: None,
+            compile_cache_root: None,
+            compile_cache_key_b64: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: WireRequest = serde_json::from_str(&json).unwrap();
@@ -1113,6 +1139,203 @@ mod tests {
             deployed_by: None,
             stamp: Default::default(),
         }
+    }
+
+    // ---- ADR-0119 D3 + D8: the compile cache across the worker boundary ----------------
+    //
+    // Compile-red until HE-2 lands. API named here (fixed for HE-2):
+    //   * `WireRequest` gains `compile_cache_root: Option<String>` and
+    //     `compile_cache_key_b64: Option<String>` (both `#[serde(default)]`, so a payload without
+    //     them is "no cache"); the parent fills them from its resolved config, the worker builds
+    //     its engine from the same `Config` and reads/writes the same root with that key.
+    //   * `ProcessExecutor::worker_command(&self) -> std::process::Command` (`#[cfg(test)]` is
+    //     fine): the fully-built worker `Command` BEFORE spawn, so a test can read `get_envs()`;
+    //     `run_in_worker_inner` must spawn exactly this command.
+    //   * `WasmtimeExecutor::new_with_compile_cache` / `compile_cache_stats`, as in
+    //     `compile_cache_tests.rs`.
+
+    fn cc_tiny_cfg(dir: &std::path::Path) -> crate::compile_cache::CompileCacheConfig {
+        let root = dir.join("cc");
+        let root = root.to_str().unwrap().to_string();
+        crate::compile_cache::CompileCacheConfig::resolve(move |k| {
+            (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone())
+        })
+        .expect("resolve")
+        .expect("enabled")
+    }
+
+    fn cc_process_executor(
+        data: &std::path::Path,
+        cfg: &crate::compile_cache::CompileCacheConfig,
+    ) -> Option<ProcessExecutor> {
+        let host = host_binary()?;
+        let store = Arc::new(FsStore::open(data).unwrap());
+        let inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg.clone())).unwrap();
+        let mut pe = ProcessExecutor::new(inner, Some(data.to_str().unwrap().to_string())).unwrap();
+        pe.set_exe(host);
+        Some(pe)
+    }
+
+    fn cc_entry(root: &std::path::Path, bytes: &[u8]) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let fp: Vec<PathBuf> = std::fs::read_dir(root.join("v1"))
+            .expect("v1")
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_dir())
+            .collect();
+        assert_eq!(fp.len(), 1, "one fingerprint directory, parent and worker agree: {fp:?}");
+        fp[0].join(format!("{hex}.cwasm"))
+    }
+
+    #[test]
+    fn wire_request_round_trips_the_cache_root_and_key_and_defaults_to_none() {
+        // The key travels on the worker's stdin, never in its environment (D3). Built from JSON so
+        // this pins the WIRE names, not a struct literal.
+        let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
+            "scopes":[],"roles":[],"claims":{},
+            "compile_cache_root":"/some/cache/root","compile_cache_key_b64":"a2V5LWJ5dGVz"}"#;
+        let req: WireRequest = serde_json::from_str(json).unwrap();
+        let again: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(again["compile_cache_root"], "/some/cache/root");
+        assert_eq!(again["compile_cache_key_b64"], "a2V5LWJ5dGVz");
+        let back: WireRequest = serde_json::from_value(again).unwrap();
+        let again2 = serde_json::to_value(&back).unwrap();
+        assert_eq!(again2["compile_cache_root"], "/some/cache/root");
+        // A payload without them (cache off) still decodes: the worker compiles without a disk cache.
+        let legacy = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
+            "scopes":[],"roles":[],"claims":{}}"#;
+        let req: WireRequest = serde_json::from_str(legacy).unwrap();
+        let v = serde_json::to_value(&req).unwrap();
+        assert!(v.get("compile_cache_root").is_none_or(|x| x.is_null()));
+        assert!(v.get("compile_cache_key_b64").is_none_or(|x| x.is_null()));
+    }
+
+    #[test]
+    fn the_spawned_worker_environment_carries_no_key_material() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new_with_compile_cache(store, Some(cfg.clone())).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        // The default key is the 32 bytes in <root>/key.
+        let key = std::fs::read(cfg.root().join("key")).unwrap();
+        assert_eq!(key.len(), 32);
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let needles: Vec<Vec<u8>> = vec![
+            key.clone(),
+            hex.into_bytes(),
+            base64::engine::general_purpose::STANDARD.encode(&key).into_bytes(),
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(&key).into_bytes(),
+            base64::engine::general_purpose::URL_SAFE.encode(&key).into_bytes(),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key).into_bytes(),
+        ];
+        let cmd = pe.worker_command();
+        let mut saw_worker_flag = false;
+        for (k, v) in cmd.get_envs() {
+            if k == "RESTACT_WORKER" {
+                saw_worker_flag = true;
+            }
+            let Some(v) = v else { continue };
+            let vb = v.as_encoded_bytes();
+            for n in &needles {
+                assert!(
+                    !vb.windows(n.len()).any(|w| w == n.as_slice()),
+                    "env {k:?} carries the cache key"
+                );
+            }
+        }
+        assert!(saw_worker_flag, "the hook returned the real worker command (RESTACT_WORKER=1)");
+        // The worker never reads the key FILE either: no pointer to one in its environment.
+        let kf = cmd.get_envs().find(|(k, _)| *k == "RESTACT_COMPILE_CACHE_KEY_FILE");
+        assert!(kf.is_none_or(|(_, v)| v.is_none()), "RESTACT_COMPILE_CACHE_KEY_FILE must not be set for the worker");
+    }
+
+    #[test]
+    fn a_worker_reuses_the_parents_entry_and_recompiles_a_tampered_one() {
+        let Some(demo) = demo_bytes() else {
+            eprintln!("  (skip) demo.wasm unavailable");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
+            eprintln!("  (skip) restactd binary not built");
+            return;
+        };
+        let anon = Principal::anonymous();
+        // Parent warms the cache at deploy time.
+        pe.deploy("ccw:echo", &demo, opts()).expect("deploy");
+        let path = cc_entry(cfg.root(), &demo);
+        let warm = std::fs::read(&path).expect("the parent wrote the entry");
+        let warm_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        // A worker invocation is correct and leaves the verified entry untouched (a hit).
+        let out = pe.invoke("ccw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke");
+        assert!(String::from_utf8_lossy(&out).contains("hi"));
+        assert_eq!(std::fs::read(&path).unwrap(), warm, "the worker did not rewrite a good entry");
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), warm_mtime);
+
+        // Tamper. The worker must still answer correctly (D5) and rewrite the entry.
+        let mut bad = warm.clone();
+        let i = bad.len() - 1;
+        bad[i] ^= 0xFF;
+        std::fs::write(&path, &bad).unwrap();
+        let out = pe.invoke("ccw:echo", Some(VerbKind::Action), &anon, b"echo hi".to_vec()).expect("worker invoke after tamper");
+        assert!(String::from_utf8_lossy(&out).contains("hi"), "still correct after tamper");
+        let healed = std::fs::read(&path).unwrap();
+        assert_ne!(healed, bad, "the worker overwrote the tampered entry (it shares the parent's root and key)");
+
+        // The rewritten entry verifies for a fresh process-side load.
+        let probe_dir = tempfile::tempdir().unwrap();
+        let probe = WasmtimeExecutor::new_with_compile_cache(
+            Arc::new(FsStore::open(probe_dir.path()).unwrap()),
+            Some(cfg.clone()),
+        )
+        .unwrap();
+        probe.compile(&demo).unwrap();
+        let s = probe.compile_cache_stats();
+        assert_eq!((s.hits, s.rejected), (1, 0), "the worker's rewrite is sealed under the parent's key");
+    }
+
+    #[test]
+    fn a_worker_cannot_use_an_entry_planted_without_the_key() {
+        // A filesystem attacker plants a valid-looking entry for the right component, sealed under
+        // a key of their own. The worker (key from the parent) must not load it.
+        let Some(demo) = demo_bytes() else {
+            eprintln!("  (skip) demo.wasm unavailable");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cc_tiny_cfg(dir.path());
+        let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
+            eprintln!("  (skip) restactd binary not built");
+            return;
+        };
+        pe.deploy("ccw:echo", &demo, opts()).expect("deploy");
+        let path = cc_entry(cfg.root(), &demo);
+        let engine_probe = WasmtimeExecutor::new_with_compile_cache(
+            Arc::new(FsStore::open(tempfile::tempdir().unwrap().path()).unwrap()),
+            None,
+        )
+        .unwrap();
+        let comp = engine_probe.compile(&demo).unwrap();
+        let fpr = restact_cwasm::Fingerprint::of(comp.engine());
+        let attacker: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(17).wrapping_add(5)).collect();
+        let attacker = restact_cwasm::CacheKey::from_bytes(&attacker).unwrap();
+        let digest: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&demo).into()
+        };
+        let planted = restact_cwasm::seal(&attacker, &fpr, &digest, &comp.serialize().unwrap());
+        std::fs::write(&path, &planted).unwrap();
+        let out = pe
+            .invoke("ccw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())
+            .expect("worker invoke");
+        assert!(String::from_utf8_lossy(&out).contains("hi"));
+        assert_ne!(std::fs::read(&path).unwrap(), planted, "the planted entry was rejected and replaced");
     }
 
     #[test]

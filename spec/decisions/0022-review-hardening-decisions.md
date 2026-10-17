@@ -85,6 +85,8 @@ together rather than as one ADR each.
   localhost run, not exposure, and the README carries a loud warning to that effect (SEC-L4).
 - Diagnostics are `tracing` events ([ADR-0100](0100-observability-tracing-otlp.md)); telemetry is
   never the system of record.
-- Lints enforce `unsafe_code = forbid` and clippy `unwrap_used`/`expect_used`/`panic` = deny on
-  production code (tests excepted via `clippy.toml`), so the panic-/unsafe-free property is checked,
-  not just maintained.
+- Lints enforce `unsafe_code = forbid` in the host crate and clippy `unwrap_used`/`expect_used`/`panic`
+  = deny on production code (tests excepted via `clippy.toml`), so the panic-/unsafe-free property is
+  checked, not just maintained. One reviewed `unsafe` call exists, `Component::deserialize` in the
+  small `restact-cwasm` crate (`host/cwasm`), reached only after an HMAC check
+  ([ADR-0119](0119-verified-compile-cache.md) D7); `scripts/check-unsafe.sh` fails on any other.

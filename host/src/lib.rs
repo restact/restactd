@@ -48,6 +48,7 @@ mod bootstrap;
 // into the `llm` typed-connector call path by `llm.rs` (T24b.71/.72's seam).
 mod budget;
 mod checkpoint;
+mod compile_cache;
 mod coordinator;
 mod data_plane;
 mod delegation;
@@ -147,6 +148,10 @@ mod origin_guard_tests;
 mod ownership_tests;
 #[cfg(test)]
 mod sec_principal_tests;
+// ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
+// `compile_cache` and the `restact-cwasm` crate exist.
+#[cfg(test)]
+mod compile_cache_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not
@@ -1185,7 +1190,17 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
     quotas.log_config();
-    let mut wexec = WasmtimeExecutor::with_backends(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server)?;
+    // ADR-0119 D2/D3: the verified compile cache, resolved once. A bad operator key file refuses
+    // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization).
+    let compile_cache = match compile_cache::CompileCacheConfig::resolve(|k| std::env::var(k).ok()) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: compile cache: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache)?;
+    wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
@@ -2590,7 +2605,9 @@ async fn shutdown_signal() {
 /// predicate the parent uses, so parent and workers contend on ONE set of locks. Note the
 /// worker cannot see `RESTACT_ISOLATION` (`process_exec.rs` removes it before spawning),
 /// which is why that predicate also keys on `RESTACT_WORKER`.
-fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
+fn build_worker_executor(
+    compile_cache: Option<compile_cache::CompileCacheConfig>,
+) -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
         .ok()
@@ -2598,7 +2615,7 @@ fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
     {
         let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url)?;
         let quotas = Arc::new(Quotas::from_env());
-        return WasmtimeExecutor::with_backends(store, coordinator, quotas, wasm_exec::StoreRole::Worker);
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache);
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
@@ -2606,7 +2623,7 @@ fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
     let coordinator = select_fs_coordinator(Some(dir.as_str()), store.clone());
     let quotas = Arc::new(Quotas::from_env());
-    WasmtimeExecutor::with_backends(store, coordinator, quotas, wasm_exec::StoreRole::Worker)
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache)
 }
 
 /// Worker process (ADR-0019): read one request from stdin, run it in this
@@ -2631,7 +2648,12 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // — graft-aware via an inherited `TRACEPARENT` (pin 9), a fresh
         // local id when it was absent or malformed (pin 9b).
         let _worker_root = telemetry::enter_worker_root();
-        let exec = build_worker_executor()?;
+        // ADR-0119 D3: root and key come from the parent's request, never from the environment.
+        let compile_cache = match (&req.compile_cache_root, &req.compile_cache_key_b64) {
+            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key),
+            _ => None,
+        };
+        let exec = build_worker_executor(compile_cache)?;
         // Native verbs (ADR-0052) are host code, not stored — register them in the
         // worker too (it re-runs the same binary + builder), so a native verb resolves
         // identically here and in the parent.

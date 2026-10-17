@@ -131,6 +131,8 @@ struct ScriptRuntime {
 #[derive(Clone)]
 pub(crate) struct ExecCtx {
     engine: Engine,
+    /// ADR-0119: the host-owned verified compile cache; `None` compiles every component.
+    compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
     linker: Arc<Linker<HostState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
     registry: Arc<Registry>,
@@ -375,8 +377,7 @@ impl ExecCtx {
             return Ok(p.clone());
         }
         let bytes = self.load_blob(sha)?;
-        let component = Component::from_binary(&self.engine, &bytes)
-            .map_err(|e| InvokeError::Trap(e.to_string()))?;
+        let component = self.load_component(&bytes).map_err(|e| InvokeError::Trap(e.to_string()))?;
         let ip = self
             .linker
             .instantiate_pre(&component)
@@ -386,6 +387,12 @@ impl ExecCtx {
         );
         cache.insert(sha.to_string(), pre.clone());
         Ok(pre)
+    }
+
+    /// Compile component bytes through the ADR-0119 verified disk cache when one is configured.
+    /// The only way a component is compiled (D1).
+    fn load_component(&self, bytes: &[u8]) -> anyhow::Result<Component> {
+        crate::compile_cache::load_component(self.compile_cache.as_deref(), &self.engine, bytes)
     }
 
     /// The registered runtime for a source media type (ADR-0024), if any.

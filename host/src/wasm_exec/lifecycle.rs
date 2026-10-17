@@ -22,6 +22,27 @@ pub enum StoreRole {
     Worker,
 }
 
+/// The unit tests' shared ADR-0119 disk cache, resolved once per test process under the checkout's
+/// own `target/` directory (created 0700 by the test user; a bad directory just turns it off).
+/// Without it every `ProcessExecutor` test would cold-compile its components in a debug-built
+/// worker, which wasmtime's old per-user cache used to hide. Entries are content-addressed and
+/// verified, so sharing them across tests and runs cannot change an outcome. Tests that assert on
+/// the cache build their own with [`WasmtimeExecutor::new_with_compile_cache`].
+#[cfg(test)]
+fn test_shared_cache() -> Option<crate::compile_cache::CompileCacheConfig> {
+    static CACHE: std::sync::OnceLock<Option<crate::compile_cache::CompileCacheConfig>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/test-compile-cache").to_string();
+            crate::compile_cache::CompileCacheConfig::resolve(move |k| {
+                (k == "RESTACT_COMPILE_CACHE_DIR").then(|| root.clone())
+            })
+            .ok()
+            .flatten()
+        })
+        .clone()
+}
+
 impl WasmtimeExecutor {
     /// Build the executor over `store` with the default single-PROCESS coordinator.
     ///
@@ -29,7 +50,7 @@ impl WasmtimeExecutor {
     /// built, and that was the defect: the coordinator it constructs here is an
     /// `InProcessCoordinator`, whose lock stripes cannot span processes, so a worker's
     /// object writes were serialized against nothing. `build_worker_executor` now goes
-    /// through [`with_backends`](Self::with_backends) with the coordinator
+    /// through [`with_backends_and_cache`](Self::with_backends_and_cache) with the coordinator
     /// `select_fs_coordinator` picks, and every remaining caller of this constructor is
     /// a unit test running wholly in one process (`http_tests`,
     /// `wasm_exec::data::tests`, `process_exec::tests`), where process-local locks are
@@ -39,7 +60,18 @@ impl WasmtimeExecutor {
     pub fn new(store: Arc<dyn VerbStore>) -> Result<Self> {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
-        Self::with_backends(store, coordinator, quotas, StoreRole::Worker)
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache())
+    }
+
+    /// Tests only: like [`new`](Self::new) with an explicit ADR-0119 disk cache (`None` = off).
+    #[cfg(test)]
+    pub fn new_with_compile_cache(
+        store: Arc<dyn VerbStore>,
+        cache: Option<crate::compile_cache::CompileCacheConfig>,
+    ) -> Result<Self> {
+        let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
+        let quotas = Arc::new(Quotas::from_env());
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache)
     }
 
     /// Build the executor over `store`, using `coordinator` for write-lock + schedule
@@ -47,11 +79,24 @@ impl WasmtimeExecutor {
     /// injects the PostgreSQL backends here when clustered and shares the same `Arc`s
     /// with `AppState`. Rebuilds the in-memory verb index from the store's persisted
     /// deployments (durable restart).
+    #[cfg(test)]
     pub fn with_backends(
         store: Arc<dyn VerbStore>,
         coordinator: Arc<dyn Coordinator>,
         quotas: Arc<Quotas>,
         role: StoreRole,
+    ) -> Result<Self> {
+        Self::with_backends_and_cache(store, coordinator, quotas, role, None)
+    }
+
+    /// `with_backends` (the test-only constructor) plus the ADR-0119 disk cache, which must exist
+    /// before the store rehydrates because rehydration compiles the script runners.
+    pub fn with_backends_and_cache(
+        store: Arc<dyn VerbStore>,
+        coordinator: Arc<dyn Coordinator>,
+        quotas: Arc<Quotas>,
+        role: StoreRole,
+        compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
     ) -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
@@ -72,14 +117,9 @@ impl WasmtimeExecutor {
         // The host's linker/bindgen are fully synchronous; an async-lifted
         // component must be refused at validation, not fail strangely later.
         config.wasm_component_model_async(false);
-        // Cross-process compile cache: a process-isolation worker (ADR-0019) is a
-        // fresh process whose in-memory `pre_cache` is empty, so it would otherwise
-        // recompile the ~900 KB QuickJS runner component on every request. The
-        // on-disk cache lets workers (and a cold parent) deserialize instead.
-        // Best-effort — skip silently if it can't initialize (perf-only).
-        if let Ok(cache) = wasmtime::Cache::from_file(None) {
-            config.cache(Some(cache));
-        }
+        // The compiled-component cache is the host's own (ADR-0119): wasmtime's cache is
+        // never configured, so no per-user wasmtime configuration file can feed this engine
+        // native code. `compile_cache` below seals and verifies every entry.
         // In-process runtime hardening (E-4, ADR-0018). Cross-tenant
         // address-space isolation (OS process / microVM) is a deferred Executor
         // backend; this bounds blast radius and resource exhaustion in-process.
@@ -128,8 +168,10 @@ impl WasmtimeExecutor {
         // Build the component linker ONCE (wasi + host + compose + object),
         // reused for every per-component InstancePre.
         let linker = Arc::new(build_linker(&engine)?);
+        let compile_cache = compile_cache.map(|c| Arc::new(crate::compile_cache::CompileCache::for_engine(c, &engine)));
         let ctx = ExecCtx {
             engine,
+            compile_cache,
             linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),
@@ -547,7 +589,25 @@ impl WasmtimeExecutor {
 
     /// Compile (and validate) component bytes — the AOT step run once at upload.
     pub fn compile(&self, bytes: &[u8]) -> Result<Component> {
-        Ok(Component::from_binary(&self.ctx.engine, bytes)?)
+        self.ctx.load_component(bytes)
+    }
+
+    /// This executor's compile-cache counters (ADR-0119); all zero with the disk cache off.
+    #[cfg(test)]
+    pub fn compile_cache_stats(&self) -> crate::compile_cache::CompileCacheStats {
+        self.ctx.compile_cache.as_ref().map(|c| c.stats()).unwrap_or_default()
+    }
+
+    /// The cache root and key to hand a process-isolation worker over its stdin (ADR-0119 D3).
+    pub(crate) fn compile_cache_for_worker(&self) -> Option<(String, String)> {
+        self.ctx.compile_cache.as_ref().map(|c| c.config().for_worker())
+    }
+
+    /// The boot sweep (ADR-0119 D6). Called by the server process only, never a worker.
+    pub fn sweep_compile_cache(&self) {
+        if let Some(c) = &self.ctx.compile_cache {
+            c.config().sweep(c.fingerprint());
+        }
     }
 
     /// Compile uploaded bytes into a runnable component plus its import display

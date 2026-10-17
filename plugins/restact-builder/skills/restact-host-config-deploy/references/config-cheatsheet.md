@@ -40,6 +40,9 @@ tokens `401`).
 |---|---|---|
 | `RESTACT_ISOLATION` | *(unset)* | `process` = per-request worker isolation. **Requires `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`.** |
 | `RESTACT_WORKER_TIMEOUT_MS` | `30000` | Worker kill deadline. |
+| `RESTACT_COMPILE_CACHE_DIR` | `$XDG_CACHE_HOME/restactd`, else `$HOME/.cache/restactd`; `off` (any case) disables | Verified compile cache shared with isolation workers (ADR-0119); entries are HMAC-sealed, a bad one is recompiled. Must be owned by the server user and not group/world-writable, else the cache is off with a warning. |
+| `RESTACT_COMPILE_CACHE_KEY_FILE` | `<cache dir>/key` (generated, 0600) | Operator HMAC key, 32 to 4096 bytes; keep it off the cache's filesystem. A bad file refuses boot. |
+| `RESTACT_COMPILE_CACHE_MAX_BYTES` | `2147483648` | Boot-time size cap; the oldest entries go down to 3/4 of it. |
 
 ## Quotas & limits (denial-of-wallet / DoS defense)
 

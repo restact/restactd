@@ -1,16 +1,16 @@
 ---
-status: proposed
+status: accepted
+amends: [16, 22]
 summary: >-
-  Proposed. The host owns its compile cache instead of wasmtime's per-user cache. Each entry is a
+  The host owns its compile cache instead of wasmtime's per-user cache. Each entry is a
   serialized component sealed with HMAC-SHA256 over the engine fingerprint, the component's SHA-256 and
   the artifact, checked in memory before the one unsafe deserialize, which lives in a separate small
   crate. A failed check recompiles. The key is an operator file or a per-install 0600 key.
 ---
 # ADR-0119 — Verified compile cache
 
-Driven by restact#323. **Proposed:** D7 amends ADR-0022's zero-`unsafe` invariant and needs Chris's
-approval before implementation. On acceptance this ADR gains `amends: [16, 22]`; it closes the known
-gap ADR-0016 records about wasmtime's cache.
+Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant; Chris accepted that on
+2026-10-17. It closes the known gap ADR-0016 records about wasmtime's cache.
 
 ## Context
 
@@ -42,16 +42,22 @@ gap ADR-0016 records about wasmtime's cache.
 - Every component compile goes through one function on the executor's shared context: the deploy-time
   compile, `register_script_runtime` for the runners at boot, and the lazy compile in `pre_for_sha` in
   the parent and in workers. Nothing else calls `Component::from_binary`, and a test pins that.
+- wasmtime is built without its `cache` feature (`default-features = false` in every manifest), so its
+  cache crate is not in the build. `clippy.toml` `disallowed-methods` bans `Component::from_binary`,
+  `new`, `from_file` and `CodeBuilder::compile_component`; the single allowed call is in `compile_cache.rs`.
 
 **D2 — Location.**
 
 - `RESTACT_COMPILE_CACHE_DIR`. Default: `$XDG_CACHE_HOME/restactd` when `XDG_CACHE_HOME` is an absolute
-  path, else `$HOME/.cache/restactd`. The value `off` turns the disk cache off. With neither variable
-  set the disk cache is off and boot prints one warning, worded more strongly under
-  `RESTACT_ISOLATION=process`, where every worker will compile.
+  path, else `$HOME/.cache/restactd`. The value `off` (in any letter case) turns the disk cache off.
+  Whenever it ends up off (neither variable set, a refused root or default key, or an explicit `off`
+  under isolation), boot prints exactly one warning, and under `RESTACT_ISOLATION=process` it adds that
+  every worker compiles. Outside isolation an explicit `off` logs at info.
 - Layout: `<root>/key` (the default key, D3) and `<root>/v1/<fingerprint prefix>/<component sha256>.cwasm`.
-- The parent creates the directories with mode 0700. At boot it requires the root to be a directory
-  owned by the effective uid with no group or other write bit. Otherwise the disk cache is off, with a
+- The parent creates the directories with mode 0700. At boot it requires the root to be a real directory
+  (a final symbolic link is refused, not followed) owned by the effective uid with no group or other
+  write bit. `v1` and the fingerprint directories must meet the same rule or writes are skipped, with a
+  warning once per entry path in each process (each isolation worker warns for itself). Otherwise the disk cache is off, with a
   warning. This is not fatal: the cache is an optimization, and a planted bad directory must not be able
   to stop the host.
 - The default is not inside `RESTACT_DATA_DIR`. Suites and fresh deployments start new data
@@ -185,6 +191,12 @@ response. The HTTP API, the verbsmith bridge and the plugins see only boot and f
 - With the default key, a reader of the restactd user's files who can also write the cache can forge
   entries. `RESTACT_COMPILE_CACHE_KEY_FILE` with a key on another filesystem closes that.
 - Code execution as the restactd user defeats any cache design.
+- `unsafe` produced by a dependency's `macro_rules!` expansion compiles even under `forbid(unsafe_code)`,
+  because rustc does not lint external macro expansions; `scripts/check-unsafe.sh` cannot see it either.
+  This applies to the host's `forbid` too.
+- `unsafe` code that arrives through a new dependency (`[dependencies]`, target dependencies,
+  `[patch]` or `[replace]`) is outside this per-crate guard. Dependency review governs it; the
+  supply-chain `cargo deny` job limits where a dependency may come from.
 - A sandbox escape in a worker holds the key and could plant entries the parent loads later. Such an
   escape already has code execution as the restactd user.
 - Between boots, growth is bounded only by the distinct components compiled, which tracks deployed

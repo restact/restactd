@@ -70,6 +70,55 @@ for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/n
 code "1st call under fuel cap=1 -> 200"             200 -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
 code "worker-reported fuel debited; 2nd call -> 429" 429 -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
 
+say "ADR-0119: the verified compile cache is shared by the parent and its workers"
+# A fresh cache root, and a HOME whose wasmtime config tries to redirect wasmtime's own cache:
+# the host must ignore it (D1) and use ONLY RESTACT_COMPILE_CACHE_DIR.
+kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+CCBASE="$(mktemp -d "${TMPDIR:-/tmp}/restact-cc.XXXXXX")"
+CC="$CCBASE/cc"; FAKEHOME="$CCBASE/home"; WT="$CCBASE/wasmtime-redirect"
+mkdir -p "$FAKEHOME/.config/wasmtime"
+printf '[cache]\nenabled = true\ndirectory = "%s"\n' "$WT" >"$FAKEHOME/.config/wasmtime/config.toml"
+cc_start() {
+  HOME="$FAKEHOME" RESTACT_COMPILE_CACHE_DIR="$CC" RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" \
+    RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd >"$LOG" 2>&1 &
+  HOST=$!
+  for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1 && break; sleep 0.1; done
+}
+cc_entries() { find "$CC/v1" -name '*.cwasm' 2>/dev/null | sort; }
+trap 'cleanup; rm -rf "$CCBASE"' EXIT
+cc_start
+JSV='function invoke(i){ return "cc:" + i; }'
+code "upload a JavaScript verb (interpreted by the shared runner component)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$JSV" "$B/v1/modules?verb=cc:js&kind=action&lang=text/javascript"
+body "JS verb invoked in a worker (1st)" "cc:one" -X POST --data-binary 'one' "$B/v1/cc:js"
+body "JS verb invoked in a worker (2nd)" "cc:two" -X POST --data-binary 'two' "$B/v1/cc:js"
+[ "$(stat -c %a "$CC")" = 700 ] && ok "cache root is mode 0700" || bad "cache root mode is $(stat -c %a "$CC" 2>/dev/null) (want 700)"
+[ "$(stat -c '%a %s' "$CC/key" 2>/dev/null)" = "600 32" ] && ok "default key is 0600, 32 bytes" || bad "default key is '$(stat -c '%a %s' "$CC/key" 2>/dev/null)' (want '600 32')"
+N="$(cc_entries | wc -l | tr -d ' ')"
+[ "$N" -ge 1 ] && ok "compiled components were cached under RESTACT_COMPILE_CACHE_DIR ($N entries)" || bad "no *.cwasm under $CC/v1 (the cache is not host-owned yet)"
+BADMODE="$(cc_entries | while read -r f; do [ "$(stat -c %a "$f")" = 600 ] || echo "$f"; done)"
+[ -z "$BADMODE" ] && ok "every entry is mode 0600" || bad "entries with a loose mode: $BADMODE"
+[ -z "$(ls -A "$WT" 2>/dev/null)" ] && ok "wasmtime's config-file cache redirection has no effect" || bad "wasmtime wrote its own cache into $WT"
+[ ! -e "$FAKEHOME/.cache/wasmtime" ] && ok "nothing in ~/.cache/wasmtime" || bad "wasmtime's per-user cache was used"
+
+say "ADR-0119 D5: corrupt every entry; the worker still answers and the entries heal"
+kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+BEFORE="$(cc_entries | xargs sha256sum 2>/dev/null)"
+for f in $(cc_entries); do printf 'garbage' | dd of="$f" bs=1 seek=40 conv=notrunc 2>/dev/null; done
+CORRUPT="$(cc_entries | xargs sha256sum 2>/dev/null)"
+[ "$BEFORE" != "$CORRUPT" ] && ok "fixture: every entry was altered" || bad "fixture: the corruption changed nothing"
+cc_start
+body "JS verb still correct over corrupt entries" "cc:three" -X POST --data-binary 'three' "$B/v1/cc:js"
+grep -qiE 'compile cache.*(fail|reject|invalid|verif|mismatch)|(fail|reject|invalid|verif|mismatch).*compile cache' "$LOG" \
+  && ok "the host logged a warning about a failed cache check" || bad "no 'compile cache' check-failure warning in $LOG"
+AFTER="$(cc_entries | xargs sha256sum 2>/dev/null)"
+[ "$AFTER" != "$CORRUPT" ] && ok "corrupt entries were overwritten" || bad "corrupt entries were left in place"
+kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null
+cc_start
+body "after healing, a restart serves from the cache" "cc:four" -X POST --data-binary 'four' "$B/v1/cc:js"
+HEALED="$(cc_entries | xargs sha256sum 2>/dev/null)"
+[ "$HEALED" = "$AFTER" ] && ok "healed entries are stable across a restart (hits do not rewrite)" || bad "entries changed again on a clean restart"
+grep -qiE 'compile cache.*(fail|reject|invalid|verif|mismatch)' "$LOG" && bad "a clean restart still warned about the cache" || ok "no warning once the entries verify"
+
 echo
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

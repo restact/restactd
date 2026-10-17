@@ -5,3 +5,12 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# ADR-0119 D1: every component compile goes through `compile_cache::load_component`, the one
+# site that carries `#[allow(clippy::disallowed_methods)]`.
+disallowed-methods = [
+    { path = "wasmtime::component::Component::from_binary", reason = "compile through compile_cache::load_component (ADR-0119 D1)" },
+    { path = "wasmtime::component::Component::new", reason = "compile through compile_cache::load_component (ADR-0119 D1)" },
+    { path = "wasmtime::component::Component::from_file", reason = "compile through compile_cache::load_component (ADR-0119 D1)" },
+    { path = "wasmtime::CodeBuilder::compile_component", reason = "compile through compile_cache::load_component (ADR-0119 D1)" },
+]
