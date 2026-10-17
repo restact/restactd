@@ -14,7 +14,7 @@ reference host's integration tests.
 
 ### Against the reference host (both backends)
 
-From a rest_act checkout:
+From a restactd checkout:
 
 ```sh
 ./scripts/conformance-test.sh

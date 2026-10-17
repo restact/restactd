@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run-conformance.sh — run the REST:ACT black-box conformance suite against a live server.
-# Locates the rest_act repo (which carries the `restact-conformance` crate), then runs
+# Locates the restactd repo (which carries the `restact-conformance` crate), then runs
 # `cargo run -p restact-conformance`, passing the base URL + optional token/fixtures through.
 #
 # The suite fetches the server's /.well-known/restact, asserts the mandatory core plus every
@@ -10,7 +10,7 @@
 # Repo discovery order:
 #   1. $RESTACT_REPO (must contain conformance/Cargo.toml)
 #   2. walk up from the current directory looking for conformance/Cargo.toml
-#   3. a cache clone at ${XDG_CACHE_HOME:-$HOME/.cache}/restact-conformance/rest_act
+#   3. a cache clone at ${XDG_CACHE_HOME:-$HOME/.cache}/restact-conformance/restactd
 #      (offered interactively; in a non-interactive shell it prints the clone command and exits)
 #
 # Env passed through to the suite:
@@ -24,7 +24,7 @@
 set -euo pipefail
 
 CLONE_URL="https://github.com/stackumi/restactd"
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/restact-conformance/rest_act"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/restact-conformance/restactd"
 
 has_conformance() { [ -f "$1/conformance/Cargo.toml" ]; }
 
@@ -55,7 +55,7 @@ elif has_conformance "$CACHE_DIR"; then
 else
 	# Not found anywhere — offer to clone (interactive only).
 	if [ -t 0 ] && [ -t 1 ]; then
-		printf 'rest_act repo not found. Clone a shallow copy to %s? [y/N] ' "$CACHE_DIR"
+		printf 'restactd repo not found. Clone a shallow copy to %s? [y/N] ' "$CACHE_DIR"
 		read -r reply
 		case "$reply" in
 		[yY] | [yY][eE][sS])
@@ -70,7 +70,7 @@ else
 			;;
 		esac
 	else
-		printf 'run-conformance: rest_act repo not found and shell is non-interactive.\n' >&2
+		printf 'run-conformance: restactd repo not found and shell is non-interactive.\n' >&2
 		printf 'Clone it and set RESTACT_REPO, e.g.:\n' >&2
 		printf '  git clone --depth 1 %s %s\n' "$CLONE_URL" "$CACHE_DIR" >&2
 		printf '  RESTACT_REPO=%s %s\n' "$CACHE_DIR" "$0" >&2

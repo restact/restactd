@@ -105,7 +105,7 @@ if os.path.exists(path):
     except Exception:
         pass
 data.setdefault("skills", {})[skill] = {
-    "source": f"rest_act/plugins/{plugin}/skills/{skill}",
+    "source": f"restactd/plugins/{plugin}/skills/{skill}",
     "sourceType": "restact-repo",
     "plugin": plugin,
     "version": version,
