@@ -1,6 +1,6 @@
 package rest-act:plugin@0.1.0;
 
-// REST/ACT `llm` typed-connector capability (ADR-0095, part 1 of the
+// REST:ACT `llm` typed-connector capability (ADR-0095, part 1 of the
 // typed-connector framework ADR-0095 D1 re-dispositions `rest-act:plugin/egress`
 // into: one bounded, synchronous, TEXT-ONLY model completion per call, executed
 // BY THE HOST through a governed connector object the caller names by path
@@ -11,7 +11,7 @@ package rest-act:plugin@0.1.0;
 // Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
 // package, exactly like `object` (ADR-0023) and `event` (ADR-0039): the frozen
 // `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds in
-// world.wit are byte-unchanged, so already-compiled components keep linking.
+// world.wit keep their contract, so already-compiled components keep linking.
 // Deny-by-default falls out for free: only a verb whose world IMPORTS `llm` can
 // reach it.
 //

@@ -184,7 +184,7 @@ pub mod rest_act {
         /// manifest. At runtime the host enforces the declared call graph,
         /// depth/fan-out/cycle limits, a single shared per-request resource budget, and
         /// capability attenuation (the callee receives a SUBSET of the caller's
-        /// authority — never more). See spec/concepts.md §8 and the draft §Composition.
+        /// authority — never more). See https://github.com/stackumi/restact-specs/blob/main/concepts.md §8 and the draft §Composition.
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod compose {
             #[used]
@@ -194,7 +194,7 @@ pub mod rest_act {
             pub type Payload = super::super::super::rest_act::plugin::types::Payload;
             pub type InvocationError = super::super::super::rest_act::plugin::types::InvocationError;
             #[allow(unused_unsafe, clippy::all)]
-            /// Invoke another verb by its REST/ACT route id (e.g. "docs:wordCount").
+            /// Invoke another verb by its REST:ACT route id (e.g. "docs:wordCount").
             /// Returns the callee's output payload, or a structured error (including
             /// budget-exhausted / depth-exceeded / cycle-detected / not-declared).
             pub fn invoke(verb: &str, input: &[u8]) -> Result<Payload, InvocationError> {

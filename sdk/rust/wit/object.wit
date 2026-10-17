@@ -1,6 +1,6 @@
 package rest-act:plugin@0.1.0;
 
-// REST/ACT object-data access capability (ADR-0023).
+// REST:ACT object-data access capability (ADR-0023).
 //
 // A verb reads and writes the declared data properties of the object it is
 // bound to (`this`), ACL- and scope-aware (ADR-0020). This is the first member

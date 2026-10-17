@@ -1,4 +1,4 @@
-// REST/ACT plugin contract — FROZEN at 0.1.0 (Phase 3).
+// REST:ACT plugin contract — FROZEN at 0.1.0 (Phase 3).
 //
 // Every ACT verb is a WebAssembly component that targets one of two worlds:
 //
@@ -58,11 +58,11 @@ interface host {
 /// manifest. At runtime the host enforces the declared call graph,
 /// depth/fan-out/cycle limits, a single shared per-request resource budget, and
 /// capability attenuation (the callee receives a SUBSET of the caller's
-/// authority — never more). See spec/concepts.md §8 and the draft §Composition.
+/// authority — never more). See https://github.com/stackumi/restact-specs/blob/main/concepts.md §8 and the draft §Composition.
 interface compose {
     use types.{payload, invocation-error};
 
-    /// Invoke another verb by its REST/ACT route id (e.g. "docs:wordCount").
+    /// Invoke another verb by its REST:ACT route id (e.g. "docs:wordCount").
     /// Returns the callee's output payload, or a structured error (including
     /// budget-exhausted / depth-exceeded / cycle-detected / not-declared).
     invoke: func(verb: string, input: payload) -> result<payload, invocation-error>;

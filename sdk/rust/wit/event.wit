@@ -1,6 +1,6 @@
 package rest-act:plugin@0.1.0;
 
-// REST/ACT event-publish capability (ADR-0039, implementing ADR-0014).
+// REST:ACT event-publish capability (ADR-0039, implementing ADR-0014).
 //
 // A verb publishes a named event on a topic (an object path); the host appends
 // it to the topic's in-memory event log and pushes it to live subscribers
@@ -11,7 +11,7 @@ package rest-act:plugin@0.1.0;
 // Added as a NEW, separately-gated interface in the SAME `rest-act:plugin@0.1.0`
 // package, exactly like `object` (ADR-0023) and `identity` (ADR-0027): the
 // frozen `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose`
-// worlds in world.wit are byte-unchanged, so already-compiled components keep
+// worlds in world.wit keep their contract, so already-compiled components keep
 // linking. Deny-by-default falls out for free: only a verb whose world IMPORTS
 // `event` can reach it, exactly as for `compose`/`object`.
 
