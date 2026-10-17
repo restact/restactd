@@ -314,6 +314,13 @@ if [ -f "$CURL_LOG4B" ]; then
 else
   pass "Darwin x86_64 fallback: curl was never invoked"
 fi
+# The reason must be the platform, not a failed download attempt: without gh or a token the
+# download path also lands in cargo, so only the logged reason tells the two apart.
+if grep -q 'unsupported platform (Darwin x86_64)' "$TMP/s4b.err"; then
+  pass "Darwin x86_64 fallback: reason is the unsupported platform"
+else
+  fail "Darwin x86_64 fallback: expected the 'unsupported platform' reason, stderr: $(cat "$TMP/s4b.err")"
+fi
 
 # ============================================================================
 # 5. Cache hit (a previously-verified extract already sits in the cache) ->
