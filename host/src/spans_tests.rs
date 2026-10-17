@@ -254,6 +254,8 @@ pub(crate) fn install_capture() -> (CaptureLayer, tracing::subscriber::DefaultGu
     let filtered = layer.clone().with_filter(crate::telemetry::export_filter());
     let subscriber = tracing_subscriber::registry().with(filtered);
     let guard = tracing::subscriber::set_default(subscriber);
+    // Parallel tests' scoped subscribers race the global callsite interest cache; recompute it now.
+    tracing::callsite::rebuild_interest_cache();
     (layer, guard)
 }
 

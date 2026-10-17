@@ -163,7 +163,7 @@ features and runs against any compliant server.
 - **Frozen contract.** The WIT world `rest-act:plugin@0.1.0` (`wit/world.wit`) is frozen — don't
   break it. New capabilities are added **additively** in the same package (e.g. `wit/object.wit`'s
   `object` interface + `plugin-object`/`plugin-object-compose` worlds, ADR-0023) so existing
-  components keep linking. Nothing in `world.wit` changes; comment-only edits are allowed until outside
+  components keep linking. No declaration in `world.wit` changes; comment-only edits are allowed until outside
   adopters exist, then it is byte-unchanged (ADR-0116). The host binds the superset world.
 - **x-restact schema** (`openapi/x-restact-extension.schema.json`) is strict (`additionalProperties:
   false`); extend via new `$defs`, then `python3 openapi/scripts/validate.py`.

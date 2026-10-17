@@ -17,12 +17,13 @@ which moved to `REST:ACT` ([ADR-0115](0115-restact-naming-restactd-spec-split-ex
 
 ## Decision
 
-1. **The contract is frozen now.** No interface, world, type or function in `wit/world.wit` is
-   added, removed or changed. New capabilities stay additive in sibling files of the same package
+1. **The contract is frozen now.** No existing interface, world, type or function in the
+   package is added, removed or changed. New capabilities stay additive in sibling files of the same package
    (`wit/object.wit`, `identity.wit`, `event.wit`, `llm.wit`), each behind its own feature token.
 2. **Comment-only edits to `wit/world.wit` are allowed** while no outside party builds against it.
-   A comment edit must leave the parsed package identical, and the vendored copy under `sdk/rust/wit/`
-   moves with it (`make` drift check).
+   A comment edit must leave every declaration identical (doc comments are part of the parsed
+   package and flow into the bindings). The vendored copy under `sdk/rust/wit/` moves with it
+   (`make check-sdk-wit`), and the committed example bindings are regenerated (`make check-bindings`).
 3. **The byte-unchanged promise starts with outside adoption.** From then on `world.wit` is not
    edited at all, comments included. Chris declares that point.
 
@@ -47,8 +48,8 @@ None. WIT comments do not reach the wire, discovery or any compiled component.
 
 ## Residual risk
 
-Low. A comment edit that accidentally altered a declaration is caught by the SDK drift check and by
-the host's bindgen build.
+Low. No gate checks the contract itself today: the drift checks only compare copies. Reviewers
+compare the WIT with comments stripped.
 
 ## References
 

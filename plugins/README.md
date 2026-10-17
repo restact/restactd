@@ -137,7 +137,8 @@ against a locally built host (`make plugins-e2e`):
   `check_discovery.py`, verb templates) from their canonical sources per
   [`tools/vendored.manifest`](tools/vendored.manifest). Never edit a vendored
   copy by hand.
-- `make plugins-check` — skill lint (frontmatter, path references, body
+- `make plugins-check` — skill lint (strict YAML frontmatter via PyYAML, which it
+  requires; path references, body
   budget), shellcheck, vendored-copy drift, and the `tools/sources.lock`
   sentinel: when a canonical doc (e.g. `docs/http-api.md`) changes, the check
   fails until the derived cheat-sheets are reviewed and re-blessed with

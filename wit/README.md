@@ -26,7 +26,7 @@ The `object` interface and the `plugin-object` and `plugin-object-compose` world
 additively in [`object.wit`](object.wit), the `identity` interface + `plugin-identity` world in
 [`identity.wit`](identity.wit), and the `llm` typed-connector interface + its three worlds in
 [`llm.wit`](llm.wit), **within the same `rest-act:plugin@0.1.0` package** — `world.wit`
-(the `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds) is unchanged,
+(the `host`/`compose`/`types` interfaces and the `plugin`/`plugin-compose` worlds) keeps its contract,
 so already-compiled components keep linking. See
 [ADR-0023](../spec/decisions/0023-object-data-capability.md),
 [ADR-0027](../spec/decisions/0027-caller-identity-capability.md), and
@@ -81,7 +81,7 @@ wasm-tools component wit wit/           # pretty-print / validate the package
 
 ## Versioning
 
-The package is **frozen at `0.1.0`** (Phase 3). The freeze split the earlier combined world — which
+The package is **frozen at `0.1.0`** (Phase 3; scope in [ADR-0116](../spec/decisions/0116-wit-freeze-scope.md)). The freeze split the earlier combined world — which
 imported `compose` unconditionally, contradicting the "composition is optional and gated" design
 (ADR-0009) — into the minimal `plugin` and the composition-enabled `plugin-compose` above. The
 reference host binds the superset (`plugin-object-compose-event-llm`, which transitively imports
