@@ -46,8 +46,7 @@ Configuration is by environment variable (all optional):
 | `process_exec.rs` | The process-isolation `Executor` backend ([ADR-0019]): a worker subprocess over a small wire protocol. |
 
 The host is the stable target the [conformance suite](../conformance/) asserts against, and the
-design decisions behind it are recorded in [`spec/decisions/`](../spec/decisions/) (indexed in its README). For the full developer
-workflow see [`../CLAUDE.md`](../CLAUDE.md).
+design decisions behind it are recorded in [`spec/decisions/`](../spec/decisions/) (indexed in its README). For the full developer workflow see [`../CLAUDE.md`](../CLAUDE.md).
 
 [ADR-0019]: ../spec/decisions/0019-process-isolation-backend.md
 [ADR-0024]: ../spec/decisions/0024-js-scripting-embed-interpret.md

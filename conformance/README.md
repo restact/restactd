@@ -64,9 +64,9 @@ skipped feature into a failure when the server does not advertise it. The author
 the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (the delegation checks need
 their subjects to be literally `alice` and `bob`; add `RESTACT_TOKEN_OPERATOR` for the re-own
 checks, `RESTACT_TOKEN_GROUPS` for the group, delegation and subscription checks: subject `gina`
-with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor checks); without
-them they SKIP. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the secrets mount for the
-secret-value check.
+with a `groups` claim containing `builders`; `RESTACT_TOKEN_CLIENT` for the delegated client-actor
+checks); without them they SKIP. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the
+secrets mount for the secret-value check.
 
 ## Status
 
