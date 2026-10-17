@@ -3749,10 +3749,24 @@ fn settled_counts(c: &Client, auth: &str, paths: &[&str]) -> Result<Vec<u64>, St
     Ok(last)
 }
 
-/// The grant routes allow 30 writes per principal per minute (ADR-0109 D2); the long cases
-/// below start in a fresh window so the suite's earlier grant traffic cannot 429 them.
-fn fresh_grant_window() {
-    std::thread::sleep(std::time::Duration::from_secs(61));
+/// The grant routes allow 30 writes per SUBJECT per minute (ADR-0109 D2), so a long case that
+/// writes many grants takes its own owner principal (`env`, minted by the harness) and starts in
+/// a fresh bucket. Without that token (a server driven with only alice/bob) it falls back to the
+/// shared owner after waiting out the window, so the case still runs.
+///
+/// Alice keeps the grant writes of `deleg_grant_checks`, `deleg_edge_checks`, the rest of
+/// `deleg_more_checks`, `deleg_provenance_checks` and `deleg_actor_checks`. Together they stay
+/// under 30 per window only because the QUIET/settle waits in those cases (at least 104 s
+/// between her 28th and 29th write, per review) span a window boundary. Recount over those
+/// functions before shortening any wait.
+fn own_owner_auth(env: &str, shared: &str) -> String {
+    match std::env::var(env).ok().filter(|s| !s.is_empty()) {
+        Some(t) => format!("Bearer {t}"),
+        None => {
+            std::thread::sleep(std::time::Duration::from_secs(61));
+            shared.to_string()
+        }
+    }
 }
 
 fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_js: bool) {
@@ -4009,7 +4023,8 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     // Timing: the schedule floor is 10 s, so this case takes about a minute.
     if has_js && has_sched && has_subs {
         r.run("AUTHZ/DELEG-REGISTRATION", D, opt, |c| {
-            fresh_grant_window();
+            let own = own_owner_auth("RESTACT_TOKEN_DELEG_REG", ah);
+            let ah = own.as_str();
             let reap = Reap::new();
             let res = (|| {
                 put_obj_as(c, ah, "dgrg/topic", r#"{"x":"0"}"#)?;
@@ -4074,10 +4089,11 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
     }
 
     // ELEVATED-DOOR, schedule leg: bob's own schedule targeting the stamped action stops with
-    // the grant and STAYS stopped after alice's re-save (it recorded the grant).
+    // the grant and STAYS stopped after the owner's re-save (it recorded the grant).
     if has_js && has_sched && has_ro {
         r.run("AUTHZ/DELEG-ELEVATED-DOOR-SCHEDULE", D, opt, |c| {
-            fresh_grant_window();
+            let own = own_owner_auth("RESTACT_TOKEN_DELEG_DOOR", ah);
+            let ah = own.as_str();
             let reap = Reap::new();
             let res = (|| {
                 let (g, dt, _v) = grant_and_exchange(c, &reap, ah, "bob", bh, r#","read_only":false"#)?;
@@ -4107,7 +4123,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 if now != n1 {
                     return Err(format!("bob's schedule fired after the grant was deleted: dgds {n1} -> {now}"));
                 }
-                // alice's re-save un-pauses bob's own invocation, but the schedule stays skipped.
+                // the owner's re-save un-pauses bob's own invocation, but the schedule stays skipped.
                 let pol = any(c).send("GET", "/v1/dgds:act/policy", &[("authorization", ah)], None)?;
                 status(&pol, 200)?;
                 let ha = [("authorization", ah), ("content-type", "application/json")];
@@ -4117,7 +4133,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 std::thread::sleep(std::time::Duration::from_secs(QUIET_WINDOW_SECS));
                 let now = read_n(c, ah, "dgds")?;
                 if now != n2 {
-                    return Err(format!("bob's schedule resumed after alice's re-save (it recorded the grant): dgds {n2} -> {now}"));
+                    return Err(format!("bob's schedule resumed after the owner's re-save (it recorded the grant): dgds {n2} -> {now}"));
                 }
                 Ok(())
             })();

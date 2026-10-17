@@ -37,6 +37,65 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 
+# Bounded polls (restact#368, #364). A wait on something OBSERVABLE (cross-node propagation, a
+# stream's first event, a node becoming ready) retries the real check until it holds or POLL_CAP
+# seconds pass, so a slow runner costs time and not a false FAIL, and a fast one costs nothing.
+# Waits that ARE the measurement (a quiet window proving nothing else fires, a schedule counted
+# over a fixed interval, a restart-replay drain) stay plain sleeps.
+POLL_CAP=15   # seconds; a wall-clock deadline ($SECONDS): a poll is bounded at POLL_CAP plus one attempt
+# poll_eq WANT CMD [ARGS...]: run CMD until its stdout equals WANT; POLL_GOT holds the last value.
+poll_eq() {
+  local want="$1" end=$((SECONDS + POLL_CAP)); shift
+  POLL_GOT=""
+  while :; do
+    POLL_GOT=$("$@" 2>/dev/null)
+    [ "$POLL_GOT" = "$want" ] && return 0
+    [ "$SECONDS" -ge "$end" ] && return 1
+    sleep 0.2
+  done
+}
+# poll_ge MIN CMD [ARGS...]: run CMD until its stdout is an integer >= MIN.
+poll_ge() {
+  local min="$1" end=$((SECONDS + POLL_CAP)); shift
+  POLL_GOT=""
+  while :; do
+    POLL_GOT=$("$@" 2>/dev/null)
+    case "$POLL_GOT" in ''|*[!0-9]*) ;; *) [ "$POLL_GOT" -ge "$min" ] && return 0;; esac
+    [ "$SECONDS" -ge "$end" ] && return 1
+    sleep 0.2
+  done
+}
+# poll_file_has FILE PATTERN: wait until a capture file contains PATTERN (grep -a).
+poll_file_has() {
+  local end=$((SECONDS + POLL_CAP))
+  while :; do
+    grep -aq "$2" "$1" 2>/dev/null && return 0
+    [ "$SECONDS" -ge "$end" ] && return 1
+    sleep 0.2
+  done
+}
+code_of() { curl -s -m 10 -o /dev/null -w '%{http_code}' "$@"; }
+# Nodes settled: the DB-aware /readyz answers 200 on every node named (replaces "sleep 1 to warm").
+nodes_ready() {
+  local n
+  for n in "$@"; do
+    poll_eq 200 code_of "$n/readyz" || {
+      echo "node $n not ready after ${POLL_CAP}s (last /readyz='$POLL_GOT'); log:"
+      if [ "$n" = "$B" ]; then tail -20 "$LOGB"; else tail -20 "$LOGA"; fi 2>/dev/null
+      return 1
+    }
+  done
+}
+# Both node ports free again after stop_hosts (replaces a fixed "sleep 1" before re-binding).
+ports_free() {
+  local i
+  for i in $(seq 1 50); do
+    [ -z "$(test_host_listeners "$PORT_A")$(test_host_listeners "$PORT_B")" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
 # Stop any running host(s). Under RESTACT_TEST_GRACEFUL (set by the coverage harness,
 # scripts/coverage-functional.sh) send SIGTERM and wait for the host to drain + exit, so an
 # INSTRUMENTED binary flushes its coverage counters — a SIGKILL'd process writes a 0-byte
@@ -106,7 +165,7 @@ start_two() { # $1... extra env for both hosts
   # wedged host can survive and hold node A's port, so the new node A fails to bind and requests
   # hit a stale binary.
   stop_hosts
-  sleep 1
+  ports_free || echo "warning: node ports still held after stop_hosts"
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
   local ha=$!; PG_PIDS+=("$ha")
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$B" ./target/debug/restactd >"$LOGB" 2>&1 &
@@ -115,7 +174,7 @@ start_two() { # $1... extra env for both hosts
   # replaced/cleaned (they're killed by port, not job control).
   disown "$ha" "$hb" 2>/dev/null || true
   for _ in $(seq 1 3000); do
-    curl -sf "$A/healthz" >/dev/null 2>&1 && curl -sf "$B/healthz" >/dev/null 2>&1 && return 0
+    curl -sf "$A/healthz" >/dev/null 2>&1 && curl -sf "$B/healthz" >/dev/null 2>&1 && { nodes_ready "$A" "$B"; return; }
     sleep 0.1
   done
   echo "hosts did not start; logs:"; tail -20 "$LOGA" "$LOGB"; return 1
@@ -123,12 +182,12 @@ start_two() { # $1... extra env for both hosts
 
 start_one() { # $1... extra env for the single node (A) — used for the isolation phase
   stop_hosts
-  sleep 1
+  ports_free || echo "warning: node ports still held after stop_hosts"
   env "$@" RESTACT_OBJECT_BINDING=implicit RESTACT_JWT_SECRET="$SECRET" RESTACT_BIND="$A" ./target/debug/restactd >"$LOGA" 2>&1 &
   local ha=$!; PG_PIDS+=("$ha")
   disown "$ha" 2>/dev/null || true
   for _ in $(seq 1 3000); do
-    curl -sf "$A/healthz" >/dev/null 2>&1 && return 0
+    curl -sf "$A/healthz" >/dev/null 2>&1 && { nodes_ready "$A"; return; }
     sleep 0.1
   done
   echo "host did not start; log:"; tail -20 "$LOGA"; return 1
@@ -146,7 +205,6 @@ ALICE=$(mint alice); BOB=$(mint bob); CHARLIE=$(mint charlie)
 say "Phase A: shared state / lost-update / idempotency / async / SSE (uncapped)"
 truncate_all
 start_two || exit 2
-sleep 1  # warm the pools + the LISTEN loop before the concurrent burst
 
 # 1. Shared state: write on A, read on B.
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
@@ -183,8 +241,7 @@ else bad "idempotency: A=$r1 B=$r2 count=$c (expected equal + count 1)"; fi
 # 4. Async op cross-node: start on A, poll on B (owner-scoped).
 acc=$(curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" -H "Prefer: respond-async" "$A/v1/counters/async:increment")
 opid=$(printf '%s' "$acc" | python3 -c "import sys,json;print(json.load(sys.stdin).get('callId',''))" 2>/dev/null)
-sleep 1
-pa=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $ALICE" "$B/operations/$opid")
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/operations/$opid"; pa=$POLL_GOT
 pb=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BOB" "$B/operations/$opid")
 { [ "$pa" = "200" ] && [ "$pb" = "404" ]; } && ok "async op started on A: alice polls on B (200), bob denied (404)" || bad "async cross-node: alice=$pa bob=$pb (want 200/404)"
 
@@ -192,14 +249,18 @@ pb=$(curl -s -m 10 -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BOB
 # subscribe on B and publish again on A — B sees the onCreate via shared-event_log
 # replay AND the live onChange via NOTIFY/LISTEN.
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/room/9" -o /dev/null
-sleep 1
-( curl -N -s -m 8 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/v1/room/9" > "${TMPDIR:-/tmp}/restact-pg-sse.txt" ) &
+# The topic is visible on B (the bare-object SSE GET streams only an existing object).
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/room/9" \
+  || bad "cross-node SSE setup: room/9 not visible on B (last HTTP '$POLL_GOT')"
+SSEF="${TMPDIR:-/tmp}/restact-pg-sse.txt"; : > "$SSEF"
+( curl -N -s -m 30 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/v1/room/9" > "$SSEF" ) &
 sse=$!
-sleep 2
+# B's stream is established once the shared-log REPLAY (onCreate) arrives; only then publish, so
+# the second write is the LIVE event. Then wait for that onChange instead of a fixed window.
+poll_file_has "$SSEF" "^event: onCreate"
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' -d '{"k":"v2"}' "$A/v1/room/9" -o /dev/null
-sleep 3
+poll_file_has "$SSEF" "^event: onChange"
 kill "$sse" 2>/dev/null; wait "$sse" 2>/dev/null
-SSEF="${TMPDIR:-/tmp}/restact-pg-sse.txt"
 nev=$(grep -ac '^event:' "$SSEF")
 # Strengthened (review E): assert BOTH cross-node delivery paths by event NAME, not just
 # that *some* event arrived — onCreate proves the shared-event_log REPLAY (the first PUT,
@@ -229,7 +290,6 @@ fi
 say "Phase B: cluster-wide quota (cap=5; uses subject 'charlie')"
 truncate_all
 start_two RESTACT_QUOTA_CALLS=5 || exit 2
-sleep 1
 okc=0; den=0
 for _ in 1 2 3 4; do
   [ "$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $CHARLIE" "$A/v1/whoami:me")" = "200" ] && okc=$((okc+1)) || den=$((den+1))
@@ -246,7 +306,6 @@ say "Phase B2: windowed cluster-wide quota (cap=2, window=3s; fresh subject 'dor
 truncate_all
 DORA=$(mint dora)
 start_two RESTACT_QUOTA_CALLS=2 RESTACT_QUOTA_WINDOW_SECS=3 || exit 2
-sleep 1
 w1=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$A/v1/whoami:me")
 w2=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$A/v1/whoami:me")
 w3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$B/v1/whoami:me")
@@ -259,8 +318,7 @@ case "$wra" in
   1|2|3) ok "windowed 429 Retry-After is DB-clock window-aware ($wra s <= 3s window)" ;;
   *) bad "windowed 429 Retry-After: want 1..3, got '$wra'" ;;
 esac
-sleep 4
-w4=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DORA" "$B/v1/whoami:me")
+POLL_CAP=5 poll_eq 200 code_of -H "Authorization: Bearer $DORA" "$B/v1/whoami:me"; w4=$POLL_GOT
 [ "$w4" = "200" ] && ok "window elapsed -> recovered on the other node (B:$w4)" \
   || bad "windowed recovery: want 200 on B after the window, got $w4"
 
@@ -274,7 +332,6 @@ w4=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $DOR
 say "Phase C: process isolation on the PG backend (single node, no data dir; ADR-0050 Phase 8)"
 truncate_all
 start_one RESTACT_ISOLATION=process || exit 2
-sleep 1
 
 # The startup line must announce the PG-backed worker path (not the old "not supported").
 if grep -q "postgresql-backed (ADR-0050)" "$LOGA"; then
@@ -299,15 +356,22 @@ else bad "worker object write: incr1=$w1 incr2=$w2 stored=$seen (want count 1,2 
 # Worker-published events are captured and republished to the parent's SSE bus.
 SSEC="${TMPDIR:-/tmp}/restact-pg-iso-sse.txt"
 : > "$SSEC"
-( curl -N -s -m 8 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$A/v1/counters/iso" > "$SSEC" ) &
+( curl -N -s -m 30 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$A/v1/counters/iso" > "$SSEC" ) &
 ssec=$!
-sleep 2
+# The counter already exists, so a connected stream replays its retained event(s) at once; that
+# first event proves the subscription is up. Then the increment's event must arrive on top of it.
+poll_file_has "$SSEC" "^event:"
+# Settle the replay count: retained events can arrive in separate writes, so take `base` only
+# once two reads 0.4 s apart agree, else a late replayed event would pass for the increment's.
+base=-1; cur=$(grep -ac '^event:' "$SSEC")
+while [ "$cur" != "$base" ]; do base=$cur; sleep 0.4; cur=$(grep -ac '^event:' "$SSEC"); done
 curl -sf -m 10 -X POST -H "Authorization: Bearer $ALICE" "$A/v1/counters/iso:increment" -o /dev/null
-sleep 3
+for _ in $(seq 1 $((POLL_CAP * 5))); do [ "$(grep -ac '^event:' "$SSEC")" -gt "$base" ] && break; sleep 0.2; done
 kill "$ssec" 2>/dev/null; wait "$ssec" 2>/dev/null
-if grep -aq "^event:" "$SSEC"; then
-  ok "worker-published events reach the parent's SSE bus ($(grep -ac '^event:' "$SSEC") event line(s))"
-else bad "isolation SSE: parent received no worker events"; fi
+nsse=$(grep -ac '^event:' "$SSEC")
+if [ "$nsse" -gt "$base" ]; then
+  ok "worker-published events reach the parent's SSE bus ($nsse event line(s), $base before the increment)"
+else bad "isolation SSE: the increment's event never reached the parent ($nsse event line(s), $base before it)"; fi
 
 # ============================================================================
 # Phase D: cross-node CONTROL-PLANE propagation (ADR-0050). Each node builds its
@@ -318,7 +382,6 @@ else bad "isolation SSE: parent received no worker events"; fi
 say "Phase D: cross-node verb-registry propagation (deploy on A, invoke on B; ADR-0050)"
 truncate_all
 start_two || exit 2
-sleep 1
 
 # Deploy a fresh JS verb on node A (a deploy NEITHER node had at startup).
 dep=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" \
@@ -357,7 +420,6 @@ done
 say "Phase E: atomic-invocation over PG — whole write set commits/discards atomically (TEST-C1)"
 truncate_all
 start_two RESTACT_CONSISTENCY=atomic-invocation || exit 2
-sleep 1
 TRADE='function invoke(i){ obj.set("gold","10"); obj.setAt("vault/1","holder","alice"); if(String(i)==="boom") throw new Error("abort"); return obj.getAt("vault/1","holder")||"none"; }'
 curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$TRADE" "$A/v1/modules?verb=bank:trade&kind=action&lang=text/javascript"
@@ -391,11 +453,12 @@ rc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$A/readyz")
 say "Phase G: schedule fires once cluster-wide (TEST-H3)"
 truncate_all
 start_two RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 || exit 2
-sleep 1
 TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
 curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$TICK" "$A/v1/modules?verb=sch:tick&kind=action&lang=text/javascript"
-sleep 1
+# The target is deployed on BOTH nodes before registering, so both could fire it (the dedup is real).
+poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/sch:tick/code" \
+  || bad "schedule setup: sch:tick did not propagate to B (last HTTP '$POLL_GOT')"
 sreg=$(curl -s -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
   -d '{"target":"sch:tick","intervalSeconds":1}' "$A/v1/schedules")
 sid=$(printf '%s' "$sreg" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
@@ -437,7 +500,6 @@ done
 say "Phase H: subscription fires once cluster-wide per event (claim_subscription_fire dedup)"
 truncate_all
 start_two RESTACT_SUB_MIN_GAP_MS=1 || exit 2
-sleep 1
 # A counter-increment action bound to object `subcount` — the subscription target.
 BUMP='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
 curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
@@ -463,9 +525,11 @@ done
 # Publish exactly ONE matching event: rewrite bell/1 (one onChange on topic bell/1).
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"k":"v"}' "$A/v1/bell/1" -o /dev/null
-sleep 3  # cross-node fan-out + the single fire
-n=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/subcount" \
-  | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0)
+subcnt() { curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/subcount" \
+  | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
+poll_ge 1 subcnt   # the fire has landed; the fixed wait below is the quiet window for a (wrong) second fire
+sleep 2
+n=$(subcnt)
 [ "$n" = "1" ] && ok "one event fired the subscription exactly once cluster-wide (count=$n)" \
   || bad "subscription single-fire: count=$n (want 1; 2 = both nodes fired = broken dedup; 0 = never fired)"
 # Subscription read plane (review E): fetchable by id on B (subscription_item) + DELETE on A.
@@ -564,8 +628,8 @@ curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
 h3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
   -d '{"target":"subbob5:bump","topic":"bell/5","event":"onChange"}' "$A/v1/subscriptions")
 [ "$h3" = "201" ] && ok "H3: bob registers on bell/5 (201)" || bad "H3 registration: $h3 (want 201)"
-ready=""
-for _ in $(seq 1 50); do
+ready=""; dl=$((SECONDS + POLL_CAP))
+while [ "$SECONDS" -lt "$dl" ]; do
   sc=$(curl -sf -m 10 -H "$BH" "$B/v1/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subbob5:bump'))" 2>/dev/null || echo 0)
   vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "$BH" "$B/v1/subbob5:bump/code")
   { [ "$sc" -ge 1 ] && [ "$vc" = "200" ]; } && { ready=1; break; }; sleep 0.2
@@ -579,7 +643,8 @@ c=$(h3n "$A")
 [ "$c" = "0" ] && ok "H3: E was skipped and claimed (count=$c)" || bad "H3: E was delivered while revoked (count=$c; want 0)"
 curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"2","$policy":{"read":["owner","sub:bob"]}}' "$B/v1/bell/5" -o /dev/null   # re-grant; itself an event
-sleep 3
+poll_ge 1 h3n "$A" \
+  || bad "H3: the re-grant's delivery never landed (count='$POLL_GOT'; want >= 1)"   # c0 is the baseline the restart must not move
 c0=$(h3n "$A")
 # Restart BOTH nodes over the same database: each listener replays the whole event_log from 0
 # (restarting only A would need a per-node handle this script does not keep; both is stricter).
@@ -604,7 +669,6 @@ c2=$c1; for _ in $(seq 1 50); do c2=$(h3n "$A"); [ "$c2" -gt "$c1" ] && break; s
 say "Phase I: object listing + DELETE + idempotency release (list_objects/delete_attrs/idem_release)"
 truncate_all
 start_two || exit 2
-sleep 1
 # list_objects: an object written on A is enumerated by GET /v1 on B.
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"k":"v"}' "$A/v1/widgets/1" -o /dev/null
@@ -638,7 +702,6 @@ ir2=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Be
 say "Phase J: admin reset + checkpoint suppression (wipe_all/reset, supports_checkpoint; B2)"
 truncate_all
 start_two RESTACT_ADMIN_RESET=public RESTACT_ADMIN_CHECKPOINT=public || exit 2
-sleep 1
 # B2: even with RESTACT_ADMIN_CHECKPOINT set, discovery must NOT advertise admin-checkpoint
 # on the PG backend (PgStore::supports_checkpoint() == false).
 hascp=$(curl -sf -m 10 "$A/.well-known/restact" \
@@ -651,7 +714,10 @@ case "$cpc" in 2*) bad "checkpoint on PG returned $cpc (want non-2xx — unsuppo
 # Reset: state written on A is wiped cluster-wide (wipe_all + SharedState/Quota/RegState reset).
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"k":"v"}' "$A/v1/gone/1" -o /dev/null
-rcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" "$A/admin/reset")
+# The reset measured 2.6-8.3 s on a loaded box (the same with or without the readyz poll), mostly
+# the post-reset bootstrap_all (restact#381), so it gets a generous cap: a 10 s curl timeout
+# reported 000 for a reset that had run.
+rcode=$(curl -s -m 60 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" "$A/admin/reset")
 rgone=""
 for _ in $(seq 1 50); do
   c=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/gone/1")
@@ -669,17 +735,22 @@ done
 say "Phase K: background prune bounds the event_log (pg::prune, EVENT_LOG_CAP)"
 truncate_all
 start_two RESTACT_PG_PRUNE_INTERVAL_SECS=1 RESTACT_PG_EVENT_LOG_CAP=3 RESTACT_PG_RETENTION_SECS=1 || exit 2
-sleep 1
 # 6 writes to one object → 6 events (1 onCreate + 5 onChange), over the cap of 3.
 for i in 1 2 3 4 5 6; do
   curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
     -d "{\"n\":\"$i\"}" "$A/v1/pruned/1" -o /dev/null
 done
-sleep 3  # let a prune tick (interval 1s) trim event_log to the most-recent cap
-PF="${TMPDIR:-/tmp}/restact-pg-prune-sse.txt"; : > "$PF"
-( curl -N -s -m 4 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/v1/pruned/1" > "$PF" ) &
-pp=$!; sleep 2; kill "$pp" 2>/dev/null; wait "$pp" 2>/dev/null
-pev=$(grep -ac '^event:' "$PF")
+# A prune tick (interval 1s) trims event_log to the most-recent cap; observe it as the replay
+# backlog shrinking. Each attempt is a short capture of B's replay (the replay arrives on connect).
+PF="${TMPDIR:-/tmp}/restact-pg-prune-sse.txt"
+pev=0
+for _ in $(seq 1 $((POLL_CAP / 2))); do
+  : > "$PF"
+  ( curl -N -s -m 2 -H "Authorization: Bearer $ALICE" -H "Accept: text/event-stream" "$B/v1/pruned/1" > "$PF" ) &
+  pp=$!; wait "$pp" 2>/dev/null
+  pev=$(grep -ac '^event:' "$PF")
+  [ "$pev" -ge 1 ] && [ "$pev" -le 4 ] && break
+done
 { [ "$pev" -ge 1 ] && [ "$pev" -le 4 ]; } \
   && ok "prune bounded the event_log: B replays $pev event(s) (cap 3), not all 6 (pg::prune ran)" \
   || bad "prune: replay returned $pev events (want 1..4; 6 = prune never ran)"
@@ -720,10 +791,13 @@ p2path=$(qB "{\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursorOrder
 
 # ============================================================================
 # Phase M: ADR-0108 D7 (Task 10) — `readers:<path>` is evaluated LIVE against the SHARED
-# store across nodes. The verb is gated on an object; bob's read grant is changed on node A
-# and the very next invoke on node B must reflect it (no per-node cache), then the object is
-# deleted on A and B must fail closed. Needs RESTACT_DATABASE_URL (not runnable on a box
-# whose node ports are taken; CI runs it).
+# store across nodes: bob's read grant is an OBJECT write (data plane, shared store, no per-node
+# cache), so a grant/revoke/delete on A is seen by the next invoke on B. The verb's own POLICY
+# (execute: readers:rdpg/ws) is control plane, which ADR-0050 makes eventually consistent: B reloads
+# it via NOTIFY/LISTEN. The script therefore waits for B to hold that policy first (#364: until it
+# does, B serves the born-owner-only policy and refuses bob whatever the object says), and only
+# then asserts the data-plane grant, revoke and delete as single immediate reads. Needs
+# RESTACT_DATABASE_URL (not runnable on a box whose node ports are taken; CI runs it).
 say "Phase M: readers:<path> evaluated live across nodes (ADR-0108 D7)"
 truncate_all
 start_two || exit 2
@@ -735,9 +809,12 @@ curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content
   --data-binary 'function invoke(i){return "ok";}' "$A/v1/modules?verb=rdpg:run&kind=action&lang=text/javascript"
 curl -s -m 10 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"read":["owner"],"execute":["owner","readers:rdpg/ws"],"write":["owner"]}' "$A/v1/rdpg:run/policy"
-# Wait for the verb registry to propagate to B (NOTIFY/LISTEN reload, as Phase D polls).
-for _ in $(seq 1 50); do [ "$(rdpost "$B" "$ALICE")" = "200" ] && break; sleep 0.2; done
+# Wait for B to hold the verb's readers: policy (not merely the deploy: alice owns the verb and
+# is admitted under the born-owner-only policy too, so an invoke by alice proves nothing).
+rdpol() { curl -s -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/rdpg:run/policy" | grep -c 'readers:rdpg/ws'; }
+poll_ge 1 rdpol || bad "readers setup: B never held the readers:rdpg/ws execute policy (${POLL_CAP}s; last count '$POLL_GOT')"
 c=$(rdpost "$B" "$BOB"); [ "$c" = "403" ] && ok "readers: non-member refused on node B ($c)" || bad "readers: non-member on B got $c (want 403)"
+# The object grant is data plane: B sees it on the very next invoke (single immediate read).
 rdput '["owner","sub:bob"]' >/dev/null
 c=$(rdpost "$B" "$BOB"); [ "$c" = "200" ] && ok "readers: grant on A admits bob on B immediately ($c)" || bad "readers: grant on A, B got $c (want 200)"
 rdput '["owner"]' >/dev/null
