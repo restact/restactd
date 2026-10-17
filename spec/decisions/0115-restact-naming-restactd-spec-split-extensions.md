@@ -1,5 +1,6 @@
 ---
 status: accepted
+amends: [114]
 summary: >-
   The protocol is REST:ACT, the reference server restactd; protocol identifiers keep their names. The specification documents live in the private repo stackumi/restact-specs (wit/ and the x-restact schema stay here). A REST:ACT extension is a separate, token-gated specification that cannot change core; presentation verbs are the first.
 ---
@@ -29,8 +30,10 @@ the protocol rather than the protocol itself.
    this repo because the build consumes them. All ADRs stay in `spec/decisions/` for now; sorting
    them into protocol and host decisions is #343.
 4. **Extension model.** A REST:ACT extension is a separate specification that adds optional
-   behavior, registers its feature tokens, must not change core behavior or redefine core tokens,
-   fields or media types, and is advertised in discovery. Presentation verbs are the first extension
+   behavior, registers its feature tokens (and any other registry entries) under the registries'
+   Specification Required policy, must not change core behavior or redefine core tokens, fields or
+   media types, and is advertised in discovery. A client MUST NOT assume an extension that is not
+   advertised. Presentation verbs are the first extension
    ("REST:ACT Presentation Verbs", `draft-byrd-restact-presentation-00`, gated on the
    `presentation-verbs` token) and have no separate name. The section "Extension specifications"
    (`#extensions`) of the draft in `stackumi/restact-specs` defines the model.

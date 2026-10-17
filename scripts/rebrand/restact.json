@@ -15,7 +15,8 @@
   "sets": {
     "prose": {
       "rules": [
-        {"from": "REST/ACT(?!/VIEW)", "to": "REST:ACT"}
+        {"from": "REST/ACT(?!/VIEW)", "to": "REST:ACT"},
+        {"from": "REST(<[^>]+>)/(</[^>]+>)ACT", "to": "REST\\1:\\2ACT"}
       ],
       "exclude": ["docs/design/*"],
       "near_miss": "(?i)rest\\s*/\\s*act|(?-i:REST:ACT:)"

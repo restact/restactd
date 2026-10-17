@@ -105,6 +105,11 @@ class RebrandTest(unittest.TestCase):
         self.assertIn("restact-host-error", self.read("tag.md"))
         self.assertNotIn("tag.md", self.run_tool("--set", "crate", "--report").stdout)
 
+    def test_prose_rewrites_markup_wordmark(self):
+        (self.d / "m.html").write_text('<a>REST<b>/</b>ACT</a>\n'); sh("git", "add", "m.html", cwd=self.d)
+        self.run_tool("--set", "prose", "--apply")
+        self.assertEqual(self.read("m.html"), '<a>REST<b>:</b>ACT</a>\n')
+
     def test_report_flags_rest_act_colon(self):
         self.run_tool("--set", "prose", "--apply")
         self.assertIn("title.md:1:", self.run_tool("--set", "prose", "--report").stdout)

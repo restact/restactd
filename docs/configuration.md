@@ -394,19 +394,14 @@ boots and serves either way.
 | `RESTACT_RENDER_WASM` | *(built `render-html` path)* | The markdown renderer deployed on `docs:renderHTML`; if absent, `bootstrap_docs` is skipped. |
 | `RESTACT_RENDER_PDF_WASM` | *(built `render-pdf` path)* | Optional PDF renderer used by the docs bootstrap; if absent, the PDF rendering route is skipped. |
 
-> ⚠️ **Breaking change (ADR-0024) — upgrading from the AssemblyScript tier.** The browser-compiled
-> AssemblyScript on-ramp and the core-module execution path it used are **retired**, replaced by the
-> server-interpreted JavaScript tier:
+> **JavaScript tier, not AssemblyScript (ADR-0024).** Verbs are authored in `text/javascript`
+> (interpreted by the shared QuickJS runner, located by `RESTACT_JS_RUNNER_WASM`, built with
+> `scripts/build-js-runner.sh`) or `application/wasm`.
 >
-> - **`RESTACT_AS_EXAMPLES_DIR` is removed; use `RESTACT_JS_RUNNER_WASM`** (above) to point at the
->   shared QuickJS runner. The build script **`scripts/build-as-examples.sh` is removed** — build the
->   runner with `scripts/build-js-runner.sh` instead.
-> - **`text/x-assemblyscript` uploads now return `415`** (`unsupported-language`); author verbs in
->   `text/javascript` (interpreted) or `application/wasm`.
+> - **`text/x-assemblyscript` uploads return `415`** (`unsupported-language`).
 > - **Durable pre-ADR-0024 AssemblyScript verbs must be re-deployed.** With a `RESTACT_DATA_DIR`
 >   store, a stale core-module deployment record (no source binding, not a component) is **skipped at
->   load** with a `warning: skip '<route>': …` line on stderr — it is no longer invokable, because the
->   core-module path is gone. Re-deploy each such verb as `application/wasm` or `text/javascript`.
+>   load** with a `warning: skip '<route>': …` line on stderr — it is not invokable (there is no core-module path). Re-deploy each such verb as `application/wasm` or `text/javascript`.
 
 ## Security
 
