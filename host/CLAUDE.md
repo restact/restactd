@@ -1,0 +1,136 @@
+# CLAUDE.md (host/)
+
+Guidance for working under `host/` (the reference host crate). See the root
+[`CLAUDE.md`](../CLAUDE.md) for the workspace as a whole (toolchain, build/test, conventions).
+
+## Architecture (`host/src/`)
+
+- **`lib.rs`** — the **library crate root** + server wiring: the `run`/`run_default` entry points
+  (ADR-0052 §3 — the embedding boundary: a downstream crate depends on `restactd`, builds a
+  `HostBuilder` with its own native verbs + custom routes via `register_native_verb`/`register_route`,
+  and calls `restactd::run(builder)`), `run_worker`, the `build_router` route table, the
+  `custom_route_handler` adapter, and the `handle_v1` dispatcher. **`main.rs`** is a thin binary that
+  just calls `restactd::run_default()` (the stock extension set). The HTTP handlers are split into per-concern sibling modules over
+  the shared **`app_state.rs`** (`AppState` / `BoundedMap` / `Operation`): **`discovery.rs`**
+  (`/.well-known/restact` + verb descriptors), **`management.rs`** (`POST /v1/modules` upload + the
+  `:verb/{code,policy,meta,props}` management plane), **`invoke.rs`** (function/action invocation,
+  idempotency, async operations, per-verb `produces` + the nosniff/CSP hardening), and
+  **`data_plane.rs`** (the bare-object **data plane** `GET`/`PUT`/`DELETE /v1/<obj>` — the noun,
+  ADR-0023; `DELETE` + the coupled-mode verb cascade are ADR-0030; after a successful mutation the
+  engine's `on_object_write`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
+  `onCreate`/`onChange`/`onDelete` hook under registrant authority, ADR-0039), and
+  **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
+  ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`; feature
+  `object-listing`, ADR-0028), and **`registrations.rs`** (ADR-0045: schedules + topic subscriptions
+  as owner-scoped registered resources — `RegState` (live registry + `registrations.json`
+  persistence + env bounds), the `/v1/schedules` + `/v1/subscriptions` handlers, and the firing
+  loops: a ~1s schedule sweep (`fire_due_schedules`) and the event-bus-tap delivery loop
+  (`deliver_event`), each firing through `Executor::invoke` under the registrant's
+  `registrant_principal` authority so quota/limits/isolation apply as for an HTTP request).
+  **`egress.rs`** is the mediated outbound call (ADR-0094, feature `mediated-egress`): the
+  embedder-facing `RouteContext::mediated_call` surface, connector-record validation, the
+  D4 destination affinity (two-sided binding, mount residency, the `read` gate on each reference)
+  and the host-side splice — the first and only caller of `SecretsBackend::resolve()` (ADR-0087's
+  reserved seam), whose values live in a `SecretValue` newtype that zeroizes on drop and whose
+  `Debug` prints `[redacted:secret]`, never a value and never a length —
+  born-governed/owner-only checks (at call time AND on the creating write —
+  `connector_birth_refusal`, enforced by the ENGINE inside the object write lock, after the
+  write-authorization gates, so it costs no extra store read and an unauthorized writer never learns
+  whether the object existed), the D8 boot interlock, and D5's send discipline (operator allowlist on
+  the DECLARED name; resolve once, verify EVERY resolved address against the blocked ranges, pin ONE
+  — so there is no DNS-rebinding window; TLS verification on with SNI and `Host` the declared name;
+  redirects refused, never followed) with D6's bounds, response-header allowlist, truncation flag,
+  Tier-0 metering and the `egress-audit:` line. Its principal is **not** a parameter and is **never** re-derived from
+  `RouteContext.headers` — that field is `pub` and the context is owned by the handler, so a handler
+  could otherwise name any principal. `custom_route_handler` resolves it once from the request's own
+  headers, before the handler runs, and carries it in a `pub(crate)` field (ADR-0094 A1: a native route that could name a principal could spend any principal's credential).
+  RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
+  and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
+- **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
+  wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm` WIT world). Fuel/epoch/memory
+  limits, composition (shared budget, runs-as-caller — the `compose.invoke` import is wrapped manually
+  in `build_linker` rather than via bindgen so the host can read the calling frame's live store fuel
+  and **boundary-debit** the shared pool at each compose call (`HostState.sub_fuel`/`pre_debited`),
+  bounding a call tree to ~one budget instead of ~depth× (C3, ADR-0022)), the gated `object` data
+  capability (ADR-0023 +
+  ADR-0033: `get`/`set`/`get-at`/`set-at`/`shape`/`shape-at`, deadlock-safe snapshot+merge; the read/write
+  core lives on `ExecCtx` — `read_object`/`write_object_props`/`object_shape` — shared by the data plane
+  and the capability; the write-authorization core is the factored `check_object_write`/
+  `check_object_size` in `data.rs`, shared verbatim by the data plane, the buffered capability
+  checks, and ADR-0046's atomic commit (`persist_atomic` in `wasm_exec.rs`: under
+  `RESTACT_CONSISTENCY=atomic-invocation`, foreign `set-at` writes buffer into `ObjData.foreign`
+  and the whole write set commits together under sorted per-key locks — all-or-nothing). **The capability never exceeds caller authority (C1):** the bound `get`/`set`
+  resolve through `ExecCtx::buffered_prop_read`/`buffered_prop_write_check` and `get-at` through
+  `object_get_at`, all of which apply the SAME whole-object `$policy` gate (`object_read_allowed` /
+  `object_policy_from_attrs`) and resolve each property's ACL **registry-wide** against the OBJECT's
+  `$owner` — identical to `read_object`/`write_object_props` — so a verb bound to a foreign object can
+  read/write only what the runs-as-caller could. Values still come from the per-invocation buffer
+  (read-your-writes, merged on success). **Function purity (C2):** each frame carries its verb
+  `kind`; a `function` may not mutate observable state — `object.set`/`set-at` and `event.publish`
+  return `403 forbidden-side-effect`, and `compose::invoke` refuses a function→action edge (so a
+  `GET` root yields a side-effect-free, cacheable tree). Deploy additionally rejects a function that
+  declares a call to a currently-deployed action (`400 invalid-call-graph`, `validate_function_call_edges`)
+  so a function's advertised call graph stays function-only. The declared call list may include
+  **`*:<verbName>` patterns** (ADR-0043, feature `compose-patterns`: dynamic dispatch to any object's
+  verb of that name; actions only — a function with a wildcard is a deploy `400`; `call_allowed` in
+  `types.rs`). A verb deployed `?runs_as=owner` (ADR-0044, feature `runs-as-owner`, descriptor
+  `runsAs`) executes with its OWNER's subject-only authority (setuid-style; the switch is in
+  `invoke_core` AFTER the execute check against the real caller, and billing stays the caller's —
+  the synthesis is the shared `registrant_principal`, also used by lifecycle hooks). Then the
+  ambient `identity` capability
+  (ADR-0027: `subject`/`is-anonymous`/`roles`/`scopes`/`groups`/`claim` — a trivial `identity::Host`
+  reading `HostState.principal`, ungated like `host.log`), and data-property enforcement
+  (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a
+  shared QuickJS runner component (`register_script_runtime`/`script_languages`): a `text/javascript`
+  verb's source is stored, then framed with the request input into the runner's `invoke(payload)` and
+  *interpreted* under the same limits/capabilities as any component (no per-upload compilation). `wasm_exec.rs` itself retains the execution
+  **engine** (the `bindgen!` world, `HostState` + its `Host` impls, `ExecCtx`, and
+  `invoke_core`/`run_tree`); the inherent `impl WasmtimeExecutor` is split by concern across
+  `wasm_exec/{lifecycle,deploy,manage,data,native}.rs` with the `Executor` trait impl in
+  `wasm_exec/executor_impl.rs`, and the pure helpers in `wasm_exec/{types,frame,props}.rs`.
+  **Native (host-implemented) verbs (ADR-0052)** are a `DeployedVerb` kind that `invoke_core`
+  dispatches to a host fn (`invoke_native`) via `wasm_exec/native.rs`'s `NativeCtx` — the trusted
+  analogue of `HostState` reusing the object/compose/event/identity capability logic + an ordered
+  `query`, binary `get_bytes` (ADR-0053), and `Accept` negotiation via the `request.rs` root-frame
+  thread-local. Registered through `HostBuilder`/`configure_host` (the embedding seam, `main.rs`) in
+  both the parent and the isolation worker, so native verbs resolve identically everywhere.
+- **`registry.rs`** — verb resolution: keyed on `(object-path-pattern, verb)` with an ancestor walk;
+  `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component content
+  `hash` (the lazy-compile/store key; for a `text/javascript` verb this is the shared runner and
+  `source_sha256` is the stored script — ADR-0024), `imports` (the capability manifest),
+  `allowed_calls`, the `PropertyDef` declarations, and `granted_compose`/`granted_data` grants. A
+  `native` handle (ADR-0052) marks a host-implemented verb — a DEFAULT an uploaded verb at the same key
+  shadows (`most_specific` ranks `(specificity, is_uploaded)`; un-deploying re-exposes the native).
+  `resolve_property` walks the ancestry to find a property's declaration + owner + def-path (for the
+  data plane and `object.get-at`).
+- **`store.rs`** — `Store` trait: `MemStore` (ephemeral) and durable `FsStore` (content-addressed
+  `blobs/`, `deployments.json`, per-object attribute `state/`, and an `objects.json` path index
+  backing `list_objects`/`GET /v1` since the `state/<sha256(path)>.json` filenames don't preserve the
+  path — ADR-0028; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered
+  `query(prefix/order_by/predicate/cursor)` primitive (ADR-0053) backs `GET /v1` (`query_objects` adds
+  the ACL filter), the native `query` capability, and — since ADR-0071 — the UPLOADED-verb
+  `object.query` binding (`ExecCtx::verb_query`, which is `query_objects` with the page size clamped
+  to `MAX_VERB_QUERY_LIMIT`) — a default scan on Mem/Fs, an indexed SQL query on
+  PostgreSQL. Binary **object values** reuse the blob store: a `$blob` attribute reference points at
+  the content-addressed bytes (`object_put_blob`/`object_get_blob`, ADR-0053). The per-key write lock
+  is a fixed striped array (`coordinator.rs`), not an unbounded map.
+- **`policy.rs`** — verb policy and per-property ACLs share one **canonical subject matcher** vocabulary
+  (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`, ADR-0007/ADR-0032, plus the
+  per-instance `prop:<name>` of ADR-0042 — "the subject named by THIS object's `<name>` value",
+  valid only in property ACLs + object `$policy` (where instance attrs exist, threaded via the
+  `matches_ctx`/`allows_*_ctx` variants), rejected `400` in verb policy; feature `prop-matchers`):
+  each verb-policy action (`read`/`execute`/`write`) is an OR-list of matchers (`Policy::allows`
+  grants if any match), with `public`/`owner` the defaults; the stored record accepts a single
+  string or an array (backward-compatible). `auth.rs` = the identity
+  chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
+  RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 10 on its pure-Rust `rust_crypto` backend
+  — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
+  injectable seam, run off-reactor via `spawn_blocking`).
+  **Advisory watch:** `rust_crypto` pulls the `rsa` crate, which carries `RUSTSEC-2023-0071` (Marvin
+  Attack, no fix released). It is **ignored in `deny.toml`** because it targets RSA *private-key
+  decryption* timing and `oidc.rs` only does public-key *signature verification* (no private key) — so
+  it does not apply. **Remove the `RUSTSEC-2023-0071` ignore from `deny.toml` once the `rsa` crate ships
+  a fixed release** (track [RustCrypto/RSA#626](https://github.com/RustCrypto/RSA/issues/626)).
+  `quota.rs` = per-tenant quotas.
+  `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
+  (worker subprocess; carries the full principal).

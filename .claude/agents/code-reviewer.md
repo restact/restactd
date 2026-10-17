@@ -46,7 +46,8 @@ findings go back to the orchestrator for re-dispatch.
    changes, cover both backends, and would fail if the feature broke. No pre-existing test weakened
    or deleted to get green. Conformance checks gated on their feature token.
 8. **Same-change docs.** HTTP-surface changes update `plugins/**/references/*.md` (via
-   `make plugins-sync`), `docs/http-api.md`/`docs/configuration.md` and CLAUDE.md's env-var list;
+   `make plugins-sync`), `docs/http-api.md`/`docs/configuration.md` (the env-var tables), plus root CLAUDE.md's
+   postures list for a safety-posture change;
    a non-obvious decision has an ADR.
 9. **YAGNI.** Speculative generality, unused abstraction, or config surface added for a
    hypothetical future need.
