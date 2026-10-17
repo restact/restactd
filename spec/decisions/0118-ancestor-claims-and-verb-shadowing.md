@@ -210,7 +210,7 @@ The defender is the owner of an existing object, plus every visitor who acts on 
   it with the bounded statement below, whose results map one to one: no row is `None`, an
   `is_foreign` row is `Foreign`, and the `n = $4` row is `BoundReached`. The override also returns
   the foreign row's path and owner for the log line. Fs reads the write path's fresh index, and the
-  `objects.json` interleave is fixed in the store or named as a residual (H8). K is a host constant
+  `objects.json` gaps are fixed in the store or named as a residual (H8). K is a host constant
   (10,000), validated by the bench, and the visited count goes on the write span.
   - **Errors.** A probe error refuses the write as a store error (503, as restact#205 renders store
     errors). It is never read as "no foreign descendant".
@@ -817,6 +817,9 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   verbsmith dynamic tools and the facet's `invoke_verb` as first consumers, and the draft's
   defining-object header on `:verb/code` as the read-side precedent. Sealing, if its own ADR is
   accepted, would let class owners close it per verb.
+- **H5b, service-root verbs.** Any authenticated principal may deploy an unbound root verb
+  (ADR-0031 §4 reserves only root accessors, hooks and properties). It runs by name on any
+  object with no nearer definition. It has no anchor, so D1 does not cover it; unchanged here.
 - **H6, operator acts.** The operator may create above anyone and may reown an ancestor (ADR-0111).
   Both are trusted, audited acts. An agent holding a REOWN operator subject's own credential, for
   example a bridge configured with the operator's everyday bearer, is the operator for D1's
@@ -830,9 +833,10 @@ Details pass through) and the `plugins/` skills all see the same 409 and detail.
   ancestor intention lock, which phase 1 does not take. The window gives a creator nothing beyond
   H2, because creating X earlier, which D1 always allows, reaches the same state; no ancestor lock
   is taken. D1's invariant names H7b, with H8, as its exceptions.
-- **H8, the Fs index interleave** (unless the store merges `objects.json` under the coordinator's
-  cross-process lock). On Fs with process isolation, a concurrent first write can be missing from
-  the index (`store.rs:2412`); the probe misses it until that path's next write.
+- **H8, the Fs index gaps** (until the store fixes `objects.json`, #230). On Fs the index can miss
+  a committed object after a concurrent first write under process isolation (`store.rs:2412`), or
+  after a crash between an object's state write and its index write, in any isolation mode. The
+  probe misses it until that path's next write.
 
 ## Downstream
 
