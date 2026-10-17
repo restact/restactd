@@ -64,6 +64,7 @@ nav .brand {
   font-family: var(--mono); font-weight: 700; font-size: 17px; letter-spacing: 0.02em;
   color: var(--ink); display: inline-flex; align-items: center; gap: 1px; flex: none;
 }
+nav .brand svg { width: 26px; height: 26px; margin-right: 9px; vertical-align: -6px; }
 nav .brand b { color: var(--fn); text-shadow: 0 0 14px rgba(79, 209, 197, 0.6); }
 nav .spacer { flex: 1; }
 nav .nav-links { display: flex; align-items: center; gap: 26px; }
