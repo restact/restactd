@@ -203,7 +203,7 @@ are what make a real, data-shaped application — a feed, a profile, media — b
 
 ### The query primitive (collections)
 
-Object data is no longer just key/value lookups: the store has an **ordered, prefix-scoped,
+Object data is more than key/value lookups: the store has an **ordered, prefix-scoped,
 predicate-filtered, cursor-paginated** query. A native verb reaches it via `ctx.query(...)`, and it is
 the foundation of any *collection* — a timeline, an outbox, a search result, a leaderboard. This
 ordered primitive has **no wire feature token** — it is native-only by design (the platform controls

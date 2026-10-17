@@ -183,7 +183,7 @@ li a:hover{{background:rgba(79,209,197,.08);color:#4fd1c5}}\
 .back{{display:inline-block;margin-top:20px;color:#9aa1ad;text-decoration:none;font-size:13px}}\
 .back:hover{{color:#4fd1c5}}\
 </style></head><body><div class=\"wrap\">\
-<h1>REST<b>/</b>ACT · /{title}</h1>\
+<h1>REST<b>:</b>ACT · /{title}</h1>\
 <div class=\"crumb\">repository directory listing</div>\
 <ul>{rows}</ul><a class=\"back\" href=\"/\">← home</a>\
 </div></body></html>"

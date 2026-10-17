@@ -404,8 +404,7 @@ a worked example).
   (`prop_read`/`prop_write_check`: scope/`final`/ACL). The **JavaScript tier** (ADR-0024) registers a
   shared QuickJS runner component (`register_script_runtime`/`script_languages`): a `text/javascript`
   verb's source is stored, then framed with the request input into the runner's `invoke(payload)` and
-  *interpreted* under the same limits/capabilities as any component (no per-upload compilation; the
-  retired core-module `restact` byte ABI is gone). `wasm_exec.rs` itself retains the execution
+  *interpreted* under the same limits/capabilities as any component (no per-upload compilation). `wasm_exec.rs` itself retains the execution
   **engine** (the `bindgen!` world, `HostState` + its `Host` impls, `ExecCtx`, and
   `invoke_core`/`run_tree`); the inherent `impl WasmtimeExecutor` is split by concern across
   `wasm_exec/{lifecycle,deploy,manage,data,native}.rs` with the `Executor` trait impl in
