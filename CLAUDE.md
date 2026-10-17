@@ -124,7 +124,7 @@ Every `RESTACT_*` environment variable (defaults, units, refusal behavior, ADR l
 tabulated in [`docs/configuration.md`](docs/configuration.md); read it by heading. The postures
 below are the ones a session can break by not knowing them:
 
-- **M3 posture.** Once ANY auth is configured (HS256 or OIDC), an anonymous caller may not
+- **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
   public action invocation stay open. With no auth configured the deployment is intentionally
   open.
@@ -154,6 +154,9 @@ a worked example).
 
 See [`host/CLAUDE.md`](host/CLAUDE.md): module map, executor engine, capability invariants
 (C1/C2), and the egress principal rule. It loads when a session works under `host/`.
+
+**`conformance/`** is a black-box suite that gates each check on the discovery document's advertised
+features and runs against any compliant server.
 
 ## Conventions & constraints
 

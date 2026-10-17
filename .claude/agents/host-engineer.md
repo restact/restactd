@@ -49,7 +49,8 @@ writing the failing tests first (test-engineer does that; you make them pass, un
   outside `#[cfg(test)]`).
 - **Same-PR surface rule:** if you change the HTTP surface, update the affected
   `plugins/**/references/*.md` cheat-sheets (edit the canonical source, then `make plugins-sync`),
-  `docs/http-api.md`/`docs/configuration.md`, and `CLAUDE.md`'s env-var list in the same change.
+  `docs/http-api.md`/`docs/configuration.md` (the env-var tables), and, for a safety-posture change, root
+  `CLAUDE.md`'s postures list, in the same change.
 - Never kill a host with `pkill -f target/debug/restactd` — kill by port (CLAUDE.md "Toolchain
   gotchas"). On pathfinder the k3d load balancer owns `:8080`; run local hosts on another port.
 - If the task needs a spec change (draft or registry via a PR to stackumi/restact-specs, WIT, x-restact schema) or contradicts an

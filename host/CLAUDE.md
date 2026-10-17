@@ -1,6 +1,6 @@
 # CLAUDE.md (host/)
 
-Guidance for working under `host/` (the reference host crate) and `conformance/`. See the root
+Guidance for working under `host/` (the reference host crate). See the root
 [`CLAUDE.md`](../CLAUDE.md) for the workspace as a whole (toolchain, build/test, conventions).
 
 ## Architecture (`host/src/`)
