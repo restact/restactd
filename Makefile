@@ -157,8 +157,15 @@ check-sdk-wit: ## Guard the vendored restact-sdk WIT against drift from the cano
 check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift from the canonical wit/ (regenerates into a throwaway tree; needs cargo-component)
 	./scripts/check-bindings.sh
 
+.PHONY: ci-classify-test
+ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh, the docs-only skip decision (restact#365)
+	./scripts/ci/test-classify-changes.sh
+
+.PHONY: ci-static
+ci-static: check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-bindings openapi-validate js-test ci-classify-test adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
+
 .PHONY: ci
-ci: check-toolchain-pin check-old-name check-bin-name clippy clippy-otel test test-runners openapi-validate js-test check-sdk-wit check-bindings deny secrets-scan plugins-check adr-check ## Run the full CI gate set (lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: ci-static clippy clippy-otel test test-runners deny secrets-scan plugins-check ## Run the full CI gate set (static + lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke

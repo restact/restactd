@@ -1,0 +1,21 @@
+name: Install the pinned Node
+description: >
+  Installs the Node major that mise.toml's `[tools] node` names, via actions/setup-node, so CI
+  and `mise install` can never disagree (restact#237 part b). mise.toml is the single source
+  of truth; nothing here hard-codes a second copy. Must run after actions/checkout.
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: |
+        set -eu
+        v="$(sed -nE 's/^[[:space:]]*node[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' mise.toml | head -1)"
+        if [ -z "$v" ]; then
+          echo "::error::no node version found in mise.toml's [tools]" >&2
+          exit 1
+        fi
+        echo "version=$v" >>"$GITHUB_OUTPUT"
+    - uses: actions/setup-node@v7
+      with:
+        node-version: ${{ steps.pin.outputs.version }}

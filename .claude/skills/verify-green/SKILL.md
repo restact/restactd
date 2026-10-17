@@ -13,8 +13,9 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 
 | Tier | Command | Mirrors CI job | Runs locally? |
 |---|---|---|---|
+| Static guards | `make ci-static` (toolchain pin, old-name, bin-name, sdk-wit, bindings, openapi-validate, js-test, classify self-test, adr-check; compiles no crate) | `static` (arc-light; runs on every PR, docs-only included) | yes |
 | Unit + lint | `make clippy` + `cargo test -p <pkg> [filter]` | part of `lint-test` | yes |
-| Full static gate | `make ci` (toolchain pin, clippy + clippy-otel, tests, runner tests, openapi-validate, js-test, sdk-wit, bindings, `cargo deny`, `secrets-scan`, plugins-check) | `lint-test` + `supply-chain` + `plugins-static` | yes |
+| Full gate | `make ci` (`ci-static`, clippy + clippy-otel, tests, runner tests, `cargo deny`, `secrets-scan`, plugins-check) | `static` + `lint-test` + `supply-chain` + `plugins-static` | yes |
 | One black-box suite | `make <suite>` (`smoke`, `conformance`, `auth-test`, `egress-test`, …) | one step of `suites` | see the port caveat below |
 | All black-box suites | `make suites` (builds both runners; spike-smoke + conformance + ~20 suites + `mcp-black-box`) | `suites` | see the port caveat below |
 | otel leg | `make ci-otel` | `otel` | yes |
