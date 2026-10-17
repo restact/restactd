@@ -408,6 +408,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install shellcheck
         run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
       - name: plugins-check
         run: make plugins-check
 

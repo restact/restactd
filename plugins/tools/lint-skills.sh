@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lint-skills.sh — keep the plugin skills honest. Checks every
 # plugins/*/skills/*/SKILL.md for:
-#   - YAML frontmatter with `name:` == the skill directory name
+#   - strictly valid YAML frontmatter (PyYAML) with `name:` == the skill directory name
 #   - a non-empty single-line `description:` (≤1024 chars) containing a
 #     "restact"/"REST:ACT" trigger word (Codex/Cursor match skills on it)
 #   - a body within the progressive-disclosure budget (≤200 lines)
@@ -42,6 +42,14 @@ lint_skill() {
   if [ -z "$fm_end" ]; then
     fail "$rel: unterminated frontmatter"
     return
+  fi
+
+  # Strict YAML parse (PyYAML): an unquoted `: ` in a description is invalid YAML (restact#350).
+  # A missing parser is a failure, never a skip.
+  if ! python3 -c 'import yaml' 2>/dev/null; then
+    fail "$rel: python3 + PyYAML required for the strict frontmatter parse (pip install pyyaml)"
+  elif ! awk -v end="$fm_end" 'NR>1 && NR<end' "$skill_md" | python3 -c 'import sys,yaml; d=yaml.safe_load(sys.stdin); sys.exit(0 if isinstance(d,dict) else 1)' 2>/dev/null; then
+    fail "$rel: frontmatter is not valid YAML (quote values containing ': ')"
   fi
 
   local name description
