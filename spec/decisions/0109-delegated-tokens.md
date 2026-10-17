@@ -424,7 +424,7 @@ Decisions:
   path has no such `401`, so it answers a plain detail naming no bearer. The reservation fails closed where no
   router scope is present.
 
-**Reserved subject `anonymous` (restact#276).** The reservation list beside `client:` also holds the exact subject `anonymous`, unconditionally (not only while this ADR's feature is advertised): an absent `$owner` resolves to `anonymous` ([ADR-0111](0111-ownership-is-fixed-admin-reown.md) D1), so a credential naming it would own every ownerless object. It is refused `401` on every ordinary path, no oracle.
+**Reserved subject `anonymous` (restact#276).** The reservation list beside `client:` also holds the exact subject `anonymous`, unconditionally (not only while this ADR's feature is advertised): an absent `$owner` resolves to `anonymous` ([ADR-0111](0111-ownership-is-fixed-admin-reown.md) D1), so a credential naming it would own every ownerless object. It is refused `401` on every ordinary path, no oracle. A stored grant whose subject is `anonymous` never yields a delegated principal.
 
 ### D9 — Traces (part of `delegated-tokens`)
 

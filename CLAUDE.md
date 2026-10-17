@@ -127,7 +127,8 @@ below are the ones a session can break by not knowing them:
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
   public action invocation stay open. With no auth configured the deployment is intentionally
-  open.
+  open. The subject `anonymous` is reserved: a credential naming it is refused `401`, and a
+  stored grant whose subject is `anonymous` never yields a delegated principal.
 - **PostgreSQL is fail-safe on TLS.** `RESTACT_DATABASE_URL` defaults to `sslmode=require`; the
   downgradeable modes (`disable`/`allow`/`prefer`) are refused unless
   `RESTACT_PG_ALLOW_PLAINTEXT=1`, a loopback/dev opt-out.
