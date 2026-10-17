@@ -244,6 +244,10 @@ transport-test: build ## Host allowlist + cross-origin checks + non-loopback bin
 self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
 	./scripts/self-path-test.sh
 
+.PHONY: body-deadline-test
+body-deadline-test: build ## Request-body transfer deadline: a trickled body is cut on every route incl. the SSE-subscribe shape, permits returned, bodyless stream stays exempt, both backends (restact#215)
+	./scripts/body-deadline-test.sh
+
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
 	./scripts/reset-test.sh
@@ -262,7 +266,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 
 .PHONY: suites
 suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
-	RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- llm message_cap description
+	RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- llm message_cap description js_runner_verb_globals
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
@@ -280,6 +284,7 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/query-test.sh
 	./scripts/self-path-test.sh
 	./scripts/transport-test.sh
+	./scripts/body-deadline-test.sh
 	./scripts/reset-test.sh
 	./scripts/checkpoint-test.sh
 	./scripts/persistence-test.sh

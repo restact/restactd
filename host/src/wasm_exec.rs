@@ -50,6 +50,7 @@ mod types;
 // `impl WasmtimeExecutor` over `super`'s items (`use super::*`). What stays in
 // this parent is the execution *engine*: the bindgen world, `HostState` + its
 // `Host` impls, `ExecCtx`, and `invoke_core`/`run_tree`/`instantiate_and_call`.
+mod clocks;
 mod data;
 mod deploy;
 mod executor_impl;
@@ -2808,7 +2809,7 @@ fn invoke_core(
                 None
             };
             let state = HostState {
-                wasi: WasiCtxBuilder::new().build(),
+                wasi: clocks::verb_wasi_ctx(),
                 table: ResourceTable::new(),
                 max_memory: dv.limits.memory_bytes,
                 oom: false,

@@ -617,7 +617,7 @@ bindings::export!(Component with_types_in bindings);
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_frame, FRAME_RUN, FRAME_VALIDATE};
+    use super::{parse_frame, run, FRAME_RUN, FRAME_VALIDATE};
 
     /// Build a frame exactly as the host's `frame()` does, for round-trip tests.
     fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
@@ -663,4 +663,122 @@ mod tests {
         oob.extend_from_slice(b"short");
         assert!(parse_frame(&oob).is_err());
     }
+
+    /// NOTE: the native QuickJS build is a SUPERSET of the shipped wasm32-wasip2 runner (it also has
+    /// `Atomics`, compiled out under `__wasi__`); the authoritative pin runs through the real runner
+    /// in `host/src/http_tests.rs` (`js_runner_verb_globals_are_exactly_the_pinned_allowlist`).
+    /// restact#198: pin EXACTLY which globals an untrusted JS verb can see. The runner uses
+    /// `Context::full` plus `install_globals`; an rquickjs bump (or a feature change) that adds
+    /// a global would silently widen what a verb can reach, and nothing else would notice. This
+    /// fails on any addition OR removal: review the new global, then update the list.
+    #[test]
+    fn verb_visible_globals_are_exactly_the_pinned_allowlist() {
+        let out = run(
+            b"function invoke(){ return JSON.stringify(Object.getOwnPropertyNames(globalThis).sort()); }",
+            b"",
+        )
+        .expect("the probe script runs");
+        let got: Vec<String> = serde_json_lite(&String::from_utf8(out).unwrap());
+        let want: Vec<&str> = PINNED_GLOBALS.to_vec();
+        let extra: Vec<&String> = got.iter().filter(|g| !want.contains(&g.as_str())).collect();
+        let missing: Vec<&&str> = want.iter().filter(|w| !got.iter().any(|g| g == **w)).collect();
+        assert!(
+            extra.is_empty() && missing.is_empty(),
+            "verb-visible globals drifted. unexpected: {extra:?}; missing: {missing:?}; full: {got:?}"
+        );
+    }
+
+    /// Parse a JSON array of plain strings (no escapes in global names) without a dependency.
+    fn serde_json_lite(s: &str) -> Vec<String> {
+        s.trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .filter(|p| !p.is_empty())
+            .map(|p| p.trim_matches('"').to_string())
+            .collect()
+    }
+
+    /// The ECMAScript built-ins `Context::full` installs plus the runner's own `install_globals`
+    /// (`log`, `compose`, `obj`, `caller`, `publish`, `llm`) and the script's own `invoke`.
+    const PINNED_GLOBALS: &[&str] = &[
+        "AggregateError",
+        "Array",
+        "ArrayBuffer",
+        "AsyncDisposableStack",
+        "Atomics",
+        "BigInt",
+        "BigInt64Array",
+        "BigUint64Array",
+        "Boolean",
+        "DOMException",
+        "DataView",
+        "Date",
+        "DisposableStack",
+        "Error",
+        "EvalError",
+        "FinalizationRegistry",
+        "Float16Array",
+        "Float32Array",
+        "Float64Array",
+        "Function",
+        "Infinity",
+        "Int16Array",
+        "Int32Array",
+        "Int8Array",
+        "InternalError",
+        "Iterator",
+        "JSON",
+        "Map",
+        "Math",
+        "NaN",
+        "Number",
+        "Object",
+        "Promise",
+        "Proxy",
+        "RangeError",
+        "ReferenceError",
+        "Reflect",
+        "RegExp",
+        "Set",
+        "SharedArrayBuffer",
+        "String",
+        "SuppressedError",
+        "Symbol",
+        "SyntaxError",
+        "TypeError",
+        "URIError",
+        "Uint16Array",
+        "Uint32Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "WeakMap",
+        "WeakRef",
+        "WeakSet",
+        "atob",
+        "btoa",
+        "caller",
+        "compose",
+        "console",
+        "decodeURI",
+        "decodeURIComponent",
+        "encodeURI",
+        "encodeURIComponent",
+        "escape",
+        "eval",
+        "globalThis",
+        "invoke",
+        "isFinite",
+        "isNaN",
+        "llm",
+        "log",
+        "obj",
+        "parseFloat",
+        "parseInt",
+        "performance",
+        "publish",
+        "queueMicrotask",
+        "undefined",
+        "unescape",
+    ];
 }

@@ -51,6 +51,7 @@ const LIFECYCLE: &str = "examples/lifecycle-hook/target/wasm32-wasip1/release/li
 // wasm32-wasip2`, so their artifacts live under wasm32-wasip2/, not wasip1/.
 const SDK_WC: &str = "examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm";
 const SDK_SUM: &str = "examples/summarize-sdk/target/wasm32-wasip2/release/summarize_sdk.wasm";
+const SDK_CLOCK: &str = "examples/clock-probe-sdk/target/wasm32-wasip2/release/clock_probe_sdk.wasm";
 const NET: &str = "examples/netizen/target/wasm32-wasip2/release/netizen.wasm";
 const JS_RUNNER: &str = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const PY_RUNNER: &str = "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
@@ -7168,6 +7169,159 @@ async fn restact_sdk_function_deploys_and_invokes() {
         "problem+json carries the code: {}",
         String::from_utf8_lossy(&body)
     );
+}
+
+// restact#306: a verb must only see COARSE wall and monotonic clocks (1 ms, no
+// jitter), so a nanosecond monotonic read cannot serve as a Spectre-style timer
+// against co-resident tenants. `examples/clock-probe-sdk` spins on `Instant::now()`
+// / `SystemTime::now()` and reports every distinct reading in nanoseconds.
+#[tokio::test]
+async fn verb_clocks_are_coarse_one_millisecond() {
+    // Skips when the fixture is unbuilt, unless RESTACT_REQUIRE_SDK=1 (CI's lint-test, which
+    // builds it) where a missing artifact is a failure.
+    let wasm = match read_artifact(SDK_CLOCK) {
+        Some(v) => v,
+        None if std::env::var("RESTACT_REQUIRE_SDK").as_deref() == Ok("1") => panic!(
+            "RESTACT_REQUIRE_SDK=1 but clock_probe_sdk.wasm is not built (cd examples/clock-probe-sdk && cargo build --release --target wasm32-wasip2)"
+        ),
+        None => {
+            eprintln!("  (skip) clock_probe_sdk.wasm unavailable");
+            return;
+        }
+    };
+    let st = fresh_state();
+    deploy_demo(&st, "verb=clk:probe&kind=function", &wasm).await;
+    let (s, body) = get(&st, "/v1/clk:probe").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let list = |tag: &str| -> Vec<u128> {
+        body.lines()
+            .find_map(|l| l.strip_prefix(tag))
+            .unwrap_or_else(|| panic!("no {tag} line in {body:?}"))
+            .split(',')
+            .map(|n| n.parse().unwrap())
+            .collect()
+    };
+    let mono = list("mono:");
+    let wall = list("wall:");
+    // Positive control: the clock DID advance (a frozen clock would make the
+    // multiple-of-1ms assertion vacuous).
+    assert!(mono.len() >= 2, "monotonic clock never advanced: {mono:?}");
+    assert!(wall.len() >= 2, "wall clock never advanced: {wall:?}");
+    for n in &mono {
+        assert_eq!(n % 1_000_000, 0, "monotonic reading {n} ns is finer than 1 ms: {mono:?}");
+    }
+    for n in &wall {
+        assert_eq!(n % 1_000_000, 0, "wall reading {n} ns is finer than 1 ms: {wall:?}");
+    }
+}
+
+// restact#198: the AUTHORITATIVE pin of what an untrusted JS verb can see, through the REAL
+// wasm32-wasip2 js-runner (the runner crate's native test is a superset: the native QuickJS
+// build also has `Atomics`, which `CONFIG_ATOMICS` compiles out under `__wasi__`). Fails on any
+// addition or removal, so an rquickjs bump that widens the globals is reviewed.
+#[tokio::test]
+async fn js_runner_verb_globals_are_exactly_the_pinned_allowlist() {
+    let st = match js_auth_state() {
+        Some(s) => s,
+        None => {
+            require_js_or_skip("js-runner unavailable (restact#198 globals pin)");
+            return;
+        }
+    };
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    let src = "function invoke(i){ return JSON.stringify(Object.getOwnPropertyNames(globalThis).sort()); }";
+    let (s, b) = upload_src_as(&st, "verb=glob:probe&kind=action&lang=text/javascript", &alice, "text/javascript", src).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let (s, b) = post_as(&st, "/v1/glob:probe", &alice, b"x").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let mut got: Vec<String> = serde_json::from_str(&b).unwrap();
+    got.sort();
+    let mut want: Vec<String> = [
+        "AggregateError",
+        "Array",
+        "ArrayBuffer",
+        "AsyncDisposableStack",
+        "atob",
+        "BigInt",
+        "BigInt64Array",
+        "BigUint64Array",
+        "Boolean",
+        "btoa",
+        "caller",
+        "compose",
+        "console",
+        "DataView",
+        "Date",
+        "decodeURI",
+        "decodeURIComponent",
+        "DisposableStack",
+        "DOMException",
+        "encodeURI",
+        "encodeURIComponent",
+        "Error",
+        "escape",
+        "eval",
+        "EvalError",
+        "FinalizationRegistry",
+        "Float16Array",
+        "Float32Array",
+        "Float64Array",
+        "Function",
+        "globalThis",
+        "Infinity",
+        "Int16Array",
+        "Int32Array",
+        "Int8Array",
+        "InternalError",
+        "invoke",
+        "isFinite",
+        "isNaN",
+        "Iterator",
+        "JSON",
+        "llm",
+        "log",
+        "Map",
+        "Math",
+        "NaN",
+        "Number",
+        "obj",
+        "Object",
+        "parseFloat",
+        "parseInt",
+        "performance",
+        "Promise",
+        "Proxy",
+        "publish",
+        "queueMicrotask",
+        "RangeError",
+        "ReferenceError",
+        "Reflect",
+        "RegExp",
+        "Set",
+        "SharedArrayBuffer",
+        "String",
+        "SuppressedError",
+        "Symbol",
+        "SyntaxError",
+        "TypeError",
+        "Uint16Array",
+        "Uint32Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "undefined",
+        "unescape",
+        "URIError",
+        "WeakMap",
+        "WeakRef",
+        "WeakSet",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    want.sort();
+    let extra: Vec<&String> = got.iter().filter(|g| !want.contains(g)).collect();
+    let missing: Vec<&String> = want.iter().filter(|w| !got.contains(w)).collect();
+    assert!(extra.is_empty() && missing.is_empty(), "verb-visible globals drifted. unexpected: {extra:?}; missing: {missing:?}");
 }
 
 #[tokio::test]

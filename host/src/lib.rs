@@ -1633,7 +1633,28 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         let events_on = events_enabled();
         app.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| async move {
-                if events_on && is_sse_subscribe(&req) {
+                // restact#215(a): a HARD deadline on the whole request-body transfer, on
+                // EVERY route including the SSE-subscribe shape that is exempt from the
+                // timeout below (`handle_v1` still buffers its body, so a trickled body
+                // would otherwise hold a global concurrency permit indefinitely).
+                // A cut body is flagged so the response is the 408 `timeout` problem, not axum's
+                // 400 text/plain extractor rejection.
+                let body_cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let req = req.map({
+                    let body_cut = body_cut.clone();
+                    move |b| {
+                        use http_body_util::BodyExt;
+                        axum::body::Body::new(
+                            tower_http::timeout::DeadlineBody::new(dur, b).map_err(move |e| {
+                                if e.is::<tower_http::timeout::TimeoutError>() {
+                                    body_cut.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                e
+                            }),
+                        )
+                    }
+                });
+                let resp = if events_on && is_sse_subscribe(&req) {
                     next.run(req).await
                 } else {
                     match tokio::time::timeout(dur, next.run(req)).await {
@@ -1645,7 +1666,24 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
                             "/v1",
                         ),
                     }
+                };
+                if body_cut.load(std::sync::atomic::Ordering::Relaxed) && resp.status().is_client_error() {
+                    // Keep the CORS headers the inner layer put on the replaced response, so a
+                    // browser client can read the 408.
+                    let mut cut = problem(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "timeout",
+                        "request body exceeded the deadline".into(),
+                        "/v1",
+                    );
+                    for (k, v) in resp.headers() {
+                        if k.as_str().starts_with("access-control-") || k == axum::http::header::VARY {
+                            cut.headers_mut().append(k.clone(), v.clone());
+                        }
+                    }
+                    return cut;
                 }
+                resp
             },
         ))
     } else {

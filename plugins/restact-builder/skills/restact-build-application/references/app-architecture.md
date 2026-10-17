@@ -105,7 +105,7 @@ subscribes to its topic. For a **browser** client:
   authority — but the SPA must send the bearer explicitly. Under `*`, a cross-origin write must be
   one that needs a preflight (a JSON body or another non-simple `Content-Type`, or a non-POST method; the bearer header alone does not count); a form or `text/plain` POST is
   refused (ADR-0117).
-- **The SSE subscribe path is exempt from the request timeout**, but is capped by
+- **An open SSE stream is exempt from the request timeout** (its request body is still bounded by it), but the stream is capped by
   `RESTACT_MAX_SSE_STREAMS` and `RESTACT_SSE_MAX_SECS` (after which the client reconnects with
   `Last-Event-ID`). Design the client to reconnect and resume from the cursor.
 - Verbs emitting `text/html` from attacker-controlled data get `nosniff` + a strict CSP from the

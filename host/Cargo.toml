@@ -55,6 +55,7 @@ otel = [
 [dependencies]
 # HTTP surface.
 axum = "0.8"
+http-body-util = "0.1"
 tokio = { version = "1", features = ["full"] }
 # Middleware: an outer request timeout + a global in-flight concurrency cap so a
 # flood of slow verbs can't saturate the blocking pool (BP-M1).

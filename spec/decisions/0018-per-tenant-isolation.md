@@ -3,7 +3,7 @@ status: accepted
 summary: >-
   The default posture is an in-process Wasmtime sandbox hardened by the pooling allocator, a
   bounded stack, per-invocation limits and a fresh Store per call. Strong address-space isolation
-  is the opt-in process backend of ADR-0019. Verbs currently see real host clocks.
+  is the opt-in process backend of ADR-0019. Verbs see only 1 ms-coarse wall and monotonic clocks.
 ---
 # ADR-0018 — Isolation strategy: in-process hardening, process isolation opt-in
 
@@ -37,13 +37,21 @@ pre-reserved pools with guard regions) + bounded guest stack + deny-by-default c
 [ADR-0019](0019-process-isolation-backend.md) is opt-in per deployment; a microVM backend
 (Hyperlight-Wasm) remains a further option.
 
-**Known gap — timer precision.** The draft SHOULD reduce timer precision. The host does **not**
-do so: `WasiCtxBuilder::new()` keeps wasmtime's default wall and monotonic clocks, `wasi:clocks/`
-is on the import allow-list, and `wasmtime_wasi::p2::add_to_linker_sync` links all of WASI p2. A
-verb can therefore read host time at the host clock's resolution, which aids a Spectre-style
-side channel. The empty `WasiCtx` withholds filesystem, network and environment authority, not
-clocks or randomness. Closing the gap means coarsening or jittering the clocks through custom
-`HostMonotonicClock`/`HostWallClock` implementations, or withholding the interfaces.
+**Timer precision (closed, restact#306).** The draft SHOULD reduce timer precision, and the host
+does: every verb `WasiCtx` is built by one helper (`wasm_exec/clocks.rs`, used at the `invoke_core`
+site, so both executor backends get it) that installs wall and monotonic clocks floored to **1 ms**
+with no jitter, and whose `resolution()` reports 1 ms. A verb can no longer read a nanosecond
+timer, which removes the cheap Spectre-style timing source. Granularity is a fixed constant, not an
+env knob. Trusted native verbs keep the default clocks (the deploy-time validation probe uses the coarse ones);
+`wasi:clocks/` stays on the import allow-list.
+
+The chain is verified per tier. JS: `Date.now` reads `gettimeofday` and `performance.now` reads
+`clock_gettime(CLOCK_MONOTONIC)`, both of which wasi-libc maps to the WASI clocks (the rquickjs-sys
+time shim applies only to `wasm32-unknown-unknown`, not this target), so they inherit the coarse
+clocks. Python has no script-visible clock: monty's `datetime.now()` is an OsCall that the py-runner
+refuses, and there is no `time` module. Accepted residual: with no jitter, a verb that spins to a
+tick edge and counts iterations can still recover sub-millisecond timing; the 1 ms floor raises the
+cost of that attack, it does not remove it. Randomness is still not withheld.
 
 ## Rationale
 
@@ -62,6 +70,6 @@ clocks or randomness. Closing the gap means coarsening or jittering the clocks t
 - `WasmtimeExecutor::new` configures the pooling allocator (generous, tunable limits) + bounded
   stack, with an on-demand fallback (`wasm_exec/lifecycle.rs`).
 - **The in-process default is not a Spectre mitigation:** in-process isolation does not fully
-  defend against microarchitectural side channels, and the timer gap above leaves a precise clock
-  available. High-sensitivity deployments MUST use the process or microVM Executor backend; the
+  defend against microarchitectural side channels, and the 1 ms clock floor above only raises the cost
+  of a timing attack. High-sensitivity deployments MUST use the process or microVM Executor backend; the
   host documents this honestly.

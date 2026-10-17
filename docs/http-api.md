@@ -453,7 +453,7 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed ([ADR-0117](../spec/decisions/0117-host-allowlist-and-cross-origin-checks.md)) |
 | `404` | no such verb/property/resolution |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
-| `408` | wall-clock timeout (epoch) |
+| `408` | wall-clock timeout (epoch), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
 | `409` | idempotency conflict |
 | `412` | precondition (`If-Match` ETag) failed |
 | `413` | oversized module or input |
