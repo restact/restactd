@@ -1117,10 +1117,10 @@ async fn prov_the_record_never_surfaces_outside_the_facet() {
 
 /// M3 / D10: `subject` has the event payload's meaning -- the member is OMITTED for an
 /// anonymous write (the event's `subject` is null), and a principal whose subject is
-/// literally `anonymous` is told apart from it.
+/// literally `anonymous` is refused (restact#276: reserved), so it cannot be confused with it.
 /// Kills: recording `principal.label()` (which renders both as "anonymous").
 #[tokio::test(flavor = "multi_thread")]
-async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_does() {
+async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_is_refused() {
     for b in bk() {
         let (Some(p), Some(pn)) = (Pw::anonymous_mode(b.store.clone()), Pw::new(b.store.clone())) else {
             return;
@@ -1136,12 +1136,19 @@ async fn prov_an_anonymous_write_has_no_subject_and_a_user_named_anonymous_does(
             assert!(!mem.contains_key("subject"), "[{n}] an anonymous write has no subject: {}", f.text);
             assert!(mem.contains_key("at"), "[{n}] {}", f.text);
         }
-        // A principal whose subject is literally "anonymous".
+        // A principal whose subject is literally "anonymous" is told apart from the
+        // anonymous principal by being REFUSED (restact#276: the subject is reserved), so
+        // no record can carry it; an ordinary subject records itself.
         let tok = token("anonymous");
         let r = wn.req("PUT", &format!("/v1/{named}"), Some(&tok), Some(json!({"k": "1"}))).await;
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] named-anonymous create: {}", r.text);
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{n}] named-anonymous create: {}", r.text);
+        let g = wn.req("GET", &format!("/v1/{named}"), Some(&token("alice")), None).await;
+        assert_eq!(g.status, StatusCode::NOT_FOUND, "[{n}] the refused create left an object: {}", g.text);
+        let tok = token("alice");
+        let r = wn.req("PUT", &format!("/v1/{named}"), Some(&tok), Some(json!({"k": "1"}))).await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{n}] control: an ordinary subject creates: {}", r.text);
         let rec = prov(wn, &tok, &named).await;
-        stamp(&rec, "created", "anonymous", None, &format!("[{n}] a user named anonymous"));
+        stamp(&rec, "created", "alice", None, &format!("[{n}] an ordinary subject"));
     }
 }
 

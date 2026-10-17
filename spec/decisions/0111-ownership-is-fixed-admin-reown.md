@@ -114,7 +114,7 @@ Consequences of the rule as stated:
 - A bound `object.set` that **creates** an object records the frame principal as its owner, as
   `set-at` does for the same frame: the invoker, or the deployer under `runs_as=owner`.
 - **No write records an owner on an existing ownerless object.** Ownerless legacy data stays
-  ownerless whoever writes it, so a later writer can never claim it.
+  ownerless whoever writes it, so a later writer can never claim it. This includes the mediated secrets-mount value write (restact#275: a birth there is an absent object, not an absent `$owner`). A consequence: a legacy ownerless mount slot with no `$policy` can no longer be filled by anyone; the anchor owner deletes and recreates it. The subject `anonymous` is reserved so no credential can equal the ownerless owner (restact#276, ADR-0109 D8).
 - An ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it: a
   named caller is refused unless the object's write policy admits the caller. Data-member writes to it keep their first-writer semantics
   (admitted, and they claim nothing).

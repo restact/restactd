@@ -13062,7 +13062,7 @@ async fn secret_slot_rv2_p3_editor_owned_legacy_slot() {
 /// RV2-P4: an OWNERLESS non-empty legacy slot (what a pre-fix bound set left).
 #[tokio::test]
 async fn secret_slot_rv2_p4_ownerless_nonempty_legacy_slot() {
-    let (st, _backend, alice, bob, store) = rv2_state(false).await;
+    let (st, backend, alice, bob, store) = rv2_state(false).await;
     let mut attrs = std::collections::BTreeMap::new();
     attrs.insert("notes".to_string(), "touched".to_string());
     store.put_attrs(MOUNT_PATH, &attrs).unwrap();
@@ -13070,9 +13070,15 @@ async fn secret_slot_rv2_p4_ownerless_nonempty_legacy_slot() {
     let bob_claim = put_json_as(&st, &uri, &bob, br#"{"notes":"mine"}"#).await;
     assert_eq!(bob_claim, StatusCode::FORBIDDEN, "an editor's claim of an ownerless slot is a governed create");
     let alice_fill = put_json_as(&st, &uri, &alice, br#"{"value":"sk_alice"}"#).await;
-    assert_eq!(alice_fill, StatusCode::NO_CONTENT);
-    assert_eq!(get_as(&st, &uri, &bob).await.0, StatusCode::NOT_FOUND);
+    // restact#275 / ADR-0111 D1: filling an ownerless slot would have to record the
+    // filler as owner (the owner-only restamp has no other owner to satisfy), and no write
+    // claims an existing ownerless object, so the fill fails closed; the slot is unchanged
+    // and the anchor owner can delete and recreate it.
+    assert_eq!(alice_fill, StatusCode::FORBIDDEN);
+    assert!(!backend.versions.lock().unwrap().contains_key(MOUNT_PATH), "backend untouched");
     assert_eq!(get_as(&st, &uri, &alice).await.0, StatusCode::OK);
+    assert!(!store.get_attrs(MOUNT_PATH).unwrap().contains_key("$owner"), "still ownerless");
+    assert_eq!(delete_as(&st, &uri, &alice).await, StatusCode::NO_CONTENT);
 }
 
 /// RV2-P6: GOVERNED anchor; legacy slot owned by bob (editor); the ANCHOR OWNER

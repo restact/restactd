@@ -144,7 +144,7 @@ root and capture every bare data-plane request, running as the caller.
 - **Refused names** at root scope: the reserved accessors AND the lifecycle hooks
   (`onCreate`, `onChange`, `onDelete`) — a root-scope hook sees every creation's path and creator.
   Creating or replacing one (deploy, `PUT :verb/code`, rollback) is `403` unless auth is off or the
-  caller matches the `RESTACT_ADMIN_RESET` operator matcher. It applies in every binding mode; with
+  caller matches the `RESTACT_ADMIN_RESET` operator matcher (never a path-scoped sub-token or a delegated request: ADR-0109 D7, restact#285). It applies in every binding mode; with
   no operator configured nobody may. Owned-object hooks (`obj:onCreate`) are unaffected.
 - **Non-canonical paths.** An object path with an empty segment, or a leading or trailing `/` (also
   after percent-decoding), is `400 invalid-input` at deploy and on every `:verb/<prop>` route for

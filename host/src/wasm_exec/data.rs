@@ -582,7 +582,10 @@ impl WasmtimeExecutor {
                 .store
                 .get_attrs(object_path)
                 .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
-            was_created = !fresh.contains_key("$owner");
+            // ADR-0111 D1 / restact#275: a birth is an ABSENT object, not an absent
+            // `$owner`. A legacy ownerless slot is a rotation and must not be claimed.
+            was_created = fresh.is_empty();
+            let ownerless = !fresh.contains_key("$owner");
             restamp_done = false;
             // A slot with NO own `$policy` is stamped owner-only by this write
             // whether it is a birth or not: a slot created before value-less
@@ -601,7 +604,7 @@ impl WasmtimeExecutor {
             // ordinary PUT: a mediated creation self-anchors (D6.1) because it
             // is ABOUT to establish its own `$policy` below.
             self.ctx
-                .check_creation_gate(object_path, &fresh, principal, was_created)?;
+                .check_creation_gate(object_path, &fresh, principal, ownerless)?;
 
             // D6.2/D6.3: the SAME manage-tightening gate an ordinary
             // `$policy`-bearing PUT would clear — under a marked anchor this
@@ -645,7 +648,9 @@ impl WasmtimeExecutor {
             // never text revealing the slot's unprotected state.
             if restamp && fresh.get("$owner").map(String::as_str) != Some(caller.as_str()) {
                 return Err(InvokeError::Forbidden(
-                    "only the owner of an unprotected secret slot may fill it".into(),
+                    "only the owner of an unprotected secret slot may fill it; an ownerless legacy slot cannot be \
+filled: delete and recreate the slot as the anchor owner"
+                        .into(),
                 ));
             }
 
@@ -666,7 +671,9 @@ impl WasmtimeExecutor {
             for (name, val) in &incoming {
                 fresh.insert(name.clone(), val.clone());
             }
-            fresh.entry("$owner".to_string()).or_insert_with(|| caller.clone());
+            if was_created {
+                fresh.entry("$owner".to_string()).or_insert_with(|| caller.clone());
+            }
             check_object_size(&fresh)?;
             // ADR-0109 D10: the mediated secrets-mount write is a committed
             // mutation too; stamped into the very map `put_attrs` writes.

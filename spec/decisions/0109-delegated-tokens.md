@@ -376,7 +376,7 @@ agent harness's to keep.
   verbsmith bridge over HTTP is the alternative.
 - **Embedder custom routes**: the host cannot know what they touch.
 - **Every administrative route** (`/admin/reset`, `/admin/checkpoint`, `/admin/reown`): host administration is
-  not an application outcome. The root-scope operator gate is tracked in restact#285.
+  not an application outcome. The root-scope operator gate (restact#285, resolved) never treats a delegated request as the operator, even when the grant's subject matches `RESTACT_ADMIN_RESET`, at deploy, `PUT :code`/rollback, root `:props` and the operator root `DELETE`; it is an ordinary caller there.
 
 **Native verbs are not refused.** They are embedder code invoked through the ordinary verb path, so the edge's
 read-only rule refuses their actions. They gain `actor()` like any verb (D11). Under delegation
@@ -423,6 +423,8 @@ Decisions:
   `detail` is byte-identical to the invalid-credential `401` on the same path (no oracle); the trusted-header
   path has no such `401`, so it answers a plain detail naming no bearer. The reservation fails closed where no
   router scope is present.
+
+**Reserved subject `anonymous` (restact#276).** The reservation list beside `client:` also holds the exact subject `anonymous`, unconditionally (not only while this ADR's feature is advertised): an absent `$owner` resolves to `anonymous` ([ADR-0111](0111-ownership-is-fixed-admin-reown.md) D1), so a credential naming it would own every ownerless object. It is refused `401` on every ordinary path, no oracle.
 
 ### D9 — Traces (part of `delegated-tokens`)
 
