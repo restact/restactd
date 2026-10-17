@@ -963,7 +963,7 @@ const M_AUTH_DECISIONS: &str = "restact.auth.decisions";
 const M_POLICY_DECISIONS: &str = "restact.policy.decisions";
 const M_GUEST_LOG_DROPPED: &str = "restact.guest.log.dropped";
 
-/// ADR-0100 ruling 7: the route view's cardinality limit. Only referenced
+/// ADR-0100 D5: the route view's cardinality limit. Only referenced
 /// from `telemetry::meter_provider_builder`'s `with_view` closure (otel-only
 /// SDK types), so this stays behind the same feature as that closure — the
 /// in-memory probe pins that read it (`adr0100_c9_view.rs`) are themselves

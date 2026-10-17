@@ -36,7 +36,7 @@ pub struct Event {
     pub name: String,
     /// Opaque payload (JSON by convention) — the SSE `data:` field.
     pub data: String,
-    /// ADR-0083 (M16 acceptance amendment, the `onDelete` read-gate pin): for an
+    /// ADR-0083 half 2 (the `onDelete` read-gate pin): for an
     /// `onDelete` event ONLY, the object's raw attrs immediately before deletion,
     /// captured under the same lock that performed the delete
     /// (`wasm_exec/data.rs`'s `object_delete`). A subtree delivery's per-connection

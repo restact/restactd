@@ -857,7 +857,7 @@ async fn upload_module_inner(
     let result: std::result::Result<crate::wasm_exec::DeployInfo, GateOrDeploy> = tokio::task::spawn_blocking(move || {
         tracing::dispatcher::with_default(&carry_dispatch, || {
         let _entered = carry_span.enter();
-        // ADR-0108 D11 / R1: every step from the `reg.policy` read to the deploy runs
+        // ADR-0108 D11: every step from the `reg.policy` read to the deploy runs
         // inside the verb's critical section, in both the owner and non-owner branches.
         with_verb_key(&verb, || {
         // `opts` may need to be overridden below (D2's non-owner branch preserves

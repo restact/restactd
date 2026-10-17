@@ -3798,7 +3798,7 @@ async fn sse_subscribe_is_acl_gated_per_principal_and_uncacheable() {
 }
 
 // =========================================================================
-// ADR-0083 half 2 — subtree-scoped event delivery (M16 acceptance amendment)
+// ADR-0083 half 2 — subtree-scoped event delivery
 // =========================================================================
 
 /// Open a `?scope=subtree` (when `subtree`) or plain SSE subscribe on `topic` as
@@ -11100,7 +11100,7 @@ async fn atomic_invocation_refuses_set_at_if() {
     // atomic-invocation frame — no compare, no write — because ADR-0061's
     // always-synchronous CAS commit cannot join a buffered frame (a mere trap,
     // no crash needed, would otherwise durably commit a CAS reference ahead of
-    // its still-buffered referent; see ADR-0046's 2026-08-07 amendment). The
+    // its still-buffered referent; see ADR-0046's set-at-if amendment). The
     // guest sees `unsupported-consistency` and the target property is never
     // created.
     let st = match js_atomic_state() {

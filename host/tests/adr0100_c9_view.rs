@@ -7,7 +7,7 @@
 //!   EACH of the three viewed instruments (`restact.invoke.duration`,
 //!   `restact.invoke.fuel`, `restact.verb.lifecycle`) export exactly 500
 //!   route-bearing points plus ONE `otel.metric.overflow=true` point
-//!   (ruling 7: `cardinality_limit(500)`). Control, same test: the same 501
+//!   (ADR-0100 D5: `cardinality_limit(500)`). Control, same test: the same 501
 //!   values through an UNVIEWED D5 instrument (`restact.store.op.duration`)
 //!   and through an unknown instrument keep all 501 and never overflow — so
 //!   the view matches exactly the three names, not everything.

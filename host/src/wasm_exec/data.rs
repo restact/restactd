@@ -4741,7 +4741,7 @@ mod tests {
         );
     }
 
-    // ---- ADR-0083 half 2: the `onDelete` read-gate pin (M16 acceptance amendment) --
+    // ---- ADR-0083 half 2: the `onDelete` read-gate pin --
 
     fn carol() -> Principal {
         Principal {

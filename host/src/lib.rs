@@ -1867,7 +1867,7 @@ pub(crate) fn build_router_assembled(
         // this exact `Router::layer` position — so it's visible here despite
         // sitting outside any single `.route()` call).
         .layer(axum::middleware::from_fn(http_server_span_middleware))
-        // ADR-0109 D4 / ruling 35 / M8: recognition is a property of THIS router,
+        // ADR-0109 D4: recognition is a property of THIS router,
         // carried on the request's task and never on the shared `AppState`, so
         // two routers built from one state keep their own.
         .layer(axum::middleware::from_fn(move |req, next: axum::middleware::Next| {
@@ -1883,7 +1883,7 @@ pub(crate) fn build_router_assembled(
 }
 
 tokio::task_local! {
-    /// ADR-0109 M8: whether the router serving this request recognises delegated
+    /// ADR-0109 D4: whether the router serving this request recognises delegated
     /// tokens. Set by [`build_router_assembled`]'s layer; absent (outside any
     /// router, e.g. a direct call) reads as `false`, the refusing default.
     static DELEGATION_RECOGNISED: bool;
@@ -2804,7 +2804,7 @@ async fn authenticate_request_inner(
     }
     let mechanism = token.is_some().then_some("hs256");
     // ADR-0109 D4: a token this host issued through the exchange is a delegated
-    // credential, recognised only where the host has delegation live (ruling 35).
+    // credential, recognised only where the host has delegation live (ADR-0109 D12).
     // Everything else, including a delegated token on a host without it, takes
     // the ordinary path, which refuses the delegated audience `401`.
     if delegation_recognised() {
@@ -3000,7 +3000,7 @@ async fn list_objects_handler_inner(
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    // ADR-0109 D5: the listing is a read, allowed to a read-only grant (ruling 36).
+    // ADR-0109 D5: the listing is a read, allowed to a read-only grant.
     let (principal, _) = match authenticate_request(&state, &headers).await {
         Ok(p) => p,
         Err(resp) => return resp,

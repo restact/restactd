@@ -187,7 +187,7 @@ fn writer_src(target: &str) -> String {
 // D10 -- the facet: what is recorded
 // =========================================================================
 
-/// DELEG-PROVENANCE, every committed mutation kind (ruling 16: not only delegated
+/// DELEG-PROVENANCE, every committed mutation kind (D10: not only delegated
 /// writes). Each step is a different writer so a kind that records nothing leaves the
 /// previous writer's `updated.subject` behind and the step is red.
 /// Kinds: data-plane create, data-plane update, `$policy` write, `$owner` write (a restatement),

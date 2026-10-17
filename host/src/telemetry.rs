@@ -533,7 +533,7 @@ impl TelemetryConfig {
 ///
 /// **Hold it until the process is done serving** — dropping it ends export.
 /// Dropping it flushes and shuts the providers down, capped at 2 s
-/// (ADR-0100 ruling 7). WHERE it is dropped is not load-bearing: the
+/// (ADR-0100 D12). WHERE it is dropped is not load-bearing: the
 /// shutdown runs on its own plain threads and the dropping thread only
 /// waits on a 2 s `recv_timeout`, and every export already runs on the
 /// SDK's own threads (no tokio feature of the otlp/sdk crates is compiled
@@ -2834,10 +2834,10 @@ mod otlp {
         }
     }
 
-    /// ADR-0100 ruling 7: the exporter's own request timeout, set
+    /// ADR-0100 D12: the exporter's own request timeout, set
     /// programmatically so no `OTEL_EXPORTER_OTLP_TIMEOUT` read decides it.
     const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
-    /// ADR-0100 ruling 7: flush + shutdown together never hold the exit
+    /// ADR-0100 D12: flush + shutdown together never hold the exit
     /// longer than this — a hung collector included.
     const SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
     /// D3: the boot-time `force_flush` behind `export=` is bounded the same.
@@ -3042,7 +3042,7 @@ mod otlp {
     /// (`adr0100_c9_view.rs` pins that `SdkMeterProvider::builder()` is
     /// spelled exactly once in this file).
     ///
-    /// D5 ruling 7: an explicit `attribute_keys` allowlist (RA8) plus
+    /// D5: an explicit `attribute_keys` allowlist plus
     /// `cardinality_limit(500)`, on exactly the three named instruments and
     /// no others — the list is enumerated here, in the record, because views
     /// match by instrument name: an instrument added later with no view
@@ -3196,7 +3196,7 @@ mod otlp {
             // ADR-0100 ruling 9 (C.7b): the log signal — a batch processor
             // over the hand-written appender's own records (never
             // `opentelemetry-appender-tracing`), with the SAME 2 s bounded
-            // shutdown as the other two signals (ruling 7).
+            // shutdown as the other two signals (ADR-0100 D12).
             let log_provider = match signal_endpoint(LOGS_ENDPOINT, "/v1/logs") {
                 Some((endpoint, var)) => {
                     let builder = opentelemetry_otlp::LogExporter::builder()
