@@ -23,15 +23,16 @@ the protocol rather than the protocol itself.
    `/.well-known/restact`, `x-restact`, `vnd.restact.*` media types, the WIT package
    `rest-act:plugin@0.1.0`, feature tokens, `restact-sdk`, `restact-conformance`, the guest error
    tag `restact-host-error`, plugin, skill and marketplace names, and the core draft's filename
-   (`draft-byrd-restact-protocol-00`) are
-   protocol- or product-level names that implementations and clients depend on.
+   (`draft-byrd-restact-protocol-00`) are protocol- or product-level names that implementations
+   and clients depend on.
 3. **Spec repo split.** The specification documents (the core draft, the concepts document, the
    presentation verbs draft, the registries and the render script) live in the private repo
    `stackumi/restact-specs`. The presentation verbs document is the Internet-Draft
    `draft-byrd-restact-presentation-00.md` ("REST:ACT Presentation Verbs"), with a one-line
-   `presentation-verbs.md` stub so existing links resolve. `wit/` and `openapi/x-restact-extension.schema.json` stay canonical in
-   this repo because the build consumes them. All ADRs stay in `spec/decisions/` for now; sorting
-   them into protocol and host decisions is #343.
+   `presentation-verbs.md` stub so existing links resolve. `wit/` and
+   `openapi/x-restact-extension.schema.json` stay canonical in this repo because the build consumes
+   them. All ADRs stay in `spec/decisions/` for now; sorting them into protocol and host decisions
+   is #343.
 4. **Extension model.** A REST:ACT extension is a separate specification that adds optional
    behavior, registers its feature tokens (and any other registry entries) under the registries'
    Specification Required policy, must not change core behavior or redefine core tokens, fields or
@@ -44,10 +45,11 @@ the protocol rather than the protocol itself.
    `draft-byrd-restact-presentation-00`, gated on the `presentation-verbs` token) and have no
    separate name. The extension's own IANA section requests its registrations: the media type
    `application/vnd.restact.ui+json`, the "REST:ACT UI Catalog Node Types" registry
-   (Specification Required, additive-only) and the `presentation-verbs` feature token. The core no
-   longer registers them; its cross-reference for the registry is its IANA section. This amends
-   [ADR-0114](0114-presentation-verbs-normative.md) Decision 4. The section "Extension
-   specifications" (`#extensions`) of the core draft in `stackumi/restact-specs` defines the model.
+   (Specification Required, additive-only) and the `presentation-verbs` feature token. The core
+   no longer registers them; the core's cross-reference for the Feature Tokens registry is its
+   IANA section. This amends [ADR-0114](0114-presentation-verbs-normative.md) Decision 4. The
+   section "Extension specifications" (`#extensions`) of the core draft in `stackumi/restact-specs`
+   defines the model.
 5. **Visibility.** Both repos stay private for now; going public is #357.
 6. **Guard.** The retired names are checked by `make check-old-name` (`scripts/rebrand/`). This ADR
    names them on purpose and is on that check's exclude list.
