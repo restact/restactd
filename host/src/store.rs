@@ -1338,7 +1338,7 @@ pub struct GrantRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_hash: Option<String>,
     /// The time of the grant's first successful EXCHANGE by its actor (ADR-0109
-    /// amendment E1, stackumi ruling 32). Set once, never cleared (an update
+    /// E1). Set once, never cleared (an update
     /// keeps a stored value), never on the wire. D7 binds an actor only while it
     /// has exchanged a live grant, so being named binds no one. Only the
     /// exchange's `apply_exchange` sets it (tests seed it directly).
@@ -1354,7 +1354,7 @@ pub struct GrantRecord {
     /// grant). Never on the wire.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superseded_secrets: Vec<String>,
-    /// RESERVED (D1, ruling 13). A stored grant carrying this member is NOT
+    /// RESERVED (D1). A stored grant carrying this member is NOT
     /// LIVE while `delegated-prefixes` is unadvertised (a downgrade or restore
     /// can produce one). Any value, including `[]`, makes the grant not live.
     #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
@@ -1441,7 +1441,7 @@ where
 
 impl GrantRecord {
     /// Whether this grant is live at `now` (ADR-0109 D1/D2): not expired, and
-    /// carrying no `prefixes` member of any value (reserved by ruling 13 and
+    /// carrying no `prefixes` member of any value (reserved by D1 and
     /// refused until `delegated-prefixes` is advertised, so a stored one, after
     /// a downgrade or restore, is never live). Revocation removes the record,
     /// so a record that is stored and passes this check is live.
@@ -1450,7 +1450,7 @@ impl GrantRecord {
     }
 
     /// Does this grant bind its actor under D7? Only a LIVE grant the actor has
-    /// EXCHANGED does (E1, ruling 32): being named binds no one. The single
+    /// EXCHANGED does (E1): being named binds no one. The single
     /// definition; [`crate::grants::is_bound_actor`] and every D7 refusal use it.
     pub fn binds_its_actor(&self, now: u64) -> bool {
         self.is_live(now) && self.exchanged_at.is_some()
@@ -2865,7 +2865,7 @@ mod tests {
     }
 
     /// A stored grant carrying `prefixes` (even `null`, even `[]`) is not live
-    /// (ADR-0109 D1, ruling 13), and a stored `null` survives a JSON round-trip
+    /// (ADR-0109 D1), and a stored `null` survives a JSON round-trip
     /// as PRESENT rather than collapsing to absent.
     #[test]
     fn a_stored_grant_with_prefixes_is_not_live_even_when_null() {

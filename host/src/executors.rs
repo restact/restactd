@@ -331,7 +331,7 @@ pub trait Executor: Send + Sync {
     /// that one is a disclosure filter whose anchor walk skips store errors.
     fn readers_can_read(&self, object_path: &str, principal: &Principal) -> bool;
 
-    /// ADR-0083 half 2's `onDelete` read-gate pin (M16 acceptance amendment): would
+    /// ADR-0083 half 2's `onDelete` read-gate pin: would
     /// `principal` have been able to read `object_path` DIRECTLY, evaluated against
     /// `attrs` — a PRE-DELETE snapshot of the object's own attrs — rather than the
     /// live store (which no longer holds the object by the time a subtree delivery

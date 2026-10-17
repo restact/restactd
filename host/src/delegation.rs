@@ -137,7 +137,7 @@ pub(crate) fn grant_state_and_actor(
 
 /// Is code that follows `grant` paused right now? A dead grant pauses everything;
 /// a read-only grant pauses actions (hooks and registration firings are actions)
-/// and lets a function run (D6 b/c, ruling 14: read-only blocks changes only).
+/// and lets a function run (D6 b/c: read-only blocks changes only).
 pub(crate) fn paused(
     node_live: bool,
     store: &dyn crate::store::Store,

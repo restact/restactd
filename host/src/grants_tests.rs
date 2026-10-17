@@ -1,4 +1,4 @@
-//! ADR-0109 D1/D2 — the delegation grants API (`/v1/tokens/grants`), U1 / PR 1.
+//! ADR-0109 D1/D2 — the delegation grants API (`/v1/tokens/grants`).
 //!
 //! Written FIRST (TDD by dispatch order): every test here fails against the U1
 //! stubs and passes only once the grant store and the grants handlers exist.
@@ -17,7 +17,7 @@
 //! server). This repo's PostgreSQL legs are live-server legs (`make
 //! postgres-test`, CI's `postgres` job); with the feature on and no URL the PG
 //! leg prints a loud SKIP, and `RESTACT_TEST_REQUIRE_PG=1` turns that into a
-//! failure (the CI postgres job should set both, see the U1 test report).
+//! failure (the CI postgres job should set both, see the test report).
 //! Tests use unique subjects/ids, so a shared database needs no truncation.
 //!
 //! **Wire pins this file makes** (the ADR leaves them open; the implementer
@@ -250,8 +250,8 @@ pub(crate) fn rec(subject: &str, actor: &str) -> GrantRecord {
     }
 }
 
-/// Mark a stored grant as exchanged by its actor (ruling 32 / ADR-0109 amendment E1):
-/// the exchange route is U2's, so tests seed the field the way the stored-prefixes
+/// Mark a stored grant as exchanged by its actor (ADR-0109 E1):
+/// the exchange route is separate, so tests seed the field the way the stored-prefixes
 /// tests seed theirs.
 pub(crate) fn mark_exchanged(store: &Arc<dyn Store>, id: &str) {
     let mut g = stored(store, id).expect("grant to mark exchanged");
@@ -261,7 +261,7 @@ pub(crate) fn mark_exchanged(store: &Arc<dyn Store>, id: &str) {
 
 /// For the PR 1 router tests: store the grant so the strongest form of the
 /// assertion holds once grants exist (a live, exactly-matching grant must still
-/// not make a delegated token work). While the store is still the U1 stub it
+/// not make a delegated token work). While the store is still the stub it
 /// refuses with `Unsupported`; tolerating exactly that keeps these tests red
 /// for their OWN reason (the router answers), not for the missing store.
 fn put_if_supported(store: &Arc<dyn Store>, r: &GrantRecord) {
@@ -633,11 +633,11 @@ async fn deleg_prefixes_refused() {
     }
 }
 
-/// D1 (ruling 13): a STORED grant carrying `prefixes` (after a downgrade or a
+/// D1: a STORED grant carrying `prefixes` (after a downgrade or a
 /// restore) is NOT LIVE — absent for get/list/patch/delete — while the same
 /// record without `prefixes` is served. Both a list and an empty list make it
 /// not live. Kills the liveness check's `prefixes` clause on every grants route.
-/// (The exchange, authentication and firing legs of this rule land with U2/U3;
+/// (The exchange, authentication and firing legs of this rule land later;
 /// their tests are theirs.)
 #[tokio::test(flavor = "multi_thread")]
 async fn stored_prefixes_grant_is_not_live() {
@@ -802,7 +802,7 @@ async fn deleg_actor_of_a_live_grant_cannot_mint_or_renew() {
         // Alice delegates to bob.
         let ag = create(&st, &token(&alice), &bob, json!({})).await;
         let ag_id = ag["id"].as_str().unwrap().to_string();
-        // D7 binds an actor only once it has EXCHANGED the grant (E1, ruling 32).
+        // D7 binds an actor only once it has EXCHANGED the grant (E1).
         mark_exchanged(&b.store, &ag_id);
 
         let r = expect(call(&st, "POST", "/v1/tokens/grants", Some(&bt), Some(json!({"actor": carol}))).await, StatusCode::FORBIDDEN);
@@ -897,7 +897,7 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let live = rec(&alice, &bob);
         put_if_supported(&b.store, &live);
-        // Exchanged, so the 401 below is the ORDINARY router's refusal (ruling 35:
+        // Exchanged, so the 401 below is the ORDINARY router's refusal (ADR-0109 D4:
         // recognition is on only for a router with the grants routes live), not the
         // D4 no-recorded-exchange 401.
         mark_exchanged(&b.store, &live.id);
@@ -923,7 +923,7 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
                 // Positive control: the very same token IS recognised, as alice, by a
                 // router assembled with the grants routes live.
                 let live_r = send(crate::grants::test_router(&st), method, &format!("/v1/{obj}"), Some(&delegated), None).await;
-                assert_eq!(live_r.status, StatusCode::OK, "[{n}] ruling 35 control: recognised on the live router (aud={aud}): {}", live_r.text);
+                assert_eq!(live_r.status, StatusCode::OK, "[{n}] D4 control: recognised on the live router (aud={aud}): {}", live_r.text);
             }
         }
     }
@@ -1105,7 +1105,7 @@ fn b1_handlers_never_upsert_a_grant() {
 
 
 // =========================================================================
-// Fix round 2: E1, ruling 32 (D7 binds an actor only once it has exchanged)
+// Fix round 2: E1 (D7 binds an actor only once it has exchanged)
 // =========================================================================
 
 /// E1: a principal merely NAMED as the actor of a live grant is not bound: it

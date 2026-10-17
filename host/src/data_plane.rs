@@ -296,7 +296,7 @@ pub(crate) fn data_plane_op(
             // the loop below untouched.
             if mount_match {
                 if let Some(value_v) = obj.get("value") {
-                    // ADR-0109 D13 (ruling 16): a secret's value stays the user's to
+                    // ADR-0109 D13: a secret's value stays the user's to
                     // type. A delegated PUT carrying a `value` on a mount path is
                     // refused before anything reaches the backend; creating the
                     // reference (metadata, no value) is allowed.

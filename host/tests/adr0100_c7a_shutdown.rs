@@ -1,5 +1,5 @@
 //! ADR-0100 C.7a pin 7 — shutdown: a real `TelemetryGuard` flushes and
-//! shuts the providers down on SIGTERM, bounded at 2 s (ruling 7). (`run()`
+//! shuts the providers down on SIGTERM, bounded at 2 s (ADR-0100 D12). (`run()`
 //! drops it after `rt.block_on(serve(..))` returns; that placement is not
 //! load-bearing — see "What this file guards" below.)
 //!
@@ -8,12 +8,12 @@
 //!   the batch processor (whose default schedule is 5 s), reach the stub
 //!   BEFORE the process exits;
 //! - (b) a HUNG collector (accepts, reads, never answers): the host still
-//!   exits within the bound, not after the 10 s export timeout (ruling 7).
+//!   exits within the bound, not after the 10 s export timeout (ADR-0100 D12).
 //!   Its positive control — the hung stub DID receive an export request — is
 //!   what makes the bound meaningful (a host that never exports would exit
 //!   fast for the wrong reason).
 //!
-//! **The bound, derived.** 2 s (ruling 7's flush+shutdown ceiling) + 2 s of
+//! **The bound, derived.** 2 s (D12's flush+shutdown ceiling) + 2 s of
 //! slack for everything else between SIGTERM and exit: axum's graceful drain
 //! with no request in flight (milliseconds), runtime teardown, and process
 //! exit, measured from the test's own `kill` call, scheduling included. 4 s
@@ -129,7 +129,7 @@ fn c7a_pin7b_hung_collector_exit_is_bounded() {
         assert!(
             took <= EXIT_BOUND,
             "pin 7 (b): exit took {took:?} after SIGTERM against a hung collector; the flush is \
-             bounded at 2 s (ruling 7), so the bound is {EXIT_BOUND:?} — never the 10 s export \
+             bounded at 2 s (ADR-0100 D12), so the bound is {EXIT_BOUND:?} — never the 10 s export \
              timeout"
         );
     }

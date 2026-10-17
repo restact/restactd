@@ -624,8 +624,8 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
 /// removed — so a hook bound to the deleted path was itself cascade-removed and
 /// won't fire, while an ancestor/`{id}` hook still resolves and runs.
 ///
-/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin, M16 acceptance
-/// amendment) is the object's own attrs the instant before removal, captured under
+/// `pre_delete_attrs` (ADR-0083 half 2's `onDelete` read-gate pin)
+/// is the object's own attrs the instant before removal, captured under
 /// the same lock that performed the delete (`wasm_exec/data.rs`'s `object_delete`).
 /// It is carried ONLY in-memory on the published [`crate::events::Event`]
 /// (`delete_pre_attrs`, `#[serde(skip)]`) so a subtree delivery's per-connection

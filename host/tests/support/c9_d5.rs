@@ -62,7 +62,7 @@ pub const LIFECYCLE_KEYS: &[&str] = &[
     "restact.verb.route",
 ];
 
-/// The three instruments the route view names (D5; ruling 7), with their
+/// The three instruments the route view names (D5), with their
 /// allowed-attribute lists.
 pub const VIEWED: &[(&str, &[&str])] = &[
     ("restact.invoke.duration", INVOKE_DURATION_KEYS),
@@ -70,7 +70,7 @@ pub const VIEWED: &[(&str, &[&str])] = &[
     ("restact.verb.lifecycle", LIFECYCLE_KEYS),
 ];
 
-/// ADR-0100 ruling 7.
+/// ADR-0100 D5.
 pub const VIEW_CARDINALITY_LIMIT: usize = 500;
 
 pub const D5: &[Row] = &[

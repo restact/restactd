@@ -95,7 +95,7 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
 }
 
 /// Is `subject` bound by D7: the actor of a LIVE grant it has EXCHANGED (E1,
-/// ruling 32)? Being named binds no one. The one predicate the grants `POST` /
+/// E1)? Being named binds no one. The one predicate the grants `POST` /
 /// `PATCH` refusal uses, and the one Task 2's sub-token refusal must call.
 pub(crate) fn is_bound_actor(
     store: &dyn crate::store::Store,
@@ -367,7 +367,7 @@ fn snapshot_of(p: &Principal) -> GrantSnapshot {
 
 // ---- body parsing ------------------------------------------------------------
 
-/// The `prefixes` refusal (D1, ruling 13): any member of that name, whatever its
+/// The `prefixes` refusal (D1): any member of that name, whatever its
 /// value, `null` and `[]` included. A list is never accepted and left unenforced.
 const PREFIXES_REFUSED: &str = "workspace prefixes are not supported by this server";
 
