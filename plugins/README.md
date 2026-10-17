@@ -106,9 +106,9 @@ The pin the bootstrap script above reads lives at
 is refreshed by hand after each release, not automatically:
 
 1. Push a `v*` tag. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
-   builds `verbsmith` for four targets (linux x86_64/aarch64, macOS
-   x86_64/aarch64, all native — no cross toolchain), packages each as
-   `verbsmith-<tag>-<target>.tar.gz`, and attaches all four tarballs plus one
+   builds `verbsmith` for three targets (linux x86_64/aarch64, macOS
+   aarch64, all native — no cross toolchain), packages each as
+   `verbsmith-<tag>-<target>.tar.gz`, and attaches all three tarballs plus one
    `checksums.txt` to the GitHub Release for that tag.
 2. Run `./plugins/tools/update-mcp-pins.sh <tag>` locally. It downloads the
    release's `checksums.txt` (`gh release download`, falling back to a plain
