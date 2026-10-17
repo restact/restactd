@@ -1,15 +1,15 @@
 //! ADR-0109 D1/D2 — the delegation grants API (`/v1/tokens/grants`).
 //!
-//! Written FIRST (TDD by dispatch order): every test here fails against the U1
-//! stubs and passes only once the grant store and the grants handlers exist.
+//! Written FIRST (TDD by dispatch order): every test here fails against a tree
+//! without the grant store and the grants handlers.
 //!
-//! **How the routes are reached.** PR 1's state is "every new route answers
-//! `404`, every delegated token `401`, until PR 2 advertises". The grants routes
-//! are therefore NOT on the ordinary router; the tests reach them through the
-//! test-only constructor [`crate::grants::test_router`], which the implementer
-//! backs with a router that mounts the grants routes over `state.store`. The
-//! PR 1 state itself is pinned through the ORDINARY router
-//! (`crate::build_router`) in the `pr1_*` tests at the bottom.
+//! **How the routes are reached.** With delegation off, every grants route
+//! answers `404` and every delegated token `401`. The grants routes are
+//! therefore NOT on the ordinary router; the tests reach them through the
+//! test-only constructor [`crate::grants::test_router`], which mounts the
+//! grants routes over `state.store`. The delegation-off state itself is pinned
+//! through the ORDINARY router (`crate::build_router`) in the `pr1_*` tests at
+//! the bottom.
 //!
 //! **Both backends.** Every behaviour test loops [`backends`]: `MemStore`,
 //! `FsStore`, and — under `--features postgres` — the PostgreSQL store named by
@@ -17,7 +17,7 @@
 //! server). This repo's PostgreSQL legs are live-server legs (`make
 //! postgres-test`, CI's `postgres` job); with the feature on and no URL the PG
 //! leg prints a loud SKIP, and `RESTACT_TEST_REQUIRE_PG=1` turns that into a
-//! failure (the CI postgres job should set both, see the test report).
+//! failure (the CI postgres job should set both).
 //! Tests use unique subjects/ids, so a shared database needs no truncation.
 //!
 //! **Wire pins this file makes** (the ADR leaves them open; the implementer
@@ -259,11 +259,11 @@ pub(crate) fn mark_exchanged(store: &Arc<dyn Store>, id: &str) {
     store.put_grant(&g).expect("mark exchanged");
 }
 
-/// For the PR 1 router tests: store the grant so the strongest form of the
-/// assertion holds once grants exist (a live, exactly-matching grant must still
-/// not make a delegated token work). While the store is still the stub it
-/// refuses with `Unsupported`; tolerating exactly that keeps these tests red
-/// for their OWN reason (the router answers), not for the missing store.
+/// For the router tests: store the grant so the strongest form of the
+/// assertion holds (a live, exactly-matching grant must still not make a
+/// delegated token work). A store without grant support refuses with
+/// `Unsupported`; tolerating exactly that keeps these tests about the router,
+/// not about the store.
 fn put_if_supported(store: &Arc<dyn Store>, r: &GrantRecord) {
     if let Err(e) = store.put_grant(r) {
         assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "put_grant: {e}");
@@ -637,8 +637,8 @@ async fn deleg_prefixes_refused() {
 /// restore) is NOT LIVE — absent for get/list/patch/delete — while the same
 /// record without `prefixes` is served. Both a list and an empty list make it
 /// not live. Kills the liveness check's `prefixes` clause on every grants route.
-/// (The exchange, authentication and firing legs of this rule land later;
-/// their tests are theirs.)
+/// (The exchange, authentication and firing legs of this rule are tested
+/// with those surfaces, not here.)
 #[tokio::test(flavor = "multi_thread")]
 async fn stored_prefixes_grant_is_not_live() {
     for b in backends() {
@@ -897,7 +897,7 @@ async fn pr1_a_delegated_token_is_401_on_the_ordinary_router() {
         let (alice, bob) = (uniq("alice"), uniq("bob"));
         let live = rec(&alice, &bob);
         put_if_supported(&b.store, &live);
-        // Exchanged, so the 401 below is the ORDINARY router's refusal (ADR-0109 D4:
+        // Exchanged, so the 401 below is the ORDINARY router's refusal (ADR-0109 D12:
         // recognition is on only for a router with the grants routes live), not the
         // D4 no-recorded-exchange 401.
         mark_exchanged(&b.store, &live.id);

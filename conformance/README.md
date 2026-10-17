@@ -40,7 +40,12 @@ ADR-0054).
   property inheritance, object policy, object binding); the JavaScript and Python tiers; lifecycle
   hooks, event publish, and schedules and subscriptions; the atomic consistency level; the
   discovery-advertised OpenAPI document (`service.openapi` + `GET /openapi.json`, `openapi-document`).
-  The runner's own header and `conformance/src/main.rs` list every check id.
+  Also covered: delegated tokens and client actors (`AUTHZ/DELEG-*`); verb subscriptions
+  (`AUTHZ/SUBREG-*`, `SUBDELIVER-*`); the admin plane (`OPT/ADMIN-*`: re-own, reset, checkpoint);
+  caller identity (groups, invoker, actor); object query, provenance, `readers:`/`prop:` matchers,
+  verb-private-default, verb conditional requests, operations listing, query input and atomic
+  conditional writes. `conformance/src/main.rs` names every check id, and a run prints each one
+  with its outcome.
 
 ## Run
 
@@ -56,8 +61,11 @@ Against an arbitrary server: set `RESTACT_BASE_URL`, optionally `RESTACT_CONFORM
 and either let the runner deploy fixtures via the management plane or pre-deploy the `conf:*` verbs
 and pass `RESTACT_CONFORMANCE_NO_SETUP=1`. `RESTACT_CONFORMANCE_REQUIRE_FEATURES=a,b` turns a
 skipped feature into a failure when the server does not advertise it. The authorization checks need
-the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (and `RESTACT_TOKEN_OPERATOR`,
-`RESTACT_TOKEN_GROUPS` for the re-own and group checks); without them they SKIP.
+the per-subject tokens `RESTACT_TOKEN_ALICE` and `RESTACT_TOKEN_BOB` (and
+`RESTACT_TOKEN_OPERATOR` for the re-own checks, `RESTACT_TOKEN_GROUPS` for the group, delegation
+and subscription checks, `RESTACT_TOKEN_CLIENT` for the delegated client-actor checks); without
+them they SKIP. `RESTACT_CONFORMANCE_SECRETS_PATH` names a path under the secrets mount for the
+secret-value check.
 
 ## Status
 

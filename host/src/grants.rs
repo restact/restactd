@@ -94,7 +94,7 @@ pub(crate) fn live_routes() -> axum::Router<Arc<AppState>> {
         }))
 }
 
-/// Is `subject` bound by D7: the actor of a LIVE grant it has EXCHANGED (E1,
+/// Is `subject` bound by D7: the actor of a LIVE grant it has EXCHANGED (ADR-0109
 /// E1)? Being named binds no one. The one predicate the grants `POST` /
 /// `PATCH` refusal uses, and the one Task 2's sub-token refusal must call.
 pub(crate) fn is_bound_actor(

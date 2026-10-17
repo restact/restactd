@@ -40,6 +40,11 @@ RESTACT_BASE_URL=https://staging.example.com scripts/run-conformance.sh
 | `RESTACT_BASE_URL` | `http://127.0.0.1:8080` | The server under test. |
 | `RESTACT_CONFORMANCE_TOKEN` | *(unset)* | The bearer the runner itself uses for SETUP (fixture deploys, prop declarations). Required once the target host has auth configured — anonymous deploys are `401` and setup aborts. |
 | `RESTACT_TOKEN_ALICE` / `RESTACT_TOKEN_BOB` | *(unset)* | A pair of tokens for two DISTINCT subjects, enabling the **authorization** checks (owner `200`, anonymous `401`, non-owner `403`, invalid token `401`). Empty/unset → those checks SKIP with "no auth tokens". |
+| `RESTACT_CONFORMANCE_REQUIRE_FEATURES` | *(unset)* | Comma-separated feature tokens (`a,b`). A named feature the server does not advertise FAILS instead of SKIPping. |
+| `RESTACT_TOKEN_OPERATOR` | *(unset)* | The operator's bearer, enabling the admin-plane re-own checks. |
+| `RESTACT_TOKEN_GROUPS` | *(unset)* | A third subject's bearer, enabling the group, delegation and subscription checks. |
+| `RESTACT_TOKEN_CLIENT` | *(unset)* | A bearer whose subject begins `client:`, enabling the delegated client-actor checks. |
+| `RESTACT_CONFORMANCE_SECRETS_PATH` | *(unset)* | A path under the secrets mount, used by the delegation secret-value check. |
 | `RESTACT_CONFORMANCE_NO_SETUP` | *(unset)* | Set `1` to **skip fixture deployment** — assume the `conf:*` verbs are already deployed. Use when the runner's principal can't deploy, or fixtures are pre-seeded. |
 | `RESTACT_FIX_DEMO` | *(unset)* | Path to the `demo` fixture component (used by some checks). |
 | `RESTACT_FIX_WC` | *(unset)* | Path to the `word-count` fixture component. |

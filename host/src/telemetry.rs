@@ -3042,7 +3042,7 @@ mod otlp {
     /// (`adr0100_c9_view.rs` pins that `SdkMeterProvider::builder()` is
     /// spelled exactly once in this file).
     ///
-    /// D5: an explicit `attribute_keys` allowlist (RA8) plus
+    /// D5: an explicit `attribute_keys` allowlist plus
     /// `cardinality_limit(500)`, on exactly the three named instruments and
     /// no others — the list is enumerated here, in the record, because views
     /// match by instrument name: an instrument added later with no view

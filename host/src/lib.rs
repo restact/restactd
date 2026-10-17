@@ -1867,7 +1867,7 @@ pub(crate) fn build_router_assembled(
         // this exact `Router::layer` position — so it's visible here despite
         // sitting outside any single `.route()` call).
         .layer(axum::middleware::from_fn(http_server_span_middleware))
-        // ADR-0109 D4 / M8: recognition is a property of THIS router,
+        // ADR-0109 D4: recognition is a property of THIS router,
         // carried on the request's task and never on the shared `AppState`, so
         // two routers built from one state keep their own.
         .layer(axum::middleware::from_fn(move |req, next: axum::middleware::Next| {
@@ -2804,7 +2804,7 @@ async fn authenticate_request_inner(
     }
     let mechanism = token.is_some().then_some("hs256");
     // ADR-0109 D4: a token this host issued through the exchange is a delegated
-    // credential, recognised only where the host has delegation live (ADR-0109 D4).
+    // credential, recognised only where the host has delegation live (ADR-0109 D12).
     // Everything else, including a delegated token on a host without it, takes
     // the ordinary path, which refuses the delegated audience `401`.
     if delegation_recognised() {

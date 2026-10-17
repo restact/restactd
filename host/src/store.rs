@@ -1318,9 +1318,9 @@ impl GrantPatch {
 
 /// A persisted delegation grant (ADR-0109 D1).
 ///
-/// Room for later work: every member is serde-defaulted on read, so U2's stamp
-/// and grant-id-beside-history-entry state land as new defaulted members (or a
-/// sibling record keyed by grant id) with no migration of stored grants.
+/// Room for later work: every member is serde-defaulted on read, so new grant
+/// state lands as new defaulted members (or a sibling record keyed by grant
+/// id) with no migration of stored grants.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct GrantRecord {
     pub id: String,
