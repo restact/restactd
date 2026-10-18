@@ -16,7 +16,7 @@ restactd resolves the caller in a fixed order and uses the first source that ide
 3. An HS256 bearer token signed with a shared secret, if `RESTACT_JWT_SECRET` is configured.
 4. Anonymous.
 
-A request with a bearer token that fails verification is rejected with `401`. It never falls back to anonymous.
+A request with a bearer token that fails verification is rejected with `401`.
 
 | Mode | Use it for |
 |---|---|
