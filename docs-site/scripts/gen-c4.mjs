@@ -90,7 +90,7 @@ function readmeDescription(text) {
     const first = lines[0].trim();
     if (!first || /^(#|>|-|\*|\||<|\d+\.)/.test(first)) continue;
     const s = stripMarkdown(lines.join(' '));
-    if (s) return sentenceCap(s, DESC_MAX);
+    if (s) return sentenceCap(scrubInternal(s), DESC_MAX);
   }
   return '';
 }
@@ -203,7 +203,7 @@ function importEdges(wiring, srcPrefix, names, minCalls) {
     .map((k) => {
       const [a, b] = k.split('\0');
       const w = weight.get(k) ?? 0;
-      return { a, b, w, label: w > 0 ? `uses (≈${w} calls)` : 'uses', minor: w < minCalls, id: `r_${a}_${b}` };
+      return { a, b, w, label: 'uses', minor: w < minCalls, id: `r_${a}_${b}` };
     })
     .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : x.a < y.a ? -1 : 1))
     .map((e) => {
@@ -264,7 +264,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   const wiring = JSON.parse(read(wiringPath));
 
   const has = (rel) => exists(path.join(root, rel));
-  const { version, wasmtime } = cargoInfo(hostCargo);
+  const { wasmtime } = cargoInfo(hostCargo);
   const overrides = curated(root);
   const hostMods = modulesOf(hostSrc, overrides.host);
   const hostNames = new Set(hostMods.map((m) => m.name));
@@ -295,7 +295,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   const conf = ext.find((e) => e[0] === 'conformance');
   if (conf) L.push(`${pad(2)}conformance = softwareSystem ${q(conf[2])} ${q(conf[3])} "External"`);
   L.push('');
-  L.push(`${pad(2)}restactd = softwareSystem "restactd" ${q(typeof overrides.system === 'string' ? sentenceCap(overrides.system.replace(/\s+/g, ' ').trim(), DESC_MAX) : readmeDescription(readme))} "Focus" {`);
+  L.push(`${pad(2)}restactd = softwareSystem "restactd" ${q(typeof overrides.system === 'string' ? sentenceCap(scrubInternal(overrides.system.replace(/\s+/g, ' ').trim()), DESC_MAX) : readmeDescription(readme))} "Focus" {`);
   L.push(`${pad(3)}host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." ${q(`Rust · Wasmtime ${wasmtime}`)} "Focus" {`);
 
   const byGroup = new Map();
@@ -411,8 +411,8 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   for (const tag of ['Software System', 'Container', 'Component', 'Deployment Node']) {
     style(tag, [`background ${P.element}`, `color ${P.ink}`, `stroke ${P.elementLine}`]);
   }
-  style('External', [`background ${P.external}`, `color ${P.ink}`, `stroke ${P.externalLine}`, 'border dashed']);
-  style('Infrastructure Node', [`background ${P.external}`, `color ${P.ink}`, `stroke ${P.externalLine}`]);
+  style('External', [`background ${P.external}`, `color ${P.inkSoft}`, `stroke ${P.externalLine}`, 'border dashed']);
+  style('Infrastructure Node', [`background ${P.external}`, `color ${P.inkSoft}`, `stroke ${P.externalLine}`]);
   // The one light: only the system in scope and its host container carry the focus line.
   style('Focus', [`background ${P.focus}`, `color ${P.ink}`, `stroke ${P.focusLine}`]);
   L.push(`${pad(3)}relationship "Relationship" {`, `${pad(4)}color ${P.edge}`, `${pad(3)}}`);

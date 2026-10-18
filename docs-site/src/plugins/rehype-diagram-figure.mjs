@@ -55,7 +55,7 @@ export const DIAGRAM_DIR = 'diagrams';
 
 /* The corrections every exported diagram needs, scoped to one drawing by its id.
 
-   THE TWO RECTS THE DSL CANNOT REACH. the element styles in the generated DSL (from the `--ta-c4-*` tokens in theme.css) colour every NODE, but
+   THE TWO RECTS THE DSL CANNOT REACH. The element styles in the generated DSL (from the `--c4-*` tokens in theme.css) colour every node, but
    Structurizr's Mermaid exporter writes `fill:#ffffff` for the outer `diagram` subgraph and for
    every boundary subgraph with no style consulted at all — so without these rules the whole
    diagram sits on a white slab. `fill` itself is unwinnable: mermaid emits it inline with
@@ -63,7 +63,7 @@ export const DIAGRAM_DIR = 'diagrams';
    property that the inline declaration never sets, which is why it lands where `fill` cannot.
 
    The outer wrapper additionally strokes itself white; it is the only cluster whose border is
-   hidden, because the boundary rects' own stroke is the `--ta-c4-line` colour and is worth keeping. Matching it
+   hidden, because the boundary rects' own stroke is the `--c4-element-line` colour and is worth keeping. Matching it
    by the exporter's own subgraph id (`…-diagram`, from `subgraph diagram [...]`) is deliberate: if a
    future exporter renames it, the diagram goes visibly wrong rather than quietly wrong. Re-check
    this on any mermaid or Structurizr bump.
@@ -107,6 +107,12 @@ const downloadStem = (file) => {
 
 const el = (tagName, properties, children = []) => ({ type: 'element', tagName, properties, children });
 const text = (value) => ({ type: 'text', value });
+
+/* A wide drawing must not be scaled down until its text is unreadable. Mermaid's labels are about
+   16px at natural size, so below 0.625 of the viewBox width they fall under 10px. The canvas takes
+   that width as a minimum and the figure (overflow-x: auto) scrolls sideways inside itself. */
+const MIN_TEXT_SCALE = 0.625;
+const minCanvasWidth = (viewBoxWidth) => Math.round(viewBoxWidth * MIN_TEXT_SCALE);
 
 /* EVERY LABEL `<br>` BECOMES AN EMPTY BLOCK `<span>`, or each line break renders as two. Astro
    stringifies the page with hast-util-to-html, which switches to SVG rules at an `<svg>` and does
@@ -172,12 +178,15 @@ export default function rehypeDiagramFigure(options = {}) {
           dress(node);
           const name = `${contentName(node, node.properties.id)}.svg`;
           const href = `/${DIAGRAM_DIR}/${name}`;
+          const vbw = String(node.properties?.viewBox ?? '').trim().split(/[\s,]+/).map(Number)[2];
+          const canvasProps = { className: ['ta-diagram-canvas'] };
+          if (Number.isFinite(vbw) && vbw > 0) canvasProps.style = `min-width: ${minCanvasWidth(vbw)}px`;
           const download = `${stem}${count > 1 ? `-${count}` : ''}.svg`;
           children[i] = el(
             'figure',
             { className: ['ta-diagram', 'not-content'], dataDiagramFile: name },
             [
-              el('div', { className: ['ta-diagram-canvas'] }, [
+              el('div', canvasProps, [
                 node,
                 el('a', {
                   href,

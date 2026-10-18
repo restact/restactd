@@ -107,7 +107,7 @@ test('system description is the first README prose paragraph, at most 160 chars'
   assert.ok(m && m[1].length > 0 && m[1].length <= 160, `len ${m?.[1].length}`);
 });
 
-test('containers: host tech carries versions; runners, store, conformance present when sources exist', () => {
+test('containers: host tech carries the Wasmtime version; runners, store, conformance present when sources exist', () => {
   const dsl = gen(FULL);
   const line = /^\s*host = container .*$/m.exec(dsl)[0];
   assert.match(line, /Rust · Wasmtime 40\.0\.1/);
@@ -153,15 +153,15 @@ test('groups follow concept-node priority; ungrouped go to Support; empty groups
   assert.ok(!viewKeys(gen(d)).includes('HostSupport'));
 });
 
-test('edges: the set is graft imports (extracted) between included modules, weighted by calls of any confidence', () => {
+test('edges: the set is graft imports (extracted) between included modules, weighted by calls of any confidence, labelled plain uses', () => {
   assert.deepEqual(edges(gen(FULL)).sort(), [
-    'discovery->util:uses (≈3 calls)*',
-    'executor->caps:uses (≈9 calls)',
+    'discovery->util:uses*',
+    'executor->caps:uses',
     'executor->store:uses*', // import with no calls at all
-    'invoke->caps:uses (≈2 calls)*',
-    'invoke->executor:uses (≈3 calls)*',
-    'lib->invoke:uses (≈3 calls)*',
-    'lib->store:uses (≈3 calls)*',
+    'invoke->caps:uses*',
+    'invoke->executor:uses*',
+    'lib->invoke:uses*',
+    'lib->store:uses*',
   ]);
   // not edges: inferred-only calls (executor->util), inferred imports (discovery->caps), same-module, tests, off-disk
   assert.doesNotMatch(gen(FULL, 1), /executor -> restactd\.host\.util|discovery -> restactd\.host\.caps|ghost/);
@@ -304,8 +304,8 @@ test('verbsmith components come from mcp/src', () => {
   const m = /^\s*bridge = container/m.exec(dsl);
   const names = comps(block(dsl, m.index)).map((c) => c.name).sort();
   assert.deepEqual(names, ['client', 'main', 'tools']);
-  assert.match(dsl, /verbsmith\.bridge\.main -> verbsmith\.bridge\.tools "uses \(≈3 calls\)"(?: "" "Minor")?$/m);
-  assert.match(dsl, /verbsmith\.bridge\.tools -> verbsmith\.bridge\.client "uses \(≈3 calls\)"(?: "" "Minor")?$/m);
+  assert.match(dsl, /verbsmith\.bridge\.main -> verbsmith\.bridge\.tools "uses"(?: "" "Minor")?$/m);
+  assert.match(dsl, /verbsmith\.bridge\.tools -> verbsmith\.bridge\.client "uses"(?: "" "Minor")?$/m);
 });
 
 test('deployment: compose services and Dockerfile become deployment nodes', () => {
@@ -400,7 +400,8 @@ test('palette: element styles come from the --c4-* tokens in the theme file', ()
   assert.match(styleOf(dsl, 'External'), new RegExp(`background ${hex('external')}[\\s\\S]*stroke ${hex('external-line')}`));
   assert.match(styleOf(dsl, 'External'), /border dashed/);
   assert.match(dsl, new RegExp(`relationship "Relationship" \\{[^}]*color ${hex('edge')}`));
-  for (const tag of ['Person', 'Software System', 'Container', 'Component', 'External']) assert.match(styleOf(dsl, tag), new RegExp(`color ${hex('ink')}`), tag);
+  for (const tag of ['Person', 'Software System', 'Container', 'Component']) assert.match(styleOf(dsl, tag), new RegExp(`color ${hex('ink')}`), tag);
+  assert.match(styleOf(dsl, 'External'), new RegExp(`color ${hex('ink-soft')}`), 'external text is the soft ink');
 });
 
 test('palette: the focus colour marks only the restactd system and host, and no other element', () => {
@@ -506,4 +507,19 @@ test('descriptions: a "system" entry in c4-descriptions.json replaces the README
     fs.writeFileSync(path.join(r, 'docs-site/c4-descriptions.json'), JSON.stringify({ system: 'A short chosen description.' }));
   });
   assert.match(gen(d), /restactd = softwareSystem "restactd" "A short chosen description\."/);
+});
+
+test('system description is scrubbed of internal references, from the README and from the override', () => {
+  const get = (readme, over) => {
+    const d = variant((r) => {
+      fs.writeFileSync(path.join(r, 'README.md'), `# T\n\n${readme}\n`);
+      if (over) {
+        fs.mkdirSync(path.join(r, 'docs-site'), { recursive: true });
+        fs.writeFileSync(path.join(r, 'docs-site/c4-descriptions.json'), JSON.stringify({ system: over }));
+      }
+    });
+    return /restactd = softwareSystem "restactd" "([^"]*)"/.exec(gen(d))[1];
+  };
+  assert.equal(get('A host for verbs (ADR-0094) over HTTP.'), 'A host for verbs over HTTP.');
+  assert.equal(get('Plain.', 'Chosen (see spec/decisions/0001-x.md) text.'), 'Chosen text.');
 });

@@ -4,7 +4,7 @@
    each scheme gets literal hex values (the same ones as theme.css §1) rather than CSS variables. */
 import { ExpressiveCodeTheme } from '@astrojs/starlight/expressive-code';
 
-const palette = {
+export const palette = {
   dark: { ink: '#e7edf0', ink2: '#a3b0b8', ink3: '#8794a0', signal: '#56d5c9', bg: '#0b1114' },
   light: { ink: '#14212a', ink2: '#45525e', ink3: '#57646f', signal: '#0d7a70', bg: '#ffffff' },
 };

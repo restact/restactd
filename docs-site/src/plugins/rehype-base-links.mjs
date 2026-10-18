@@ -41,8 +41,9 @@ const SRCSET_TAGS = new Set(['img', 'source']);
  */
 export default function rehypeBaseLinks(options = {}) {
   const raw = options.base ?? '/';
-  // '/' means root-served: nothing to prefix. Otherwise normalise to '/prefix' with no trailer.
-  const base = raw === '/' ? '' : `/${raw.replace(/^\/+|\/+$/g, '')}`;
+  // '' and '/' mean root-served (a custom domain): nothing to prefix. Otherwise normalise to '/prefix' with no trailer.
+  const trimmed = raw.replace(/^\/+|\/+$/g, '');
+  const base = trimmed ? `/${trimmed}` : '';
 
   return (tree) => {
     if (!base) return;

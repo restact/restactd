@@ -16,21 +16,21 @@
 // full-size SVG file; the file is parsed as XML, where one unclosed mermaid `<br>` makes it
 // unopenable, so the serialisation is pinned here too rather than only by eye in a browser.
 //
-// These run in milliseconds against hand-built hast trees; the real build is `make site-check`.
+// These run in milliseconds against hand-built hast trees; the real build is `make docs-site-check`.
 //
 // ------------------------------------------------------------------------------------------
 // THE DECLARED CASE COUNT
 // ------------------------------------------------------------------------------------------
 // EXPECTED_CASES is asserted in BOTH directions at the end of the run — a case that stops running
 // is as loud as one that appears.
-export const EXPECTED_CASES = 12;
+export const EXPECTED_CASES = 13;
 
 import { fromHtml } from "hast-util-from-html";
 import { toHtml } from "hast-util-to-html";
 import rehypeDiagramFigure, { DIAGRAM_DIR } from "../src/plugins/rehype-diagram-figure.mjs";
 import { diagramFilesFromHtml } from "../src/plugins/diagram-files.mjs";
 
-const PLATE = "#161d22";
+const PLATE = "#0b1114"; // --c4-plate in theme.css
 
 function el(tagName, properties, children = []) {
   return { type: "element", tagName, properties, children };
@@ -89,6 +89,14 @@ check("1. the figure opts out of Starlight's prose spacing (not-content)", () =>
   assert(figure.tagName === "figure", `got <${figure.tagName}>`);
   const cls = figure.properties.className;
   assert(cls.includes("ta-diagram") && cls.includes("not-content"), `className ${JSON.stringify(cls)}`);
+});
+
+check("13. a wide drawing keeps a minimum width so its text stays readable, and scrolls in its figure", () => {
+  const wide = mermaidSvg();
+  wide.properties.viewBox = "0 0 3668 1200";
+  const [fig] = render([wide]).children;
+  const canvas = fig.children[0];
+  assert(/min-width: 2293px/.test(String(canvas.properties.style)), `got ${canvas.properties.style}`);
 });
 
 check("2. a click on the drawing opens its file — through an overlay, never a wrapping link", () => {

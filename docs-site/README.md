@@ -4,7 +4,6 @@ The public documentation site for restactd, built with Astro Starlight from the 
 
 ```sh
 mise install            # Node 24, pnpm, graft
-make graft-build        # once per checkout: the call graph the C4 diagrams use
 make docs-site-install  # dependencies and the headless Chromium that draws diagrams
 make docs-site-dev      # http://127.0.0.1:9191/restactd/ (add C4_EXPORT=skip without Docker)
 make docs-site-check    # the full gate
@@ -18,7 +17,7 @@ The diagrams are Mermaid fences drawn to SVG at build time by `rehype-mermaid`. 
 
 ## Checks
 
-`make docs-site-check` is the gate. It runs, in order: the C4 drift check (`make check-c4`), Structurizr validation and export, the sync and build, `pnpm test` (unit tests and the selftests of the checks below), the image, raw-HTML and anchor guards against the sources, then the leak scan and structure check against `dist/`.
+`make docs-site-check` is the gate. It runs, in order: the C4 drift check (`make check-c4`), Structurizr validation and export, the sync and build, `pnpm test` (unit tests and the selftests of the checks below), the image, raw-HTML and anchor guards against the sources, then the leak scan and structure check against `dist/`, and `pnpm contrast --check` (the theme's colour pairs against their floors). On Linux, if Chromium fails to start, run `pnpm exec playwright install-deps chromium` once.
 
 | Check | What it guards |
 | --- | --- |

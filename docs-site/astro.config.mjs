@@ -56,7 +56,6 @@ const plateInkSoft = token('--c4-edge');
 const plateLine = token('--c4-element-line');
 const edgeLabel = token('--c4-edge-label');
 const sans = token('--font-sans');
-const lit = token('--c4-focus-line');
 const system = token('--c4-element');
 const container = token('--c4-focus');
 
@@ -187,13 +186,15 @@ export default defineConfig({
                 background: plate,
                 primaryColor: system,
                 primaryTextColor: plateInk,
-                primaryBorderColor: lit,
+                primaryBorderColor: plateLine,
                 secondaryColor: container,
                 tertiaryColor: plate,
                 lineColor: plateInkSoft,
                 textColor: edgeLabel,
                 mainBkg: system,
-                nodeBorder: lit,
+                nodeBorder: plateLine,
+                actorBorder: plateLine,
+                actorLineColor: plateInkSoft,
                 nodeTextColor: plateInk,
                 titleColor: plateInk,
                 clusterBkg: 'transparent',

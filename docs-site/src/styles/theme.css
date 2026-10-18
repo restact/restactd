@@ -5,8 +5,8 @@
  * tokens and nothing else; every colour after that reads a token, never a hex. Dark is the default.
  *
  * THE ONE-LIGHT RULE (identity §5). --signal marks links, focus, the primary action and the current
- * nav item, and nothing else. --action is for POST method tags only (no page in the docs carries
- * one yet; the token is declared so the first one cannot invent a colour). Callouts take the
+ * nav item, and syntax keywords (as on restact.org), and nothing else. --action is for POST method
+ * tags only (no page in the docs carries one yet; the token is declared so the first one cannot invent a colour). Callouts take the
  * semantic colours as a 4 px left rule; the note callout is neutral, because a lit note would make a
  * second light.
  *

@@ -1,22 +1,16 @@
 #!/usr/bin/env node
-/* check-no-innerhtml.mjs — site guard extending the CLAUDE.md client trust-boundary
- * invariant (no raw-HTML DOM sink, no unwaived literal Astro raw-markup directive) to docs-site/.
+/* check-no-innerhtml.mjs — site guard: no raw-HTML DOM sink and no unwaived literal Astro
+ * raw-markup directive anywhere in docs-site/.
  *
  * CLI: node docs-site/scripts/check-no-innerhtml.mjs [--dir docs-site], run from the repo root.
  *   - Scans every *.astro *.mjs *.cjs *.js *.ts *.mdx file under `--dir`, excluding
- *     node_modules/, dist/, .astro/, build/ wherever they occur in the tree, PLUS two kinds of
- *     test artifact that exist only to pin this very guard's own behaviour and would otherwise
- *     make the guard permanently unable to pass against its own tree: `<dir>/scripts/fixtures/**`
- *     BY RESOLVED-PATH PREFIX ONLY (the same posture CLAUDE.md's check-verb-error-prefixes
- *     already takes with scripts/fixtures/m18-governance/*.js — a fixture is test data, not the
- *     site's own code, and is never touched by a content guard), and any "*.selftest.mjs" file
- *     anywhere. This is a NECESSARY, but DELIBERATELY NARROW, deviation from a literal
- *     four-directory reading of the Global Constraint's scan set because the RED-committed selftest for this very guard and its committed fixtures
- *     permanently spell out every forbidden token as plain text for pinning purposes, and a
- *     real-tree run could never exit 0 otherwise, regardless of any other file in site/. A
- *     "fixtures" directory ANYWHERE ELSE in the tree (e.g. under src/components/) is ordinary
- *     source and stays fully scanned — a wider match is a defect, so the guard compares comparing the RESOLVED prefix `<dir>/scripts/fixtures/` rather than testing for
- *     any path segment literally named "fixtures".
+ *     node_modules/, dist/, .astro/, build/ wherever they occur in the tree, plus two kinds of
+ *     test artifact that pin this guard's own behaviour: `<dir>/scripts/fixtures/**` (by resolved
+ *     path prefix only; a fixture is test data, not site code) and any "*.selftest.mjs" file.
+ *     The selftests and fixtures spell out every forbidden token as plain text, so without the
+ *     exclusion a run against the real tree could never exit 0. A "fixtures" directory anywhere
+ *     else (for example under src/components/) is ordinary source and stays scanned, which is why
+ *     the guard compares the resolved prefix instead of any path segment named "fixtures".
  *   - TEXTUAL: a line-oriented token scan, not a parser. A hit inside a comment is still a hit.
  *   - Forbidden, unconditionally: the two direct DOM raw-markup property writes, and the
  *     insert-adjacent-markup method call.
@@ -134,14 +128,10 @@ export function checkNoInnerHtml(opts) {
   const base = path.resolve(opts.cwd ?? process.cwd(), opts.dir);
   const violations = [];
 
-  // I1: a missing scan directory is not a pass. House doctrine — a
-  // guard that finds nothing to scan must not report success (the same non-vacuity shape
-  // check-public-leaks/check-site-build already use). Deliberately checks EXISTENCE only, not
-  // "zero files after EXCLUDED_DIRS filtering" — a real site/ whose scanned content happens to
-  // sit entirely under node_modules/dist/.astro/build (case 8 below) is legitimately clean, not
-  // vacuous; the defect this guards against is a resolved path that never existed at all (e.g.
-  // the npm script's cwd bug this same round fixes, where `--dir site` from inside `site/`
-  // resolved to the nonexistent `site/site`).
+  // A missing scan directory is not a pass: a guard that finds nothing to scan must not report
+  // success. This checks existence only. A tree whose scanned content sits entirely under
+  // node_modules, dist, .astro or build is legitimately clean, but a resolved path that never
+  // existed (for example `--dir docs-site` run from inside docs-site/) is a misconfiguration.
   if (!existsSync(base)) {
     return [`${base} is missing — nothing to scan is not a pass`];
   }

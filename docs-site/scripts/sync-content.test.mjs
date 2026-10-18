@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SYNC = path.join(HERE, 'sync-content.mjs');
 const FIX = path.join(HERE, 'fixtures/sync');
-const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, rewriteImages } = await import(pathToFileURL(SYNC).href);
+const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, oneLight, rewriteImages } = await import(pathToFileURL(SYNC).href);
 
 const REPO = 'https://github.com/stackumi/restactd';
 const PAGES = [
@@ -288,10 +288,20 @@ test('stripOmitted: fails closed on a marker that is not a whole line, but not i
   assert.throws(() => stripOmitted('text <!-- site:omit --> more\n', 'docs/a.md'), /docs\/a\.md/);
   assert.throws(() => stripOmitted('<!-- site:omit -->\nx\n<!-- /site:omit --> trailing\n', 'docs/a.md'), /docs\/a\.md/);
   assert.throws(() => stripOmitted('<!-- site:omit x -->\n', 'docs/a.md'), /docs\/a\.md/);
+  for (const bad of ['<!-- site : omit -->', '<!-- site: omit -->', '<!-- SITE :OMIT -->', '<!-- /site :omit -->']) {
+    assert.throws(() => stripOmitted(`a\n${bad}\nb\n`, 'docs/a.md'), /docs\/a\.md/, bad);
+  }
   assert.equal(stripOmitted('```md\n<!-- site:omit -->\n```\n', 'docs/a.md'), '```md\n<!-- site:omit -->\n```\n');
 });
 
 test('rewriteLinks: a reference-style link to a decision record throws', () => {
   assert.throws(() => rw('See [the record][adr].\n\n[adr]: ../../spec/decisions/0001-x.md\n'), /decision record/);
   assert.equal(rw('See [x][r].\n\n[r]: ../../host/src/lib.rs\n'), `See [x][r].\n\n[r]: ${REPO}/blob/main/host/src/lib.rs\n`);
+});
+
+test('oneLight: the restactd boundary loses the focus stroke; the host and other styles are untouched', () => {
+  const src = 'subgraph 10 ["restactd"]\n  style 10 fill:#ffffff,stroke:#56d5c9,color:#56d5c9\n  subgraph 11 ["Host"]\n    style 11 fill:#ffffff,stroke:#56d5c9,color:#56d5c9\n';
+  const out = oneLight(src);
+  assert.match(out, /style 10 fill:#ffffff\n/);
+  assert.match(out, /style 11 fill:#ffffff,stroke:#56d5c9,color:#56d5c9/);
 });

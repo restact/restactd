@@ -241,7 +241,7 @@ export async function runSelfTests() {
   });
 
   // ==============================================================================================
-  // 8. I1: a nonexistent --root -> exit 1 naming the directory (non-vacuity)
+  // 8. A nonexistent --root -> exit 1 naming the directory (non-vacuity)
   // ==============================================================================================
   await check("8. a nonexistent --root -> exit 1 naming the directory (non-vacuity)", async () => {
     const bogus = path.join(os.tmpdir(), "check-images-does-not-exist-" + process.pid);
@@ -258,9 +258,8 @@ export async function runSelfTests() {
   });
 
   // ==============================================================================================
-  // 9. M7: a non-numeric budget argument -> exit 1 (a NaN comparison is always
-  //    false, so a typo'd/misconfigured budget flag must never silently disable the budget check
-  //    entirely rather than reporting the misconfiguration).
+  // 9. A non-numeric budget argument -> exit 1 (a NaN comparison is always false, so a
+  //    misconfigured budget flag must never silently disable the budget check).
   // ==============================================================================================
   await check(
     "9. a non-numeric --max-still-bytes -> exit 1 (never a silently-disabled budget check)",
@@ -289,9 +288,8 @@ export async function runSelfTests() {
   // 10. the README outside docs/
   // ==============================================================================================
   // `FEATURES.md` and `deploy/README.md` are manifest sources (docs-site/content.manifest.json), and
-  // `README.md` was rewritten by this program and carries six image references. All three sat
-  // outside the `docs/**` walk, so the reviewer's probe — appending
-  // `![](docs/images/demo/nonexistent-file.png)` to README.md — passed at exit 0.
+  // `README.md` carries image references. All three sit outside the `docs/**` walk, so a dangling
+  // `![](docs/images/demo/nonexistent-file.png)` appended to README.md must still fail the check.
   for (const [n, rel] of [
     [10, "README.md"],
   ])

@@ -64,8 +64,7 @@ Layout (tests parse this with regexes, so keep it):
   `path#symbol` or a bare path; the module is derived from the path, `host/src/<x>.rs` or
   `host/src/<x>/...` -> `<x>`). Edges whose either end is not an included host module (tests, bin, off-disk,
   other crates) and same-module edges are ignored. The weight is the count of `calls` edges (any confidence)
-  for the same ordered pair; inferred calls alone never make an edge. Label `uses (≈N calls)` (weight > 0) or
-  `uses`. Host edge line: `r_<a>_<b> = restactd.host.<a> -> restactd.host.<b> "<label>"` (id collisions get
+  for the same ordered pair; inferred calls alone never make an edge. Every label is plain `uses`; the weight only decides which edges are Minor. Host edge line: `r_<a>_<b> = restactd.host.<a> -> restactd.host.<b> "<label>"` (id collisions get
   `_2`...; lines sorted by id), plus ` "" "Minor"` when the weight is below `--min-calls` (default 8). Bridge
   edges: `verbsmith.bridge.<a> -> verbsmith.bridge.<b> "<label>"`, Minor likewise.
 - Views. Header on one line ending `"<Key>" {`, the Key being the LAST quoted string on the line (so

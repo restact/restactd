@@ -71,7 +71,7 @@ export function stripOmitted(md, srcPath = '') {
   out.forEach((line, i) => {
     const m = FENCE.exec(line.replace(/^(?:>\s*)+/, ''));
     if (m) { if (f === null) f = m[1][0]; else if (m[1][0] === f) f = null; return; }
-    if (f === null && /site:omit/i.test(line)) throw new Error(`${srcPath}: malformed site:omit marker near output line ${i + 1}`);
+    if (f === null && /site\s*:\s*omit/i.test(line)) throw new Error(`${srcPath}: malformed site:omit marker near output line ${i + 1}`);
   });
   return out.join('\n');
 }
@@ -222,7 +222,17 @@ export function rewriteImages(md, { srcPath, base = '', root }) {
   return { md: out, assets: [...assets].sort() };
 }
 
-const fence = (c4Dir, key) => `\`\`\`mermaid\n${fs.readFileSync(path.join(c4Dir, `structurizr-${key}.mmd`), 'utf8').replace(/\n+$/, '')}\n\`\`\``;
+/* One light per view. Structurizr styles the restactd boundary subgraph with the same Focus tag as
+   the host, so a Containers or component view would carry two lit outlines. A boundary named
+   "restactd" loses its stroke and colour here; the host (or the system node, in SystemContext,
+   which is not a subgraph) stays the one lit element. */
+export function oneLight(mmd) {
+  return mmd.replace(
+    /^(\s*subgraph \w+ \["restactd"\]\n\s*style \w+ fill:#[0-9a-fA-F]{6}),stroke:#[0-9a-fA-F]{6},color:#[0-9a-fA-F]{6}$/gm,
+    '$1',
+  );
+}
+const fence = (c4Dir, key) => `\`\`\`mermaid\n${oneLight(fs.readFileSync(path.join(c4Dir, `structurizr-${key}.mmd`), 'utf8')).replace(/\n+$/, '')}\n\`\`\``;
 
 /** `<!-- c4:Key -->` embeds one view; `<!-- c4:Prefix* -->` embeds every view whose key starts with Prefix. */
 export function embedC4(md, c4Dir, mode = 'fail') {

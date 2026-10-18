@@ -5,19 +5,13 @@
 //   node docs-site/scripts/rehype-base-links.selftest.mjs
 //
 // ------------------------------------------------------------------------------------------
-// WHY THIS FILE EXISTS 
+// WHAT IT PINS
 // ------------------------------------------------------------------------------------------
-// The plugin's header promised "only `href`/`src` values that start with a single `/`" while its
-// walk reached exactly three shapes: a[href], img[src], source[src]. `link[href]`, `video[src]`,
-// `poster` and `srcset` were all silently untouched — so on a project-page deployment
-// (DOCS_BASE=/restactd) any of those would 404 with no guard to catch it, and the header would
-// still read as if they were covered. The review's ruling left the choice open: narrow the header,
-// or widen the walk. The walk was widened, because the header's claim is the honest general rule
-// and the narrow version leaves a trap that fires the first time a synced doc grows a <video>.
-//
-// It is tested here rather than in the plugin file because the plugin had NO test of any kind: it
-// ran only as part of a ~4-minute `make site-check`, where a wrong prefix shows up as a 404 in a
-// link check, if at all. These cases run in milliseconds against hand-built hast trees.
+// The plugin prefixes every root-absolute URL on a, img, source, link, video (src and poster), audio
+// and srcset with the deployment's base (DOCS_BASE=/restactd on the project Pages site), and does
+// nothing for a root-served site (a custom domain, base '' or '/'). A missed element or a doubled
+// slash 404s on the deployed site and nothing else catches it, so these cases run in milliseconds
+// against hand-built hast trees.
 //
 // ------------------------------------------------------------------------------------------
 // THE DECLARED CASE COUNT
@@ -27,7 +21,7 @@
 // four later additions (link[href], video[src]/[poster], audio[src], srcset on img and source), the
 // five values that must NEVER be prefixed (protocol-relative, absolute, fragment, mailto,
 // relative), the double-prefix guard, the base==='/' no-op, and a non-string property.
-export const EXPECTED_CASES = 14;
+export const EXPECTED_CASES = 15;
 
 import rehypeBaseLinks from "../src/plugins/rehype-base-links.mjs";
 
@@ -179,6 +173,12 @@ check("13. base '/' (root-served) is a complete no-op", () => {
   const node = el("a", { href: "/architecture/planes" });
   run(root(node), "/");
   assert(node.properties.href === "/architecture/planes", `got ${node.properties.href}`);
+});
+
+check("15. an empty base (a custom domain) is a no-op and never produces //path", () => {
+  const node = el("a", { href: "/start/install/" });
+  run(root(node), "");
+  assert(node.properties.href === "/start/install/", `got ${node.properties.href}`);
 });
 
 check("14. a non-string property is ignored, never coerced", () => {

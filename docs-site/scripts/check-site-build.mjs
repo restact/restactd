@@ -68,7 +68,7 @@ function stripLeadingFrontmatter(text) {
 
 /**
  * The rendered text length of a dist page's `sl-markdown-content` div — the Starlight body
- * wrapper (verified against real `site/dist` output). A page with no such div renders as 0, never
+ * wrapper (verified against real `docs-site/dist` output). A page with no such div renders as 0, never
  * a skip: that is exactly mutation 1's shape.
  */
 function renderedBodyLength(distIndexHtmlPath) {
@@ -129,10 +129,9 @@ export function checkSiteBuild(opts) {
     }
   }
 
-  // Build-log route-collision scan. I2: a SUPPLIED but
-  // nonexistent/misspelled --build-log is a loud violation, never a silent narrowing of this
-  // whole half — `make site-check` always tees a real one, so a missing path here is a real
-  // misconfiguration. Only the absence of `--build-log` ENTIRELY (opts.buildLog itself falsy)
+  // Build-log route-collision scan. A SUPPLIED but nonexistent or misspelled --build-log is a loud
+  // violation, never a silent narrowing of this whole half: `make docs-site-check` always tees a
+  // real one, so a missing path here is a real misconfiguration. Only the absence of `--build-log` ENTIRELY (opts.buildLog itself falsy)
   // skips this section, since the flag is documented as optional.
   if (opts.buildLog && !existsSync(opts.buildLog)) {
     violations.push(`--build-log ${opts.buildLog} does not exist — a supplied build log must be readable`);

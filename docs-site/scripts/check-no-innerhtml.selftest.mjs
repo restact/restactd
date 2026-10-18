@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // check-no-innerhtml.selftest.mjs — self-tests for docs-site/scripts/check-no-innerhtml.mjs
-//, the textual guard for CLAUDE.md's "no innerHTML/outerHTML/insertAdjacentHTML/
-// unwaived set:html" invariant, extended to site/.
+// the textual guard against innerHTML, outerHTML, insertAdjacentHTML and an unwaived set:html
+// in docs-site/.
 //
 //   node docs-site/scripts/check-no-innerhtml.selftest.mjs
 //
@@ -164,7 +164,7 @@ export async function runSelfTests() {
         const result = runCli(tmp);
         assert(
           result.status === 0,
-          `expected exit 0 (the literal is reviewer-waived), got ${result.status} (${combined(result)})`,
+          `expected exit 0 (the literal is waived), got ${result.status} (${combined(result)})`,
         );
       } finally {
         cleanup(tmp);
@@ -313,7 +313,7 @@ export async function runSelfTests() {
   });
 
   // ==============================================================================================
-  // 13. I1: a nonexistent --dir -> exit 1 naming the directory (non-vacuity)
+  // 13. a nonexistent --dir -> exit 1 naming the directory (non-vacuity)
   // ==============================================================================================
   await check("13. a nonexistent --dir -> exit 1 naming the directory (non-vacuity)", async () => {
     const tmp = freshTmp();

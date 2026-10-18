@@ -4,11 +4,9 @@
  *   node scripts/contrast.mjs          # table
  *   node scripts/contrast.mjs --check  # table, and exit 1 if any pair is under its floor
  *
- * WHY IT EXISTS. Every contrast number in theme.css and in any report about this site used to be
- * computed by hand and pasted in. Hand-computed ratios were wrong in both directions here — a
- * reviewer recomputed the numbers reported for a review and found 11 of 11 wrong, one of them
- * ABOVE the true value, which is the direction that hides a regression. A number nobody can
- * regenerate is a claim, not a measurement.
+ * WHY IT EXISTS. A contrast number written into a stylesheet comment or a report by hand goes
+ * stale, and a stale number hides a regression. This regenerates every ratio from the tokens, so a
+ * token edit moves the measurement with it.
  *
  * WHAT IT READS. `src/styles/theme.css`, and nothing else: the base `:root` blocks are the dark
  * scheme, `:root[data-theme='light']` is what the light scheme rebinds over it. Pairs are named by
@@ -24,6 +22,7 @@
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { palette as ec } from '../src/lib/ec-themes.mjs';
 
 const CSS = fileURLToPath(new URL('../src/styles/theme.css', import.meta.url));
 
@@ -82,7 +81,6 @@ const PAIRS = [
   ['good', '--good', '--surface-2', 3],
   ['warn', '--warn', '--surface-2', 3],
   ['danger', '--danger', '--surface-2', 3],
-  ['hairline against the page', '--line-strong', '--ground', 1],
   // The diagram plate and the C4 colours are scheme-invariant, so one row covers both schemes.
   ['diagram ink on the plate', '--c4-ink', '--c4-plate', 4.5],
   ['diagram soft ink on the plate', '--c4-ink-soft', '--c4-plate', 4.5],
@@ -91,11 +89,23 @@ const PAIRS = [
   ['label on an element', '--c4-ink', '--c4-element', 4.5],
   ['label on the focus element', '--c4-ink', '--c4-focus', 4.5],
   ['label on a person', '--c4-ink', '--c4-person', 4.5],
-  ['label on an external system', '--c4-ink', '--c4-external', 4.5],
+  ['label on an external system', '--c4-ink-soft', '--c4-external', 4.5],
   ['focus border on the plate', '--c4-focus-line', '--c4-plate', 3],
   ['element border on the plate', '--c4-element-line', '--c4-plate', 3],
   ['person border on the plate', '--c4-person-line', '--c4-plate', 3],
-  ['external border on the plate', '--c4-external-line', '--c4-plate', 1.5],
+  ['external border on the plate', '--c4-external-line', '--c4-plate', 3],
+  ['element border on its fill', '--c4-element-line', '--c4-element', 3],
+  // The current nav item: --signal in the dark scheme, --signal-hover in the light one.
+  ['current nav item', '--signal', '--ground', 4.5, 'dark'],
+  ['current nav item', '--signal-hover', '--ground', 4.5, 'light'],
+  // Expressive Code syntax colours (src/lib/ec-themes.mjs), literal hex per scheme.
+  ...['dark', 'light'].flatMap((scheme) => [
+    ['code text', ec[scheme].ink2, ec[scheme].bg, 4.5, scheme],
+    ['code comment', ec[scheme].ink3, ec[scheme].bg, 4.5, scheme],
+    ['code keyword', ec[scheme].signal, ec[scheme].bg, 4.5, scheme],
+    ['code string and function', ec[scheme].ink, ec[scheme].bg, 4.5, scheme],
+  ]),
+  // The hairline rules between regions are decorative and carry no information, so they are not measured.
 ];
 
 const SCHEMES = [
@@ -106,7 +116,8 @@ const SCHEMES = [
 let failures = 0;
 const rows = [];
 for (const [scheme, tokens] of SCHEMES) {
-  for (const [label, fg, bg, floor] of PAIRS) {
+  for (const [label, fg, bg, floor, only] of PAIRS) {
+    if (only && only !== scheme) continue;
     const resolve = (name) => (name.startsWith('--') ? tokens[name] : name);
     const fgValue = resolve(fg);
     const bgValue = resolve(bg);
@@ -114,7 +125,7 @@ for (const [scheme, tokens] of SCHEMES) {
     // A scheme-invariant pair resolves identically in both schemes; print it once. A literal hex
     // is invariant by construction — it is not a token and no scheme can rebind it.
     const fixed = (name) => !name.startsWith('--') || dark[name] === light[name];
-    const invariant = fixed(fg) && fixed(bg);
+    const invariant = !only && fixed(fg) && fixed(bg);
     if (scheme === 'light' && invariant) continue;
     const r = ratio(fgValue, bgValue);
     const ok = r >= floor;

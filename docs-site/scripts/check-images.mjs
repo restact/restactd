@@ -76,7 +76,7 @@ function parseArgs(argv) {
     if (key === "root") {
       opts[key] = value;
     } else {
-      // M7: a non-numeric budget value must never silently disable
+      // A non-numeric budget value must never silently disable
       // the budget check it configures — `size > NaN` is always false, so a typo'd argument
       // (e.g. a missing value swallowed by the flag before it) would otherwise pass every file
       // unconditionally rather than reporting the misconfiguration.
@@ -126,9 +126,8 @@ export function checkImages(opts) {
   const docsDir = path.join(root, "docs");
   const violations = [];
 
-  // I1: a missing/empty docs/ is not a pass. House doctrine — a
-  // guard that finds nothing to scan must not report success (the same non-vacuity shape
-  // check-public-leaks/check-site-build already use).
+  // A missing or empty docs/ is not a pass: a guard that finds nothing to scan must not report
+  // success.
   const files = listFilesRecursive(docsDir);
   if (!existsSync(docsDir) || files.length === 0) {
     return [`${docsDir} is missing or empty — nothing to scan is not a pass`];
