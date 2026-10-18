@@ -20,7 +20,8 @@
 // is as loud as one that appears. Cases: the three shapes that always worked (a/img/source), the
 // four later additions (link[href], video[src]/[poster], audio[src], srcset on img and source), the
 // five values that must NEVER be prefixed (protocol-relative, absolute, fragment, mailto,
-// relative), the double-prefix guard, the base==='/' no-op, and a non-string property.
+// relative), the double-prefix guard, the base==='/' no-op, a non-string property, and the empty
+// base (a custom domain) that must not produce //path.
 export const EXPECTED_CASES = 15;
 
 import rehypeBaseLinks from "../src/plugins/rehype-base-links.mjs";

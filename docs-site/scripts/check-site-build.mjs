@@ -129,6 +129,22 @@ export function checkSiteBuild(opts) {
     }
   }
 
+  // One light per diagram: at most one element in a drawing carries the focus line (see oneLight in
+  // sync-content.mjs). A second means the restactd boundary or another element is lit again.
+  const diagrams = path.join(opts.dist, "diagrams");
+  if (existsSync(diagrams)) {
+    const theme = readFileSync(new URL("../src/styles/theme.css", import.meta.url), "utf8");
+    const focus = /--c4-focus-line:\s*(#[0-9a-fA-F]{6})/.exec(theme)?.[1];
+    if (!focus) violations.push("theme.css has no --c4-focus-line token to check diagrams against");
+    else {
+      const strokeLit = new RegExp(`stroke:\\s*${focus}`, "gi");
+      for (const f of readdirSync(diagrams).filter((n) => n.endsWith(".svg"))) {
+        const n = (readFileSync(path.join(diagrams, f), "utf8").match(strokeLit) ?? []).length;
+        if (n > 1) violations.push(`diagrams/${f}: ${n} lit elements (${focus}); a diagram carries one light`);
+      }
+    }
+  }
+
   // Build-log route-collision scan. A SUPPLIED but nonexistent or misspelled --build-log is a loud
   // violation, never a silent narrowing of this whole half: `make docs-site-check` always tees a
   // real one, so a missing path here is a real misconfiguration. Only the absence of `--build-log` ENTIRELY (opts.buildLog itself falsy)

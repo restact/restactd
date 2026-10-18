@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SYNC = path.join(HERE, 'sync-content.mjs');
 const FIX = path.join(HERE, 'fixtures/sync');
-const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, oneLight, rewriteImages } = await import(pathToFileURL(SYNC).href);
+const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, oneLight, orderViews, viewLabel, rewriteImages } = await import(pathToFileURL(SYNC).href);
 
 const REPO = 'https://github.com/stackumi/restactd';
 const PAGES = [
@@ -155,12 +155,13 @@ test('CLI: writes pages with frontmatter, converted body, wipes stale output, ke
   assert.ok(!fs.existsSync(path.join(out, 'old')));
 });
 
-test('CLI: generates architecture/c4-all-views.md with every .mmd sorted by key', () => {
+test('CLI: generates architecture/c4-all-views.md with every .mmd, context first, with human headings and an intro', () => {
   const { root, out } = setup();
   assert.equal(run(root, out).status, 0);
   const p = fs.readFileSync(path.join(out, 'architecture/c4-all-views.md'), 'utf8');
-  const a = p.indexOf('Containers'), b = p.indexOf('SystemContext');
-  assert.ok(a > 0 && b > a, 'Containers before SystemContext');
+  const a = p.indexOf('## System context'), b = p.indexOf('## Containers');
+  assert.ok(a > 0 && b > a, 'System context before Containers');
+  assert.match(p, /^[^#\n].*\.\n/m, 'a one-sentence intro');
   assert.match(p, /```mermaid\nC4Container/);
   assert.match(p, /```mermaid\nC4Context/);
 });
@@ -210,6 +211,13 @@ test('CLI: a link to a nonexistent file fails the run naming source and target',
 });
 
 // ---- site:omit markers
+test('viewLabel and orderViews: human headings, numbered splits, context to deployment', () => {
+  const keys = ['DockerDeployment', 'HostSupport2', 'VerbsmithComponents', 'HostCapabilityConfinement', 'HostSupport1', 'HostComponents', 'Containers', 'SystemContext'];
+  const ordered = orderViews(keys);
+  assert.deepEqual(ordered, ['SystemContext', 'Containers', 'HostComponents', 'HostCapabilityConfinement', 'HostSupport1', 'HostSupport2', 'VerbsmithComponents', 'DockerDeployment']);
+  assert.deepEqual(ordered.map((k) => viewLabel(k, ordered)), ['System context', 'Containers', 'Host components', 'Host: capability confinement', 'Host: support (1 of 2)', 'Host: support (2 of 2)', 'Verbsmith components', 'Deployment']);
+});
+
 test('stripOmitted: removes the region and both marker lines', () => {
   const md = 'keep one\n<!-- site:omit -->\nsecret\nmore secret\n<!-- /site:omit -->\nkeep two\n';
   assert.equal(stripOmitted(md, 'docs/a.md'), 'keep one\nkeep two\n');

@@ -413,7 +413,8 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   }
   style('External', [`background ${P.external}`, `color ${P.inkSoft}`, `stroke ${P.externalLine}`, 'border dashed']);
   style('Infrastructure Node', [`background ${P.external}`, `color ${P.inkSoft}`, `stroke ${P.externalLine}`]);
-  // The one light: only the system in scope and its host container carry the focus line.
+  // The one light: the system and the host container carry the focus tag, and the site build
+  // (oneLight in sync-content.mjs) strips it from the restactd boundary, so each view has one lit element.
   style('Focus', [`background ${P.focus}`, `color ${P.ink}`, `stroke ${P.focusLine}`]);
   L.push(`${pad(3)}relationship "Relationship" {`, `${pad(4)}color ${P.edge}`, `${pad(3)}}`);
   L.push(`${pad(2)}}`);

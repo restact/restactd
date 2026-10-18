@@ -275,15 +275,35 @@ function frontmatter({ title, description }, entry) {
   return `---\ntitle: ${JSON.stringify(title)}\ndescription: ${JSON.stringify(description)}\nsidebar:\n  label: ${JSON.stringify(entry.label)}\n  order: ${Number(entry.order ?? 0)}\n---\n`;
 }
 
+const VIEW_RANK = (k) => (k === 'SystemContext' ? 0 : k === 'Containers' ? 1 : k === 'HostComponents' ? 2 : k === 'VerbsmithComponents' ? 4 : k === 'DockerDeployment' ? 5 : 3);
+
+/** Context, containers, host overview, host groups, verbsmith, deployment. */
+export function orderViews(keys) {
+  return [...keys].sort((a, b) => VIEW_RANK(a) - VIEW_RANK(b) || a.localeCompare(b));
+}
+
+/** A heading for a view key; a numbered split reads "(1 of N)". */
+export function viewLabel(key, all) {
+  const fixed = { SystemContext: 'System context', Containers: 'Containers', HostComponents: 'Host components', VerbsmithComponents: 'Verbsmith components', DockerDeployment: 'Deployment' };
+  if (fixed[key]) return fixed[key];
+  const m = /^Host(.+?)(\d+)?$/.exec(key);
+  if (!m) return key;
+  const name = m[1].replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+  if (!m[2]) return `Host: ${name}`;
+  const n = all.filter((k) => k.startsWith(`Host${m[1]}`) && /^\d+$/.test(k.slice(4 + m[1].length))).length;
+  return `Host: ${name} (${m[2]} of ${n})`;
+}
+
 function allViewsBody(c4Dir, mode) {
   const keys = fs.existsSync(c4Dir)
-    ? fs.readdirSync(c4Dir).map((f) => /^structurizr-(.+)\.mmd$/.exec(f)?.[1]).filter(Boolean).sort()
+    ? orderViews(fs.readdirSync(c4Dir).map((f) => /^structurizr-(.+)\.mmd$/.exec(f)?.[1]).filter(Boolean))
     : [];
   if (!keys.length) {
     if (mode === 'fail') throw new Error(`no C4 views in ${c4Dir} (run make c4-export)`);
     return '> C4 views unavailable: run `make c4-export` to generate them.\n';
   }
-  return keys.map((k) => `## ${k}\n\n${embedC4(`<!-- c4:${k} -->`, c4Dir, mode)}\n`).join('\n');
+  const intro = 'Every C4 view of restactd on one page, from the system context down to the host modules and the deployment. [How the diagrams are made](/architecture/c4-model/) explains where each one comes from.\n\n';
+  return intro + keys.map((k) => `## ${viewLabel(k, keys)}\n\n${embedC4(`<!-- c4:${k} -->`, c4Dir, mode)}\n`).join('\n');
 }
 
 export function sync({ root, manifest, out, publicDir = path.join(root, 'docs-site/public'), c4Dir, c4Missing = 'fail', allowMissing = false, repoUrl, base = '' }) {

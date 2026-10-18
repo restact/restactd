@@ -108,11 +108,32 @@ const downloadStem = (file) => {
 const el = (tagName, properties, children = []) => ({ type: 'element', tagName, properties, children });
 const text = (value) => ({ type: 'text', value });
 
-/* A wide drawing must not be scaled down until its text is unreadable. Mermaid's labels are about
-   16px at natural size, so below 0.625 of the viewBox width they fall under 10px. The canvas takes
-   that width as a minimum and the figure (overflow-x: auto) scrolls sideways inside itself. */
-const MIN_TEXT_SCALE = 0.625;
-const minCanvasWidth = (viewBoxWidth) => Math.round(viewBoxWidth * MIN_TEXT_SCALE);
+/* A wide drawing must not be scaled down until its text is unreadable. Mermaid's labels are 16px at
+   natural size and the type and technology lines are a percentage of that (70% is 11.2px). The
+   smallest font in the drawing sets the scale below which it would drop under 10px, and the canvas
+   takes that fraction of the viewBox width as a minimum; the figure (overflow-x: auto) scrolls
+   sideways inside itself. */
+const BASE_FONT_PX = 16;
+const MIN_TEXT_PX = 10;
+const smallestFontPx = (node) => {
+  let smallest = BASE_FONT_PX;
+  const scan = (n) => {
+    const values = [];
+    if (typeof n?.properties?.style === 'string') values.push(n.properties.style);
+    if (n?.type === 'text' && typeof n.value === 'string') values.push(n.value);
+    for (const v of values) {
+      for (const m of v.matchAll(/font-size\s*:\s*([\d.]+)(%|px)/g)) {
+        const px = m[2] === '%' ? (BASE_FONT_PX * Number(m[1])) / 100 : Number(m[1]);
+        if (px > 0 && px < smallest) smallest = px;
+      }
+    }
+    for (const c of n?.children ?? []) scan(c);
+  };
+  scan(node);
+  return smallest;
+};
+const minCanvasWidth = (viewBoxWidth, node) =>
+  Math.round(viewBoxWidth * Math.min(1, MIN_TEXT_PX / smallestFontPx(node)));
 
 /* EVERY LABEL `<br>` BECOMES AN EMPTY BLOCK `<span>`, or each line break renders as two. Astro
    stringifies the page with hast-util-to-html, which switches to SVG rules at an `<svg>` and does
@@ -180,7 +201,7 @@ export default function rehypeDiagramFigure(options = {}) {
           const href = `/${DIAGRAM_DIR}/${name}`;
           const vbw = String(node.properties?.viewBox ?? '').trim().split(/[\s,]+/).map(Number)[2];
           const canvasProps = { className: ['ta-diagram-canvas'] };
-          if (Number.isFinite(vbw) && vbw > 0) canvasProps.style = `min-width: ${minCanvasWidth(vbw)}px`;
+          if (Number.isFinite(vbw) && vbw > 0) canvasProps.style = `min-width: ${minCanvasWidth(vbw, node)}px`;
           const download = `${stem}${count > 1 ? `-${count}` : ''}.svg`;
           children[i] = el(
             'figure',

@@ -23,7 +23,7 @@
 // ------------------------------------------------------------------------------------------
 // EXPECTED_CASES is asserted in BOTH directions at the end of the run — a case that stops running
 // is as loud as one that appears.
-export const EXPECTED_CASES = 13;
+export const EXPECTED_CASES = 14;
 
 import { fromHtml } from "hast-util-from-html";
 import { toHtml } from "hast-util-to-html";
@@ -97,6 +97,14 @@ check("13. a wide drawing keeps a minimum width so its text stays readable, and 
   const [fig] = render([wide]).children;
   const canvas = fig.children[0];
   assert(/min-width: 2293px/.test(String(canvas.properties.style)), `got ${canvas.properties.style}`);
+});
+
+check("14. the minimum width follows the smallest font in the drawing (a 70% line is 11.2px)", () => {
+  const wide = mermaidSvg();
+  wide.properties.viewBox = "0 0 3000 1000";
+  wide.children.push(el("div", { style: "font-size: 70%; margin-top: 0px" }));
+  const [fig] = render([wide]).children;
+  assert(/min-width: 2679px/.test(String(fig.children[0].properties.style)), `got ${fig.children[0].properties.style}`);
 });
 
 check("2. a click on the drawing opens its file — through an overlay, never a wrapping link", () => {

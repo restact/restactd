@@ -94,7 +94,6 @@ jobs:
       # grammars are native addons built by an install script, and without it every graft command
       # fails with "No native build was found".
       - run: npm i -g @nanonets/graft@0.16.0 --ignore-scripts=false
-      - run: make graft-build
       - run: make docs-site-install
       # Chromium itself comes from `make docs-site-install`; the system libraries need root.
       - run: cd docs-site && pnpm exec playwright install-deps chromium

@@ -159,7 +159,7 @@ inputs from it). "discovery" is only denied as a host (`ssh ... discovery`,
 `scripts/ci/classify-changes.sh`: `docs-site/*` (any depth) is skippable; `docs-site` alone and
 `docs-sitex/...` are not. Cases are in `scripts/ci/test-classify-changes.sh`.
 
-## Site checks (ported from the stackumi site, adapted)
+## Site checks
 
 `pnpm test` in `docs-site/` runs the `node:test` files and the plain selftests: `check-images`, `check-no-innerhtml`,
 `check-docs-anchors`, `rehype-base-links`, `diagram-files`. `make docs-site-check` also runs, against the real tree:

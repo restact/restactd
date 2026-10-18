@@ -23,6 +23,19 @@ const manifestOf = (d, entries) => {
 };
 const GEN = { src: 'generated:c4-all-views', slug: 'architecture/c4-all-views' };
 
+test('a diagram file with two lit elements breaks the one-light rule; one lit element passes', () => {
+  const d = tmp();
+  const m = manifestOf(d, [GEN]);
+  const dist = path.join(d, 'dist');
+  page(dist, 'architecture/c4-all-views');
+  fs.mkdirSync(path.join(dist, 'diagrams'));
+  const lit = '<rect style="fill:#fff !important;stroke:#56d5c9 !important"/>';
+  fs.writeFileSync(path.join(dist, 'diagrams', 'one.svg'), `<svg>${lit}<span style="color:#56d5c9 !important"/></svg>`);
+  assert.deepEqual(checkSiteBuild({ dist, manifest: m }), []);
+  fs.writeFileSync(path.join(dist, 'diagrams', 'two.svg'), `<svg>${lit}${lit}</svg>`);
+  assert.match(checkSiteBuild({ dist, manifest: m }).join('\n'), /two\.svg.*2 lit/);
+});
+
 test('slugPath collapses a trailing index', () => {
   assert.equal(slugPath('', 'a/b'), '/a/b/');
   assert.equal(slugPath('/x', 'a/index'), '/x/a/');

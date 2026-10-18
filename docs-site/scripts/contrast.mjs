@@ -96,14 +96,16 @@ const PAIRS = [
   ['external border on the plate', '--c4-external-line', '--c4-plate', 3],
   ['element border on its fill', '--c4-element-line', '--c4-element', 3],
   // The current nav item: --signal in the dark scheme, --signal-hover in the light one.
-  ['current nav item', '--signal', '--ground', 4.5, 'dark'],
-  ['current nav item', '--signal-hover', '--ground', 4.5, 'light'],
-  // Expressive Code syntax colours (src/lib/ec-themes.mjs), literal hex per scheme.
+  ['current nav item', '--signal', '--surface-2', 4.5, 'dark'],
+  ['current nav item', '--signal-hover', '--surface-2', 4.5, 'light'],
+  // Expressive Code syntax colours (src/lib/ec-themes.mjs, literal hex per scheme) on the grounds the
+  // site renders them on: codeBackground and terminalBackground are --sunk, the title bars --sunk-head.
   ...['dark', 'light'].flatMap((scheme) => [
-    ['code text', ec[scheme].ink2, ec[scheme].bg, 4.5, scheme],
-    ['code comment', ec[scheme].ink3, ec[scheme].bg, 4.5, scheme],
-    ['code keyword', ec[scheme].signal, ec[scheme].bg, 4.5, scheme],
-    ['code string and function', ec[scheme].ink, ec[scheme].bg, 4.5, scheme],
+    ['code text', ec[scheme].ink2, '--sunk', 4.5, scheme],
+    ['code comment', ec[scheme].ink3, '--sunk', 4.5, scheme],
+    ['code keyword', ec[scheme].signal, '--sunk', 4.5, scheme],
+    ['code string and function', ec[scheme].ink, '--sunk', 4.5, scheme],
+    ['code text in a frame title bar', ec[scheme].ink2, '--sunk-head', 4.5, scheme],
   ]),
   // The hairline rules between regions are decorative and carry no information, so they are not measured.
 ];
