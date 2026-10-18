@@ -2,7 +2,7 @@
 //!
 //! A test that needs a built wasm artifact calls [`missing`] where it would otherwise skip. With
 //! the class's env var set to `1` the call panics, naming the artifact and how to build it; with
-//! it unset the call prints a `SKIP` note and returns, so `cargo test` on a checkout without the
+//! it unset the call prints a `(skip)` note and returns, so `cargo test` on a checkout without the
 //! artifacts still works. A CI job that built the artifacts sets all three variables, so a gate
 //! that cannot find its artifact fails the job instead of passing vacuously.
 //!
@@ -33,7 +33,7 @@ impl Artifact {
 
     pub fn build_hint(self) -> &'static str {
         match self {
-            Artifact::Js => "run `scripts/build-js-runner.sh` (or set RESTACT_JS_RUNNER_WASM)",
+            Artifact::Js => "run `scripts/build-js-runner.sh`",
             Artifact::Py => "run `scripts/build-py-runner.sh`",
             Artifact::Demo => "run `scripts/build-examples.sh`",
         }

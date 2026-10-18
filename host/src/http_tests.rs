@@ -56,29 +56,15 @@ const NET: &str = "examples/netizen/target/wasm32-wasip2/release/netizen.wasm";
 const JS_RUNNER: &str = "examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm";
 const PY_RUNNER: &str = "examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm";
 
-/// Skip a test when its required artifact is absent (fresh checkout). Prints a
-/// note so a skipped run is visible, then short-circuits the caller.
+/// Skip a test when its required example artifact is absent (fresh checkout). Prints a
+/// note so a skipped run is visible, then short-circuits the caller; under
+/// `RESTACT_REQUIRE_DEMO=1` the missing artifact panics instead.
 macro_rules! require {
     ($opt:expr, $what:expr) => {
         match $opt {
             Some(v) => v,
             None => {
                 crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, $what);
-                return;
-            }
-        }
-    };
-}
-
-/// The ADR-0108 tests need `examples/demo`. They skip when it is not built,
-/// unless `RESTACT_REQUIRE_DEMO=1` (the hosted `suites` job), where a missing
-/// artifact is a failure so these guarantees cannot go green by skipping.
-macro_rules! require_demo_adr0108 {
-    () => {
-        match read_artifact(DEMO) {
-            Some(v) => v,
-            None => {
-                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         }
@@ -1490,7 +1476,7 @@ async fn management_plane_code_policy_meta_lifecycle() {
 /// otherwise make the owner's own restatement of it a 409. Nothing is stored.
 #[tokio::test]
 async fn management_props_refuses_a_dollar_prefixed_name() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
     deploy_demo(&st, "verb=propz:dollar&kind=function", &demo).await;
     for body in [
@@ -7925,7 +7911,8 @@ async fn put_code_preconditions_and_validation() {
     if let Some(net) = read_artifact(NET) {
         let (s, _, body) = put_code("application/wasm", None, net).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
-        assert!(String::from_utf8_lossy(&body).contains("disallowed-import"));    } else {
+        assert!(String::from_utf8_lossy(&body).contains("disallowed-import"));
+    } else {
         crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "netizen.wasm");
     }
 }
@@ -11505,7 +11492,7 @@ async fn object_binding_autocreate_materializes_object() {
 /// still deploys (201), and a sibling path (`tokens/grantsx`) still auto-creates.
 #[tokio::test]
 async fn n4_autocreate_never_materializes_reserved_delegation_objects() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state_bound(crate::policy::ObjectBinding::AutoCreate);
     deploy_demo(&st, "verb=tokens/grants:do&kind=action", &demo).await;
     deploy_demo(&st, "verb=tokens/grants/a:do&kind=action", &demo).await;
@@ -14540,7 +14527,7 @@ fn alice_bob() -> (String, String) {
 /// except discovery, which still lists the verb.
 #[tokio::test]
 async fn born_private_fresh_upload_is_owner_only() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, bob) = alice_bob();
     deploy_demo_as(&st, "verb=bp:fresh", &alice, &demo).await;
@@ -14578,7 +14565,7 @@ async fn born_private_fresh_upload_is_owner_only() {
 /// write stay owner-only.
 #[tokio::test]
 async fn exec_public_opts_in_to_public_execute_only() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, bob) = alice_bob();
     deploy_demo_as(&st, "verb=bp:pub&exec=public", &alice, &demo).await;
@@ -14631,7 +14618,7 @@ async fn exec_is_strict() {
 /// from `default_for`, so the re-upload silently resets both.
 #[tokio::test]
 async fn owner_replacement_keeps_widened_policy() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, bob) = alice_bob();
     deploy_demo_as(&st, "verb=bp:keep", &alice, &demo).await;
@@ -14690,7 +14677,7 @@ async fn owner_replacement_exec_sets_execute_only() {
 /// with no window under any default). Probes interleave with five replacements.
 #[tokio::test]
 async fn no_exposure_window_during_owner_replacement() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, bob) = alice_bob();
     deploy_demo_as(&st, "verb=bp:win", &alice, &demo).await;
@@ -14859,7 +14846,7 @@ async fn non_owner_replacement_still_refuses_exec_and_preserves_policy() {
 /// invoke and read both succeed, as before. `exec` strictness (D2) still applies.
 #[tokio::test]
 async fn anonymous_open_host_born_policy_is_unobservable() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = fresh_state();
     deploy_demo(&st, "verb=bp:anon", &demo).await;
     let (s, b) = post(&st, "/v1/bp:anon", b"echo hi").await;
@@ -14879,7 +14866,7 @@ async fn anonymous_open_host_born_policy_is_unobservable() {
 /// the bootstrap demo verbs, and a native registered with `default_for`.
 #[tokio::test]
 async fn other_registration_sites_keep_default_for() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     // Bootstrap site (anonymous-owned, public).
     let st = fresh_state();
     crate::bootstrap::bootstrap_demo(&st, artifact(DEMO).to_str().unwrap()).expect("bootstrap");
@@ -15433,7 +15420,7 @@ async fn r1_lost_narrowings(grantee: bool, comp: Vec<u8>) -> (usize, usize) {
 /// `["owner"]`, whichever order they serialized in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r1_policy_put_survives_concurrent_owner_reupload() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let (both_ok, lost) = r1_lost_narrowings(false, demo).await;
     assert!(both_ok > 0, "the race never produced two successes; the probe is vacuous");
     assert_eq!(lost, 0, "{lost}/{R1_ITERATIONS} runs lost the narrowing");
@@ -15444,7 +15431,7 @@ async fn r1_policy_put_survives_concurrent_owner_reupload() {
 /// the replacement's stale copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r1_policy_put_survives_concurrent_grantee_reupload() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let (both_ok, lost) = r1_lost_narrowings(true, demo).await;
     assert!(both_ok > 0, "the race never produced two successes; the probe is vacuous");
     assert_eq!(lost, 0, "{lost}/{R1_ITERATIONS} runs lost the narrowing or the grant");
@@ -15485,7 +15472,7 @@ async fn vreq_raw(
 /// shows as 201/204. `upload_spelling` names the instance key by a different
 /// spelling (empty segment) to pin that the lock key is canonical (M1e).
 async fn instance_path_put_vs_post(upload_spelling: fn(usize) -> String) {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let comp_a = component_with_no_imports();
     let st = auth_state();
     let (alice, bob) = alice_bob();
@@ -15532,7 +15519,7 @@ async fn lock_key_is_canonical_across_spellings() {
     // lock -- it is refused at the edge. A differently named wildcard segment still
     // reaches the registry and maps to the same lock key (`canonical_verb_key`'s
     // `{name}` -> `{}`); that mapping is not pinned here.
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (_, bob) = alice_bob();
     let (s, _, b) = upload_hdr_as(&st, "verb=pi0//7:act", &bob, &[], &demo).await;
@@ -16637,7 +16624,7 @@ async fn rd_invoke(st: &Arc<AppState>, verb: &str, token: &str) -> StatusCode {
 /// re-admits; deleting the object fails closed for everyone but the verb owner.
 #[tokio::test]
 async fn readers_execute_is_live_at_direct_invoke_and_fails_closed_when_object_absent() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, bob) = alice_bob();
     let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
@@ -16676,7 +16663,7 @@ async fn readers_execute_is_live_at_direct_invoke_and_fails_closed_when_object_a
 /// admitted while the object exists and is refused once it is gone.
 #[tokio::test]
 async fn readers_only_matcher_admits_object_reader_and_refuses_when_absent() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, bob) = alice_bob();
     rd_put_object(&st, "rdo/ws", &alice, &["owner"]).await;
@@ -16703,7 +16690,7 @@ async fn readers_only_matcher_admits_object_reader_and_refuses_when_absent() {
 /// D7: "A publicly readable object therefore admits the anonymous principal too."
 #[tokio::test]
 async fn readers_on_a_public_object_admits_the_anonymous_principal() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, _) = alice_bob();
     rd_put_object(&st, "rdp/ws", &alice, &["public"]).await;
@@ -16728,7 +16715,7 @@ async fn readers_on_a_public_object_admits_the_anonymous_principal() {
 /// read policy is honoured on the next call — never a widened fallback.
 #[tokio::test]
 async fn readers_on_a_public_object_is_decided_by_the_resolver_for_a_plain_member() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, bob) = alice_bob();
     rd_put_object(&st, "rdq/ws", &alice, &["public"]).await;
@@ -16750,7 +16737,7 @@ async fn readers_on_a_public_object_is_decided_by_the_resolver_for_a_plain_membe
 /// through `parse_verb_subjects`) and is still live afterwards.
 #[tokio::test]
 async fn readers_verb_policy_survives_a_restart_and_stays_live() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let data = tempfile::tempdir().unwrap();
     let (alice, bob) = alice_bob();
     let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
@@ -16784,7 +16771,7 @@ async fn readers_verb_policy_survives_a_restart_and_stays_live() {
 /// anchor's state file corrupted.
 #[tokio::test]
 async fn readers_fails_closed_when_the_governing_anchor_record_is_unreadable() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let data = tempfile::tempdir().unwrap();
     let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
     let mut exec = WasmtimeExecutor::new(store).expect("exec");
@@ -16968,7 +16955,7 @@ async fn readers_resolver_applies_sub_token_confinement() {
 /// at the inner hop for the ORIGINAL caller, live.
 #[tokio::test]
 async fn readers_gate_is_evaluated_at_a_compose_hop_for_the_original_caller() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, bob) = alice_bob();
     let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
@@ -17010,7 +16997,7 @@ async fn readers_gate_is_evaluated_at_a_compose_hop_for_the_original_caller() {
 /// `meta` and `code` reads live, and fails closed when the object is absent.
 #[tokio::test]
 async fn readers_in_read_policy_gates_management_reads_live() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, bob) = alice_bob();
     let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
@@ -17042,7 +17029,7 @@ async fn readers_in_read_policy_gates_management_reads_live() {
 /// non-owner replacement must satisfy the registration's own `write` list.
 #[tokio::test]
 async fn readers_in_write_policy_gates_verb_replacement_live() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, bob) = alice_bob();
     let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
@@ -17072,7 +17059,7 @@ async fn readers_in_write_policy_gates_verb_replacement_live() {
 /// caller must be able to write every verb bound to the object.
 #[tokio::test]
 async fn readers_in_write_policy_gates_the_object_delete_cascade_live() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("exec");
     let st = mk_state_bound(
@@ -17194,7 +17181,7 @@ async fn readers_gate_registration_creation_and_every_firing_live() {
 /// list) proves the resolver is live for the gated verb.
 #[tokio::test]
 async fn readers_token_inside_object_policy_is_a_non_match_and_never_recursed() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state();
     let (alice, bob) = alice_bob();
     let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);
@@ -17235,7 +17222,7 @@ async fn readers_token_inside_object_policy_is_a_non_match_and_never_recursed() 
 /// object-read decision only).
 #[tokio::test]
 async fn readers_resolves_through_an_inherited_anchor_policy_live() {
-    let demo = require_demo_adr0108!();
+    let demo = require!(read_artifact(DEMO), "demo.wasm");
     let st = auth_state_inherit();
     let (alice, bob) = alice_bob();
     let carol = mint(r#"{"sub":"carol","exp":9999999999}"#);

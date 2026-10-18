@@ -1261,7 +1261,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = cc_tiny_cfg(dir.path());
         let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
-            eprintln!("  (skip) restactd binary not built");
+            require_llm_test_artifacts_or_skip("restactd binary not built");
             return;
         };
         let anon = Principal::anonymous();
@@ -1311,7 +1311,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = cc_tiny_cfg(dir.path());
         let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
-            eprintln!("  (skip) restactd binary not built");
+            require_llm_test_artifacts_or_skip("restactd binary not built");
             return;
         };
         pe.deploy("ccw:echo", &demo, opts()).expect("deploy");
@@ -1619,7 +1619,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -1669,7 +1669,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -1950,7 +1950,7 @@ mod tests {
         let host = match host_binary() {
             Some(h) => h,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -1996,7 +1996,7 @@ mod tests {
         let (mut pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2314,7 +2314,7 @@ mod tests {
             return;
         };
         let Some((pe, _dir)) = process_executor_with_host() else {
-            eprintln!("  (skip) restactd binary not built");
+            require_llm_test_artifacts_or_skip("restactd binary not built");
             return;
         };
         pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
@@ -2567,7 +2567,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2617,7 +2617,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2673,7 +2673,7 @@ mod tests {
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2724,7 +2724,7 @@ mod tests {
         let (mut pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
