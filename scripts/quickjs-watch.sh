@@ -105,11 +105,15 @@ def affected(row, x):
 v = ver(vendored)
 if v is None:
     die(f"unparseable vendored version {vendored!r}")
-pinned = {"quickjs-ng": v, "quickjs": v, "": v}
+pinned = {"quickjs-ng": v, "": v}  # "" is how GitHub names the quickjs-ng repo itself
 rqv = ver(rq)
 if rqv is None:
     die(f"unparseable rquickjs version {rq!r}")
 pinned.update({"rquickjs": rqv, "rquickjs-sys": rqv})
+
+def canon(name):
+    n = (name or "").strip().lower().replace("_", "-")
+    return "quickjs-ng" if n in ("quickjs-ng/quickjs", "quickjs-ng/quickjs-ng") else n
 
 try:
     data = json.load(open(path))
@@ -129,10 +133,12 @@ for a in data:
         if not isinstance(x, dict):
             die(f"{a['ghsa_id']}: vulnerability row is not an object")
         pkg = x.get("package")
-        name = pkg.get("name") if isinstance(pkg, dict) else ""
-        if (name or "") not in pinned:
-            continue  # a package this runner does not ship
-        have = pinned[name or ""]
+        name = canon(pkg.get("name") if isinstance(pkg, dict) else "")
+        if name not in pinned:
+            # Not a package we can judge (bellard/quickjs, bare quickjs, anything new). It may
+            # still affect quickjs-ng, so a human decides rather than the watch skipping it.
+            die(f"{a['ghsa_id']}: unrecognised package {name!r}; decide by hand whether it affects quickjs-ng or rquickjs")
+        have = pinned[name]
         if affected(x, have):
             bad.append((a["ghsa_id"], a.get("summary", ""), name or "quickjs-ng", have, x))
             break
