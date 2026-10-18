@@ -58,7 +58,10 @@ limits, **quota debit to the registrant** (the principal `invoke` meters), and *
 (`RESTACT_ISOLATION=process` workers, captured-event republish) all apply with zero special-casing.
 Pre-gated on the registrant's quota; errors logged + swallowed (the hook precedent). The payload is
 host-constructed JSON (`{"event","schedule"/"subscription","target",…}` / the event's
-topic/name/data/seq) — informational, granting nothing.
+topic/name/data/seq) — informational, granting nothing. Under
+[ADR-0120](0120-event-and-hook-integrity.md) (proposed) the delivered `data` carries the host's
+`$publisher` member; it is still only as trustworthy as the target's execute policy makes direct
+invocation impossible.
 
 - **Schedules:** a ~1s sweep loop (`fire_due_schedules`, spawned once at startup). Due rule:
   `last_fired + interval <= now` → fire once and set `last_fired = now` — persisted per firing, so
