@@ -140,10 +140,24 @@ new_run "$C1"; new_vol; ATTACH_ENV=(RESTACT_COMPILE_CACHE_DIR="$RUN/cc"); attach
 ATTACH_ENV=()
 
 # ---------------------------------------------------------------- fallback is total and correct
+no_pointing_into_vol() { # the pod's cargo home must not be left pointing into the volume after a fallback
+  local x; for x in registry git; do
+    case "$(readlink "$RUN/home/.cargo/$x" 2>/dev/null)" in "$VOL"/*) return 1 ;; esac
+  done
+}
+workspace_intact() { # a fallback must leave the ephemeral checkout exactly as checkout made it
+  [ ! -L "$W" ] && [ -d "$W" ] && [ -d "$W/.git" ] && [ -f "$W/Cargo.toml" ] && [ -f "$W/src/main.rs" ] && [ -f "$W/src/other.rs" ] \
+    && [ -z "$(git -C "$W" status --porcelain 2>&1)" ]
+}
 expect_cache() { # description
-  if [ "$RC" = 0 ] && [ "$(out mode)" = cache ] && [ ! -L "$W" ] && [ -d "$W/.git" ] && ! grep -q '^mode=volume' "$OUT"; then
+  local nmode; nmode="$(grep -c '^mode=' "$OUT")"
+  if [ "$RC" = 0 ] && [ "$(out mode)" = cache ] && [ "$nmode" = 1 ] && workspace_intact && no_pointing_into_vol; then
     ok "$1"
-  else bad "$1 (rc=$RC mode='$(out mode)' symlink=$([ -L "$W" ] && echo y || echo n))"; fi
+  else bad "$1 (rc=$RC mode='$(out mode)' mode-lines=$nmode intact=$(workspace_intact && echo y || echo n) cargo-clean=$(no_pointing_into_vol && echo y || echo n))"; fi
+}
+lock_free_after_fallback() { # the fallback must kill the WHOLE lock holder, not just a wrapper subshell
+  local i; for i in 1 2 3 4 5 6 7 8 9 10; do lock_held || break; sleep 0.1; done
+  lock_held && bad "$1: lock still held after the fallback exited" || ok "$1: lock released by the fallback"
 }
 new_run "$C1"; new_vol; rm -f "$VOL/.restact-ci-volume"; attach
 expect_cache "no marker -> mode=cache, workspace untouched, exit 0"
@@ -299,19 +313,16 @@ else echo "skip cargo freshness (no cargo)"; fi
 
 # ---------------------------------------------------------------- errors during prep fall back (never exit 1)
 primed() { new_run "$C1"; new_vol; attach; release_locks; P="$VOL/ws"; new_run "$1"; }  # ws exists; sets up the next job
-no_pointing_into_vol() { # the pod's cargo home must not be left pointing into the volume after a fallback
-  local x; for x in registry git; do
-    case "$(readlink "$RUN/home/.cargo/$x" 2>/dev/null)" in "$VOL"/*) return 1 ;; esac
-  done
-}
 new_run "$C1"; new_vol; mkdir -p "$VOL/EPOCH"; attach
 expect_cache "EPOCH that is a directory -> fallback, exit 0"
+lock_free_after_fallback "EPOCH directory"
 release_locks
 
 if [ "$(id -u)" != 0 ]; then
   primed "$C1"; mkdir -p "$P/target/debug/.fingerprint/x" "$P/target/odd/sub"; : > "$P/target/odd/sub/f"; chmod 000 "$P/target/odd"
   attach; chmod 755 "$P/target/odd" 2>/dev/null
-  expect_cache "an unremovable path under a target root -> fallback, exit 0"
+  expect_cache "an unremovable path under a target root -> fallback, exit 0, workspace intact"
+  lock_free_after_fallback "unremovable path"
   no_pointing_into_vol && ok "prep error: cargo home not left pointing into the volume" || bad "prep error: cargo home not left pointing into the volume"
   release_locks
 
@@ -321,6 +332,12 @@ if [ "$(id -u)" != 0 ]; then
   no_pointing_into_vol && ok "failed swap: ~/.cargo/{registry,git} not left pointing into the volume" || bad "failed swap: ~/.cargo/{registry,git} not left pointing into the volume"
   release_locks
 else echo "skip prep-error and failed-swap cases (root)"; fi
+
+# ---------------------------------------------------------------- failure after the commit point is loud
+new_run "$C1"; new_vol; mkdir -p "$RUN/envdir"; ENVF="$RUN/envdir"; attach
+if [ "$RC" != 0 ] && [ -L "$W" ] && ! grep -q '^mode=cache' "$OUT"; then ok "a failure after the swap exits non-zero and never reports mode=cache"
+else bad "a failure after the swap exits non-zero and never reports mode=cache (rc=$RC symlink=$([ -L "$W" ] && echo y || echo n) mode='$(out mode)')"; fi
+release_locks
 
 # ---------------------------------------------------------------- corrupt persistent repo
 corrupt_case() { # description, then a command run in $P
@@ -397,6 +414,7 @@ release_locks
 new_run "$C1"; new_vol; : > "$VOL/canary"; date +%s > "$VOL/EPOCH"
 ATTACH_ENV=(RESTACT_CI_TEST_USED_PCT=garbage); attach; ATTACH_ENV=()
 expect_cache "unparseable used-% -> fallback to cache, not a silent no-wipe"
+lock_free_after_fallback "unparseable used-%"
 [ -e "$VOL/canary" ] && ok "unparseable used-%: nothing wiped" || bad "unparseable used-%: nothing wiped"
 release_locks
 
