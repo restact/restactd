@@ -284,7 +284,7 @@ pub(crate) fn merge_openapi_base(
 
 /// Load the operator-supplied OpenAPI base document named by
 /// `RESTACT_OPENAPI_SPEC` (ADR-0055): `.yaml`/`.yml` parses as YAML (via
-/// `serde_yaml_ng`), anything else as JSON. Returns `Err` on a missing file or a
+/// `serde-saphyr`), anything else as JSON. Returns `Err` on a missing file or a
 /// syntax error — the caller (`serve`) treats that as fatal at startup, mirroring
 /// the `RESTACT_DATABASE_URL` convention; this function itself just reports it.
 pub(crate) fn load_openapi_base(path: &str) -> anyhow::Result<serde_json::Value> {
@@ -292,7 +292,7 @@ pub(crate) fn load_openapi_base(path: &str) -> anyhow::Result<serde_json::Value>
         .with_context(|| format!("cannot read RESTACT_OPENAPI_SPEC file '{path}'"))?;
     let is_yaml = path.ends_with(".yaml") || path.ends_with(".yml");
     if is_yaml {
-        serde_yaml_ng::from_str(&text)
+        { let mut o = serde_saphyr::Options::default(); o.strict_booleans = true; serde_saphyr::from_str_with_options(&text, o) }
             .with_context(|| format!("cannot parse RESTACT_OPENAPI_SPEC file '{path}' as YAML"))
     } else {
         serde_json::from_str(&text)

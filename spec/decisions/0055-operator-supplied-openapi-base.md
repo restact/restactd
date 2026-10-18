@@ -32,7 +32,7 @@ Two ways to close that gap were considered:
 ### 1. `RESTACT_OPENAPI_SPEC=<path>`
 
 An operator MAY point the host at a base OpenAPI 3.1 document. Read once at startup: `.yaml`/`.yml`
-parses as YAML (`serde_yaml_ng`), anything else as JSON, into a `serde_json::Value` held on `AppState`.
+parses as YAML (`serde-saphyr`), anything else as JSON, into a `serde_json::Value` held on `AppState`.
 A missing file or a syntax error is **fatal at startup** — same posture as a bad `RESTACT_DATABASE_URL`:
 a broken base is an operator configuration mistake, caught immediately rather than silently ignored or
 serving a stale/partial document. Absent (the default) → `/openapi.json` behaves exactly as ADR-0054
@@ -83,7 +83,7 @@ claiming capabilities the server doesn't grant.
 
 ## Consequences
 
-- `openapi_doc.rs` gains `load_openapi_base` (fallible loader) and `merge_openapi_base` (pure merge); `openapi_document` branches on `AppState::openapi_base`. A bad base file is fatal at startup. `.yaml`/`.yml` parses as YAML (`serde_yaml_ng`), else JSON.
+- `openapi_doc.rs` gains `load_openapi_base` (fallible loader) and `merge_openapi_base` (pure merge); `openapi_document` branches on `AppState::openapi_base`. A bad base file is fatal at startup. `.yaml`/`.yml` parses as YAML (`serde-saphyr`), else JSON.
 - `openapi/examples/library.openapi.yaml` is a worked example, validated by `python3 openapi/scripts/validate.py`.
 - No WIT change, no x-restact schema change and no new discovery token: `/openapi.json` stays always-on ([ADR-0054](0054-discovery-advertised-openapi.md)); a base document changes what body it serves, not whether it is served.
 - The `restact-client` plugin skills lead with an OpenAPI-first rule (read the document right after discovery, before manual probing).

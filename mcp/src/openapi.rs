@@ -387,7 +387,7 @@ fn collect_refs(
 }
 
 /// Sniff the first non-whitespace byte: `{` => JSON, anything else => YAML (see
-/// Cargo.toml's `serde_yaml_ng` WHY comment).
+/// Cargo.toml's `serde-saphyr` WHY comment).
 fn sniff_format(text: &str) -> DocFormat {
     match text.chars().find(|c| !c.is_whitespace()) {
         Some('{') => DocFormat::Json,
@@ -396,12 +396,17 @@ fn sniff_format(text: &str) -> DocFormat {
 }
 
 /// Parse `text` per `sniff_format`. Both parse into the same `serde_json::Value` —
-/// `serde_yaml_ng::from_str` works against any `Deserialize` target, not just its own
+/// `serde_saphyr::from_str` works against any `Deserialize` target, not just its own
 /// `Value` type, so this needs no intermediate conversion.
 fn parse_document(text: &str) -> anyhow::Result<Value> {
     match sniff_format(text) {
         DocFormat::Json => Ok(serde_json::from_str(text)?),
-        DocFormat::Yaml => Ok(serde_yaml_ng::from_str(text)?),
+        DocFormat::Yaml => {
+            // YAML 1.2 core schema: yes/no/on/off stay strings (serde-saphyr defaults to 1.1 booleans).
+            let mut o = serde_saphyr::Options::default();
+            o.strict_booleans = true;
+            Ok(serde_saphyr::from_str_with_options(text, o)?)
+        },
     }
 }
 

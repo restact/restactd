@@ -136,6 +136,8 @@ jobs:
         run: node --test site/play.test.mjs
       - name: classify-changes self-test
         run: make ci-classify-test
+      - name: QuickJS advisory watch self-test
+        run: make quickjs-watch-selftest
       # Last on purpose: an ADR typo must never hide the guard results above.
       - name: ADR index + lint
         run: make adr-check

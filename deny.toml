@@ -11,8 +11,9 @@
 # deny.toml of its own, so cargo-deny would otherwise fall back to its defaults.)
 #
 # NOTE: RustSec advisories cover the Rust crates, NOT the QuickJS *C* source
-# vendored by `rquickjs-sys`. A QuickJS CVE will not trip this — it is tracked
-# manually in DEFERRED.md ("Vendored QuickJS C CVE watch").
+# vendored by `rquickjs-sys`. A QuickJS CVE will not trip this — the weekly
+# `quickjs-watch` workflow (scripts/quickjs-watch.sh, restact#207) compares the vendored
+# quickjs-ng version with upstream's security advisories.
 
 # Written against the cargo-deny 0.16+ schema (the pre-0.16 severity keys under
 # [advisories] and the license `default`/`copyleft` keys were removed upstream;
@@ -28,7 +29,7 @@ ignore = [
     # not control monty's transitive deps; this clears when monty (pre-1.0) bumps
     # heapless to ≥0.8 (which drops atomic-polyfill for portable-atomic). The
     # wasmtime sandbox contains any runner defect to the guest. Tracked with the
-    # monty advisory-watch entry in DEFERRED.md (ADR-0025). Revisit on each monty
+    # monty advisory watch, restact#208 (ADR-0025). Revisit on each monty
     # `rev` bump — drop this once the dependency is gone. NOTE: because this
     # config is shared across scopes, the WORKSPACE run reports this entry as
     # `advisory-not-detected` — that warning is expected and does NOT mean the
@@ -45,14 +46,6 @@ ignore = [
     # once the `rsa` crate ships a fixed release (track RustCrypto/RSA#626); see the
     # `rsa`/Marvin note in CLAUDE.md.
     "RUSTSEC-2023-0071",
-    # UNMAINTAINED (not a vulnerability): `unsafe-libyaml` (RUSTSEC-2024-0449), reached via
-    # `serde_yaml_ng` (restactd and restact-mcp). It only parses operator/developer-supplied OpenAPI documents
-    # (`RESTACT_OPENAPI_SPEC` at host startup, ADR-0055; the document verbsmith loads) -- never
-    # request-path or verb-supplied input -- and no memory-safety bug is known in it. The
-    # replacement (a pure-Rust parser such as `serde-saphyr`) needs a differential parse of the
-    # OpenAPI documents, so it is tracked rather than rushed: stackumi/restactd#273. DROP THIS
-    # ENTRY when that lands.
-    "RUSTSEC-2024-0449",
 ]
 
 [licenses]

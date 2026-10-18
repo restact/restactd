@@ -125,7 +125,7 @@ Guidance for working under `host/` (the reference host crate). See the root
   grants if any match), with `public`/`owner` the defaults; the stored record accepts a single
   string or an array (backward-compatible). `auth.rs` = the identity
   chain (trusted forwarded header + HS256 JWT) → `Principal`; **`oidc.rs`** = generic OIDC/JWKS
-  RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 10 on its pure-Rust `rust_crypto` backend
+  RS256/ES256 verification (ADR-0026 Phase 2; `jsonwebtoken` 11 on its pure-Rust `rust_crypto` backend
   — so the JWT/JWKS path is C-free — + a `ureq` HTTPS JWKS fetch behind an
   injectable seam, run off-reactor via `spawn_blocking`).
   **Advisory watch:** `rust_crypto` pulls the `rsa` crate, which carries `RUSTSEC-2023-0071` (Marvin
