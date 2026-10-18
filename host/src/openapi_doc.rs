@@ -292,7 +292,12 @@ pub(crate) fn load_openapi_base(path: &str) -> anyhow::Result<serde_json::Value>
         .with_context(|| format!("cannot read RESTACT_OPENAPI_SPEC file '{path}'"))?;
     let is_yaml = path.ends_with(".yaml") || path.ends_with(".yml");
     if is_yaml {
-        { let mut o = serde_saphyr::Options::default(); o.strict_booleans = true; serde_saphyr::from_str_with_options(&text, o) }
+        // Only `true`/`false` are booleans: serde-saphyr defaults to YAML 1.1 forms, which would
+        // turn an unquoted `yes`, `on` or `Y` (a title, a tag) into a boolean. `Options` is
+        // non-exhaustive, so it is built from the default and assigned.
+        let mut options = serde_saphyr::Options::default();
+        options.strict_booleans = true;
+        serde_saphyr::from_str_with_options(&text, options)
             .with_context(|| format!("cannot parse RESTACT_OPENAPI_SPEC file '{path}' as YAML"))
     } else {
         serde_json::from_str(&text)
@@ -662,7 +667,18 @@ mod tests {
         load_openapi_base(path.to_str().unwrap()).unwrap()
     }
 
-    /// YAML 1.2 core schema: yes/no/on/off are plain strings, not booleans.
+    /// `<<` merge keys expand, and a duplicate key is a startup error rather than last-wins.
+    #[test]
+    fn yaml_merge_keys_merge_and_duplicate_keys_error() {
+        let v = yaml_value("base: &b {x: 1, y: 2}\nderived:\n  <<: *b\n  y: 3\n");
+        assert_eq!(v["derived"], serde_json::json!({"x": 1, "y": 3}));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dup.yaml");
+        std::fs::write(&path, "a: 1\na: 2\n").unwrap();
+        assert!(load_openapi_base(path.to_str().unwrap()).is_err());
+    }
+
+    /// yes/no/on/off are plain strings, not booleans.
     #[test]
     fn yaml_12_yes_no_on_off_stay_strings() {
         let v = yaml_value("e: [yes, no, on, off, y, n]\n");

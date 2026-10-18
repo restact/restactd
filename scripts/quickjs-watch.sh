@@ -6,6 +6,7 @@
 #
 # Inputs (each overridable so the selftest needs neither the registry nor the network):
 #   QUICKJS_WATCH_VENDORED    vendored version, e.g. 0.16.2 (default: read from the pinned rquickjs-sys)
+#   QUICKJS_WATCH_RQUICKJS    pinned rquickjs crate version (default: examples/js-runner/Cargo.lock)
 #   QUICKJS_WATCH_ADVISORIES  file with the advisories JSON (default: gh api .../security-advisories)
 #   QUICKJS_WATCH_LATEST      version of the latest upstream release (default: gh api .../releases/latest)
 set -u
@@ -32,6 +33,14 @@ if [ -z "$vendored" ]; then
   vendored="$maj.$min.$pat"
 fi
 
+rq="${QUICKJS_WATCH_RQUICKJS:-}"
+if [ -z "$rq" ]; then
+  lock="$root/examples/js-runner/Cargo.lock"
+  [ -f "$lock" ] || die "cannot read $lock"
+  rq="$(awk '/^name = "rquickjs"$/ {getline; gsub(/version = |"/, ""); print; exit}' "$lock")"
+  [ -n "$rq" ] || die "rquickjs is not in $lock"
+fi
+
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 adv="$tmp/advisories.json"
 if [ -n "${QUICKJS_WATCH_ADVISORIES:-}" ]; then
@@ -46,53 +55,95 @@ if [ -z "$latest" ]; then
   latest="$(gh api repos/quickjs-ng/quickjs/releases/latest --jq .tag_name 2>/dev/null)" || latest=""
 fi
 
-python3 -I - "$vendored" "$adv" "$latest" <<'PY'
+python3 -I - "$vendored" "$adv" "$latest" "$rq" <<'PY'
 import json, re, sys
-vendored, path, latest = sys.argv[1:4]
+vendored, path, latest, rq = sys.argv[1:5]
+
+def die(msg):
+    print(f"quickjs-watch: {msg}", file=sys.stderr); sys.exit(2)
 
 def ver(s):
-    m = re.search(r'(\d+)\.(\d+)\.(\d+)', s or "")
-    return tuple(int(x) for x in m.groups()) if m else None
+    m = re.search(r'\d+(?:\.\d+)*', s or "")
+    if not m:
+        return None
+    t = tuple(int(x) for x in m.group(0).split("."))
+    return (t + (0, 0, 0))[:3] if len(t) < 3 else t
+
+def fmt(t):
+    return ".".join(map(str, t))
+
+def in_range(rng, x):
+    """True/False when the range parses, None when it is missing or not understood."""
+    clauses = [c for c in re.split(r'[,\s]*,[,\s]*', (rng or "").strip()) if c]
+    if not clauses:
+        return None
+    ok = True
+    for c in clauses:
+        m = re.fullmatch(r'(>=|<=|>|<|=)?\s*(\d+(?:\.\d+)*)', c.strip())
+        if not m:
+            return None
+        b = ver(m.group(2))
+        op = m.group(1) or "="
+        ok &= {">=": x >= b, "<=": x <= b, ">": x > b, "<": x < b, "=": x == b}[op]
+    return ok
+
+def affected(row, x):
+    """Is version x hit by this vulnerability row? Fails towards 'yes' when unsure."""
+    patched = [ver(p) for p in re.split(r'[,;]', row.get("patched_versions") or "") if ver(p)]
+    rng = in_range(row.get("vulnerable_version_range"), x)
+    if rng is False:
+        return False
+    if not patched:
+        return True  # nothing fixes it, and the range (if any) covers x
+    # Pre-1.0 releases break on the minor, so a fix on x's own line decides; a backport on an
+    # older line says nothing about x. With no fix on x's line, any newer fix means x is exposed.
+    line = [p for p in patched if p[:2] == x[:2]]
+    if line:
+        return all(p > x for p in line)
+    return max(patched) > x
 
 v = ver(vendored)
 if v is None:
-    print(f"quickjs-watch: unparseable vendored version {vendored!r}", file=sys.stderr); sys.exit(2)
+    die(f"unparseable vendored version {vendored!r}")
+pinned = {"quickjs-ng": v, "quickjs": v, "": v}
+rqv = ver(rq)
+if rqv is None:
+    die(f"unparseable rquickjs version {rq!r}")
+pinned.update({"rquickjs": rqv, "rquickjs-sys": rqv})
+
 try:
     data = json.load(open(path))
 except Exception as e:
-    print(f"quickjs-watch: advisories are not valid JSON: {e}", file=sys.stderr); sys.exit(2)
+    die(f"advisories are not valid JSON: {e}")
 if not isinstance(data, list):
-    print("quickjs-watch: advisories JSON is not a list", file=sys.stderr); sys.exit(2)
+    die("advisories JSON is not a list")
 
 bad = []
 for a in data:
     if not isinstance(a, dict) or "ghsa_id" not in a:
-        print("quickjs-watch: advisory entry without ghsa_id", file=sys.stderr); sys.exit(2)
-    why = None
-    for x in a.get("vulnerabilities") or []:
+        die("advisory entry without ghsa_id")
+    rows = a.get("vulnerabilities")
+    if not isinstance(rows, list) or not rows:
+        die(f"{a['ghsa_id']}: empty or missing vulnerabilities list")
+    for x in rows:
         if not isinstance(x, dict):
-            continue
-        pv = ver(x.get("patched_versions"))
-        if pv:
-            if pv > v:
-                why = "patched in %d.%d.%d" % pv
-            continue
-        # No patched release: the vulnerable range decides. "< X" / "<= X" below the vendored
-        # version cannot affect it; anything else (including no range) is surfaced.
-        rng = (x.get("vulnerable_version_range") or "").replace(" ", "")
-        m = re.fullmatch(r'(?:>=?[\d.]+,)?(<=?)([\d.]+)', rng)
-        bound = ver(m.group(2)) if m else None
-        if bound is None or (v < bound if m.group(1) == "<" else v <= bound):
-            why = "no patched version recorded"
-    if why:
-        bad.append((a["ghsa_id"], a.get("summary", ""), why))
+            die(f"{a['ghsa_id']}: vulnerability row is not an object")
+        pkg = x.get("package")
+        name = pkg.get("name") if isinstance(pkg, dict) else ""
+        if (name or "") not in pinned:
+            continue  # a package this runner does not ship
+        have = pinned[name or ""]
+        if affected(x, have):
+            bad.append((a["ghsa_id"], a.get("summary", ""), name or "quickjs-ng", have, x))
+            break
 
 lv = ver(latest)
 if lv and lv > v:
-    print("quickjs-watch: note: upstream release %d.%d.%d is newer than the vendored %s" % (*lv, vendored))
+    print(f"quickjs-watch: note: upstream release {fmt(lv)} is newer than the vendored {vendored}")
 if bad:
-    for g, s, why in bad:
-        print(f"quickjs-watch: {g} ({why}; vendored {vendored}): {s}", file=sys.stderr)
+    for g, s, name, have, x in bad:
+        fix = x.get("patched_versions") or "no patched version"
+        print(f"quickjs-watch: {g}: {name} {fmt(have)} is affected ({fix}; range {x.get('vulnerable_version_range') or 'none'}): {s}", file=sys.stderr)
     sys.exit(1)
-print(f"quickjs-watch: vendored quickjs-ng {vendored}; {len(data)} advisories, none patched later")
+print(f"quickjs-watch: quickjs-ng {vendored}, rquickjs {rq}; {len(data)} advisories, none affect them")
 PY

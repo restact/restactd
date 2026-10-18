@@ -55,14 +55,14 @@ serde_json = "1"
 # derived tool schemas (openapi.rs) — canonical REST:ACT OpenAPI artifacts are YAML
 # (see `openapi/examples/*.yaml`). NOT `serde_yaml` (the obvious/original
 # crate): it's archived and carries RUSTSEC-2024-0320 (unmaintained advisory);
-# `serde-saphyr` (pure Rust, YAML 1.2, no `unsafe-libyaml`; pinned to 1.3.x) replaced
+# `serde-saphyr` (pure Rust, close to YAML 1.2, no `unsafe-libyaml`; pinned to 1.3.x) replaced
 # the `serde_yaml_ng` fork, which still sat on the unmaintained C-port. M6 (ADR-0054) widened this
 # past "operator config at startup": `openapi::resolve`'s discovery-advertised and
 # conventional-probe steps fetch a document from the NETWORK (a possibly hostile host),
 # both at startup and, while unresolved, on every `tools/list` — so this crosses the
 # runs-as-caller trust boundary after all, hence `fetch_and_parse`'s size cap + client
 # timeouts (host.rs's `http_client`), not just `reqwest`'s TLS posture.
-serde-saphyr = "1.3"
+serde-saphyr = { version = "~1.3", default-features = false, features = ["deserialize"] }
 # rmcp's server runtime is async and mandates a tokio executor; `rt-multi-thread` (over
 # `rt`) because outbound host calls should not block a single-threaded reactor.
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -402,7 +402,7 @@ fn parse_document(text: &str) -> anyhow::Result<Value> {
     match sniff_format(text) {
         DocFormat::Json => Ok(serde_json::from_str(text)?),
         DocFormat::Yaml => {
-            // YAML 1.2 core schema: yes/no/on/off stay strings (serde-saphyr defaults to 1.1 booleans).
+            // Only `true`/`false` are booleans: yes/no/on/off stay strings (serde-saphyr defaults to YAML 1.1 booleans).
             let mut o = serde_saphyr::Options::default();
             o.strict_booleans = true;
             Ok(serde_saphyr::from_str_with_options(text, o)?)
@@ -1374,7 +1374,7 @@ mod tests {
         parse_document(body).unwrap()
     }
 
-    /// YAML 1.2 core schema: yes/no/on/off are plain strings, not booleans.
+    /// yes/no/on/off are plain strings, not booleans.
     #[test]
     fn yaml_12_yes_no_on_off_stay_strings() {
         let v = yaml_value("e: [yes, no, on, off, y, n]\n");
