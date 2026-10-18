@@ -66,8 +66,8 @@ env:
   # Line tables only for CI's dev/test builds (restact#412): backtraces keep file:line and
   # function names, but target/ and each rust-cache entry shrink by about half, and linking
   # the ~60 test binaries gets faster. Local builds keep full debuginfo.
+  # Set on dev only: test inherits it, and a separate test value would split target/ in two.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   classify:
