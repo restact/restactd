@@ -28,7 +28,7 @@ The diagram colours are not set in the generator. It reads the `--c4-*` colour t
 1. `make c4-gen` rebuilds the call graph and writes `docs/architecture/c4/workspace.dsl`. Commit the result.
 2. `make check-c4` regenerates the model in memory and fails if it differs from the committed file. The message names the first line that differs. It rebuilds the call graph with `make graft-build` first, so a stale graph cannot be committed, and needs no Docker.
 3. Structurizr validates the file and exports each view to Mermaid with `export -format mermaid`, run from a Docker image pinned by digest. The exports land under `docs-site/build/c4/` and are not committed.
-4. The site build replaces each `<!-- c4:ViewKey -->` line in the architecture pages with the matching diagram. A marker ending in `*`, such as `<!-- c4:HostSupport* -->`, embeds every numbered view of that name.
+4. The site build replaces each `<!-- c4:ViewKey -->` line in the architecture pages with the matching diagram. A marker ending in `*`, such as `<!-- c4:HostSupport* -->`, embeds every numbered view of that name. In the container view it also removes the restactd boundary box, because Mermaid cannot lay the external systems out cleanly around it.
 5. The Mermaid renders to SVG at build time.
 
 If a required source is missing, the generator exits with an error that names the path. If the call graph is missing, it tells you to run `make graft-build`. Output is sorted and has no timestamps, so two runs on the same tree are byte-identical, and a fresh checkout reproduces the committed file.

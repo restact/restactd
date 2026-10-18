@@ -321,4 +321,5 @@ test('dropSystemBoundary: the restactd box goes, its children and the other node
   assert.match(out, /11\["Host"\]/);
   assert.equal(out.split('\n').filter((l) => /^\s*end$/.test(l)).length, 1, 'only the diagram end is left');
   assert.equal(dropSystemBoundary('graph TB\n  a-->b'), 'graph TB\n  a-->b');
+  assert.throws(() => dropSystemBoundary('subgraph 10 ["restactd"]\n  subgraph 11 ["Host"]\n  end\nend'), /nested subgraph/);
 });

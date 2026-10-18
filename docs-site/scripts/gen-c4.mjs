@@ -41,7 +41,8 @@ const SUPPORT = { slug: null, name: 'Support', key: 'HostSupport' };
 // its height passes about 2.5 times its width. Top to bottom wins everywhere except Capability
 // confinement, a shallow row top to bottom (2314 by 556) and a narrow column left to right.
 // Containers is top to bottom too, but sync-content.mjs drops its restactd boundary box (see
-// dropSystemBoundary there).
+// dropSystemBoundary there). These are Structurizr's keywords. Mermaid flips the direction inside the
+// export's wrapper subgraph, so `tb` draws left to right and `lr` top to bottom.
 const DEFAULT_LAYOUT = 'tb';
 const VIEW_LAYOUT = { HostCapabilityConfinement: 'lr' };
 
@@ -386,7 +387,7 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   L.push('');
 
   // Views
-  const dirOf = (key) => process.env.C4_FORCE_DIR || VIEW_LAYOUT[key] || DEFAULT_LAYOUT;
+  const dirOf = (key) => VIEW_LAYOUT[key] || DEFAULT_LAYOUT;
   const strongNames = [...new Set(hostEdges.filter((e) => !e.minor).flatMap((e) => [e.a, e.b]))].sort();
   L.push(`${pad(1)}views {`);
   L.push(`${pad(2)}systemContext restactd "SystemContext" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('SystemContext')}`, `${pad(2)}}`);

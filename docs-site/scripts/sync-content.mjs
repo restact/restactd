@@ -223,7 +223,7 @@ export function rewriteImages(md, { srcPath, base = '', root }) {
 }
 
 /* One light per view. Structurizr styles the restactd boundary subgraph with the same Focus tag as
-   the host, so a Containers or component view would carry two lit outlines. A boundary named
+   the host, so a component view would carry two lit outlines. A boundary named
    "restactd" loses its stroke and colour here; the host (or the system node, in SystemContext,
    which is not a subgraph) stays the one lit element. */
 export function oneLight(mmd) {
@@ -234,8 +234,8 @@ export function oneLight(mmd) {
 }
 /* The Containers view without its restactd boundary box. Mermaid lays the nodes outside a boundary
    out badly: the five external systems stack in one column, one rank each, and the host's Uses edges
-   run behind the boxes in between. With no boundary they share a rank and every edge is clear. The
-   host's Container label already says what it belongs to, and the view title names the system.
+   run behind the boxes in between. With no boundary they share a rank and every edge is clear. Each
+   container's type line says Container, and the view title names the system.
    Structurizr's own switch for this (structurizr.softwareSystemBoundaries) is not honoured by its
    Mermaid exporter, so the box is removed from the exported text: the subgraph opener, its style line
    and its closing `end` (the boundary holds no nested subgraph). */
@@ -245,6 +245,7 @@ export function dropSystemBoundary(mmd) {
   if (open === -1) return mmd;
   const close = lines.findIndex((l, i) => i > open && /^\s*end$/.test(l));
   if (close === -1) throw new Error('dropSystemBoundary: the restactd boundary has no closing end');
+  if (lines.slice(open + 1, close).some((l) => /^\s*subgraph /.test(l))) throw new Error('dropSystemBoundary: nested subgraph inside the restactd boundary');
   const id = /subgraph (\w+)/.exec(lines[open])[1];
   return lines
     .filter((l, i) => i !== open && i !== close && !(i > open && i < close && new RegExp(`^\\s*style ${id} `).test(l)))

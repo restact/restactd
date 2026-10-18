@@ -1,6 +1,6 @@
 # Containers
 
-This diagram opens the restactd box. A container here is a separately deployable or separately trusted unit, not necessarily a Docker container.
+This diagram looks inside restactd. Its containers are the boxes typed `[Container: …]`. The others, including verbsmith and the conformance suite, are separate systems. A container here is a separately deployable or separately trusted unit, not necessarily a Docker container.
 
 ## What you are looking at
 

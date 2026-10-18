@@ -382,7 +382,7 @@ test('smoke: real repo generates >= 10 host components',
     for (const c of all) assert.ok(looksClean(c.desc.replace(/\\"/g, '"')), `${c.name}: ${c.desc}`);
   });
 
-test('styles: deployment nodes are styled; each view has its chosen layout direction', () => {
+test('styles: deployment nodes are styled; each view carries its chosen autoLayout keyword', () => {
   const dsl = gen(FULL);
   assert.match(dsl, /element "Deployment Node" \{/);
   assert.match(dsl, /element "Infrastructure Node" \{/);

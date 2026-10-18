@@ -112,3 +112,13 @@ test('CLI: exit 1 with the violations on stderr, 0 when clean, 1 for a missing a
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(spawnSync(process.execPath, [CLI, '--dist', dist], { encoding: 'utf8' }).status, 1);
 });
+
+test('a diagram canvas with an inline min-width is a violation', () => {
+  const d = tmp();
+  const m = manifestOf(d, [GEN]);
+  const dist = path.join(d, 'dist');
+  page(dist, 'architecture/c4-all-views');
+  assert.deepEqual(checkSiteBuild({ dist, manifest: m }), []);
+  page(dist, 'architecture/c4-all-views', '<div class="ta-diagram-canvas" style="min-width: 1109px"></div>');
+  assert.match(checkSiteBuild({ dist, manifest: m }).join('\n'), /inline min-width/);
+});
