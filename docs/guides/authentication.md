@@ -28,7 +28,7 @@ A request with a bearer token that fails verification is rejected with `401`. It
 
 ```sh
 export RESTACT_JWT_SECRET=dev-secret-change-me
-restactd
+cargo run -p restactd
 ```
 
 The log confirms the mode:
@@ -69,6 +69,7 @@ printf '%s.%s.%s\n' "$h" "$p" "$s"
 chmod +x mint.sh
 ALICE=$(./mint.sh alice '"roles":["editor"],"scope":"notes:read notes:write","groups":["eng"],"dept":"platform"')
 BOB=$(./mint.sh bob '"roles":["viewer"]')
+CAROL=$(./mint.sh carol)
 ```
 
 The claims restactd reads:
@@ -219,7 +220,7 @@ node fake-idp.js alice bob        # prints alice=<token> and bob=<token>, then k
 RESTACT_OIDC_ISSUER=https://idp.example.test \
 RESTACT_OIDC_JWKS_URL=http://127.0.0.1:9400/jwks \
 RESTACT_OIDC_AUDIENCE=restactd \
-restactd
+cargo run -p restactd
 ```
 
 ```text
@@ -236,10 +237,10 @@ If a proxy such as oauth2-proxy, Authelia or a cloud access gateway has already 
 RESTACT_TRUSTED_IDENTITY_HEADER=X-Forwarded-User \
 RESTACT_TRUSTED_ROLES_HEADER=X-Forwarded-Roles \
 RESTACT_TRUSTED_GROUPS_HEADER=X-Forwarded-Groups \
-restactd
+cargo run -p restactd
 ```
 
-`RESTACT_TRUSTED_SCOPES_HEADER` works the same way for scopes. The headers carry the subject and comma- or space-separated lists:
+`RESTACT_TRUSTED_SCOPES_HEADER` works the same way for scopes. The headers carry the subject and lists: roles and groups may be separated by commas or spaces, scopes by spaces only:
 
 ```sh
 curl -H 'X-Forwarded-User: alice' -H 'X-Forwarded-Roles: viewer' \

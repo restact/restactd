@@ -10,7 +10,7 @@ GET  /v1/animals/dogs/fido:noise      run the function "noise" on it
 POST /v1/animals/dogs/fido:feed       run the action "feed" on it
 ```
 
-The colon separates the object from the verb. Verb names are camelCase and avoid the standard method names. A verb is itself addressable: `/v1/animals/dogs/fido:noise/code` is its source or component, `/policy` its access policy, `/meta` its owner and declared limits.
+The colon separates the object from the verb. Verb names are camelCase and avoid the standard method names. A verb is itself addressable: `/v1/animals/dogs/fido:noise/code` is its source or component, `/policy` holds its owner and access policy, and `/meta` its descriptor: the kind, limits and declared capabilities.
 
 ## Functions and actions
 
@@ -21,7 +21,7 @@ The colon separates the object from the verb. Verb names are camelCase and avoid
 | Cacheable | yes (`ETag`, `304` on a match) | no |
 | Composition | may call only functions | may call functions and actions |
 
-You choose the kind at deploy time with `kind=function` or `kind=action`. A function cannot write object data, publish events or call an action. The host refuses each of those at runtime with `403 forbidden-side-effect`. Function results carry `Cache-Control: private, no-cache` and `Vary: Authorization` because the output can depend on the caller.
+You choose the kind at deploy time with `kind=function` or `kind=action`. If you leave `kind` out, the verb is an action. A function cannot write object data, publish events or call an action. The host refuses each of those at runtime with `403 forbidden-side-effect`. Function results carry `Cache-Control: private, no-cache` and `Vary: Authorization` because the output can depend on the caller.
 
 An action can take an `Idempotency-Key` header, and when the caller is authenticated a retried request with the same key replays the first result instead of repeating the effect. Anonymous callers get no replay. Long-running actions may return `202` with a `Location` header to poll. See [HTTP API](../http-api.md).
 

@@ -76,7 +76,8 @@ These work:
 - `if`, `for`, `while`, `try`/`except`/`raise`, `assert`.
 - List, dict and set comprehensions, slicing (`s[::-1]`), f-strings including format specs (`f"{x:.2f}"`).
 - `str`, `int` (arbitrary size), `float`, `bool`, `list`, `dict`, `set`, `tuple`, `bytes`, and builtins such as `len`, `sorted`, `sum`, `range`, `isinstance` and `type`.
-- `import json`, `import re`, `import math`, `import sys` and `import typing`.
+- `async def` helpers driven from a plain `invoke` with `asyncio.run(...)`, such as `return asyncio.run(double(21))`.
+- `import json`, `import re`, `import math`, `import sys`, `import typing` and `import asyncio`.
 
 These do not work, and fail either at upload (`422`) or when the line runs:
 
@@ -84,7 +85,7 @@ These do not work, and fail either at upload (`422`) or when the line runs:
 - `%` string formatting and `str.format`: use f-strings.
 - `open()`, `import os` calls, `datetime.date.today()` and anything else that touches the operating system fail with `unsupported operation (os/filesystem)`.
 - `import time` and `import collections` raise `ModuleNotFoundError`.
-- `async`/`await`. There is no network or filesystem access from any verb.
+- `async def invoke`: the host calls `invoke` directly, so it must be a plain `def`. A coroutine comes back as `{"$repr":"<coroutine object invoke>"}` instead of a result.
 
 `print()` does not reach the response; use `log()`.
 

@@ -99,7 +99,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
    {"detail":"send some text to slugify","restact_code":"invalid-input","restact_verb":":slug","status":422,"title":"Unprocessable Entity","type":"about:blank"}
    ```
 
-What just happened: the SDK exported your `Verb` as the frozen `rest-act:plugin` component interface. The host read the component's imports at upload and granted exactly those capabilities, nothing more. `Error::not_found(...)` maps to `404`; any other code you pass to `Error::new(code, message)` surfaces as `422`.
+What just happened: the SDK exported your `Verb` as the frozen `rest-act:plugin` component interface. The host read the component's imports at upload and granted exactly those capabilities, nothing more. `Error::not_found(...)` maps to `404`. Reserved codes keep their statuses (`forbidden` is `403`, `conflict` is `409`), and any other code you pass to `Error::new(code, message)` surfaces as `422`.
 
 ## Choose capabilities with Cargo features
 

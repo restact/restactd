@@ -25,7 +25,7 @@ The response has two top-level members: `service`, the server's configuration, a
 }
 ```
 
-This is trimmed; the real document carries more members, such as `delegation` and `subTokenTtl`. See the [HTTP API](../http-api.md#discovery) for the full shape.
+This is trimmed; the real document carries more members. Some, such as `delegation` and `subTokenTtl`, appear only when their feature is on. See the [HTTP API](../http-api.md#discovery) for the full shape.
 
 ## What `service` tells you
 

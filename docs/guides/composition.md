@@ -68,9 +68,12 @@ curl -g 'localhost:8080/v1/util:sneaky?input=ada'
 {"detail":"verb 'util:sneaky' is not declared to call 'util:shout'","restact_code":"not-declared","restact_verb":":sneaky","status":403,"title":"Forbidden","type":"about:blank"}
 ```
 
-Functions and actions follow different rules. A function has no side effects, so a function may only declare calls to other functions. Declaring a call from a function to an action fails at deploy time:
+Functions and actions follow different rules. A function has no side effects, so a function may only declare calls to other functions. Declaring a call from a function to an action fails at deploy time, once the action exists:
 
 ```sh
+curl -gX POST -H 'Content-Type: text/javascript' \
+  --data-binary 'function invoke(i){ return "side effect"; }' \
+  'localhost:8080/v1/modules?verb=eff:act&kind=action&lang=text/javascript'
 curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ return compose("eff:act", ""); }' \
   'localhost:8080/v1/modules?verb=eff:fn&kind=function&lang=text/javascript&calls=eff:act'
@@ -84,7 +87,7 @@ An action may declare calls to both kinds. This is what keeps `GET` safe: a func
 
 ## One budget for the whole tree
 
-Every verb in a call tree draws from the same pool of compute, time and memory. A request cannot get more resources by splitting work across verbs. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
+Every verb in a call tree draws from the same pool of compute and the same wall-clock deadline, so a request cannot get more of either by splitting work across verbs. Memory is different: each verb instance has its own memory cap. The defaults are in the discovery document under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB.
 
 This pair makes the point. `bud:burn` loops `input` times, and `bud:tree` calls it four times:
 
@@ -96,7 +99,7 @@ curl -gX POST -H 'Content-Type: text/javascript' \
   --data-binary 'function invoke(i){ let t=0; for(let k=0;k<4;k++){ t += Number(compose("bud:burn", i)); } return t; }' \
   'localhost:8080/v1/modules?verb=bud:tree&kind=function&lang=text/javascript&calls=bud:burn'
 
-curl -g 'localhost:8080/v1/bud:burn?input=20000'      # 200
+curl -g 'localhost:8080/v1/bud:burn?input=20000'      # 199990000
 curl -g 'localhost:8080/v1/bud:tree?input=20000'      # 429
 ```
 
@@ -192,12 +195,12 @@ curl -gi -G --data-urlencode 'input=[1,0]' localhost:8080/v1/calc:strict
 
 ```text
 fallback: Error: divide by zero
-    at invoke (eval_script:1:68)
+    at invoke (eval_script:3:26)
 ```
 
 ```http
 HTTP/1.1 422 Unprocessable Entity
-{"detail":"Error: divide by zero\n    at invoke (eval_script:1:68)\n",...}
+{"detail":"Error: divide by zero\n    at invoke (eval_script:3:26)\n",...}
 ```
 
 When a callee's error reaches the top uncaught, the caller of the whole chain gets that error's status and `detail`, such as `403` for a refused write or `422` for a script error. If the callee's failure is a host capability error, the message carries a code between SOH characters; the [JavaScript guide](javascript.md#handle-errors) shows how to read it. Do not put secrets in error messages: they travel back through every layer.

@@ -23,13 +23,13 @@ The hook records each event on a separate `audit` object. It does not write back
 
 ## 2. Deploy it for every `notes/{id}`
 
-Bind the hook to the `notes/{id}` pattern so it applies to every note. Deploy the same source under all three names. The `object=allow` parameter grants the hook the `object` capability, which `obj.setAt` needs.
+Bind the hook to the `notes/{id}` pattern so it applies to every note. Deploy the same source under all three names.
 
 ```sh
 for h in onCreate onChange onDelete; do
   curl -gs -o /dev/null -w "$h %{http_code}\n" -X POST \
     -H 'Content-Type: text/javascript' --data-binary @audit.js \
-    "http://localhost:8080/v1/modules?verb=notes/{id}:$h&kind=action&lang=text/javascript&object=allow"
+    "http://localhost:8080/v1/modules?verb=notes/{id}:$h&kind=action&lang=text/javascript"
 done
 ```
 
@@ -124,7 +124,7 @@ Do not use a hook to enforce a rule that must reject a write. A hook cannot veto
 Set `RESTACT_LIFECYCLE_HOOKS=off` (also `0` or `false`) when you start restactd:
 
 ```sh
-RESTACT_LIFECYCLE_HOOKS=off restactd
+RESTACT_LIFECYCLE_HOOKS=off cargo run -p restactd
 ```
 
 Deployed hooks stay deployed but no write fires them. Discovery reports `service.lifecycleHooks: false` and omits the `lifecycle-hooks` feature. You can still call a hook directly, as with any action: `POST /v1/notes/1:onCreate`.

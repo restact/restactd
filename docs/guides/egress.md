@@ -71,7 +71,7 @@ mkdir -p secrets && chmod 700 secrets
 echo '{}' > secrets/secrets.json && chmod 600 secrets/secrets.json
 
 # 1. An allowlist and nothing else.
-RESTACT_EGRESS_ALLOW=api.example.com:443 restactd
+RESTACT_EGRESS_ALLOW=api.example.com:443 cargo run -p restactd
 ```
 
 ```text
@@ -82,7 +82,7 @@ error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service â€” a dest
 # 2. A secrets mount, but no connector prefix.
 RESTACT_EGRESS_ALLOW=api.example.com:443 \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
-RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' restactd
+RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' cargo run -p restactd
 ```
 
 ```text
@@ -94,7 +94,7 @@ error: RESTACT_EGRESS_ALLOW is set but RESTACT_EGRESS_CONNECTOR_PREFIX is not â€
 RESTACT_EGRESS_ALLOW=127.0.0.1:9290 \
 RESTACT_SECRETS_URL=file:$PWD/secrets/secrets.json \
 RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
-RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' restactd
+RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' cargo run -p restactd
 ```
 
 ```text
@@ -117,7 +117,7 @@ RESTACT_SECRETS_MOUNT='ws/{ws}/secrets/{name}' \
 RESTACT_EGRESS_ALLOW=localhost:9290 \
 RESTACT_EGRESS_ALLOW_LOOPBACK=1 \
 RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' \
-restactd
+cargo run -p restactd
 ```
 
 The startup log reports the mode and prints a warning for the loopback override:
@@ -135,6 +135,7 @@ Discovery now lists `mediated-egress` and `secrets-management` under `service.fe
 Mint a token for `alice` (see [Add authentication](authentication.md#mint-a-test-token) for the helper) and write the credential to the secrets mount. The secret lists the connectors allowed to use it, and the connector lists the secrets it uses; a secret travels only where both agree. A second write binds the secret to the connector:
 
 ```sh
+export RESTACT_JWT_SECRET=dev-secret-change-me     # the value the host was started with
 TOKEN=$(./mint.sh alice)
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"value":"sk-live-EXAMPLE-0123456789abcdef"}' \

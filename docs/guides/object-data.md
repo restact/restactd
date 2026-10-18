@@ -52,7 +52,7 @@ This guide covers the HTTP side first, then the verb side: reads and writes, que
    curl -i localhost:8080/v1/notes/n1              # 404
    ```
 
-`GET` returns only the properties the caller may read. `POST` and `PATCH` on an object path answer `405`: the data plane takes `GET`, `PUT` and `DELETE`, and `POST` on a path with a `:verb` suffix is how you invoke a verb. An object holds at most 1024 properties and 1 MiB of data; going past either is `413`. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
+`GET` returns only the properties the caller may read. `POST` on an object path answers `405` unless a `create` accessor verb is deployed there, and `PATCH` answers `405` unless a `set` or `update` accessor is. Without accessors the data plane takes `GET`, `PUT` and `DELETE`; to invoke a verb, `POST` to a path with a `:verb` suffix. An object holds at most 1024 properties and 1 MiB of data; going past either is `413`. [HTTP API](../http-api.md#data-plane-the-noun) lists the rest of the rules.
 
 ## Conditional requests
 
@@ -231,7 +231,7 @@ Values are strings and sort as strings, so zero-pad numbers (`"02"`, not `"2"`) 
 
 ## Make an invocation atomic
 
-By default each write commits on its own, so a verb that fails halfway leaves its earlier writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, commits together when the verb returns, and is discarded if it fails.
+By default, a verb's writes to its own object are held until it returns and dropped if it fails, but each `setAt` to another object commits at the moment it is called. A verb that fails halfway therefore leaves its earlier `setAt` writes in place. Start the host with `RESTACT_CONSISTENCY=atomic-invocation` and the whole write set of one invocation, on the bound object and on other objects through `setAt`, commits together when the verb returns, and is discarded if it fails.
 
 This transfer verb writes the source account first and then checks for enough funds:
 

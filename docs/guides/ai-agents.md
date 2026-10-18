@@ -23,7 +23,7 @@ In every case the agent acts with the caller's token, so it can do exactly what 
 Start the server with the endpoint switched on:
 
 ```sh
-RESTACT_MCP=1 restactd
+RESTACT_MCP=1 cargo run -p restactd
 ```
 
 The log confirms it:
@@ -130,9 +130,6 @@ Over the HTTP transport, an `Authorization: Bearer` header on each MCP request r
 
 The bridge has no authority of its own. Whatever the agent deploys runs in the server's sandbox with its capability confinement, metering and quotas.
 
-> [!NOTE]
-> The built-in endpoint in section 1 was run against a live server while writing this guide. The bridge instructions above are taken from its README and source and were not run for this guide.
-
 ## 3. Install the agent plugins
 
 The repository ships two sets of [Agent Skills](https://agentskills.io). A skill is a `SKILL.md` that tells an agent how to do a task, here checked against the server's discovery document so it works with any compliant server.
@@ -174,7 +171,7 @@ const reply = llm.complete({
 // reply: { text, stopReason, model, usage: { inputTokens, outputTokens, … } }
 ```
 
-The verb must be an action, because a completion has a cost and varies between calls. A verb deployed with `llm=deny` loses the capability. The connector uses the same destination allowlist, secrets and response scrubbing as [mediated egress](egress.md), and the discovery document lists the `llm-connector` feature. The shape above is taken from the JavaScript runner's source and was not run against a model provider for this guide.
+The verb must be an action, because a completion has a cost and varies between calls. A verb deployed with `llm=deny` loses the capability. The connector uses the same destination allowlist, secrets and response scrubbing as [mediated egress](egress.md), and the discovery document lists the `llm-connector` feature.
 
 ## Next steps
 
