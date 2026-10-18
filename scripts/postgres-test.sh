@@ -75,6 +75,17 @@ poll_file_has() {
   done
 }
 code_of() { curl -s -m 10 -o /dev/null -w '%{http_code}' "$@"; }
+# hreq CURL_ARGS...: run curl keeping BOTH the status (HCODE, 000 if curl failed) and the body (HBODY),
+# so a setup step that fails says why instead of being discarded (restact#398).
+hreq() {
+  local out; out=$(curl -s -m 10 -w '\n%{http_code}' "$@")
+  HCODE=${out##*$'\n'}; HBODY=${out%$'\n'*}
+}
+# setup_ok LABEL: after hreq, FAIL (code + body) unless the status was 2xx; returns nonzero on failure.
+setup_ok() {
+  case "$HCODE" in 2??) return 0;; esac
+  bad "$1: HTTP $HCODE body='$HBODY'"; return 1
+}
 # Nodes settled: the DB-aware /readyz answers 200 on every node named (replaces "sleep 1 to warm").
 nodes_ready() {
   local n
@@ -502,42 +513,60 @@ truncate_all
 start_two RESTACT_SUB_MIN_GAP_MS=1 || exit 2
 # A counter-increment action bound to object `subcount` — the subscription target.
 BUMP='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
-curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+hsetup=1
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$BUMP" "$A/v1/modules?verb=subcount:bump&kind=action&lang=text/javascript"
+setup_ok "Phase H setup: subcount:bump deploy" || hsetup=""
 # ADR-0110: a subscription binds an EXISTING, readable topic object, so `bell/1` is created
 # FIRST and the single event under test is its next write (an onChange).
-curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
-  -d '{"k":"v0"}' "$A/v1/bell/1" -o /dev/null
-subreg=$(curl -s -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  -d '{"target":"subcount:bump","topic":"bell/1","event":"onChange"}' "$A/v1/subscriptions")
-subid=$(printf '%s' "$subreg" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+if [ -n "$hsetup" ]; then
+  hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+    -d '{"k":"v0"}' "$A/v1/bell/1"
+  setup_ok "Phase H setup: bell/1 PUT" || hsetup=""
+fi
+subid=""
+if [ -n "$hsetup" ]; then
+  hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+    -d '{"target":"subcount:bump","topic":"bell/1","event":"onChange"}' "$A/v1/subscriptions"
+  subid=$(printf '%s' "$HBODY" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
+  if [ -z "$subid" ]; then
+    bad "Phase H setup: subscription registration returned no id: HTTP $HCODE body='$HBODY'"; hsetup=""
+  fi
+fi
 # Wait until BOTH the target verb AND the subscription have propagated to B, so the dedup
 # is genuinely exercised (both nodes hold the subscription and can run the target — either
 # could win the claim). Without this the test could pass trivially (only A ever fires).
-ready=""
-for _ in $(seq 1 50); do
+# A failed setup above is already one FAIL; the dependent assertions are skipped, not cascaded.
+subready() {
+  local vc sc
   vc=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/subcount:bump/code")
   sc=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/subscriptions" | python3 -c "import sys,json;print(sum(1 for r in json.load(sys.stdin).get('subscriptions',[]) if r.get('target')=='subcount:bump'))" 2>/dev/null || echo 0)
-  { [ "$vc" = "200" ] && [ "$sc" -ge 1 ]; } && { ready=1; break; }
-  sleep 0.2
-done
-[ -n "$ready" ] || bad "subscription single-fire setup: verb/subscription did not propagate to B (verb=$vc sub=$sc)"
-# Publish exactly ONE matching event: rewrite bell/1 (one onChange on topic bell/1).
-curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
-  -d '{"k":"v"}' "$A/v1/bell/1" -o /dev/null
+  if [ "$vc" = "200" ] && [ "${sc:-0}" -ge 1 ] 2>/dev/null; then echo ready; else echo "verb=$vc sub=$sc"; fi
+}
 subcnt() { curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/subcount" \
   | python3 -c "import sys,json;print(int(json.load(sys.stdin).get('count','0')))" 2>/dev/null || echo 0; }
-poll_ge 1 subcnt   # the fire has landed; the fixed wait below is the quiet window for a (wrong) second fire
-sleep 2
-n=$(subcnt)
-[ "$n" = "1" ] && ok "one event fired the subscription exactly once cluster-wide (count=$n)" \
-  || bad "subscription single-fire: count=$n (want 1; 2 = both nodes fired = broken dedup; 0 = never fired)"
-# Subscription read plane (review E): fetchable by id on B (subscription_item) + DELETE on A.
-subitem=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/subscriptions/$subid")
-subdel=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/subscriptions/$subid")
-{ [ "$subitem" = "200" ] && [ "$subdel" = "204" ]; } \
-  && ok "subscription fetchable by id on B + DELETE on A (item=$subitem del=$subdel)" \
-  || bad "subscription item/delete: item=$subitem (want 200) del=$subdel (want 204)"
+if [ -n "$hsetup" ]; then
+  if poll_eq ready subready; then
+    # Publish exactly ONE matching event: rewrite bell/1 (one onChange on topic bell/1).
+    hreq -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+      -d '{"k":"v"}' "$A/v1/bell/1"
+    if setup_ok "Phase H setup: bell/1 event PUT"; then
+      poll_ge 1 subcnt   # the fire has landed; the fixed wait below is the quiet window for a (wrong) second fire
+      sleep 2
+      n=$(subcnt)
+      [ "$n" = "1" ] && ok "one event fired the subscription exactly once cluster-wide (count=$n)" \
+        || bad "subscription single-fire: count=$n (want 1; 2 = both nodes fired = broken dedup; 0 = never fired)"
+    fi
+  else
+    bad "subscription single-fire setup: verb/subscription did not propagate to B within ${POLL_CAP}s (last: $POLL_GOT)"
+  fi
+  # Subscription read plane (review E): fetchable by id on B (subscription_item) + DELETE on A.
+  subitem=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/subscriptions/$subid")
+  subdel=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $ALICE" "$A/v1/subscriptions/$subid")
+  { [ "$subitem" = "200" ] && [ "$subdel" = "204" ]; } \
+    && ok "subscription fetchable by id on B + DELETE on A (item=$subitem del=$subdel)" \
+    || bad "subscription item/delete: item=$subitem (want 200) del=$subdel (want 204)"
+fi
 
 # ADR-0110: the read gate on a multi-node host. bob subscribes on node A to a topic alice
 # lets him read; alice revokes and writes on node B (that write is the probe event, because
@@ -549,10 +578,12 @@ say "Phase H2 (ADR-0110): the read gate skips per node and never consumes the cl
 # asynchronous PostgreSQL LISTEN fan-out and can arrive AFTER the registration below, so an
 # unfiltered subscription races it (a delivery that is correct, but not the probe under test).
 BH="Authorization: Bearer $BOB"; AH="Authorization: Bearer $ALICE"
-curl -s -m 10 -o /dev/null -X POST -H "$BH" -H 'Content-Type: text/javascript' \
+hreq -X POST -H "$BH" -H 'Content-Type: text/javascript' \
   --data-binary "$BUMP" "$A/v1/modules?verb=subbob:bump&kind=action&lang=text/javascript"
-curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
-  -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/2" -o /dev/null
+setup_ok "H2 setup: subbob:bump deploy" || true
+hreq -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/2"
+setup_ok "H2 setup: bell/2 PUT" || true
 bsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
   -d '{"target":"subbob:bump","topic":"bell/2","event":"onChange"}' "$A/v1/subscriptions")
 [ "$bsub" = "201" ] && ok "bob registers on a topic alice lets him read (201)" || bad "bob's readable registration: $bsub (want 201)"
@@ -587,9 +618,11 @@ skiplines=$(cat "$LOGA" "$LOGB" 2>/dev/null | grep -c "delivery skipped by the r
 # cross the PostgreSQL event transport, so EVERY node fails closed on an onDelete delivery.
 # A future snapshot-transport fix flips this assertion deliberately.
 DELBUMP='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
-curl -s -m 10 -o /dev/null -X POST -H "$AH" -H 'Content-Type: text/javascript' \
+hreq -X POST -H "$AH" -H 'Content-Type: text/javascript' \
   --data-binary "$DELBUMP" "$A/v1/modules?verb=subdel:bump&kind=action&lang=text/javascript"
-curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/bell/3" -o /dev/null
+setup_ok "H2 setup: subdel:bump deploy" || true
+hreq -X PUT -H "$AH" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/bell/3"
+setup_ok "H2 setup: bell/3 PUT" || true
 dsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$AH" -H 'Content-Type: application/json' \
   -d '{"target":"subdel:bump","topic":"bell/3","event":"onDelete"}' "$A/v1/subscriptions")
 [ "$dsub" = "201" ] && ok "alice registers an onDelete subscription on her own topic (201)" || bad "onDelete registration: $dsub (want 201)"
@@ -621,10 +654,12 @@ fi
 # bob can read (ADR-0110 D5's pre-existing start-up-drain residue). Only pairs the subscription
 # DID decide (E, the skipped onChange) must stay final.
 say "Phase H3 (ADR-0110): subscription skip is final across a node restart"
-curl -s -m 10 -o /dev/null -X POST -H "$BH" -H 'Content-Type: text/javascript' \
+hreq -X POST -H "$BH" -H 'Content-Type: text/javascript' \
   --data-binary "$BUMP" "$A/v1/modules?verb=subbob5:bump&kind=action&lang=text/javascript"
-curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
-  -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/5" -o /dev/null
+setup_ok "H3 setup: subbob5:bump deploy" || true
+hreq -X PUT -H "$AH" -H 'content-type: application/json' \
+  -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/5"
+setup_ok "H3 setup: bell/5 PUT" || true
 h3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
   -d '{"target":"subbob5:bump","topic":"bell/5","event":"onChange"}' "$A/v1/subscriptions")
 [ "$h3" = "201" ] && ok "H3: bob registers on bell/5 (201)" || bad "H3 registration: $h3 (want 201)"
