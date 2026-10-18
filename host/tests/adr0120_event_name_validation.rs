@@ -43,7 +43,7 @@ fn publish_body(host: &HostProc, name: &str) -> (u16, String) {
     match ureq::post(&format!("{}/v1/evt408:pub", host.base)).send_string(&serde_json::to_string(name).unwrap()) {
         Ok(r) => (r.status(), String::new()),
         Err(ureq::Error::Status(code, r)) => {
-            let v: serde_json::Value = r.into_json().unwrap_or_default();
+            let v: serde_json::Value = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or_default();
             (code, v["restact_code"].as_str().unwrap_or("").to_string())
         }
         Err(e) => panic!("request failed: {e}"),
