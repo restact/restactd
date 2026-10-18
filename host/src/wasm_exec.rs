@@ -2160,6 +2160,12 @@ impl rest_act::plugin::event::Host for HostState {
                 format!("'{topic}' is not an addressable topic path"),
             ));
         }
+        if !crate::events::event_name_is_valid(&name) {
+            return Err(ie(
+                "invalid-input",
+                "event name must be 1-128 bytes with no control characters".to_string(),
+            ));
+        }
         // M5: when eventing is disabled (`RESTACT_DISABLE_EVENTS`), the feature is
         // not advertised in discovery — so the guest publish capability must also be
         // inert (a no-op), or the kill-switch would be incomplete. Keeping the call

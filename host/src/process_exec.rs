@@ -531,6 +531,11 @@ impl ProcessExecutor {
         // them under process isolation (ADR-0030); the parent assigns the real seq.
         let bus = self.inner.event_bus();
         for (topic, name, data) in &resp.events {
+            // ADR-0120 D2: a worker is not trusted to have validated the name.
+            if !crate::events::event_name_is_valid(name) {
+                eprintln!("dropping a worker event with an invalid name (topic {topic})");
+                continue;
+            }
             bus.publish(topic, name, data);
         }
         if resp.ok {
