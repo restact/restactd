@@ -30,7 +30,7 @@ This installs (idempotently): the Rust toolchain and wasm target, the WebAssembl
 - **The workspace members are `host` (with `host/cwasm`), `conformance`, `mcp` and `demo/tabularasa`.**
   `examples/` and `sdk/` are excluded: they build for `wasm32-wasip2` (with `cargo-component`, or
   plain `cargo build --target wasm32-wasip2` for the SDK), not the host toolchain.
-- **The JavaScript tier** (ADR-0024) is
+- **The JavaScript tier** is
   *interpreted*, not compiled: build the trusted QuickJS runner component once with
   `scripts/build-js-runner.sh` (needs `cargo-component` + the `wasm32-wasip2` target; the `rquickjs`
   build fetches a WASI SDK and compiles QuickJS from C). A checkout that skips it just starts without
@@ -62,7 +62,7 @@ Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090 TAG=v0.1.0`
 ```sh
 cargo build -p restactd          # or: make build
 cargo run   -p restactd          # serves the API on :8080; `make run` adds the site
-                                      # (RESTACT_BUILTIN_SITE=1, ADR-0106)
+                                      # (RESTACT_BUILTIN_SITE=1)
 ```
 
 Build an example verb (from its own directory, since it's outside the workspace):
@@ -87,8 +87,8 @@ running instance first.
 | `./scripts/persistence-test.sh` | An uploaded verb + its module survive a host restart (durable store). |
 | `./scripts/quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed. |
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
-| `./scripts/egress-test.sh` | The mediated outbound call (ADR-0094, feature `mediated-egress`): the D8 boot interlock, a credentialed round trip, the D7 scrub/floor planes live. |
-| `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend (ADR-0050): two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
+| `./scripts/egress-test.sh` | The mediated outbound call (feature `mediated-egress`): the D8 boot interlock, a credentialed round trip, the D7 scrub/floor planes live. |
+| `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
 | `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path (ApacheBench). **Not** pass/fail. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
 
@@ -121,7 +121,7 @@ percentage would conflate code that is verifiable two very different ways:
 | `make coverage` | **Unit** line coverage of the host crate, **default features**. The in-process `cargo test` suite (`http_tests.rs` + the per-module `#[cfg(test)]` tests). ~86%. |
 | `make coverage-functional` | **Functional** line coverage: the host binary is instrumented (`cargo llvm-cov show-env`) and driven through `postgres-test.sh` + `spike-smoke.sh`, capturing the running binary **and its worker subprocesses**. |
 
-**Why two numbers.** The optional PostgreSQL backend (`host/src/pg/*.rs`, ADR-0050) and the cross-node
+**Why two numbers.** The optional PostgreSQL backend (`host/src/pg/*.rs`) and the cross-node
 wiring in `lib.rs` (`open_backends` / `readyz` / the LISTEN-loop spawners / `build_worker_executor`)
 are **not unit-testable in-process** — they need a real database or a separate worker process. A real-DB
 "unit" test would also stop being a unit test (it would exercise Postgres, not the type under test). So
@@ -141,7 +141,7 @@ The repo ships a self-contained multi-stage [`Dockerfile`](../Dockerfile). The b
 host plus the example verbs and both scripting-tier runners; the runtime image is a slim,
 **non-root** Debian that binds `0.0.0.0:8080` and persists to a `/data` volume. The image sets
 `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to `localhost`, `127.0.0.1` and `[::1]` until you
-override it with the names clients use (ADR-0117).
+override it with the names clients use.
 
 ```sh
 make docker-build                    # docker build -t ghcr.io/stackumi/restactd:dev . (IMAGE=restactd for a plain local name)

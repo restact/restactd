@@ -27,7 +27,7 @@ Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml` and the
 1. Fork the repository or create a branch from `main`. Do your work on that branch, not on `main`.
 2. Keep a pull request to one concern. A change to behavior comes with its tests and its documentation in the same pull request.
 3. In the description, name the issue the change touches: `Closes #N` for a full fix, `Part of #N` for a partial one.
-4. CI runs on the pull request. A change that touches only documentation skips the heavy jobs.
+4. CI runs on the pull request. A change that touches only pages under `docs/<section>/` (such as `docs/guides/`) or `docs-site/` skips the heavy jobs. A change to a top-level `docs/*.md` page, or to `docs/README.md`, still runs them, because the host seeds those pages at startup and the test suites read them.
 
 ## Tests are the source of truth
 

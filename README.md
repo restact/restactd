@@ -255,14 +255,14 @@ server advertises. `make conformance` runs it against restactd on both executor 
 |---|---|
 | [Get started](docs/start/introduction.md) | [introduction](docs/start/introduction.md), [install](docs/start/install.md), [quickstart](docs/start/quickstart.md) and [tutorial](docs/start/tutorial.md) |
 | [Concepts](docs/concepts/overview.md) | verbs and objects, capabilities and budgets, identity and authority, discovery, language tiers |
-| [Guides](docs/guides/javascript.md) | JavaScript, Python, authentication, lifecycle hooks, schedules, external calls |
+| [Guides](docs/guides/javascript.md) | JavaScript, Python, Rust, object data, composition, authentication, lifecycle hooks, schedules, external calls, AI agents, [embedding](docs/building-applications.md) and [authoring verbs](docs/authoring-verbs.md) |
 | [Operate](docs/operate/production.md) | production checklist, Docker, storage, observability, troubleshooting |
 | [Reference](docs/reference/errors.md) | errors, features, WIT, conformance, plus the top-level references below |
 | [HTTP API](docs/http-api.md) | every route, header and status |
 | [Configuration](docs/configuration.md) | environment variables, security, the production checklist |
 | [Authoring verbs](docs/authoring-verbs.md) | writing verbs in Rust, JavaScript and Python |
 | [Building applications](docs/building-applications.md) | embedding restactd |
-| [Architecture](docs/architecture.md) | how the host is put together; deeper pages in [docs/architecture/](docs/architecture/security-model.md) |
+| [Architecture](docs/architecture.md) | how the host is put together; deeper pages in the [security model](docs/architecture/security-model.md), [request lifecycle](docs/architecture/request-lifecycle.md) and C4 views |
 | [Development](docs/development.md) | building, testing, Docker, the [repository layout](docs/development.md#repository-layout) |
 | [Project](docs/project/status.md) | status, FAQ and contributing |
 | [Decisions](spec/decisions/README.md) | the architecture decision records, with a generated index |
@@ -280,8 +280,8 @@ on both executor backends. A non-obvious design decision gets an ADR. See
 
 ## Security
 
-restactd treats every upload as hostile; [Configuration](docs/configuration.md#security) lists the
-defenses.
+restactd treats every upload as hostile; the [security model](docs/architecture/security-model.md)
+explains the design and [Configuration](docs/configuration.md#security) lists the defenses.
 
 Report vulnerabilities privately through GitHub private vulnerability reporting (this repository's
 Security tab), not in a public issue. [SECURITY.md](SECURITY.md) has the details.

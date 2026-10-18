@@ -23,7 +23,7 @@ grants); a single matcher may be written as a bare string.
 ```
 
 - Dimensions: `read` (see code/meta), `execute` (invoke), `write` (replace
-  code/policy/props). `owner` is set at deploy and readable in `…/meta`.
+  code/policy/props). `owner` is set at deploy and readable in `…/policy`.
 - Defaults: on a host advertising `verb-private-default` (ADR-0108) a verb
   deployed through `POST /v1/modules` is born `owner` for `read`, `execute` and
   `write`; `exec=public` at deploy opens `execute`. Older hosts: `read`/`execute`

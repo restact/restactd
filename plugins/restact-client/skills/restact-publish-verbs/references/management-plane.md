@@ -54,10 +54,10 @@ semantics.
 
 ## `…/meta` — read-only descriptor
 
-`GET …/meta` → owner, kind, **effective** limits (after server clamping),
-declared capabilities, and call graph. The first place to look when a verb
-behaves unexpectedly ("did my `?fuel=` request survive the clamp?", "who owns
-this?").
+`GET …/meta` → `{route, verb}`: the descriptor with kind, **effective** limits
+(after server clamping), declared capabilities, and call graph. The first place
+to look when a verb behaves unexpectedly ("did my `?fuel=` request survive the
+clamp?"). The owner is in `…/policy`, not `…/meta`.
 
 ## `…/props` — declared data properties
 

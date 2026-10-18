@@ -22,9 +22,12 @@ These pages document restactd, the reference implementation of REST:ACT. The con
 
 ## Guides
 
-[JavaScript](guides/javascript.md), [Python](guides/python.md),
+[JavaScript](guides/javascript.md), [Python](guides/python.md), [Rust](guides/rust.md),
+[object data](guides/object-data.md), [composition](guides/composition.md),
 [authentication](guides/authentication.md), [lifecycle hooks](guides/lifecycle-hooks.md),
-[schedules and subscriptions](guides/schedules.md) and [external calls](guides/egress.md).
+[schedules and subscriptions](guides/schedules.md), [external calls](guides/egress.md),
+[AI agents](guides/ai-agents.md), and [embedding the host](building-applications.md). Writing verbs
+across all languages is covered in [authoring verbs](authoring-verbs.md).
 
 ## Operate
 

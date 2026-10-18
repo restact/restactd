@@ -1,4 +1,4 @@
-# Building Applications on REST:ACT
+# Building applications on REST:ACT
 
 Most of these docs describe REST:ACT from the *outside* — how to upload a verb, invoke it, store
 object data. This one is about building a **whole application** on top of the host: embedding it as a
@@ -17,7 +17,7 @@ A REST:ACT application has two kinds of code, with a hard trust boundary between
 | **Who writes it** | You (the operator) | Your users / third parties |
 | **What it is** | Native Rust verbs + custom HTTP routes, **compiled into your binary** | Sandboxed verbs **uploaded over HTTP** (wasm / JavaScript / Python) |
 | **Trust** | TCB — full authority of the process | Confined — only what its world imports + what the caller could do |
-| **How it runs** | A host function (ADR-0052) | Wasmtime sandbox, fuel/epoch/memory metered |
+| **How it runs** | A host function | Wasmtime sandbox, fuel/epoch/memory metered |
 | **Examples** | `feed:candidates`, a WebFinger route, federation delivery | a user's custom feed ranking, a profile widget, a redaction filter |
 
 The platform exposes **primitives**; users **compose** them. A native `feed:candidates` verb does the
@@ -41,7 +41,7 @@ liability.
 ## The embedding API
 
 The host is a Rust **library**, `restactd`, as well as the stock `restactd`
-binary (ADR-0052). Your
+binary. Your
 application is its own crate that depends on it.
 
 ```toml
@@ -73,10 +73,10 @@ fn main() -> anyhow::Result<()> {
 `restactd::run(builder)` is the embedding entry point: it opens the configured backends (the same
 `RESTACT_DATA_DIR` / `RESTACT_DATABASE_URL` / isolation / auth env vars as the stock host), applies
 your `HostBuilder`, bootstraps, and serves. The stock binary is literally
-`fn main() { restactd::run_default() }` — `run_default()` is `run(configure_host())` with the
-default extension set. **Your binary keeps every operational knob in [Configuration](configuration.md)**;
+`fn main() -> anyhow::Result<()> { restactd::run_default() }`; `run_default()` is
+`run(configure_host())` with the default extension set, and both return `anyhow::Result<()>`. **Your binary keeps every operational knob in [Configuration](configuration.md)**;
 embedding only *adds* native verbs and routes — and, opt-in, the reference host's own built-in
-static site (`HostBuilder::with_builtin_site()`, ADR-0106).
+static site (`HostBuilder::with_builtin_site()`).
 A default `HostBuilder` never mounts it, so `GET /` and the other site paths are free for your own
 routes.
 
@@ -91,7 +91,7 @@ HostBuilder::new()
     .with_builtin_site()                          // opt in to the reference host's own site
 ```
 
-`with_builtin_site()` (ADR-0106) mounts
+`with_builtin_site()` mounts
 the reference host's demo static site (10 pages, `/uses/{name}`, 3 assets, 6 example sources) AND
 its `repo_doc` fallback, which serves six top-level directories of the process's **working
 directory** read-only — a disclosure surface, not something to turn on casually off-box. It's
@@ -144,7 +144,7 @@ identical capability cores so native and wasm behavior match:
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
 | `publish(topic, name, data)` | emit an event (gated by `granted_event`) |
-| `subject` / `is_anonymous` / `roles` / `scopes` / `groups` / `claim` | the run-as-caller identity (ADR-0027) |
+| `subject` / `is_anonymous` / `roles` / `scopes` / `groups` / `claim` | the run-as-caller identity |
 | `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation) |
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |
@@ -192,23 +192,22 @@ construction. **Auth is the handler's concern**: federation routes verify their 
 and choose the principal; a public WebFinger uses `Principal::anonymous`. [`RouteResponse`](../host/src/lib.rs)
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
-built-in route panics at startup (an operator error, surfaced loudly). The 20 built-in site paths
-(ADR-0106) are free custom-route territory
+built-in route panics at startup (an operator error, surfaced loudly). The 20 built-in site paths are free custom-route territory
 unless `with_builtin_site()` is on, in which case they collide like any other built-in.
 
 ## The enablers
 
-Four capabilities (mostly ADR-0053)
-are what make a real, data-shaped application — a feed, a profile, media — buildable.
+Four capabilities are what make a real, data-shaped application — a feed, a profile, media — buildable.
 
 ### The query primitive (collections)
 
 Object data is more than key/value lookups: the store has an **ordered, prefix-scoped,
 predicate-filtered, cursor-paginated** query. A native verb reaches it via `ctx.query(...)`, and it is
-the foundation of any *collection* — a timeline, an outbox, a search result, a leaderboard. This
-ordered primitive has **no wire feature token** — it is native-only by design (the platform controls
-what is queryable); the separate `object-query` token gates only the `GET /v1?filter=/read_mask=`
-listing refinement.
+the foundation of any *collection* — a timeline, an outbox, a search result, a leaderboard. Uploaded
+verbs reach the same primitive through the `object` capability's `query` (feature
+`verb-object-query`), which returns an ACL-filtered, cursor-paginated page under a host-clamped
+per-call cap. The separate `object-query` token gates only the `GET /v1?filter=/read_mask=` listing
+refinement.
 
 ```rust
 // "newest 20 posts in this user's outbox" — run AS the caller, so ACLs apply.
@@ -227,9 +226,9 @@ let (rows, next) = ctx.query(
 ACL filtering happens **above** the store (`Executor::query_objects`): the listing is always ⊆ what
 the caller could read, with honest keyset pagination (it over-fetches so a page is never silently
 truncated by ACL drops). On the PostgreSQL backend this is a real indexed SQL query with a
-`(order, path)` keyset, not a scan. Uploaded verbs reach ordered queries by **composing a native
-query verb** you expose (e.g. `feed:candidates`) — the platform controls exactly what is queryable,
-so the WIT capability surface stays unchanged. The same primitive backs `GET /v1` object listing
+`(order, path)` keyset, not a scan. Uploaded verbs can call `object.query` directly, or compose a
+native query verb you expose (e.g. `feed:candidates`) when the platform should control exactly what is
+queryable. The same primitive backs `GET /v1` object listing
 (`order_by`-by-path, `filter=`, `pageToken`).
 
 > **Always paginate via the cursor — don't infer "done" from a short page.** To bound per-request
@@ -281,12 +280,12 @@ representation's *document shape* is yours.
 ### Run-as-caller — the per-user property
 
 Every capability — native or uploaded, `query`/`get`/`set`/`compose` — is evaluated against the
-**caller's** principal (ADR-0027). A native
+**caller's** principal. A native
 `feed:candidates` invoked by Alice reads only what Alice could read; the same verb invoked by Bob sees
 Bob's view. This is *why* you can safely let users upload feed/search/view logic that composes your
 primitives: their code inherits their authority and can never exceed it. (A platform verb that must
 act with its *owner's* authority instead — e.g. a moderation hook — opts in with `runs_as_owner`,
-setuid-style, ADR-0044.)
+setuid-style.)
 
 ## Worked example: a social platform users can reshape
 
@@ -345,9 +344,10 @@ trusted core.
 avatars/media need [binary values](#binary--media-values); the actor document negotiates
 `application/activity+json` vs HTML via [negotiation](#representation-negotiation); per-user scoping is
 [run-as-caller](#run-as-caller--the-per-user-property); the federation engine reaches the network from
-native handlers via `block_on`. Untrusted verbs reach the network only through the mediated outbound call
-(see [Configuration → Mediated egress](configuration.md#mediated-egress)); in
-this architecture egress stays trusted native code.
+native handlers via `block_on`. An untrusted verb's one outbound path is the `llm` capability; the mediated outbound call
+(see [Configuration → Mediated egress](configuration.md#mediated-egress)) is available only to native
+verbs and embedder routes. In this architecture the federation engine's egress stays trusted native
+code.
 
 ## Operating an embedded host
 
@@ -366,6 +366,4 @@ see a live native verb (`sys:objects`), a native query verb (`sys:query`), and a
 - [Authoring Verbs](authoring-verbs.md) — the other side: writing the *uploaded* verbs your users deploy.
 - [HTTP API](http-api.md) — the wire surface your native verbs and routes sit beside.
 - [Architecture](architecture.md) — where native verbs, the embedding seam, the query primitive, and blobs live in the code.
-- ADR-0052 — native verbs + the embedding API.
-- ADR-0053 — the query primitive, representation negotiation, and binary object values.
-- ADR-0094 — the mediated outbound call for untrusted egress.
+- Design records: ADR-0052 (native verbs and the embedding API), ADR-0053 (the query primitive, representation negotiation and binary object values), ADR-0094 (the mediated outbound call).

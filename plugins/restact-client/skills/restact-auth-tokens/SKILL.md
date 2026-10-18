@@ -75,7 +75,7 @@ mode a server runs.
    proxy header. Re-mint; verify you're talking to the right server.
 3. **`403` with your token** → authenticated but denied by policy: you're not
    the `owner`, or lack the role/group/scope the matcher demands. Inspect
-   `GET /v1/<obj>:<verb>/policy` and `…/meta` (owner), or
+   `GET /v1/<obj>:<verb>/policy` (shows the owner), or
    `GET /v1/<obj>?meta=policy` for object data. Fix by using the owning
    identity, or having the owner widen the policy.
 4. `403` with `restact_code: disallowed-import` or an undeclared-call message
