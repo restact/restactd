@@ -59,7 +59,7 @@ limits, **quota debit to the registrant** (the principal `invoke` meters), and *
 Pre-gated on the registrant's quota; errors logged + swallowed (the hook precedent). The payload is
 host-constructed JSON (`{"event","schedule"/"subscription","target",…}` / the event's
 topic/name/data/seq) — informational, granting nothing. Under
-[ADR-0120](0120-event-and-hook-integrity.md) (proposed) the delivered `data` carries the host's
+[ADR-0120](0120-event-and-hook-integrity.md) the delivered `data` carries the host's
 `$publisher` member, which can be trusted only when the target's execute policy keeps other callers
 from invoking it directly.
 

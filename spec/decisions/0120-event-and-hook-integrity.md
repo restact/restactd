@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [39, 45, 110]
 summary: >-
   A verb may not publish onCreate, onChange, onDelete or gap (403), nor an unframeable name. An event
@@ -11,7 +11,8 @@ summary: >-
 
 Driven by restact#311 and restact#307 (ADR-0110 residuals 5 and 4) and by restact#310 (residual 7).
 Chris ruled the direction on 2026-10-18: options (b) and (c) of #311, the hook skip of #307, and
-#310's single draft-wide rule. Amends ADR-0039 (hooks can be skipped; the auto-published payload
+#310's single draft-wide rule. He accepted this ADR the same day, with the five rulings recorded
+under Rulings. Amends ADR-0039 (hooks can be skipped; the auto-published payload
 gains `$publisher`), ADR-0045 (the delivered `data` carries it) and ADR-0110 (its deny clause moves
 to the draft's §Authorization, and residuals 3, 4, 5 and 7 are answered here). No new feature token
 (D10). restact#408, found while drafting this, is the host-side half of D2 and does not wait for
@@ -81,7 +82,7 @@ The first three names are the ruling. `gap` is added because it is the other nam
 the wire (the lagging-subscriber signal of §event-sse) and the presentation client treats it as an
 invalidation. A forged `gap` costs a client a needless resync at most, but the point of the
 reservation is that a name the server speaks is never spoken by a verb, and no known verb publishes
-`gap`. This extension of the ruling is flagged for Chris.
+`gap`. Chris approved this extension of the ruling (Rulings, item 1).
 
 After D1, on every topic, an event carrying one of these names came from the server.
 
@@ -105,7 +106,8 @@ is the empty object. An object with a top-level member whose name starts with `$
 `invalid-input`, mirroring the data plane's rule that `$`-prefixed names are system fields
 (`data_plane.rs`, "a reserved system field and cannot be set"). The check runs on decoded member
 names, so the escaped spelling `"\u0024publisher"` is caught too. A `$` name deeper in the object
-is the publisher's own business and passes through.
+is the publisher's own business and passes through. Chris approved this narrowing of the payload
+(Rulings, item 4).
 
 The host then inserts one member, `"$publisher": {…}`, as the object's first member. It does this
 by inserting text after the opening brace of the validated object, not by re-serializing it:
@@ -212,7 +214,7 @@ A client re-invokes the current view on `onCreate`, `onChange`, `onDelete`, `gap
 and still interprets nothing else about the event.
 
 Rejected: re-invoking on any event (alternative O), and reusing a lifecycle name (ruled out by D1).
-The name `invalidate` is flagged for Chris.
+Chris approved the name and the catalog amendment (Rulings, item 2).
 
 stackumi migrates before the host refuses `onChange` from a verb (Implementation plan, brief 0).
 Its client can add `invalidate` to the names it listens for and its verbs can switch names against
@@ -313,8 +315,20 @@ This departs from the feature-token registry's rule that a contract changing inc
 new token. That rule protects deployed clients and other servers. The draft is at -00, the
 reference host is the only implementation, and there are no deployments (Chris, 2026-10-17: no
 compatibility tokens or shims). The registry rows for `event-subscriptions` and `lifecycle-hooks`
-are updated to describe the new contract, and this ADR records the departure. Flagged for Chris,
-because it is the registry's own rule.
+are updated to describe the new contract, and this ADR records the departure, which Chris
+approved (Rulings, item 3).
+
+## Rulings
+
+Chris accepted this ADR on 2026-10-18 and settled the five points the draft left open (recorded on
+PR #410 and stackumi/restact-specs#13):
+
+1. `gap` is reserved along with the three lifecycle names (D1).
+2. `invalidate` is the anchor idiom's name, and the catalog registry's `page.subscribe` row is
+   amended to add it (D7).
+3. No new feature token, although the registry's rule asks for one (D10).
+4. Event data is empty or a JSON object with no top-level `$` member (D3).
+5. The comment-only `wit/event.wit` edit is approved and lands with brief 2 (Channel reach).
 
 ## Alternatives considered
 
@@ -395,8 +409,8 @@ the `plugins/` skills. Edits:
 - `docs/configuration.md`'s `RESTACT_LIFECYCLE_HOOKS` row and the lifecycle-hook text in the
   `restact-schedules-events` skill: a hook is skipped when its owner cannot read the object.
 - `wit/event.wit`: a comment-only change to `publish`'s doc comment (the data rule, the refused
-  names, the name rule). `world.wit` is untouched. This is a `wit/` edit and waits for Chris's
-  approval with the draft.
+  names, the name rule). `world.wit` is untouched. Chris approved this `wit/` edit (Rulings,
+  item 5); it lands with brief 2.
 
 ## Residual risk
 
@@ -411,9 +425,9 @@ the `plugins/` skills. Edits:
    ruling's trade (option (a) not taken); the per-invocation limits and quota bound it, as today.
 5. **D9 is text only** until the reference host accepts `deny` rules (restact#221).
 
-## Proposed draft and registry text
+## Draft and registry text
 
-The restact-specs draft PR carries the exact text. In summary:
+stackumi/restact-specs#13 carries the exact text. In summary:
 
 - §Events, the lifecycle-hooks bullet: "invoke that object's matching hook if one resolves" gains
   "and its registrant may read the object", and new sentences in the same bullet state D8's gate,
@@ -506,7 +520,7 @@ Each brief is test-engineer first, then the implementer, then code-reviewer, on 
    to `invalidate`, and update `docs/cookbook.md` and `docs/catalog-patterns.md`. It works against
    today's host, so it can land first.
 1. **restact#408** (host-engineer; `wasm_exec.rs`, `lib.rs`). The D2 name rule at publish and the
-   total SSE writers. Tests 3 and 10's unframeable case. Independent of this ADR's acceptance.
+   total SSE writers. Tests 3 and 10's unframeable case. Independent of the other briefs.
 2. **Publish integrity** (host-engineer; `wasm_exec.rs`, `wasm_exec/native.rs`, `events.rs`,
    `lib.rs`, `checkpoint.rs`). D1, D3, D4 and D5: the checks in D3's order, the stamp, the host
    publishers' `$publisher`, the `gap` frame, and the `wit/event.wit` comment. Tests 1 to 12, 22
