@@ -62,7 +62,7 @@ let out: Vec<u8> = compose("docs:wordCount", input_bytes)?;   // &[u8] in, Paylo
 `event` feature (a side effect → a `function` verb is refused with `forbidden-side-effect`):
 ```rust
 use restact_sdk::publish;
-publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is a UTF-8 string; name is 1-128 bytes, no control chars (else `invalid-input`)
+publish("events", "posted", r#"{"id":1}"#)?;   // (topic, name, data) ; data is a UTF-8 string; name is 1-128 bytes, no ASCII control chars (else `invalid-input`)
 ```
 
 `object` feature — bound-object data (`this`) and other objects:

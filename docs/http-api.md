@@ -212,7 +212,7 @@ curl -N -H 'Accept: text/event-stream' localhost:8080/v1/rooms/lobby
   request falls through to the normal data-plane representation (the complete kill-switch, M5).
 
 A verb publishes to its object's stream via the gated `event` capability (`event.publish`); the host
-also auto-publishes data-plane changes. An event name is 1-128 bytes with no control characters;
+also auto-publishes data-plane changes. An event name is 1-128 bytes with no ASCII control characters (U+0000-U+001F, U+007F);
 anything else is refused `invalid-input` at publish (a verb surfaces it as `422`). See [Configuration → Eventing](configuration.md#eventing-lifecycle--object-features).
 
 ## Management plane

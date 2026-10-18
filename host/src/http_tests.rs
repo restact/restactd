@@ -20623,6 +20623,7 @@ fn native_publish_accepts_a_well_formed_event_name() {
     let exec = native_publish_probe_408();
     assert_eq!(native_publish_code_408(&exec, "ok-name"), "ok");
     assert_eq!(native_publish_code_408(&exec, &"a".repeat(128)), "ok", "128 bytes is the maximum");
+    assert_eq!(native_publish_code_408(&exec, "a\u{85}b"), "ok", "C1 controls are not refused");
 }
 
 #[test]
@@ -20638,6 +20639,7 @@ fn native_publish_refuses_a_malformed_event_name_with_invalid_input() {
         ("129 bytes", "a".repeat(129)),
         ("NUL", "\u{0}".to_string()),
         ("ESC", "a\u{1b}b".to_string()),
+        ("DEL", "a\u{7f}b".to_string()),
     ] {
         assert_eq!(
             native_publish_code_408(&exec, &bad),

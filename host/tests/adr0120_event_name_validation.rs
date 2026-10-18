@@ -38,20 +38,36 @@ fn publish(host: &HostProc, name: &str) -> u16 {
     )
 }
 
+/// Status and the problem body's `restact_code` for a publish attempt.
+fn publish_body(host: &HostProc, name: &str) -> (u16, String) {
+    match ureq::post(&format!("{}/v1/evt408:pub", host.base)).send_string(&serde_json::to_string(name).unwrap()) {
+        Ok(r) => (r.status(), String::new()),
+        Err(ureq::Error::Status(code, r)) => {
+            let v: serde_json::Value = r.into_json().unwrap_or_default();
+            (code, v["restact_code"].as_str().unwrap_or("").to_string())
+        }
+        Err(e) => panic!("request failed: {e}"),
+    }
+}
+
 fn names_refused(isolation: bool) {
     let Some(host) = start(isolation) else { return };
     // Positive control: the plumbing reaches event.publish and a valid name works.
     assert_eq!(publish(&host, "ok-name"), 200, "valid name publishes");
     assert_eq!(publish(&host, &"a".repeat(128)), 200, "128 bytes is allowed");
+    assert_eq!(publish(&host, "a\u{85}b"), 200, "C1 controls are allowed");
     for (label, bad) in [
         ("LF", "x\ny".to_string()),
         ("CR", "x\ry".to_string()),
         ("empty", String::new()),
         ("129 bytes", "a".repeat(129)),
         ("NUL", "\u{0}".to_string()),
+        ("DEL", "a\u{7f}b".to_string()),
     ] {
         // The publish fails `invalid-input`, which the verb surfaces as 422 through the draft's Errors mapping.
-        assert_eq!(publish(&host, &bad), 422, "a {label} event name must be refused as invalid-input (isolation={isolation})");
+        let (status, code) = publish_body(&host, &bad);
+        assert_eq!(status, 422, "a {label} event name must be refused as invalid-input (isolation={isolation})");
+        assert_eq!(code, "invalid-input", "a {label} event name: wrong problem code (isolation={isolation})");
     }
 }
 

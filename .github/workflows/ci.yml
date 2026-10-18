@@ -301,6 +301,10 @@ jobs:
           umask 022
           RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0109_delegation_nosign -- --test-threads=1
           RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- delegation_stamp_tests
+      - name: ADR-0120 event-name validation (JS, both backends) — required
+        run: |
+          umask 022
+          RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0120_event_name_validation
       - name: ADR-0100 stage A guest-log/access-log (JS, process-level stderr) — required
         run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0100_guestlog_accesslog -- --test-threads=1
       # ADR-0100 B.6 cluster 7b close-out (review-B6-c7b.md m-7): both files

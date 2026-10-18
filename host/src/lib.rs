@@ -3317,7 +3317,12 @@ fn event_to_sse(
     ev: crate::events::Event,
 ) -> Option<Result<axum::response::sse::Event, std::convert::Infallible>> {
     if !crate::events::event_name_is_valid(&ev.name) {
-        tracing::warn!(topic = %ev.topic, seq = ev.seq, "skipping an SSE event with an unframeable name");
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_EVENTS,
+            "warning: skipping an SSE event with an unframeable name (topic {}, seq {})",
+            crate::egress::escape_field(&ev.topic),
+            ev.seq
+        );
         return None;
     }
     let data = if ev.data.is_empty() {
