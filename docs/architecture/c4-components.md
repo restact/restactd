@@ -6,7 +6,7 @@ The host container carries the accent outline; modules are neutral. Modules are 
 
 <!-- c4:HostComponents -->
 
-The overview hides arrows under 8 calls, the minor ones. Each group below has its own view with the group's modules and the neighbours joined to a member by an arrow of at least 8 calls. A group with more than 12 modules is split into several views.
+The overview shows the most-connected modules, those joined to another by an arrow of at least 8 calls, and the group views below list every module. It hides the arrows under 8 calls, the minor ones. Each group below has its own view with the group's modules and the neighbours joined to a member by an arrow of at least 8 calls. A group with more than 12 modules is split into several views.
 
 ## HTTP surface
 

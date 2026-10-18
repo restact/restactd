@@ -12,8 +12,8 @@ workspace "restactd" "Architecture of the restactd reference server." {
         secrets = softwareSystem "Secrets store" "OpenBao or a mounted secrets directory that holds egress credentials." "External"
         conformance = softwareSystem "Conformance suite" "Black-box client that checks a host against the discovery document." "External"
 
-        restactd = softwareSystem "restactd" "restactd is the reference server for REST:ACT, a protocol that lets HTTP clients upload small WebAssembly programs, called verbs, and call them at a URL, so…" "Focus" {
-            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 49.0.3, restactd 0.0.0" "Focus" {
+        restactd = softwareSystem "restactd" "The reference server for REST:ACT. Clients upload small WebAssembly programs, called verbs, and call them at a URL." "Focus" {
+            host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." "Rust · Wasmtime 49.0.3" "Focus" {
                 group "HTTP surface" {
                     app_state = component "app_state" "Shared application state and the bounded caches behind it." "Rust module" "Component"
                     data_plane = component "data_plane" "The bare-object data plane." "Rust module" "Component"
@@ -317,7 +317,18 @@ workspace "restactd" "Architecture of the restactd reference server." {
             autoLayout tb
         }
         component restactd.host "HostComponents" {
-            include *
+            include restactd.host.budget
+            include restactd.host.data_plane
+            include restactd.host.egress
+            include restactd.host.llm
+            include restactd.host.management
+            include restactd.host.policy
+            include restactd.host.process_exec
+            include restactd.host.quota
+            include restactd.host.registry
+            include restactd.host.store
+            include restactd.host.telemetry
+            include restactd.host.wasm_exec
             exclude "relationship.tag==Minor"
             autoLayout lr
         }

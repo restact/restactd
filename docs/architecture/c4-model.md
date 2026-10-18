@@ -6,7 +6,7 @@ The architecture diagrams are derived from the repository, not drawn by hand, so
 
 | Part of the model | Derived from | Rule |
 | --- | --- | --- |
-| System description | `README.md` | The first prose paragraph, with the title and badges skipped, markdown removed, cut at 160 characters. |
+| System description | `README.md`, or `docs-site/c4-descriptions.json` | The whole sentences of the first prose paragraph that fit in 160 characters, with the title and badges skipped and markdown removed. When the first sentence is longer than that, the `system` entry of the override file is used instead. |
 | People | Fixed, plus `mcp/Cargo.toml` | A client and a verb author always; an AI agent when the verbsmith bridge crate exists. |
 | Containers | Directories | The host, the verbs and the object store always; the JavaScript runner when `examples/js-runner` exists and the Python runner when `examples/py-runner` exists. The host's technology line carries the Wasmtime and crate versions from `host/Cargo.toml`. |
 | External systems | Files | An external system appears only when its source does: the identity provider needs `host/src/oidc`, PostgreSQL needs `host/src/pg`, outbound origins need `host/src/egress.rs`, telemetry needs `host/src/telemetry`, the secrets backend needs `docker-compose.openbao.yml`, and the conformance suite needs `conformance/Cargo.toml`. |

@@ -70,6 +70,17 @@ function stripMarkdown(s) {
     .trim();
 }
 
+/** Whole sentences up to the cap; a first sentence longer than the cap is cut at a word with an ellipsis. */
+function sentenceCap(s, max) {
+  let end = 0;
+  for (const m of s.matchAll(/[.!?](?=\s|$)/g)) {
+    if (ABBREV.test(s.slice(0, m.index + 1))) continue;
+    if (m.index + 1 > max) break;
+    end = m.index + 1;
+  }
+  return end ? s.slice(0, end) : truncate(s, max);
+}
+
 function readmeDescription(text) {
   let fence = false;
   for (const para of text.split(/\n\s*\n/)) {
@@ -79,7 +90,7 @@ function readmeDescription(text) {
     const first = lines[0].trim();
     if (!first || /^(#|>|-|\*|\||<|\d+\.)/.test(first)) continue;
     const s = stripMarkdown(lines.join(' '));
-    if (s) return truncate(s, DESC_MAX);
+    if (s) return sentenceCap(s, DESC_MAX);
   }
   return '';
 }
@@ -284,8 +295,8 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   const conf = ext.find((e) => e[0] === 'conformance');
   if (conf) L.push(`${pad(2)}conformance = softwareSystem ${q(conf[2])} ${q(conf[3])} "External"`);
   L.push('');
-  L.push(`${pad(2)}restactd = softwareSystem "restactd" ${q(readmeDescription(readme))} "Focus" {`);
-  L.push(`${pad(3)}host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." ${q(`Rust · Wasmtime ${wasmtime}, restactd ${version}`)} "Focus" {`);
+  L.push(`${pad(2)}restactd = softwareSystem "restactd" ${q(typeof overrides.system === 'string' ? sentenceCap(overrides.system.replace(/\s+/g, ' ').trim(), DESC_MAX) : readmeDescription(readme))} "Focus" {`);
+  L.push(`${pad(3)}host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." ${q(`Rust · Wasmtime ${wasmtime}`)} "Focus" {`);
 
   const byGroup = new Map();
   for (const m of hostMods) {
@@ -366,10 +377,11 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   L.push('');
 
   // Views
+  const strongNames = [...new Set(hostEdges.filter((e) => !e.minor).flatMap((e) => [e.a, e.b]))].sort();
   L.push(`${pad(1)}views {`);
   L.push(`${pad(2)}systemContext restactd "SystemContext" {`, `${pad(3)}include *`, `${pad(3)}autoLayout tb`, `${pad(2)}}`);
   L.push(`${pad(2)}container restactd "Containers" {`, `${pad(3)}include *`, `${pad(3)}autoLayout tb`, `${pad(2)}}`);
-  L.push(`${pad(2)}component restactd.host "HostComponents" {`, `${pad(3)}include *`, `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout lr`, `${pad(2)}}`);
+  L.push(`${pad(2)}component restactd.host "HostComponents" {`, ...(strongNames.length ? strongNames.map((n) => `${pad(3)}include restactd.host.${n}`) : [`${pad(3)}include *`]), `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout lr`, `${pad(2)}}`);
   for (const { g, mods } of ordered) {
     const parts = Math.ceil(mods.length / GROUP_VIEW_MAX);
     const size = Math.ceil(mods.length / parts);

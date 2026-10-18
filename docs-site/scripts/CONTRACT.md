@@ -27,7 +27,7 @@ Errors: a missing required source makes `generate` throw an Error whose message 
 prints it to stderr and exits 2. Required: `README.md`, `host/Cargo.toml`, `host/src`,
 `docs/graft-concepts` (directory), the wiring file (its message also says `make graft-build`), and
 `mcp/src` when `mcp/Cargo.toml` exists. An optional `docs-site/c4-descriptions.json`
-(`{ "host": { module: text }, "mcp": { module: text } }`) overrides a module's description. Every module description is one line of at most 120 characters; a longer one is cut at a word with a trailing `…`.
+(`{ "system": text, "host": { module: text }, "mcp": { module: text } }`; `system` replaces the README-derived system description) overrides a module's description. Every module description is one line of at most 120 characters; a longer one is cut at a word with a trailing `…`.
 
 Output: line 1 is a `//` comment containing "generated". No timestamps. Sorted and byte-stable.
 Layout (tests parse this with regexes, so keep it):
@@ -35,9 +35,8 @@ Layout (tests parse this with regexes, so keep it):
 - `workspace` / `!identifiers hierarchical` / `model { ... }` / `views { ... }`.
 - Persons `client`, `author` (always), `agent` (iff `mcp/Cargo.toml`). Line form `<id> = person ...`.
 - `restactd = softwareSystem "restactd" "<desc>"`: desc = first README prose paragraph (skip H1, badge/
-  image-only lines), markdown-free, truncated to 160 chars including any ellipsis. Inside it, line form
-  `<id> = container ...`: `host` (tech string contains `Rust · Wasmtime <wasmtime dep version>` and the
-  `[package] version`), `verbs`, `store` (always); `jsRunner` iff `examples/js-runner`, `pyRunner` iff
+  image-only lines), markdown-free, whole sentences up to 160 chars (a first sentence longer than that is cut with an ellipsis). Inside it, line form
+  `<id> = container ...`: `host` (tech string `Rust · Wasmtime <wasmtime dep version>`, no crate version), `verbs`, `store` (always); `jsRunner` iff `examples/js-runner`, `pyRunner` iff
   `examples/py-runner`.
 - Externals `<id> = softwareSystem ...`: `idp` iff `host/src/oidc.rs` or `host/src/oidc/`; `postgres` iff
   `host/src/pg/`; `origins` iff `host/src/egress.rs`; `otel` iff `host/src/telemetry/`; `secrets` iff
@@ -72,7 +71,7 @@ Layout (tests parse this with regexes, so keep it):
 - Views. Header on one line ending `"<Key>" {`, the Key being the LAST quoted string on the line (so
   `deployment restactd "Docker" "DockerDeployment" {` is fine). Every view body has `autoLayout`
   (`tb` for `SystemContext` and `Containers`, else `lr`). Keys: `SystemContext`, `Containers`,
-  `HostComponents` (`include *` and `exclude "relationship.tag==Minor"`), `Host<Group>` per non-empty group
+  `HostComponents` (one `include restactd.host.<mod>` per module joined by a non-Minor edge, or `include *` when there is none, and `exclude "relationship.tag==Minor"`), `Host<Group>` per non-empty group
   (`HostHttpSurface`, `HostExecutionEngine`, `HostCapabilityConfinement`, `HostExecutorBackends`,
   `HostDiscovery`, `HostSupport`), `VerbsmithComponents` (iff mcp; `include *`, excludes Minor), `DockerDeployment`
   (iff `Dockerfile` exists).

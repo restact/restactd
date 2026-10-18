@@ -111,7 +111,8 @@ test('containers: host tech carries versions; runners, store, conformance presen
   const dsl = gen(FULL);
   const line = /^\s*host = container .*$/m.exec(dsl)[0];
   assert.match(line, /Rust · Wasmtime 40\.0\.1/);
-  assert.match(line, /1\.2\.3/);
+  assert.doesNotMatch(line, /1\.2\.3/, 'the crate version is not shown');
+  assert.doesNotMatch(line, /restactd \d/);
   for (const id of ['verbs', 'jsRunner', 'pyRunner', 'store']) assert.match(dsl, new RegExp(`^\\s*${id} = container`, 'm'), id);
   assert.match(dsl, /^\s*conformance = softwareSystem/m);
   assert.match(dsl, /^\s*bridge = container/m);
@@ -258,7 +259,7 @@ test('views: exact key set', () => {
 test('views: every view has autoLayout; non-group views use include *', () => {
   const dsl = gen(FULL);
   for (const k of viewKeys(dsl)) assert.match(viewBody(dsl, k), /autoLayout/, k);
-  for (const k of ['SystemContext', 'Containers', 'HostComponents', 'VerbsmithComponents']) assert.match(viewBody(dsl, k), /include \*/, k);
+  for (const k of ['SystemContext', 'Containers', 'VerbsmithComponents']) assert.match(viewBody(dsl, k), /include \*/, k);
 });
 
 const inc = (dsl, k) => [...viewBody(dsl, k).matchAll(/include\s+restactd\.host\.(\w+)/g)].map((m) => m[1]).sort();
@@ -471,4 +472,38 @@ test('output is byte-identical across runs', () => {
   const d = wired();
   const a = cli('--root', d, '--stdout').stdout;
   assert.equal(cli('--root', d, '--stdout').stdout, a);
+});
+
+test('system description ends on a sentence boundary when one fits under the cap', () => {
+  const two = 'First sentence is short and clear. Second sentence adds a little more detail here.';
+  const long = `${'Word '.repeat(10).trim()} one. ${'more '.repeat(40).trim()} two.`;
+  const get = (body) => {
+    const d = variant((r) => fs.writeFileSync(path.join(r, 'README.md'), `# T\n\n${body}\n`));
+    return /restactd = softwareSystem "restactd" "([^"]*)"/.exec(gen(d))[1];
+  };
+  assert.equal(get(two), two);
+  assert.equal(get(long), 'Word Word Word Word Word Word Word Word Word Word one.');
+  const noBoundary = get(`${'word '.repeat(60).trim()}.`);
+  assert.ok(noBoundary.length <= 160 && noBoundary.endsWith('…'));
+});
+
+test('HostComponents overview includes only modules joined by a non-minor edge', () => {
+  const dsl = gen(FULL);
+  const body = viewBody(dsl, 'HostComponents');
+  assert.doesNotMatch(body, /include \*/);
+  const inc = [...body.matchAll(/include restactd\.host\.(\w+)/g)].map((m) => m[1]);
+  assert.ok(inc.length > 0 && inc.length < comps(containerBlock(dsl, 'host')).length);
+  const strong = new Set();
+  for (const m of dsl.matchAll(/^\s*r_\w+ = restactd\.host\.(\w+) -> restactd\.host\.(\w+) "[^"]*"\s*$/gm)) { strong.add(m[1]); strong.add(m[2]); }
+  assert.deepEqual([...inc].sort(), [...strong].sort());
+  const bare = variant(null, MINIMAL);
+  assert.match(viewBody(gen(bare), 'HostComponents'), /include \*/, 'no strong edge: fall back to everything');
+});
+
+test('descriptions: a "system" entry in c4-descriptions.json replaces the README-derived system description', () => {
+  const d = variant((r) => {
+    fs.mkdirSync(path.join(r, 'docs-site'), { recursive: true });
+    fs.writeFileSync(path.join(r, 'docs-site/c4-descriptions.json'), JSON.stringify({ system: 'A short chosen description.' }));
+  });
+  assert.match(gen(d), /restactd = softwareSystem "restactd" "A short chosen description\."/);
 });

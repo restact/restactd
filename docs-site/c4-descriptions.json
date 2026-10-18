@@ -1,4 +1,5 @@
 {
+  "system": "The reference server for REST:ACT. Clients upload small WebAssembly programs, called verbs, and call them at a URL.",
   "host": {
     "wasm_exec": "The in-process Wasmtime executor: deploys components and runs verbs under fuel, memory and time limits.",
     "object_list": "The object-listing endpoint (GET /v1) and its query refinement.",
