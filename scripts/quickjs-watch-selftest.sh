@@ -80,6 +80,20 @@ check "rquickjs-sys row below the pinned 0.14.0 is not an issue" "[{$R,\"vulnera
 check "rquickjs-sys row covering the pinned 0.14.0 fails" "[{$R,\"vulnerable_version_range\":\"< 0.15.0\",\"patched_versions\":\"\"}]" fail
 check "rquickjs row patched later than the pinned crate fails" "[{\"package\":{\"name\":\"rquickjs\"},\"patched_versions\":\"0.15.0\"}]" fail
 check "rquickjs row is not judged by the quickjs-ng version" "[{$R,\"patched_versions\":\"0.15.0\"},{$Q,\"patched_versions\":\"0.16.0\"}]" fail
+# Package-name spellings: every quickjs-ng form is judged against 0.16.2, rquickjs forms against 0.14.0.
+for n in quickjs-ng/quickjs QuickJS-NG quickjs_ng; do
+  check "package $n patched 0.17.0 fails" "[{\"package\":{\"name\":\"$n\"},\"patched_versions\":\"0.17.0\"}]" fail
+  check "package $n patched 0.16.0 passes" "[{\"package\":{\"name\":\"$n\"},\"patched_versions\":\"0.16.0\"}]" pass
+done
+check "package rquickjs_sys patched 0.15.0 fails" "[{\"package\":{\"name\":\"rquickjs_sys\"},\"patched_versions\":\"0.15.0\"}]" fail
+check "package rquickjs_sys patched 0.13.0 passes" "[{\"package\":{\"name\":\"rquickjs_sys\"},\"patched_versions\":\"0.13.0\"}]" pass
+# An unknown package (a different upstream) is a human decision: exit 2, naming package and advisory.
+for n in bellard/quickjs quickjs mystery-engine; do
+  printf '[{"ghsa_id":"GHSA-test-test-test","summary":"x","vulnerabilities":[{"package":{"name":"%s"},"patched_versions":"0.1.0"}]}]' "$n" > "$tmp/unk.json"
+  run "$tmp/unk.json"
+  if [ $rc -eq 2 ] && echo "$out" | grep -q "$n" && echo "$out" | grep -q 'GHSA-test-test-test'; then ok "unknown package $n exits 2 naming it"
+  else bad "unknown package $n: rc=$rc out=$out"; fi
+done
 printf '["not a dict"]' > "$tmp/nondict.json"
 run "$tmp/nondict.json"
 [ $rc -ne 0 ] && ok "non-dict advisory row fails closed" || bad "non-dict advisory row exited 0"
