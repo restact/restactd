@@ -557,6 +557,36 @@ mod tests {
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
     }
 
+    /// restact#416: `RESTACT_PG_ALLOW_PLAINTEXT` is parsed, not merely present.
+    /// `1`/`true`/`on`/`yes` (trimmed, case-insensitive) allow; `0`/`false`/`off`/`no`
+    /// refuse like unset; any other value refuses with an error naming the variable.
+    #[test]
+    fn plaintext_optout_is_parsed_not_just_present() {
+        let _g = ENV_LOCK.lock().expect("env lock");
+        let url = "postgres://u:p@h/db?sslmode=disable";
+        for v in ["1", "true", "on", "yes", " TRUE ", "On", "YES"] {
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", v);
+            assert!(connect_options(url).is_ok(), "{v:?} must allow plaintext");
+        }
+        for v in ["0", "false", "off", "no", " 0 ", "FALSE", "Off"] {
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", v);
+            assert!(connect_options(url).is_err(), "{v:?} must refuse plaintext");
+            let o = connect_options("postgres://u:p@h/db").expect("no sslmode defaults to require");
+            assert!(matches!(o.get_ssl_mode(), PgSslMode::Require), "{v:?} must default to require");
+        }
+        for v in ["", "  ", "2", "enabled", "maybe", "tru"] {
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", v);
+            for u in [url, "postgres://u:p@h/db", "postgres://u:p@h/db?sslmode=verify-full"] {
+                let e = connect_options(u).expect_err(&format!("{v:?} must refuse ({u})"));
+                assert!(
+                    e.to_string().contains("RESTACT_PG_ALLOW_PLAINTEXT"),
+                    "{v:?}: the error names the variable: {e}"
+                );
+            }
+        }
+        std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
+    }
+
     /// SEC-H2/P-H5 regression guard: a wedged future does not park the calling thread
     /// forever — `run_blocking` returns `TimedOut`. DB-free.
     #[test]
