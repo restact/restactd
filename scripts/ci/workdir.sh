@@ -15,7 +15,7 @@
 # the weekly wipe is in-job, no scheduled run; the compile cache ~/.cache/restactd never persists.
 # Test hooks (scripts/ci/test-workdir.sh): RESTACT_CI_VOLUME (default /restact-ci) and
 # RESTACT_CI_TEST_USED_PCT. Outputs: mode=volume|cache, wiped=none|init|weekly|size.
-set -euo pipefail
+set -Eeuo pipefail
 
 VOL="${RESTACT_CI_VOLUME:-/restact-ci}"
 cmd="${1:-}"; shift || true
@@ -33,6 +33,7 @@ GENV="${GITHUB_ENV:-/dev/null}"
 holder=""
 
 fallback() { # reason [warn]
+  trap - ERR
   [ -z "$holder" ] || kill "$holder" 2>/dev/null || true
   if [ "${2:-}" = warn ]; then echo "::warning::persistent workdir: $1; using rust-cache"
   else echo "::notice::persistent workdir: $1; using rust-cache"; fi
@@ -52,6 +53,13 @@ for d in "${HOME:-/nonexistent}/.cache/restactd" "${XDG_CACHE_HOME:-/nonexistent
 done
 : "${GITHUB_WORKSPACE:?}" "${GITHUB_SHA:?}"
 
+# Until the commit point (step 8) any failed command falls back to rust-cache; the volume is untrusted
+# input, so an error caused by its contents must never fail the job.
+trap 'fallback "error at line $LINENO" warn' ERR
+
+# git never runs anything the volume configures: no hooks, no fsmonitor.
+G() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+
 # ---- 1. volume present and writable
 [ -f "$VOL/.restact-ci-volume" ] || fallback "volume marker missing"
 probe="$VOL/.probe.$$"
@@ -59,53 +67,66 @@ probe="$VOL/.probe.$$"
 rm -f "$probe"
 
 # ---- 2. lock, held by a background process that outlives this step
-exec 9> "$VOL/.lock" || fallback "cannot open lock" warn
+for f in .lock EPOCH .state ws cargo; do
+  if [ -L "$VOL/$f" ]; then fallback "$f on the volume is a symlink" warn; fi
+done
+exec 9>> "$VOL/.lock"
 flock -n 9 || fallback "volume busy (another job holds the lock)" warn
-sleep 86400 &
+{ sleep 86400; } < /dev/null > /dev/null 2>&1 &
 holder=$!
 
 # ---- 3. wipe if due
 used_pct() {
   if [ -n "${RESTACT_CI_TEST_USED_PCT:-}" ]; then echo "$RESTACT_CI_TEST_USED_PCT"; return; fi
-  df --output=pcent "$VOL" | tail -1 | tr -dc '0-9' || echo 0
+  df --output=pcent "$VOL" | tail -1 | tr -dc '0-9'
 }
 wiped=none
 now="$(date +%s)"
 epoch=""
-[ ! -s "$VOL/EPOCH" ] || epoch="$(cat "$VOL/EPOCH")"
+if [ -e "$VOL/EPOCH" ]; then epoch="$(cat "$VOL/EPOCH")"; fi
 case "$epoch" in ''|*[!0-9]*) epoch="" ;; esac
+pct="$(used_pct)"
+case "$pct" in ''|*[!0-9]*) fallback "cannot read the volume's used percentage" warn ;; esac
 reason=""
 if [ -z "$epoch" ]; then
-  echo "$now" > "$VOL/EPOCH" || fallback "cannot write EPOCH" warn
+  echo "$now" > "$VOL/EPOCH"
   wiped=init
-elif [ "$(used_pct)" -ge 80 ]; then reason=size
+elif [ "$pct" -ge 80 ]; then reason=size
 elif [ "$weekly" = 1 ] && [ $((now - epoch)) -ge 604800 ]; then reason=weekly
 fi
 if [ -n "$reason" ]; then
-  find "$VOL" -mindepth 1 -maxdepth 1 ! -name .lock ! -name .restact-ci-volume -exec rm -rf {} + \
-    || fallback "wipe failed" warn
-  echo "$now" > "$VOL/EPOCH" || fallback "cannot write EPOCH" warn
+  # EPOCH goes last: a wipe that is cancelled or fails leaves it old, so the next job wipes again.
+  find "$VOL" -mindepth 1 -maxdepth 1 ! -name .lock ! -name .restact-ci-volume ! -name EPOCH -exec rm -rf {} +
+  rm -f "$VOL/EPOCH"
+  echo "$now" > "$VOL/EPOCH"
   wiped="$reason"
 fi
 
 # ---- 4. sync the persistent checkout
 P="$VOL/ws"
-if [ ! -d "$P/.git" ] || ! git -C "$P" rev-parse --git-dir >/dev/null 2>&1; then
+if [ ! -d "$P/.git" ] || [ -L "$P/.git" ] || ! G -C "$P" rev-parse --git-dir >/dev/null 2>&1; then
   rm -rf "$P"
-  if ! { mkdir -p "$P" && git init -q "$P"; }; then fallback "git init failed" warn; fi
+  mkdir -p "$P"
+  G init -q --template= "$P"
 fi
-find "$P/.git" -name '*.lock' -type f -delete 2>/dev/null || true
-eph_head="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
-git -C "$P" fetch -q --no-tags --depth=1 "$GITHUB_WORKSPACE" HEAD || fallback "fetch failed" warn
-git -C "$P" checkout -q --force --detach FETCH_HEAD || fallback "checkout failed" warn
-head="$(git -C "$P" rev-parse HEAD)"
+# Reset anything the volume could configure, then clear flags that hide worktree changes.
+rm -rf "$P/.git/hooks" "$P/.git/config" "$P/.git/info/attributes"
+G init -q --template= "$P"
+find "$P/.git" -name '*.lock' -type f -delete
+G -C "$P" ls-files -z | xargs -0 -r git -C "$P" -c core.hooksPath=/dev/null -c core.fsmonitor=false update-index --no-skip-worktree --no-assume-unchanged
+eph_head="$(G -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+G -C "$P" fetch -q --no-tags --depth=1 "$GITHUB_WORKSPACE" HEAD
+G -C "$P" checkout -q --force --detach FETCH_HEAD
+head="$(G -C "$P" rev-parse HEAD)"
 { [ "$head" = "$GITHUB_SHA" ] && [ "$head" = "$eph_head" ]; } || fallback "HEAD $head is not $GITHUB_SHA / $eph_head" warn
+# Prove the tree is the PR's: compare against the ephemeral clone's index, whose stat data cannot match.
+G --git-dir="$GITHUB_WORKSPACE/.git" --work-tree="$P" diff --quiet --no-ext-diff HEAD || fallback "persistent tree differs from the checkout" warn
 
 # ---- 5. clean (the three target roots survive)
-for t in target examples/*/target sdk/rust/target; do
-  [ ! -L "$P/$t" ] || rm -f "$P/$t"
+for t in "$P"/target "$P"/examples/*/target "$P"/sdk/rust/target; do
+  if [ -L "$t" ]; then rm -f "$t"; fi
 done
-git -C "$P" clean -ffdxq -e /target/ -e '/examples/*/target/' -e '/sdk/rust/target/' || fallback "clean failed" warn
+G -C "$P" clean -ffdxq -e /target/ -e '/examples/*/target/' -e '/sdk/rust/target/'
 
 # ---- 6. scrub the kept target roots: only cargo build state survives
 scrub_root() { # a target root
@@ -134,13 +155,11 @@ if [ -n "$(find "$P" -path "$P/.git" -prune -o \( -name '*.cwasm' -o -name test-
   fallback "scrub left compile-cache files" warn
 fi
 
-# ---- 7. cargo home: registry and git on the volume, bin stays in the pod
-CH="${CARGO_HOME:-$HOME/.cargo}"
-mkdir -p "$VOL/cargo/registry" "$VOL/cargo/git" "$CH" || fallback "cannot create cargo dirs" warn
-for d in registry git; do
-  rm -rf "${CH:?}/$d"
-  ln -s "$VOL/cargo/$d" "$CH/$d" || fallback "cannot link cargo $d" warn
+# ---- 7. cargo home dirs on the volume (linked into the pod only after the swap)
+for d in "$VOL/cargo" "$VOL/cargo/registry" "$VOL/cargo/git"; do
+  if [ -L "$d" ]; then rm -f "$d"; fi
 done
+mkdir -p "$VOL/cargo/registry" "$VOL/cargo/git"
 
 # ---- 8. commit point: swap the workspace for a symlink to the checkout
 cd /
@@ -149,7 +168,15 @@ if ! ln -s "$P" "$GITHUB_WORKSPACE"; then
   mv "$GITHUB_WORKSPACE.eph" "$GITHUB_WORKSPACE" || true
   fallback "cannot link the workspace" warn
 fi
+# Past the commit point: failures are loud.
+trap - ERR
 rm -rf "$GITHUB_WORKSPACE.eph"
+CH="${CARGO_HOME:-$HOME/.cargo}"
+mkdir -p "$CH"
+for d in registry git; do
+  rm -rf "${CH:?}/$d"
+  ln -s "$VOL/cargo/$d" "$CH/$d"
+done
 
 # ---- 9. report
 echo "CARGO_INCREMENTAL=1" >> "$GENV"
@@ -157,6 +184,7 @@ echo "CARGO_INCREMENTAL=1" >> "$GENV"
   echo "mode=volume"
   echo "wiped=$wiped"
 } >> "$OUT"
+rm -f "$VOL/.state"
 {
   echo "job=${GITHUB_JOB:-}"
   echo "run=${GITHUB_RUN_ID:-}"
@@ -164,5 +192,5 @@ echo "CARGO_INCREMENTAL=1" >> "$GENV"
   echo "event=$GITHUB_EVENT_NAME"
   echo "time=$now"
   echo "wipe=$wiped"
-} > "$VOL/.state" || true
+} > "$VOL/.state"
 echo "persistent workdir: HEAD=$head wiped=$wiped $(df -h "$VOL" | tail -1)"
