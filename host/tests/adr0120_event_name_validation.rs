@@ -1,6 +1,6 @@
 //! restact#408 / ADR-0120 D2 (tests first): an event name is 1-128 bytes with no control
 //! characters; `event.publish` from a wasm verb refuses anything else with
-//! `invalid-input` (HTTP 400). Black-box over the real binary and the JS tier, on BOTH
+//! `invalid-input` (HTTP 422 through the verb error mapping). Black-box over the real binary and the JS tier, on BOTH
 //! executor backends (in-process and `RESTACT_ISOLATION=process`, whose captured events
 //! the parent republishes). Also pins the end-to-end symptom: an open SSE client on the
 //! topic still receives a following good event.
@@ -50,7 +50,8 @@ fn names_refused(isolation: bool) {
         ("129 bytes", "a".repeat(129)),
         ("NUL", "\u{0}".to_string()),
     ] {
-        assert_eq!(publish(&host, &bad), 400, "a {label} event name must be refused as invalid-input (isolation={isolation})");
+        // The publish fails `invalid-input`, which the verb surfaces as 422 through the draft's Errors mapping.
+        assert_eq!(publish(&host, &bad), 422, "a {label} event name must be refused as invalid-input (isolation={isolation})");
     }
 }
 
