@@ -2825,19 +2825,74 @@ pub(super) fn acl_owner_of(attrs: &BTreeMap<String, String>, creator: Option<&st
     }
 }
 
+/// One captured `store_fault`: the fully rendered (escaped) stderr record and the bare io cause.
+type FaultRecord = (String, String);
+
 thread_local! {
-    /// `Some` while a caller runs under [`capture_store_fault`]; the inner `Option` is the
-    /// first io cause [`store_fault`] saw.
-    static STORE_FAULT_CAPTURE: std::cell::RefCell<Option<Option<String>>> = const { std::cell::RefCell::new(None) };
+    /// `Some` while a caller runs under [`capture_store_fault`]: every fault seen, in order.
+    static STORE_FAULT_CAPTURE: std::cell::RefCell<Option<Vec<FaultRecord>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Run `f` (synchronous, same thread) with [`store_fault`]'s stderr line suppressed, and return
-/// the first io cause it would have logged. The caller must then log exactly one record that
-/// carries that cause, so a failure is never recorded twice (restact#205).
-pub(crate) fn capture_store_fault<T>(f: impl FnOnce() -> T) -> (T, Option<String>) {
-    let prev = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().replace(None));
+/// Log a rendered record, or hand it to the enclosing capture when one is active.
+fn emit_fault_record(rec: FaultRecord) {
+    let rec = STORE_FAULT_CAPTURE.with(|c| match c.borrow_mut().as_mut() {
+        Some(v) => {
+            v.push(rec);
+            None
+        }
+        None => Some(rec),
+    });
+    if let Some((line, _)) = rec {
+        tracing::warn!("{line}");
+    }
+}
+
+/// What a captured closure's value says about failure (`Err` = the caller will log one record).
+pub(crate) trait FaultOutcome {
+    fn failed(&self) -> bool;
+}
+impl<T, E> FaultOutcome for Result<T, E> {
+    fn failed(&self) -> bool {
+        self.is_err()
+    }
+}
+impl FaultOutcome for () {
+    fn failed(&self) -> bool {
+        false
+    }
+}
+
+/// Restores the previous capture state on every exit (a panic included, cf. `HookDepthGuard`)
+/// and re-emits whatever the capture still holds, so no fault is ever silenced.
+struct CaptureGuard {
+    prev: Option<Vec<FaultRecord>>,
+    taken: Vec<FaultRecord>,
+    done: bool,
+}
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        let mine = STORE_FAULT_CAPTURE.with(|c| std::mem::replace(&mut *c.borrow_mut(), self.prev.take()));
+        let leftover = if self.done { std::mem::take(&mut self.taken) } else { mine.unwrap_or_default() };
+        for rec in leftover {
+            emit_fault_record(rec);
+        }
+    }
+}
+
+/// Run `f` (synchronous, same thread) with [`store_fault`]'s stderr lines held back. If `f`
+/// FAILED (`Err`), the caller will log one record for it: the last fault is that failure's own
+/// cause and is returned for the caller to fold in, and every earlier fault is still logged.
+/// If `f` succeeded (or panicked), every fault is logged as `store_fault` would have, so a
+/// fault the caller does not own (a lifecycle hook's) is never swallowed (restact#205).
+pub(crate) fn capture_store_fault<T: FaultOutcome>(f: impl FnOnce() -> T) -> (T, Option<String>) {
+    let prev = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().replace(Vec::new()));
+    let mut guard = CaptureGuard { prev, taken: Vec::new(), done: false };
     let out = f();
-    let cause = STORE_FAULT_CAPTURE.with(|c| std::mem::replace(&mut *c.borrow_mut(), prev)).flatten();
+    let mut mine = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let cause = if out.failed() { mine.pop().map(|(_, cause)| cause) } else { None };
+    guard.taken = mine;
+    guard.done = true;
+    drop(guard);
     (out, cause)
 }
 
@@ -2845,21 +2900,10 @@ pub(crate) fn capture_store_fault<T>(f: impl FnOnce() -> T) -> (T, Option<String
 /// fixed `503` message (a store error can name internal hosts); the error goes to the
 /// log with the escaped path and no record content.
 pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeError {
-    // Inside `capture_store_fault` the caller owns the one stderr record for this failure
-    // (the deploy's auto-create warning), so the cause is handed over instead of logged.
-    let captured = STORE_FAULT_CAPTURE.with(|c| match c.borrow_mut().as_mut() {
-        Some(slot) => {
-            slot.get_or_insert_with(|| e.to_string());
-            true
-        }
-        None => false,
-    });
-    if !captured {
-        tracing::warn!(
-            "object store {op} failed for '{}': {e}",
-            crate::egress::escape_field(path)
-        );
-    }
+    emit_fault_record((
+        format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)),
+        e.to_string(),
+    ));
     InvokeError::Unavailable(format!("the object store could not be {}", if op == "read" { "read" } else { "written" }))
 }
 
