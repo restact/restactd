@@ -336,9 +336,11 @@ fn wasmtimes_cache_crate_is_not_in_the_resolved_dependency_graph() {
     // `cargo tree -i` exits non-zero with "did not match any packages" when the crate is not in
     // the graph. Over the whole workspace, so a future member that re-enables the feature (cargo
     // unifies features across members) is caught. Any other failure is a broken probe, not a pass.
+    // Not `--offline`: a CI job that built only some members has not fetched every member's
+    // dependencies, so the probe must be able to fetch (restact#403). `--locked` keeps it read-only.
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = std::process::Command::new(&cargo)
-        .args(["tree", "--offline", "-e", "normal,build", "--workspace", "-i", "wasmtime-internal-cache"])
+        .args(["tree", "--locked", "-e", "normal,build", "--workspace", "-i", "wasmtime-internal-cache"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("run cargo tree");

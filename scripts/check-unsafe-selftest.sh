@@ -20,10 +20,9 @@ run_guard() { # $1 = crate dir
 
 # The guard compiles the crate with rustc (counting unsafe_code diagnostics), so each copy lives in
 # its own tiny workspace (`restact-cwasm` inherits edition/license/rust-version from it) with the
-# repo's Cargo.lock, offline. One target directory is shared by every case, so wasmtime is built
+# repo's Cargo.lock. One target directory is shared by every case, so wasmtime is built
 # once (the first run is slow; later runs reuse it).
 export CARGO_TARGET_DIR="${CHECK_UNSAFE_TARGET_DIR:-$ROOT/target/check-unsafe-selftest}"
-export CARGO_NET_OFFLINE=true
 
 fresh() { # $1 = variant name; prints the crate copy's path ($work/<name>/cwasm)
   local w="$work/$1" d="$work/$1/cwasm"
@@ -271,6 +270,25 @@ expect_fail "$d" "a [build-dependencies] table"
 d="$(fresh target_build_dependencies)"
 printf "\n[target.'cfg(unix)'.build-dependencies]\ncc = \"1\"\n" >>"$d/Cargo.toml"
 expect_fail "$d" "a [target.'cfg(unix)'.build-dependencies] table"
+
+# 28. cargo fails before compiling anything (a cold registry that cannot fetch, restact#403): the
+# guard must say cargo failed, show cargo's stderr, and not blame the diagnostic counts.
+d="$(fresh cargo_fails)"
+realcargo="$(command -v cargo)"
+mkdir -p "$work/fakebin"
+cat >"$work/fakebin/cargo" <<SH
+#!/bin/sh
+if [ "\$1" = rustc ]; then echo 'error: no matching package named wasmtime found' >&2; exit 101; fi
+exec "$realcargo" "\$@"
+SH
+chmod +x "$work/fakebin/cargo"
+if PATH="$work/fakebin:$PATH" run_guard "$d"; then bad "cargo_fails: the guard PASSED when cargo never compiled the crate"; else echo "ok (fails as required): cargo fails before compiling"; fi
+grep -q 'did not compile .*cwasm' "$work/out.log" || bad "cargo_fails: the guard must print 'did not compile <dir>'"
+grep -q 'no matching package named wasmtime found' "$work/out.log" || bad "cargo_fails: the guard must show cargo's stderr"
+if grep -q 'the compiler reports 0' "$work/out.log"; then bad "cargo_fails: the guard blamed the diagnostic counts for a cargo failure"; fi
+
+# 29. the compile must be able to fetch: no --offline
+if grep -q -- '--offline' "$GUARD"; then bad "check-unsafe.sh must not pass --offline (a cold registry must fetch)"; fi
 
 [ "$fail" = 0 ] && echo "check-unsafe-selftest: ok"
 exit "$fail"
