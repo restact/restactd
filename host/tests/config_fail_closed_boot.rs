@@ -278,10 +278,21 @@ fn a_garbage_egress_loopback_switch_refuses_boot() {
 }
 
 /// `=0` is falsy: a loopback allowlist entry without the acknowledgement stays fatal.
+#[cfg(unix)]
 #[test]
 fn a_falsy_egress_loopback_switch_does_not_acknowledge() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // The ADR-0094 D8 interlock needs a secrets mount before it reaches the loopback rule.
+    let dir = tempfile::tempdir().expect("secrets dir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
+    let file = dir.path().join("secrets.json");
+    std::fs::write(&file, b"{}").expect("secrets file");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    let url = format!("file:{}", file.display());
     assert_refuses_boot(
         &[
+            ("RESTACT_SECRETS_URL", url.as_str()),
+            ("RESTACT_SECRETS_MOUNT", "ws/{ws}/secrets/{name}"),
             ("RESTACT_EGRESS_ALLOW", "127.0.0.1:9099"),
             ("RESTACT_EGRESS_CONNECTOR_PREFIX", "ws/{ws}/connectors"),
             ("RESTACT_EGRESS_ALLOW_LOOPBACK", "0"),

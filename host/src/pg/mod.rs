@@ -472,6 +472,12 @@ async fn connect_pool_with_retry(
     Err(last)
 }
 
+/// Parse `RESTACT_PG_ALLOW_PLAINTEXT` (restact#416): `1`/`true`/`on`/`yes` allow;
+/// unset or `0`/`false`/`off`/`no` refuse; anything else is an error.
+fn plaintext_optout() -> io::Result<bool> {
+    crate::env_switch("RESTACT_PG_ALLOW_PLAINTEXT").map_err(io::Error::other)
+}
+
 /// Parse the DSN and apply the host connection policy (ADR-0050): fail-safe TLS — no
 /// SILENT plaintext downgrade — plus a server-side `statement_timeout`.
 ///
@@ -479,7 +485,7 @@ async fn connect_pool_with_retry(
 /// idempotency results) crosses this link, so we never transmit it in plaintext by
 /// accident. If the DSN names no `sslmode`, default to `require` (encrypt; refuse a
 /// plaintext-only server). The plaintext-permitting modes (`disable`/`allow`/`prefer`)
-/// are refused unless `RESTACT_PG_ALLOW_PLAINTEXT` is set — the local-loopback / dev /
+/// are refused unless `RESTACT_PG_ALLOW_PLAINTEXT` is true (`1`/`true`/`on`/`yes`) — the local-loopback / dev /
 /// CI case (a throwaway `postgres:16` offers no TLS), where we then default to `prefer`
 /// so the connection still succeeds. `require` encrypts but does NOT verify the server
 /// certificate; `verify-full` (with a CA) is recommended for MITM protection.
@@ -487,19 +493,6 @@ async fn connect_pool_with_retry(
 /// `statement_timeout` (review SEC-H2/P-H5) bounds any single statement — a stuck body
 /// write OR an advisory-lock acquire waiting too long on a contended key — so a wedged
 /// operation can't pin a connection or stall a hot key cluster-wide forever.
-/// Parse `RESTACT_PG_ALLOW_PLAINTEXT` (restact#416): `1`/`true`/`on`/`yes` allow;
-/// unset or `0`/`false`/`off`/`no` refuse; anything else is an error.
-fn plaintext_optout() -> io::Result<bool> {
-    let Ok(v) = std::env::var("RESTACT_PG_ALLOW_PLAINTEXT") else { return Ok(false) };
-    match v.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "on" | "yes" => Ok(true),
-        "0" | "false" | "off" | "no" => Ok(false),
-        _ => Err(io::Error::other(format!(
-            "RESTACT_PG_ALLOW_PLAINTEXT={v:?} is not a boolean; use 1/true/on/yes or 0/false/off/no"
-        ))),
-    }
-}
-
 fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
     let allow_plaintext = plaintext_optout()?;
     let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
