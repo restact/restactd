@@ -33,6 +33,9 @@ GENV="${GITHUB_ENV:-/dev/null}"
 holder=""
 
 fallback() { # reason [warn]
+  # Only the main shell falls back; a subshell (a $(...) or pipeline stage) just fails and the
+  # main shell's ERR trap sees the non-zero status.
+  [ "$BASHPID" = "$$" ] || exit 1
   trap - ERR
   [ -z "$holder" ] || kill "$holder" 2>/dev/null || true
   if [ "${2:-}" = warn ]; then echo "::warning::persistent workdir: $1; using rust-cache"
@@ -62,8 +65,7 @@ G() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
 
 # ---- 1. volume present and writable
 [ -f "$VOL/.restact-ci-volume" ] || fallback "volume marker missing"
-probe="$VOL/.probe.$$"
-{ : > "$probe"; } 2>/dev/null || fallback "volume not writable"
+probe="$(mktemp -p "$VOL" .probe.XXXXXX 2>/dev/null)" || fallback "volume not writable"
 rm -f "$probe"
 
 # ---- 2. lock, held by a background process that outlives this step
@@ -72,7 +74,8 @@ for f in .lock EPOCH .state ws cargo; do
 done
 exec 9>> "$VOL/.lock"
 flock -n 9 || fallback "volume busy (another job holds the lock)" warn
-{ sleep 86400; } < /dev/null > /dev/null 2>&1 &
+# shellcheck disable=SC2217  # the redirects detach the holder's stdio; it only keeps fd 9 open
+sleep 86400 < /dev/null > /dev/null 2>&1 &
 holder=$!
 
 # ---- 3. wipe if due
@@ -129,20 +132,29 @@ done
 G -C "$P" clean -ffdxq -e /target/ -e '/examples/*/target/' -e '/sdk/rust/target/'
 
 # ---- 6. scrub the kept target roots: only cargo build state survives
+has_state() { # a dir holding a .fingerprint two levels down (no pipeline: SIGPIPE under pipefail)
+  local t found; t="$(mktemp)"
+  find "$1" -mindepth 2 -maxdepth 2 -type d -name .fingerprint -print -quit > "$t"
+  if [ -s "$t" ]; then found=0; else found=1; fi
+  rm -f "$t"; return "$found"
+}
 scrub_root() { # a target root
   local r="$1" e b
   [ -d "$r" ] || return 0
   # profile output dirs (hold .fingerprint/): drop every non-directory (uplifts, .d, .cargo-lock)
+  local list; list="$(mktemp)"
+  find "$r" -type d -name .fingerprint -prune > "$list"
   while IFS= read -r fp; do
-    find "$(dirname "$fp")" -mindepth 1 -maxdepth 1 ! -type d -exec rm -f {} +
-  done < <(find "$r" -type d -name .fingerprint -prune)
+    find "${fp%/*}" -mindepth 1 -maxdepth 1 ! -type d -exec rm -f {} +
+  done < "$list"
+  rm -f "$list"
   # root level: keep only known state
   for e in "$r"/* "$r"/.[!.]*; do
     [ -e "$e" ] || [ -L "$e" ] || continue
-    b="$(basename "$e")"
+    b="${e##*/}"
     case "$b" in CACHEDIR.TAG|.rustc_info.json) continue ;; esac
     if [ -d "$e" ] && [ ! -L "$e" ] && { [ -e "$e/CACHEDIR.TAG" ] || [ -d "$e/.fingerprint" ] \
-        || find "$e" -mindepth 2 -maxdepth 2 -type d -name .fingerprint -print -quit | grep -q .; }; then
+        || has_state "$e"; }; then
       continue
     fi
     rm -rf "$e"
@@ -151,9 +163,10 @@ scrub_root() { # a target root
 for r in "$P/target" "$P"/examples/*/target "$P/sdk/rust/target"; do scrub_root "$r"; done
 find "$P" -path "$P/.git" -prune -o -name '*.cwasm' -exec rm -rf {} +
 find "$P" -path "$P/.git" -prune -o -name test-compile-cache -exec rm -rf {} + 2>/dev/null || true
-if [ -n "$(find "$P" -path "$P/.git" -prune -o \( -name '*.cwasm' -o -name test-compile-cache \) -print -quit)" ]; then
-  fallback "scrub left compile-cache files" warn
-fi
+left="$(mktemp)"
+find "$P" -path "$P/.git" -prune -o \( -name '*.cwasm' -o -name test-compile-cache \) -print -quit > "$left"
+if [ -s "$left" ]; then fallback "scrub left compile-cache files" warn; fi
+rm -f "$left"
 
 # ---- 7. cargo home dirs on the volume (linked into the pod only after the swap)
 for d in "$VOL/cargo" "$VOL/cargo/registry" "$VOL/cargo/git"; do
