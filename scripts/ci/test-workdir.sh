@@ -27,15 +27,32 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/workdir-test.XXXXXX")"
 VBASE="$T"
 if [ -d /dev/shm ] && [ -w /dev/shm ]; then VBASE="$(mktemp -d /dev/shm/workdir-test.XXXXXX)"; fi
 
-release_locks() { # kill every process holding a fake-volume lock open (the attach step leaves one)
-  local f p
+kill_holders() { # kill by PID every process of ours holding $1 open (no fuser/psmisc: not in the runner image)
+  local lk l pid; lk="$(readlink -f "$1")"
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    pid="${l#/proc/}"; pid="${pid%%/*}"
+    kill "$pid" 2>/dev/null || true
+  done < <(find /proc/[0-9]*/fd -maxdepth 1 -lname "$lk" 2>/dev/null)
+}
+release_locks() { # free every fake-volume lock (the attach step leaves a background holder) and assert it is free
+  local f i
   for f in "$VBASE"/*/.lock; do
     [ -e "$f" ] || continue
-    fuser -k "$f" >/dev/null 2>&1 || true
+    kill_holders "$f"
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      flock -n "$f" true 2>/dev/null && break
+      sleep 0.1
+    done
+    flock -n "$f" true 2>/dev/null || bad "lock $f still held after its holder was killed"
   done
-  for p in $(jobs -p); do kill "$p" 2>/dev/null || true; done
+  for i in $(jobs -p); do kill "$i" 2>/dev/null || true; done
 }
-cleanup() { release_locks; rm -rf "$T"; [ "$VBASE" = "$T" ] || rm -rf "$VBASE"; }
+cleanup() {
+  release_locks
+  chmod -R u+rwx "$T" "$VBASE" 2>/dev/null || true
+  rm -rf "$T"; [ "$VBASE" = "$T" ] || rm -rf "$VBASE"
+}
 trap cleanup EXIT
 
 if [ ! -f "$WORKDIR_SH" ]; then
@@ -280,6 +297,109 @@ if command -v cargo >/dev/null 2>&1; then
   else bad "freshness case needs a successful attach (mode='$(out mode)')"; fi
 else echo "skip cargo freshness (no cargo)"; fi
 
+# ---------------------------------------------------------------- errors during prep fall back (never exit 1)
+primed() { new_run "$C1"; new_vol; attach; release_locks; P="$VOL/ws"; new_run "$1"; }  # ws exists; sets up the next job
+no_pointing_into_vol() { # the pod's cargo home must not be left pointing into the volume after a fallback
+  local x; for x in registry git; do
+    case "$(readlink "$RUN/home/.cargo/$x" 2>/dev/null)" in "$VOL"/*) return 1 ;; esac
+  done
+}
+new_run "$C1"; new_vol; mkdir -p "$VOL/EPOCH"; attach
+expect_cache "EPOCH that is a directory -> fallback, exit 0"
+release_locks
+
+if [ "$(id -u)" != 0 ]; then
+  primed "$C1"; mkdir -p "$P/target/debug/.fingerprint/x" "$P/target/odd/sub"; : > "$P/target/odd/sub/f"; chmod 000 "$P/target/odd"
+  attach; chmod 755 "$P/target/odd" 2>/dev/null
+  expect_cache "an unremovable path under a target root -> fallback, exit 0"
+  no_pointing_into_vol && ok "prep error: cargo home not left pointing into the volume" || bad "prep error: cargo home not left pointing into the volume"
+  release_locks
+
+  # failed swap: the workspace's parent is read-only, so mv fails after every earlier step succeeded
+  new_run "$C1"; new_vol; chmod 555 "$RUN/work"; attach; chmod 755 "$RUN/work"
+  expect_cache "failed workspace swap -> fallback, exit 0"
+  no_pointing_into_vol && ok "failed swap: ~/.cargo/{registry,git} not left pointing into the volume" || bad "failed swap: ~/.cargo/{registry,git} not left pointing into the volume"
+  release_locks
+else echo "skip prep-error and failed-swap cases (root)"; fi
+
+# ---------------------------------------------------------------- corrupt persistent repo
+corrupt_case() { # description, then a command run in $P
+  primed "$C2"; ( cd "$P" && "$@" ) 2>/dev/null
+  attach
+  if [ "$RC" = 0 ] && { [ "$(out mode)" = cache ] || { [ "$(out mode)" = volume ] && [ "$(git -C "$VOL/ws" rev-parse HEAD)" = "$C2" ]; }; }; then
+    ok "corrupt ws/.git ($DESC) -> re-init or fallback"
+  else bad "corrupt ws/.git ($DESC) -> re-init or fallback (rc=$RC mode='$(out mode)')"; fi
+  release_locks
+}
+DESC="garbage HEAD";    corrupt_case sh -c 'echo garbage > .git/HEAD'
+DESC="garbage config";  corrupt_case sh -c 'echo "[broken" > .git/config'
+DESC="trashed objects"; corrupt_case sh -c 'find .git/objects -type f -exec truncate -s0 {} +; : > .git/index'
+
+# ---------------------------------------------------------------- the HEAD check has teeth
+new_run "$C1"; new_vol; SHA="$C2"; attach
+expect_cache "GITHUB_SHA that is not the checkout's commit -> fallback"
+release_locks
+
+# ---------------------------------------------------------------- the volume is untrusted input
+new_run "$C1"; new_vol; echo precious > "$RUN/victim"; ln -s "$RUN/victim" "$VOL/.lock"; attach
+[ "$(cat "$RUN/victim")" = precious ] && ok ".lock symlinked outside the volume: the target file is untouched" || bad ".lock symlinked outside the volume: the target file is untouched"
+[ "$RC" = 0 ] && ok ".lock symlink: exit 0 (fallback or recreated lock)" || bad ".lock symlink: exit 0 (rc=$RC)"
+release_locks; rm -f "$VOL/.lock"
+
+primed "$C2"
+mkdir -p "$P/.git/hooks"
+for h in post-checkout post-merge reference-transaction; do
+  printf '#!/bin/sh\ntouch "%s/hook-%s"\n' "$T" "$h" > "$P/.git/hooks/$h"; chmod +x "$P/.git/hooks/$h"
+done
+printf '[core]\n\tfsmonitor = touch %s/hook-fsmonitor\n\thooksPath = %s/.git/hooks\n' "$T" "$P" >> "$P/.git/config"
+attach
+ls "$T"/hook-* >/dev/null 2>&1 && bad "planted git hooks/fsmonitor in the volume ran: $(printf '%s ' "$T"/hook-*)" || ok "planted git hooks and core.fsmonitor in the volume never run"
+[ "$RC" = 0 ] && ok "planted hooks: exit 0" || bad "planted hooks: exit 0 (rc=$RC)"
+release_locks
+
+poison_case() { # description, then commands run in $P to plant poison before the job at $C2
+  primed "$C2"; ( cd "$P" && "$@" ) >/dev/null 2>&1
+  attach
+  if [ "$RC" != 0 ]; then bad "$DESC: exit 0 (rc=$RC)"; release_locks; return; fi
+  if [ "$(out mode)" = cache ]; then ok "$DESC -> fallback"; release_locks; return; fi
+  local f diffs=""
+  for f in Cargo.toml Cargo.lock src/main.rs src/other.rs .gitignore; do
+    git -C "$ORIGIN" show "$C2:$f" 2>/dev/null | cmp -s - "$VOL/ws/$f" || diffs="$diffs $f"
+  done
+  [ -z "$diffs" ] && ok "$DESC -> tree matches the PR" || bad "$DESC -> mode=volume with poisoned content:$diffs"
+  release_locks
+}
+DESC="skip-worktree tracked file poisoned"; poison_case sh -c 'git update-index --skip-worktree src/other.rs; echo POISON > src/other.rs'
+DESC="assume-unchanged tracked file poisoned"; poison_case sh -c 'git update-index --assume-unchanged Cargo.lock; echo POISON > Cargo.lock'
+DESC="plain modified tracked file"; poison_case sh -c 'echo POISON > Cargo.toml'
+
+# ---------------------------------------------------------------- wipe is restartable
+if [ "$(id -u)" != 0 ]; then
+  new_run "$C1"; new_vol; attach; release_locks
+  echo "$(( $(date +%s) - 691200 ))" > "$VOL/EPOCH"; before="$(cat "$VOL/EPOCH")"
+  mkdir -p "$VOL/stuck/sub"; : > "$VOL/stuck/sub/f"; chmod 000 "$VOL/stuck"   # the wipe cannot finish
+  new_run "$C1"; attach --weekly-wipe
+  chmod 755 "$VOL/stuck"
+  expect_cache "a wipe that cannot finish -> fallback"
+  [ "$(cat "$VOL/EPOCH" 2>/dev/null)" = "$before" ] && ok "an unfinished wipe leaves EPOCH old (deleted last, so the next job retries)" || bad "an unfinished wipe leaves EPOCH old (got '$(cat "$VOL/EPOCH" 2>/dev/null)')"
+  release_locks
+  new_run "$C1"; attach --weekly-wipe
+  [ "$RC" = 0 ] && [ "$(out wiped)" = weekly ] && [ ! -e "$VOL/stuck" ] && ok "the next job completes the wipe" || bad "the next job completes the wipe (rc=$RC wiped='$(out wiped)')"
+  release_locks
+fi
+# What a correctly ordered, cancelled wipe leaves: leftovers plus the old EPOCH. The next job wipes.
+new_run "$C1"; new_vol; : > "$VOL/leftover"; echo "$(( $(date +%s) - 691200 ))" > "$VOL/EPOCH"
+attach --weekly-wipe
+[ "$(out wiped)" = weekly ] && [ ! -e "$VOL/leftover" ] && ok "old EPOCH with leftovers -> the wipe runs again" || bad "old EPOCH with leftovers -> the wipe runs again"
+release_locks
+
+# ---------------------------------------------------------------- unparseable usage reading
+new_run "$C1"; new_vol; : > "$VOL/canary"; date +%s > "$VOL/EPOCH"
+ATTACH_ENV=(RESTACT_CI_TEST_USED_PCT=garbage); attach; ATTACH_ENV=()
+expect_cache "unparseable used-% -> fallback to cache, not a silent no-wipe"
+[ -e "$VOL/canary" ] && ok "unparseable used-%: nothing wiped" || bad "unparseable used-%: nothing wiped"
+release_locks
+
 fi # have_script
 
 # ---------------------------------------------------------------- static guard on ci.yml
@@ -307,8 +427,13 @@ for n, j in wf["jobs"].items():
     a, s = att[0], steps[att[0]]
     if not (co[0] < a < rc[0]): errs.append(f"{n}: order must be checkout < attach < rust-cache")
     cond = norm(s.get("if", ""))
-    if "github.event_name == 'pull_request'" not in cond or "push" in cond or "workflow_dispatch" in cond:
-        errs.append(f"{n}: attach step must be gated to pull_request only (if: {cond!r})")
+    clauses = [c.strip() for c in cond.split("&&")]
+    ev = [c for c in clauses if "github.event_name" in c]
+    bad_if = (not cond or "||" in cond or ev != ["github.event_name == 'pull_request'"]
+              or any(("github.ref" in c or "refs/heads" in c or re.search(r"\bpush\b", c)
+                      or "workflow_dispatch" in c) for c in clauses))
+    if bad_if:
+        errs.append(f"{n}: attach step if: must AND github.event_name == 'pull_request' and name no push/main/ref/OR (got {cond!r})")
     if "dependabot" not in cond: errs.append(f"{n}: attach step must exclude dependabot PRs")
     if "attach" not in str(s["run"]): errs.append(f"{n}: step must run `workdir.sh attach`")
     if s.get("id") != "ws": errs.append(f"{n}: attach step must have id: ws")
@@ -328,6 +453,8 @@ for f in tracked:
     if f in allowed or not p.is_file() or f.startswith((".superpowers/", ".claude/", "graft/")): continue
     try: txt = p.read_text()
     except Exception: continue
+    if f == ".github/workflows/ci.yml":  # a header comment may name the volume; code may not
+        txt = "\n".join(re.sub(r"(^|\s)#.*", "", l) for l in txt.splitlines())
     if "/restact-ci" in txt: errs.append(f"{f}: /restact-ci may appear only in workdir.sh and its test")
 for e in errs: print("FAIL static guard:", e)
 if not errs: print("ok   static guard: five arc-restact jobs gated, rust-cache conditioned, /restact-ci confined")
