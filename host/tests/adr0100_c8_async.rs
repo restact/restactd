@@ -38,13 +38,16 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use c8_support::{
-    attr_int, attr_str, base_env, bearer, collect, deploy_js, dump, end_ns, flags, links,
+    attr_int, attr_str, base_env, bearer, collect, deploy_js, deploy_js_with_fuel, dump, end_ns, flags, links,
     parent_span_id, send, span_id, spans_in, start_js_host, Tp, FLAG_HAS_IS_REMOTE, FLAG_IS_REMOTE,
 };
 use otlp_stub::{span_name, spans, trace_id, OtlpStub, Recorded};
 
 const SPIN_JS: &str =
     r#"function invoke(i){ var e = Date.now() + 1500; var n = 0; while (Date.now() < e) { n++; } return "spun:" + n; }"#;
+/// Fuel for `SPIN_JS`: the 1.5 s wall spin, not the default 200 M fuel, must end it (the
+/// server ceiling is 100 G).
+const SPIN_FUEL: u64 = 100_000_000_000;
 const QUICK_JS: &str = r#"function invoke(i){ return "quick"; }"#;
 
 fn now_ns() -> u64 {
@@ -189,7 +192,7 @@ fn c8_pin10a_async_continuation_is_a_linked_new_root_and_the_202_ends_at_respons
     let stub = OtlpStub::start();
     let Some(mut host) = start_js_host(base_env(&stub)) else { return };
     let tok = bearer();
-    deploy_js(&host.base, &tok, "c8pinten/{id}:spin", "action", SPIN_JS);
+    deploy_js_with_fuel(&host.base, &tok, "c8pinten/{id}:spin", "action", SPIN_FUEL, SPIN_JS);
     let (loc, at) = kick(&host.base, &tok, "c8pinten/a:spin", None);
     wait_done(&host.base, &tok, &loc);
     let reqs = collect(&stub, &mut host);
@@ -206,7 +209,7 @@ fn c8_pin10b_grafted_kickoff_continuation_links_to_the_grafted_trace() {
     let stub = OtlpStub::start();
     let Some(mut host) = start_js_host(base_env(&stub)) else { return };
     let tok = bearer();
-    deploy_js(&host.base, &tok, "c8pintenb/{id}:spin", "action", SPIN_JS);
+    deploy_js_with_fuel(&host.base, &tok, "c8pintenb/{id}:spin", "action", SPIN_FUEL, SPIN_JS);
     let tp = Tp::new(10, 2);
     let (loc, at) = kick(&host.base, &tok, "c8pintenb/a:spin", Some(&tp));
     wait_done(&host.base, &tok, &loc);
