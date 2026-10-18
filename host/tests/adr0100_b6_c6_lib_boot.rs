@@ -1048,7 +1048,7 @@ fn assert_oidc_refusal(extra: &[(&str, &str)], expected: &str) {
 }
 
 fn oidc_jwks_url_not_https_error_line() -> &'static str {
-    "fatal: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test): a \
+    "fatal: OIDC configuration: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test): a \
      plaintext JWKS fetch is MITM-able and would substitute the crypto trust root \
      (got 'http://idp.example.test/jwks')"
 }
@@ -1093,7 +1093,7 @@ fn b6c6_oidc_jwt_header_invalid_error_byte_identical() {
             ("RESTACT_OIDC_JWKS_URL", "http://localhost:1/jwks"),
             ("RESTACT_OIDC_JWT_HEADER", "bad header"),
         ],
-        "fatal: RESTACT_OIDC_JWT_HEADER 'bad header' is not a valid HTTP header name",
+        "fatal: OIDC configuration: RESTACT_OIDC_JWT_HEADER 'bad header' is not a valid HTTP header name",
     );
 }
 
@@ -1102,7 +1102,7 @@ fn b6c6_oidc_jwt_header_invalid_error_byte_identical() {
 fn b6c6_oidc_partially_configured_warning_byte_identical() {
     assert_oidc_refusal(
         &[("RESTACT_OIDC_ISSUER", "https://issuer.example.test")],
-        "fatal: OIDC is partially configured: need RESTACT_OIDC_ISSUER + RESTACT_OIDC_JWKS_URL + \
+        "fatal: OIDC configuration: need RESTACT_OIDC_ISSUER + RESTACT_OIDC_JWKS_URL + \
          RESTACT_OIDC_AUDIENCE, missing RESTACT_OIDC_JWKS_URL, RESTACT_OIDC_AUDIENCE",
     );
 }
@@ -1708,6 +1708,13 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
+        fragment: "fatal: OIDC configuration: {e}",
+        level: "error",
+        target: "TARGET_BOOT",
+        args: "",
+    },
+    site_pin::SitePin {
+        file: "src/lib.rs",
         fragment: "auth: OIDC rejected token: {e}",
         level: "warn",
         target: "TARGET_AUTH",
@@ -1719,9 +1726,9 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 fn b6c6_every_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        16,
-        "(restact#415: the three OIDC error/warning sites became one shared `fatal: {{e}}` refusal, \
-         which is not pinnable here -- its fragment is not unique -- so 19 became 16.) The \
+        17,
+        "(restact#415: the three OIDC error/warning sites became one `fatal: OIDC configuration: \
+         {{e}}` refusal, so 19 became 17.) The \
          pin file's own header table names 16 converted sites for cluster 6 (19 raw \
          `eprintln!` occurrences minus the P allowlist line minus the two pre-init-reachable \
          register_route findings), PLUS ONE (17), PLUS TWO (19: restact#282, ADR-0113's authenticated-host unrecognized-binding warning and its explicit-implicit warning): ADR-0100's F-2 amendment (2026-09-24) split the \

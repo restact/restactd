@@ -1820,7 +1820,7 @@ fn assert_absent_with_presence(stderr: &str, sentinel: &str, prefix: &str, json:
 
 // (a) the boot `error:` for an insecure JWKS URL (`lib.rs:2000`).
 
-const INSECURE_JWKS_ERROR: &str = "fatal: RESTACT_OIDC_JWKS_URL must be https://";
+const INSECURE_JWKS_ERROR: &str = "fatal: OIDC configuration: RESTACT_OIDC_JWKS_URL must be https://";
 
 fn insecure_jwks_boot(url: &str, json: bool) -> String {
     let mut env = vec![
@@ -1917,7 +1917,7 @@ fn sec_r2b1_insecure_jwks_url_boot_error_returns_the_placeholder_for_a_missing_s
 #[test]
 fn sec_p3_insecure_jwks_url_boot_error_without_userinfo_byte_identical() {
     let stderr = insecure_jwks_boot("http://jwks.c7s.example:8443/keys/jwks", false);
-    let expected = "fatal: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test): a plaintext \
+    let expected = "fatal: OIDC configuration: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test): a plaintext \
                     JWKS fetch is MITM-able and would substitute the crypto trust root \
                     (got 'http://jwks.c7s.example:8443/keys/jwks')";
     assert!(

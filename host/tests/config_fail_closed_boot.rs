@@ -21,16 +21,26 @@ use bound_port::wait_for_bound_port;
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
-const AUTH_VARS: [&str; 6] = [
+// Every variable these refusals read; cleared from the inherited env so a
+// developer's shell cannot change a verdict.
+const AUTH_VARS: [&str; 14] = [
     "RESTACT_OIDC_ISSUER",
     "RESTACT_OIDC_JWKS_URL",
     "RESTACT_OIDC_AUDIENCE",
     "RESTACT_OIDC_JWT_HEADER",
+    "RESTACT_OIDC_SUBJECT_CLAIM",
+    "RESTACT_OIDC_JWKS_TTL_SECS",
     "RESTACT_JWT_SECRET",
     "RESTACT_TRUSTED_IDENTITY_HEADER",
+    "RESTACT_TRUSTED_ROLES_HEADER",
+    "RESTACT_TRUSTED_SCOPES_HEADER",
+    "RESTACT_TRUSTED_GROUPS_HEADER",
+    "RESTACT_EGRESS_ALLOW",
+    "RESTACT_EGRESS_ALLOW_LOOPBACK",
+    "RESTACT_EGRESS_CONNECTOR_PREFIX",
 ];
 
-fn spawn(data: &std::path::Path, env: &[(&str, &str)]) -> Child {
+fn spawn<V: AsRef<std::ffi::OsStr>>(data: &std::path::Path, env: &[(&str, V)]) -> Child {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
     for v in AUTH_VARS {
         c.env_remove(v);
@@ -68,7 +78,7 @@ fn text(log: &Log) -> String {
 }
 
 /// Boot with `env`; assert it exits non-zero by itself and names `var` on stderr.
-fn assert_refuses_boot(env: &[(&str, &str)], var: &str) {
+fn assert_refuses_boot<V: AsRef<std::ffi::OsStr> + std::fmt::Debug>(env: &[(&str, V)], var: &str) {
     let data = tempfile::tempdir().expect("data dir");
     let mut child = spawn(data.path(), env);
     let (_stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
@@ -170,4 +180,112 @@ fn an_empty_jwt_secret_refuses_boot() {
 #[test]
 fn a_blank_trusted_identity_header_refuses_boot() {
     assert_refuses_boot(&[("RESTACT_TRUSTED_IDENTITY_HEADER", "")], "RESTACT_TRUSTED_IDENTITY_HEADER");
+}
+
+// ---- restact#415 review round: set-but-unusable configs that still booted open ----
+
+/// An empty or whitespace `RESTACT_JWT_SECRET` is a mistake, not "unset".
+#[test]
+fn a_whitespace_jwt_secret_refuses_boot() {
+    assert_refuses_boot(&[("RESTACT_JWT_SECRET", "   ")], "RESTACT_JWT_SECRET");
+}
+
+/// An empty OIDC trio is still an intent to configure OIDC: it names what is missing.
+#[test]
+fn an_empty_oidc_trio_refuses_boot() {
+    assert_refuses_boot(
+        &[("RESTACT_OIDC_ISSUER", ""), ("RESTACT_OIDC_JWKS_URL", ""), ("RESTACT_OIDC_AUDIENCE", "")],
+        "RESTACT_OIDC_ISSUER",
+    );
+    assert_refuses_boot(&[("RESTACT_OIDC_AUDIENCE", "  ")], "RESTACT_OIDC_AUDIENCE");
+    // Valid trio, but one member blank.
+    assert_refuses_boot(&[ISSUER, JWKS, ("RESTACT_OIDC_AUDIENCE", "")], "RESTACT_OIDC_AUDIENCE");
+}
+
+/// A lone optional sibling is an intent too (it must not boot with OIDC silently off).
+#[test]
+fn a_lone_oidc_sibling_refuses_boot() {
+    assert_refuses_boot(&[("RESTACT_OIDC_JWT_HEADER", "X-Id-Token")], "RESTACT_OIDC_ISSUER");
+    assert_refuses_boot(&[("RESTACT_OIDC_SUBJECT_CLAIM", "email")], "RESTACT_OIDC_ISSUER");
+    assert_refuses_boot(&[("RESTACT_OIDC_JWKS_TTL_SECS", "60")], "RESTACT_OIDC_ISSUER");
+}
+
+#[test]
+fn a_garbage_oidc_jwks_ttl_refuses_boot() {
+    for v in ["abc", "", "-1", "1.5"] {
+        assert_refuses_boot(&[ISSUER, JWKS, AUD, ("RESTACT_OIDC_JWKS_TTL_SECS", v)], "RESTACT_OIDC_JWKS_TTL_SECS");
+    }
+}
+
+/// A trusted roles/scopes/groups header does nothing without the subject header;
+/// set alone it would leave the operator believing a proxy gate is on.
+#[test]
+fn a_trusted_sibling_header_without_the_identity_header_refuses_boot() {
+    for var in [
+        "RESTACT_TRUSTED_ROLES_HEADER",
+        "RESTACT_TRUSTED_SCOPES_HEADER",
+        "RESTACT_TRUSTED_GROUPS_HEADER",
+    ] {
+        assert_refuses_boot(&[(var, "X-Forwarded-Roles")], var);
+        assert_refuses_boot(&[(var, "")], var);
+    }
+}
+
+#[test]
+fn a_trusted_sibling_header_with_the_identity_header_boots() {
+    let data = tempfile::tempdir().expect("data dir");
+    let mut child = spawn(
+        data.path(),
+        &[
+            ("RESTACT_TRUSTED_IDENTITY_HEADER", "X-User"),
+            ("RESTACT_TRUSTED_ROLES_HEADER", "X-Roles"),
+            ("RESTACT_TRUSTED_SCOPES_HEADER", "X-Scopes"),
+            ("RESTACT_TRUSTED_GROUPS_HEADER", "X-Groups"),
+        ],
+    );
+    let (stdout, r1) = drain(child.stdout.take().expect("stdout"));
+    let (stderr, r2) = drain(child.stderr.take().expect("stderr"));
+    let _port = wait_for_bound_port(&mut child, &stdout, &stderr, Duration::from_secs(30));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = r1.join();
+    let _ = r2.join();
+}
+
+/// Non-UTF-8 values were read through `.ok()` and silently dropped to "unset".
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_auth_variable_refuses_boot() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = || std::ffi::OsStr::from_bytes(&[0xff, 0xfe, 0x80]).to_os_string();
+    for var in [
+        "RESTACT_JWT_SECRET",
+        "RESTACT_TRUSTED_IDENTITY_HEADER",
+        "RESTACT_OIDC_ISSUER",
+        "RESTACT_OIDC_JWT_HEADER",
+        "RESTACT_OIDC_JWKS_TTL_SECS",
+    ] {
+        assert_refuses_boot(&[(var, bad())], var);
+    }
+}
+
+/// restact#432: `RESTACT_EGRESS_ALLOW_LOOPBACK` is a parsed switch, not "is present".
+#[test]
+fn a_garbage_egress_loopback_switch_refuses_boot() {
+    for v in ["maybe", "", "2"] {
+        assert_refuses_boot(&[("RESTACT_EGRESS_ALLOW_LOOPBACK", v)], "RESTACT_EGRESS_ALLOW_LOOPBACK");
+    }
+}
+
+/// `=0` is falsy: a loopback allowlist entry without the acknowledgement stays fatal.
+#[test]
+fn a_falsy_egress_loopback_switch_does_not_acknowledge() {
+    assert_refuses_boot(
+        &[
+            ("RESTACT_EGRESS_ALLOW", "127.0.0.1:9099"),
+            ("RESTACT_EGRESS_CONNECTOR_PREFIX", "ws/{ws}/connectors"),
+            ("RESTACT_EGRESS_ALLOW_LOOPBACK", "0"),
+        ],
+        "RESTACT_EGRESS_ALLOW_LOOPBACK",
+    );
 }
