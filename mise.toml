@@ -20,6 +20,8 @@
 # below, and the `static` and `suites` jobs run it, so CI and `mise install` cannot drift.
 [tools]
 node = "24"
+# pnpm for docs-site/ (matches packageManager in docs-site/package.json); `make docs-site-install` needs it.
+pnpm = "12.11.2"
 rust = { version = "1.99.0", components = "rustfmt,clippy", targets = "wasm32-wasip2" }
 
 # gitleaks (2026-10-14): pinned exactly — the pre-commit hook (.githooks/pre-commit) and

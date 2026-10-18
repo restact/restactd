@@ -26,6 +26,13 @@ check true  spec/decisions/sub/0001-x.md
 check true  spec/other.md
 check true  .claude-plugin/marketplace.json
 check true  '"docs/design/caf\303\251.md"'
+check false docs-site/package.json
+check false docs-site/src/content/docs/index.mdx docs-site/scripts/fixtures/gen-c4/full/host/src/lib.rs
+check false docs-site/scripts/gen-c4.mjs docs-site/content.manifest.json README.md
+check false SECURITY.md
+check true  docs-site/scripts/gen-c4.mjs host/src/lib.rs
+check true  docs-site
+check true  docs-sitex/a.js
 check true  host/src/lib.rs
 check true  docs/x/a.md host/src/lib.rs
 check true  README.md Makefile

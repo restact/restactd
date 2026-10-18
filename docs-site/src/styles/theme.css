@@ -1,0 +1,259 @@
+/* theme.css -- restact-site's visual identity mapped onto Starlight.
+ *
+ * SOURCE. The colour, type and radius tokens come from restact-site (src/styles/tokens.css).
+ * Dark is the default look and light is fully supported. Starlight's `--sl-color-*` scale runs
+ * from `white` (strongest text) to `black` (page ground) in both schemes, so each scheme below
+ * binds that scale to the matching restact-site tokens:
+ *
+ *   white, gray-1   ink          headings, body text
+ *   gray-2          ink-2        secondary text
+ *   gray-3          ink-3        tertiary text, placeholders
+ *   gray-4          line-strong  strong borders
+ *   gray-5          line         borders
+ *   gray-6          surface-2    raised fills
+ *   gray-7          surface      cards, code blocks
+ *   black           ground       page background
+ *
+ * CONTRAST (WCAG AA, 4.5:1 for text), computed from the hex values below:
+ *   dark   ink #e7edf0 on ground #0d1418 15.7, ink-2 8.4, ink-3 6.0, accent #56d5c9 10.4
+ *   light  ink #14212a on ground #f4f6f8 15.1, ink-2 7.4, ink-3 5.6, accent #0d7a70 4.8,
+ *          accent-high #095c55 7.3
+ *
+ * THE DIAGRAM PLATE. The `--rd-plate*` tokens in the base :root block are the diagram backdrop.
+ * They are never re-bound for the light scheme: a diagram is drawn once at build time and keeps
+ * its own dark plate in both. astro.config.mjs reads them from this block (the first :root block,
+ * up to the light-scheme rule). The C4 element fills are not here: C4_PALETTE in
+ * scripts/gen-c4.mjs is their one home (white label ink on each dark fill measures 5.5 or better,
+ * and component uses dark ink on #8ee6dc).
+ */
+
+:root {
+  /* Diagram plate (scheme-invariant). */
+  --rd-plate: #0b1114;
+  --rd-plate-ink: #e7edf0;
+  --rd-plate-ink-soft: #a3b0b8;
+  --rd-plate-line: #36444d;
+  --rd-font-sans: 'Space Grotesk Variable', 'Space Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --rd-font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --rd-radius: 12px;
+  --rd-radius-lg: 16px;
+}
+
+/* Dark (default). Starlight sets dark on :root and overrides for [data-theme='light']. */
+:root,
+:root[data-theme='dark'] {
+  --sl-color-white: #e7edf0;
+  --sl-color-gray-1: #e7edf0;
+  --sl-color-gray-2: #a3b0b8;
+  --sl-color-gray-3: #8794a0;
+  --sl-color-gray-4: #36444d;
+  --sl-color-gray-5: #26323a;
+  --sl-color-gray-6: #1a242a;
+  --sl-color-gray-7: #141c21;
+  --sl-color-black: #0d1418;
+
+  --sl-color-accent-low: #0f2e2c;
+  --sl-color-accent: #56d5c9;
+  --sl-color-accent-high: #8ee6dc;
+  --sl-color-text-accent: #56d5c9;
+  --sl-color-text-invert: #062320;
+
+  --sl-color-bg-nav: rgb(13 20 24 / 0.9);
+  --sl-color-bg-sidebar: #0d1418;
+  --sl-color-bg-inline-code: #1a242a;
+  --sl-color-hairline-light: #1d282f;
+  --sl-color-hairline: #1d282f;
+  --sl-color-hairline-shade: #0b1114;
+
+  --sl-color-blue-low: #0f2e2c;
+  --sl-color-blue: #56d5c9;
+  --sl-color-blue-high: #8ee6dc;
+  --sl-color-green-low: #12301f;
+  --sl-color-green: #63cc9a;
+  --sl-color-green-high: #a6e6c8;
+  --sl-color-orange-low: #3a2710;
+  --sl-color-orange: #eaa24e;
+  --sl-color-orange-high: #f4cd97;
+  --sl-color-red-low: #3b1717;
+  --sl-color-red: #ec7373;
+  --sl-color-red-high: #f6b4b4;
+}
+
+:root[data-theme='light'] {
+  --sl-color-white: #14212a;
+  --sl-color-gray-1: #14212a;
+  --sl-color-gray-2: #45525e;
+  --sl-color-gray-3: #57646f;
+  --sl-color-gray-4: #8a97a1;
+  --sl-color-gray-5: #d5dce2;
+  --sl-color-gray-6: #e9edf1;
+  --sl-color-gray-7: #eef1f4;
+  --sl-color-black: #f4f6f8;
+
+  --sl-color-accent-low: #cfeae7;
+  --sl-color-accent: #0d7a70;
+  --sl-color-accent-high: #095c55;
+  --sl-color-text-accent: #0d7a70;
+  --sl-color-text-invert: #ffffff;
+
+  --sl-color-bg-nav: rgb(244 246 248 / 0.9);
+  --sl-color-bg-sidebar: #f4f6f8;
+  --sl-color-bg-inline-code: #e9edf1;
+  --sl-color-hairline-light: #e2e7ec;
+  --sl-color-hairline: #e2e7ec;
+  --sl-color-hairline-shade: #d5dce2;
+
+  --sl-color-blue-low: #cfeae7;
+  --sl-color-blue: #0d7a70;
+  --sl-color-blue-high: #095c55;
+  --sl-color-green-low: #d5eddf;
+  --sl-color-green: #177a4e;
+  --sl-color-green-high: #0f5836;
+  --sl-color-orange-low: #f6e5cc;
+  --sl-color-orange: #9a5b0b;
+  --sl-color-orange-high: #6e4108;
+  --sl-color-red-low: #f6d9d9;
+  --sl-color-red: #b93a3a;
+  --sl-color-red-high: #8a2626;
+}
+
+:root {
+  --sl-font: var(--rd-font-sans);
+  --sl-font-mono: var(--rd-font-mono);
+  --sl-content-width: 46rem;
+  --sl-sidebar-width: 17.5rem;
+}
+
+/* Headings: Space Grotesk, tight tracking, as on restact-site. */
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3,
+.sl-markdown-content h4,
+h1#_top {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+/* Prose links are underlined in the signal colour; sidebar and header links are not. */
+.sl-markdown-content a:not(.not-content a, :where(.not-content *)) {
+  text-underline-offset: 0.18em;
+  text-decoration-thickness: 1px;
+}
+
+/* The brand mark beside the site title. */
+.site-title {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  gap: 0.6rem;
+}
+.site-title img {
+  height: 1.6rem;
+  width: auto;
+}
+
+/* Code: inline pills and framed blocks use the restact-site surfaces and radii. */
+:not(pre) > code {
+  border-radius: 5px;
+}
+.expressive-code {
+  --ec-brdRad: 10px;
+}
+:root,
+:root[data-theme='dark'] {
+  --ec-codeBg: #0b1114;
+  --ec-brdCol: #26323a;
+}
+:root[data-theme='light'] {
+  --ec-codeBg: #ffffff;
+  --ec-brdCol: #d5dce2;
+}
+
+/* Cards (CardGrid) and asides pick up the larger radius. */
+.card {
+  border-radius: var(--rd-radius);
+}
+.starlight-aside {
+  border-radius: 8px;
+}
+
+/* Tables: head in the secondary ink, hairline rows. */
+.sl-markdown-content table {
+  font-size: var(--sl-text-sm);
+}
+.sl-markdown-content th {
+  color: var(--sl-color-gray-2);
+  font-weight: 600;
+}
+
+/* Splash landing: a column of sentences with room around it. */
+[data-has-hero] .hero h1 {
+  font-size: clamp(2.4rem, 6vw, 3.6rem);
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+}
+
+/* Focus ring in the signal colour. */
+:focus-visible {
+  outline-color: var(--sl-color-text-accent);
+}
+
+/* ---- Diagrams -------------------------------------------------------------------------- */
+/* rehype-diagram-figure wraps each build-time-rendered mermaid drawing in a figure
+   (the plugin names its classes `ta-diagram*`, styled here). The plate
+   is scheme-invariant: see the header comment. */
+.ta-diagram {
+  margin: 1.75rem 0;
+  padding: 1.5rem 1.25rem;
+  background: var(--rd-plate);
+  border: 1px solid var(--rd-plate-line);
+  border-radius: var(--rd-radius);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  overflow-x: auto;
+}
+.ta-diagram-canvas {
+  position: relative;
+}
+.ta-diagram-canvas > svg {
+  display: block;
+  margin-inline: auto;
+  max-width: 100%;
+  height: auto;
+}
+.ta-diagram-zoom {
+  position: absolute;
+  inset: 0;
+  cursor: zoom-in;
+}
+.ta-diagram-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.25rem 1.25rem;
+  margin-top: 1rem;
+  font-size: var(--sl-text-sm);
+}
+.ta-diagram-actions a {
+  color: var(--rd-plate-ink-soft);
+  text-decoration: underline;
+  text-decoration-color: var(--rd-plate-line);
+  text-underline-offset: 0.2em;
+}
+.ta-diagram-actions a:hover,
+.ta-diagram-actions a:focus-visible {
+  color: var(--rd-plate-ink);
+  text-decoration-color: currentColor;
+}
+.ta-diagram-actions a:focus-visible {
+  outline-color: #56d5c9;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

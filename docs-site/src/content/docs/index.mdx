@@ -1,0 +1,52 @@
+---
+title: restactd documentation
+description: restactd is the reference server for REST:ACT. Upload a small sandboxed program, call it at a URL.
+template: splash
+hero:
+  title: restactd
+  tagline: Upload a small sandboxed program, call it at a URL.
+  actions:
+    - text: Quickstart
+      link: /start/quickstart/
+      icon: right-arrow
+    - text: Read the concepts
+      link: /concepts/overview/
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+restactd is the reference server for REST:ACT. Clients deploy verbs, short programs in
+JavaScript, Python or any language that compiles to WebAssembly, and call them with `GET` and
+`POST`. Each call runs in a sandbox under compute, time and memory limits, with only the access it
+was granted and only the authority of its caller.
+
+```sh
+cargo run -p restactd                                   # start the server on :8080
+curl -X POST --data-binary @hello.js \
+  'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript'   # deploy
+curl 'localhost:8080/v1/greeter:hello?input=Ada'        # call: Hello, Ada!
+```
+
+## Where to start
+
+<CardGrid>
+  <Card title="Get started" icon="rocket">
+    Install restactd, deploy your first verb, then build a small multi-user app. [Install](/start/install/), then the [quickstart](/start/quickstart/).
+  </Card>
+  <Card title="Concepts" icon="open-book">
+    Objects, verbs, capabilities, budgets, identity and discovery, explained once. [The model in one page](/concepts/overview/).
+  </Card>
+  <Card title="Guides" icon="pencil">
+    Write verbs in JavaScript, Python or Rust, store data, compose verbs and add authentication. [Write verbs in JavaScript](/guides/javascript/).
+  </Card>
+  <Card title="Operate" icon="setting">
+    Run restactd in Docker, choose a store, watch it, and check it against a production checklist. [Production checklist](/operate/production/).
+  </Card>
+  <Card title="Reference" icon="list-format">
+    Every route, environment variable, feature flag, WIT interface and error code. [HTTP API](/reference/http-api/).
+  </Card>
+  <Card title="Architecture" icon="puzzle">
+    How the host, the sandbox executor and the capability layer fit together, drawn as C4 diagrams generated from the source. [Overview](/architecture/overview/).
+  </Card>
+</CardGrid>

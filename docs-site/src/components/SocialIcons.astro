@@ -1,0 +1,41 @@
+---
+/* Header links: the project site, the specification repo, and the restactd repo.
+   Starlight renders this slot in the header's right-hand group, beside search and the theme
+   select. The text links hide below 50rem; the sidebar and GitHub icon remain on small screens. */
+import { Icon } from '@astrojs/starlight/components';
+import { REPO_URL, SITE_HOME_URL, SPEC_URL } from '../../site.config.mjs';
+---
+
+<nav class="header-links" aria-label="Project links">
+  <a class="text-link" href={SITE_HOME_URL}>restact.org</a>
+  <a class="text-link" href={SPEC_URL}>Specification</a>
+  <a class="icon-link" href={REPO_URL} aria-label="restactd on GitHub">
+    <Icon name="github" size="1.25rem" />
+  </a>
+</nav>
+
+<style>
+  .header-links {
+    display: flex;
+    align-items: center;
+    gap: 1.1rem;
+  }
+  a {
+    color: var(--sl-color-gray-2);
+    text-decoration: none;
+    font-size: var(--sl-text-sm);
+    display: inline-flex;
+    align-items: center;
+  }
+  a:hover {
+    color: var(--sl-color-white);
+  }
+  .icon-link {
+    padding: 0.25rem;
+  }
+  @media (max-width: 49.99rem) {
+    .text-link {
+      display: none;
+    }
+  }
+</style>
