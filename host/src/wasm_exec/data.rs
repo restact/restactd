@@ -2022,7 +2022,10 @@ impl ExecCtx {
         self.check_creation_gate(object_path, instance_attrs, principal, false)
             .map_err(|e| match e {
                 InvokeError::Unavailable(detail) => Deny::Refused { code: "unavailable".to_string(), detail },
-                other => Deny::Forbidden(other.to_string()),
+                // The data plane answers 404 when the caller may not even read under the
+                // anchor (oracle avoidance); the verb plane answers 403 for both, with a
+                // message that names nothing about the anchor.
+                _ => Deny::Forbidden(format!("'{}' may not write '{object_path}'", principal.label())),
             })
     }
 
@@ -6174,6 +6177,53 @@ mod tests {
         let after = exec.ctx.store.get_attrs("doc/1").expect("attrs");
         assert_eq!(after.get("pub").map(String::as_str), Some("x"));
         assert_eq!(after.get("$owner").map(String::as_str), Some("bob"));
+    }
+
+    /// restact#375, the commit-time backstop (`persist_object_data`): a bound write to an
+    /// EXISTING ownerless object passes the per-call gate while nothing governs it, then a
+    /// governing anchor (write: alice only) appears before the commit. The commit must drop
+    /// bob's write. Reverting the backstop's `!fresh.contains_key("$owner")` to `created`
+    /// lands the write and fails this test.
+    #[test]
+    fn s375_commit_backstop_drops_a_write_to_an_ownerless_object_a_new_anchor_governs() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        let mk = || {
+            verb_owned_by(
+                "carol",
+                acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public),
+            )
+        };
+        exec.ctx.registry.insert("doc/1", "edit", mk());
+        let dv = mk();
+        let mut legacy = BTreeMap::new();
+        legacy.insert("note".to_string(), "legacy".to_string());
+        exec.ctx.store.put_attrs("doc/1", &legacy).expect("seed ownerless");
+        let mut d = super::load_object_snapshot(&exec.ctx, "doc/1", "doc/1", &dv, &bob());
+        assert!(
+            matches!(
+                exec.ctx.buffered_prop_write_check(
+                    "doc/1", &d.instance_attrs, &d.shared_attrs, "doc/1", &bob(), "pub", false,
+                ),
+                Ok(false)
+            ),
+            "ungoverned, the per-call gate passes"
+        );
+        d.instance_attrs.insert("pub".into(), "x".into());
+        d.wrote_instance.insert("pub".into());
+        // The anchor appears between the per-call gate and the commit.
+        let mut anchor = BTreeMap::new();
+        anchor.insert("$owner".to_string(), "alice".to_string());
+        anchor.insert(
+            "$policy".to_string(),
+            r#"{"read":["public"],"write":["sub:alice"],"inherit":true}"#.to_string(),
+        );
+        exec.ctx.store.put_attrs("doc", &anchor).expect("seed anchor");
+        super::persist_object_data(&exec.ctx, &d, &bob());
+        let after = exec.ctx.store.get_attrs("doc/1").expect("attrs");
+        assert!(!after.contains_key("pub"), "bob's write must be dropped at commit: {after:?}");
+        assert_eq!(after.get("note").map(String::as_str), Some("legacy"));
     }
 
     /// #284 (e) + F2: `get-at`'s SHARED arm must also apply the addressed object's

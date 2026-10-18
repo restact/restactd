@@ -935,11 +935,20 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             // path's live HTTP 403 `detail` byte-identically.
                             let object_path_esc = crate::egress::escape_field(&d.object_path);
                             let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
-                            tracing::warn!(
-                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                                "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
-                                object_path_esc
-                            );
+                            if created {
+                                tracing::warn!(
+                                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                                    "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
+                                    object_path_esc
+                                );
+                            } else {
+                                // restact#375: an existing ownerless object, not a creation.
+                                tracing::warn!(
+                                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                                    "warning: dropped bound object.set write to '{}' (governed-tree admission denied: {e})",
+                                    object_path_esc
+                                );
+                            }
                             return Ok(());
                         }
                     }
