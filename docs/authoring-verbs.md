@@ -237,7 +237,7 @@ cross-user query, a media transform) that your uploaded verb composes but cannot
 an uploaded feed-ranking or search verb reaches ordered queries: it calls a platform verb like
 `feed:candidates` (run as you, so it sees only what you could). It is indistinguishable from calling
 any other verb. If you are building the platform, registering those primitives and embedding the
-host, see [Building Applications](building-applications.md).
+host, see [Embed restactd in a Rust app](building-applications.md).
 
 ## JavaScript (server-side, no toolchain)
 

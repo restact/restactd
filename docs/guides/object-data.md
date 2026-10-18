@@ -198,7 +198,7 @@ curl -g 'localhost:8080/v1/proj/p1:openTasks'
 ```
 
 ```json
-{"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":"…"}
+{"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":{…}}
 ```
 
 Pass `next` back unchanged as `cursor`; treat it as opaque. A `null` `next` means there are no more rows:

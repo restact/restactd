@@ -202,7 +202,7 @@ curl localhost:8080/healthz          # -> ok
 | `plugins/` | agent skills for Claude Code, Codex and Cursor |
 | `openapi/` | the `x-restact` OpenAPI extension schema and examples |
 | `demo/` | demo applications |
-| `spec/` | architecture decision records |
+| `spec/` | maintainer design notes |
 | `scripts/` | black-box test suites and build scripts |
 | `Makefile`, `Dockerfile` | the build, test and image entry points |
 
@@ -210,5 +210,4 @@ curl localhost:8080/healthz          # -> ok
 
 - Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)
 - The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)
-- Design decisions: `spec/decisions/`
 - Deferred work: [GitHub issues](https://github.com/stackumi/restactd/issues)

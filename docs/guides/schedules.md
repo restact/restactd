@@ -94,7 +94,7 @@ The count goes up by one. The topic must exist and be readable by the person reg
 The action's input is a JSON document describing why it ran. A schedule sends:
 
 ```json
-{"event":"schedule","firedAt":1792341663,"schedule":"sch-0-MNQGqdDUXXCREzl6qfEsDA","target":"heartbeat:tick"}
+{"event":"schedule","firedAt":1792341663,"schedule":"sch-0-AdKFRNknAN1IU5xghK6QBA","target":"heartbeat:tick"}
 ```
 
 A subscription sends the event that fired it. `data` is the event body as a JSON string:

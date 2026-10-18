@@ -533,7 +533,7 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
   named. Each call refuses any status outside its allowlist as a secrets-backend error: `resolve`,
   `meta` and `ping` accept `200` only, `delete` and `put` accept `200` or `204`. A `404` means "not
   found" for `resolve` and `meta` and "already purged" for `delete`. This is the same posture as
-  `RESTACT_OIDC_JWKS_URL`. A plaintext `http://` URL to a non-loopback host boots with one
+  `RESTACT_OIDC_JWKS_URL`. A plaintext `http://` `RESTACT_SECRETS_URL` to a non-loopback host boots with one
   `warning:` line naming the variable, the scheme and the host (never the query string or mount
   path). Userinfo (`user:password@`) in the URL is refused at boot, because the credential always
   comes from `RESTACT_SECRETS_TOKEN_FILE`. A query string or fragment is refused at boot too; both

@@ -89,10 +89,7 @@ idempotent, takes no argument, and there's no disabling counterpart: off is the 
 plain `HostBuilder::new()` never mounts it and `GET /`/`GET /index.html`/etc. are ordinary
 custom-route territory for your own `register_route` calls.
 
-`HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process
-Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary, so it
-re-runs `main` and rebuilds the same builder, so your native verbs resolve identically in the parent
-and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
+`HostBuilder` is `Clone` and cheap to clone (handlers are `Arc`s). That matters for process isolation. Under `RESTACT_ISOLATION=process` the per-request worker re-execs your binary and re-runs `main`, which rebuilds the same builder, so your native verbs resolve identically in the parent and the worker. The only rule: build the `HostBuilder` deterministically (the worker must produce
 the same registrations the parent did). Reading env vars to decide what to register is fine (the
 worker inherits them); registering based on a random seed or wall-clock is not.
 
@@ -303,8 +300,6 @@ fn main() -> anyhow::Result<()> {
         .register_native_verb("feed:candidates", feed_spec(), Arc::new(feed_candidates))
         // A read-time avatar transform (binary in, binary out).
         .register_native_verb("users/{id}/avatar:get", avatar_spec(), Arc::new(avatar_get))
-        // The platform's default timeline ranking.
-        .register_native_verb("users/{id}/timeline:rank", rank_spec(), Arc::new(default_rank))
         // ── federation surfaces (custom routes, the engine owns crypto/egress) ────
         .register_route("GET",  "/.well-known/webfinger", Arc::new(webfinger))
         .register_route("GET",  "/users/{id}",            Arc::new(actor_document)) // Accept-negotiated

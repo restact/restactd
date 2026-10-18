@@ -11,7 +11,7 @@ that implements them.
 
 | Path | Component | Role |
 |---|---|---|
-| `spec/` | **Decisions** | The architecture decision records. The protocol specification (Internet-Draft, concepts, registries) lives in [stackumi/restact-specs](https://github.com/stackumi/restact-specs). |
+| `spec/` | **Decisions** | Maintainer design notes. The protocol specification (Internet-Draft, concepts, registries) lives in [stackumi/restact-specs](https://github.com/stackumi/restact-specs). |
 | [`wit/`](../wit/) | **Contract** | The `rest-act:plugin@0.1.0` WIT world — the frozen host/guest interface every verb implements. |
 | [`openapi/`](../openapi/) | **Description format** | The `x-restact` OpenAPI 3.1 extension for describing verbs (kind, binding, capabilities, call graph), plus a strict JSON Schema and a validator. |
 | [`host/`](../host/) | **Reference server** | The Rust implementation: axum HTTP layer + Wasmtime executor. The management and invocation planes. |
@@ -40,7 +40,7 @@ The reference server has two planes — a **management plane** (deploy and confi
                     ┌──────────▼──┐   ┌─────────▼────┐  ┌───▼─────────┐
                     │ registry.rs │   │  policy.rs   │  │  quota.rs   │
                     │ verb lookup │   │ auth.rs      │  │ per-tenant  │
-                    │ + binding   │   │ authorization  │  │ caps        │
+                    │ + binding   │   │ authorization│  │ caps        │
                     └──────┬──────┘   └──────────────┘  └─────────────┘
                            │
                 ┌──────────▼───────────┐        ┌──────────────────────┐
@@ -56,7 +56,7 @@ The reference server has two planes — a **management plane** (deploy and confi
 
 | Module | Responsibility |
 |---|---|
-| **`lib.rs`** | The **library crate root** + axum HTTP layer: the `run`/`run_default` entry points (the embedding boundary — [Building Applications](building-applications.md)), `run_worker`, routing/dispatch (`handle_v1`), discovery, the `:verb/{code,policy,meta,props}` management plane, async operations, RFC 9457 error mapping, the static site + curated in-repo doc serving, verb bootstrap, the `HostBuilder` + `register_route` adapter, and the per-concern handler modules (`discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs`, `registrations.rs`). **`main.rs`** is a thin binary that calls `restactd::run_default()`. |
+| **`lib.rs`** | The **library crate root** + axum HTTP layer: the `run`/`run_default` entry points (the embedding boundary — [Embed restactd in a Rust app](building-applications.md)), `run_worker`, routing/dispatch (`handle_v1`), discovery, the `:verb/{code,policy,meta,props}` management plane, async operations, RFC 9457 error mapping, the static site + curated in-repo doc serving, verb bootstrap, the `HostBuilder` + `register_route` adapter, and the per-concern handler modules (`discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs`, `registrations.rs`). **`main.rs`** is a thin binary that calls `restactd::run_default()`. |
 | **`wasm_exec.rs` + `wasm_exec/`** | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm` WIT world). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), the gated `object`/`event`/`identity` capabilities, and data-property enforcement. **Native (host-implemented) verbs** are a `DeployedVerb` kind `invoke_core` dispatches to a Rust fn via `wasm_exec/native.rs`'s `NativeCtx` — the trusted analogue of the sandbox host state, reusing the same capability cores. The **JavaScript/Python tiers** register a shared QuickJS / monty **runner** component and *interpret* the stored source under the same limits/capabilities (no per-upload compilation). |
 | **`registry.rs`** | Verb resolution, keyed on `(object-path-pattern, verb)` with an ancestor walk. `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component `hash` (or, for a script verb, the shared runner + a `source_sha256`; or a `native` handle), `imports`, `allowed_calls`, and the `PropertyDef` declarations. Native verbs are defaults registered by the embedder. |
 | **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, per-object attribute `state/` + an `objects.json` path index; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered `query(prefix/order_by/predicate/cursor)` primitive backs `GET /v1` + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on PostgreSQL (`pg/store.rs`, feature `postgres`). Binary **object values** reuse the blob store via a `$blob` attribute reference. |
@@ -88,7 +88,7 @@ only reach capabilities its WIT world *imports*.
   TCB verb the embedding application registers through `HostBuilder`, resolved/composed/run-as-caller
   exactly like any verb (it consumes no fuel; it's trusted). This is how a platform exposes its own
   privileged primitives (an indexed cross-user query, a media transform) as composable verbs that
-  untrusted uploads may call but not bypass. See [Building Applications](building-applications.md).
+  untrusted uploads may call but not bypass. See [Embed restactd in a Rust app](building-applications.md).
 - **Object-data capability.** The `object` interface (`get`/`set` on the bound object's declared
   data properties) is ACL- and scope-aware and attenuated like `compose`; the decision logic is the pure
   `prop_read`/`prop_write_check`. The bare-object **data plane** (`GET`/`PUT /v1/<obj>`) is the same
