@@ -457,38 +457,38 @@ workspace "restactd" "Architecture of the restactd reference server." {
                 shape person
                 background #141c21
                 color #e7edf0
-                stroke #4a5963
+                stroke #647380
             }
             element "Software System" {
                 background #1a242a
                 color #e7edf0
-                stroke #4a5963
+                stroke #647380
             }
             element "Container" {
                 background #1a242a
                 color #e7edf0
-                stroke #4a5963
+                stroke #647380
             }
             element "Component" {
                 background #1a242a
                 color #e7edf0
-                stroke #4a5963
+                stroke #647380
             }
             element "Deployment Node" {
                 background #1a242a
                 color #e7edf0
-                stroke #4a5963
+                stroke #647380
             }
             element "External" {
                 background #0f171c
                 color #e7edf0
-                stroke #36444d
+                stroke #5d6b76
                 border dashed
             }
             element "Infrastructure Node" {
                 background #0f171c
                 color #e7edf0
-                stroke #36444d
+                stroke #5d6b76
             }
             element "Focus" {
                 background #132b2c

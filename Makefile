@@ -500,11 +500,11 @@ docs-site-dev: docs-site-sync ## Serve the docs site with live reload on DOCS_SI
 	cd docs-site && pnpm run dev --host 127.0.0.1 --port $(strip $(DOCS_SITE_PORT))
 
 .PHONY: docs-site-check
-docs-site-check: ## The docs gate: graft wiring, C4 drift + validate + export, sync, build, selftests, image/anchor/raw-HTML guards, leak scan and structure check of dist (Docker; refuses C4_EXPORT=skip)
+docs-site-check: ## The docs gate: graft wiring, C4 drift + validate + export, sync, build, selftests, theme contrast, image/anchor/raw-HTML guards, leak scan and structure check of dist (Docker; refuses C4_EXPORT=skip)
 	@test "$(strip $(C4_EXPORT))" = run || { echo "docs-site-check never runs on placeholders: drop C4_EXPORT=skip" >&2; exit 1; }
 	@test -f $(C4_WIRING) || $(MAKE) graft-build
 	$(MAKE) check-c4 c4-validate c4-export docs-site
-	cd docs-site && pnpm test
+	cd docs-site && pnpm test && pnpm -s contrast --check
 	node docs-site/scripts/check-images.mjs
 	node docs-site/scripts/check-no-innerhtml.mjs --dir docs-site
 	node docs-site/scripts/check-docs-anchors.mjs
