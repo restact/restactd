@@ -87,6 +87,8 @@ running instance first.
 | `./scripts/quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed. |
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
 | `./scripts/egress-test.sh` | The mediated outbound call (ADR-0094, feature `mediated-egress`): the D8 boot interlock, a credentialed round trip, the D7 scrub/floor planes live. |
+| `./scripts/transport-test.sh` | The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock (ADR-0117). |
+| `./scripts/body-deadline-test.sh` | The total request-body deadline: a trickled body is cut with 408 (restact#215). |
 | `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend (ADR-0050): two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
 | `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path (ApacheBench). **Not** pass/fail. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
