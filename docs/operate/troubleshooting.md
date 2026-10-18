@@ -37,7 +37,13 @@ The directory is not writable by the server's user, or its `deployments.json`, `
 
 ### PostgreSQL refuses `sslmode=disable`
 
-`RESTACT_DATABASE_URL` connections use TLS by default, and the modes `disable`, `allow` and `prefer` are refused. The fix is to use TLS (`sslmode=require`, or `verify-full` with a CA). For a throwaway local database only, set `RESTACT_PG_ALLOW_PLAINTEXT=1`. See [PostgreSQL](storage.md#postgresql).
+`RESTACT_DATABASE_URL` connections use TLS by default, and the modes `disable`, `allow` and `prefer` are refused at startup:
+
+```text
+fatal: cannot connect to RESTACT_DATABASE_URL: RESTACT_DATABASE_URL permits a plaintext/downgradeable TLS connection (sslmode=disable|allow|prefer); set sslmode=require or verify-full, or set RESTACT_PG_ALLOW_PLAINTEXT=1 to allow it (loopback/dev only)
+```
+
+The fix is to use TLS (`sslmode=require`, or `verify-full` with a CA). For a throwaway local database only, set `RESTACT_PG_ALLOW_PLAINTEXT=1`. See [PostgreSQL](storage.md#postgresql).
 
 If instead the boot log says the database URL is set but the binary was built without the `postgres` feature, the host has fallen back to its other store:
 
@@ -199,7 +205,7 @@ Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `20
 | `403` | `disallowed-import` | The component imports something outside the sandbox, such as sockets or filesystem access beyond the allow-list. Remove the import. |
 | `409` | `object-binding` | Strict binding and the object does not exist; see above. |
 | `412` | `precondition-failed` | You sent `If-None-Match: *` and the route already holds a verb. |
-| `413` | | The upload is over the size limit. |
+| `413` | `module-too-large` | The upload is over the 10 MiB module limit (`module is N bytes; limit is 10485760`). |
 | `415` | `unsupported-language` | No runtime for that source language; see above. |
 | `422` | `invalid-source` | The script has a syntax error. |
 
@@ -216,7 +222,7 @@ Every invocation runs under fuel, wall-clock, memory and quota limits. The statu
 | `408` | `timeout` | `wall-clock deadline exceeded` | The verb ran past its `wall_ms` (ceiling `RESTACT_MAX_VERB_WALL_MS`, default 30 seconds). The same code covers `RESTACT_REQUEST_TIMEOUT_MS` and a request body that arrives too slowly. |
 | `507` | `memory-limit` | `memory limit exceeded` | The verb needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512). |
 | `508` | `composition-cycle` | | A verb called itself, or composition went too deep or too wide. |
-| `503` | | | `RESTACT_MAX_SSE_STREAMS` reached, or `/readyz` reporting the store down. |
+| `503` | `unavailable` | `too many concurrent event subscriptions`, `backing store is unreachable` | `RESTACT_MAX_SSE_STREAMS` reached, or `/readyz` reporting the store down. Retry later; the first case clears when a subscriber disconnects. |
 
 The per-verb limits are set at deploy time, with `fuel`, `mem_mb` and `wall_ms` query parameters on `POST /v1/modules`. The host clamps each to its ceiling, so a request above the ceiling is silently lowered, not refused. A real example, a verb deployed with `fuel=1`:
 

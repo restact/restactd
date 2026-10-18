@@ -4,7 +4,7 @@ Short answers to the questions people ask first, with a link to the page that ha
 
 ## Is restactd production ready?
 
-Not yet. There is no tagged release, and the version in the repository is `0.0.0`. The HTTP surface can still change before 1.0. The WIT package that verbs compile against is frozen. See [Status and roadmap](status.md) for what is stable and what is experimental, and the [Production checklist](../operate/production.md) if you run it anyway.
+Not yet. There is no tagged release yet. The HTTP surface can still change before 1.0. The WIT package that verbs compile against is frozen. See [Status and roadmap](status.md) for what is frozen and what can still change, and the [Production checklist](../operate/production.md) if you run it anyway.
 
 ## What is a verb?
 
@@ -29,15 +29,15 @@ Spin and wasmCloud run WebAssembly components that an operator deploys and route
 
 ## Can a verb make network calls?
 
-No. No world gives a verb sockets or a filesystem, and an uploaded verb cannot make an HTTP request. The one outbound path a verb has is the `llm` capability: the verb asks for a text completion, and the host sends it through an operator-configured connector that holds the credential. General outbound HTTP calls with stored credentials are available to Rust code that embeds restactd. See [Outbound calls and secrets](../guides/egress.md).
+No. No world gives a verb sockets or a usable filesystem, and an uploaded verb cannot make an HTTP request. The one outbound path a verb has is the `llm` capability: the verb asks for a text completion, and the host sends it through an operator-configured connector that holds the credential. General outbound HTTP calls with stored credentials are available to Rust code that embeds restactd. See [Outbound calls and secrets](../guides/egress.md).
 
 ## How is untrusted code contained?
 
-Each call runs in a Wasmtime sandbox that can reach only the host functions its world imports. Fuel, wall-clock time and memory are limited per call; the defaults are 200,000,000 fuel units, 2 seconds and 32 MiB, and an uploader can ask for less or more only up to the operator's ceilings. Optionally each call runs in a separate worker process. See [Capabilities and budgets](../concepts/capabilities-and-budgets.md) and the [Security model](../architecture/security-model.md).
+Each call runs in a Wasmtime sandbox that can reach only the host functions its world imports. Fuel, wall-clock time and memory are limited per request; the defaults are 200,000,000 fuel units, 2 seconds and 32 MiB, and an uploader can ask for less or more only up to the operator's ceilings. Optionally each request runs in a separate worker process. See [Capabilities and budgets](../concepts/capabilities-and-budgets.md) and the [Security model](../architecture/security-model.md).
 
 ## What does a call cost?
 
-Every call has a budget and is metered, so cost is bounded and visible. Composed calls draw from one shared budget, and per-tenant quotas can cap invocations and compute over a window. A call that runs out returns `429` or `408`; see [Errors and status codes](../reference/errors.md). Metrics and traces are covered in [Observability](../operate/observability.md).
+Every call has a budget and is metered, so cost is bounded and visible. Composed calls draw from one shared budget, and per-tenant quotas can cap invocations and compute over a window. A call that runs out returns `429` (fuel or quota), `408` (time) or `507` (memory); see [Errors and status codes](../reference/errors.md). Metrics and traces are covered in [Observability](../operate/observability.md).
 
 ## Does it scale horizontally?
 

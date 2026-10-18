@@ -20,7 +20,7 @@ A minimal reproduction is the most useful thing you can send.
 
 ## What to expect
 
-We acknowledge a report within 5 working days. After that we confirm whether we can reproduce it, tell you how we plan to handle it, and keep you updated until it is resolved. We credit reporters in the advisory unless you ask us not to. This is a volunteer-run, pre-1.0 project, so we cannot promise a fix timeline, and we offer no bug bounty.
+We confirm receipt, tell you whether we can reproduce it, and keep you updated until it is resolved. restactd is pre-1.0 and offers no fix timeline or bug bounty.
 
 ## Scope
 

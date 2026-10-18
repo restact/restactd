@@ -35,11 +35,11 @@ Once any authentication is configured, anonymous callers can read and invoke pub
 
 ### Request admission
 
-Every request's `Host` header must be a loopback name or listed in `RESTACT_ALLOWED_HOSTS`, which stops DNS-rebinding pages from reaching the server. A non-loopback bind without that list refuses to start. Browser-origin writes and every `/mcp` request from another origin are refused unless `RESTACT_CORS_ALLOW_ORIGIN` admits the origin. Global limits cap in-flight requests and concurrently executing verbs, and requests have a timeout that also covers the body transfer.
+Every request's `Host` header must be a loopback name or listed in `RESTACT_ALLOWED_HOSTS`, which stops DNS-rebinding pages from reaching the server. `/healthz` and `/readyz` are exempt, so probes that address the container by IP work. A non-loopback bind without that list refuses to start. Browser-origin writes and every `/mcp` request from another origin are refused unless `RESTACT_CORS_ALLOW_ORIGIN` admits the origin. Global limits cap in-flight requests and concurrently executing verbs, and requests have a timeout that also covers the body transfer.
 
 ### Authentication
 
-Identity comes from a verified OIDC token (RS256 or ES256, with the algorithm pinned from the signing key and a mandatory audience), an HS256 token, or a trusted header from a proxy. OIDC verification fails closed on any fetch or claim failure, and the JWKS must be fetched over HTTPS. The trusted header is unsigned, so it is safe only when the server is reachable solely through the proxy that sets it.
+Identity comes from a verified OIDC token (RS256 or ES256, with the algorithm pinned from the signing key and a mandatory audience), an HS256 token, or a trusted header from a proxy. OIDC verification fails closed on any fetch or claim failure. It turns on only when the issuer, JWKS URL and audience are all set and the JWKS URL is `https` (plain `http` is accepted only for `localhost`); the boot line `auth: OIDC/JWKS verification enabled …` confirms it. The trusted header is unsigned, so it is safe only when the server is reachable solely through the proxy that sets it.
 
 ### Process isolation
 
@@ -52,7 +52,7 @@ A verb has no network access. When the host makes an outbound call on a verb's b
 - The destination must match an operator allowlist on the declared name. The host resolves it once, checks every resolved address against blocked ranges, and pins one, so DNS cannot rebind between check and use. Redirects are refused, and TLS verification is on.
 - The credential is stored as a secret, spliced in by the host at send time, and never visible to the verb. Secret values are zeroed on drop and never printed.
 - Request and response sizes, time and call counts are bounded and metered per principal.
-- A server configured with an egress allowlist but no secrets mount refuses to start.
+- A server configured with an egress allowlist but no secrets mount, or without a connector prefix, refuses to start.
 - Connector records must be governed so that only their owner can change them, both at call time and when they are created.
 
 ### Secrets handling in logs

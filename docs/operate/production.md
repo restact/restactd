@@ -6,43 +6,43 @@ A host with no authentication configured is intentionally open: every caller is 
 
 ## Network and identity
 
-- [ ] **Bind deliberately.** `RESTACT_BIND` defaults to `127.0.0.1:8080`. Set `0.0.0.0:8080` (the Docker image already does) only when something in front of the host controls who can reach it. See [Run with Docker](docker.md#run-it).
-- [ ] **List the host names clients use.** A non-loopback bind makes `RESTACT_ALLOWED_HOSTS` mandatory; without it the host refuses to start. List exactly the public name and any in-network service name. Avoid `*` unless the proxy in front pins the `Host` header. See [Allowed host names](docker.md#allowed-host-names).
-- [ ] **Terminate TLS in front.** restactd speaks plain HTTP. Put a reverse proxy or load balancer in front that serves HTTPS and forwards the public `Host`. The [single-node Compose example](docker.md#a-single-node-deployment) uses Caddy.
-- [ ] **Configure authentication.** Set `RESTACT_JWT_SECRET` (HS256 bearer tokens) or all three of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE`. Once any authentication is configured, anonymous callers cannot deploy or write (`401`); they can still read and invoke verbs that are public. See [Authentication](../configuration.md#authentication--authorization).
-- [ ] **Use a trusted identity header only behind its proxy.** `RESTACT_TRUSTED_IDENTITY_HEADER` takes the header's value at face value with no signature check. Enable it only when restactd is reachable exclusively through the proxy that sets the header and strips any client-supplied copy. Prefer OIDC where you can. See [Trusted-header mode](../configuration.md#authentication--authorization).
-- [ ] **OIDC egress.** With OIDC, the host fetches the issuer's JWKS over HTTPS. Allow outbound 443 to the issuer, or every token gets `401`.
-- [ ] **One identity source per subject namespace.** If you enable both HS256 and OIDC, make sure their subjects cannot collide: they share one flat namespace.
-- [ ] **Keep the built-in site off.** `RESTACT_BUILTIN_SITE` is unset by default; leave it unset. Turning it on also serves repository documentation from the working directory.
-- [ ] **CORS only if browsers call the API.** `RESTACT_CORS_ALLOW_ORIGIN` is unset by default (same-origin only). Name exact origins; avoid `*`.
+- [ ] Bind deliberately. `RESTACT_BIND` defaults to `127.0.0.1:8080`. Set `0.0.0.0:8080` (the Docker image already does) only when something in front of the host controls who can reach it. See [Run with Docker](docker.md#run-it).
+- [ ] List the host names clients use. A non-loopback bind makes `RESTACT_ALLOWED_HOSTS` mandatory; without it the host refuses to start. List exactly the public name and any in-network service name. Avoid `*` unless the proxy in front pins the `Host` header. See [Allowed host names](docker.md#allowed-host-names).
+- [ ] Terminate TLS in front. restactd speaks plain HTTP. Put a reverse proxy or load balancer in front that serves HTTPS and forwards the public `Host`. The [single-node Compose example](docker.md#a-single-node-deployment) uses Caddy.
+- [ ] Configure authentication. Set `RESTACT_JWT_SECRET` (HS256 bearer tokens) or all three of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE`. OIDC turns on only when all three are set and the JWKS URL is `https` (plain `http` is accepted only for `localhost`). Confirm the boot line `auth: OIDC/JWKS verification enabled …`; if it is missing, the host is not verifying OIDC tokens. Once any authentication is configured, anonymous callers cannot deploy or write (`401`); they can still read and invoke verbs that are public. See [Authentication](../configuration.md#authentication--authorization).
+- [ ] Use a trusted identity header only behind its proxy. `RESTACT_TRUSTED_IDENTITY_HEADER` takes the header's value at face value with no signature check. Enable it only when restactd is reachable exclusively through the proxy that sets the header and strips any client-supplied copy. Prefer OIDC where you can. See [Trusted-header mode](../configuration.md#authentication--authorization).
+- [ ] OIDC egress. With OIDC, the host fetches the issuer's JWKS over HTTPS. Allow outbound 443 to the issuer, or every token gets `401`.
+- [ ] One identity source per subject namespace. If you enable both HS256 and OIDC, make sure their subjects cannot collide: they share one flat namespace.
+- [ ] Keep the built-in site off. `RESTACT_BUILTIN_SITE` is unset by default; leave it unset. Turning it on also serves repository documentation from the working directory.
+- [ ] CORS only if browsers call the API. `RESTACT_CORS_ALLOW_ORIGIN` is unset by default (same-origin only). Name exact origins; avoid `*`.
 
 ## Who can define and reach what
 
-- [ ] **Object binding.** On a host where more than one principal deploys verbs, leave `RESTACT_OBJECT_BINDING` at its default `strict` (or `auto-create`). Create the collection roots your wildcard-bound verbs use, with credentials, before users arrive. See [Who may define a verb where](../configuration.md#who-may-define-a-verb-where).
-- [ ] **Declare ACLs on object data.** Undeclared object properties are public. Add `$policy` or per-property ACLs to anything that should not be world-readable or writable.
-- [ ] **Keep the admin routes narrow.** `POST /admin/reset`, `/admin/checkpoint` and `/admin/reown` do not exist until you name who may call them. Name a dedicated operator subject (`sub:ops-1`), never `public`, on an exposed host.
-- [ ] **Scripting tiers.** The JavaScript and Python tiers are on when their runner components are present. Remove the runner (or build the image with `make docker-build-core`) if you do not want callers to upload source verbs. Pin a runner's hash with `RESTACT_JS_RUNNER_SHA` or `RESTACT_PY_RUNNER_SHA` so the host refuses a swapped file.
+- [ ] Object binding. On a host where more than one principal deploys verbs, leave `RESTACT_OBJECT_BINDING` at its default `strict` (or `auto-create`). Create the collection roots your wildcard-bound verbs use, with credentials, before users arrive. See [Who may define a verb where](../configuration.md#who-may-define-a-verb-where).
+- [ ] Declare ACLs on object data. Undeclared object properties are public. Add `$policy` or per-property ACLs to anything that should not be world-readable or writable.
+- [ ] Keep the admin routes narrow. `POST /admin/reset`, `/admin/checkpoint` and `/admin/reown` do not exist until you name who may call them. Name a dedicated operator subject (`sub:ops-1`), never `public`, on an exposed host.
+- [ ] Scripting tiers. The JavaScript and Python tiers are on when their runner components are present. Remove the runner (or build the image with `make docker-build-core`) if you do not want callers to upload source verbs. Pin a runner's hash with `RESTACT_JS_RUNNER_SHA` or `RESTACT_PY_RUNNER_SHA` so the host refuses a swapped file.
 
 ## Isolation and limits
 
-- [ ] **Process isolation for shared hosts.** Set `RESTACT_ISOLATION=process` when untrusted tenants share the host. It needs a durable store. See [Pick an executor](storage.md#pick-an-executor).
-- [ ] **Quotas with a window.** Set `RESTACT_QUOTA_FUEL` and `RESTACT_QUOTA_CALLS`, and `RESTACT_QUOTA_WINDOW_SECS` (for example `86400`) so the caps reset. Without the window they are lifetime totals. Add `RESTACT_QUOTA_STORAGE_BYTES` if callers can upload binary values.
-- [ ] **Review the concurrency and time limits.** `RESTACT_REQUEST_TIMEOUT_MS`, `RESTACT_MAX_INFLIGHT`, `RESTACT_MAX_WASM_INFLIGHT`, `RESTACT_WORKER_TIMEOUT_MS`, and the per-verb ceilings `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`, `RESTACT_MAX_VERB_WALL_MS`. See [Limits](storage.md#limits-that-bound-storage-and-load).
-- [ ] **Egress interlock.** If you set `RESTACT_EGRESS_ALLOW`, the host also needs the secrets mount and `RESTACT_EGRESS_CONNECTOR_PREFIX` or it refuses to start. A loopback entry in the allowlist is fatal unless `RESTACT_EGRESS_ALLOW_LOOPBACK` is set; do not set that in production. Set the `RESTACT_QUOTA_EGRESS_*` caps. See [Mediated egress](../configuration.md#mediated-egress) and [Troubleshooting](troubleshooting.md#egress-boot-refusals).
+- [ ] Process isolation for shared hosts. Set `RESTACT_ISOLATION=process` when untrusted tenants share the host. It needs a durable store. See [Pick an executor](storage.md#pick-an-executor).
+- [ ] Quotas with a window. Set `RESTACT_QUOTA_FUEL` and `RESTACT_QUOTA_CALLS`, and `RESTACT_QUOTA_WINDOW_SECS` (for example `86400`) so the caps reset. Without the window they are lifetime totals. Add `RESTACT_QUOTA_STORAGE_BYTES` if callers can upload binary values.
+- [ ] Review the concurrency and time limits. `RESTACT_REQUEST_TIMEOUT_MS`, `RESTACT_MAX_INFLIGHT`, `RESTACT_MAX_WASM_INFLIGHT`, `RESTACT_WORKER_TIMEOUT_MS`, and the per-verb ceilings `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`, `RESTACT_MAX_VERB_WALL_MS`. See [Limits](storage.md#limits-that-bound-storage-and-load).
+- [ ] Egress interlock. If you set `RESTACT_EGRESS_ALLOW`, the host also needs the secrets mount and `RESTACT_EGRESS_CONNECTOR_PREFIX` or it refuses to start. A loopback entry in the allowlist is fatal unless `RESTACT_EGRESS_ALLOW_LOOPBACK` is set; do not set that in production. Set the `RESTACT_QUOTA_EGRESS_*` caps. See [Mediated egress](../configuration.md#mediated-egress) and [Troubleshooting](troubleshooting.md#egress-boot-refusals).
 
 ## Storage
 
-- [ ] **Durable store.** Set `RESTACT_DATA_DIR` (a volume, writable by the server's user) or `RESTACT_DATABASE_URL`. Without either, every restart loses everything. See [Pick a store](storage.md#pick-a-store).
-- [ ] **PostgreSQL over TLS.** Use `sslmode=verify-full` with a CA. Do not set `RESTACT_PG_ALLOW_PLAINTEXT`.
-- [ ] **Postgres sizing for a cluster.** `max_connections` at least N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few), PgBouncer in session mode for large fleets. See [PostgreSQL active-active](storage.md#postgresql-active-active).
-- [ ] **Backups, and a tested restore.** Filesystem: checkpoints copied off the machine. PostgreSQL: `pg_dump` or snapshots. See [Back up](storage.md#back-up).
+- [ ] Durable store. Set `RESTACT_DATA_DIR` (a volume, writable by the server's user) or `RESTACT_DATABASE_URL`. Without either, every restart loses everything. See [Pick a store](storage.md#pick-a-store).
+- [ ] PostgreSQL over TLS. Use `sslmode=verify-full` with a CA. Do not set `RESTACT_PG_ALLOW_PLAINTEXT`.
+- [ ] Postgres sizing for a cluster. `max_connections` at least N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few), PgBouncer in session mode for large fleets. See [PostgreSQL active-active](storage.md#postgresql-active-active).
+- [ ] Backups, and a tested restore. Filesystem: checkpoints copied off the machine. PostgreSQL: `pg_dump` or snapshots. See [Back up](storage.md#back-up).
 
 ## Monitoring
 
-- [ ] **Probes.** `/healthz` as liveness, `/readyz` as readiness. See [Health and readiness](observability.md#health-and-readiness).
-- [ ] **Logs collected.** Send stderr to your log system; set `RESTACT_LOG_FORMAT=json` for structured lines and `RESTACT_ACCESS_LOG=1` for an access record. See [Logs](observability.md#logs).
-- [ ] **Metrics and traces** if you use OpenTelemetry: build with `--features otel` and point `OTEL_EXPORTER_OTLP_ENDPOINT` at a collector on your own network. See [OpenTelemetry](observability.md#opentelemetry).
-- [ ] **Alerts** on `429` and `5xx` rates, `/readyz` failures and the quota and inflight metrics.
+- [ ] Probes. `/healthz` as liveness, `/readyz` as readiness. See [Health and readiness](observability.md#health-and-readiness).
+- [ ] Logs collected. Send stderr to your log system; set `RESTACT_LOG_FORMAT=json` for structured lines and `RESTACT_ACCESS_LOG=1` for an access record. See [Logs](observability.md#logs).
+- [ ] Metrics and traces if you use OpenTelemetry: build with `--features otel` and point `OTEL_EXPORTER_OTLP_ENDPOINT` at a collector on your own network. See [OpenTelemetry](observability.md#opentelemetry).
+- [ ] Alerts on `429` and `5xx` rates and `/readyz` failures, from your proxy or access log.
 
 ## Related
 

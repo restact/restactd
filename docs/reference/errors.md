@@ -26,7 +26,7 @@ content-type: application/problem+json
 | `restact_code` | A stable machine-readable code. Match on this, not on `detail`. |
 | `restact_verb` | The part of the route from the colon onward, such as `:summarize`. Empty when the request named no verb. |
 
-Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `429` or `408` carries `Retry-After: 1`, an advisory number of seconds.
+Two headers can come with an error. A `401` carries `WWW-Authenticate: Bearer`. A `408` or a compute-budget `429` carries `Retry-After: 1`, an advisory number of seconds. A quota `429` carries the seconds until the quota window rolls over, and no `Retry-After` when waiting will not help (a lifetime cap or the storage quota).
 
 A request that the web framework rejects before routing, such as a `POST /v1/modules` without the required `verb` query parameter, returns a short `text/plain` `400` instead of a problem document.
 
@@ -53,7 +53,7 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 | `507` | The call exceeded its memory limit. | `memory-limit` |
 | `508` | A composed call formed a cycle, or went deeper or wider than the host allows. | `composition-cycle` |
 
-Success and cache responses are not errors, but you will see them next to these: `200`, `201`, `202` (accepted, poll the operation), `204`, and `304` for a matching `If-None-Match`.
+Success and cache responses are not errors, but you will see them next to these: `200`, `201`, `202` (an action `POST` with `Prefer: respond-async`; poll the `Location: /operations/{id}`), `204`, and `304` for a matching `If-None-Match`.
 
 ## Resource limits
 

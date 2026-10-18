@@ -46,7 +46,7 @@ RESTACT_DATABASE_URL='postgres://restact:PASSWORD@db.internal:5432/restact?sslmo
 The connection is encrypted by default. The URL's `sslmode` defaults to `require`, and the modes that can silently downgrade to plaintext (`disable`, `allow`, `prefer`) are refused:
 
 ```text
-error: … sslmode … RESTACT_PG_ALLOW_PLAINTEXT …
+fatal: cannot connect to RESTACT_DATABASE_URL: RESTACT_DATABASE_URL permits a plaintext/downgradeable TLS connection (sslmode=disable|allow|prefer); set sslmode=require or verify-full, or set RESTACT_PG_ALLOW_PLAINTEXT=1 to allow it (loopback/dev only)
 ```
 
 For a database that is reached over an untrusted network use `sslmode=verify-full` with a CA file. Set `RESTACT_PG_ALLOW_PLAINTEXT=1` only for a loopback or throwaway database such as the one in [`docker-compose.postgres.yml`](docker.md#docker-composepostgresyml). A bad URL is fatal at startup. A transient connect failure (a database that is still starting) is retried up to `RESTACT_PG_CONNECT_ATTEMPTS` times (default 5) within `RESTACT_PG_CONNECT_TIMEOUT_SECS` (default 180) so a node does not crash-loop.
@@ -74,7 +74,7 @@ With `RESTACT_DATABASE_URL` set, you can run any number of identical nodes behin
 - Idempotency keys and asynchronous operations (`202` plus a poll URL) work from any node.
 - Server-sent events and subscriptions are delivered through the database.
 
-Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. Quotas and some per-node counters (`RESTACT_QUOTA_STORAGE_BYTES`, the egress quotas) are tallied in each process, so on N nodes the effective cap is N times the configured value.
+Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. The fuel and call quotas are shared through the database. The storage quota (`RESTACT_QUOTA_STORAGE_BYTES`) and the egress quotas are tallied in each process, so on N nodes their effective cap is N times the configured value.
 
 Behavior when the database misbehaves:
 
@@ -92,9 +92,9 @@ The store decides where state lives. The executor decides where verb code runs. 
 |---|---|---|
 | Select with | nothing | `RESTACT_ISOLATION=process` |
 | Where a verb runs | A Wasmtime instance inside the host process | A fresh worker process per request, the same binary re-executed |
-| Protects against | Everything the sandbox enforces: no ambient authority, capability confinement, fuel, wall-clock and memory limits | The above, plus a separate address space per request, so a sandbox escape or a side-channel attack cannot reach the host or another request's memory |
+| Protects against | Everything the sandbox enforces: no ambient authority, capability confinement, fuel, wall-clock and memory limits | The above, plus a separate address space per request: one request cannot read another request's memory or the host process's |
 | Costs | Lowest latency | A process spawn and engine start per request, no worker pool |
-| Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL` |
+| Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL`. Without one, the host logs a warning and runs in-process |
 
 Choose process isolation when untrusted tenants share the host. Choose in-process when verbs come from people you trust or when per-request latency matters more than the extra boundary.
 

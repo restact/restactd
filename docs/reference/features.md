@@ -31,7 +31,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `compose-patterns` | The call graph accepts `*:<verbName>` edges, which name a verb on any object. | **default** | [Compose verbs](../guides/composition.md) |
 | `runs-as-owner` | A verb deployed with `runs_as=owner` runs with its owner's authority; the execute policy still checks the real caller. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `query-input` | A function reads its input from `?input=` as well as the request body. | **default** | [HTTP API](../http-api.md) |
-| `async-operations` | A long invocation can return `202` with an operation resource to poll. | **default** | [HTTP API](../http-api.md) |
+| `async-operations` | An action `POST` with `Prefer: respond-async` returns `202` and `Location: /operations/{id}`, an operation resource to poll. | **default** | [HTTP API](../http-api.md) |
 | `operations-listing` | `GET /operations` lists the caller's own operations. | **default** | [HTTP API](../http-api.md) |
 | `conditional-requests` | `ETag`, `If-None-Match` and `If-Match` on the data plane. | **default** | [HTTP API](../http-api.md) |
 | `atomic-conditional` | A conditional write is checked inside the object's write lock, so at most one of two racing writers succeeds. | **default** | [HTTP API](../http-api.md) |
@@ -43,7 +43,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `data-plane` | Object data is readable and writable as a noun: `GET`, `PUT` and `DELETE /v1/<object>`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `data-properties` | An object can declare named properties with a scope, a `final` flag, access lists and a default. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-data-access` | A verb can read and write the data of the object it is bound to through the `object` capability. | **default** | [Store and query object data](../guides/object-data.md) |
-| `object-listing` | `GET /v1` lists readable objects under a prefix, with pagination. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-listing` | `GET /v1` lists the objects you can read, ordered by path, with pagination. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-query` | The listing accepts `filter=` and `read_mask=`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `verb-object-query` | A verb can read a whole ordered, filtered, cursor-paginated page of objects with `query`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-cas` | A verb can write a property only if its current value matches, with `set-at-if`. | **default**; withdrawn when `RESTACT_CONSISTENCY=atomic-invocation` | [Store and query object data](../guides/object-data.md) |
@@ -60,10 +60,10 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 
 | Token | What it enables | When it is on | Guide |
 |---|---|---|---|
-| `object-policy` | An object carries a `$policy` record governing read, write, delete and manage. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
-| `object-policy-read` | `GET /v1/<object>?meta=policy` returns the policy to callers who may manage it. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `object-policy` | An object carries a `$policy` record governing read, write and delete. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `object-policy-read` | `GET /v1/<object>?meta=policy` returns the policy to callers with write access to the object. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `property-inheritance` | A declared property can inherit its value from an ancestor path. | **default** | [Store and query object data](../guides/object-data.md) |
-| `prop-matchers` | Policies accept `prop:<name>`, which admits the subject named by the object's own property. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `prop-matchers` | Object `$policy` records and property ACLs accept `prop:<name>`, which admits the subject named by the object's own property. A verb policy refuses `prop:` with `400`. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `readers-matchers` | Verb policies accept `readers:<path>`, which admits whoever can read that object. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
 | `object-policy-inheritance` | A `$policy` marked `inherit: true` governs every object below it. | opt-in: `RESTACT_POLICY_INHERITANCE=1` | [Identity and authority](../concepts/identity-and-authority.md) |
 | `governed-creation` | A first write is refused unless a governing policy covers its path or the write carries its own `$policy`. | opt-in: `RESTACT_GOVERNED_CREATION=1`, which requires `RESTACT_POLICY_INHERITANCE=1` or the host refuses to start | [Identity and authority](../concepts/identity-and-authority.md) |

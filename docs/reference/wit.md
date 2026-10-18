@@ -21,7 +21,7 @@ A world imports interfaces and exports one function, `invoke`. A host links only
 | `plugin-object-llm` | `host`, `object`, `identity`, `llm` | Object data and model completions. |
 | `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | Everything above. The reference host binds this world, so it can instantiate a verb built against any of the others. |
 
-There is no `wasi:filesystem` and no `wasi:sockets` in any world. Outbound network access goes through the host, not through the guest; see [Outbound calls and secrets](../guides/egress.md).
+No world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories, so a verb has nothing to read or write. Outbound network access goes through the host, not through the guest; see [Outbound calls and secrets](../guides/egress.md).
 
 ## The entry point
 
@@ -49,7 +49,7 @@ Gated by the `plugin-compose` family of worlds, and by the call graph declared a
 
 | Function | Meaning |
 |---|---|
-| `invoke(verb, input)` | Call another verb by route id, for example `docs:wordCount`. The callee receives a subset of the caller's authority and draws from the same budget. |
+| `invoke(verb, input)` | Call another verb by route id, for example `docs:wordCount`. The callee runs as the same caller (or as its owner, when it was deployed with `runs_as=owner`) and draws from the same budget. |
 
 See [Compose verbs](../guides/composition.md).
 
@@ -112,7 +112,7 @@ A completion request names the connector path, an optional system prompt, a list
 
 The package is frozen at `0.1.0`. The declarations in `world.wit` (`types`, `host`, `compose`, and the `plugin` and `plugin-compose` worlds) do not change, so components compiled today keep linking.
 
-New capabilities arrive as additions in the same package: a new interface in its own file, a new world that includes an existing one, or a new method on an interface added after the freeze. Existing worlds never gain an import.
+New capabilities arrive as additions in the same package: a new interface in its own file, a new world that includes an existing one, or a new method on an interface added after the freeze. Adding an import never breaks an existing component, because the host binds the superset world.
 
 A component that imports a newer method cannot link on a host that predates it. For that reason each such method has its own [feature token](features.md) in discovery, and a client checks for the token before deploying a verb that needs the method.
 

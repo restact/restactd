@@ -1,10 +1,10 @@
 # Observability
 
-restactd writes logs to stderr, serves two health endpoints, and can export traces, metrics and logs over OpenTelemetry. This page covers each and what to alert on.
+restactd writes logs, serves two health endpoints, and can export traces, metrics and logs over OpenTelemetry. This page covers each and what to alert on.
 
 ## Logs
 
-Everything the host says goes to stderr, one event per line. The few lines printed before logging starts (the `telemetry:`, `store:` and `auth:` boot summary) are plain text.
+Log events go to stderr, one event per line. The boot summary (the `store:`, `auth:` and similar lines printed at startup) goes to stdout as plain text.
 
 ```text
 telemetry: off (no OTEL_EXPORTER_OTLP_ENDPOINT)
@@ -19,12 +19,12 @@ Read the boot summary after every deployment: it states the store, the authentic
 
 | Variable | Effect |
 |---|---|
-| `RESTACT_LOG` | A `tracing` filter directive such as `info`, `debug` or `restactd::egress=debug`. The default admits restactd's own events at `info` and everything else at `warn`. |
+| `RESTACT_LOG` | A `tracing` filter directive such as `info`, `debug` or `restact.egress=debug`. The default admits restactd's own events at `info` and everything else at `warn`. |
 | `RESTACT_LOG_FORMAT=json` | One JSON object per line with the keys `ts`, `level`, `target`, `trace_id`, `span_id`, `message` and `fields`. |
 | `RESTACT_ACCESS_LOG=1` | One `access` line per data-plane request, collection listing, SSE subscribe and token mint: method, path, subject and status. Object values are never logged. |
 | `RESTACT_ACCESS_LOG_INVOCATIONS=1` | With the access log on, also one line per verb invocation, with the `:verb` in the path. |
 
-An access line looks like this in text mode, and the same fields appear under `fields` in JSON mode:
+With `RESTACT_ACCESS_LOG_INVOCATIONS=1` also set, an invocation line looks like this in text mode, and the same fields appear under `fields` in JSON mode. It carries the method, path, subject and status, and no error code:
 
 ```text
 access method=GET path=/v1/demo:run subject=alice status=405
@@ -114,7 +114,7 @@ Metrics are exported on the same endpoint settings. None of them carries a subje
 | `restact.store.op.duration` | Store latency. |
 | `restact.events.subscribers`, `.published`, `.dropped` | Event delivery, including dropped events. |
 | `restact.schedule.fired` | Schedule ticks. |
-| `restact.verb.lifecycle` | Lifecycle hooks. |
+| `restact.verb.lifecycle` | Management operations on verbs: upload, code, policy, properties, rollback and delete. |
 | `restact.egress.calls`, `.duration`, `.bytes` | Mediated outbound calls. |
 | `restact.llm.calls`, `.tokens` | Calls to configured model connectors. |
 | `restact.auth.decisions`, `restact.policy.decisions` | Authentication and authorization outcomes, including denials. |
@@ -124,7 +124,7 @@ The three instruments that carry a verb route label stop adding new label sets a
 
 ## Metering signals
 
-Each invocation is metered for fuel (compute), wall-clock time, memory and call count. These are enforced limits, not just measurements, and they show up as status codes:
+Each invocation is metered for fuel (compute), wall-clock time, memory and call count. These are enforced limits that also show up as status codes:
 
 | Signal | Status | `restact_code` |
 |---|---|---|
@@ -134,7 +134,7 @@ Each invocation is metered for fuel (compute), wall-clock time, memory and call 
 | Memory limit | `507` | `memory-limit` |
 | Composition depth, fan-out or cycle | `508` | `composition-cycle` |
 
-Count `429` and `507` responses by `restact_code` in your proxy or from the access log to see which tenants hit limits. See [Troubleshooting](troubleshooting.md#budget-exhaustion) for what each means and how to raise it.
+Count `429` and `507` responses in your proxy or from the access log to see which tenants hit limits; the `restact_code` is in the response body, not in the access line. See [Troubleshooting](troubleshooting.md#budget-exhaustion) for what each means and how to raise it.
 
 ## What to alert on
 

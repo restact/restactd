@@ -66,7 +66,7 @@ This gating is how the suite stays useful for a small server. A feature the serv
 
 ## Read the results
 
-The runner prints the target and the advertised features to stderr, then one line per check on stdout.
+The runner prints the target and the advertised features to stderr, then one line per check on stdout. Example output, with a made-up failure:
 
 ```text
   PASS CORE/METH-03   §taxonomy
@@ -83,11 +83,11 @@ The runner prints the target and the advertised features to stderr, then one lin
 
 The last line is a summary such as `120 passed, 0 failed, 1 warned, 30 skipped`. The exit status is 0 when nothing failed, 1 when any check failed, and 2 when the runner could not start. A skipped or warned check does not change the exit status.
 
-The id names the area: `CORE/` for the mandatory core, `OPT/` for an optional feature, and `AUTHZ/` for the authorization checks, which need tokens. Each id maps to a section of the specification, so a failing line points at the requirement.
+The id names the area: `CORE/` for the mandatory core, `OPT/` for an optional feature, and `AUTHZ/` for the authorization checks, which need tokens. A few checks use their own prefix: `ACL/`, `COMPOSE/`, `CONS/`, `DISC/`, `IDENT/`, `REC/` and `REG/`. Each id maps to a section of the specification, so a failing line points at the requirement.
 
 ## Limits
 
-The suite does not check requirements with no observable HTTP behavior, such as a `GET` never changing state or the use of TLS. It also does not validate the discovery document against the JSON Schema; `python3 openapi/scripts/validate.py` does that separately.
+The suite does not check requirements with no observable HTTP behavior, such as a `GET` never changing state or the use of TLS. It does not validate OpenAPI documents. `python3 openapi/scripts/validate.py` separately checks the `x-restact` extension schema and the example OpenAPI documents in `openapi/examples/`.
 
 ## Related
 
