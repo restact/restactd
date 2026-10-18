@@ -60,8 +60,8 @@ Pre-gated on the registrant's quota; errors logged + swallowed (the hook precede
 host-constructed JSON (`{"event","schedule"/"subscription","target",…}` / the event's
 topic/name/data/seq) — informational, granting nothing. Under
 [ADR-0120](0120-event-and-hook-integrity.md) (proposed) the delivered `data` carries the host's
-`$publisher` member; it is still only as trustworthy as the target's execute policy makes direct
-invocation impossible.
+`$publisher` member, which can be trusted only when the target's execute policy keeps other callers
+from invoking it directly.
 
 - **Schedules:** a ~1s sweep loop (`fire_due_schedules`, spawned once at startup). Due rule:
   `last_fired + interval <= now` → fire once and set `last_fired = now` — persisted per firing, so
