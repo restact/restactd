@@ -79,9 +79,7 @@
 //! | `lib.rs:1110-1114` `"auth: WARNING -- RESTACT_TRUSTED_IDENTITY_HEADER is consulted BEFORE OIDC and wins; the unsigned trusted header overrides the verified OIDC token. Only safe if the host is reachable solely via the proxy that sets/strips that header."` | WARN | `TARGET_BOOT` | `auth: WARNING` per the Levels ruling; fully static; an auth/OIDC CONFIGURATION warning evaluated once at boot (the "auth/OIDC configuration warnings" bucket the Targets ruling names for `restact.boot`), distinct from the PER-REQUEST `:2322` site below. Pin brief item 2's named "trusted-header-plus-OIDC" process-level byte pin -- driven below (a syntactically valid but never-fetched OIDC config, so no live JWKS network call is needed). |
 //! | `lib.rs:1135-1138` `"warning: RESTACT_OBJECT_BINDING='{raw}' is not recognized (expected implicit\|auto-create\|strict); using implicit"` | WARN | `TARGET_BOOT` | Degraded fallback (falls back to `implicit`), not a failure; `{raw}` is the operator's own `RESTACT_OBJECT_BINDING` env value. Pin brief item 2's named "object-binding warning" process-level byte pin. |
 //! | `lib.rs:1419` `"{} store_unreachable err={e}"` (args: `telemetry::facade::LOG_READYZ`) | WARN | `LOG_READYZ` (existing facade constant, REUSED per the Targets ruling's own worked example -- `"restact.readyz"`; no existing pin anywhere names a level for it, so WARN is this ruling's own default) | Per-request (`GET /readyz`), reachable only after `build_router`/`serve` (post-init); `{e}` is `Store::ping`'s own error (host/library text -- `sqlx`/filesystem I/O, never guest-influenced). Not driven live here (needs the durable store to fail AFTER a successful boot, which is not cheap to fault-inject without a live postgres or a mid-life permissions trick on an already-open FS store); pinned structurally only. |
-//! | `lib.rs:1985-1989` `"error: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test) -- a plaintext JWKS fetch is MITM-able and would substitute the crypto trust root; OIDC verification stays OFF (got '{jwks_url}')"` | ERROR | `TARGET_BOOT` | `error:`-prefixed refusal (rule 2's general "error:" -> ERROR, even though this call site does not itself `exit` -- OIDC just stays off); an auth/OIDC configuration warning-class line (Targets ruling's bucket), evaluated once at boot inside `build_oidc_config` (called only from `serve`, post-init); `{jwks_url}` is the OPERATOR's own `RESTACT_OIDC_JWKS_URL` env value, never guest-influenced. |
-//! | `lib.rs:1997-1999` `"error: RESTACT_OIDC_JWT_HEADER '{header}' is not a valid HTTP header name; OIDC verification stays OFF"` | ERROR | `TARGET_BOOT` | Same shape as `:1985`; `{header}` is the operator's `RESTACT_OIDC_JWT_HEADER` env value. |
-//! | `lib.rs:2014-2016` `"warning: OIDC partially configured (need RESTACT_OIDC_ISSUER + RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE); OIDC verification stays OFF"` | WARN | `TARGET_BOOT` | Degraded fallback (`warning:`), not a failure; fully static. |
+//! | (restact#415) `build_oidc_config` now returns `Err`; `serve` emits ONE `"fatal: {e}"` ERROR on `TARGET_BOOT` and exits 1 for a non-https JWKS URL, an invalid `RESTACT_OIDC_JWT_HEADER` or a partial OIDC set. The former `error:`/`warning:` sites (OIDC left off) are gone; the `b6c6_oidc_*` tests below pin the refusal lines and exit code. |
 //! | `lib.rs:2072` `"shutdown signal received; draining in-flight requests"` | INFO | `TARGET_LIFECYCLE` (new) | A lifecycle notice per the Levels ruling; fully static; reachable only via `shutdown_signal()`, awaited by `axum::serve(...).with_graceful_shutdown(...)` inside `serve` (parent-only, post-init). Pin brief item 2's named "shutdown notice" process-level byte pin -- driven via a real `kill -TERM <pid>` below, never `pkill`. |
 //! | `lib.rs:2322` `"auth: OIDC rejected token: {e}"` | WARN | `TARGET_AUTH` (new) | Per-request 401 (routine, handled, non-paging) rather than a host malfunction, so WARN rather than ERROR, matching the "warning:"-family semantics. Rule 8 trace for `{e}` (`oidc::OidcError`'s `Display`, `oidc.rs:129-142`; review-B6-c6.md round 1 check 3 and m-2): `Malformed`/`MissingKid` never reach this line (the `is_benign_fallthrough` guard filters them out). `UnknownKid`/`MissingSubject` are fixed strings. `Jwks(m)` wraps ureq/io/serde_json text about the OPERATOR's JWKS URL (userinfo included) and the JWKS SERVER's response; `UnsupportedKey(m)` Debug-prints JWK parameters from that server; `Verify(m)`/`Time(m)` wrap `jsonwebtoken` 11's `Error`, whose `Display` prints fixed tags, claim NAMES (never values), or codec descriptions. The one caller-chosen content is base64's decimal rendering of a single bad byte and its offset (and `Invalid input length: N`) -- numbers, never caller text; jsonwebtoken verifies the signature before parsing the payload, so a caller's `kid`/`iss`/`aud`/`sub` bytes are never echoed (driven live in review round 1). Ruling: `{e}` is operator/IdP/library text plus at most a caller-chosen number, so this site stays on the host-only `TARGET_AUTH`, not `restact.guest.auth`. The IdP-side exposure (an `oct` JWK's `k`, JWKS-URL userinfo) is a pre-existing item recorded for stage C. **Fix round 1 (m-1, review-B6-c6.md): this site IS cheaply drivable and now IS driven live** -- constructing a rejected-but-not-benign-fallthrough OIDC token needs no live JWKS SERVER, only a config naming an UNREACHABLE one: this file's own trusted-header fixture URL, `http://localhost:1/jwks` (nothing listening on loopback port 1), plus one bearer request whose header/payload carry a `c6-SENTINEL-*` marker in `kid`/`iss`/`aud`/`sub`, drives `OidcError::Jwks` and lets `b6c6_oidc_rejected_token_never_echoes_the_callers_kid_iss_aud_sub_sentinel` below assert the sentinel never reaches stderr -- the one executed rule-8 guard for this site's `Jwks` path (a rule-8 regression, e.g. riding the caller's `kid` onto `{e}`, previously passed every pin in this file). The `export_filter_rejects_a_restact_guest_auth_target_but_admits_its_cluster_6_host_sibling` probe in `spans_tests.rs` separately re-confirms the general `restact.guest.` exclusion for the counterfactual target this trace rules OUT. |
 //!
@@ -1036,19 +1034,13 @@ fn b6c6_json_format_lock_establishment_fatal_pair_are_error_events_on_restact_bo
     assert_json_line(&stderr, lock_establishment_fatal_second_line(), "restact.boot", "ERROR");
 }
 
-/// B-2 fix item 2, site `:1997`: the plaintext-JWKS-URL refusal, driven with
-/// a syntactically valid issuer/audience and a `http://` (non-loopback)
-/// JWKS URL -- no live JWKS server needed, the refusal fires before any
-/// fetch is attempted. Fully deterministic; no masking needed.
-#[test]
-fn b6c6_oidc_jwks_url_not_https_error_byte_identical() {
-    let host = HostProc::start(&[
-        ("RESTACT_OIDC_ISSUER", "https://issuer.example.test"),
-        ("RESTACT_OIDC_AUDIENCE", "test-aud"),
-        ("RESTACT_OIDC_JWKS_URL", "http://idp.example.test/jwks"),
-    ]);
-    let stderr = host.stderr_text();
-    let expected = oidc_jwks_url_not_https_error_line();
+/// restact#415: the OIDC misconfigurations are fatal boot refusals (they were
+/// `error:`/`warning:` lines with OIDC left off). One `fatal: {e}` event on
+/// `restact.boot` at ERROR, exit 1. A plaintext non-loopback JWKS URL needs no
+/// live JWKS server: the refusal fires before any fetch.
+fn assert_oidc_refusal(extra: &[(&str, &str)], expected: &str) {
+    let (code, stderr) = run_to_exit(extra, Duration::from_secs(30));
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
     assert!(
         stderr.lines().any(|l| l == expected),
         "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
@@ -1056,59 +1048,62 @@ fn b6c6_oidc_jwks_url_not_https_error_byte_identical() {
 }
 
 fn oidc_jwks_url_not_https_error_line() -> &'static str {
-    "error: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test) — a \
-     plaintext JWKS fetch is MITM-able and would substitute the crypto trust root; OIDC \
-     verification stays OFF (got 'http://idp.example.test/jwks')"
+    "fatal: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test): a \
+     plaintext JWKS fetch is MITM-able and would substitute the crypto trust root \
+     (got 'http://idp.example.test/jwks')"
 }
 
-/// B-2 fix item 2's one JSON twin (review's fix item 2: "one JSON twin for
-/// an `error:` line") -- this ERROR-level site.
 #[test]
-fn b6c6_json_format_oidc_jwks_url_not_https_error_is_an_error_event_on_restact_boot() {
-    let host = HostProc::start(&[
-        ("RESTACT_OIDC_ISSUER", "https://issuer.example.test"),
-        ("RESTACT_OIDC_AUDIENCE", "test-aud"),
-        ("RESTACT_OIDC_JWKS_URL", "http://idp.example.test/jwks"),
-        ("RESTACT_LOG_FORMAT", "json"),
-    ]);
-    let stderr = host.stderr_text();
-    assert_json_line(&stderr, oidc_jwks_url_not_https_error_line(), "restact.boot", "ERROR");
-}
-
-/// B-2 fix item 2, site `:2008`: the invalid-`RESTACT_OIDC_JWT_HEADER`
-/// refusal -- a syntactically valid trio (including an explicit-loopback
-/// JWKS URL, since the https-check above runs FIRST and must pass for this
-/// branch to be reached at all) plus a header value that is not a legal
-/// HTTP header name.
-#[test]
-fn b6c6_oidc_jwt_header_invalid_error_byte_identical() {
-    let host = HostProc::start(&[
-        ("RESTACT_OIDC_ISSUER", "https://issuer.example.test"),
-        ("RESTACT_OIDC_AUDIENCE", "test-aud"),
-        ("RESTACT_OIDC_JWKS_URL", "http://localhost:1/jwks"),
-        ("RESTACT_OIDC_JWT_HEADER", "bad header"),
-    ]);
-    let stderr = host.stderr_text();
-    let expected = "error: RESTACT_OIDC_JWT_HEADER 'bad header' is not a valid HTTP header name; \
-                     OIDC verification stays OFF";
-    assert!(
-        stderr.lines().any(|l| l == expected),
-        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+fn b6c6_oidc_jwks_url_not_https_error_byte_identical() {
+    assert_oidc_refusal(
+        &[
+            ("RESTACT_OIDC_ISSUER", "https://issuer.example.test"),
+            ("RESTACT_OIDC_AUDIENCE", "test-aud"),
+            ("RESTACT_OIDC_JWKS_URL", "http://idp.example.test/jwks"),
+        ],
+        oidc_jwks_url_not_https_error_line(),
     );
 }
 
-/// B-2 fix item 2, site `:2025`: the partially-configured-OIDC warning --
-/// only `RESTACT_OIDC_ISSUER` set, `RESTACT_OIDC_JWKS_URL`/`_AUDIENCE`
-/// absent.
+/// The one JSON twin for the OIDC refusal: an ERROR event on `restact.boot`.
+#[test]
+fn b6c6_json_format_oidc_jwks_url_not_https_error_is_an_error_event_on_restact_boot() {
+    let (code, stderr) = run_to_exit(
+        &[
+            ("RESTACT_OIDC_ISSUER", "https://issuer.example.test"),
+            ("RESTACT_OIDC_AUDIENCE", "test-aud"),
+            ("RESTACT_OIDC_JWKS_URL", "http://idp.example.test/jwks"),
+            ("RESTACT_LOG_FORMAT", "json"),
+        ],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(1), "stderr:\n{stderr}");
+    assert_json_line(&stderr, oidc_jwks_url_not_https_error_line(), "restact.boot", "ERROR");
+}
+
+/// The invalid-`RESTACT_OIDC_JWT_HEADER` refusal: a valid trio (an
+/// explicit-loopback JWKS URL, since the https check runs first) plus a header
+/// value that is not a legal HTTP header name.
+#[test]
+fn b6c6_oidc_jwt_header_invalid_error_byte_identical() {
+    assert_oidc_refusal(
+        &[
+            ("RESTACT_OIDC_ISSUER", "https://issuer.example.test"),
+            ("RESTACT_OIDC_AUDIENCE", "test-aud"),
+            ("RESTACT_OIDC_JWKS_URL", "http://localhost:1/jwks"),
+            ("RESTACT_OIDC_JWT_HEADER", "bad header"),
+        ],
+        "fatal: RESTACT_OIDC_JWT_HEADER 'bad header' is not a valid HTTP header name",
+    );
+}
+
+/// The partially-configured-OIDC refusal: only `RESTACT_OIDC_ISSUER` set.
 #[test]
 fn b6c6_oidc_partially_configured_warning_byte_identical() {
-    let host = HostProc::start(&[("RESTACT_OIDC_ISSUER", "https://issuer.example.test")]);
-    let stderr = host.stderr_text();
-    let expected = "warning: OIDC partially configured (need RESTACT_OIDC_ISSUER + \
-                     RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE); OIDC verification stays OFF";
-    assert!(
-        stderr.lines().any(|l| l == expected),
-        "expected the byte-identical line {expected:?}; full stderr:\n{stderr}"
+    assert_oidc_refusal(
+        &[("RESTACT_OIDC_ISSUER", "https://issuer.example.test")],
+        "fatal: OIDC is partially configured: need RESTACT_OIDC_ISSUER + RESTACT_OIDC_JWKS_URL + \
+         RESTACT_OIDC_AUDIENCE, missing RESTACT_OIDC_JWKS_URL, RESTACT_OIDC_AUDIENCE",
     );
 }
 
@@ -1699,27 +1694,6 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     },
     site_pin::SitePin {
         file: "src/lib.rs",
-        fragment: "error: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test) — a plaintext JWKS fetch is MITM-able and would substitute the crypto trust root; OIDC verification stays OFF (got '{jwks_url}')",
-        level: "error",
-        target: "TARGET_BOOT",
-        args: "",
-    },
-    site_pin::SitePin {
-        file: "src/lib.rs",
-        fragment: "error: RESTACT_OIDC_JWT_HEADER '{header}' is not a valid HTTP header name; OIDC verification stays OFF",
-        level: "error",
-        target: "TARGET_BOOT",
-        args: "",
-    },
-    site_pin::SitePin {
-        file: "src/lib.rs",
-        fragment: "warning: OIDC partially configured (need RESTACT_OIDC_ISSUER + RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE); OIDC verification stays OFF",
-        level: "warn",
-        target: "TARGET_BOOT",
-        args: "",
-    },
-    site_pin::SitePin {
-        file: "src/lib.rs",
         fragment: "shutdown signal received; draining in-flight requests",
         level: "info",
         target: "TARGET_LIFECYCLE",
@@ -1745,8 +1719,10 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
 fn b6c6_every_site_has_pinned_level_target_and_args() {
     assert_eq!(
         SITE_TABLE.len(),
-        19,
-        "the pin file's own header table names 16 converted sites for cluster 6 (19 raw \
+        16,
+        "(restact#415: the three OIDC error/warning sites became one shared `fatal: {{e}}` refusal, \
+         which is not pinnable here -- its fragment is not unique -- so 19 became 16.) The \
+         pin file's own header table names 16 converted sites for cluster 6 (19 raw \
          `eprintln!` occurrences minus the P allowlist line minus the two pre-init-reachable \
          register_route findings), PLUS ONE (17), PLUS TWO (19: restact#282, ADR-0113's authenticated-host unrecognized-binding warning and its explicit-implicit warning): ADR-0100's F-2 amendment (2026-09-24) split the \
          single `warning: cannot open RESTACT_DATA_DIR=...` line into a fatal PAIR (mirroring \

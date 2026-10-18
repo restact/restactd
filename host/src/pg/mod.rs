@@ -487,8 +487,21 @@ async fn connect_pool_with_retry(
 /// `statement_timeout` (review SEC-H2/P-H5) bounds any single statement — a stuck body
 /// write OR an advisory-lock acquire waiting too long on a contended key — so a wedged
 /// operation can't pin a connection or stall a hot key cluster-wide forever.
+/// Parse `RESTACT_PG_ALLOW_PLAINTEXT` (restact#416): `1`/`true`/`on`/`yes` allow;
+/// unset or `0`/`false`/`off`/`no` refuse; anything else is an error.
+fn plaintext_optout() -> io::Result<bool> {
+    let Ok(v) = std::env::var("RESTACT_PG_ALLOW_PLAINTEXT") else { return Ok(false) };
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(true),
+        "0" | "false" | "off" | "no" => Ok(false),
+        _ => Err(io::Error::other(format!(
+            "RESTACT_PG_ALLOW_PLAINTEXT={v:?} is not a boolean; use 1/true/on/yes or 0/false/off/no"
+        ))),
+    }
+}
+
 fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
-    let allow_plaintext = std::env::var("RESTACT_PG_ALLOW_PLAINTEXT").is_ok();
+    let allow_plaintext = plaintext_optout()?;
     let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
     if !url.contains("sslmode=") {
         opts = opts.ssl_mode(if allow_plaintext { PgSslMode::Prefer } else { PgSslMode::Require });

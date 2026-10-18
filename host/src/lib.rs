@@ -1148,10 +1148,18 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // `RESTACT_WORKER` re-exec returns before `serve`.
     // The signing secret is read ONCE, here, because delegation's liveness needs it:
     // `delegation_enabled` below is "the switch is not off AND the node can sign".
-    let jwt_secret = std::env::var("RESTACT_JWT_SECRET")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(String::into_bytes);
+    // restact#415: set-but-empty is a misconfiguration, not "unset": refuse boot.
+    let jwt_secret = match std::env::var("RESTACT_JWT_SECRET") {
+        Ok(s) if s.trim().is_empty() => {
+            tracing::error!(
+                target: telemetry::facade::TARGET_BOOT,
+                "fatal: RESTACT_JWT_SECRET is set but empty; unset it or give it a value"
+            );
+            std::process::exit(1);
+        }
+        Ok(s) => Some(s.into_bytes()),
+        Err(_) => None,
+    };
     let delegation_switch_on = match grants::boot_delegation_switch_from_env(store.as_ref()) {
         Ok(on) => {
             if !on {
@@ -1294,6 +1302,14 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // ahead of the bearer path. Off unless the subject header name is set; the
     // value is trusted at face value (no signature), so only safe when restact is
     // exclusively reachable through that proxy.
+    // restact#415: a set-but-blank header name must not silently turn the feature off.
+    if std::env::var("RESTACT_TRUSTED_IDENTITY_HEADER").is_ok_and(|v| v.trim().is_empty()) {
+        tracing::error!(
+            target: telemetry::facade::TARGET_BOOT,
+            "fatal: RESTACT_TRUSTED_IDENTITY_HEADER is set but blank; unset it or name the header"
+        );
+        std::process::exit(1);
+    }
     let trusted_headers = auth::TrustedHeaders {
         subject_header: env_opt("RESTACT_TRUSTED_IDENTITY_HEADER"),
         roles_header: env_opt("RESTACT_TRUSTED_ROLES_HEADER"),
@@ -1310,8 +1326,16 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // verify a forwarded RS256/ES256 bearer JWT against the issuer's JWKS,
     // consulted between the trusted header and the HS256 path. Enabled only when
     // issuer + JWKS URL + audience are all set (audience validation is
-    // mandatory); a partial config is refused (fail-safe — never half-on).
-    let oidc = build_oidc_config().map(|cfg| {
+    // mandatory). A partial or unusable OIDC config refuses boot (fail closed,
+    // restact#415): never a host with OIDC silently off.
+    let oidc_cfg = match build_oidc_config() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+    let oidc = oidc_cfg.map(|cfg| {
         // ADR-0100 ruling 9 (2026-09-24, B-1): this boot banner printed the
         // configured issuer and JWKS URL verbatim on every successful OIDC
         // boot -- either can carry a `user:password@` userinfo (a loopback
@@ -2445,59 +2469,64 @@ fn env_opt(key: &str) -> Option<String> {
 /// A *partial* config (some-but-not-all of issuer/jwks_url/audience) is refused:
 /// it warns and returns `None` so the host never runs half-configured crypto auth
 /// — audience validation is mandatory, so an absent audience can never be implied.
-fn build_oidc_config() -> Option<oidc::OidcConfig> {
+fn build_oidc_config() -> Result<Option<oidc::OidcConfig>, String> {
     let issuer = env_opt("RESTACT_OIDC_ISSUER");
     let jwks_url = env_opt("RESTACT_OIDC_JWKS_URL");
     let audience = env_opt("RESTACT_OIDC_AUDIENCE");
-    if issuer.is_none() && jwks_url.is_none() && audience.is_none() {
-        return None; // feature off
+    // Any RESTACT_OIDC_* variable set to a value is an intent to configure OIDC.
+    let any_set = [
+        "RESTACT_OIDC_ISSUER",
+        "RESTACT_OIDC_JWKS_URL",
+        "RESTACT_OIDC_AUDIENCE",
+        "RESTACT_OIDC_JWT_HEADER",
+        "RESTACT_OIDC_SUBJECT_CLAIM",
+        "RESTACT_OIDC_JWKS_TTL_SECS",
+    ]
+    .iter()
+    .any(|k| env_opt(k).is_some());
+    if !any_set {
+        return Ok(None); // feature off
     }
-    match (issuer, jwks_url, audience) {
-        (Some(issuer), Some(jwks_url), Some(audience)) => {
-            // The JWKS is the crypto trust root — a plaintext fetch is MITM-able
-            // (an on-path attacker substitutes signing keys and forges any token).
-            // Require HTTPS, except explicit loopback for the dev/test harness.
-            if !jwks_url_is_secure(&jwks_url) {
-                // ADR-0100 ruling 9 (2026-09-24, P-3): scoped shadow so the
-                // outer `jwks_url` (moved into `OidcConfig` below on the
-                // secure path) stays untouched; only this log line's copy is
-                // redacted.
-                let jwks_url = crate::telemetry::redact_url(&jwks_url);
-                tracing::error!(
-                    target: telemetry::facade::TARGET_BOOT,
-                    "error: RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test) — a plaintext JWKS fetch is MITM-able and would substitute the crypto trust root; OIDC verification stays OFF (got '{jwks_url}')"
-                );
-                return None;
-            }
-            // The token header must be a syntactically valid HTTP header name, or
-            // it would silently never match → OIDC inert (fail-closed but invisible).
-            let header =
-                env_opt("RESTACT_OIDC_JWT_HEADER").unwrap_or_else(oidc::OidcConfig::default_header);
-            if axum::http::HeaderName::try_from(header.to_ascii_lowercase()).is_err() {
-                tracing::error!(
-                    target: telemetry::facade::TARGET_BOOT,
-                    "error: RESTACT_OIDC_JWT_HEADER '{header}' is not a valid HTTP header name; OIDC verification stays OFF"
-                );
-                return None;
-            }
-            Some(oidc::OidcConfig {
-                issuer,
-                jwks_url,
-                audience,
-                header,
-                subject_claim: env_opt("RESTACT_OIDC_SUBJECT_CLAIM")
-                    .unwrap_or_else(oidc::OidcConfig::default_subject_claim),
-                ttl_secs: env_u64("RESTACT_OIDC_JWKS_TTL_SECS", oidc::DEFAULT_JWKS_TTL_SECS),
-            })
-        }
-        _ => {
-            tracing::warn!(
-                target: telemetry::facade::TARGET_BOOT,
-                "warning: OIDC partially configured (need RESTACT_OIDC_ISSUER + RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE); OIDC verification stays OFF"
-            );
-            None
-        }
+    let (Some(issuer), Some(jwks_url), Some(audience)) = (issuer.clone(), jwks_url.clone(), audience.clone())
+    else {
+        let missing: Vec<&str> = [
+            ("RESTACT_OIDC_ISSUER", issuer.is_none()),
+            ("RESTACT_OIDC_JWKS_URL", jwks_url.is_none()),
+            ("RESTACT_OIDC_AUDIENCE", audience.is_none()),
+        ]
+        .iter()
+        .filter(|(_, m)| *m)
+        .map(|(k, _)| *k)
+        .collect();
+        return Err(format!(
+            "OIDC is partially configured: need RESTACT_OIDC_ISSUER + RESTACT_OIDC_JWKS_URL + RESTACT_OIDC_AUDIENCE, missing {}",
+            missing.join(", ")
+        ));
+    };
+    // The JWKS is the crypto trust root: a plaintext fetch is MITM-able (an
+    // on-path attacker substitutes signing keys and forges any token). Require
+    // HTTPS, except explicit loopback for the dev/test harness.
+    if !jwks_url_is_secure(&jwks_url) {
+        // ADR-0100 ruling 9 (2026-09-24, P-3): redact the URL (it may carry userinfo).
+        let shown = crate::telemetry::redact_url(&jwks_url);
+        return Err(format!(
+            "RESTACT_OIDC_JWKS_URL must be https:// (or http://localhost for dev/test): a plaintext JWKS fetch is MITM-able and would substitute the crypto trust root (got '{shown}')"
+        ));
     }
+    // The token header must be a syntactically valid HTTP header name, or it
+    // would silently never match and leave OIDC inert.
+    let header = env_opt("RESTACT_OIDC_JWT_HEADER").unwrap_or_else(oidc::OidcConfig::default_header);
+    if axum::http::HeaderName::try_from(header.to_ascii_lowercase()).is_err() {
+        return Err(format!("RESTACT_OIDC_JWT_HEADER '{header}' is not a valid HTTP header name"));
+    }
+    Ok(Some(oidc::OidcConfig {
+        issuer,
+        jwks_url,
+        audience,
+        header,
+        subject_claim: env_opt("RESTACT_OIDC_SUBJECT_CLAIM").unwrap_or_else(oidc::OidcConfig::default_subject_claim),
+        ttl_secs: env_u64("RESTACT_OIDC_JWKS_TTL_SECS", oidc::DEFAULT_JWKS_TTL_SECS),
+    }))
 }
 
 /// Whether a JWKS URL is acceptable: `https://` always, or plaintext `http://`
