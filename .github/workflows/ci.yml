@@ -63,6 +63,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Line tables only for CI's dev/test builds (restact#412): backtraces keep file:line and
+  # function names, but target/ and each rust-cache entry shrink by about half, and linking
+  # the ~60 test binaries gets faster. Local builds keep full debuginfo.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   classify:
