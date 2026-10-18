@@ -765,7 +765,16 @@ fn the_sweep_never_recurses_into_a_deep_tree_in_a_stale_fingerprint_dir() {
     // non-recursive sweep uses a few KiB.
     const LEVELS: usize = 3_000;
     const STACK: usize = 128 * 1024;
+    // Removes the tree with `rm -r`, which walks with descriptors, even if the test panics.
+    // tempfile's drop is std's `remove_dir_all`, which recurses and holds one fd per level.
+    struct RmOnDrop(PathBuf);
+    impl Drop for RmOnDrop {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("rm").arg("-rf").arg(&self.0).status();
+        }
+    }
     let (tmp, cfg, fpr, _cur) = sweep_fixture("1073741824");
+    let _rm = RmOnDrop(tmp.path().to_path_buf());
     let stale = cfg.root().join("v1/0000000000000000");
     let leftover = fake_entry(&stale, 7, 100, 45);
     std::fs::create_dir(stale.join("a")).unwrap();
@@ -773,18 +782,16 @@ fn the_sweep_never_recurses_into_a_deep_tree_in_a_stale_fingerprint_dir() {
     age_dir(&stale.join("a"), 45);
     age_dir(&stale, 45);
 
-    let cfg2 = cfg.clone();
     std::thread::Builder::new()
+        .name("small-stack-sweep".into())
         .stack_size(STACK)
-        .spawn(move || cfg2.sweep(&fpr))
+        .spawn(move || cfg.sweep(&fpr))
         .unwrap()
         .join()
         .expect("the sweep finished on a small stack");
 
     assert!(!leftover.exists(), "the regular files of the stale directory were unlinked");
     assert!(stale.join("a").is_dir(), "the subdirectory is left alone, never recursed into");
-    // rm -r walks with descriptors; remove_dir_all (and tempfile's drop) would recurse.
-    let _ = std::process::Command::new("rm").arg("-rf").arg(tmp.path()).status();
 }
 
 // -------------------------- D8 / process isolation lives in process_exec tests

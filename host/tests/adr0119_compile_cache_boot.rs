@@ -488,8 +488,8 @@ impl Drop for DeepTree {
 }
 
 /// Up to `levels` nested directories named `a` below `top`, built with `mkdirat` on a held handle
-/// (a plain path would exceed PATH_MAX). Stops at the first `ENAMETOOLONG` (some filesystems cap
-/// the depth of a tree) and returns the number of levels built.
+/// (a plain path would exceed PATH_MAX). Stops at the first `ENAMETOOLONG` (AppArmor caps the
+/// depth in a confined container; see `DEPTH_FLOOR`) and returns the number of levels built.
 fn deep_chain(top: &Path, levels: usize) -> usize {
     use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
     use rustix::io::Errno;
@@ -518,8 +518,8 @@ const DEPTH_FLOOR: usize = 2_000;
 fn a_very_deep_tree_in_a_stale_fingerprint_dir_does_not_crash_boot() {
     // Required behaviour: the sweep never recurses into subdirectories of a fingerprint dir (the
     // cache never creates any). It unlinks the non-directory entries, removes the dir if that
-    // empties it, and otherwise leaves the subdirectory and logs it. A deep chain (up to 60,000 levels) must
-    // not stop or crash boot.
+    // empties it, and otherwise leaves the subdirectory and logs it. A deep chain (up to 60,000
+    // levels) must not stop or crash boot.
     //
     // The chain stops at the first ENAMETOOLONG (see DEPTH_FLOOR) and must reach the floor.
     let tmp = tempfile::tempdir().unwrap();
