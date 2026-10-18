@@ -2856,6 +2856,8 @@ impl<T, E> FaultOutcome for Result<T, E> {
         self.is_err()
     }
 }
+// Only the panic unit test captures a closure that returns nothing.
+#[cfg(test)]
 impl FaultOutcome for () {
     fn failed(&self) -> bool {
         false
