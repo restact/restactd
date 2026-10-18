@@ -127,7 +127,7 @@ curl localhost:8080/openapi.json          # OpenAPI 3.1 of the live surface
 curl localhost:8080/v1                    # the objects you can read
 ```
 
-More in [Getting started](docs/getting-started.md) and the [HTTP API](docs/http-api.md).
+More in the [Quickstart](docs/start/quickstart.md) and the [HTTP API](docs/http-api.md).
 
 ## Verb languages
 
@@ -251,15 +251,20 @@ server advertises. `make conformance` runs it against restactd on both executor 
 
 ## Documentation
 
-| Document | Covers |
+| Section | Covers |
 |---|---|
-| [Getting started](docs/getting-started.md) | the first run, step by step |
-| [Authoring verbs](docs/authoring-verbs.md) | writing verbs in Rust, JavaScript and Python |
+| [Get started](docs/start/introduction.md) | [introduction](docs/start/introduction.md), [install](docs/start/install.md), [quickstart](docs/start/quickstart.md) and [tutorial](docs/start/tutorial.md) |
+| [Concepts](docs/concepts/overview.md) | verbs and objects, capabilities and budgets, identity and authority, discovery, language tiers |
+| [Guides](docs/guides/javascript.md) | JavaScript, Python, authentication, lifecycle hooks, schedules, external calls |
+| [Operate](docs/operate/production.md) | production checklist, Docker, storage, observability, troubleshooting |
+| [Reference](docs/reference/errors.md) | errors, features, WIT, conformance, plus the top-level references below |
 | [HTTP API](docs/http-api.md) | every route, header and status |
 | [Configuration](docs/configuration.md) | environment variables, security, the production checklist |
+| [Authoring verbs](docs/authoring-verbs.md) | writing verbs in Rust, JavaScript and Python |
 | [Building applications](docs/building-applications.md) | embedding restactd |
-| [Architecture](docs/architecture.md) | how the host is put together |
+| [Architecture](docs/architecture.md) | how the host is put together; deeper pages in [docs/architecture/](docs/architecture/security-model.md) |
 | [Development](docs/development.md) | building, testing, Docker, the [repository layout](docs/development.md#repository-layout) |
+| [Project](docs/project/status.md) | status, FAQ and contributing |
 | [Decisions](spec/decisions/README.md) | the architecture decision records, with a generated index |
 | [Specification](https://github.com/stackumi/restact-specs) | the draft, concepts and registries |
 
@@ -279,8 +284,7 @@ restactd treats every upload as hostile; [Configuration](docs/configuration.md#s
 defenses.
 
 Report vulnerabilities privately through GitHub private vulnerability reporting (this repository's
-Security tab), not in a public issue. A `SECURITY.md` will follow.
-<!-- TODO(stackumi/restactd#357): link SECURITY.md -->
+Security tab), not in a public issue. [SECURITY.md](SECURITY.md) has the details.
 
 ## License
 

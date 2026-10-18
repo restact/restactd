@@ -173,10 +173,10 @@ Capability access is gated and attenuated exactly like composition: a verb that 
 
 The [`render-html`](../examples/render-html) example is the reference consumer: it reads
 `this.document` (Markdown) and returns HTML. See
-[ADR-0023](../spec/decisions/0023-object-data-capability.md).
+ADR-0023.
 
 > **Where does the data come from?** A verb reads/writes data through the capability; it is stored
-> via the [data plane](http-api.md#data-plane) (`PUT /v1/<obj>`) or by another verb's `set`. The
+> via the [data plane](http-api.md#data-plane-the-noun) (`PUT /v1/<obj>`) or by another verb's `set`. The
 > markdown for the docs you're reading was seeded with `PUT /v1/docs/<name>`.
 
 ## Reading the caller (identity)
@@ -199,7 +199,7 @@ Unlike `object`/`compose`, `identity` is **ambient**: no deploy-time grant, no a
 it conveys no authority the verb doesn't already hold (it runs *as* this caller) and the egress-free
 sandbox can't leak it. Use it to audit, personalize, or key per-user data (e.g.
 `obj.set("lastEditor", &who)`). Anonymous callers have no subject and empty roles/scopes/claims. See
-[ADR-0027](../spec/decisions/0027-caller-identity-capability.md).
+ADR-0027.
 
 ## Composition
 
@@ -236,7 +236,7 @@ any other verb. If you are building the *platform* — registering those primiti
 You can author a verb in plain JavaScript and upload it as **source** — no `cargo-component`, no
 build step. The host does **not** compile it; it stores the script and **interprets** it at invoke
 time through one trusted, shared QuickJS **runner** component it ships
-([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)). The script runs inside the
+(ADR-0024). The script runs inside the
 same wasmtime sandbox under the same fuel/epoch/memory limits as any verb, and reaches the same host
 capabilities — so a JS verb has the same behaviors (path inheritance, object data, composition,
 ACLs, runs-as-caller) as a wasm one, gated identically.
@@ -266,11 +266,17 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `obj.shape()` / `obj.shapeAt(path)` | `object.shape`/`shape-at` | `{properties, children, verbs}` of `this` / another object (ADR-0033) |
 | `caller.subject()` | `identity.subject` | the caller's id, or `null` when anonymous (ADR-0027) |
 | `caller.isAnonymous()` | `identity.is-anonymous` | `true` when unauthenticated |
-| `caller.roles()`, `caller.scopes()` | `identity.roles`/`scopes` | string arrays (may be empty) |
+| `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | string arrays (may be empty) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `null` |
+| `caller.invoker()` | `identity.invoker` | the principal on whose behalf the whole invocation tree runs; not ambient: `null` unless the verb was deployed with `?invoker=1` (ADR-0084) |
+| `publish(topic, name, data?)` | `event.publish` | publishes an event; gated by the event grant, throws when denied (ADR-0030) |
+| `obj.query(options)` | `object.query` | a page of objects under a path prefix, ACL-filtered (feature `verb-object-query`, ADR-0071); the Python tier does not bridge it |
+| `obj.path()` | `object.path` | the concrete path of the object the verb is bound to, or `null` when unbound (ADR-0080) |
 | `caller.actor()` | `identity.actor` | feature `identity-actor`, ambient: the delegation actor's id (ADR-0109) when a delegation bounds this frame, else `null` |
 
-Deploy the source the same way as a component — the `lang` query parameter declares the language (the host reads it only from `?lang=`, not from `Content-Type`):
+Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
+declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
+the `Content-Type` selects it:
 
 ```sh
 # As a new route (POST /v1/modules), declaring the source language:
@@ -286,7 +292,7 @@ curl -gX PUT -H 'Content-Type: text/javascript' --data-binary @view.js \
 of the verb; there is no compiled twin — the executable is the shared runner). The JavaScript tier is
 **optional**: it is present only when the host was started with the runner
 (`scripts/build-js-runner.sh`; `RESTACT_JS_RUNNER_WASM`). When it's absent, discovery omits
-`text/javascript` and a `text/javascript` upload returns `415`. Check
+`text/javascript` and an upload with `?lang=text/javascript` returns `415`. Check
 `acceptedSourceLanguages` in the [discovery document](http-api.md) (`/.well-known/restact`).
 
 A source upload is syntax-checked at deploy by a compile-only parse; a script that does not parse is
@@ -346,13 +352,11 @@ exception, which is why the code is folded into the message there.
 
 Why this warrants a section rather than discovery: the failure is invisible until real contention. A
 CAS retry loop written against `e.code` looks correct, passes every sequential test, and reveals
-itself only as lost updates under concurrent load. This repo's own `scripts/cas-test.sh` shipped with
-exactly that bug, and [ADR-0061](../spec/decisions/0061-atomic-conditional-writes-and-cas.md)
-recommended it until its 2026-07-28 amendment.
+itself only as lost updates under concurrent load.
 
 ### Caveats and operational notes
 
-The JavaScript tier is interpreted ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md));
+The JavaScript tier is interpreted (ADR-0024);
 a few properties follow from that design:
 
 - **Text in, text out.** A script's `invoke(input)` receives the request input decoded as UTF-8
@@ -364,22 +368,20 @@ a few properties follow from that design:
   whose **message text** (including any QuickJS source location) is returned in the RFC 9457
   `detail`. Don't put secrets in error messages, and treat a script's diagnostics as
   caller-visible.
-- **The source is parsed on every invoke.** There is no persistent per-invoke bytecode cache yet
-  (deferred — see [ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md) and
-  [`DEFERRED.md`](../DEFERRED.md)); each invocation re-evaluates the stored script. Keep hot scripts
-  small.
+- **The source is parsed on every invoke.** There is no persistent bytecode cache; each invocation
+  re-evaluates the stored script. Keep hot scripts small.
 - **The runner is trusted (TCB).** Every JS verb shares the one runner component, so a script's
   capability surface is enforced by the host's runtime gates (`allowed_calls`, property ACLs, grants,
   policy), not by a per-verb WIT world. The runner is built from a network-fetched WASI SDK; its
-  content hash is only reproducible once the build is pinned (the runner's `Cargo.lock` is now
-  committed and `rquickjs` is pinned to `=0.13.0`).
+  content hash is reproducible only when the build is pinned (the runner's `Cargo.lock` is committed
+  and `rquickjs` is pinned to `=0.13.0`).
 
 ## Python (server-side, no toolchain)
 
 You can author a verb in plain Python and upload it as **source** — no `cargo-component`, no build
 step. The host does **not** compile it; it stores the script and **interprets** it at invoke time
 through one trusted, shared **monty** runner component it ships
-([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md)). The script runs inside the same
+(ADR-0025). The script runs inside the same
 wasmtime sandbox under the same fuel/epoch/memory limits as any verb, and reaches the same host
 capabilities — so a Python verb has the same behaviors (path inheritance, object data, composition,
 ACLs, runs-as-caller) as a wasm one, gated identically.
@@ -407,10 +409,13 @@ still gated by `allowed_calls` + the property ACLs + grants + policy):
 | `obj.shape()` / `obj.shape_at(path)` | `object.shape`/`shape-at` | a dataclass with `.properties`/`.children`/`.verbs` (ADR-0033) |
 | `caller.subject()` | `identity.subject` | the caller's id, or `None` when anonymous (ADR-0027) |
 | `caller.is_anonymous()` | `identity.is-anonymous` | `True` when unauthenticated |
-| `caller.roles()`, `caller.scopes()` | `identity.roles`/`scopes` | lists of strings (may be empty) |
+| `caller.roles()`, `caller.scopes()`, `caller.groups()` | `identity.roles`/`scopes`/`groups` | lists of strings (may be empty) |
+| `publish(topic, name, data)` | `event.publish` | publishes an event; gated by the event grant, raises when denied (ADR-0030) |
 | `caller.claim(name)` | `identity.claim` | a single scalar token claim, or `None` |
 
-Deploy the source the same way as a component — the `lang` query parameter declares the language (the host reads it only from `?lang=`, not from `Content-Type`):
+Deploy the source the same way as a component. On `POST /v1/modules` the `lang` query parameter
+declares the language (the host reads it only from `?lang=`, not from `Content-Type`). On `PUT …/code`
+the `Content-Type` selects it:
 
 ```sh
 # As a new route (POST /v1/modules), declaring the source language:
@@ -426,7 +431,7 @@ curl -gX PUT -H 'Content-Type: text/x-python' --data-binary @view.py \
 of the verb; there is no compiled twin — the executable is the shared runner). The Python tier is
 **optional**: it is present only when the host was started with the runner
 (`scripts/build-py-runner.sh`; `RESTACT_PY_RUNNER_WASM`). When it's absent, discovery omits
-`text/x-python` and a `text/x-python` upload returns `415`. Check `acceptedSourceLanguages` in the
+`text/x-python` and an upload with `?lang=text/x-python` returns `415`. Check `acceptedSourceLanguages` in the
 [discovery document](http-api.md) (`/.well-known/restact`).
 
 A source upload is syntax-checked at deploy by a parse-only validation (like the JS tier — **not**
@@ -436,7 +441,7 @@ at first invoke. Runtime errors still surface at invoke as `script-error`.
 
 ### Caveats and operational notes
 
-The Python tier is interpreted ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md));
+The Python tier is interpreted (ADR-0025);
 the same properties as the JS tier follow from that design:
 
 - **Text in, text out.** A script's `invoke(input)` receives the request input as a string, and its
@@ -445,7 +450,7 @@ the same properties as the JS tier follow from that design:
 - **A raised error's message reaches the caller.** An uncaught exception surfaces as a `script-error`
   whose **message text** is returned in the RFC 9457 `detail`. Don't put secrets in error messages,
   and treat a script's diagnostics as caller-visible.
-- **The source is parsed on every invoke.** There is no persistent per-invoke cache yet; each
+- **The source is parsed on every invoke.** There is no persistent cache; each
   invocation re-evaluates the stored script. Keep hot scripts small.
 - **The runner is trusted (TCB).** Every Python verb shares the one monty runner component, so a
   script's capability surface is enforced by the host's runtime gates (`allowed_calls`, property
@@ -461,16 +466,27 @@ decides how to store and run it — either compiling the source to a component, 
 - `text/javascript` → stored as source and **interpreted** by the embedded QuickJS runner
   ([above](#javascript-server-side-no-toolchain)); no per-upload compilation.
 - `text/x-python` → stored as source and **interpreted** by the embedded monty runner
-  ([ADR-0025](../spec/decisions/0025-python-scripting-tier-monty.md),
+  (ADR-0025,
   [above](#python-server-side-no-toolchain)); no per-upload compilation.
 - other source types (e.g. `text/x-rust`) → compiled/transpiled to a component *if* the host has a
-  sandboxed toolchain — still aspirational; server-side Rust compilation is deferred.
+  sandboxed toolchain. The reference host has none, so these return `415`.
 
 The host stores the original source (and, for the compile path, the compiled WASM —
 content-addressed); `GET …:verb/code` honors `Accept` to return the source. Discovery advertises
 which source languages a host accepts; an unsupported one returns `415`. See
-[ADR-0010](../spec/decisions/0010-language-agnostic-via-mime.md) and the
+ADR-0010 and the
 [source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/source-languages.md).
+
+## Deployment gotchas
+
+- With authentication on, object binding is `strict`: the parent object must exist before you deploy a
+  `{id}` verb under it, or the deploy answers `409`.
+- A new verb is owner-only. Deploy with `exec=public` (or share it with `PUT …/policy`) for anyone
+  else to invoke it.
+- Verbs named `list`, `get`, `set`, `create`, `update` and `delete` are accessors: they take over the
+  matching data-plane requests on their object instead of being ordinary verbs.
+- Delete a `{id}` verb with `DELETE /v1/<pattern-with-{id}>:verb/code`, using `curl -g` so the braces
+  survive.
 
 ## Describing a verb (OpenAPI)
 
@@ -486,13 +502,12 @@ python3 openapi/scripts/validate.py
 
 ## SDK status
 
-- **Tier 1 (Rust):** the pattern above is verified end-to-end by the examples and the smoke suite.
-  A reusable `restact-sdk` wrapper crate (a `Verb` trait + `log`/`compose` helpers + an
-  `export_verb!` macro) is planned.
-- **JavaScript:** a first-class, **host-interpreted** tier (no toolchain), shipped via the shared
-  QuickJS runner ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)) — see
-  [above](#javascript-server-side-no-toolchain).
-- **Tier 2 (to document):** TinyGo, C/C++ (WASI-SDK), Rust-as-source — any source the host can
-  compile to a `rest-act:plugin@0.1.0` component via a sandboxed build step (deferred).
+- Rust: the [`restact-sdk`](../sdk/rust/) crate gives you a `Verb` trait, `log`/`compose` helpers and an
+  `export_verb!` macro, so a verb builds with plain `cargo build --target wasm32-wasip2`. The
+  examples and the smoke suite exercise it end to end.
+- JavaScript and Python: host-interpreted tiers that need no toolchain, run by the shared QuickJS
+  and monty runners (ADR-0024, ADR-0025); see the sections above.
+- Other languages (TinyGo, C/C++ with the WASI SDK): any toolchain that produces a
+  `rest-act:plugin@0.1.0` component can upload `application/wasm`.
 
 See [`sdk/README.md`](../sdk/) for the latest.

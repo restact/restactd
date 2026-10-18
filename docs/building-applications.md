@@ -17,7 +17,7 @@ A REST:ACT application has two kinds of code, with a hard trust boundary between
 | **Who writes it** | You (the operator) | Your users / third parties |
 | **What it is** | Native Rust verbs + custom HTTP routes, **compiled into your binary** | Sandboxed verbs **uploaded over HTTP** (wasm / JavaScript / Python) |
 | **Trust** | TCB — full authority of the process | Confined — only what its world imports + what the caller could do |
-| **How it runs** | A host function ([ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md)) | Wasmtime sandbox, fuel/epoch/memory metered |
+| **How it runs** | A host function (ADR-0052) | Wasmtime sandbox, fuel/epoch/memory metered |
 | **Examples** | `feed:candidates`, a WebFinger route, federation delivery | a user's custom feed ranking, a profile widget, a redaction filter |
 
 The platform exposes **primitives**; users **compose** them. A native `feed:candidates` verb does the
@@ -41,7 +41,7 @@ liability.
 ## The embedding API
 
 The host is a Rust **library**, `restactd`, as well as the stock `restactd`
-binary ([ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md) Phase 3). Your
+binary (ADR-0052). Your
 application is its own crate that depends on it.
 
 ```toml
@@ -76,7 +76,7 @@ your `HostBuilder`, bootstraps, and serves. The stock binary is literally
 `fn main() { restactd::run_default() }` — `run_default()` is `run(configure_host())` with the
 default extension set. **Your binary keeps every operational knob in [Configuration](configuration.md)**;
 embedding only *adds* native verbs and routes — and, opt-in, the reference host's own built-in
-static site (`HostBuilder::with_builtin_site()`, [ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)).
+static site (`HostBuilder::with_builtin_site()`, ADR-0106).
 A default `HostBuilder` never mounts it, so `GET /` and the other site paths are free for your own
 routes.
 
@@ -91,7 +91,7 @@ HostBuilder::new()
     .with_builtin_site()                          // opt in to the reference host's own site
 ```
 
-`with_builtin_site()` ([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)) mounts
+`with_builtin_site()` (ADR-0106) mounts
 the reference host's demo static site (10 pages, `/uses/{name}`, 3 assets, 6 example sources) AND
 its `repo_doc` fallback, which serves six top-level directories of the process's **working
 directory** read-only — a disclosure surface, not something to turn on casually off-box. It's
@@ -144,7 +144,7 @@ identical capability cores so native and wasm behavior match:
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
 | `publish(topic, name, data)` | emit an event (gated by `granted_event`) |
-| `subject` / `is_anonymous` / `roles` / `scopes` / `groups` / `claim` | the run-as-caller identity ([ADR-0027](../spec/decisions/0027-caller-identity-capability.md)) |
+| `subject` / `is_anonymous` / `roles` / `scopes` / `groups` / `claim` | the run-as-caller identity (ADR-0027) |
 | `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation) |
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
 | `object_path()` | the bound object's path (for accessor verbs) |
@@ -193,12 +193,12 @@ and choose the principal; a public WebFinger uses `Principal::anonymous`. [`Rout
 has `ok(content_type, body)`, `json(body)`, `status(code, msg)`, and `.with_header(name, value)`.
 Custom routes are mounted only in the parent's router; a `(path, method)` pair that collides with a
 built-in route panics at startup (an operator error, surfaced loudly). The 20 built-in site paths
-([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)) are free custom-route territory
+(ADR-0106) are free custom-route territory
 unless `with_builtin_site()` is on, in which case they collide like any other built-in.
 
 ## The enablers
 
-Four capabilities (mostly [ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md))
+Four capabilities (mostly ADR-0053)
 are what make a real, data-shaped application — a feed, a profile, media — buildable.
 
 ### The query primitive (collections)
@@ -254,7 +254,7 @@ content-addressed blob with a tiny `$blob` reference in the attribute map, not b
 Because a verb's output is already binary, the canonical pattern is a **read-time transform** — an
 `avatar:get` accessor that reads the stored image, transforms it by caller/time/locale, and returns
 the new bytes — with no second stored copy and no write capability needed. (Verb-*persisted* binary,
-`set-bytes`, and streaming are deferred.)
+`set-bytes`, and streaming are not available.)
 
 ### Representation negotiation
 
@@ -281,12 +281,12 @@ representation's *document shape* is yours.
 ### Run-as-caller — the per-user property
 
 Every capability — native or uploaded, `query`/`get`/`set`/`compose` — is evaluated against the
-**caller's** principal ([ADR-0027](../spec/decisions/0027-caller-identity-capability.md)). A native
+**caller's** principal (ADR-0027). A native
 `feed:candidates` invoked by Alice reads only what Alice could read; the same verb invoked by Bob sees
 Bob's view. This is *why* you can safely let users upload feed/search/view logic that composes your
 primitives: their code inherits their authority and can never exceed it. (A platform verb that must
 act with its *owner's* authority instead — e.g. a moderation hook — opts in with `runs_as_owner`,
-setuid-style, [ADR-0044](../spec/decisions/0044-runs-as-owner.md).)
+setuid-style, ADR-0044.)
 
 ## Worked example: a social platform users can reshape
 
@@ -345,10 +345,9 @@ trusted core.
 avatars/media need [binary values](#binary--media-values); the actor document negotiates
 `application/activity+json` vs HTML via [negotiation](#representation-negotiation); per-user scoping is
 [run-as-caller](#run-as-caller--the-per-user-property); the federation engine reaches the network from
-native handlers via `block_on`. The federation egress capability *broker* for letting **untrusted**
-verbs make outbound calls is a separate, deferred design
-([ADR-0051](../spec/decisions/0051-host-capability-tier-broker.md) / [PLUGIN.md](../PLUGIN.md)) — in
-this architecture egress stays trusted native code, so it isn't needed.
+native handlers via `block_on`. Untrusted verbs reach the network only through the mediated outbound call
+(see [Configuration → Mediated egress](configuration.md#mediated-egress)); in
+this architecture egress stays trusted native code.
 
 ## Operating an embedded host
 
@@ -367,6 +366,6 @@ see a live native verb (`sys:objects`), a native query verb (`sys:query`), and a
 - [Authoring Verbs](authoring-verbs.md) — the other side: writing the *uploaded* verbs your users deploy.
 - [HTTP API](http-api.md) — the wire surface your native verbs and routes sit beside.
 - [Architecture](architecture.md) — where native verbs, the embedding seam, the query primitive, and blobs live in the code.
-- [ADR-0052](../spec/decisions/0052-native-verbs-and-embedding-api.md) — native verbs + the embedding API.
-- [ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md) — the query primitive, representation negotiation, and binary object values.
-- [ADR-0051](../spec/decisions/0051-host-capability-tier-broker.md) / [PLUGIN.md](../PLUGIN.md) — the (deferred) outbound-capability broker for untrusted egress.
+- ADR-0052 — native verbs + the embedding API.
+- ADR-0053 — the query primitive, representation negotiation, and binary object values.
+- ADR-0094 — the mediated outbound call for untrusted egress.

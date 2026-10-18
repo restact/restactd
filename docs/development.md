@@ -27,13 +27,14 @@ This installs (idempotently): the Rust toolchain and wasm target, the WebAssembl
   on the machine. Run it in the background when it must persist across steps. The black-box
   suites take `RESTACT_TEST_PORT=<free port>` (default 8080; `RESTACT_CONFORMANCE_PORT` is an alias
   for `conformance-test.sh`) and clean up only a restactd listening on that port.
-- **The workspace is just `host` + `conformance`.** `examples/` and `sdk/` are **excluded** — they
-  build for `wasm32-wasip2` with `cargo-component`, not the host toolchain.
-- **The JavaScript tier** ([ADR-0024](../spec/decisions/0024-js-scripting-embed-interpret.md)) is
+- **The workspace members are `host` (with `host/cwasm`), `conformance`, `mcp` and `demo/tabularasa`.**
+  `examples/` and `sdk/` are excluded: they build for `wasm32-wasip2` (with `cargo-component`, or
+  plain `cargo build --target wasm32-wasip2` for the SDK), not the host toolchain.
+- **The JavaScript tier** (ADR-0024) is
   *interpreted*, not compiled: build the trusted QuickJS runner component once with
   `scripts/build-js-runner.sh` (needs `cargo-component` + the `wasm32-wasip2` target; the `rquickjs`
   build fetches a WASI SDK and compiles QuickJS from C). A checkout that skips it just starts without
-  the JS tier (discovery omits it; `PUT text/javascript` → `415`).
+  the JS tier (discovery omits it; an upload with `?lang=text/javascript` → `415`).
 - **`curl` + bound-verb routes:** `{id}` must be passed with `-g` (globoff) or URL-encoded as
   `%7Bid%7D`, or curl's glob expansion mangles the path.
 
@@ -121,7 +122,7 @@ percentage would conflate code that is verifiable two very different ways:
 | `make coverage-functional` | **Functional** line coverage: the host binary is instrumented (`cargo llvm-cov show-env`) and driven through `postgres-test.sh` + `spike-smoke.sh`, capturing the running binary **and its worker subprocesses**. |
 
 **Why two numbers.** The optional PostgreSQL backend (`host/src/pg/*.rs`, ADR-0050) and the cross-node
-wiring in `main.rs` (`open_backends` / `readyz` / the LISTEN-loop spawners / `build_worker_executor`)
+wiring in `lib.rs` (`open_backends` / `readyz` / the LISTEN-loop spawners / `build_worker_executor`)
 are **not unit-testable in-process** — they need a real database or a separate worker process. A real-DB
 "unit" test would also stop being a unit test (it would exercise Postgres, not the type under test). So
 the PostgreSQL backend is deliberately **excluded from the unit number** — `make coverage` builds
@@ -140,27 +141,25 @@ The repo ships a self-contained multi-stage [`Dockerfile`](../Dockerfile). The b
 host plus the example verbs and both scripting-tier runners; the runtime image is a slim,
 **non-root** Debian that binds `0.0.0.0:8080` and persists to a `/data` volume. The image sets
 `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to `localhost`, `127.0.0.1` and `[::1]` until you
-override it with the names clients use ([ADR-0117](../spec/decisions/0117-host-allowlist-and-cross-origin-checks.md)).
+override it with the names clients use (ADR-0117).
 
 ```sh
-make docker-build                    # docker build -t ghcr.io/stackumi/restactd:dev .
+make docker-build                    # docker build -t ghcr.io/stackumi/restactd:dev . (IMAGE=restactd for a plain local name)
 make docker-run                      # -p 127.0.0.1:8080:8080 (loopback; PORT=0.0.0.0:8080 exposes it), persisting to the `restact-data` volume
 # raw equivalents:
-docker build -t ghcr.io/stackumi/restactd:dev .
-docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 ghcr.io/stackumi/restactd:dev
+docker build -t restactd:dev .
+docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_SITE=1 restactd:dev
 curl localhost:8080/healthz          # -> ok
 ```
 
 - The two scripting tiers are **on by default**. For a faster, lighter build that omits them, use
   `make docker-build-core` (`--build-arg WITH_JS=false --build-arg WITH_PY=false`); the host then
-  starts without the JS/Python tiers (`PUT text/javascript` / `text/x-python` → `415`).
+  starts without the JS/Python tiers (`?lang=text/javascript` / `?lang=text/x-python` uploads → `415`).
 - The first (cold) build is slow — the JS runner downloads a WASI SDK and compiles QuickJS from C.
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
-- CI publishes the image to the private GHCR package `ghcr.io/stackumi/restactd` on `v*`
-  release tags only; `workflow_dispatch` runs a build-only validation
-  ([`.github/workflows/docker.yml`](../.github/workflows/docker.yml)). The image targets
-  `linux/amd64`.
+- No prebuilt image is published; build it from a checkout as above. The image targets
+  `linux/amd64`. [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) holds the CI build.
 
 ## Conventions & constraints
 
@@ -168,9 +167,9 @@ curl localhost:8080/healthz          # -> ok
   break it. New capabilities arrive as new, individually-gated worlds/interfaces.
 - **Strict `x-restact` schema.** [`openapi/x-restact-extension.schema.json`](../openapi/) is
   `additionalProperties: false`; extend via new `$defs`, then run the validator.
-- **Decisions live in ADRs** in [`spec/decisions/`](../spec/decisions/), indexed in its README. When you
+- **Decisions live in ADRs**, indexed in the decision directory's README. When you
   make a non-obvious design decision, add or extend an ADR. Deferred work is a
-  [GitHub issue](https://github.com/stackumi/restactd/issues) (see [`DEFERRED.md`](../DEFERRED.md)).
+  [GitHub issue](https://github.com/stackumi/restactd/issues).
 - **Worker stdout is sacred.** In the `RESTACT_WORKER` subprocess path, only the response goes to
   stdout — all diagnostics use `eprintln!` (stderr). Never `println!` on that path.
 - **Optional features are discovery-gated.** Advertise them in `service.features`; a verb may
@@ -183,7 +182,7 @@ curl localhost:8080/healthz          # -> ok
 
 | You want to… | Start in… |
 |---|---|
-| Add or change a route | `host/src/main.rs` (the axum router + `handle_v1` dispatch). |
+| Add or change a route | `host/src/lib.rs` (the axum router + `handle_v1` dispatch). |
 | Change how verbs resolve/bind | `host/src/registry.rs`. |
 | Add a capability or execution behavior | `host/src/wasm_exec.rs` (and a new gated WIT world in `wit/`). |
 | Add an executor backend (e.g. a cloud sandbox) | implement the `Executor` trait in `host/src/executors.rs`. |
@@ -205,7 +204,7 @@ curl localhost:8080/healthz          # -> ok
 | `plugins/` | agent skills for Claude Code, Codex and Cursor |
 | `openapi/` | the `x-restact` OpenAPI extension schema and examples |
 | `demo/` | demo applications |
-| `spec/decisions/` | architecture decision records |
+| `spec/` | architecture decision records |
 | `scripts/` | black-box test suites and build scripts |
 | `Makefile`, `Dockerfile` | the build, test and image entry points |
 
@@ -213,6 +212,5 @@ curl localhost:8080/healthz          # -> ok
 
 - **Concepts / the why** → [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)
 - **Normative wire format** → [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)
-- **Design decisions** → [`spec/decisions/`](../spec/decisions/)
-- **Deferred work** → [GitHub issues](https://github.com/stackumi/restactd/issues), ranked in the [Stackumi roadmap](https://github.com/orgs/stackumi/projects/1); old rows: [`deferred-issue-map.md`](deferred-issue-map.md)
-- **Repo working notes** → [`CLAUDE.md`](../CLAUDE.md)
+- **Design decisions** → the ADRs under `spec/`
+- **Deferred work** → [GitHub issues](https://github.com/stackumi/restactd/issues)

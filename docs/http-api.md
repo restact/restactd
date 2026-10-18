@@ -6,7 +6,7 @@ are in the [Internet-Draft](https://github.com/stackumi/restact-specs/blob/main/
 
 All API routes are under `/v1`. The host also serves `/healthz` and the discovery document
 unconditionally, plus — opt-in via `RESTACT_BUILTIN_SITE=1`
-([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)) — the static site and
+(ADR-0106) — the static site and
 curated in-repo documentation.
 
 > **`curl` + `{id}` patterns.** When a route contains literal braces (bound-verb patterns), pass
@@ -53,7 +53,7 @@ GET /v1/<obj>:<fn>
 ```
 
 Input may come from the request body or the `?input=` query string (the body wins if both are
-present — [ADR-0021](../spec/decisions/0021-query-string-function-input.md)):
+present — ADR-0021):
 
 ```sh
 curl -X GET --data-binary 'count a b c'        localhost:8080/v1/text:wc      # body
@@ -104,7 +104,7 @@ Boundaries (ADR-0023):
     current `write` policy. Read it back with `GET /v1/<obj>?meta=policy` (the **effective** policy +
     `$owner`, gated on manage authority — i.e. the object's `write` policy; a denied/missing object is
     `404`), or `?meta=policy&raw=1` for only the dimensions explicitly set (unset stay empty).
-  - `GET /v1/<obj>?meta=provenance` (feature `object-provenance`, ADR-0109 D10) returns
+  - `GET /v1/<obj>?meta=provenance` (feature `object-provenance`) returns
     `{created, updated}`, each `{subject, actor?, at}` — who created and last wrote the object
     (every committed mutation, `$policy`/`$owner` and blob writes included), `actor` only for a
     write made under delegation, **never a grant id**; `at` is RFC 3339 UTC to the second. It is
@@ -120,9 +120,15 @@ Boundaries (ADR-0023):
     [`POST /admin/reown`](#operator-ownership-recovery-post-adminreown). A creating write by an
     authenticated caller that carries `$owner` stays `403`, because an absent object's effective
     owner is `anonymous`. An object a verb creates with a bound `object.set` records the frame
-    principal as its owner, and no write records an owner on an existing ownerless object. An
-    ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it (a named
-    caller is refused unless the object's write policy admits the caller); data-member writes to it are admitted as before and claim nothing.
+    principal as its owner.
+
+  <!-- site:omit -->
+
+  No write records an owner on an existing ownerless object. An
+  ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it (a named
+  caller is refused unless the object's write policy admits the caller); data-member writes to it are admitted as before and claim nothing.
+
+  <!-- /site:omit -->
 - **`shared`-scoped properties are not writable here** (`403`) — they're single-valued on the
   definition object; write them through a verb's `object.set`. They're also excluded from `GET`
   (they aren't part of a concrete object's representation).
@@ -135,7 +141,7 @@ Boundaries (ADR-0023):
 
 An object's value can be **binary** — an avatar, post media — not just JSON string properties
 (features `binary-values` + `object-binary`,
-[ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md)). A bare-object
+ADR-0053). A bare-object
 `PUT` with a **non-JSON `Content-Type`** stores the body in the content-addressed blob store; the
 object's representation then *is* those bytes:
 
@@ -169,12 +175,12 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
   metered (bytes-written) against the per-tenant quota.
 - Verbs read these bytes via the `object` capability's [`get-bytes`](authoring-verbs.md#acting-on-object-data)
   (wasm/native) — the read-time media-transform pattern. Verb-*persisted* binary (`set-bytes`) and
-  binary in the JS/Python tiers are deferred.
+  binary in the JS/Python tiers are not available.
 
 ### Object collection (`GET /v1`) and queries
 
 `GET /v1` lists the **client-addressable objects with stored data** the caller may read — the object
-collection (feature `object-listing`, [ADR-0028](../spec/decisions/0028-object-collection-listing.md)).
+collection (feature `object-listing`, ADR-0028).
 Listing is always ⊆ what the caller could read (ACL-filtered), ordered by path, and paginated:
 
 ```sh
@@ -239,12 +245,13 @@ ignored as an unrelated query parameter; only the *value* is percent-decoded.
 response carries; absent → `application/octet-stream`. `object=deny` / `compose=deny` /
 `event=deny` / `llm=deny` each withhold their gated capability if the component declares it (a
 grant can only withhold, never add) — `event` is the event-publish capability (ADR-0039); `llm` is
-the ADR-0095 typed-connector capability. Deploy refuses a `function`-kind **wasm-component** verb
-that declares `llm` at all (D4); a **source-language** verb is never refused at deploy time — its
-effective `llm` grant is instead withheld via `source_granted_llm` (T24b.71/T24b.73). Either way
-`llm=deny` is moot for a `function`, since it never has the grant `deny` would withhold.
+the typed-connector capability (ADR-0095). Deploy refuses a `function`-kind wasm-component verb
+that declares `llm` at all. A source-language verb is never refused at deploy time; its
+effective `llm` grant is withheld instead. Either way `llm=deny` has no effect on a `function`,
+since it never has the grant `deny` would withhold.
 
-> ⚠️ **`produces: text/html` is attacker-controlled output.** A verb that renders object data to
+> [!WARNING]
+> `produces: text/html` is attacker-controlled output. A verb that renders object data to
 > HTML is emitting bytes derived from possibly-malicious uploaded data. The host hardens such
 > responses with `X-Content-Type-Options: nosniff` and a strict `Content-Security-Policy`, but the
 > **verb must still** escape raw HTML *and* allow-list URL schemes (reject `javascript:`/`data:` in
@@ -281,8 +288,7 @@ the only precondition this endpoint accepts: any other `If-None-Match` value, or
 `400`.
 
 **Discovering the endpoint (feature `verb-reference-deployment`, ADR-0108).** A host that advertises
-it accepts `POST /v1/modules` as described here. A host without the token may still accept it (older
-hosts do not advertise it), so a client may try; if the host refuses it as unsupported (`404`,
+it accepts `POST /v1/modules` as described here. A host without the token may still accept it, so a client may try; if the host refuses it as unsupported (`404`,
 `405` or `501`), tell the user this host does not accept verb deployment this way, and do not retry.
 
 ```sh
@@ -291,13 +297,14 @@ curl -X POST --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=docs:summa
 curl -X POST -H 'If-None-Match: *' --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=docs:summarize'
 ```
 
-**Source languages (ADR-0024).** A non-`application/wasm` `Content-Type` (matched by the `?lang=`
-query value if given) declares a *source* language. With the optional `source-languages` feature the
-host accepts `text/javascript`: the script is stored as the verb's source and **interpreted**
+**Source languages (ADR-0024).** The `?lang=` query parameter declares a *source* language; the
+`Content-Type` header alone does not. Without `?lang=`, the body is treated as a WebAssembly
+component, and a script sent that way is refused `400` (`invalid-component`). With the optional
+`source-languages` feature the host accepts `lang=text/javascript`: the script is stored as the verb's source and **interpreted**
 server-side by the shared QuickJS runner (no client compile, no per-upload compilation). The upload
 is syntax-checked at deploy by a compile-only parse; a script that does not parse is rejected
 **`422` (`restact_code: invalid-source`)**, carrying the engine's message — instead of a `201` that
-only fails at first invoke. Runtime faults still surface at invoke (`script-error`). A language with
+only fails at first invoke. Runtime faults still surface at invoke (`script-error`). A `?lang=` value with
 no registered runtime returns `415` (`unsupported-language`).
 
 ```sh
@@ -361,7 +368,7 @@ authorization: a caller without the right gets its `401`/`403`, never a `412`. W
 write to a verb, and every `POST /v1/modules` to the same exact path pattern and verb name (a write to an instance
 path of a wildcard verb is keyed on that instance path), in one serialized step, so two conditional writers to one
 facet cannot both succeed and a policy write is never lost to a concurrent re-upload. That serialization is per node:
-on a multi-node PostgreSQL deployment it does not span nodes (see `DEFERRED.md`). An `If-Match` or `If-None-Match`
+on a multi-node PostgreSQL deployment it does not span nodes. An `If-Match` or `If-None-Match`
 value that is not visible ASCII is `400`, never ignored.
 Without the token,
 only `PUT …/code` honours `If-Match`.
@@ -409,8 +416,8 @@ declared capabilities, and call graph.
 `service.acceptedSourceLanguages` lists the upload `Content-Type`s the host accepts — always
 `["application/wasm"]`, plus each source language with a registered runtime (e.g.
 `"text/javascript"`, ADR-0024). When a non-wasm language is available the host also advertises the
-`source-languages` feature token; a checkout started without the JS runner advertises neither, and a
-`text/javascript` upload returns `415`.
+`source-languages` feature token. A host started without the JS runner advertises neither, and an
+upload with `?lang=text/javascript` returns `415`.
 
 `service.openapi` (always `/openapi.json` on the reference host, feature token `openapi-document`,
 ADR-0054) points at a generated OpenAPI 3.1 description of the server's live surface — every
@@ -448,19 +455,22 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | Code | Meaning |
 |---|---|
 | `200` / `202` | success / accepted (async) |
-| `400` | bad input (e.g. missing `:verb`, invalid policy) |
+| `400` | bad input (e.g. missing `:verb`, invalid policy); `invalid-component` when an upload is not a valid WebAssembly component |
 | `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, undeclared call edge) |
-| `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed ([ADR-0117](../spec/decisions/0117-host-allowlist-and-cross-origin-checks.md)) |
+| `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed (ADR-0117) |
 | `404` | no such verb/property/resolution |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
 | `408` | wall-clock timeout (epoch), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
-| `409` | idempotency conflict |
+| `409` | conflict: an `Idempotency-Key` reused with a different request, a write to a `final` property (`property-final`), a deploy that violates the object-binding mode (`object-binding`), or a concurrent management write |
 | `412` | precondition (`If-Match` ETag) failed |
 | `413` | oversized module or input |
 | `415` | unsupported source language |
-| `422` | source upload failed the compile-only syntax check (`invalid-source`) |
+| `422` | source upload failed the compile-only syntax check (`invalid-source`), or a script raised an error at invoke (`script-error`) |
 | `429` | quota / rate / fuel budget exhausted |
+| `500` | the guest trapped or a script failed at run time (`trap`, `script-runtime`), or the store failed (`store-error`) |
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
+| `502` | an upstream call failed: mediated egress or the `llm` connector (`egress-upstream-error`, `llm-upstream-error`) |
+| `503` | the backing store or secrets mount is unreachable (`unavailable`), including a failing `/readyz` |
 | `507` | memory limit exceeded |
 | `508` | composition cycle / depth / fan-out exceeded |
 
@@ -508,10 +518,11 @@ owner-filtered (feature token `operations-listing`).
 | Route | Purpose |
 |---|---|
 | `GET /healthz` | Liveness probe (`ok`). |
+| `GET /readyz` | Readiness probe: `200` when the backing store answers, `503` when it does not. |
 | `POST /admin/reset` | Operator clean-reset (ADR-0047, opt-in) — see below. |
 | `POST /admin/checkpoint` | Durable checkpoint (ADR-0048, opt-in) — see below. |
 | `POST /admin/reown` | Operator ownership recovery (ADR-0111, opt-in) — see below. |
-| `GET /` and the site pages | The static website + in-browser playground — opt-in, `RESTACT_BUILTIN_SITE=1` ([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)); off by default. |
+| `GET /` and the site pages | The static website + in-browser playground — opt-in, `RESTACT_BUILTIN_SITE=1` (ADR-0106); off by default. |
 | In-repo docs | The host serves curated documentation directories (`spec/`, `openapi/`, `examples/`, `conformance/`, `wit/`, `docs/`) read-only, restricted to documentation file types — the same opt-in switch as the site above (ADR-0106); off by default. |
 
 ### Verb subscriptions are read-gated (`verb-subscriptions-read-gate`)
@@ -524,7 +535,7 @@ role, group, scope or claim matcher) is `403 forbidden`. Each delivery is re-che
 registrant's current read authority, before the min gap and the quota; a refused delivery is
 skipped, never retried, invisible to the registrant, and logged as one content-free `warn` line.
 An `onDelete` is checked against the pre-delete snapshot and skipped without one (on PostgreSQL
-every `onDelete` delivery is skipped for now). Advertised as `verb-subscriptions-read-gate`
+every `onDelete` delivery is skipped). Advertised as `verb-subscriptions-read-gate`
 alongside `verb-subscriptions`; it cannot be turned off.
 
 ### Operator clean-reset (`POST /admin/reset`)
@@ -554,7 +565,7 @@ Only delegated and path-scoped tokens are refused.
 
 ### Operator ownership recovery (`POST /admin/reown`)
 
-Ownership is fixed ([ADR-0111](../spec/decisions/0111-ownership-is-fixed-admin-reown.md)), so
+Ownership is fixed (ADR-0111), so
 nothing an owner has can change hands by an ordinary write. If an owner leaves, their verbs and
 roots would freeze; this route is the one recovery. It moves the verbs and objects that one subject
 owns, under one path, to another subject.
