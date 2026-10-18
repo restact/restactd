@@ -2,7 +2,7 @@
 # Guard: the Rust toolchain pin has ONE source of truth (mise.toml's `rust` version) and two
 # mirrors that must agree with it — rust-toolchain.toml's `channel` (for rustup-only callers
 # and CI) and Cargo.toml's workspace `rust-version` (the pinned version's major.minor).
-# Run via `make check-toolchain-pin`; CI's lint-test job runs it. Exits non-zero on drift.
+# Run via `make check-toolchain-pin`; CI's `static` job runs it. Exits non-zero on drift.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"

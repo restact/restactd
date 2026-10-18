@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# classify-changes.sh — decide whether a change set needs the heavy CI jobs (restact#365).
+#
+# stdin : changed paths, one per line, repo-relative (e.g. `git diff --name-only --no-renames`).
+# stdout: `heavy=true` or `heavy=false` (a single line; CI appends it to $GITHUB_OUTPUT).
+#
+# `heavy=false` ONLY when there is at least one path AND every path is on the skip-list below.
+# Anything else — an unknown path, an empty list, a blank line — is `heavy=true`: a mistake here
+# must cost minutes, never a silently skipped gate.
+#
+# Skip-list. Evidence, from an rg sweep of host/, conformance/, mcp/, scripts/, plugins/tools,
+# sdk/, examples/, site/ and the Makefile for readers of each path (2026-10-17):
+#   docs/<subdir>/**    skippable. Nothing opens a docs subdirectory: bootstrap.rs seeds docs/ with
+#                       a NON-recursive read_dir, and no test or script names docs/design, images,
+#                       notes or graft-concepts (the only hits are comments and the rebrand excludes).
+#   spec/decisions/NNNN-*.md   skippable EXCEPT 0100-observability-tracing-otlp.md, which
+#                       host/tests/adr0100_c9_table.rs parses. No other test, script or crate opens
+#                       an ADR; scripts/adr-index.py and test-adr-index.sh read them all, but only in
+#                       the always-running `static` job.
+#   .claude/**          skippable. Nothing reads it except check-old-name (`static`).
+#                       `.claude-plugin/` is a different directory and stays heavy.
+#   top-level *.md, LICENSE, LICENSE.*, LICENSE-*   skippable. No include_str!, read_to_string, cat or
+#                       fixture path names a root-level markdown file.
+# Deliberately HEAVY, because a heavy job reads them:
+#   docs/*.md           bootstrap.rs (boot-time seed of every top-level docs/*.md into each suite
+#                       host), scripts/spike-smoke.sh (renders docs/architecture.md under the 2 s
+#                       deadline) and http_tests.rs (docs/README.md)
+#   spec/decisions/README.md   http_tests.rs adr0106 site-disclosure test
+#   mcp/**/*.md         mcp/src/guide.rs include_str!s its guide
+# and plugins/**, openapi/**, site/**, wit/**, .github/**, scripts/**, Makefile, Cargo.*, sources.
+set -eu
+
+skippable() {
+  case "$1" in
+    \"*) return 1 ;;                                       # a git-quoted path: unusual, so heavy
+    spec/decisions/0100-observability-tracing-otlp.md) return 1 ;;
+    spec/decisions/[0-9][0-9][0-9][0-9]-*.md) case "${1#spec/decisions/}" in */*) return 1 ;; *) return 0 ;; esac ;;
+    docs/*/*|.claude/*) return 0 ;;                        # docs/<subdir>/..., never top-level docs/*.md
+    */*) return 1 ;;                                       # any other nested path is heavy
+    *.md|LICENSE|LICENSE.*|LICENSE-*) return 0 ;;          # top-level files only (no '/')
+  esac
+  return 1
+}
+
+seen=0
+while IFS= read -r p || [ -n "$p" ]; do
+  seen=1
+  if ! skippable "$p"; then
+    echo "heavy=true"
+    exit 0
+  fi
+done
+if [ "$seen" -eq 1 ]; then echo "heavy=false"; else echo "heavy=true"; fi

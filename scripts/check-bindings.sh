@@ -25,7 +25,7 @@
 #
 # NOTE ON THE GENERATOR VERSION: the diff is only as stable as the cargo-component
 # that produces it. CI pins cargo-component for the job that runs this guard (see
-# .github/workflows/ci.yml, the lint-test job) so a drift report means a `wit/`
+# .github/workflows/ci.yml, the `static` job) so a drift report means a `wit/`
 # change, not a tool release. If this script reports drift you did not cause,
 # compare `cargo component --version` against that pin before regenerating.
 set -euo pipefail

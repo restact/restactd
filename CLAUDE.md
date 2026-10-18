@@ -35,7 +35,7 @@ one.
 - **Rust is pinned to an exact version, not `stable`.** `mise.toml`'s `rust` entry is the source of
   truth; `rust-toolchain.toml`'s `channel` mirrors it for rustup-only callers and CI, and the
   workspace `rust-version` in `Cargo.toml` is its major.minor (the code is promised only on that
-  version and newer). `make check-toolchain-pin` (CI's lint-test job) fails on any disagreement.
+  version and newer). `make check-toolchain-pin` (CI's `static` job) fails on any disagreement.
   **Bumping Rust = edit all three together**, fix whatever the new clippy reports, and re-run
   `make clippy clippy-otel` plus the postgres and openbao clippy legs. CI installs the pin through
   `.github/actions/rust-toolchain` (reads `rust-toolchain.toml`); never reintroduce

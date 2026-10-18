@@ -1,25 +1,38 @@
-# CI for the REST:ACT reference implementation (review 4B-F1/F2/F3, 4B-F7).
+# CI for the REST:ACT reference implementation (review 4B-F1/F2/F3, 4B-F7; restructured in
+# restact#365).
 #
-# Gates, in three parallel jobs:
-#   lint-test    — clippy (-D warnings), unit tests (workspace + the js-runner
-#                  TCB), the OpenAPI x-restact validator, and the playground JS
-#                  tests (esc() output-encoding / XSS regression, ADR-0028).
-#   suites       — builds the JS runner (the untrusted-code TCB) as a REQUIRED
-#                  step, then runs both black-box suites with RESTACT_REQUIRE_JS=1
-#                  so a missing/unbuildable runner FAILS instead of silently
-#                  skipping. conformance runs against both executor backends.
-#                  Also runs the verbsmith MCP bridge's black-box suites
-#                  (mcp/scripts/m0..m10, `make mcp-black-box`).
-#   supply-chain — cargo-deny over the workspace AND the (workspace-excluded)
-#                  runner, whose rquickjs/QuickJS tree is the real TCB; plus a
-#                  gitleaks secret scan of the checked-out history (restact#301).
+# Job graph (`make ci-static` mirrors `static`; `make ci` covers every gate here):
+#   classify       arc-light   decides `heavy`: pushes and manual runs are always heavy, a PR is heavy
+#                              unless EVERY changed path is on scripts/ci/classify-changes.sh's skip-list
+#                              (docs/<subdir>/**, ADRs no test reads, .claude/**, top-level *.md and
+#                              LICENSE*; top-level docs/*.md and spec/decisions/README.md stay heavy
+#                              because bootstrap/spike-smoke/tests read them). A classify failure
+#                              runs everything heavy. Docs-only PRs skip the heavy jobs.
+#   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
+#                              sdk-wit / bindings guards, the OpenAPI x-restact validator, the playground
+#                              JS tests, adr-check and the classify self-test. Builds no crate.
+#   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
+#   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
+#   lint-test      arc-restact heavy: clippy (-D warnings, incl. --features openbao), the restact-sdk
+#                              builds and `cargo test --workspace` plus both runners' native tests.
+#   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs as REQUIRED
+#                              steps, then every black-box suite with RESTACT_REQUIRE_JS/PY=1 (a missing
+#                              runner FAILS instead of skipping) on both executor backends, plus the
+#                              verbsmith MCP bridge suites (`make mcp-black-box`).
+#   plugins-e2e    arc-restact heavy, needs lint-test: the shipped plugin scripts against a local host.
+#   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container).
+#   otel           arc-restact heavy, needs lint-test: the `otel` feature's clippy + tests.
 #
-# Runners (self-hosted ARC on discovery): every job runs on `arc-restact` (one
-# runner, 6 dedicated CPUs, because restactd enforces a hard 2000 ms
-# per-verb deadline) EXCEPT the deadline-free `plugins-static` and
-# `supply-chain`, which run on `arc-light`, the org's shared 1-CPU set, so they
-# no longer queue behind a heavy job (restact#344). A job that starts a host,
-# runs a verb, or runs `cargo test` belongs on `arc-restact`.
+# The four heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
+# lint-test starts nothing). `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
+# anyway, so a clippy or unit-test failure now stops the ~50 minutes behind it for free.
+#
+# Runners (self-hosted ARC on discovery): the heavy jobs run on `arc-restact` (one runner, 6
+# dedicated CPUs, request = limit, because restactd enforces a hard 2000 ms per-verb deadline).
+# A job runs on `arc-light` (the org's shared 1-CPU set, restact#344) only if it builds and boots no
+# host, runs no wasm verb, runs no smoke/e2e/black-box suite and needs no Docker. Every job carries
+# a `timeout-minutes`, and every heavy job brackets itself with scripts/ci/cpu-probe.sh so the
+# cgroup CFS throttling counters show whether the 408 flakes (restact#342) are CPU-quota throttling.
 #
 # NOTE — no `cargo fmt --check`: this codebase is intentionally NOT rustfmt-
 # formatted (no rustfmt.toml; default rustfmt would rewrite ~every function in
@@ -32,35 +45,114 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
-# A new push to the same PR cancels the in-flight run — the superseded suite
-# (~6 Rust-building jobs) is pure billable waste. Main pushes still run to
-# completion (each is a distinct merge; they also prime the shared rust-cache).
+# Least privilege: every job only reads the repo (checkout). No job pushes, comments or
+# publishes; release.yml and docker.yml carry their own, wider grants.
+permissions:
+  contents: read
+
+# A new push to the same ref cancels the in-flight run, main included (Chris, 2026-10-17): the
+# five heavy jobs share ONE arc-restact runner and take ~60 min end to end, so a run that is
+# already superseded only delays the one that matters. The cost is that a main push can be
+# cancelled by the next merge before it finishes; the latest main commit always runs to the end.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
-  lint-test:
-    name: clippy + unit tests + openapi
-    runs-on: arc-restact
+  classify:
+    name: classify changes (docs-only PRs skip the heavy jobs)
+    runs-on: arc-light
+    timeout-minutes: 10
+    outputs:
+      heavy: ${{ steps.c.outputs.heavy }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}   # 0 (full history) for a PR, whose diff needs the merge base; `&& 0 ||` would always yield 1, since 0 is falsy
+      - id: c
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # The decision (push / manual / failed diff => heavy) lives in the script, which
+        # scripts/ci/test-classify-changes.sh covers; a failure here leaves `heavy` unset and the
+        # heavy jobs treat anything but an explicit 'false' as heavy.
+        run: scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
+
+  # Static gates (restact#365): nothing here compiles a crate, boots a host or needs Docker, so
+  # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
+  static:
+    name: static guards + openapi + playground + adr-check
+    runs-on: arc-light
+    needs: classify
+    if: ${{ !cancelled() }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/rust-toolchain
-      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
+      - uses: ./.github/actions/node-toolchain
       - name: toolchain pin agrees across mise.toml, rust-toolchain.toml, Cargo.toml
         run: make check-toolchain-pin
       - name: the retired protocol name has not reappeared
         run: make check-old-name
       - name: the host binary is named restactd
         run: make check-bin-name
+      - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)
+        run: make check-sdk-wit
+      # Sibling of the check above, for the OTHER hand-maintained derivative of wit/:
+      # the TRACKED examples/*/src/bindings.rs. cargo-component regenerates them on
+      # every build, but nothing ever compared them to wit/ — so a wit/ change nobody
+      # rebuilt the examples after left five of them silently stale for five weeks
+      # (identity.invoker, ADR-0084; the set-at-if contract, ADR-0046's amendment).
+      # The guard regenerates into a throwaway tree and diffs; it compiles nothing and
+      # runs in under a second.
+      #
+      # cargo-component is PINNED here and NOWHERE ELSE in this file. This is the one
+      # step whose output is diffed byte-for-byte against a committed file, so a tool
+      # release must not be able to turn it red; the suites / plugins-e2e / postgres
+      # jobs keep installing the latest, deliberately. A deliberate cargo-component
+      # bump moves this pin and regenerates the bindings in the same change.
+      - name: Install cargo-component (pinned — this step's output is diffed)
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: cargo-component@0.21.1
+      - name: committed examples/*/bindings.rs match canonical wit/
+        run: make check-bindings
+      - name: OpenAPI x-restact validation
+        run: |
+          python -m pip install --quiet pyyaml jsonschema
+          python openapi/scripts/validate.py
+      - name: Playground JS tests (esc() output-encoding / XSS regression)
+        run: node --test site/play.test.mjs
+      - name: classify-changes self-test
+        run: make ci-classify-test
+      # Last on purpose: an ADR typo must never hide the guard results above.
+      - name: ADR index + lint
+        run: make adr-check
+
+  lint-test:
+    name: clippy + unit tests
+    runs-on: arc-restact
+    needs: [classify]
+    if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: cpu throttling probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: clippy (workspace, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
       # The `openbao` feature has its own lint surface (secrets_openbao.rs); the
@@ -95,27 +187,6 @@ jobs:
         # file_backend tests go red for a reason that is the runner's, not the code's.
         # GitHub-hosted ubuntu has umask 022 already, so this is a no-op there.
         run: umask 022 && cargo test --workspace
-      - name: restact-sdk vendored WIT matches canonical wit/ (ADR-0036)
-        run: make check-sdk-wit
-      # Sibling of the check above, for the OTHER hand-maintained derivative of wit/:
-      # the TRACKED examples/*/src/bindings.rs. cargo-component regenerates them on
-      # every build, but nothing ever compared them to wit/ — so a wit/ change nobody
-      # rebuilt the examples after left five of them silently stale for five weeks
-      # (identity.invoker, ADR-0084; the set-at-if contract, ADR-0046's amendment).
-      # The guard regenerates into a throwaway tree and diffs; it compiles nothing and
-      # runs in under a second.
-      #
-      # cargo-component is PINNED here and NOWHERE ELSE in this file. This is the one
-      # step whose output is diffed byte-for-byte against a committed file, so a tool
-      # release must not be able to turn it red; the suites / plugins-e2e / postgres
-      # jobs keep installing the latest, deliberately. A deliberate cargo-component
-      # bump moves this pin and regenerates the bindings in the same change.
-      - name: Install cargo-component (pinned — this step's output is diffed)
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-component@0.21.1
-      - name: committed examples/*/bindings.rs match canonical wit/
-        run: make check-bindings
       # The js-runner is workspace-excluded and wasm-only, but its pure logic
       # (parse_frame / the frame contract) has host-native unit tests.
       - name: unit tests (js-runner / frame contract)
@@ -124,29 +195,32 @@ jobs:
       # logic has host-native unit tests (ADR-0025).
       - name: unit tests (py-runner / frame contract)
         run: cargo test --manifest-path examples/py-runner/Cargo.toml
-      - name: OpenAPI x-restact validation
-        run: |
-          python -m pip install --quiet pyyaml jsonschema
-          python openapi/scripts/validate.py
-      - name: Playground JS tests (esc() output-encoding / XSS regression)
-        run: node --test site/play.test.mjs
-      # Last on purpose: an ADR typo must never hide the clippy / cargo test results above.
-      - name: ADR index + lint
-        run: make adr-check
+      - name: cpu throttling probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
 
   suites:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: arc-restact
+    needs: [classify, lint-test]
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+      - name: cpu throttling probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
+      # scripts/oidc-test.sh serves a JWKS from a local node process; the version is mise.toml's.
+      - uses: ./.github/actions/node-toolchain
       # cargo-component builds the wasm example guests and the JS runner.
       - name: Install cargo-component
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-component
       - name: Python deps (live discovery schema check)
@@ -392,6 +466,10 @@ jobs:
       # jq is preinstalled on ubuntu-latest.
       - name: mcp bridge black-box suites (mcp/scripts/m0..m10)
         run: make mcp-black-box
+      - name: cpu throttling probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
 
   # Agent plugins (plugins/ — the Claude Code marketplace + Codex/Cursor skills).
   # Two gates: a fast static lint (frontmatter, path references, shellcheck,
@@ -404,6 +482,9 @@ jobs:
     # The org's shared light scale set (restact#344): no restactd, no verb, no Docker, so no wall-clock
     # deadline to protect. It fits beside any heavy job, so this no longer queues behind one.
     runs-on: arc-light
+    needs: classify
+    if: ${{ !cancelled() }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - name: Install shellcheck and PyYAML
@@ -414,16 +495,22 @@ jobs:
   plugins-e2e:
     name: agent plugins — e2e vs local host
     runs-on: arc-restact
+    needs: [classify, lint-test]
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - name: cpu throttling probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
       # The deploy tests upload text/javascript, so the JS runner TCB is required.
       - name: Install cargo-component
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-component
       - name: Python deps (live discovery schema check)
@@ -432,6 +519,10 @@ jobs:
         run: bash scripts/build-js-runner.sh
       - name: plugins e2e (client scripts + installer semantics)
         run: make plugins-e2e
+      - name: cpu throttling probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
 
   postgres:
     name: postgres backend — active-active (ADR-0050)
@@ -445,6 +536,9 @@ jobs:
     # own network namespace, which the runner container shares — so
     # 127.0.0.1:5432 below still means the same thing it meant on a hosted runner.
     runs-on: arc-restact
+    needs: [classify, lint-test]
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16
@@ -467,8 +561,11 @@ jobs:
       - name: docker info (proves the dind sidecar's daemon is reachable)
         run: docker info
       - uses: actions/checkout@v7
+      - name: cpu throttling probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       # The `postgres` feature has its own lint surface (sqlx queries, the PG impls);
       # the default `lint-test` clippy does NOT compile it, so gate it here.
       - name: clippy (--features postgres, warnings are errors)
@@ -499,7 +596,7 @@ jobs:
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-component
       - name: Build JS runner (TCB)
@@ -524,6 +621,10 @@ jobs:
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
         run: bash scripts/postgres-test.sh
+      - name: cpu throttling probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
 
   otel:
     name: otel feature — clippy + tests (ADR-0100 C.7a)
@@ -534,14 +635,20 @@ jobs:
     # D2 residual) and deploy JS verbs, so the JS runner is built first and
     # RESTACT_REQUIRE_JS=1 turns a missing runner into a failure, not a skip.
     runs-on: arc-restact
+    needs: [classify, lint-test]
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+      - name: cpu throttling probe (start)
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: clippy (--features otel, warnings are errors)
         run: cargo clippy -p restactd --features otel --all-targets -- -D warnings
       - name: Install cargo-component
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-component
       - name: Build JS runner (TCB) — required
@@ -550,18 +657,25 @@ jobs:
         # umask 022 for the same reason as lint-test's unit tests (the runner
         # image's ambient umask is 002; secrets.rs refuses a 0775 tempdir).
         run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
+      - name: cpu throttling probe (end)
+        if: always()
+        continue-on-error: true
+        run: scripts/ci/cpu-probe.sh end
 
   supply-chain:
     name: cargo-deny (advisories / licenses / bans) + gitleaks
     # The shared light scale set, like plugins-static (restact#344): dependency-graph and history
     # scans only, nothing deadline-sensitive.
     runs-on: arc-light
+    needs: classify
+    if: ${{ !cancelled() }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # the gitleaks step scans the whole history, not just the tip
       - uses: ./.github/actions/rust-toolchain
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-deny@0.19.8
       # Full hard gate — advisories/licenses/bans/sources all pass clean against

@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Self-test for classify-changes.sh: sample path lists -> expected answer. Run by `make ci-static`
+# and CI's `static` job.
+set -u
+cd "$(dirname "$0")"
+fail=0
+check() { # expected, then the paths (printf'd one per line; none = empty stdin)
+  local want="$1"; shift
+  local got
+  if [ "$#" -eq 0 ]; then got="$(printf '' | ./classify-changes.sh)"; else got="$(printf '%s\n' "$@" | ./classify-changes.sh)"; fi
+  if [ "$got" = "heavy=$want" ]; then echo "ok   heavy=$want  <- $*"; else echo "FAIL want heavy=$want got '$got' <- $*"; fail=1; fi
+}
+check false docs/design/canvas/Main.dc.html docs/images/restact-mark.svg
+check false README.md CLAUDE.md DEFERRED.md
+check false .claude/HANDOFF.md .claude/skills/verify-green/SKILL.md LICENSE LICENSE-MIT
+check false docs/x/a.md README.md spec/decisions/0001-x.md
+check false docs/design/restact-brand-board.html docs/images/restact-mark.svg docs/notes/x.md
+check false spec/decisions/0114-x.md LICENSE.txt
+check false 'docs/design/café.md'
+check true  docs/http-api.md
+check true  docs/README.md
+check true  docs/architecture.md
+check true  spec/decisions/README.md
+check true  spec/decisions/0100-observability-tracing-otlp.md
+check true  spec/decisions/sub/0001-x.md
+check true  spec/other.md
+check true  .claude-plugin/marketplace.json
+check true  '"docs/design/caf\303\251.md"'
+check true  host/src/lib.rs
+check true  docs/x/a.md host/src/lib.rs
+check true  README.md Makefile
+check true  mcp/src/guide/authoring-core.md
+check true  plugins/restact-client/skills/x/SKILL.md
+check true  openapi/x-restact-extension.schema.json
+check true  site/play.js
+check true  wit/world.wit
+check true  .github/workflows/ci.yml
+check true  scripts/ci/classify-changes.sh
+check true  Cargo.lock
+check true  LICENSEfoo/src/x.rs
+check true  somedir/README.md
+check true  docs.md/x.rs
+check true  docs/x.md
+check true  docs
+check true                       # empty change set
+check true  ''                   # a blank line
+check true  ''  docs/x/a.md
+
+# classify-event.sh against a scratch repo: event / diff-failure / SHA handling.
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+here="$PWD"
+( cd "$T" && git init -q . && git config user.email t@t && git config user.name t \
+  && mkdir -p docs/x host && echo a >docs/x/a.md && echo r >host/r.rs && git add -A && git commit -qm base ) >/dev/null
+base="$(git -C "$T" rev-parse HEAD)"
+( cd "$T" && echo b >>docs/x/a.md && git commit -qam docs ) >/dev/null; docs="$(git -C "$T" rev-parse HEAD)"
+( cd "$T" && echo b >>host/r.rs && git commit -qam code ) >/dev/null; code="$(git -C "$T" rev-parse HEAD)"
+ev() { local want="$1"; shift; local got; got="$(cd "$T" && "$here/classify-event.sh" "$@" 2>/dev/null)"
+  if [ "$got" = "heavy=$want" ]; then echo "ok   event heavy=$want <- $*"; else echo "FAIL event want $want got '$got' <- $*"; fail=1; fi; }
+ev true  push "$base" "$docs"
+ev true  workflow_dispatch "" ""
+ev true  pull_request "" ""
+ev false pull_request "$base" "$docs"
+ev true  pull_request "$base" "$code"
+ev true  pull_request deadbeefdeadbeef "$docs"
+exit "$fail"

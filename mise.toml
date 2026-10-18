@@ -2,7 +2,7 @@
 #
 # THIS FILE IS THE SOURCE OF TRUTH for the Rust version. `rust-toolchain.toml` mirrors it
 # for rustup-only callers (CI, contributors without mise), and `Cargo.toml`'s
-# `rust-version` is its major.minor. `make check-toolchain-pin` (in CI's lint-test job)
+# `rust-version` is its major.minor. `make check-toolchain-pin` (in CI's `static` job)
 # fails unless all three agree. To bump Rust, edit all three together.
 #
 # Why pinned, not `stable` (2026-10-01): Rust 1.99.0 deprecated `AtomicU64::fetch_update`
@@ -15,10 +15,9 @@
 #   * `scripts/oidc-test.sh` — serves a JWKS and mints RS256 tokens over a local
 #     node process; it hard-exits 2 when node is absent.
 #
-# Pinned to the major with the patch floating. NOTE: CI has no `actions/setup-node`
-# step — the `arc-restact` runner image's own node is what the CI legs use — so
-# this pin governs local dev only and cannot by itself keep the two in step.
-# Wiring a `node-version: 24` setup-node step into ci.yml is tracked in DEFERRED.md.
+# Pinned to the major with the patch floating. CI reads THIS line: the
+# `.github/actions/node-toolchain` composite (actions/setup-node, restact#365) parses `node =`
+# below, and the `static` and `suites` jobs run it, so CI and `mise install` cannot drift.
 [tools]
 node = "24"
 rust = { version = "1.99.0", components = "rustfmt,clippy", targets = "wasm32-wasip2" }
