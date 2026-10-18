@@ -372,3 +372,35 @@ fn clippy_forbids_every_direct_component_compile_outside_the_one_allowed_site() 
         );
     }
 }
+
+/// Cold start: the root `Cargo.toml` keeps the Cranelift compile path optimized in dev and test
+/// builds. Without it several cold-cache hosts compiling at once in a debug build miss the 30s the
+/// harnesses wait for the boot line (`adr0119_compile_cache_boot` shows it live; this pins the cause).
+fn dev_profile_opt_level(manifest: &str, krate: &str) -> Option<u32> {
+    let header = format!("[profile.dev.package.{krate}]");
+    let mut lines = manifest.lines().map(str::trim);
+    lines.find(|l| *l == header)?;
+    for l in lines {
+        if l.starts_with('[') {
+            return None;
+        }
+        if let Some(v) = l.strip_prefix("opt-level") {
+            return v.trim_start().strip_prefix('=')?.trim().parse().ok();
+        }
+    }
+    None
+}
+
+#[test]
+fn the_cranelift_compile_path_stays_optimized_in_dev_builds() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.toml");
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    for krate in ["cranelift-codegen", "regalloc2", "wasmtime-internal-cranelift"] {
+        let lvl = dev_profile_opt_level(&manifest, krate);
+        assert!(
+            lvl.is_some_and(|l| l >= 2),
+            "root Cargo.toml needs [profile.dev.package.{krate}] opt-level >= 2 (found {lvl:?}); \
+             see adr0119_compile_cache_boot's cold-start test"
+        );
+    }
+}

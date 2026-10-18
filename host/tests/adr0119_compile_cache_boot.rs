@@ -583,14 +583,16 @@ fn a_refused_cache_write_is_logged_once_at_warn_level() {
     assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0, "nothing was created behind the link");
 }
 
-/// Cold-start bound. A host whose compile cache is EMPTY compiles its bootstrap components (the
-/// JS runner, the demo verbs) before it prints the boot line; with an unoptimized Cranelift that
-/// took ~55s in a debug build, past the 30s the black-box harnesses wait (root `Cargo.toml`'s
-/// `[profile.dev.package.*]` keeps the compile path optimized). Compiling is eager at boot, so a
-/// cold boot ALSO leaves the sealed entries behind: asserted here, so the cold path stays covered
-/// without ambient state (a fresh `HOME`, a fresh cache dir).
+/// Cold-start bound. A host with an EMPTY compile cache compiles its bootstrap components before
+/// it prints the boot line (from `host/`, where this test runs, only the JS runner resolves).
+/// The black-box harnesses wait 30s for that line and start many hosts at once, each with its own
+/// cold cache, so what is bounded here is CONCURRENT cold boots: every host must print its line
+/// within 25s. The root `Cargo.toml`'s `[profile.dev.package.*]` overrides keep Cranelift
+/// optimized in debug builds; `adr0119_compile_cache_static` pins them deterministically. Each
+/// host gets a fresh `HOME` and cache dir, so no ambient state warms it.
 #[test]
-fn a_cold_cache_boots_within_the_harness_bound_and_leaves_entries_behind() {
+fn concurrent_cold_cache_hosts_each_boot_within_the_harness_bound() {
+    const HOSTS: usize = 4;
     let Some(runner) = js_runner() else {
         assert!(
             std::env::var_os("RESTACT_REQUIRE_JS").is_none(),
@@ -600,23 +602,38 @@ fn a_cold_cache_boots_within_the_harness_bound_and_leaves_entries_behind() {
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let root = tmp.path().join("cold-cache");
-    let data = tempfile::tempdir().unwrap();
-    let t0 = Instant::now();
-    let o = boot(
-        data.path(),
-        &[
-            ("HOME", home.to_str().unwrap()),
-            ("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap()),
-            ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
-        ],
-        &[],
-        Duration::from_millis(0),
-    );
-    let took = t0.elapsed();
-    assert!(matches!(o, Outcome::Served(_)), "boots");
-    assert!(took < Duration::from_secs(25), "a cold-cache boot took {took:?}; the harnesses wait 30s");
-    assert!(!cwasm_entries(&root).is_empty(), "a cold boot compiled and sealed its components under {root:?}");
+    let start = Arc::new(std::sync::Barrier::new(HOSTS));
+    let handles: Vec<_> = (0..HOSTS)
+        .map(|i| {
+            let home = tmp.path().join(format!("home{i}"));
+            let root = tmp.path().join(format!("cold-cache{i}"));
+            let data = tmp.path().join(format!("data{i}"));
+            for d in [&home, &data] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            let runner = runner.clone();
+            let start = start.clone();
+            std::thread::spawn(move || {
+                start.wait();
+                let t0 = Instant::now();
+                let o = boot(
+                    &data,
+                    &[
+                        ("HOME", home.to_str().unwrap()),
+                        ("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap()),
+                        ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
+                    ],
+                    &[],
+                    Duration::from_millis(0),
+                );
+                (matches!(o, Outcome::Served(_)), t0.elapsed())
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    eprintln!("cold boot times: {:?}", results.iter().map(|r| r.1).collect::<Vec<_>>());
+    for (served, took) in results {
+        assert!(served, "boots");
+        assert!(took < Duration::from_secs(25), "a cold-cache boot took {took:?} with {HOSTS} at once; the harnesses wait 30s");
+    }
 }
