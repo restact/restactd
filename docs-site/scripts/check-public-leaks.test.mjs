@@ -71,6 +71,11 @@ test('embargo: phrases, emails and private hostnames', () => {
   }
 });
 
+test('embargo: the paging cursor field name is a leak, word-bounded', () => {
+  assert.ok(hits('"next":{"orderValue":"02"}').length > 0);
+  assert.deepEqual(hits('the orderValues are sorted'), []);
+});
+
 test('embargo: URL userinfo is not an email; Tailscale as a product name is allowed', () => {
   for (const x of ['postgres://restact:PASSWORD@db.internal:5432/restact', 'https://user@example.com/x', 'RESTACT_DATABASE_URL=postgres://u:p@db.example.org/d']) assert.deepEqual(hits(x), [], x);
   for (const x of ['Tailscale Serve in front', 'the auth proxy list: Tailscale']) assert.deepEqual(hits(x), [], x);

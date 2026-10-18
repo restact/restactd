@@ -156,7 +156,7 @@ function invoke(input) {
 }
 ```
 
-It returns `null` (`None` in Python and Rust) when the verb is not bound to an object, as with an unbound `:verb` route, and the host advertises the feature as `object-self-path`. Call it again inside a composed verb and it reports that verb's own object, not the caller's.
+It returns `null` (`None` in Rust) when the verb is not bound to an object, as with an unbound `:verb` route, and the host advertises the feature as `object-self-path`. Call it again inside a composed verb and it reports that verb's own object, not the caller's.
 
 ### Query a subtree
 
@@ -198,13 +198,14 @@ curl -g 'localhost:8080/v1/proj/p1:openTasks'
 ```
 
 ```json
-{"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":{"orderValue":"02","path":"proj/p1/tasks/t7"}}
+{"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":"…"}
 ```
 
-Pass `next` back as `cursor` to get the following page. A `null` cursor means there are no more rows:
+Pass `next` back unchanged as `cursor`; treat it as opaque. A `null` `next` means there are no more rows:
 
 ```sh
-curl -g -G --data-urlencode 'input={"limit":2,"cursor":{"orderValue":"02","path":"proj/p1/tasks/t7"}}' \
+NEXT=$(curl -sg 'localhost:8080/v1/proj/p1:openTasks' | jq -c .next)
+curl -g -G --data-urlencode "input={\"limit\":2,\"cursor\":$NEXT}" \
   'localhost:8080/v1/proj/p1:openTasks'
 ```
 
@@ -223,7 +224,7 @@ The options, all optional:
 | `limit` | Page size. The host clamps it to its per-call maximum. |
 | `cursor` | The `cursor` of the previous page. |
 
-Values are strings and sort as strings, so zero-pad numbers (`"02"`, not `"2"`) when you order by them. Each row has `path`, `properties` (a plain object of the readable properties) and `orderValue`. System fields such as `$policy` never appear in `properties`.
+Values are strings and sort as strings, so zero-pad numbers (`"02"`, not `"2"`) when you order by them. Each row has `path` and `properties` (a plain object of the readable properties). System fields such as `$policy` never appear in `properties`.
 
 ### Update safely under contention
 

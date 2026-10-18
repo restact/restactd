@@ -94,7 +94,7 @@ The count goes up by one. The topic must exist and be readable by the person reg
 The action's input is a JSON document describing why it ran. A schedule sends:
 
 ```json
-{"event":"schedule","firedAt":1792341663,"schedule":"sch-2-MNQGqdDUXXCREzl6qfEsDA","target":"recorder:on"}
+{"event":"schedule","firedAt":1792341663,"schedule":"sch-0-MNQGqdDUXXCREzl6qfEsDA","target":"heartbeat:tick"}
 ```
 
 A subscription sends the event that fired it. `data` is the event body as a JSON string:
@@ -138,7 +138,7 @@ Bob's listing leaves out Alice's schedules. A `GET` or `DELETE` by id on one of 
 | `RESTACT_MAX_SUBSCRIPTIONS` | `32` | Live subscriptions per tenant. |
 | `RESTACT_SUB_MIN_GAP_MS` | `1000` | Minimum gap between two firings of one subscription. This bounds a loop where a subscribed action writes the object it subscribes to. |
 | `RESTACT_DISABLE_SCHEDULES` | off | `1` turns the schedule timer off. Registration answers `501` and discovery omits the `schedules` feature. |
-| `RESTACT_DISABLE_EVENTS` | off | `1` turns eventing off. Subscription registration answers `501`, existing subscriptions stop firing, and discovery omits `verb-subscriptions`. This also stops the event stream that [lifecycle hooks](lifecycle-hooks.md) publish to. |
+| `RESTACT_DISABLE_EVENTS` | off | `1` turns eventing off. Subscription registration answers `501`, existing subscriptions stop firing, and discovery omits `verb-subscriptions`. It also stops the events the host publishes on each data-plane write and the server-sent event stream. Lifecycle hooks still fire. |
 
 `RESTACT_DISABLE_SCHEDULES` does not affect subscriptions, and `RESTACT_DISABLE_EVENTS` does not affect schedules. The full list is in [Configuration](../configuration.md#eventing-lifecycle--object-features).
 

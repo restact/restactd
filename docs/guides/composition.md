@@ -129,14 +129,21 @@ curl -g 'localhost:8080/v1/fan:many?input=17'
 
 Each verb in the tree runs as the original caller, not as the verb above it and not as the verb's owner (unless the verb is deployed with `runs_as=owner`; see [Identity and authority](../concepts/identity-and-authority.md)). A callee cannot see or change anything the caller could not.
 
-To see this, store an object only its owner can read:
+An authenticated host uses strict binding, so create the parents first:
+
+```sh
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' localhost:8080/v1/vault
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' localhost:8080/v1/api
+```
+
+Then store an object only its owner can read:
 
 ```sh
 curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
   --data '{"body":"launch codes","$policy":{"read":["owner"]}}' localhost:8080/v1/vault/1
 ```
 
-Deploy a reader and two layers above it. `exec=public` lets any caller run them:
+Deploy a reader and two layers above it. `exec=public` lets any caller run them. Save the three functions below as `vault-read.js`, `via-read.js` and `outer.js`:
 
 ```js
 // vault:read
@@ -150,6 +157,17 @@ function invoke(i) { return JSON.parse(compose("vault:read", "")); }
 function invoke(i) {
   return { outer: caller.subject(), inner: JSON.parse(compose("api:viaRead", "")) };
 }
+```
+
+Deploy them as Alice:
+
+```sh
+deploy() { curl -gs -o /dev/null -w "%{http_code}\n" -X POST -H "Authorization: Bearer $ALICE" \
+  -H 'Content-Type: text/javascript' --data-binary @"$1" \
+  "localhost:8080/v1/modules?verb=$2&kind=function&lang=text/javascript&exec=public$3"; }
+deploy vault-read.js vault:read
+deploy via-read.js api:viaRead '&calls=vault:read'
+deploy outer.js api:outer '&calls=api:viaRead'
 ```
 
 Call `api:outer` as the owner, as another user, and with no credentials:

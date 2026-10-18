@@ -19,7 +19,7 @@ This page is the reference for all three. For a task-shaped walkthrough, start w
 - A verb runs with the caller's authority, intersected with what it declared and what the
   target's policy allows. It can never do something the caller could not.
 
-See [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) for the full model.
+See [The model in one page](concepts/overview.md) for the full model.
 
 ## The worlds
 
@@ -51,7 +51,7 @@ Inspect/validate the contract with:
 wasm-tools component wit wit/
 ```
 
-## Authoring in Rust (the reference path)
+## Authoring in Rust without the SDK
 
 Verbs are built with [`cargo-component`](https://github.com/bytecodealliance/cargo-component),
 which generates the `wit-bindgen` bindings. The two annotated examples are the canonical
@@ -62,11 +62,12 @@ reference:
 - [`examples/summarize`](../examples/summarize) is a side-effecting action on `plugin-compose`
   that composes `word-count` (`POST /…:summarize`).
 
+> [!TIP]
 > Prefer the SDK for new verbs. The [`restact-sdk`](../sdk/rust) crate wraps all of the
 > below: a verb becomes a `cdylib` depending on `restact-sdk`, a `Verb` impl, and one `export_verb!`
 > line, with no hand-managed `bindings` module, and it builds with plain `cargo build --target
 > wasm32-wasip2` (no `cargo-component`). The world is chosen by Cargo feature (`compose`/`object`), so
-> the capability manifest stays exact. See [`sdk/README.md`](../sdk/README.md) and
+> the capability manifest stays exact. See [Write verbs in Rust](guides/rust.md) and
 > [`examples/word-count-sdk`](../examples/word-count-sdk) / [`examples/summarize-sdk`](../examples/summarize-sdk).
 > The sections below show the underlying raw `bindings` path, which the SDK is a thin wrapper over.
 
@@ -86,9 +87,9 @@ path  = "../../wit"
 world = "plugin"          # or "plugin-compose" to compose other verbs
 ```
 
+> [!TIP]
 > The `examples/` and `sdk/` crates are outside the root Cargo workspace, because they build for a
-> different target with a different tool. The workspace members are `host`, `host/cwasm`, `conformance`,
-> `mcp` and `demo/tabularasa`.
+> different target with a different tool.
 
 ### 2. Implement the `Guest` trait
 
@@ -229,8 +230,7 @@ curl -X POST --data-binary @summarize.wasm \
 ```
 
 The host enforces the declared graph (undeclared edge → `403`), a shared per-request budget,
-depth/fan-out limits, cycle detection (`508`), and capability attenuation. Functions may chain
-freely; actions chain only when declared. See [Architecture → Composition](architecture.md#composition).
+depth/fan-out limits, cycle detection (`508`), and capability attenuation. Every edge must be declared. A function may declare calls only to other functions; an action may call either kind. See [Architecture → Composition](architecture.md#composition).
 
 The verb you call may be native: a privileged primitive the platform exposes (an indexed
 cross-user query, a media transform) that your uploaded verb composes but cannot bypass. This is how
@@ -270,6 +270,7 @@ authority is still gated by `allowed_calls` + the property ACLs + grants + polic
 | `obj.set(name, value)` | `object.set` | writes it; throws on a write-ACL denial or a `final` property |
 | `obj.getAt(path, name)` | `object.get-at` | reads another object's property (ACL-gated) |
 | `obj.setAt(path, name, value)` | `object.set-at` | writes another object's property (gated as the caller) |
+| `obj.setAtIf(path, name, value, expected)` | `object.set-at-if` | writes only if the property still equals `expected` (`null` means absent); throws `precondition-failed` otherwise |
 | `obj.shape()` / `obj.shapeAt(path)` | `object.shape`/`shape-at` | `{properties, children, verbs}` of `this` / another object |
 | `caller.subject()` | `identity.subject` | the caller's id, or `undefined` when anonymous |
 | `caller.isAnonymous()` | `identity.is-anonymous` | `true` when unauthenticated |
@@ -318,7 +319,7 @@ SOH (`U+0001`), written `\u0001` below:
 \u0001restact-host-error\u0001<code>\u0001<message>
 ```
 
-The obvious-looking test is therefore silently wrong, and wrong in the dangerous direction:
+The obvious-looking test never matches:
 
 ```js
 catch (e) { if (e.code !== "precondition-failed") throw e; }   // WRONG: e.code is always undefined,
@@ -376,7 +377,7 @@ The JavaScript tier is interpreted, and a few properties follow from that design
   capability surface is enforced by the host's runtime gates (`allowed_calls`, property ACLs, grants,
   policy), not by a per-verb WIT world. The runner is built from a network-fetched WASI SDK; its
   content hash is reproducible only when the build is pinned (the runner's `Cargo.lock` is committed
-  and `rquickjs` is pinned to `=0.13.0`).
+  and `rquickjs` is pinned to an exact version).
 
 ## Python (server-side, no toolchain)
 
@@ -472,8 +473,7 @@ interpreting it through a host-provided runtime component:
 
 The host stores the original source (and, for the compile path, the compiled WASM,
 content-addressed); `GET …:verb/code` honors `Accept` to return the source. Discovery advertises
-which source languages a host accepts; an unsupported one returns `415`. See the
-[source-languages registry](https://github.com/stackumi/restact-specs/blob/main/registries/source-languages.md).
+which source languages a host accepts; an unsupported one returns `415`.
 
 ## Deployment gotchas
 
@@ -508,4 +508,4 @@ python3 openapi/scripts/validate.py
 - Other languages (TinyGo, C/C++ with the WASI SDK): any toolchain that produces a
   `rest-act:plugin@0.1.0` component can upload `application/wasm`.
 
-See [`sdk/README.md`](../sdk/) for the latest.
+See [Write verbs in Rust](guides/rust.md) for the SDK.

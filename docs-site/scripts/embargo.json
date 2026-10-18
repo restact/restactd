@@ -6,6 +6,7 @@
     "\\bADR[\\s-]?0?12[01]\\b",
     "(?<![0-9])012[01]-[a-z]",
     "residual risk",
+    "\\borderValue\\b",
     "\\bH5b\\b",
     "\\bH8\\b",
     "\\bknown gaps?\\b",

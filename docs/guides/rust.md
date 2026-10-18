@@ -6,7 +6,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
 
 ## Prerequisites
 
-- A checkout of the restact repository: the SDK is not published to crates.io yet, so a verb depends on it by path.
+- A checkout of the restactd repository: the SDK is not published to crates.io, so a verb depends on it by path.
 - Rust 1.85 or newer with the `wasm32-wasip2` target: `rustup target add wasm32-wasip2`. The repository's [Install](../start/install.md) page covers the pinned toolchain.
 - A running restactd (`localhost:8080` below).
 
@@ -22,7 +22,7 @@ This guide builds two verbs: a function that turns text into a URL slug, and an 
    edition = "2021"
 
    [dependencies]
-   restact-sdk = { path = "/path/to/restact/sdk/rust" }
+   restact-sdk = { path = "/path/to/restactd/sdk/rust" }
 
    [lib]
    crate-type = ["cdylib"]
@@ -121,7 +121,7 @@ Enable the `object` feature and bind the verb to an object route:
 
 ```toml
 [dependencies]
-restact-sdk = { path = "/path/to/restact/sdk/rust", features = ["object"] }
+restact-sdk = { path = "/path/to/restactd/sdk/rust", features = ["object"] }
 ```
 
 ```rust
@@ -207,7 +207,7 @@ The `calls=` list is the declared call graph; the host refuses any edge that is 
 
 ## Other ways to produce a component
 
-- `cargo-component`: the older path, with a generated `bindings` module instead of the SDK. [`examples/word-count`](../../examples/word-count/src/lib.rs) and [`examples/summarize`](../../examples/summarize/src/lib.rs) use it, and `scripts/build-examples.sh` builds all the examples.
+- `cargo-component`: an alternative, with a generated `bindings` module instead of the SDK. [`examples/word-count`](../../examples/word-count/src/lib.rs) and [`examples/summarize`](../../examples/summarize/src/lib.rs) use it, and `scripts/build-examples.sh` builds all the examples.
 - Any other language whose toolchain can emit a WebAssembly component for the `rest-act:plugin@0.1.0` world in [`wit/`](../../wit) can upload with `Content-Type: application/wasm`. The host checks the component's imports against the world, so it accepts any component that stays inside it. The repository ships and tests the Rust path; other toolchains are not covered here.
 - No toolchain at all: [JavaScript](javascript.md) and [Python](python.md) verbs.
 

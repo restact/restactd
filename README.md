@@ -148,7 +148,7 @@ curl 'localhost:8080/v1/text:wordCount?input=one%20two%20three'    # 3
 
 See [JavaScript](docs/authoring-verbs.md#javascript-server-side-no-toolchain),
 [Python](docs/authoring-verbs.md#python-server-side-no-toolchain),
-[Rust](docs/authoring-verbs.md#authoring-in-rust-the-reference-path) and
+[Rust](docs/authoring-verbs.md#authoring-in-rust-without-the-sdk) and
 [other languages](docs/authoring-verbs.md#language-agnostic-uploads) in the authoring guide, plus
 [`sdk/README.md`](sdk/README.md) and [`examples/README.md`](examples/README.md).
 

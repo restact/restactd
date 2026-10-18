@@ -88,7 +88,19 @@ The discovery document advertises the behaviour as `service.lifecycleHooks: true
 
 A hook runs as the user who deployed it, not as the user whose write triggered it. The hook's owner supplies the identity, the `object` permissions and the quota. This lets a hook write to a place the triggering user cannot.
 
-To see it, start a host with authentication ([Add authentication](authentication.md)). Let Alice deploy the hook above and own a read-only `audit` object, then let Bob create `notes/b2`. The hook runs as Alice and writes the audit entry; the entry names Bob as the subject:
+To see it, start a host with authentication ([Add authentication](authentication.md)); it uses strict binding, so create the parents first. As Alice, create `notes`, and create `audit` so that only its owner may write it:
+
+```sh
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' --data '{}' http://localhost:8080/v1/notes
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  --data '{"$policy":{"write":["owner"]}}' http://localhost:8080/v1/audit
+```
+
+Deploy the three hooks as Alice (add `-H "Authorization: Bearer $ALICE"` to the deploy command from step 2), then let Bob create `notes/b2`. The hook runs as Alice and writes the audit entry; the entry names Bob as the subject:
+
+```sh
+curl -X PUT -H "Authorization: Bearer $BOB" -H 'Content-Type: application/json' -d '{"title":"b"}' http://localhost:8080/v1/notes/b2
+```
 
 ```sh
 curl http://localhost:8080/v1/audit

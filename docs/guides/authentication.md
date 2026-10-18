@@ -35,7 +35,9 @@ The log confirms the mode:
 
 ```text
 auth: HS256 bearer tokens
-object binding: strict
+…
+object binding: strict (…)
+…
 ```
 
 Once any authentication is configured two things change. Anonymous callers can still read, but any write (deploy, data `PUT`, `PATCH` or `DELETE`) answers `401`. And new verbs can only be deployed on objects that already exist, which is the `strict` binding mode.
@@ -169,7 +171,7 @@ Every verb runs as the caller who invoked it. The host checks the verb's `execut
 
 ## Verify tokens from an identity provider
 
-For production, have restactd verify RS256 or ES256 tokens against your provider's published keys. Set all three of the following. OIDC turns on only when all three are set and the JWKS URL is `https` (plain `http` only to a loopback address). Confirm the boot line `auth: OIDC/JWKS verification enabled …`.
+For production, have restactd verify RS256 or ES256 tokens against your provider's published keys. Set all three of the following. OIDC needs all three variables, and the JWKS URL must be `https://` (plain `http://` only to a loopback address). Confirm the boot line `auth: OIDC/JWKS verification enabled …`.
 
 | Variable | Meaning |
 |---|---|

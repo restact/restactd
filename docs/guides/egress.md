@@ -6,8 +6,8 @@ restactd can make an outbound HTTP call on a caller's behalf and add a stored cr
 
 A verb runs in a sandbox with no network access, so it cannot open a socket. Two host-mediated paths reach the outside world:
 
-- **Mediated egress** is a function of the Rust host API, `RouteContext::mediated_call`. An application that [embeds restactd](../building-applications.md) registers its own route and calls it. restactd adds no HTTP route for egress by itself, so there is nothing for an anonymous client to probe.
-- **The `llm` capability** lets a verb request one text completion from a model provider through a connector. It uses the same allowlist, secrets and scrubbing as mediated egress. It is a typed call, not general HTTP, and a verb that imports it cannot be deployed as a function.
+- Mediated egress is a function of the Rust host API, `RouteContext::mediated_call`. An application that [embeds restactd](../building-applications.md) registers its own route and calls it. restactd adds no HTTP route for egress by itself, so there is nothing for an anonymous client to probe.
+- The `llm` capability lets a verb request one text completion from a model provider through a connector. It uses the same allowlist, secrets and scrubbing as mediated egress. It is a typed call, not general HTTP, and a verb that imports it cannot be deployed as a function.
 
 This guide covers the first path. The demo embedder route `POST /demo/egress` exists to exercise it over HTTP and is the worked example below. It is switched on with `RESTACT_DEMO_NATIVE=1` and is not meant for production.
 
@@ -62,7 +62,7 @@ Egress needs three settings to agree. If they do not, restactd exits at startup 
 | `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT` | The secrets backend, and the object-path pattern where secrets are written, for example `ws/{ws}/secrets/{name}`. Both must be set together. |
 | `RESTACT_EGRESS_CONNECTOR_PREFIX` | Where connector objects are created, for example `ws/{ws}/connectors`. |
 
-An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting the secrets mount alone boots as before and advertises nothing.
+An allowlist with no way to supply a credential is a mistake, so the check is one-sided: setting the allowlist without the rest is fatal, while setting the secrets mount alone boots normally and advertises `secrets-management` but not `mediated-egress`.
 
 Each of these refusals is easy to reproduce. Create an empty secrets file the host can use, then start the host three ways:
 
@@ -75,7 +75,7 @@ RESTACT_EGRESS_ALLOW=api.example.com:443 cargo run -p restactd
 ```
 
 ```text
-error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration. Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT, or unset RESTACT_EGRESS_ALLOW.
+error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration (…). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (…), or unset RESTACT_EGRESS_ALLOW.
 ```
 
 ```sh
@@ -98,7 +98,7 @@ RESTACT_EGRESS_CONNECTOR_PREFIX='ws/{ws}/connectors' cargo run -p restactd
 ```
 
 ```text
-error: RESTACT_EGRESS_ALLOW names the loopback destination(s) [127.0.0.1] — the only path by which a non-public destination is ever reachable, and never the default. Set RESTACT_EGRESS_ALLOW_LOOPBACK to acknowledge it (deterministic test harnesses only), or remove the entry.
+error: RESTACT_EGRESS_ALLOW names the loopback destination(s) [127.0.0.1] — the only path by which a non-public destination is ever reachable, and never the default. Set RESTACT_EGRESS_ALLOW_LOOPBACK to acknowledge it (deterministic test harnesses only, …), or remove the entry.
 ```
 
 The third case matters in production as well as in tests. Private and loopback addresses are blocked as destinations unless you name them and acknowledge the risk, so a connector cannot be pointed at an internal service by mistake. A real deployment allows public hostnames and never sets `RESTACT_EGRESS_ALLOW_LOOPBACK`.

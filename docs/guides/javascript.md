@@ -169,7 +169,7 @@ curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
 ```
 
 ```json
-{"subject":"alice","anonymous":false,"roles":["editor"],"dept":"eng"}
+{"subject":"alice","anonymous":false,"roles":["editor"],"scopes":[],"groups":[],"dept":"eng"}
 ```
 
 [Add authentication](authentication.md) shows how to configure tokens. [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
