@@ -16,7 +16,7 @@ bad() { echo "FAIL - $1"; fail=1; }
 [ -x "$watch" ] || { echo "FAIL - $watch is missing or not executable"; exit 1; }
 
 run() { # advisories-file -> sets rc, out
-  out="$(QUICKJS_WATCH_VENDORED=0.16.2 QUICKJS_WATCH_ADVISORIES="$1" QUICKJS_WATCH_LATEST="${2:-0.16.2}" "$watch" 2>&1)"; rc=$?
+  out="$(QUICKJS_WATCH_VENDORED=0.16.2 QUICKJS_WATCH_RQUICKJS=0.14.0 QUICKJS_WATCH_ADVISORIES="$1" QUICKJS_WATCH_LATEST="${2:-0.16.2}" "$watch" 2>&1)"; rc=$?
 }
 
 cat > "$tmp/clean.json" <<'J'
@@ -51,5 +51,37 @@ done
 
 run "$tmp/does-not-exist.json"
 [ $rc -ne 0 ] && ok "missing advisories file fails closed" || bad "missing file exited 0"
+
+# One-advisory fixtures: name|vulnerabilities JSON|expect (pass|fail)
+check() { # label vulns expect
+  printf '[{"ghsa_id":"GHSA-test-test-test","summary":"%s","vulnerabilities":%s}]' "$1" "$2" > "$tmp/case.json"
+  run "$tmp/case.json"
+  if [ "$3" = pass ]; then
+    [ $rc -eq 0 ] && ok "$1" || bad "$1 (expected pass): rc=$rc out=$out"
+  else
+    if [ $rc -ne 0 ] && echo "$out" | grep -q 'GHSA-test-test-test'; then ok "$1"
+    elif [ $rc -ne 0 ]; then ok "$1 (fails closed)"
+    else bad "$1 (expected fail): rc=$rc out=$out"; fi
+  fi
+}
+Q='"package":{"ecosystem":"","name":"quickjs-ng"}'
+check "no patched version, range covers the vendored one" "[{$Q,\"vulnerable_version_range\":\"<= 0.17.0\",\"patched_versions\":\"\"}]" fail
+check "no patched version, range below the vendored one" "[{$Q,\"vulnerable_version_range\":\"< 0.14.0\",\"patched_versions\":\"\"}]" pass
+check "no patched version, no range" "[{$Q,\"patched_versions\":null}]" fail
+check "patched 0.9.0 is older than 0.16.2 (numeric compare)" "[{$Q,\"patched_versions\":\"0.9.0\"}]" pass
+check "patched 0.100.0 is newer than 0.16.2 (numeric compare)" "[{$Q,\"patched_versions\":\"0.100.0\"}]" fail
+check "backport 0.15.2 plus 0.16.3 leaves 0.16.2 vulnerable" "[{$Q,\"patched_versions\":\"0.15.2, 0.16.3\"}]" fail
+check "backport 0.15.2 plus 0.16.0 covers 0.16.2" "[{$Q,\"patched_versions\":\"0.15.2, 0.16.0\"}]" pass
+check "empty vulnerabilities list" "[]" fail
+check "null vulnerabilities" "null" fail
+check "non-dict vulnerability row" "[\"oops\"]" fail
+R='"package":{"ecosystem":"rust","name":"rquickjs-sys"}'
+check "rquickjs-sys row below the pinned 0.14.0 is not an issue" "[{$R,\"vulnerable_version_range\":\"<= 0.12.1\",\"patched_versions\":\"\"}]" pass
+check "rquickjs-sys row covering the pinned 0.14.0 fails" "[{$R,\"vulnerable_version_range\":\"< 0.15.0\",\"patched_versions\":\"\"}]" fail
+check "rquickjs row patched later than the pinned crate fails" "[{\"package\":{\"name\":\"rquickjs\"},\"patched_versions\":\"0.15.0\"}]" fail
+check "rquickjs row is not judged by the quickjs-ng version" "[{$R,\"patched_versions\":\"0.15.0\"},{$Q,\"patched_versions\":\"0.16.0\"}]" fail
+printf '["not a dict"]' > "$tmp/nondict.json"
+run "$tmp/nondict.json"
+[ $rc -ne 0 ] && ok "non-dict advisory row fails closed" || bad "non-dict advisory row exited 0"
 
 exit $fail
