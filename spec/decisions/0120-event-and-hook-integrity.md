@@ -92,7 +92,8 @@ still publish any other name, which D4 marks as its own.
 ### D2 — An event name must be framable
 
 A name is 1 to 128 bytes of UTF-8 and contains no control character (U+0000 to U+001F, U+007F). A
-publish that breaks this is refused `invalid-input` (400). The draft states the control-character
+publish that breaks this fails `invalid-input`, which a verb that returns it surfaces as 422 (the
+draft's Errors mapping). The draft states the control-character
 rule and lets a server document its own length bound; 128 is the reference host's. Separately, the
 SSE writers become total: a stored or replayed event whose name fails the same check is skipped
 with a `warn` line, never handed to axum. That second half is restact#408 and ships ahead of this
@@ -395,7 +396,7 @@ PR #410 and stackumi/restact-specs#13):
 ## Consequences
 
 - **Breaking for verbs.** A verb that publishes `onCreate`, `onChange`, `onDelete` or `gap` gets
-  403. A verb that publishes non-JSON, non-object data or a top-level `$` member gets 400. Known
+  403. A verb that publishes non-JSON, non-object data or a top-level `$` member gets `invalid-input` (422). Known
   callers: stackumi's anchor publishes, about 85 (brief 0, stackumi/stackumi#687). No shipped verb
   or example in this repository does either, and the Rust SDK cheat-sheet's example already passes
   an object. Three host tests publish `onChange` from a JavaScript guest
@@ -416,7 +417,7 @@ PR #410 and stackumi/restact-specs#13):
 
 ## Channel reach
 
-Host-side, and identical on every channel: the HTTP API (SSE frames, the 400/403 a verb's publish
+Host-side, and identical on every channel: the HTTP API (SSE frames, the 422/403 a verb's publish
 surfaces as), the verbsmith bridge (it passes Problem Details through and does not consume SSE) and
 the `plugins/` skills. Edits:
 
