@@ -63,7 +63,7 @@ macro_rules! require {
         match $opt {
             Some(v) => v,
             None => {
-                eprintln!("  (skip) {} unavailable", $what);
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, $what);
                 return;
             }
         }
@@ -77,11 +77,8 @@ macro_rules! require_demo_adr0108 {
     () => {
         match read_artifact(DEMO) {
             Some(v) => v,
-            None if std::env::var("RESTACT_REQUIRE_DEMO").as_deref() == Ok("1") => {
-                panic!("RESTACT_REQUIRE_DEMO=1 but demo.wasm is not built")
-            }
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         }
@@ -1204,6 +1201,8 @@ async fn upload_rejects_non_component_and_disallowed_imports() {
         let (s, body) = upload(&st, "verb=evil:net", Some("application/wasm"), &net).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
         assert!(body.contains("disallowed-import"));
+    } else {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "netizen.wasm");
     }
 }
 
@@ -7185,7 +7184,7 @@ async fn verb_clocks_are_coarse_one_millisecond() {
             "RESTACT_REQUIRE_SDK=1 but clock_probe_sdk.wasm is not built (cd examples/clock-probe-sdk && cargo build --release --target wasm32-wasip2)"
         ),
         None => {
-            eprintln!("  (skip) clock_probe_sdk.wasm unavailable");
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "clock_probe_sdk.wasm");
             return;
         }
     };
@@ -7926,7 +7925,8 @@ async fn put_code_preconditions_and_validation() {
     if let Some(net) = read_artifact(NET) {
         let (s, _, body) = put_code("application/wasm", None, net).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
-        assert!(String::from_utf8_lossy(&body).contains("disallowed-import"));
+        assert!(String::from_utf8_lossy(&body).contains("disallowed-import"));    } else {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "netizen.wasm");
     }
 }
 
@@ -8223,6 +8223,8 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
             assert!(h.contains_key("content-security-policy"));
             assert!(String::from_utf8_lossy(&body).contains("<h1"));
         }
+    } else {
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "render_html.wasm");
     }
 }
 
@@ -8234,7 +8236,7 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
 /// Returns `None` (skip) when the runner artifact is absent.
 fn js_state() -> Option<Arc<AppState>> {
     if !artifact(JS_RUNNER).exists() {
-        eprintln!("  (skip) js-runner unavailable");
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
         return None;
     }
     let st = fresh_state();
@@ -8248,7 +8250,7 @@ fn js_state() -> Option<Arc<AppState>> {
 /// be threaded into a JS verb's `caller.*` (ADR-0027).
 fn js_auth_state() -> Option<Arc<AppState>> {
     if !artifact(JS_RUNNER).exists() {
-        eprintln!("  (skip) js-runner unavailable");
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
         return None;
     }
     let store = Arc::new(MemStore::new());
@@ -8266,7 +8268,7 @@ fn js_auth_state() -> Option<Arc<AppState>> {
 /// via the test seam — no process-env mutation (which would race parallel tests).
 fn js_atomic_state() -> Option<Arc<AppState>> {
     if !artifact(JS_RUNNER).exists() {
-        eprintln!("  (skip) js-runner unavailable");
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
         return None;
     }
     let store = Arc::new(MemStore::new());
@@ -8286,7 +8288,7 @@ fn js_atomic_state() -> Option<Arc<AppState>> {
 /// seams (no process-env mutation, which would race parallel tests).
 fn js_atomic_governed_state() -> Option<Arc<AppState>> {
     if !artifact(JS_RUNNER).exists() {
-        eprintln!("  (skip) js-runner unavailable");
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
         return None;
     }
     let store = Arc::new(MemStore::new());
@@ -8310,7 +8312,7 @@ fn js_atomic_governed_state() -> Option<Arc<AppState>> {
 /// with prefix-policy inheritance + the governed-creation gate on (ADR-0085).
 fn js_governed_state() -> Option<Arc<AppState>> {
     if !artifact(JS_RUNNER).exists() {
-        eprintln!("  (skip) js-runner unavailable");
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner");
         return None;
     }
     let store = Arc::new(MemStore::new());
@@ -9392,7 +9394,7 @@ fn wit_and_js_runner_manifest_both_declare_the_llm_importing_world() {
 
 fn py_state() -> Option<Arc<AppState>> {
     if !artifact(PY_RUNNER).exists() {
-        eprintln!("  (skip) py-runner unavailable");
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Py, "py-runner");
         return None;
     }
     let st = fresh_state();
@@ -9405,7 +9407,7 @@ fn py_state() -> Option<Arc<AppState>> {
 /// Like [`py_state`] but with HS256 bearer auth enabled (ADR-0027 caller tests).
 fn py_auth_state() -> Option<Arc<AppState>> {
     if !artifact(PY_RUNNER).exists() {
-        eprintln!("  (skip) py-runner unavailable");
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Py, "py-runner");
         return None;
     }
     let store = Arc::new(MemStore::new());
@@ -19833,7 +19835,7 @@ async fn hb_key_cap(atomic: bool, foreign: bool) {
         ("set newkey v", "set k0001 v")
     };
     if read_artifact(OBJ).is_none() {
-        eprintln!("  (skip) obj_probe.wasm unavailable");
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_probe.wasm");
         return;
     }
     // One UNDER the cap: 1022 stored members + `$owner`... then adding one => exactly at the cap: passes.
@@ -19861,7 +19863,7 @@ async fn hb_key_cap(atomic: bool, foreign: bool) {
 async fn hb_byte_cap(atomic: bool, foreign: bool) {
     let cmd = if foreign { "setat capobj k vvv" } else { "set k vvv" };
     if read_artifact(OBJ).is_none() {
-        eprintln!("  (skip) obj_probe.wasm unavailable");
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "obj_probe.wasm");
         return;
     }
     // `set k vvv`: adds "k".len()+"vvv".len() == 4 bytes. At cap-4 it lands exactly on the cap.

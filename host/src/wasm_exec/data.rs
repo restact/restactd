@@ -3718,7 +3718,7 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -3771,7 +3771,7 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -3907,7 +3907,7 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
