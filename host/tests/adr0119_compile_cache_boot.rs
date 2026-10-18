@@ -582,3 +582,41 @@ fn a_refused_cache_write_is_logged_once_at_warn_level() {
     assert!(lines[0].starts_with("warning: compile cache entry "), "a warn-convention line naming the cache: {}", lines[0]);
     assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0, "nothing was created behind the link");
 }
+
+/// Cold-start bound. A host whose compile cache is EMPTY compiles its bootstrap components (the
+/// JS runner, the demo verbs) before it prints the boot line; with an unoptimized Cranelift that
+/// took ~55s in a debug build, past the 30s the black-box harnesses wait (root `Cargo.toml`'s
+/// `[profile.dev.package.*]` keeps the compile path optimized). Compiling is eager at boot, so a
+/// cold boot ALSO leaves the sealed entries behind: asserted here, so the cold path stays covered
+/// without ambient state (a fresh `HOME`, a fresh cache dir).
+#[test]
+fn a_cold_cache_boots_within_the_harness_bound_and_leaves_entries_behind() {
+    let Some(runner) = js_runner() else {
+        assert!(
+            std::env::var_os("RESTACT_REQUIRE_JS").is_none(),
+            "RESTACT_REQUIRE_JS is set but js_runner.wasm is missing; run scripts/build-js-runner.sh"
+        );
+        eprintln!("  (skip) js_runner.wasm unavailable");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let root = tmp.path().join("cold-cache");
+    let data = tempfile::tempdir().unwrap();
+    let t0 = Instant::now();
+    let o = boot(
+        data.path(),
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("RESTACT_COMPILE_CACHE_DIR", root.to_str().unwrap()),
+            ("RESTACT_JS_RUNNER_WASM", runner.to_str().unwrap()),
+        ],
+        &[],
+        Duration::from_millis(0),
+    );
+    let took = t0.elapsed();
+    assert!(matches!(o, Outcome::Served(_)), "boots");
+    assert!(took < Duration::from_secs(25), "a cold-cache boot took {took:?}; the harnesses wait 30s");
+    assert!(!cwasm_entries(&root).is_empty(), "a cold boot compiled and sealed its components under {root:?}");
+}
