@@ -745,6 +745,48 @@ fn under_the_cap_the_sweep_deletes_nothing_from_the_current_fingerprint() {
     assert!(fakes.iter().all(|p| p.exists()));
 }
 
+/// `levels` nested directories named `a` below `top`, built with `mkdirat` on a held handle.
+fn deep_chain(top: &Path, levels: usize) {
+    use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
+    let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut cur = openat(CWD, top, flags, Mode::empty()).expect("open the chain's top");
+    for _ in 0..levels {
+        mkdirat(&cur, "a", Mode::RWXU).expect("mkdirat");
+        cur = openat(&cur, "a", flags, Mode::empty()).expect("open the new level");
+    }
+}
+
+#[test]
+fn the_sweep_never_recurses_into_a_deep_tree_in_a_stale_fingerprint_dir() {
+    // The no-recursion proof. A confined container (AppArmor path mediation) refuses a chain
+    // deeper than about 4,090 one-character levels, so the proof cannot rely on a huge depth: it
+    // runs the sweep on a thread with a 128 KiB stack over 3,000 levels. Any recursive walk needs
+    // over 128 KiB at that depth (a frame over 45 bytes) and overflows, aborting the process; the
+    // non-recursive sweep uses a few KiB.
+    const LEVELS: usize = 3_000;
+    const STACK: usize = 128 * 1024;
+    let (tmp, cfg, fpr, _cur) = sweep_fixture("1073741824");
+    let stale = cfg.root().join("v1/0000000000000000");
+    let leftover = fake_entry(&stale, 7, 100, 45);
+    std::fs::create_dir(stale.join("a")).unwrap();
+    deep_chain(&stale.join("a"), LEVELS);
+    age_dir(&stale.join("a"), 45);
+    age_dir(&stale, 45);
+
+    let cfg2 = cfg.clone();
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || cfg2.sweep(&fpr))
+        .unwrap()
+        .join()
+        .expect("the sweep finished on a small stack");
+
+    assert!(!leftover.exists(), "the regular files of the stale directory were unlinked");
+    assert!(stale.join("a").is_dir(), "the subdirectory is left alone, never recursed into");
+    // rm -r walks with descriptors; remove_dir_all (and tempfile's drop) would recurse.
+    let _ = std::process::Command::new("rm").arg("-rf").arg(tmp.path()).status();
+}
+
 // -------------------------- D8 / process isolation lives in process_exec tests
 
 // ------------------------------------------------------------------------------------------

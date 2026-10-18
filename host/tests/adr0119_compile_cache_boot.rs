@@ -487,24 +487,41 @@ impl Drop for DeepTree {
     }
 }
 
-/// `levels` nested directories named `a` below `top`, built with `mkdirat` on a held handle
-/// (a plain path would exceed PATH_MAX).
-fn deep_chain(top: &Path, levels: usize) {
+/// Up to `levels` nested directories named `a` below `top`, built with `mkdirat` on a held handle
+/// (a plain path would exceed PATH_MAX). Stops at the first `ENAMETOOLONG` (some filesystems cap
+/// the depth of a tree) and returns the number of levels built.
+fn deep_chain(top: &Path, levels: usize) -> usize {
     use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
+    use rustix::io::Errno;
     let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let mut cur = openat(CWD, top, flags, Mode::empty()).expect("open the chain's top");
-    for _ in 0..levels {
-        mkdirat(&cur, "a", Mode::RWXU).expect("mkdirat");
+    for built in 0..levels {
+        match mkdirat(&cur, "a", Mode::RWXU) {
+            Ok(()) => {}
+            Err(Errno::NAMETOOLONG) => return built,
+            Err(e) => panic!("mkdirat at level {built}: {e}"),
+        }
         cur = openat(&cur, "a", flags, Mode::empty()).expect("open the new level");
     }
+    levels
 }
+
+/// The least depth the boot test accepts. AppArmor path mediation (Docker's and containerd's
+/// default profile) resolves the full path into a buffer of about 8 KiB, so a confined container
+/// refuses a chain deeper than about 4,090 one-character levels (ENAMETOOLONG), whatever the
+/// filesystem. Every confined runner reaches 2,000. This test shows a deep planted tree does not
+/// stop boot; the no-recursion proof is the small-stack test
+/// `compile_cache_tests::the_sweep_never_recurses_into_a_deep_tree_in_a_stale_fingerprint_dir`.
+const DEPTH_FLOOR: usize = 2_000;
 
 #[test]
 fn a_very_deep_tree_in_a_stale_fingerprint_dir_does_not_crash_boot() {
     // Required behaviour: the sweep never recurses into subdirectories of a fingerprint dir (the
     // cache never creates any). It unlinks the non-directory entries, removes the dir if that
-    // empties it, and otherwise leaves the subdirectory and logs it. A 60,000-level chain must not
-    // overflow the stack (today: the process aborts, exit 134).
+    // empties it, and otherwise leaves the subdirectory and logs it. A deep chain (up to 60,000 levels) must
+    // not stop or crash boot.
+    //
+    // The chain stops at the first ENAMETOOLONG (see DEPTH_FLOOR) and must reach the floor.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cc");
     std::fs::create_dir(&root).unwrap();
@@ -515,7 +532,11 @@ fn a_very_deep_tree_in_a_stale_fingerprint_dir_does_not_crash_boot() {
     let leftover = stale.join(format!("{}.cwasm", "ab".repeat(32)));
     std::fs::write(&leftover, b"left over").unwrap();
     std::fs::create_dir(stale.join("a")).unwrap();
-    deep_chain(&stale.join("a"), 60_000);
+    let depth = deep_chain(&stale.join("a"), 60_000);
+    assert!(
+        depth >= DEPTH_FLOOR,
+        "the chain stopped at {depth} levels, below the {DEPTH_FLOOR}-level floor every confined runner reaches"
+    );
     let old = std::time::SystemTime::now() - Duration::from_secs(40 * 86_400);
     std::fs::File::options().write(true).open(&leftover).unwrap().set_modified(old).unwrap();
     std::fs::File::open(stale.join("a")).unwrap().set_modified(old).unwrap();
