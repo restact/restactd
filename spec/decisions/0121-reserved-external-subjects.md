@@ -5,7 +5,7 @@ summary: >-
   A subject from OIDC or the trusted identity header is refused 401 when it starts with a reserved
   prefix (RESTACT_RESERVED_SUBJECT_PREFIXES, HostBuilder::reserve_subject_prefix) or contains ':' or
   whitespace. RESTACT_EXTERNAL_SUBJECT_ALLOW relaxes only the two character rules. HS256 subjects are
-  exempt. A control character is refused on every path.
+  exempt. A control character is refused on every ordinary authentication path.
 ---
 # ADR-0121 — Reserved subjects from external identity sources (restact#325)
 
@@ -82,10 +82,12 @@ where `handle_v1` splits off the verb at the last `:`. The host never does that,
 security argument for the ban.
 
 Control characters do matter to the host. NUL separates the parts of the idempotency key
-(`invoke.rs`) and of the PostgreSQL store's `ck_owner` key, and PostgreSQL `jsonb` cannot hold
-`\u0000`. A NUL subject is a valid `$owner` on Mem and Fs and a failed write on PostgreSQL. No IdP
-issues control characters, and the trusted header cannot carry any except a tab (`HeaderValue`
-refuses the rest).
+(`invoke.rs`), and PostgreSQL's informational owner column for that key is its text up to the first
+NUL (`pg/shared.rs` `ck_owner`). Object attributes, `$owner` included, are `jsonb` on PostgreSQL,
+which cannot hold `\u0000`, so a NUL subject is a valid `$owner` on Mem and Fs and a failed write on
+PostgreSQL. No IdP issues control characters. The trusted header can carry only a tab: `HeaderValue`
+refuses the other C0 controls and DEL, and the `to_str()` in `principal_from_trusted_headers` treats
+any non-ASCII value, C1 included, as an absent header.
 
 ## Decisions
 
@@ -118,23 +120,34 @@ case-sensitively, the way every matcher and `$owner` comparison reads it; no Uni
 Rules run host rules first, then reserved prefix, `:`, whitespace. The order only picks the class the
 log names: `agent:x` under a reserved `agent:` logs `reserved-prefix`.
 
-**D2 — Refuse with `401`, never rewrite.** A subject that breaks a rule is refused before any store
-access. The host does not rewrite or prefix it, and does not downgrade it to anonymous, which would
-break ADR-0026's fail-closed rule for OIDC. As in ADR-0109 D8, the body is byte-identical to the
-invalid-credential `401` that the same path already answers:
+**D2 — Refuse, never rewrite.** A subject that breaks a rule is refused before any store access. The
+host does not rewrite or prefix it. The refusal is handled exactly as a credential that failed to
+verify on the same surface, so it reveals nothing a forged token would not. On `/v1`, `/mcp` and the
+exchange that is a `401`, never a downgrade to anonymous (ADR-0026's fail-closed rule for OIDC). As in
+ADR-0109 D8, the body is byte-identical to the invalid-credential `401` the same path already answers:
 
 - OIDC: `OIDC token verification failed`;
 - trusted header: `the credential is not accepted`;
 - HS256 (host rules only): `invalid bearer token: signature mismatch`.
 
-`restact_code` stays `unauthorized`. The body never names the rule, a prefix or the subject, so it
-tells a caller nothing about which namespaces are reserved.
+`restact_code` stays `unauthorized`. The body never names the rule, a prefix or the subject. A caller
+who can choose their own subject can still learn whether a prefix is reserved by trying it (`401`
+against success). Under the colon default every colon subject is refused alike, so that probe only
+works for a prefix without `:`, or under `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`. Knowing that a prefix
+is reserved grants nothing.
 
-Every caller of `authenticate_request_inner` gets the refusal: each `/v1` route and each custom route
-that resolves its principal through the host (ADR-0094 A1); the remote `/mcp` facet, as a tool result
-with `isError: true` and `restact_code` `unauthorized`; and the exchange's `actor_token`
-(`grants.rs` `classify_bearer`), as the constant `401 invalid_grant`, counted toward the exchange
-failure limit like any bad proof.
+Every caller of `authenticate_request_inner` gets the refusal: each `/v1` route; the remote `/mcp`
+facet, as a tool result with `isError: true` and `restact_code` `unauthorized`; and the exchange's
+`actor_token` (`grants.rs` `classify_bearer`), as the constant `401 invalid_grant`, counted toward the
+exchange failure limit like any bad proof.
+
+Custom routes are the one surface where a refusal does not answer `401`. `custom_route_handler`
+already runs the handler as `Principal::anonymous()` for any credential that fails to verify (ADR-0094
+A1); only a delegated-audience bearer is refused there. A reserved or ill-formed subject gets the same
+treatment, which keeps it indistinguishable from a forged token. This fails closed: anonymous holds
+less authority than any principal, and `RouteContext::mediated_call` refuses it. Making custom routes
+answer `401` for the reservation alone would be an oracle; making them answer `401` for every failed
+credential would change ADR-0094 A1 for all embedders, which is Chris's call (Residual risk).
 
 **D3 — Reserved prefixes.** Two sources, combined as a union:
 
@@ -143,10 +156,10 @@ failure limit like any bad proof.
   trimming is a boot error naming the entry (`fatal:` on `TARGET_BOOT`, non-zero exit). It is read in
   `serve()` with the other auth variables, so it applies to the stock binary and to every embedder.
 - `HostBuilder::reserve_subject_prefix(prefix: impl Into<String>) -> Self`, consuming and chainable
-  like the other three methods. Entries are checked at `run()` against the same rule, and an empty
-  string is an error here rather than ignored, since an empty prefix would reserve every subject. A
-  bad entry is a boot error. `register_route` warns and skips a bad method instead; a skipped
-  reservation would be a silent hole, so this one fails closed.
+  like the other three methods. Its entries are checked in `serve()`, with the env entries, against
+  the same rule; an empty string is an error here rather than ignored, since an empty prefix would
+  reserve every subject. A bad entry is a boot error. `register_route` warns and skips a bad method
+  instead; a skipped reservation would be a silent hole, so this one fails closed.
 
 Neither source can remove the other's entries, and `RESTACT_EXTERNAL_SUBJECT_ALLOW` cannot remove
 any: the list is a floor the operator cannot lower without changing the embedder's code. Matching is
@@ -209,8 +222,11 @@ it with the rest on 2026-10-18 (Rulings).
   for this fix; a later ADR can still do it.
 - **Rewrite only a refused subject** (escape or replace the `:`). A silent identity change: the user
   becomes a principal neither they nor the operator named.
-- **Downgrade a refused subject to anonymous.** Contradicts ADR-0026's fail-closed OIDC rule and lets
-  a public action run as if the request were unauthenticated.
+- **Downgrade a refused subject to anonymous everywhere.** Contradicts ADR-0026's fail-closed OIDC
+  rule and lets a public action run as if the request were unauthenticated. Custom routes already do
+  this for every failed credential, and D2 leaves them as they are.
+- **Answer `401` on custom routes for a refused subject only.** Keeps D2's `401` everywhere, but a
+  forged token there still runs as anonymous, so the different answer would reveal a reservation.
 - **A per-prefix source map** (`agent:=hs256`, `wf:=oidc`). More general. Today there are two kinds of
   source, the host's own secret and everything external, so the map adds grammar without a use. It can
   be added later without changing D3.
@@ -279,10 +295,10 @@ This ADR deliberately has no per-prefix exception for an external source.
 
 ## Test plan
 
-New unit file `host/src/reserved_external_subject_tests.rs`, tests prefixed `rxs_`. It reuses
-`Cfg`, `build`, `req`, `assert_probe_refused` and `assert_probe_served` from
-`delegation_client_subject_tests.rs` and `OidcKey` (runtime ES256 key, `token(sub)`) from
-`sec_principal_tests.rs`, moved into a shared `pub(crate)` test-support module. `Cfg` gains
+New unit file `host/src/reserved_external_subject_tests.rs`, tests prefixed `rxs_`. Its helpers come
+from `sec_principal_tests.rs` (the `Cfg { oidc: Option<String> }` with `build`, `stock`,
+`trusted_x_user`, `assert_probe_refused`, `assert_probe_served`, and `OidcKey`, a runtime ES256 key
+with `token(sub)`), moved into a shared `pub(crate)` test-support module. `Cfg` gains
 `reserved_prefixes` and `external_allow`, fed through the real parsers. Each test runs on every
 `grants_tests::backends()` store. "Refused" is `assert_probe_refused` (three `401`s); "served" is
 `assert_probe_served` with provenance `created.subject` equal to the subject.
@@ -294,13 +310,14 @@ New unit file `host/src/reserved_external_subject_tests.rs`, tests prefixed `rxs
 | `rxs_trusted_header_reserved_prefix_is_refused` | prefix `agent:`, allow `colon` | header `agent:ws:slug` and `  agent:ws:slug  ` refused |
 | `rxs_hs256_reserved_prefix_is_served` | prefix `agent:` | HS256 `agent:ws:slug` served |
 | `rxs_hs256_served_beside_oidc` | OIDC on, prefix `agent:` | HS256 `agent:ws:slug` on the OIDC header served (benign fall-through; stackumi's direct-OIDC posture) |
-| `rxs_sub_token_reserved_prefix_is_served` | prefix `agent:` | a sub-token minted by HS256 `agent:ws:slug`: a `PUT` and `GET` inside its scope succeed |
+| `rxs_sub_token_reserved_prefix_is_served` | prefix `agent:` | HS256 `agent:ws:slug` creates an object, then a (read-only) sub-token it mints `GET`s it: `200` |
 | `rxs_mcp_facet_reserved_prefix` | prefix `agent:`, OIDC on | `POST /mcp` `tools/call list_verbs`: OIDC `agent:ws:slug` gives `isError: true`, `restact_code` `unauthorized`; HS256 `agent:ws:slug` succeeds |
 | `rxs_exchange_actor_token_reserved_prefix` | grant whose actor is `agent:ws:slug`, set up as in `d8cs_exchange_actor_token_with_client_subject_is_refused` | OIDC actor_token: `401`, body equal to `invalid_grant`'s; HS256 actor_token: `200` with a token |
 | `rxs_colon_allow_admits_workload_subject` | none, then allow `colon` | OIDC `repo:o/r:ref:refs/heads/main` refused, then served |
 | `rxs_colon_allow_keeps_reserved_prefixes` | prefix `agent:`, allow `colon` | OIDC `agent:ws:slug` refused; OIDC `repo:o/r:x` served |
 | `rxs_whitespace_refused_by_default` | none, then allow `whitespace` | OIDC and header `alice smith` refused, then served |
 | `rxs_control_characters_always_refused` | allow `colon,whitespace` | OIDC `al\u0000ice`, `al\nice`, `al\tice`, `al\u007fice`, `al\u0085ice` refused |
+| `rxs_trusted_header_tab_is_refused` | allow `whitespace` | header `alice\tsmith` refused (the one control a header can carry) |
 | `rxs_hs256_control_character_is_refused` | none | HS256 `al\u0000ice` refused, body `invalid bearer token: signature mismatch` |
 | `rxs_prefix_match_is_exact_and_case_sensitive` | prefix `agent:`, allow `colon` | OIDC `Agent:ws`, `agent`, `xagent:ws` served; `agent:` refused |
 | `rxs_refusal_bodies_are_byte_identical` | prefix `agent:` | OIDC prefix, colon and whitespace refusals equal each other and the OIDC damaged-signature `401`; header refusals equal `the credential is not accepted`; no body contains `reserved`, `prefix`, `colon`, `whitespace`, `agent` or the subject |
@@ -309,6 +326,8 @@ New unit file `host/src/reserved_external_subject_tests.rs`, tests prefixed `rxs
 | `rxs_delegation_off_client_subject` | delegation off | OIDC `client:x` refused (colon default); HS256 `client:x` served; with allow `colon`, OIDC `client:x` served |
 | `rxs_builtin_reservations_unchanged` | allow `colon,whitespace` | `anonymous` refused on every path; HS256 `client:x` refused with delegation live |
 | `rxs_refusal_log_names_class_not_subject` | prefix `agent:` | capture the dispatcher as `admin_reown.rs` and `sub_tokens.rs` tests do (the warn fires on the request task after the OIDC join); exactly one `TARGET_AUTH` warn containing `oidc` and `reserved-prefix`, not containing `agent:` or `slug` |
+| `rxs_character_refusal_log_names_the_opt_out` | none | OIDC `repo:o/r:x` refused; its warn contains `colon` and `RESTACT_EXTERNAL_SUBJECT_ALLOW`, not `repo:` |
+| `rxs_boot_line_states_the_rules` | the pure boot-line formatter | external source, prefix `agent:`: names `agent:` and both character rules as on; allow `colon`: colon shown relaxed; no external source: says inactive |
 
 Parser tests in `auth.rs`:
 
@@ -321,13 +340,14 @@ Parser tests in `auth.rs`:
 
 `scripts/auth-test.sh`, new phase "Reserved external subjects (ADR-0121)" after the trusted-header
 phase, host started with `RESTACT_JWT_SECRET`, `RESTACT_TRUSTED_IDENTITY_HEADER=X-Forwarded-User` and
-`RESTACT_RESERVED_SUBJECT_PREFIXES=agent:`. `PUT /v1/rxs/a` with `X-Forwarded-User` set to
-`agent:ws:slug`, `repo:o/r:x` or `alice smith` is `401`, and with `alice` succeeds. The same `PUT` with
-bearer `$(mint agent:ws:slug)` succeeds and `?meta=provenance` shows `agent:ws:slug`. Restarted with
-`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`, `repo:o/r:x` succeeds and `agent:ws:slug` is still `401`. The
-first block runs again under `RESTACT_ISOLATION=process`. `RESTACT_RESERVED_SUBJECT_PREFIXES='agent :'`
-and `RESTACT_EXTERNAL_SUBJECT_ALLOW=colons` each stop the host at boot with a `fatal:` line naming the
-entry.
+`RESTACT_RESERVED_SUBJECT_PREFIXES=agent:`. Its log has one boot line naming `agent:` and both
+character rules. `PUT /v1/rxs/x` with `X-Forwarded-User` set to `agent:ws:slug`, `repo:o/r:x` or
+`alice smith` is `401`; `PUT /v1/rxs/alice` as `alice` succeeds. `PUT /v1/rxs/agent` with bearer
+`$(mint agent:ws:slug)` succeeds and its `?meta=provenance` shows `agent:ws:slug`. Restarted with
+`RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`, `PUT /v1/rxs/repo` as `repo:o/r:x` succeeds and
+`agent:ws:slug` is still `401`. The first block runs again under `RESTACT_ISOLATION=process`.
+`RESTACT_RESERVED_SUBJECT_PREFIXES='agent :'` and `RESTACT_EXTERNAL_SUBJECT_ALLOW=colons` each stop
+the host at boot with a `fatal:` line naming the entry.
 
 `scripts/oidc-test.sh`: three tokens join the node matrix through `base(sub)`: `AGENT`
 (`agent:ws:slug`), `COLON` (`repo:o/r:ref:refs/heads/main`) and `SPACE` (`alice smith`). With
@@ -337,12 +357,33 @@ returns `repo:o/r:ref:refs/heads/main`, while `AGENT` and `SPACE` are still `401
 `RESTACT_JWT_SECRET`, and an HS256 `agent:ws:slug` token minted in the node block is served on the
 same header.
 
-Unchanged and still green: `d8cs_*`, `sp276_*`, `scripts/conformance-test.sh` on both backends,
-`scripts/spike-smoke.sh`.
+Existing tests the new defaults change. `mk_state` (`http_tests.rs`) gets the shipped default (no
+prefixes; `:` and whitespace refused); it configures no external source, so the rules only bite where
+a fixture adds one, and such a fixture opts out explicitly:
+
+- `delegation_client_subject_tests.rs`: its `Cfg` gains `external_allow`. The trusted-header and OIDC
+  legs of `d8cs_trusted_header_client_subject_is_refused`, `d8cs_oidc_client_subject_is_refused`,
+  `d8cs_mcp_facet_client_subject_is_refused` and
+  `d8cs_refusal_body_is_byte_identical_to_the_forged_credential_401` set it to `colon`, so a pass
+  still proves D8 rather than the colon rule. So do `d8cs_delegation_off_does_not_reserve_the_prefix` and
+  `d8cs_without_a_signing_secret_does_not_reserve_the_prefix`, which expect a trusted-header
+  `client:abc123` to get `204`.
+- `host/tests/adr0100_b6_c7a_secrets_bootstrap.rs` (header `mallory principal=root outcome=ok`,
+  expects `204`) and `host/tests/adr0100_b6_sec_log_hygiene.rs` (registrant `owner c7s`, expects
+  `201`) start their hosts with `RESTACT_EXTERNAL_SUBJECT_ALLOW=whitespace`: the space is the point.
+- `host/tests/adr0100_guestlog_accesslog.rs` `adr0100_d10_access_log_escapes_newline_in_subject`
+  accepts `401` among its outcomes, and under D7 an HS256 `bob\nforged-subject-line` is always `401`,
+  so it would check nothing. It asserts `401` exactly and keeps its no-forged-line check. No
+  authentication path admits a newline subject after D7; subject escaping stays covered by the
+  `egress::escape_field` unit tests.
+
+Any other fixture the defaults turn red opts out the same way and is named in the PR. Still green
+unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/spike-smoke.sh`.
 
 ## Task briefs
 
-1. **test-engineer** (worktree off main): the unit file, parser tests and script phases above. A
+1. **test-engineer** (worktree off main): the unit file, parser tests, script phases and existing-test
+   opt-outs above. A
    symbol that does not exist yet (the parsers, the `Cfg` fields, `reserve_subject_prefix`) gets an
    inert stub that keeps today's behaviour, so the new tests fail on assertions, not compilation.
 2. **host-engineer** (same branch): D1 to D7 in `lib.rs`, `auth.rs` and `app_state.rs`; make step 1
@@ -356,10 +397,11 @@ Unchanged and still green: `d8cs_*`, `sp276_*`, `scripts/conformance-test.sh` on
 
 ## Channel reach
 
-- **HTTP API:** every route that authenticates through `authenticate_request_inner`: the data plane,
-  management, invocation, sub-tokens, grants and the exchange, and custom routes that resolve their
-  principal through the host. An embedder route that reads identity headers itself is outside the
-  check (ADR-0052 makes auth the handler's concern) and should resolve through the host instead.
+- **HTTP API:** every `/v1` route (data plane, management, invocation, sub-tokens, grants, the
+  exchange) answers `401`. A custom route runs a refused caller as anonymous (D2). A handler that reads
+  identity from `RouteContext.headers` itself is outside the check: no public API hands a handler the
+  host-resolved principal (`RouteContext.principal` is `pub(crate)`, read only by `mediated_call`), so
+  such a handler has to apply the same rules itself.
 - **Verbsmith bridge (`mcp/`):** forwards the caller's bearer, so it sees an ordinary `401`. No change.
 - **Remote `/mcp` facet:** D2.
 - **`plugins/` skills:** the config cheat-sheet gains the two variables; the client scripts are
@@ -370,8 +412,10 @@ Unchanged and still green: `d8cs_*`, `sp276_*`, `scripts/conformance-test.sh` on
 
 - An HS256 secret holder can mint any subject, by design (ADR-0017); the secret guards the namespace.
 - Nothing is retroactive. Objects owned, grants made and sub-tokens minted by an external principal
-  before a prefix was reserved keep working until revoked, re-owned or expired. An operator who adds a
-  prefix to a live deployment audits `$owner` values and grants in that namespace.
+  before a prefix was reserved keep working until revoked, re-owned or expired. Schedules,
+  subscriptions, lifecycle hooks and `runs_as=owner` verbs it registered keep firing under its subject
+  through `registrant_principal` (`wasm_exec.rs`). An operator who adds a prefix to a live deployment
+  audits `$owner` values, grants and registrations in that namespace.
 - Under `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`, an unreserved namespace is open to external subjects,
   as today, and `аgent:x` with a Cyrillic `а` passes the prefix check. It matches no `sub:agent:…`
   grant and owns nothing of the agent's (bytes compare), but a UI may draw it as an agent.
@@ -381,6 +425,12 @@ Unchanged and still green: `d8cs_*`, `sp276_*`, `scripts/conformance-test.sh` on
 - A proxy that forwards machine identities in a reserved namespace has to move those callers to
   HS256, or the embedder cannot reserve that namespace.
 - One warning per refused request, as with the existing OIDC rejection line; no rate limit is added.
+- Unicode format characters (general category Cf: bidi controls, zero-width characters) and colon
+  lookalikes such as fullwidth `：` (U+FF1A) pass even the default rules: `agent：ws：slug` has no `:`
+  and does not start with `agent:`. It matches no grant of the agent's, but a UI may draw it as one.
+  Candidate follow-up, pending Chris: refuse Cf and U+FF1A in external subjects.
+- Custom routes run a refused caller as anonymous (D2). Candidate follow-up, pending Chris: custom
+  routes answer `401` for every credential that fails to verify, which amends ADR-0094 A1.
 
 ## Rulings
 
