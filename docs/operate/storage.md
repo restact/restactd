@@ -17,7 +17,7 @@ If both variables are set, PostgreSQL wins.
 ### Filesystem
 
 ```sh
-RESTACT_DATA_DIR=/var/lib/restact restactd
+RESTACT_DATA_DIR=/var/lib/restact cargo run -p restactd --release
 ```
 
 The store is content-addressed: verb components and binary values are kept by hash, and deployments, registrations and object data sit beside them. The directory must exist or be creatable and be writable by the server's user.
@@ -40,7 +40,7 @@ A binary built without the feature that is given `RESTACT_DATABASE_URL` prints a
 
 ```sh
 RESTACT_DATABASE_URL='postgres://restact:PASSWORD@db.internal:5432/restact?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem' \
-  restactd
+  cargo run -p restactd --release
 ```
 
 The connection is encrypted by default. The URL's `sslmode` defaults to `require`, and the modes that can silently downgrade to plaintext (`disable`, `allow`, `prefer`) are refused:
@@ -129,7 +129,7 @@ Enable the checkpoint endpoint and take snapshots from the host itself:
 RESTACT_ADMIN_CHECKPOINT=sub:ops-1 \
 RESTACT_CHECKPOINT_INTERVAL_SECS=3600 \
 RESTACT_CHECKPOINT_KEEP=24 \
-  restactd
+  cargo run -p restactd --release
 ```
 
 `POST /admin/checkpoint` (callable only by the subjects you list) copies the store to `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. `RESTACT_CHECKPOINT_INTERVAL_SECS` runs the same copy on a timer, at least every 30 seconds, and `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8). `RESTACT_CHECKPOINT_DIR` moves the snapshot directory. A snapshot is a best-effort point-in-time copy that is consistent after a crash-stop.

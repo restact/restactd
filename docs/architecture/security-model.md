@@ -39,7 +39,7 @@ Every request's `Host` header must be a loopback name or listed in `RESTACT_ALLO
 
 ### Authentication
 
-Identity comes from a verified OIDC token (RS256 or ES256, with the algorithm pinned from the signing key and a mandatory audience), an HS256 token, or a trusted header from a proxy. OIDC verification fails closed on any fetch or claim failure. It turns on only when the issuer, JWKS URL and audience are all set and the JWKS URL is `https` (plain `http` is accepted only for `localhost`); the boot line `auth: OIDC/JWKS verification enabled …` confirms it. The trusted header is unsigned, so it is safe only when the server is reachable solely through the proxy that sets it.
+Identity comes from a verified OIDC token (RS256 or ES256, with the algorithm pinned from the signing key and a mandatory audience), an HS256 token, or a trusted header from a proxy. OIDC verification fails closed on any fetch or claim failure. It turns on only when the issuer, JWKS URL and audience are all set and the JWKS URL is `https` (plain `http` is accepted only for a loopback address: `localhost`, `127.0.0.0/8`, `::1`); the boot line `auth: OIDC/JWKS verification enabled …` confirms it. The trusted header is unsigned, so it is safe only when the server is reachable solely through the proxy that sets it.
 
 ### Process isolation
 

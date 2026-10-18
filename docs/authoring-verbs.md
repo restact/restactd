@@ -38,7 +38,7 @@ The world a verb is built against is its capability manifest.
 | `plugin-object-llm` | `plugin-object` + gated `llm` | A data verb that also makes model completions. |
 | `plugin-object-compose-event-llm` | `plugin-object-compose-event` + gated `llm` | Every capability. The reference host binds this superset, so a verb built against any narrower world still links. |
 
-No world includes `wasi:filesystem` or `wasi:sockets`. A verb that does not import a capability
+No world offers `wasi:sockets`, and `wasi:filesystem` is linked with no directories. A verb that does not import a capability
 cannot reach it. Targeting `plugin-compose` is itself the composition declaration: the host links
 `compose` only for verbs built against a world that imports it, and refuses to link it to a bare
 `plugin` verb. The `identity` capability is the exception. It is ambient like `log`: a verb
@@ -87,8 +87,8 @@ world = "plugin"          # or "plugin-compose" to compose other verbs
 ```
 
 > The `examples/` and `sdk/` crates are outside the root Cargo workspace, because they build for a
-> different target with a different tool. The workspace members are `host`, `conformance`, `mcp`
-> and `demo/tabularasa`.
+> different target with a different tool. The workspace members are `host`, `host/cwasm`, `conformance`,
+> `mcp` and `demo/tabularasa`.
 
 ### 2. Implement the `Guest` trait
 

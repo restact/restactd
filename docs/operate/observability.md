@@ -4,7 +4,7 @@ restactd writes logs, serves two health endpoints, and can export traces, metric
 
 ## Logs
 
-Log events go to stderr, one event per line. The boot summary (the `store:`, `auth:` and similar lines printed at startup) goes to stdout as plain text.
+Log events go to stderr, one event per line. The boot summary (the `store:`, `auth:` and similar lines printed at startup) goes to stdout as plain text. The `telemetry:` and `quota:` lines go to stderr.
 
 ```text
 telemetry: off (no OTEL_EXPORTER_OTLP_ENDPOINT)
@@ -52,7 +52,7 @@ Export is off unless two things are true: the binary was built with the `otel` C
 
 ```sh
 cargo build -p restactd --release --features otel
-OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 restactd
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 cargo run -p restactd --release
 ```
 
 A binary without the feature says so on its first line: `telemetry: off (otel feature not compiled)`. With export on it prints, for example:

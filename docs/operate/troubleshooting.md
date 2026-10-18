@@ -205,7 +205,7 @@ Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `20
 | `403` | `disallowed-import` | The component imports something outside the sandbox, such as sockets or filesystem access beyond the allow-list. Remove the import. |
 | `409` | `object-binding` | Strict binding and the object does not exist; see above. |
 | `412` | `precondition-failed` | You sent `If-None-Match: *` and the route already holds a verb. |
-| `413` | `module-too-large` | The upload is over the 10 MiB module limit (`module is N bytes; limit is 10485760`). |
+| `413` | `module-too-large` | The upload is over the 10 MiB module limit (`module is N bytes; limit is 10485760`). A request body over 12 MiB is refused earlier by the HTTP layer with a plain-text `413`, not a problem document. |
 | `415` | `unsupported-language` | No runtime for that source language; see above. |
 | `422` | `invalid-source` | The script has a syntax error. |
 

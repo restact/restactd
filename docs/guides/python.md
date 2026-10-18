@@ -79,7 +79,7 @@ These work:
 - `async def` helpers driven from a plain `invoke` with `asyncio.run(...)`, such as `return asyncio.run(double(21))`.
 - `import json`, `import re`, `import math`, `import sys`, `import typing` and `import asyncio`.
 
-These do not work, and fail either at upload (`422`) or when the line runs:
+These do not work, and fail at upload (`422`), fail when the line runs, or return an unusable value:
 
 - `class` definitions, generators (`yield`), `match` statements: refused at upload.
 - `%` string formatting and `str.format`: use f-strings.

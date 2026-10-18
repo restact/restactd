@@ -69,7 +69,6 @@ printf '%s.%s.%s\n' "$h" "$p" "$s"
 chmod +x mint.sh
 ALICE=$(./mint.sh alice '"roles":["editor"],"scope":"notes:read notes:write","groups":["eng"],"dept":"platform"')
 BOB=$(./mint.sh bob '"roles":["viewer"]')
-CAROL=$(./mint.sh carol)
 ```
 
 The claims restactd reads:
@@ -170,7 +169,7 @@ Every verb runs as the caller who invoked it. The host checks the verb's `execut
 
 ## Verify tokens from an identity provider
 
-For production, have restactd verify RS256 or ES256 tokens against your provider's published keys. Set all three of the following. A partial set is refused at startup.
+For production, have restactd verify RS256 or ES256 tokens against your provider's published keys. Set all three of the following. OIDC turns on only when all three are set and the JWKS URL is `https` (plain `http` only to a loopback address). Confirm the boot line `auth: OIDC/JWKS verification enabled …`.
 
 | Variable | Meaning |
 |---|---|
