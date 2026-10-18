@@ -934,3 +934,118 @@ async fn assert_redeploy_inert(st: &Arc<AppState>, tag: &str, verb_route: &str) 
         r.text
     );
 }
+
+// ---- restact#375: a data-member write to an ownerless object under a governed anchor --------
+//
+// `data_member_object_grant` admits any write to an object with no `$owner`. ADR-0111 says an
+// unowned object is owned by `anonymous`, and ADR-0062 says a governing anchor's `$policy`
+// governs the whole subtree absolutely, so an ownerless descendant of an anchor whose `write`
+// admits only alice must refuse bob's data-member write. Legacy ownerless data is seeded
+// straight into the store (after ADR-0111 no request can produce it).
+
+/// An auth-on state over `store` with prefix-inherited policy (ADR-0062) enabled and the
+/// JS runner loaded when present.
+fn governed_state_on(store: Arc<dyn Store>) -> Arc<AppState> {
+    let mut exec = crate::wasm_exec::WasmtimeExecutor::new(store.clone()).expect("executor");
+    exec.set_policy_inheritance(true);
+    let st = crate::http_tests::mk_state(Arc::new(exec), Some(crate::grants_tests::SECRET.to_vec()), Default::default());
+    let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+    st.store = store;
+    st.policy_inheritance = true;
+    let st = Arc::new(st);
+    if js_runner_path().exists() {
+        crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
+    }
+    st
+}
+
+/// Seed the governed anchor `ws` (owned by alice, write admits only alice) and the
+/// ownerless descendant `ws/x`.
+fn seed_governed_ownerless(st: &Arc<AppState>) {
+    let mut a = std::collections::BTreeMap::new();
+    a.insert("$owner".to_string(), "alice".to_string());
+    a.insert(
+        "$policy".to_string(),
+        r#"{"read":["public"],"write":["sub:alice"],"delete":["owner"],"inherit":true}"#.to_string(),
+    );
+    st.store.put_attrs("ws", &a).expect("seed anchor");
+    seed_ownerless(st, "ws/x");
+}
+
+fn k_of(st: &Arc<AppState>, path: &str) -> Option<String> {
+    st.store.get_attrs(path).expect("get_attrs").get("k").cloned()
+}
+
+/// Data plane: bob's `PUT` of a data member onto the ownerless `ws/x` is refused and the
+/// object is unchanged; alice's identical write is admitted (control).
+#[tokio::test]
+async fn s375_data_plane_write_to_ownerless_object_honours_the_anchors_write_policy() {
+    for be in backends() {
+        let n = be.name;
+        let st = governed_state_on(be.store.clone());
+        seed_governed_ownerless(&st);
+        let (alice, bob) = (token("alice"), token("bob"));
+        let before = st.store.get_attrs("ws/x").unwrap();
+        let r = call(&st, "PUT", "/v1/ws/x", Some(&bob), Some(json!({"k": "bob"}))).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] bob's write must be refused: {}", r.text);
+        assert_eq!(st.store.get_attrs("ws/x").unwrap(), before, "[{n}] ws/x must be unchanged");
+        let r = call(&st, "PUT", "/v1/ws/x", Some(&alice), Some(json!({"k": "alice"}))).await;
+        assert!(r.status.is_success(), "[{n}] control: alice's write: {} {}", r.status, r.text);
+        assert_eq!(k_of(&st, "ws/x").as_deref(), Some("alice"), "[{n}] control: alice's write landed");
+        assert_eq!(stored_owner(&st, "ws/x"), None, "[{n}] and claimed nothing");
+    }
+}
+
+/// Verb plane: bob's verb writes `ws/x` through a foreign `set-at` and through a bound
+/// `set`; both are refused and the object is unchanged. Alice's verbs are the control.
+#[tokio::test]
+async fn s375_verb_write_to_ownerless_object_honours_the_anchors_write_policy() {
+    if !have_runner() {
+        return;
+    }
+    for atomic in [false, true] {
+        for be in backends() {
+            let tag = format!("{} atomic={atomic}", be.name);
+            let mut exec = crate::wasm_exec::WasmtimeExecutor::new(be.store.clone()).expect("executor");
+            exec.set_atomic_invocation(atomic);
+            exec.set_policy_inheritance(true);
+            let st = crate::http_tests::mk_state(Arc::new(exec), Some(crate::grants_tests::SECRET.to_vec()), Default::default());
+            let mut st = Arc::try_unwrap(st).unwrap_or_else(|_| panic!("state already shared"));
+            st.store = be.store.clone();
+            st.policy_inheritance = true;
+            let st = Arc::new(st);
+            crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
+            seed_governed_ownerless(&st);
+            let (alice, bob) = (token("alice"), token("bob"));
+            // Each verb is deployed by its caller so the verb itself is permitted.
+            deploy_js(
+                &st,
+                "verb=bx/1:setat&kind=action&exec=public",
+                &bob,
+                r#"function invoke(i){ obj.setAt("ws/x", "k", "bob"); return "ok"; }"#,
+            )
+            .await;
+            deploy_js(&st, "verb=ws/x:touch&kind=action&exec=public", &bob, r#"function invoke(i){ obj.set("k", "bob"); return "ok"; }"#)
+                .await;
+            deploy_js(
+                &st,
+                "verb=ax/1:setat&kind=action&exec=public",
+                &alice,
+                r#"function invoke(i){ obj.setAt("ws/x", "k", "alice"); return "ok"; }"#,
+            )
+            .await;
+            let before = st.store.get_attrs("ws/x").unwrap();
+            let (s, b) = invoke_as(&st, "bx/1:setat", &bob).await;
+            assert_ne!(s, StatusCode::OK, "[{tag}] bob's set-at must be refused: {b}");
+            assert!(!s.is_server_error(), "[{tag}] set-at: {s} {b}");
+            assert_eq!(st.store.get_attrs("ws/x").unwrap(), before, "[{tag}] set-at changed ws/x");
+            let (s, b) = invoke_as(&st, "ws/x:touch", &bob).await;
+            assert_ne!(s, StatusCode::OK, "[{tag}] bob's bound set must be refused: {b}");
+            assert!(!s.is_server_error(), "[{tag}] bound set: {s} {b}");
+            assert_eq!(st.store.get_attrs("ws/x").unwrap(), before, "[{tag}] bound set changed ws/x");
+            let (s, b) = invoke_as(&st, "ax/1:setat", &alice).await;
+            assert_eq!(s, StatusCode::OK, "[{tag}] control: alice's set-at: {b}");
+            assert_eq!(k_of(&st, "ws/x").as_deref(), Some("alice"), "[{tag}] control: alice's write landed");
+        }
+    }
+}
