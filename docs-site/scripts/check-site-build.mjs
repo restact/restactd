@@ -104,6 +104,12 @@ export function checkSiteBuild(opts) {
       continue;
     }
 
+    // Every diagram fits the column: a canvas with an inline min-width would scroll sideways.
+    const pageHtml = readFileSync(path.join(opts.dist, ...slugPath("", slug).split("/").filter(Boolean), "index.html"), "utf8");
+    if (/class="ta-diagram-canvas"[^>]*min-width/.test(pageHtml)) {
+      violations.push(`${slug}: a diagram canvas carries an inline min-width; diagrams fit the column`);
+    }
+
     // Minimum body: off unless --repo-root is supplied; skipped per entry when `src` is not a file there.
     if (!opts.repoRoot) continue;
     const srcPath = path.join(opts.repoRoot, entry.src);

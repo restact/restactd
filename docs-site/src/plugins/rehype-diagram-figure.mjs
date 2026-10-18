@@ -39,6 +39,9 @@
  * to live in theme.css (the `.ta-diagram` rules), where a standalone copy could not see them; a `<style>` scoped to the
  * drawing's own id and a backdrop `<rect>` now travel inside the `<svg>` (see `ownStyles` below).
  *
+ * EVERY DRAWING FITS THE COLUMN. The canvas carries no minimum width and the svg scales down to the
+ * column (theme.css), so the whole drawing is visible at once; the full-size file is one click away.
+ *
  * It builds hast nodes — tag names and property objects — and moves the already-parsed <svg> into
  * them as a child. No string is parsed as markup; the one text node it creates is CSS.
  *
@@ -108,33 +111,6 @@ const downloadStem = (file) => {
 const el = (tagName, properties, children = []) => ({ type: 'element', tagName, properties, children });
 const text = (value) => ({ type: 'text', value });
 
-/* A wide drawing must not be scaled down until its text is unreadable. Mermaid's labels are 16px at
-   natural size and the type and technology lines are a percentage of that (70% is 11.2px). The
-   smallest font in the drawing sets the scale below which it would drop under 10px, and the canvas
-   takes that fraction of the viewBox width as a minimum; the figure (overflow-x: auto) scrolls
-   sideways inside itself. */
-const BASE_FONT_PX = 16;
-const MIN_TEXT_PX = 10;
-const smallestFontPx = (node) => {
-  let smallest = BASE_FONT_PX;
-  const scan = (n) => {
-    const values = [];
-    if (typeof n?.properties?.style === 'string') values.push(n.properties.style);
-    if (n?.type === 'text' && typeof n.value === 'string') values.push(n.value);
-    for (const v of values) {
-      for (const m of v.matchAll(/font-size\s*:\s*([\d.]+)(%|px)/g)) {
-        const px = m[2] === '%' ? (BASE_FONT_PX * Number(m[1])) / 100 : Number(m[1]);
-        if (px > 0 && px < smallest) smallest = px;
-      }
-    }
-    for (const c of n?.children ?? []) scan(c);
-  };
-  scan(node);
-  return smallest;
-};
-const minCanvasWidth = (viewBoxWidth, node) =>
-  Math.round(viewBoxWidth * Math.min(1, MIN_TEXT_PX / smallestFontPx(node)));
-
 /* EVERY LABEL `<br>` BECOMES AN EMPTY BLOCK `<span>`, or each line break renders as two. Astro
    stringifies the page with hast-util-to-html, which switches to SVG rules at an `<svg>` and does
    not switch back inside a `<foreignObject>`; under SVG rules an empty element is written open and
@@ -199,15 +175,12 @@ export default function rehypeDiagramFigure(options = {}) {
           dress(node);
           const name = `${contentName(node, node.properties.id)}.svg`;
           const href = `/${DIAGRAM_DIR}/${name}`;
-          const vbw = String(node.properties?.viewBox ?? '').trim().split(/[\s,]+/).map(Number)[2];
-          const canvasProps = { className: ['ta-diagram-canvas'] };
-          if (Number.isFinite(vbw) && vbw > 0) canvasProps.style = `min-width: ${minCanvasWidth(vbw, node)}px`;
           const download = `${stem}${count > 1 ? `-${count}` : ''}.svg`;
           children[i] = el(
             'figure',
             { className: ['ta-diagram', 'not-content'], dataDiagramFile: name },
             [
-              el('div', canvasProps, [
+              el('div', { className: ['ta-diagram-canvas'] }, [
                 node,
                 el('a', {
                   href,
