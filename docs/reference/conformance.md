@@ -2,7 +2,7 @@
 
 `restact-conformance` is a black-box test runner for REST:ACT servers. It reads a server's discovery document, checks the behavior every server must have, then checks each optional feature the server advertises. Use it to test restactd, or to test a server you are building.
 
-The source is in [`conformance/`](../../conformance/). The suite is the executable form of the requirements in the [specification](https://github.com/stackumi/restact-specs), and it also serves as the integration test for the reference host.
+The source is in [`conformance/`](../../conformance/). The suite is the executable form of the requirements in the [REST:ACT specification](https://github.com/stackumi/restact-specs), and it also serves as the integration test for the reference host.
 
 ## Run it against restactd
 
@@ -19,6 +19,8 @@ If port 8080 is taken, set `RESTACT_TEST_PORT` to a free port. The script starts
 Build the runner and point it at the server:
 
 ```sh
+./scripts/build-examples.sh
+(cd examples/netizen && cargo component build --release --target wasm32-wasip2)
 cargo build -p restact-conformance
 RESTACT_BASE_URL=https://your-server.example \
 RESTACT_FIX_DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm \

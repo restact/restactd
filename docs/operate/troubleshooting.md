@@ -244,4 +244,4 @@ Turn on more logging and look at the line for your request:
 RESTACT_LOG=debug RESTACT_ACCESS_LOG=1 RESTACT_ACCESS_LOG_INVOCATIONS=1 restactd
 ```
 
-Then see [Observability](observability.md). For a suspected vulnerability, follow [`SECURITY.md`](../../SECURITY.md) instead of opening a public issue.
+Then see [Observability](observability.md). For a suspected vulnerability, report it privately as described in [Reporting a vulnerability](../architecture/security-model.md#reporting-a-vulnerability), not in a public issue.

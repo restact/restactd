@@ -82,13 +82,13 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_TRUSTED_ROLES_HEADER` | *(unset)* | Optional. Header with comma/whitespace-separated roles → `Principal.roles`. |
 | `RESTACT_TRUSTED_SCOPES_HEADER` | *(unset)* | Optional. Header with whitespace-separated scopes → `Principal.scopes`. |
 | `RESTACT_TRUSTED_GROUPS_HEADER` | *(unset)* | Optional. Header with comma/whitespace-separated groups → `Principal.groups` (for the `group:` policy matcher). |
-| `RESTACT_OIDC_ISSUER` | *(unset)* | Expected `iss` claim. One of the three variables that enable OIDC/JWKS verification (`RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL`, `RESTACT_OIDC_AUDIENCE`). OIDC turns on only when all three are set and the JWKS URL is `https://` (plain `http://` only to loopback). Confirm the boot line `auth: OIDC/JWKS verification enabled …`. |
+| `RESTACT_OIDC_ISSUER` | *(unset)* | Expected `iss` claim. One of the three variables that enable OIDC/JWKS verification (`RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL`, `RESTACT_OIDC_AUDIENCE`). OIDC needs all three variables, and the JWKS URL must be `https://` (plain `http://` only to a loopback address). Confirm the boot line `auth: OIDC/JWKS verification enabled …`. |
 | `RESTACT_OIDC_JWKS_URL` | *(unset)* | URL of the issuer's JWKS (signing keys). It must be `https://`; plain `http://` is accepted only to a loopback host (`localhost`, any `127.0.0.0/8` address, or `::1`) for dev and test. Redirects are not followed, so this must be the final URL. The key set is fetched with a size cap, cached (TTL plus a throttled refetch on an unknown `kid`), and a failed fetch rejects tokens. |
 | `RESTACT_OIDC_AUDIENCE` | *(unset)* | Expected `aud` claim. **Audience validation is mandatory** — there is no way to disable it. |
 | `RESTACT_OIDC_JWT_HEADER` | `Authorization` | Optional. Request header carrying the token (a leading `Bearer ` is stripped). Custom headers (e.g. a proxy-forwarded `X-Id-Token`) carry the raw JWT. |
 | `RESTACT_OIDC_SUBJECT_CLAIM` | `sub` | Optional. Claim mapped to `Principal.subject`. |
 | `RESTACT_OIDC_JWKS_TTL_SECS` | `3600` | Optional. JWKS cache TTL in seconds. |
-| `RESTACT_JWT_SECRET` | *(unset)* | Enables HS256 bearer-token auth and the MOO owner/public policy. **Absent → anonymous-only** (see warning below). Once ANY auth is configured (this, the `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), an anonymous caller may not mutate — deploy, `:verb` management writes and data-plane `PUT`/`PATCH`/`DELETE` answer `401` (so an unauthenticated caller cannot match the `owner` matcher of an anonymously-owned or bootstrapped resource and seize it); reads and execute-policy-gated action invocation stay open. **The subject `anonymous` is reserved**: an absent `$owner` resolves to `anonymous`, so a credential carrying that exact, case-sensitive subject (an HS256 bearer or sub-token, an OIDC token, the trusted identity header, the remote MCP facet, an exchange `actor_token`) would own every ownerless object and pass the anonymous-mutation rule above; it is refused `401` on every path (and a stored delegation grant whose subject is `anonymous` never yields a delegated principal), whether or not delegation is on. The bearer and OIDC refusals carry the same body as an invalid credential on that path; the trusted-header refusal carries its own plain "credential is not accepted" detail. Near-misses such as `Anonymous` stay ordinary subjects. Idempotency replay and async-operation ownership are honored only for an authenticated caller: anonymous callers share one label, so an anonymous `Idempotency-Key` is ignored and its operation ids carry an unguessable random suffix. |
+| `RESTACT_JWT_SECRET` | *(unset)* | Enables HS256 bearer-token auth and the `owner`/`public` policy. **Absent → anonymous-only** (see warning below). Once ANY auth is configured (this, the `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), an anonymous caller may not mutate — deploy, `:verb` management writes and data-plane `PUT`/`PATCH`/`DELETE` answer `401` (so an unauthenticated caller cannot match the `owner` matcher of an anonymously-owned or bootstrapped resource and seize it); reads and execute-policy-gated action invocation stay open. **The subject `anonymous` is reserved**: an absent `$owner` resolves to `anonymous`, so a credential carrying that exact, case-sensitive subject (an HS256 bearer or sub-token, an OIDC token, the trusted identity header, the remote MCP facet, an exchange `actor_token`) would own every ownerless object and pass the anonymous-mutation rule above; it is refused `401` on every path (and a stored delegation grant whose subject is `anonymous` never yields a delegated principal), whether or not delegation is on. The bearer and OIDC refusals carry the same body as an invalid credential on that path; the trusted-header refusal carries its own plain "credential is not accepted" detail. Near-misses such as `Anonymous` stay ordinary subjects. Idempotency replay and async-operation ownership are honored only for an authenticated caller: anonymous callers share one label, so an anonymous `Idempotency-Key` is ignored and its operation ids carry an unguessable random suffix. |
 
 > **OIDC/JWKS verification** cryptographically verifies a forwarded RS256/ES256
 > JWT against the issuer's published keys — the production alternative to trusting a header
@@ -142,15 +142,13 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 > `read`/`execute`/`write`, each an OR-list of canonical matchers — `public`, `owner`, `sub:<id>`,
 > `role:<r>`, `group:<g>`, `scope:<s>`, `claim:<k>=<v>` (the same vocabulary as per-property ACLs and
 > object `$policy`). A single matcher may be written/read as a bare string; a list is a JSON array.
-> A verb uploaded through `POST /v1/modules` starts owner-only for every action (see [Deploy a verb](http-api.md#deploy-a-verb)); `exec=public` opens `execute`. Durable-store note: a multi-matcher policy is persisted as
-> a JSON array, so once any verb uses one, an older build that predates multi-matcher policies cannot
-> read that record and refuses it. Re-policy to a single matcher before downgrading.
+> A verb uploaded through `POST /v1/modules` starts owner-only for every action (see [Deploy a verb](http-api.md#deploy-a-verb)); `exec=public` opens `execute`.
 
 ### Isolation
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_ISOLATION` | *(unset)* | Set to `process` for per-request worker-process isolation. Needs `RESTACT_DATA_DIR` _or_ `RESTACT_DATABASE_URL` (the worker re-opens whichever durable backend the parent uses; ADR-0019 / ADR-0050 Phase 8); without one the host warns at boot and runs in-process. |
+| `RESTACT_ISOLATION` | *(unset)* | Set to `process` for per-request worker-process isolation. Needs `RESTACT_DATA_DIR` _or_ `RESTACT_DATABASE_URL` (the worker re-opens whichever durable backend the parent uses); without one the host warns at boot and runs in-process. |
 | `RESTACT_WORKER_TIMEOUT_MS` | `30000` | Kill deadline for a process-isolation worker. |
 | `RESTACT_COMPILE_CACHE_DIR` | `$XDG_CACHE_HOME/restactd`, else `$HOME/.cache/restactd` | Where compiled verb components are cached between runs and shared with process-isolation workers. Each entry is sealed with an HMAC and checked before it is loaded; an entry that fails the check is recompiled, never loaded. `off` (any letter case) disables the disk cache, and then every worker compiles each component it loads. The directory must be owned by the server's user and not group- or world-writable, or the cache is disabled with a warning. A root that is a symbolic link turns the cache off with a warning. wasmtime's own `~/.cache/wasmtime` and `~/.config/wasmtime/config.toml` are not used. |
 | `RESTACT_COMPILE_CACHE_KEY_FILE` | `<cache dir>/key` (generated, mode 0600) | The HMAC key for cache entries: a file of 32 to 4096 bytes, used as-is. Point it at a read-only secret on a different filesystem from the cache, so that someone who can write the cache cannot forge entries. A set but missing, unreadable or wrongly sized file refuses boot. |
@@ -162,7 +160,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 |---|---|---|
 | `RESTACT_QUOTA_FUEL` | *(unset)* | Per-tenant cumulative **compute** (fuel) cap. Enforced on **both** backends — fuel is debited under process isolation too. |
 | `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant cumulative invocation cap. |
-| `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting **window** for the fuel/calls quotas: a tenant's tally expires this many seconds after its window opened, turning the lifetime circuit breaker into a per-window budget. `86400` gives each tenant a **rolling daily budget measured from its first debit** (each tenant rolls over independently — not a global midnight reset), and a full-budget burst at a window boundary can briefly reach ~2× the cap (the soft-cap overshoot semantics). Unset/`0` → lifetime cumulative (a tripped tenant stays tripped until a restart or admin reset). The reset is **lazy** (an expired tally reads as zero; the next debit restarts the window) — no sweeper. On PostgreSQL the rollover is judged by the **DB clock**, so all nodes agree (enabling the window on an existing deployment starts every existing tenant's window at migration time). **Storage is not windowed** — stored bytes are a level, not a rate. A windowed 429 carries an honest `Retry-After` (the tenant's actual remaining window) and a `detail` naming the tripped dimension; startup echoes the resolved posture and **warns if the value doesn't parse** (whole seconds only — `1h` is not accepted) instead of silently falling back to lifetime. |
+| `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting **window** for the fuel/calls quotas: a tenant's tally expires this many seconds after its window opened, turning the lifetime circuit breaker into a per-window budget. `86400` gives each tenant a **rolling daily budget measured from its first debit** (each tenant rolls over independently — not a global midnight reset), and a full-budget burst at a window boundary can briefly reach ~2× the cap (the soft-cap overshoot semantics). Unset/`0` → lifetime cumulative (a tripped tenant stays tripped until a restart or admin reset). The reset is **lazy** (an expired tally reads as zero; the next debit restarts the window) — no sweeper. On PostgreSQL the rollover is judged by the **DB clock**, so all nodes agree. **Storage is not windowed** — stored bytes are a level, not a rate. A windowed 429 carries an honest `Retry-After` (the tenant's actual remaining window) and a `detail` naming the tripped dimension; startup echoes the resolved posture and **warns if the value doesn't parse** (whole seconds only — `1h` is not accepted) instead of silently falling back to lifetime. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant cumulative **storage** cap for binary object values. A separate dimension from fuel/calls — blobs live off the size-capped attribute map, so without this a loop of media `PUT`s is unmetered storage (denial-of-wallet). Checked **before** a blob `PUT` writes (an over-cap `PUT` → `429`, not a rollback); `RESTACT_MAX_BLOB_BYTES` separately bounds a *single* blob. **Note:** the tally is in-process **per node**, so on a PostgreSQL cluster the effective cap is N× the configured value (like the documented best-effort fuel/calls degradation under a DB error); there is no cross-node-exact storage accounting. |
 | `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout (`408` on elapse). `0` disables both this timeout and the body deadline below. The SSE subscribe path (a bare-object `GET` with `Accept: text/event-stream`) is exempt and is bounded instead by `RESTACT_SSE_MAX_SECS`; it is exempt only while eventing is on (with `RESTACT_DISABLE_EVENTS` set it is an ordinary request). The exemption is scoped to the real subscribe path, so a verb invocation that spoofs the `Accept` header cannot bypass the deadline. The same value is also a hard deadline on the whole request-BODY transfer on every route, the SSE subscribe shape included (`408` `timeout` problem when it elapses mid-body), so a client that declares a large `Content-Length` and trickles bytes cannot hold a `RESTACT_MAX_INFLIGHT` permit past it. |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
@@ -185,7 +183,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_CONSISTENCY` | `conditional` | Advertised and enforced consistency level. `conditional` is per-key last-writer-wins. `atomic-invocation` buffers a verb invocation's WHOLE write set (bound instance, bound shared, and foreign `set-at` targets) and commits it together under sorted per-key locks at frame success; a trap or any commit-time refusal discards all of it. Any other value falls back to `conditional`. Reaches the isolation worker through the environment, so both backends commit identically. Crash atomicity (an `FsStore` journal) is not implemented. At `atomic-invocation` the host refuses `set-at-if` (`unsupported-consistency`, no compare, no write) and withdraws the `object-cas` discovery token, because a synchronous CAS commit cannot join a buffered frame. |
 | `RESTACT_MAX_SSE_STREAMS` | `256` | Cap on concurrent SSE subscriptions; past the cap a new subscribe is refused (`503`). `0` → unbounded. |
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max lifetime of one SSE stream before it ends and the client reconnects with `Last-Event-ID`. |
-| `RESTACT_LIFECYCLE_HOOKS` | *(on)* | Set `off`/`0`/`false` to make a deployed `onCreate`/`onChange`/`onDelete` hook inert (suppresses server-initiated invocation). `PUT` fires `onCreate` (new object) or `onChange` (existing), `DELETE` fires `onDelete`; hooks fire on a data-plane write and on an in-verb `object.set`/`set-at`. Reserved hook names must be **actions**, resolved up the ancestry/`{id}` chain, and run under **registrant authority**: as the hook's OWNER, charged to the owner's quota, with the owner's identity and `object` capabilities rather than the triggering caller's (the triggering subject rides in the payload as information only). Invocation goes through the normal path (limits, owner quota, execute policy), is synchronous and best-effort (a hook error is logged and the mutation kept), and a hook→write→hook chain is bounded at depth 4 (`MAX_HOOK_DEPTH`).  Advertised as `service.lifecycleHooks` and the `lifecycle-hooks` feature. |
+| `RESTACT_LIFECYCLE_HOOKS` | *(on)* | Set `off`/`0`/`false` to make a deployed `onCreate`/`onChange`/`onDelete` hook inert (suppresses server-initiated invocation). `PUT` fires `onCreate` (new object) or `onChange` (existing), `DELETE` fires `onDelete`; hooks fire on a data-plane write and on an in-verb `object.set`/`set-at`. Reserved hook names must be **actions**, resolved up the ancestry/`{id}` chain, and run under **registrant authority**: as the hook's OWNER, charged to the owner's quota, with the owner's identity and `object` capabilities rather than the triggering caller's (the triggering subject rides in the payload as information only). Invocation goes through the normal path (limits, owner quota, execute policy), is synchronous and best-effort (a hook error is logged and the mutation kept), and a hook→write→hook chain is bounded at depth 4 (`MAX_HOOK_DEPTH`). Advertised as `service.lifecycleHooks` and the `lifecycle-hooks` feature. |
 | `RESTACT_OBJECT_BINDING` | `strict` when authentication is configured (`RESTACT_JWT_SECRET`, the `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), otherwise `implicit` | Object↔verb coupling: `implicit` (independent planes), `auto-create` (deploying on a missing object creates it, caller-owned), or `strict` (`409`). **The coupled modes are also what authorizes *defining* a verb on a multi-tenant host** — see [Who may define a verb where](#who-may-define-a-verb-where); under `implicit` any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. An authenticated host that sets `implicit` explicitly boots with a `warning:` naming this; an unrecognized value on an authenticated host falls back to `strict`. In the coupled modes, deploying a verb on an *existing* object requires owning it (verb owner ⊆ object owner; anonymous-open is transparent), and `DELETE /v1/<obj>` cascades to the object's bound verbs and shared state. Advertised in discovery as `service.objectBinding`. |
 | `RESTACT_DELEGATION` | *(on)* | Delegated tokens. Unset or `on` (trimmed, case-insensitive) leaves delegated tokens enabled; `off` disables them AND revokes every stored grant before the first request (booting `on` again revives none). Any other value (`0`, `false`, `no`, ...) **refuses boot** naming the variable. With the switch on and `RESTACT_JWT_SECRET` set, the host advertises `delegated-tokens` and `delegated-client-actors` (with `serviceConfig.delegation`), mounts the grants API, `POST /v1/tokens/exchange` and `POST /v1/tokens/grants/redeem`, and recognises delegated tokens; with the switch `off`, or with no signing secret, all of these are off together (the routes answer 404 and a delegated token is a 401). While `delegated-client-actors` is advertised, an ordinary credential (bearer, sub-token, trusted identity header, OIDC token) whose subject begins `client:` is refused 401, so a principal cannot pose as a client actor. The exchange and redeem rate limits key on the TCP peer: a router served without connect info (in-crate construction only; the stock host always supplies it) rate-limits every caller as one source. On a multi-node deployment a node running `off` also treats every grant as not live, even one another node created after it booted: mixed settings fail closed. A node with no signing secret is paused, not revoked: with the switch unset it advertises and mounts nothing, and it also treats every grant as not live, so stamped actions, hooks and registration firings stop running on it (`403 delegation-bound` for a stamped request); grants are left untouched and run again when the node boots with a secret. One computed value (switch not `off` AND a signing secret) feeds all of these, and a `RESTACT_ISOLATION=process` worker is told it explicitly (the parent sets `RESTACT_DELEGATION=on|off` on the spawn, since the worker never sees the secret). |
 | `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob size ceiling for **binary object values**: a non-JSON `PUT /v1/<obj>` stores the body as a content-addressed blob (a `$blob` reference in the object's attrs); a `GET` serves the bytes with the stored Content-Type + a content-hash ETag. An upload over the cap is `413`. The bytes live in the blob store, independent of the per-object attribute-map cap; advertised as the `binary-values` feature. |
@@ -274,10 +272,10 @@ are kept in-process per node (never in PostgreSQL), so on a cluster each cap is 
 
 ### Observability
 
-**Export is off unless the host is built with `--features otel` and an endpoint is configured**
+**Export is off unless the host is built with `--features otel` and an endpoint is configured.**
 With no endpoint
 set, no exporter is built and no socket is opened; a build without the `otel` feature never
-exports, and says so on its boot line (`telemetry: off (otel feature not compiled)`).
+exports. With an endpoint set, such a binary says so on its first line (`telemetry: off (otel feature not compiled)`).
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -299,6 +297,7 @@ exporter would be built (an endpoint set, `OTEL_SDK_DISABLED` not `true`):
 - An endpoint variable's scheme is neither `http://` nor `https://`. Enforced on the base URL and
   every per-signal variable.
 
+<!-- site:omit -->
 What leaves the process: the host's own request/invoke/store/policy spans, plus its own log
 records, exported through a hand-written appender (never `opentelemetry-appender-tracing`, whose
 bridge would copy every event field and the message body verbatim with no removal knob). Never a
@@ -329,12 +328,11 @@ mechanism — metrics use the OTel Metrics API directly, outside `tracing`'s fil
 instrument can be named under the `restact.guest.` prefix without being excluded: the
 `restact.guest.log.dropped` counter is exactly this case. It is the host's own
 count of dropped guest-log lines, never guest-authored content, so it is deliberately exported.
+<!-- /site:omit -->
 
 **`RESTACT_LOG` does not gate export.** `RESTACT_LOG` is attached to the
-stderr layer ONLY. The OTel trace/log layers carry their OWN fixed filter: the target allowlist above
-plus a **fixed `INFO` level ceiling**, independent of `RESTACT_LOG` in EITHER direction. (A bare
-`EnvFilter` mixed into the same registry as the export layers' per-layer filters would act as a
-GLOBAL gate on `tracing`'s callsite-interest cache, so the export layers must not share it.)
+stderr layer ONLY. The OTel trace/log layers carry their OWN fixed filter: an allowlist of the host's own targets
+plus a **fixed `INFO` level ceiling**, independent of `RESTACT_LOG` in EITHER direction.
 **Under `RESTACT_LOG=warn`**, the INFO `http.server`/`restact.auth` request spans still export, and an
 admitted log record still carries its trace/span ids and attributes exactly as at the default filter
 (`enduser.id` **raw**, since `enduser=raw` is the default); lowering stderr's verbosity narrows stderr
@@ -354,6 +352,7 @@ above). `OTEL_TRACES_SAMPLER_ARG` (used only by `traceidratio`) must parse as a 
 never applied to an INBOUND trace id, by construction — an unauthenticated caller therefore holds
 no amplification primitive over a host running at a low ratio.
 
+<!-- site:omit -->
 **An inbound `traceparent` is adopted, never echoed.** At the four deciding
 `authenticate_request` call sites (the custom-route adapter, `GET /v1`, the data plane, and the
 verb/management arm — never management's own routes, sub-token minting, MCP, or any other
@@ -398,6 +397,7 @@ CONCURRENT-ROOT budget slot is freed immediately at the sweep, not held until th
 ends, so a root whose `http.server` never closes cannot hold that slot forever. An async
 continuation's link-back to its kickoff is evicted by this same age rule if the kickoff itself
 never finalizes.
+<!-- /site:omit -->
 
 **The `metrics` signal exports** on the same `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`/base-URL wiring as the other two signals.
 The instruments: two semconv HTTP-layer ones (`http.server.request.duration`,
@@ -417,7 +417,10 @@ every other label on that instrument, so a legitimate host can fold well under 5
 in ordinary traffic). Past the limit the SDK folds every further set into one synthetic point
 carrying `otel.metric.overflow=true` and no route — permanent until restart, which is why the
 **access log** (below) stays the record of last resort once that happens. Span-derived rates (the collector's `spanmetrics` connector, with an explicit `dimensions` allowlist) are sampling-dependent below ratio 1.0: they undercount by the sampling ratio, so use the metrics above for rates. No metric anywhere
-carries `enduser.id` or a concrete object path. **Histogram units and buckets:** `http.server.request.duration` is `s` with the semconv boundaries (0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10); `restact.invoke.duration`, `restact.worker.spawn.duration` and `restact.egress.duration` are `s` with boundaries 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60; `restact.store.op.duration` is `s` with 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60; `restact.invoke.fuel` is `{fuel}` with 1e3, 1e4, 1e5, 3e5, 1e6, 3e6, 1e7, 3e7, 1e8, 1e9, 1e10, 1e11. `restact.llm.calls` and `restact.llm.tokens` carry only the `outcome` and `direction` labels. Transport is `http/json`: an `http://` endpoint is **plaintext**, so point it at a collector on your own network, never across the internet, and an `https://` endpoint is TLS (rustls on `ring`), the collector's certificate verified against the system CA store (`SSL_CERT_FILE`/`SSL_CERT_DIR` REPLACE that store rather than add to it, so a collector with a public-CA certificate then fails unless its roots are in the file you point at; `OTEL_EXPORTER_OTLP_CERTIFICATE`, `…_CLIENT_CERTIFICATE` and `…_CLIENT_KEY` (and their per-signal forms) are not supported and refuse to boot when set; there is no skip-verify option; an `https://` endpoint with no CA store refuses to boot, so a slim container image needs `ca-certificates` for `https://` only, an `http://` endpoint needs no CA store at all; an export failure logs `network error` for a certificate failure too, so when `https://` export fails check the trust store and the collector's hostname); the
+carries `enduser.id` or a concrete object path.
+
+<!-- site:omit -->
+**Histogram units and buckets:** `http.server.request.duration` is `s` with the semconv boundaries (0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10); `restact.invoke.duration`, `restact.worker.spawn.duration` and `restact.egress.duration` are `s` with boundaries 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60; `restact.store.op.duration` is `s` with 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60; `restact.invoke.fuel` is `{fuel}` with 1e3, 1e4, 1e5, 3e5, 1e6, 3e6, 1e7, 3e7, 1e8, 1e9, 1e10, 1e11. `restact.llm.calls` and `restact.llm.tokens` carry only the `outcome` and `direction` labels. Transport is `http/json`: an `http://` endpoint is **plaintext**, so point it at a collector on your own network, never across the internet, and an `https://` endpoint is TLS (rustls on `ring`), the collector's certificate verified against the system CA store (`SSL_CERT_FILE`/`SSL_CERT_DIR` REPLACE that store rather than add to it, so a collector with a public-CA certificate then fails unless its roots are in the file you point at; `OTEL_EXPORTER_OTLP_CERTIFICATE`, `…_CLIENT_CERTIFICATE` and `…_CLIENT_KEY` (and their per-signal forms) are not supported and refuse to boot when set; there is no skip-verify option; an `https://` endpoint with no CA store refuses to boot, so a slim container image needs `ca-certificates` for `https://` only, an `http://` endpoint needs no CA store at all; an export failure logs `network error` for a certificate failure too, so when `https://` export fails check the trust store and the collector's hostname); the
 standard proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) **are** honoured on
 the export connection. Each export request times out after 10 s; the log signal's own batch queue
 follows the OTel SDK's standard `OTEL_BLRP_*` environment variables for its **queue size**
@@ -429,6 +432,7 @@ timeout of its own beyond the 10 s exporter request timeout above. On
 shutdown the host flushes pending spans, metrics and log records — each on its own plain,
 host-spawned thread (never a tokio worker) — and waits at most 2 s total for the collector, so a
 hung collector cannot hold the exit. Isolation-worker children never export.
+<!-- /site:omit -->
 
 The server prints one boot line naming every signal that actually exports, e.g.
 `telemetry: otlp http://otel-collector:4318 traces,metrics,logs sampler=1.0 enduser=raw export=ok`
@@ -440,6 +444,8 @@ queued, so it sends nothing and says nothing about whether the collector is reac
 (the boot line does not check reachability). The host
 boots and serves either way.
 
+See [Observability](operate/observability.md).
+
 ### Admin
 
 | Variable | Default | Effect |
@@ -448,7 +454,7 @@ boots and serves either way.
 | `RESTACT_ADMIN_CHECKPOINT` | *(unset — endpoint OFF)* | Enables the durable checkpoint, `POST /admin/checkpoint`: the same matcher vocabulary and fail-closed parsing as `RESTACT_ADMIN_RESET`. Each checkpoint copies the durable store to a `checkpoint-<ts>-<seq>` snapshot directory and publishes `checkpoint-started`/`checkpoint-finished` on the reserved `@host/checkpoint` topic (subscribable, never guest-publishable). **Not supported on the PostgreSQL backend** — use the database's own tooling (`pg_dump`, WAL archiving, managed snapshots); discovery omits `admin-checkpoint` under PG even if this is set. |
 | `RESTACT_ADMIN_REOWN` | *(unset — endpoint OFF)* | Enables the operator ownership recovery, `POST /admin/reown`: a comma-separated list of **`sub:<id>` matchers only**. The route is on only when the value is non-empty, every token is a `sub:` matcher, none is `sub:anonymous`, and authentication is configured; anything else (`public`, `role:`, `group:`, `scope:`, `claim:`, `owner`, `prop:`, an unparseable token, or an open host) leaves it off and prints a boot `warning:` line. On, the boot prints `admin reown: on for [sub:…] (POST /admin/reown)`; off, `admin reown: off (…)`. Off → the route answers `404` and discovery omits `admin-reown`. Name a **dedicated operator subject**: a full bearer minted under that subject (for example a plugin's minted user bearer) carries the same power; only delegated and path-scoped tokens are refused. |
 | `RESTACT_CHECKPOINT_DIR` | `<data-dir>/snapshots` | Where checkpoint snapshots land. Snapshots of a filesystem store are themselves valid store roots (restore = point `RESTACT_DATA_DIR` at one). Survives `POST /admin/reset`. |
-| `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset — no loop)* | Interval checkpoints (the LambdaMOO `$dump_interval` analogue), floored at 30 s. Runs even when `RESTACT_ADMIN_CHECKPOINT` is unset (operator config, not a caller-reachable mutation); configuring it advertises `admin-checkpoint` in discovery. |
+| `RESTACT_CHECKPOINT_INTERVAL_SECS` | *(unset — no loop)* | Interval checkpoints, floored at 30 s. Runs even when `RESTACT_ADMIN_CHECKPOINT` is unset (operator config, not a caller-reachable mutation); configuring it advertises `admin-checkpoint` in discovery. |
 | `RESTACT_CHECKPOINT_KEEP` | `8` | Retention: keep the newest N `checkpoint-*` snapshots, pruning older ones after each run. `0` = keep everything. |
 
 ### Bootstrap / examples
@@ -481,7 +487,7 @@ boots and serves either way.
 > is therefore its owner. That means **anyone can upload, replace the code of, re-policy, or
 > delete any verb** via the management plane (`PUT`/`DELETE` on `:verb/code|policy|props`).
 >
-> This is intentional for the local spike/demo, which binds `127.0.0.1` only. **Do not expose a
+> This is intentional for local development; the default bind is `127.0.0.1`. **Do not expose a
 > host beyond localhost without setting `RESTACT_JWT_SECRET`.**
 
 The threat model is **untrusted, possibly malicious uploads from day one**. The defenses, layered:
@@ -500,7 +506,7 @@ The threat model is **untrusted, possibly malicious uploads from day one**. The 
   bind without that list refuses to start. A browser `POST`/`PUT`/`PATCH`/`DELETE`, and any `/mcp`
   request, from another origin is refused unless `RESTACT_CORS_ALLOW_ORIGIN` admits it, which stops
   cross-site request forgery through a cookie-session proxy or against an open host.
-- **Authorization.** HS256 bearer auth + the MOO `owner`/`public` policy, runs-as-caller — a verb
+- **Authorization.** HS256 bearer auth + the `owner`/`public` policy, runs-as-caller — a verb
   can never exceed the caller's authority.
 - **Anonymous mutation.** Once ANY auth is configured (`RESTACT_JWT_SECRET`, the
   `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), an anonymous caller may not mutate:
@@ -663,7 +669,7 @@ Two consequences to plan for before switching a live deployment to a coupled mod
 A third consequence, for maintainers: **collection roots are land-grabbable.** The data plane is
 first-writer-owns, so on a fresh auth host any authenticated caller can `PUT /v1/ws` and own the root
 every entity hangs under, and that owner may then define wildcard verbs which resolve on *every*
-principal's entity (the MOO class/instance model). Seed your roots, credentialed, **before** users can
+principal's entity. Seed your roots, credentialed, **before** users can
 reach the port.
 
 <!-- /site:omit -->

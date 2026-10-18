@@ -14,7 +14,7 @@ curl -si localhost:8080/v1/nope:verb
 HTTP/1.1 404 Not Found
 content-type: application/problem+json
 
-{"type":"about:blank","title":"Not Found","status":404,"detail":"no verb deployed","restact_code":"not-found","restact_verb":":verb"}
+{"detail":"no verb deployed","restact_code":"not-found","restact_verb":":verb","status":404,"title":"Not Found","type":"about:blank"}
 ```
 
 | Member | Meaning |
@@ -44,7 +44,7 @@ A request that the web framework rejects before routing, such as a `POST /v1/mod
 | `412` | A precondition failed: the `ETag` in `If-Match` is stale, or `If-None-Match: *` found the resource already exists. | `precondition-failed` |
 | `413` | The input is over a size limit: a module over 10 MiB, an object or value over the per-object cap, or a blob over `RESTACT_MAX_BLOB_BYTES`. | `module-too-large`, `object-too-large` |
 | `415` | The upload names a source language the host has no runtime for. | `unsupported-language` |
-| `422` | The input is understood but refused: uploaded source that fails its syntax check, or an error a verb returns for bad input. A guest error with an unrecognised code also maps here. | `invalid-source`, `invalid-input` |
+| `422` | The input is understood but refused: uploaded source that fails its syntax check, or an error a verb returns for bad input. A guest error with an unrecognised code also maps here. | `invalid-source`, `invalid-input`, `script-error` |
 | `429` | A budget or quota is used up: the fuel budget, a per-tenant quota, a rate limit, or the concurrency cap of a mediated outbound call. | `cpu-budget`, `quota`, `quota-exceeded`, `egress-busy` |
 | `500` | The host or the verb failed in a way the caller did not cause: a trap, a script runtime fault, or a store write error. | `trap`, `script-runtime`, `store-error` |
 | `501` | The host does not support something the request needs, such as a feature that is switched off. | `unsupported-feature`, `unsupported-consistency` |
@@ -86,4 +86,4 @@ A verb returns an error as an `invocation-error` with a `code` and a `message`; 
 
 - [HTTP API](../http-api.md) for the routes that return these errors.
 - [Troubleshooting](../operate/troubleshooting.md) for fixing the common ones.
-- The [Specification repository](https://github.com/stackumi/restact-specs) for the normative error rules.
+- The [REST:ACT specification](https://github.com/stackumi/restact-specs) for the normative error rules.

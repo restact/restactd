@@ -20,7 +20,7 @@ The first build compiles the host, the QuickJS runner (it downloads a WASI SDK a
 | `make docker-build-core` | Host and example verbs only (`WITH_JS=false`, `WITH_PY=false`). The image has no runner, so a JavaScript or Python upload (`lang=text/javascript`, `lang=text/x-python`) answers `415`. |
 | `make docker-build-pg` | Adds the PostgreSQL backend (`WITH_PG=true`). Needed for [active-active clusters](storage.md#postgresql-active-active). |
 
-The Dockerfile also takes `--build-arg WITH_OPENBAO=true` to compile the OpenBao secrets backend. `make help` lists every target. `IMAGE` and `TAG` set the image name; the default `IMAGE` is `ghcr.io/stackumi/restactd`, a name for the private registry package, so this page overrides it with a local name. Pass the same `IMAGE` to the other targets, or use `docker build -t restactd:dev .`.
+The Dockerfile also takes `--build-arg WITH_OPENBAO=true` to compile the OpenBao secrets backend. `make help` lists every target. `IMAGE` and `TAG` set the image name and tag (`TAG` defaults to `dev`). This page uses `IMAGE=restactd`; pass the same `IMAGE` to the other targets, or use `docker build -t restactd:dev .`
 
 ## Run it
 

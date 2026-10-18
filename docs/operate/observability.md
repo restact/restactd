@@ -4,13 +4,12 @@ restactd writes logs, serves two health endpoints, and can export traces, metric
 
 ## Logs
 
-Log events go to stderr, one event per line. The boot summary (the `store:`, `auth:` and similar lines printed at startup) goes to stdout as plain text. The `telemetry:` and `quota:` lines go to stderr.
+Log events go to stderr, one event per line. The boot summary (the `store:`, `auth:` and similar lines printed at startup) goes to stdout as plain text. Lines starting `telemetry:`, `quota:`, `compile cache:` and `warning:` go to stderr; the rest of the summary goes to stdout.
 
 ```text
 telemetry: off (no OTEL_EXPORTER_OTLP_ENDPOINT)
 store: filesystem (durable) at /var/lib/restact
 auth: HS256 bearer tokens
-object binding: strict (ADR-0030)
 …
 REST:ACT host on http://127.0.0.1:8080
 ```
@@ -52,10 +51,10 @@ Export is off unless two things are true: the binary was built with the `otel` C
 
 ```sh
 cargo build -p restactd --release --features otel
-OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 cargo run -p restactd --release
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 cargo run -p restactd --release --features otel
 ```
 
-A binary without the feature says so on its first line: `telemetry: off (otel feature not compiled)`. With export on it prints, for example:
+With an endpoint set, a binary built without the feature says so on its first line: `telemetry: off (otel feature not compiled)`. With export on it prints, for example:
 
 ```text
 telemetry: otlp http://otel-collector:4318 traces,metrics,logs sampler=1.0 enduser=raw export=ok

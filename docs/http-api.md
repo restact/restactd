@@ -1,8 +1,7 @@
 # HTTP API
 
 The wire surface of the reference host. This is a practical reference; the normative definitions
-are in the [Internet-Draft](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md) and the conceptual model in
-[`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md).
+are in the [REST:ACT specification](https://github.com/stackumi/restact-specs), which also covers the conceptual model.
 
 All API routes are under `/v1`. The host also serves `/healthz` and the discovery document
 unconditionally, plus — opt-in via `RESTACT_BUILTIN_SITE=1` — the static site and
@@ -16,7 +15,7 @@ curated in-repo documentation.
 REST:ACT defines exactly three addressing forms (the grammar is recursive — a verb is itself an
 object with properties):
 
-```
+```text
 /v1/<obj>                     the object's data (the "noun")
 /v1/<obj>:<verb>              the verb (bare form = invoke)
 /v1/<obj>:<verb>/<property>   a property of the verb (code, policy, meta, …)
@@ -108,8 +107,7 @@ Boundaries:
     (every committed mutation, `$policy`/`$owner` and blob writes included), `actor` only for a
     write made under delegation, **never a grant id**; `at` is RFC 3339 UTC to the second. It is
     read-gated by the object's own `read` (a denied or missing object answers as a `GET` does,
-    `404`), never part of the representation, and `{}` for an object last written before the
-    feature existed.
+    `404`), never part of the representation.
   - `$owner` — **ownership is fixed**: no write changes it. `PUT /v1/<obj> {"$owner":"<subject>"}`
     is admitted only from the object's current owner **and** only when the value equals that owner
     (after the usual trim), which is a no-op, so a GET-then-PUT keeps working. Any other value, or any
@@ -194,7 +192,7 @@ descending, keyset cursor) is reached from verbs through the `object` capability
 `verb-object-query`), or by composing a native query verb the platform exposes (e.g.
 `feed:candidates`), so a timeline/outbox/search is one indexed query rather than a scan. On the PostgreSQL backend both the
 listing and that primitive are indexed SQL. See
-[Building Applications → the query primitive](building-applications.md#the-query-primitive-collections).
+[Embed restactd in a Rust app → the query primitive](building-applications.md#the-query-primitive-collections).
 
 ### Event streams (SSE)
 
@@ -222,8 +220,8 @@ also auto-publishes data-plane changes. See [Configuration → Eventing](configu
 
 ### Deploy a verb
 
-```
-POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny]
+```text
+POST /v1/modules?verb=<route-id>[&kind=function|action][&calls=<a,b,...>][&produces=<media-type>][&description=<text>][&exec=public|owner][&object=deny][&compose=deny][&event=deny][&llm=deny][&lang=…][&fuel=<n>][&mem_mb=<n>][&wall_ms=<n>][&runs_as=owner][&invoker=1]
 [If-None-Match: *]                     (create-only; feature verb-conditional-requests)
 Content-Type: application/wasm        (or another advertised source language)
 <component or module bytes>
@@ -286,8 +284,7 @@ the only precondition this endpoint accepts: any other `If-None-Match` value, or
 `400`.
 
 **Discovering the endpoint (feature `verb-reference-deployment`).** A host that advertises
-it accepts `POST /v1/modules` as described here. A host without the token may still accept it, so a client may try; if the host refuses it as unsupported (`404`,
-`405` or `501`), tell the user this host does not accept verb deployment this way, and do not retry.
+it accepts `POST /v1/modules` as described here. A host without the token may still accept it, so a client may try; if the host refuses it as unsupported (`404`, `405` or `501`), it does not accept verb deployment this way; do not retry.
 
 ```sh
 curl -X POST --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=docs:summarize&calls=docs:wordCount&exec=public'
@@ -444,7 +441,7 @@ catalog-aware client renders. Such a verb carries `role: "view"` in its descript
 is a reserved accessor/lifecycle name, where the `produces` type is the equivalent signal), so a
 client builds its navigation from discovery: untemplated views (`library:homeView`) are top-level,
 templated ones (`library/book/{id}:detailView`) are per-object. See
-[`presentation-verbs.md`](https://github.com/stackumi/restact-specs/blob/main/presentation-verbs.md) and the reference client
+the presentation verbs in [the REST:ACT specification](https://github.com/stackumi/restact-specs) and the reference client
 [`demo/tabularasa`](../demo/tabularasa).
 
 ## Cross-cutting semantics

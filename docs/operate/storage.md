@@ -40,7 +40,7 @@ A binary built without the feature that is given `RESTACT_DATABASE_URL` prints a
 
 ```sh
 RESTACT_DATABASE_URL='postgres://restact:PASSWORD@db.internal:5432/restact?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem' \
-  cargo run -p restactd --release
+  cargo run -p restactd --release --features postgres
 ```
 
 The connection is encrypted by default. The URL's `sslmode` defaults to `require`, and the modes that can silently downgrade to plaintext (`disable`, `allow`, `prefer`) are refused:
@@ -132,7 +132,7 @@ RESTACT_CHECKPOINT_KEEP=24 \
   cargo run -p restactd --release
 ```
 
-`POST /admin/checkpoint` (callable only by the subjects you list) copies the store to `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. `RESTACT_CHECKPOINT_INTERVAL_SECS` runs the same copy on a timer, at least every 30 seconds, and `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8). `RESTACT_CHECKPOINT_DIR` moves the snapshot directory. A snapshot is a best-effort point-in-time copy that is consistent after a crash-stop.
+`POST /admin/checkpoint` (callable only by the subjects you list) copies the store to `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. `RESTACT_CHECKPOINT_INTERVAL_SECS` runs the same copy on a timer (minimum interval 30 seconds), and `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8). `RESTACT_CHECKPOINT_DIR` moves the snapshot directory. A snapshot is a best-effort point-in-time copy that is consistent after a crash-stop.
 
 Snapshots live on the same disk as the store unless you point `RESTACT_CHECKPOINT_DIR` elsewhere, so copy them off the machine on a schedule. To restore, stop the host, set `RESTACT_DATA_DIR` to a snapshot directory (or copy its contents over an emptied data directory) and start it. Details are in [HTTP API](../http-api.md#durable-checkpoint-post-admincheckpoint).
 
