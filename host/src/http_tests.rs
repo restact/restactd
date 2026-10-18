@@ -6812,11 +6812,14 @@ async fn composition_shares_one_fuel_budget_across_frames() {
         &anon,
         format!("burn {n}").into_bytes(),
     );
-    // Skip gracefully on an older demo build that predates the `burn`/`burncall`
-    // commands (the artifact is a gitignored build product; CI rebuilds it).
+    // An older demo build predates the `burn`/`burncall` commands (the artifact is a
+    // gitignored build product): skip, or panic under RESTACT_REQUIRE_DEMO=1 (restact#366).
     if matches!(&r, Err(crate::wasm_exec::InvokeError::Guest { code, .. }) if code == "unknown-command")
     {
-        eprintln!("skip: demo.wasm has no `burn` command (rebuild examples)");
+        crate::require_artifact::missing(
+            crate::require_artifact::Artifact::Demo,
+            "demo.wasm with the `burn` command",
+        );
         return;
     }
     assert!(r.is_ok(), "solo burn should fit a generous budget: {r:?}");

@@ -42,7 +42,7 @@ build-release: ## Build the host binary (release)
 	cargo build -p restactd --release
 
 .PHONY: build-examples
-build-examples: ## Build the Rust example verbs (render-html/pdf, obj-probe, word-count, summarize)
+build-examples: ## Build the Rust example verbs (render-html/pdf, obj-probe, word-count, summarize, netizen)
 	./scripts/build-examples.sh
 
 .PHONY: build-js-runner
