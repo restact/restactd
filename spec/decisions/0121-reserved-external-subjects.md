@@ -144,8 +144,8 @@ exchange failure limit like any bad proof.
 Custom routes are the one surface where a refusal does not answer `401`. `custom_route_handler`
 already runs the handler as `Principal::anonymous()` for any credential that fails to verify (ADR-0094
 A1); only a delegated-audience bearer is refused there. A reserved or ill-formed subject gets the same
-treatment, which keeps it indistinguishable from a forged token. This fails closed: anonymous holds
-less authority than any principal, and `RouteContext::mediated_call` refuses it. Making custom routes
+treatment, which keeps it indistinguishable from a forged token. This fails closed: a refused caller gets
+no more than one who sends no credential, and `RouteContext::mediated_call` refuses anonymous. Making custom routes
 answer `401` for the reservation alone would be an oracle; making them answer `401` for every failed
 credential would change ADR-0094 A1 for all embedders, which is Chris's call (Residual risk).
 
@@ -202,7 +202,7 @@ posture.
 like the rest of ADR-0026. A conformance check could not know a server's prefixes, and advertising
 them would hand out the namespace map.
 
-**D7 — Control characters are refused on every path.** The host refuses a control character in the
+**D7 — Control characters are refused on HS256 too.** The host refuses a control character in the
 subject on HS256 as well. The reason is store parity, not #325: a NUL subject behaves differently on
 PostgreSQL than on Mem and Fs, and NUL is the separator of the idempotency and `ck_owner` keys. No
 minting code has a reason to emit one. This is the only new rule HS256 subjects see; Chris approved
@@ -362,8 +362,7 @@ prefixes; `:` and whitespace refused); it configures no external source, so the 
 a fixture adds one, and such a fixture opts out explicitly:
 
 - `delegation_client_subject_tests.rs`: its `Cfg` gains `external_allow`. The trusted-header and OIDC
-  legs of `d8cs_trusted_header_client_subject_is_refused`, `d8cs_oidc_client_subject_is_refused`,
-  `d8cs_mcp_facet_client_subject_is_refused` and
+  legs of `d8cs_trusted_header_client_subject_is_refused`, `d8cs_oidc_client_subject_is_refused` and
   `d8cs_refusal_body_is_byte_identical_to_the_forged_credential_401` set it to `colon`, so a pass
   still proves D8 rather than the colon rule. So do `d8cs_delegation_off_does_not_reserve_the_prefix` and
   `d8cs_without_a_signing_secret_does_not_reserve_the_prefix`, which expect a trusted-header
