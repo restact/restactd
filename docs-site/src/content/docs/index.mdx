@@ -24,10 +24,12 @@ was granted and only the authority of its caller.
 Build restactd and the JavaScript runner first: see [Install](/start/install/).
 
 ```sh
-cargo run -p restactd                                   # start the server on :8080
+cargo run -p restactd        # terminal 1: the server on :8080
+# terminal 2:
+echo 'function invoke(input) { return `Hello, ${input || "world"}!`; }' > hello.js
 curl -X POST --data-binary @hello.js \
-  'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript'   # deploy
-curl 'localhost:8080/v1/greeter:hello?input=Ada'        # call: Hello, Ada!
+  'localhost:8080/v1/modules?verb=greeter:hello&kind=function&lang=text/javascript'
+curl 'localhost:8080/v1/greeter:hello?input=Ada'        # Hello, Ada!
 ```
 
 ## Where to start

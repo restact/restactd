@@ -1,9 +1,7 @@
 # Architecture
 
-This document maps the moving parts: the repository layout, the internals of the reference host,
-the execution and capability model, and how a request flows through the system. For the *why*
-behind these choices, see [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) and the
-ADRs.
+This page maps the repository layout, the host's modules, and the execution and capability model.
+[Request lifecycle](architecture/request-lifecycle.md) follows a request.
 
 ## Repository layout (components)
 
@@ -13,14 +11,14 @@ that implements them.
 
 | Path | Component | Role |
 |---|---|---|
-| `spec/` | **Decisions** | The architecture decision records (ADRs). The protocol specification (Internet-Draft, concepts, registries) lives in [stackumi/restact-specs](https://github.com/stackumi/restact-specs). |
+| `spec/` | **Decisions** | The architecture decision records. The protocol specification (Internet-Draft, concepts, registries) lives in [stackumi/restact-specs](https://github.com/stackumi/restact-specs). |
 | [`wit/`](../wit/) | **Contract** | The `rest-act:plugin@0.1.0` WIT world — the frozen host/guest interface every verb implements. |
 | [`openapi/`](../openapi/) | **Description format** | The `x-restact` OpenAPI 3.1 extension for describing verbs (kind, binding, capabilities, call graph), plus a strict JSON Schema and a validator. |
 | [`host/`](../host/) | **Reference server** | The Rust implementation: axum HTTP layer + Wasmtime executor. The management and invocation planes. |
 | [`sdk/`](../sdk/) | **Guest SDK** | `restact-sdk` (`sdk/rust/`), the Rust crate for *writing* verbs, plus guidance for other languages. |
-| [`examples/`](../examples/) | **Sample verbs** | `word-count` (function), `summarize` (action + composition), and the spike test verbs that exercise the security spine. |
+| [`examples/`](../examples/) | **Sample verbs** | `word-count` (function), `summarize` (action + composition), and the test verbs the black-box suites use. |
 | [`conformance/`](../conformance/) | **Conformance suite** | A black-box runner that drives *any* compliant server and is the executable definition of "compliant". |
-| [`site/`](../site/) | **Website + playground** | Static site and an interactive verb playground, served same-origin by the host — opt-in (`RESTACT_BUILTIN_SITE=1`, ADR-0106; off by default). |
+| [`site/`](../site/) | **Website + playground** | Static site and an interactive verb playground, served same-origin by the host — opt-in (`RESTACT_BUILTIN_SITE=1`, off by default). |
 | [`scripts/`](../scripts/) | **Dev/test scripts** | Bootstrap, builds, and the black-box test suites. See [Development](development.md). |
 
 ## The host (`host/src/`)
@@ -42,7 +40,7 @@ The reference server has two planes — a **management plane** (deploy and confi
                     ┌──────────▼──┐   ┌─────────▼────┐  ┌───▼─────────┐
                     │ registry.rs │   │  policy.rs   │  │  quota.rs   │
                     │ verb lookup │   │ auth.rs      │  │ per-tenant  │
-                    │ + binding   │   │ authz (MOO)  │  │ caps        │
+                    │ + binding   │   │ authorization  │  │ caps        │
                     └──────┬──────┘   └──────────────┘  └─────────────┘
                            │
                 ┌──────────▼───────────┐        ┌──────────────────────┐
@@ -58,15 +56,15 @@ The reference server has two planes — a **management plane** (deploy and confi
 
 | Module | Responsibility |
 |---|---|
-| **`lib.rs`** | The **library crate root** + axum HTTP layer: the `run`/`run_default` entry points (the embedding boundary — [Building Applications](building-applications.md), ADR-0052), `run_worker`, routing/dispatch (`handle_v1`), discovery, the `:verb/{code,policy,meta,props}` management plane, async operations, RFC 9457 error mapping, the static site + curated in-repo doc serving, verb bootstrap, the `HostBuilder` + `register_route` adapter, and the per-concern handler modules (`discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs`, `registrations.rs`). **`main.rs`** is a thin binary that calls `restactd::run_default()`. |
-| **`wasm_exec.rs` + `wasm_exec/`** | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm` WIT world). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), the gated `object`/`event`/`identity` capabilities, and data-property enforcement. **Native (host-implemented) verbs** (ADR-0052) are a `DeployedVerb` kind `invoke_core` dispatches to a Rust fn via `wasm_exec/native.rs`'s `NativeCtx` — the trusted analogue of the sandbox host state, reusing the same capability cores. The **JavaScript/Python tiers** (ADR-0024/ADR-0025) register a shared QuickJS / monty **runner** component and *interpret* the stored source under the same limits/capabilities (no per-upload compilation). |
+| **`lib.rs`** | The **library crate root** + axum HTTP layer: the `run`/`run_default` entry points (the embedding boundary — [Building Applications](building-applications.md)), `run_worker`, routing/dispatch (`handle_v1`), discovery, the `:verb/{code,policy,meta,props}` management plane, async operations, RFC 9457 error mapping, the static site + curated in-repo doc serving, verb bootstrap, the `HostBuilder` + `register_route` adapter, and the per-concern handler modules (`discovery.rs`, `management.rs`, `invoke.rs`, `data_plane.rs`, `object_list.rs`, `registrations.rs`). **`main.rs`** is a thin binary that calls `restactd::run_default()`. |
+| **`wasm_exec.rs` + `wasm_exec/`** | `WasmtimeExecutor`. **One execution path** — every verb is a wasip2 **component** (`bindgen!` on the superset `plugin-object-compose-event-llm` WIT world). Owns fuel/epoch/memory limits, composition (shared budget, runs-as-caller), the gated `object`/`event`/`identity` capabilities, and data-property enforcement. **Native (host-implemented) verbs** are a `DeployedVerb` kind `invoke_core` dispatches to a Rust fn via `wasm_exec/native.rs`'s `NativeCtx` — the trusted analogue of the sandbox host state, reusing the same capability cores. The **JavaScript/Python tiers** register a shared QuickJS / monty **runner** component and *interpret* the stored source under the same limits/capabilities (no per-upload compilation). |
 | **`registry.rs`** | Verb resolution, keyed on `(object-path-pattern, verb)` with an ancestor walk. `Binding` = Entity (`{id}`) / Collection / Unbound. A `DeployedVerb` carries the component `hash` (or, for a script verb, the shared runner + a `source_sha256`; or a `native` handle), `imports`, `allowed_calls`, and the `PropertyDef` declarations. A native verb is a **default** an uploaded verb at the same key shadows (`most_specific` ranks `(specificity, is_uploaded)`). |
-| **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, per-object attribute `state/` + an `objects.json` path index; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered `query(prefix/order_by/predicate/cursor)` primitive (ADR-0053) backs `GET /v1` + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on PostgreSQL (`pg/store.rs`, feature `postgres`). Binary **object values** reuse the blob store via a `$blob` attribute reference. |
-| **`policy.rs`** | Authorization via canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`; ADR-0007/ADR-0032). Verb policy actions (`read`/`execute`/`write`) are OR-lists of matchers, as are per-property ACLs and object `$policy`; `public`/`owner` are the defaults. |
-| **`auth.rs`** | The ordered identity chain → `Principal`: trusted forwarded-identity header (ADR-0026) + HS256 JWT. Absent secret → anonymous-only. |
-| **`oidc.rs`** | Generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT (ADR-0026): alg pinned from the JWK, audience mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` fail-closed; JWKS fetched over HTTPS behind an injectable seam (TTL-cached, throttled, run off-reactor). Consulted between the trusted header and HS256. |
-| **`quota.rs`** | Per-tenant fuel/call quotas, fail-closed — lifetime cumulative or windowed (`RESTACT_QUOTA_WINDOW_SECS`, ADR-0057); names the tripped dimension + window rollover for the 429. |
-| **`executors.rs`** | The `Executor` trait — the seam that lets the same verb run in-process or via process isolation (and, in principle, on a cloud sandbox). |
+| **`store.rs`** | The `Store` trait: `MemStore` (ephemeral) and the durable `FsStore` (content-addressed `blobs/`, `deployments.json`, per-object attribute `state/` + an `objects.json` path index; `@shared/<def-path>` keys hold `shared`-scoped properties). The ordered `query(prefix/order_by/predicate/cursor)` primitive backs `GET /v1` + the native `query` capability — a default scan on Mem/Fs, an indexed SQL query on PostgreSQL (`pg/store.rs`, feature `postgres`). Binary **object values** reuse the blob store via a `$blob` attribute reference. |
+| **`policy.rs`** | Authorization via canonical subject matchers (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`). Verb policy actions (`read`/`execute`/`write`) are OR-lists of matchers, as are per-property ACLs and object `$policy`; `public`/`owner` are the defaults. |
+| **`auth.rs`** | The ordered identity chain → `Principal`: trusted forwarded-identity header + HS256 JWT. Absent secret → anonymous-only. |
+| **`oidc.rs`** | Generic OIDC/JWKS verification of a forwarded RS256/ES256 bearer JWT: alg pinned from the JWK, audience mandatory, `iss`/`aud`/`exp`/`nbf`/`iat` fail-closed; JWKS fetched over HTTPS behind an injectable seam (TTL-cached, throttled, run off-reactor). Consulted between the trusted header and HS256. |
+| **`quota.rs`** | Per-tenant fuel/call quotas, fail-closed — lifetime cumulative or windowed (`RESTACT_QUOTA_WINDOW_SECS`); names the tripped dimension + window rollover for the 429. |
+| **`executors.rs`** | The `Executor` trait — the seam that lets the same verb run in-process or via process isolation. |
 | **`process_exec.rs`** | The process-isolation backend: a worker subprocess carrying the full principal (`RESTACT_ISOLATION=process`). |
 | **`sync.rs`** | Small synchronization helpers used across the planes. |
 
@@ -79,21 +77,20 @@ only reach capabilities its WIT world *imports*.
   components. Components are validated and content-addressed at upload; a cached `InstancePre` is
   reused per invocation under a pooling allocator.
 - **The worlds (capability manifest).** A verb targets `plugin` (host `log` only), `plugin-compose`
-  (adds gated `compose.invoke`), `plugin-object` (adds gated `object` data access; ADR-0023), or
-  `plugin-object-compose` (both); the ambient `identity` (ADR-0027) and `event` (ADR-0039) imports
-  ride along, and the host binds the superset world. The world *is* the declaration: the host links a
+  (adds gated `compose.invoke`), `plugin-object` (adds gated `object` data access), or
+  `plugin-object-compose` (both). The `identity` import comes with the object worlds; `event` and
+  `llm` have their own worlds. The host binds the superset world. The world *is* the declaration: the host links a
   gated interface only for a verb that imports it, and Wasmtime wires only declared imports — so
   deny-by-default falls out for free. See [`wit/`](../wit/) and
   [Authoring Verbs](authoring-verbs.md#the-worlds).
 - **Native verbs & embedding.** Beside uploaded components, a `DeployedVerb` may be backed by a
-  **host Rust function** (ADR-0052) — a
+  **host Rust function** — a
   TCB verb the embedding application registers through `HostBuilder`, resolved/composed/run-as-caller
   exactly like any verb (it consumes no fuel; it's trusted). This is how a platform exposes its own
   privileged primitives (an indexed cross-user query, a media transform) as composable verbs that
   untrusted uploads may call but not bypass. See [Building Applications](building-applications.md).
 - **Object-data capability.** The `object` interface (`get`/`set` on the bound object's declared
-  data properties) is the first member of the "world"/object-graph tier (`concepts.md` §6). It is
-  ACL- and scope-aware and attenuated like `compose`; the decision logic is the pure
+  data properties) is ACL- and scope-aware and attenuated like `compose`; the decision logic is the pure
   `prop_read`/`prop_write_check`. The bare-object **data plane** (`GET`/`PUT /v1/<obj>`) is the same
   data viewed as the object's representation.
 - **Resource limits (the triad).** Epoch interruption (wall-clock → `408`), fuel (deterministic
@@ -103,7 +100,7 @@ only reach capabilities its WIT world *imports*.
   outside the world (e.g. a verb importing `wasi:sockets` is rejected `403 disallowed-import`).
 - **JavaScript tier (interpreted, not compiled).** A `text/javascript` upload is stored as the
   verb's *source* and **interpreted** at invoke time by one trusted, shared QuickJS **runner**
-  component the host ships (ADR-0024): the
+  component the host ships: the
   host frames the stored script + request input into the runner's `invoke(payload)`, and the runner
   bridges the host capabilities (`log`, `compose`, `obj.get`/`set`/`getAt`) to JS globals — so a JS
   verb has the same behaviors, gating, and limits as a wasm verb. There is no per-upload compilation
@@ -135,8 +132,7 @@ A verb runs with the **caller's** principal. The invariant:
 Cost is charged to the caller. A verb may opt into running with its **owner's** subject-only
 authority instead (setuid-style, `?runs_as=owner`) — the execute check still runs against the real
 caller, billing stays the caller's, and it's the deliberate exception for a privileged primitive a
-platform exposes (ADR-0044). See
-ADR-0008 for the default.
+platform exposes.
 
 ## Storage
 
@@ -147,12 +143,10 @@ without it the host uses the ephemeral `MemStore`.
 - **`deployments.json`** — the verb registry (route id → binding, kind, code hash, policy, call
   graph).
 - **`state/`** — per-object attribute state written by verbs through the data-property ABI;
-  `@shared/<def-path>` keys hold `shared`-scoped properties (see
-  ADR-0020). An `objects.json` path index backs
+  `@shared/<def-path>` keys hold `shared`-scoped properties. An `objects.json` path index backs
   the ordered listing.
 
-Two data-plane enablers (ADR-0053)
-sit on this store:
+Two data-plane enablers sit on this store:
 
 - **The query primitive (collections).** `Store::query` — ordered (by a property value), prefix-scoped,
   predicate-filtered, keyset-paginated — backs `GET /v1` object listing and the native `query`
@@ -163,8 +157,7 @@ sit on this store:
   the per-object size cap and whole-map rewrite apply only to the reference, not the media. Served
   back with the stored `Content-Type` + a content-hash `ETag`; read by verbs via `get-bytes`.
 
-The active-active **PostgreSQL backend** (ADR-0050,
-feature `postgres`, `RESTACT_DATABASE_URL`) is a third `Store` letting N stateless nodes share one
+The active-active **PostgreSQL backend** (feature `postgres`, `RESTACT_DATABASE_URL`) is a third `Store` letting N stateless nodes share one
 database. Durability survives restart: an uploaded verb and its compiled module are re-loaded from the
 store (verified by `scripts/persistence-test.sh`).
 
@@ -173,9 +166,7 @@ store (verified by `scripts/persistence-test.sh`).
 The host does not hard-wire in-process Wasmtime. The `Executor` seam (`executors.rs`) lets the
 *same* component run in-process (`wasm_exec.rs`) or under per-request process isolation
 (`process_exec.rs`, `RESTACT_ISOLATION=process`), with identical observable behavior — proven by
-running the full conformance suite against both backends. The same seam is the intended attachment
-point for cloud sandboxes (Cloudflare Workers for Platforms, AWS Lambda, Cloud Run, Azure
-Hyperlight-Wasm). A verb's declared limits are normative regardless of backend.
+running the full conformance suite against both backends. A verb's declared limits are normative regardless of backend.
 
 > **Worker stdout is sacred.** On the `RESTACT_WORKER` subprocess path, only the response goes to
 > stdout; all diagnostics use stderr. See [Development → Conventions](development.md#conventions--constraints).
@@ -187,4 +178,4 @@ advertises what it supports in `service.features` of the discovery document; a c
 assumes an unadvertised feature, and a verb may require a feature (the host returns `501` if it
 can't satisfy it). The [conformance suite](../conformance/) gates each check on the discovery
 document — so the same suite validates a thin stateless gateway and a full transactional world
-server. See ADR-0015.
+server.

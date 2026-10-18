@@ -27,8 +27,8 @@ sequenceDiagram
   R->>I: invoke_op(route, Function, principal)
   I->>E: invoke (limited concurrency)
   E->>G: resolve route, check kind
-  E->>E: quota check
   G-->>E: verb, policy
+  E->>E: quota check
   E->>G: execute allowed for principal?
   E->>V: instantiate with fuel, deadline, memory
   V->>S: object.get (ACL checked as caller)

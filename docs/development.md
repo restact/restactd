@@ -1,6 +1,6 @@
 # Development
 
-How to build, run, test, and extend the project. New to the codebase? Read
+How to build, run, test and extend restactd. If you are new to the code, read
 [Architecture](architecture.md) first.
 
 ## Toolchain
@@ -9,7 +9,7 @@ Rust is pinned to an exact version (currently 1.99.0). [`mise.toml`](../mise.tom
 of truth; [`rust-toolchain.toml`](../rust-toolchain.toml) mirrors it (plus the `wasm32-wasip2`
 target and `rustfmt`/`clippy`) for rustup-only callers and CI, and the workspace `rust-version`
 in `Cargo.toml` is its major.minor. `make check-toolchain-pin` fails if the three disagree.
-**To bump Rust, edit all three together** and fix what the new clippy reports. CI installs the
+To bump Rust, edit all three together and fix what the new clippy reports. CI installs the
 pin via `.github/actions/rust-toolchain`, never "newest stable". The one-time setup:
 
 ```sh
@@ -21,26 +21,25 @@ This installs (idempotently): the Rust toolchain and wasm target, the WebAssembl
 
 ### Gotchas (read these first)
 
-- **The host binds `127.0.0.1:8080`.** Only one instance at a time — restart by killing whatever
+- The host binds `127.0.0.1:8080`, so run one instance at a time. Restart it by killing whatever
   is listening on that port (`lsof -tiTCP:8080 -sTCP:LISTEN | xargs -r kill`), never
   `pkill -f target/debug/restactd`, which matches by binary path and kills every restactd
   on the machine. Run it in the background when it must persist across steps. The black-box
   suites take `RESTACT_TEST_PORT=<free port>` (default 8080; `RESTACT_CONFORMANCE_PORT` is an alias
   for `conformance-test.sh`) and clean up only a restactd listening on that port.
-- **The workspace members are `host` (with `host/cwasm`), `conformance`, `mcp` and `demo/tabularasa`.**
+- The workspace members are `host` (with `host/cwasm`), `conformance`, `mcp` and `demo/tabularasa`.
   `examples/` and `sdk/` are excluded: they build for `wasm32-wasip2` (with `cargo-component`, or
   plain `cargo build --target wasm32-wasip2` for the SDK), not the host toolchain.
-- **The JavaScript tier** is
-  *interpreted*, not compiled: build the trusted QuickJS runner component once with
+- The JavaScript tier is interpreted, not compiled. Build the trusted QuickJS runner component once with
   `scripts/build-js-runner.sh` (needs `cargo-component` + the `wasm32-wasip2` target; the `rquickjs`
   build fetches a WASI SDK and compiles QuickJS from C). A checkout that skips it just starts without
-  the JS tier (discovery omits it; an upload with `?lang=text/javascript` → `415`).
-- **`curl` + bound-verb routes:** `{id}` must be passed with `-g` (globoff) or URL-encoded as
-  `%7Bid%7D`, or curl's glob expansion mangles the path.
+  the JS tier (discovery omits it, and an upload with `?lang=text/javascript` returns `415`).
+- With `curl` and bound-verb routes, pass `{id}` with `-g` (globoff) or URL-encoded as
+  `%7Bid%7D`; otherwise curl's glob expansion mangles the path.
 
 ## Make targets
 
-A top-level [`Makefile`](../Makefile) wraps every command on this page — the cargo invocations, the
+A top-level [`Makefile`](../Makefile) wraps every command on this page: the cargo invocations, the
 `scripts/` suites, the CI gates, and the Docker build/run. Run `make` (or `make help`) for the
 grouped, self-documenting list. The raw commands below still work; the targets are just shortcuts.
 
@@ -55,7 +54,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make suites` | the CI `suites` job: builds the runners, then smoke + conformance with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
 
-Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090 TAG=v0.1.0`.
+Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
 
 ## Build / run
 
@@ -71,7 +70,7 @@ Build an example verb (from its own directory, since it's outside the workspace)
 cd examples/word-count && cargo component build --release
 ```
 
-`make build-all` builds the host, the example verbs, and the JS/Python runners in one step — after
+`make build-all` builds the host, the example verbs, and the JS/Python runners in one step, after
 which `make run` has the demo, docs, and both scripting tiers available.
 
 ## Test
@@ -83,11 +82,11 @@ running instance first.
 |---|---|
 | `./scripts/spike-smoke.sh` | The security spine end-to-end (~290 assertions): invocation, limits, routing/taxonomy, the upload allow-list, composition, auth, idempotency, async ops, discovery/OPTIONS, data properties. Fast, local. |
 | `./scripts/conformance-test.sh` | The full [conformance suite](../conformance/), run against **both** the in-process and process-isolation backends. |
-| `./scripts/auth-test.sh` | HS256 bearer auth, MOO `public`/`owner` policy, runs-as-caller. |
+| `./scripts/auth-test.sh` | HS256 bearer auth, `public`/`owner` policy matchers, runs-as-caller. |
 | `./scripts/persistence-test.sh` | An uploaded verb + its module survive a host restart (durable store). |
 | `./scripts/quota-test.sh` | Per-tenant invocation/compute quotas, fail-closed. |
 | `./scripts/isolation-test.sh` | The per-request process-isolation backend. |
-| `./scripts/egress-test.sh` | The mediated outbound call (feature `mediated-egress`): the D8 boot interlock, a credentialed round trip, the D7 scrub/floor planes live. |
+| `./scripts/egress-test.sh` | The mediated outbound call (feature `mediated-egress`): the boot-time configuration checks, a credentialed round trip, and that the secret never reaches the caller, the logs or stored objects. |
 | `./scripts/postgres-test.sh` | The optional PostgreSQL active-active backend: two nodes + a worker over one Postgres prove the cross-node guarantees. Needs the `postgres` feature + docker (or `RESTACT_DATABASE_URL`). |
 | `./scripts/bench-invoke.sh` | Informational micro-benchmark of the hot path (ApacheBench). **Not** pass/fail. |
 | `python3 openapi/scripts/validate.py` | The `x-restact` JSON Schema + every example + docs. |
@@ -97,9 +96,9 @@ host specifically. **Both must stay green on both executor backends.**
 
 ### Against an arbitrary server
 
-The `conformance-test.sh` wrapper builds + starts its **own** host on localhost and pins the runner
-to `http://127.0.0.1:$RESTACT_TEST_PORT` (default 8080), so it ignores an externally-set `RESTACT_BASE_URL`. To test an **external**
-server, run the runner **binary** directly (it honors `RESTACT_BASE_URL`):
+The `conformance-test.sh` wrapper builds and starts its own host on localhost and pins the runner
+to `http://127.0.0.1:$RESTACT_TEST_PORT` (default 8080), so it ignores an externally-set `RESTACT_BASE_URL`. To test an external
+server, run the runner binary directly (it honors `RESTACT_BASE_URL`):
 
 ```sh
 cargo build -p restact-conformance
@@ -113,33 +112,32 @@ RESTACT_BASE_URL=https://your-host ./target/debug/restact-conformance
 
 ### Coverage
 
-Coverage is **informational** (no CI gate) and reported as **two separate numbers**, because a single
-percentage would conflate code that is verifiable two very different ways:
+Coverage is informational (no CI gate) and reported as two separate numbers, because a single
+percentage would conflate code that is verifiable in two different ways:
 
 | Command | What it measures |
 |---|---|
-| `make coverage` | **Unit** line coverage of the host crate, **default features**. The in-process `cargo test` suite (`http_tests.rs` + the per-module `#[cfg(test)]` tests). ~86%. |
-| `make coverage-functional` | **Functional** line coverage: the host binary is instrumented (`cargo llvm-cov show-env`) and driven through `postgres-test.sh` + `spike-smoke.sh`, capturing the running binary **and its worker subprocesses**. |
+| `make coverage` | Unit line coverage of the host crate with default features, from the in-process `cargo test` suite (`http_tests.rs` and the per-module `#[cfg(test)]` tests). |
+| `make coverage-functional` | Functional line coverage: the host binary is instrumented (`cargo llvm-cov show-env`) and driven through `postgres-test.sh` + `spike-smoke.sh`, capturing the running binary and its worker subprocesses. |
 
-**Why two numbers.** The optional PostgreSQL backend (`host/src/pg/*.rs`) and the cross-node
+The optional PostgreSQL backend (`host/src/pg/*.rs`) and the cross-node
 wiring in `lib.rs` (`open_backends` / `readyz` / the LISTEN-loop spawners / `build_worker_executor`)
-are **not unit-testable in-process** — they need a real database or a separate worker process. A real-DB
-"unit" test would also stop being a unit test (it would exercise Postgres, not the type under test). So
-the PostgreSQL backend is deliberately **excluded from the unit number** — `make coverage` builds
-default-features, so `pg/*.rs` isn't even compiled — and earns its confidence as a **functional**
-percentage instead.
+are not unit-testable in-process, because they need a real database or a separate worker process. A
+real-database "unit" test would exercise Postgres, not the type under test. So the PostgreSQL backend is
+excluded from the unit number (`make coverage` builds default features, so `pg/*.rs` isn't compiled)
+and earns its confidence as a functional percentage instead.
 
-**The policy that follows:** a module with thin (or zero) unit coverage must carry a correspondingly
-**higher functional** number. `pg/*.rs` should be near-fully covered by `make coverage-functional`
-(it is exercised end-to-end by `postgres-test.sh`); a unit-heavy module like `policy.rs` leans on the
-unit number. When you add code that can only be reached cross-node or through a real DB, add the
-assertion to the relevant black-box suite rather than reaching for a unit test that can't exist.
+A module with thin or zero unit coverage must carry a correspondingly higher functional number.
+`pg/*.rs` should be near-fully covered by `make coverage-functional` (`postgres-test.sh` exercises it
+end to end), while a unit-heavy module like `policy.rs` leans on the unit number. When you add code
+that can only be reached cross-node or through a real database, add the assertion to the relevant
+black-box suite rather than reaching for a unit test that can't exist.
 
 ## Docker
 
 The repo ships a self-contained multi-stage [`Dockerfile`](../Dockerfile). The builder compiles the
 host plus the example verbs and both scripting-tier runners; the runtime image is a slim,
-**non-root** Debian that binds `0.0.0.0:8080` and persists to a `/data` volume. The image sets
+non-root Debian that binds `0.0.0.0:8080` and persists to a `/data` volume. The image sets
 `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to `localhost`, `127.0.0.1` and `[::1]` until you
 override it with the names clients use.
 
@@ -152,10 +150,10 @@ docker run --rm -p 127.0.0.1:8080:8080 -v restact-data:/data -e RESTACT_BUILTIN_
 curl localhost:8080/healthz          # -> ok
 ```
 
-- The two scripting tiers are **on by default**. For a faster, lighter build that omits them, use
+- The two scripting tiers are on by default. For a faster, lighter build that omits them, use
   `make docker-build-core` (`--build-arg WITH_JS=false --build-arg WITH_PY=false`); the host then
-  starts without the JS/Python tiers (`?lang=text/javascript` / `?lang=text/x-python` uploads → `415`).
-- The first (cold) build is slow — the JS runner downloads a WASI SDK and compiles QuickJS from C.
+  starts without the JS/Python tiers, and `?lang=text/javascript` or `?lang=text/x-python` uploads return `415`.
+- The first (cold) build is slow: the JS runner downloads a WASI SDK and compiles QuickJS from C.
 - Configure the container with the same environment variables as a native run; see
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
 - No prebuilt image is published; build it from a checkout as above. The image targets
@@ -163,20 +161,20 @@ curl localhost:8080/healthz          # -> ok
 
 ## Conventions & constraints
 
-- **Frozen contract.** The WIT world `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) is frozen — don't
-  break it. New capabilities arrive as new, individually-gated worlds/interfaces.
-- **Strict `x-restact` schema.** [`openapi/x-restact-extension.schema.json`](../openapi/) is
-  `additionalProperties: false`; extend via new `$defs`, then run the validator.
-- **Decisions live in ADRs**, indexed in the decision directory's README. When you
-  make a non-obvious design decision, add or extend an ADR. Deferred work is a
+- The WIT world `rest-act:plugin@0.1.0` ([`wit/`](../wit/)) is frozen, so don't break it. New
+  capabilities arrive as new, individually gated worlds and interfaces.
+- [`openapi/x-restact-extension.schema.json`](../openapi/) is `additionalProperties: false`. Extend
+  it through new `$defs`, then run the validator.
+- Design decisions are recorded in `spec/decisions/`, indexed in its README. When you make a
+  non-obvious design decision, add or extend a record. Deferred work is a
   [GitHub issue](https://github.com/stackumi/restactd/issues).
-- **Worker stdout is sacred.** In the `RESTACT_WORKER` subprocess path, only the response goes to
-  stdout — all diagnostics use `eprintln!` (stderr). Never `println!` on that path.
-- **Optional features are discovery-gated.** Advertise them in `service.features`; a verb may
-  require a feature and the host returns `501` if unsupported. Keep new features optional +
+- In the `RESTACT_WORKER` subprocess path, only the response goes to stdout. All diagnostics use
+  `eprintln!` (stderr); never `println!` on that path.
+- Optional features are discovery-gated. Advertise them in `service.features`; a verb may require a
+  feature, and the host returns `501` if it is unsupported. Keep new features optional and
   advertised.
-- **Update the tests.** Extend `scripts/spike-smoke.sh` (fast, local) and the conformance suite
-  whenever observable behavior changes.
+- Extend `scripts/spike-smoke.sh` (fast, local) and the conformance suite whenever observable
+  behavior changes.
 
 ## Extending the host
 
@@ -185,7 +183,7 @@ curl localhost:8080/healthz          # -> ok
 | Add or change a route | `host/src/lib.rs` (the axum router + `handle_v1` dispatch). |
 | Change how verbs resolve/bind | `host/src/registry.rs`. |
 | Add a capability or execution behavior | `host/src/wasm_exec.rs` (and a new gated WIT world in `wit/`). |
-| Add an executor backend (e.g. a cloud sandbox) | implement the `Executor` trait in `host/src/executors.rs`. |
+| Add an executor backend | implement the `Executor` trait in `host/src/executors.rs`. |
 | Change storage | `host/src/store.rs` (the `Store` trait). |
 | Change auth/policy/quota | `host/src/auth.rs` / `policy.rs` / `quota.rs`. |
 | Add a conformance check | `conformance/src/` (gate it on the discovery document). |
@@ -210,7 +208,7 @@ curl localhost:8080/healthz          # -> ok
 
 ## Where things live
 
-- **Concepts / the why** → [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)
-- **Normative wire format** → [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)
-- **Design decisions** → the ADRs under `spec/`
-- **Deferred work** → [GitHub issues](https://github.com/stackumi/restactd/issues)
+- Concepts and the why: [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md)
+- The normative wire format: [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md)
+- Design decisions: `spec/decisions/`
+- Deferred work: [GitHub issues](https://github.com/stackumi/restactd/issues)

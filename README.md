@@ -52,7 +52,6 @@ the example verbs, and `make run` also serves a browser playground at
 
 ### Run with Docker
 
-<!-- TODO(stackumi/restactd#357): lead with docker run -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd:latest once public -->
 *No image is published yet; build one from a checkout.*
 
 ```sh
@@ -162,7 +161,6 @@ Three things are specific to this host:
 - Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
   defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `408` or `507`
   respectively (`429` because the call spent its compute budget, which HTTP treats like a rate limit).
-  <!-- TODO(stackumi/restactd#357): add measured per-call latency and cold-compile time from the benchmark run -->
 - A verb that asks for more is clamped to the `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`
   and `RESTACT_MAX_VERB_WALL_MS` ceilings.
 - Imports are the capability list. A verb may import the `rest-act:plugin@0.1.0` interfaces plus
@@ -197,12 +195,12 @@ keeps data in the `/data` volume and has a `HEALTHCHECK` on `/healthz`. The buil
 `WITH_JS` and `WITH_PY` are on by default and `WITH_PG` is off; `make docker-build-core` omits the
 scripting tiers and `make docker-build-pg` adds the PostgreSQL backend. The image sets
 `RESTACT_ALLOWED_HOSTS=localhost`; override it with the host names clients use, or every other `Host` gets `403`
-([ADR-0117](spec/decisions/0117-host-allowlist-and-cross-origin-checks.md)).
+(see [Run with Docker](docs/operate/docker.md)).
 
 `/healthz` is the liveness probe and `/readyz` the readiness probe; it checks the store. Several
 nodes can share one PostgreSQL database through `RESTACT_DATABASE_URL`. See the
-[production checklist](docs/configuration.md#production-checklist) and
-[Docker](docs/development.md#docker).
+[production checklist](docs/operate/production.md) and
+[Docker](docs/operate/docker.md).
 
 ## AI agents and MCP
 
@@ -224,7 +222,7 @@ For Codex CLI and Cursor:
 
 [`verbsmith`](mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
 REST:ACT server's verbs as tools. Setting `RESTACT_MCP=1` mounts a Streamable HTTP MCP endpoint at `/mcp` on restactd itself;
-it is described in [ADR-0093](spec/decisions/0093-remote-mcp-facet.md) and listed in
+it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and listed in
 [Configuration](docs/configuration.md#environment-variables).
 
 ## Demos
@@ -288,5 +286,4 @@ Security tab), not in a public issue. [SECURITY.md](SECURITY.md) has the details
 
 ## License
 
-<!-- TODO(stackumi/restactd#357): add LICENSE -->
 *No license file yet. The crates declare `Apache-2.0 OR MIT`, not yet final.*

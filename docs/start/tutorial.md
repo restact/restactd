@@ -14,7 +14,7 @@ RESTACT_JWT_SECRET=dev-secret RESTACT_DATA_DIR=./shelf-data cargo run -p restact
 
 Two things change when authentication is on. Anonymous callers can read but cannot deploy verbs or write data, and the host defaults to strict object binding, which means you must create an object before you deploy a verb on it. The tutorial uses both.
 
-Work in a new directory for the rest of the steps:
+In a second terminal, work in a new directory for the rest of the steps:
 
 ```sh
 mkdir link-shelf && cd link-shelf

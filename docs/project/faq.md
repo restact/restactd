@@ -12,7 +12,7 @@ A small WebAssembly program, or a JavaScript or Python script that the host inte
 
 ## How is this different from serverless functions?
 
-A serverless platform deploys code for its operator, usually through a separate build and release pipeline, and the function runs with its own service identity. In restactd the client uploads the verb through the same HTTP API it calls, the verb is bound to a path in the object tree, and it runs as the caller: it can read and write only what the caller could. The comparison with other approaches is on the REST:ACT site and in the [Specification repository](https://github.com/stackumi/restact-specs).
+A serverless platform deploys code for its operator, usually through a separate build and release pipeline, and the function runs with its own service identity. In restactd the client uploads the verb through the same HTTP API it calls, the verb is bound to a path in the object tree, and it runs as the caller: it can read and write only what the caller could. The comparison with other approaches is in the [specification repository](https://github.com/stackumi/restact-specs#compared-with-other-approaches).
 
 ## How is it different from Spin or wasmCloud?
 

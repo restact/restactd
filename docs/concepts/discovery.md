@@ -42,7 +42,7 @@ Each entry in `verbs` has the `route`, and a `verb` descriptor with its `name`, 
 
 ## Optional features
 
-The protocol has a small mandatory core. Everything else is optional and advertised as a token in `features`. Examples are `object-listing` for `GET /v1`, `verb-object-query` for the paged `query` call, `object-self-path` for a verb reading its own object's path, `caller-groups`, `compose-patterns`, `runs-as-owner`, `lifecycle-hooks`, `mediated-egress` and `llm-connector`. Some tokens depend on configuration: `mcp-facet` appears only when `/mcp` is mounted, and `mediated-egress` only when an operator has configured the outbound allowlist. The reference of tokens is [Feature flags in discovery](../reference/features.md).
+The protocol has a small mandatory core. Everything else is optional and advertised as a token in `features`. Examples are `object-listing` for `GET /v1`, `verb-object-query` for the paged `query` call, `object-self-path` for a verb reading its own object's path, `caller-groups`, `compose-patterns`, `runs-as-owner`, `lifecycle-hooks`, `mediated-egress` and `llm-connector`. Some tokens depend on configuration: `mcp-facet` appears only when `/mcp` is mounted, and `mediated-egress` and `llm-connector` only when an operator has configured the outbound allowlist. The reference of tokens is [Feature flags in discovery](../reference/features.md).
 
 Two rules follow:
 
