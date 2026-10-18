@@ -44,6 +44,8 @@ Guidance for working under `host/` (the reference host crate). See the root
   `RouteContext.headers` — that field is `pub` and the context is owned by the handler, so a handler
   could otherwise name any principal. `custom_route_handler` resolves it once from the request's own
   headers, before the handler runs, and carries it in a `pub(crate)` field (ADR-0094 A1: a native route that could name a principal could spend any principal's credential).
+  The Host allowlist, the cross-origin (CSRF) check and the non-loopback bind interlock (ADR-0117) are in
+  **`origin_guard.rs`**: two router-wide middlewares inside the `http.server` span, parsed config on `AppState`.
   RFC 9457 error mapping is in **`http_util.rs`**, the static site + curated docs in **`site.rs`**,
   and verb bootstrap (`bootstrap_demo` / `bootstrap_examples` / `bootstrap_docs`) in **`bootstrap.rs`**.
 - **`wasm_exec.rs`** + **`wasm_exec/`** — `WasmtimeExecutor`. **One execution path:** every verb is a
@@ -134,3 +136,5 @@ Guidance for working under `host/` (the reference host crate). See the root
   `quota.rs` = per-tenant quotas.
   `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
   (worker subprocess; carries the full principal).
+  `compile_cache.rs` = the verified on-disk compile cache (ADR-0119): the only place a component is
+  compiled, with the sealed entry format in the `host/cwasm` crate.

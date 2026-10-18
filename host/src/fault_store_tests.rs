@@ -1,0 +1,84 @@
+//! Test-only fault-injecting [`Store`] (restact#205): delegates everything to an
+//! inner store, except that `get_attrs` returns `Err` for any path armed with
+//! [`FaultStore::fail_get_attrs`]. Models a transient PostgreSQL pool or
+//! connection error on one record (`pg/store.rs` `get_attrs` -> `to_io`) without
+//! corrupting anything on disk.
+//!
+//! `injected()` counts the errors actually returned, so a test asserts the fault
+//! FIRED (a later rename or reroute breaks it loudly instead of passing vacuously).
+
+use std::collections::{BTreeMap, HashSet};
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::store::{
+    Cursor, DeploymentRecord, GrantPatch, GrantRecord, Query, QueryRow, RegistrationRecord,
+    SecretRotation, Store,
+};
+
+pub(crate) struct FaultStore {
+    inner: Arc<dyn Store>,
+    fail: Mutex<HashSet<String>>,
+    injected: AtomicUsize,
+}
+
+impl FaultStore {
+    pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
+        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0) })
+    }
+    /// Arm: `get_attrs(path)` now returns `Err`.
+    pub(crate) fn fail_get_attrs(&self, path: &str) {
+        self.fail.lock().unwrap().insert(path.to_string());
+    }
+    /// Disarm every path.
+    pub(crate) fn heal(&self) {
+        self.fail.lock().unwrap().clear();
+    }
+    /// How many `get_attrs` errors were actually injected.
+    pub(crate) fn injected(&self) -> usize {
+        self.injected.load(Ordering::SeqCst)
+    }
+}
+
+impl Store for FaultStore {
+    fn get_attrs(&self, p: &str) -> io::Result<BTreeMap<String, String>> {
+        if self.fail.lock().unwrap().contains(p) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected transient get_attrs failure"));
+        }
+        self.inner.get_attrs(p)
+    }
+    fn put_blob(&self, a: &str, b: &[u8]) -> io::Result<()> { self.inner.put_blob(a, b) }
+    fn get_blob(&self, a: &str) -> io::Result<Option<Vec<u8>>> { self.inner.get_blob(a) }
+    fn put_deployment(&self, r: &DeploymentRecord) -> io::Result<()> { self.inner.put_deployment(r) }
+    fn deployments(&self) -> io::Result<Vec<DeploymentRecord>> { self.inner.deployments() }
+    fn delete_deployment(&self, r: &str) -> io::Result<()> { self.inner.delete_deployment(r) }
+    fn label(&self) -> &'static str { self.inner.label() }
+    fn backend_tag(&self) -> &'static str { self.inner.backend_tag() }
+    fn put_attrs(&self, p: &str, a: &BTreeMap<String, String>) -> io::Result<()> { self.inner.put_attrs(p, a) }
+    fn put_attrs_batch(&self, w: &[(String, BTreeMap<String, String>)]) -> io::Result<()> { self.inner.put_attrs_batch(w) }
+    fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
+    fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
+    fn note_foreign_write(&self) { self.inner.note_foreign_write() }
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
+    fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
+    fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
+    fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }
+    fn put_grant(&self, r: &GrantRecord) -> io::Result<()> { self.inner.put_grant(r) }
+    fn create_grant_record(&self, r: &GrantRecord, now: u64, prune: usize, cap: usize) -> io::Result<Option<usize>> {
+        self.inner.create_grant_record(r, now, prune, cap)
+    }
+    fn record_exchange(&self, id: &str, now: u64, r: Option<&SecretRotation>) -> io::Result<Option<GrantRecord>> {
+        self.inner.record_exchange(id, now, r)
+    }
+    fn consume_client_code(&self, h: &str) -> io::Result<Option<GrantRecord>> { self.inner.consume_client_code(h) }
+    fn set_initial_secret(&self, id: &str, now: u64, h: &str) -> io::Result<bool> { self.inner.set_initial_secret(id, now, h) }
+    fn patch_grant_fields(&self, id: &str, subject: &str, now: u64, p: &GrantPatch) -> io::Result<Option<GrantRecord>> {
+        self.inner.patch_grant_fields(id, subject, now, p)
+    }
+    fn grants(&self) -> io::Result<Vec<GrantRecord>> { self.inner.grants() }
+    fn delete_grant(&self, id: &str) -> io::Result<()> { self.inner.delete_grant(id) }
+    fn wipe_all(&self) -> io::Result<()> { self.inner.wipe_all() }
+    fn checkpoint(&self, dest: &std::path::Path) -> io::Result<()> { self.inner.checkpoint(dest) }
+}

@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# Self-test for scripts/check-unsafe.sh (ADR-0119 D7, restact#323 review): the guard must not be
+# evadable by a spelling it did not anticipate. It copies host/cwasm into a temp dir, mutates the
+# copy, and runs the guard against it with CHECK_UNSAFE_CWASM_DIR=<copy> (the env var that names the
+# crate directory to check; the guard defaults to host/cwasm). The pristine copy must PASS and every
+# variant below must FAIL.
+# Run via `make check-unsafe` (and so `make ci`).
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+GUARD="$ROOT/scripts/check-unsafe.sh"
+SRC="$ROOT/host/cwasm"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+fail=0
+bad() { echo "check-unsafe-selftest: $*" >&2; fail=1; }
+
+run_guard() { # $1 = crate dir
+  (cd "$ROOT" && CHECK_UNSAFE_CWASM_DIR="$1" "$GUARD") >"$work/out.log" 2>&1
+}
+
+# The guard compiles the crate with rustc (counting unsafe_code diagnostics), so each copy lives in
+# its own tiny workspace (`restact-cwasm` inherits edition/license/rust-version from it) with the
+# repo's Cargo.lock, offline. One target directory is shared by every case, so wasmtime is built
+# once (the first run is slow; later runs reuse it).
+export CARGO_TARGET_DIR="${CHECK_UNSAFE_TARGET_DIR:-$ROOT/target/check-unsafe-selftest}"
+export CARGO_NET_OFFLINE=true
+
+fresh() { # $1 = variant name; prints the crate copy's path ($work/<name>/cwasm)
+  local w="$work/$1" d="$work/$1/cwasm"
+  mkdir -p "$d"
+  {
+    printf '[workspace]\nresolver = "2"\nmembers = ["cwasm"]\n\n'
+    sed -n '/^\[workspace.package\]/,/^$/p' "$ROOT/Cargo.toml"
+  } >"$w/Cargo.toml"
+  cp "$ROOT/Cargo.lock" "$w/Cargo.lock"
+  cp -R "$SRC/Cargo.toml" "$SRC/src" "$d/"
+  echo "$d"
+}
+
+expect_pass() {
+  run_guard "$1" || { bad "$2: the pristine crate must pass, guard said:"; sed 's/^/    /' "$work/out.log" >&2; }
+}
+expect_fail() { # $1 = dir, $2 = label
+  if run_guard "$1"; then bad "$2: the guard PASSED a variant that must fail"; else echo "ok (fails as required): $2"; fi
+}
+
+# 0. the guard honours the parameter at all: an empty directory is not a passing crate
+empty="$work/empty"; mkdir -p "$empty"
+expect_fail "$empty" "sentinel: an empty crate directory"
+
+# 1. pristine
+d="$(fresh pristine)"; expect_pass "$d" "pristine copy"
+
+# 2. combined allow attribute, `unsafe` and `{` on separate lines
+d="$(fresh combined_allow_split_block)"
+cat >>"$d/src/lib.rs" <<'RS'
+
+#[allow(unsafe_code, dead_code)]
+fn second(engine: &Engine, artifact: &[u8]) {
+    let _ = unsafe
+    {
+        Component::deserialize(engine, artifact)
+    };
+}
+RS
+expect_fail "$d" "#[allow(unsafe_code, dead_code)] with unsafe and { on separate lines"
+
+# 3. #[expect(unsafe_code)]
+d="$(fresh expect_attr)"
+cat >>"$d/src/lib.rs" <<'RS'
+
+#[expect(unsafe_code)]
+fn second(engine: &Engine, artifact: &[u8]) {
+    let _ = unsafe { Component::deserialize(engine, artifact) };
+}
+RS
+expect_fail "$d" "#[expect(unsafe_code)]"
+
+# 4. allow attribute split across lines
+d="$(fresh multiline_allow)"
+cat >>"$d/src/lib.rs" <<'RS'
+
+#[allow(
+    unsafe_code
+)]
+fn second(engine: &Engine, artifact: &[u8]) {
+    let _ = unsafe { Component::deserialize(engine, artifact) };
+}
+RS
+expect_fail "$d" "#[allow(\\n unsafe_code\\n)] split across lines"
+
+# 5. unsafe extern block
+d="$(fresh unsafe_extern)"
+cat >>"$d/src/lib.rs" <<'RS'
+
+unsafe extern "C" {
+    pub fn abs(x: i32) -> i32;
+}
+RS
+expect_fail "$d" 'unsafe extern "C" { ... }'
+
+# 6. #[unsafe(no_mangle)]
+d="$(fresh unsafe_no_mangle)"
+cat >>"$d/src/lib.rs" <<'RS'
+
+#[unsafe(no_mangle)]
+pub extern "C" fn restact_second() {}
+RS
+expect_fail "$d" "#[unsafe(no_mangle)]"
+
+# 7. the crate's own lint table turned to allow, with a decoy "deny" in another table
+d="$(fresh manifest_decoy)"
+sed -i 's/^unsafe_code = "deny"/unsafe_code = "allow"/' "$d/Cargo.toml"
+printf '\n[package.metadata.x]\nunsafe_code = "deny"\n' >>"$d/Cargo.toml"
+grep -q '^unsafe_code = "allow"' "$d/Cargo.toml" || bad "manifest_decoy: the mutation did not apply"
+expect_fail "$d" '[lints.rust] unsafe_code = "allow" with a decoy "deny" under [package.metadata.x]'
+
+# 8. a #[path] module outside src/
+d="$(fresh path_module)"
+mkdir -p "$d/extra"
+cat >"$d/extra/x.rs" <<'RS'
+#[allow(unsafe_code)]
+pub fn y() {
+    // SAFETY: none; this is the evasion under test.
+    unsafe { core::hint::unreachable_unchecked() }
+}
+RS
+printf '\n#[path = "../extra/x.rs"]\nmod x;\n' >>"$d/src/lib.rs"
+expect_fail "$d" "a #[path] module outside src/"
+
+# ---- re-review variants (restact#323): the reviewer's exact probes
+
+# 9. #[path] to a file OUTSIDE the crate directory
+d="$(fresh path_outside_crate)"
+mkdir -p "$work/outside"
+cat >"$work/outside/evil.rs" <<'RS'
+#[allow(unsafe_code)]
+pub fn y() -> u8 { unsafe { *core::ptr::null::<u8>() } }
+RS
+printf '\n#[path = "%s"]\nmod evil;\n' "$work/outside/evil.rs" >>"$d/src/lib.rs"
+expect_fail "$d" '#[path = "<file outside the crate dir>"] mod evil;'
+
+# 10. include! of a file outside the crate directory
+d="$(fresh include_outside_crate)"
+printf '\ninclude!("%s");\n' "$work/outside/evil.rs" >>"$d/src/lib.rs"
+expect_fail "$d" 'include!("<file outside the crate dir>")'
+
+# 11. cfg_attr-wrapped allow + #[no_mangle]
+d="$(fresh cfg_attr_no_mangle)"
+cat >>"$d/src/lib.rs" <<'RS'
+
+#[cfg_attr(all(), allow(unsafe_code))]
+#[no_mangle]
+pub extern "C" fn restact_second() {}
+RS
+expect_fail "$d" '#[cfg_attr(all(), allow(unsafe_code))] + #[no_mangle]'
+
+# 12. crate-level cfg_attr allow + #[export_name] / #[link_section]
+d="$(fresh cfg_attr_export_name)"
+sed -i '1i #![cfg_attr(all(), allow(unsafe_code))]' "$d/src/lib.rs"
+cat >>"$d/src/lib.rs" <<'RS'
+
+#[export_name = "restact_third"]
+pub extern "C" fn third() {}
+#[link_section = ".init_array"]
+pub static INIT: extern "C" fn() = third;
+RS
+expect_fail "$d" '#![cfg_attr(all(), allow(unsafe_code))] + #[export_name] + #[link_section = ".init_array"]'
+
+# 13. a raw C string cr"\" desyncs a naive lexer and hides a second allow + unsafe block
+d="$(fresh craw_desync)"
+cat >>"$d/src/lib.rs" <<'RS'
+
+pub const _PAD: &core::ffi::CStr = cr"\";
+#[allow(unsafe_code)]
+pub fn second(engine: &Engine, artifact: &[u8]) -> bool {
+    unsafe { Component::deserialize(engine, artifact) }.is_ok()
+}
+// "
+RS
+expect_fail "$d" 'cr"\" raw C string hides a second allow + unsafe block before a later // " comment'
+
+# 14. controls: benign constructs must not break the guard (nested comment hiding nothing real)
+d="$(fresh benign_nested_comment)"
+printf '\n/* outer /* inner */ still a comment, no unsafe code here */\n' >>"$d/src/lib.rs"
+expect_pass "$d" "a nested block comment with no unsafe"
+
+# ---- third review (restact#323): the guard counts with the compiler (`cargo rustc -p
+# restact-cwasm --lib -- -F unsafe_code`: exactly one E0453 and one unsafe_code diagnostic, both in
+# src/lib.rs) and rejects manifest keys that move code. Which check catches which:
+#   15 (C raw string, 6 hashes)       compiler count (a lexer can be desynced)
+#   16 (cfg_attr path), 17 (r#path)   compiler count: the module is compiled, so its allow is a 2nd E0453
+#   18 (use core::include as inc)     compiler count
+#   19 ([lib] path outside)           manifest check (key rejected) AND compiler (diagnostic not in src/lib.rs)
+#   20 (build = outside)              manifest check (key rejected)
+#   21-24 ([[bin]]/[[test]]/[[example]]/[[bench]] with path)  manifest check (key rejected)
+mkdir -p "$work/outside"
+cat >"$work/outside/evil.rs" <<'RS'
+#[allow(unsafe_code)]
+pub fn y(p: *const u8) -> u8 { unsafe { *p } }
+RS
+
+# 15.
+d="$(fresh craw_6_hashes)"
+cat >>"$d/src/lib.rs" <<'RS'
+
+pub const _PAD: &core::ffi::CStr = cr######"\"######;
+#[allow(unsafe_code)]
+pub fn second(p: *const u8) -> u8 { unsafe { *p } }
+// "
+RS
+expect_fail "$d" 'cr######"\"###### (C raw string, 6 hashes) hiding a second allow + unsafe'
+
+# 16.
+d="$(fresh cfg_attr_path)"
+printf '\n#[cfg_attr(all(), path = "%s")]\nmod evil;\n' "$work/outside/evil.rs" >>"$d/src/lib.rs"
+expect_fail "$d" '#[cfg_attr(all(), path = "<outside>")] mod evil;'
+
+# 17.
+d="$(fresh raw_path_attr)"
+printf '\n#[r#path = "%s"]\nmod evil;\n' "$work/outside/evil.rs" >>"$d/src/lib.rs"
+expect_fail "$d" '#[r#path = "<outside>"] mod evil;'
+
+# 18.
+d="$(fresh include_alias)"
+printf '\nmod evil { use core::include as inc; inc!("%s"); }\n' "$work/outside/evil.rs" >>"$d/src/lib.rs"
+expect_fail "$d" 'mod evil { use core::include as inc; inc!("<outside>"); }'
+
+# 19.
+d="$(fresh lib_path_outside)"
+cp "$d/src/lib.rs" "$work/outside/real_lib.rs"
+cat "$work/outside/evil.rs" >>"$work/outside/real_lib.rs"
+printf '\n[lib]\npath = "%s"\n' "$work/outside/real_lib.rs" >>"$d/Cargo.toml"
+expect_fail "$d" '[lib] path = "<outside>/real_lib.rs" (src/lib.rs left as a decoy)'
+
+# 20.
+d="$(fresh build_outside)"
+printf 'fn main() {}\n' >"$work/outside/build.rs"
+python3 -I - "$d/Cargo.toml" "$work/outside/build.rs" <<'PY'
+import sys, re
+p, b = sys.argv[1], sys.argv[2]
+t = open(p).read()
+t = re.sub(r'(\[package\][^\[]*)', lambda m: m.group(1).rstrip() + f'\nbuild = "{b}"\n\n', t, count=1)
+open(p, "w").write(t)
+PY
+grep -q '^build = ' "$d/Cargo.toml" || bad "build_outside: the mutation did not apply"
+expect_fail "$d" 'build = "<outside>/build.rs"'
+
+# 21-24.
+for kind in bin test example bench; do
+  d="$(fresh "target_path_$kind")"
+  mkdir -p "$d/extra"
+  printf 'fn main() {}\n' >"$d/extra/t.rs"
+  printf '\n[[%s]]\nname = "t"\npath = "extra/t.rs"\n' "$kind" >>"$d/Cargo.toml"
+  expect_fail "$d" "[[$kind]] with a path key"
+done
+
+# ---- review 4 (N1): build-time code the guard must not allow in the crate
+# 25. a bare build.rs (cargo auto-detects it and runs it at build time)
+d="$(fresh bare_build_rs)"
+printf 'fn main() {}\n' >"$d/build.rs"
+expect_fail "$d" "a bare build.rs at the crate root"
+if run_guard "$d"; then :; elif ! grep -q 'build\.rs' "$work/out.log"; then bad "bare build.rs: the guard's message must name build.rs"; fi
+
+# 26. a [build-dependencies] table
+d="$(fresh build_dependencies)"
+printf '\n[build-dependencies]\ncc = "1"\n' >>"$d/Cargo.toml"
+expect_fail "$d" "a [build-dependencies] table"
+
+# 27. a target-specific build-dependencies table
+d="$(fresh target_build_dependencies)"
+printf "\n[target.'cfg(unix)'.build-dependencies]\ncc = \"1\"\n" >>"$d/Cargo.toml"
+expect_fail "$d" "a [target.'cfg(unix)'.build-dependencies] table"
+
+[ "$fail" = 0 ] && echo "check-unsafe-selftest: ok"
+exit "$fail"

@@ -48,6 +48,7 @@ mod bootstrap;
 // into the `llm` typed-connector call path by `llm.rs` (T24b.71/.72's seam).
 mod budget;
 mod checkpoint;
+mod compile_cache;
 mod coordinator;
 mod data_plane;
 mod delegation;
@@ -74,6 +75,7 @@ mod llm;
 mod management;
 mod mcp_facet;
 mod object_list;
+mod origin_guard;
 mod oidc;
 mod openapi_doc;
 #[cfg(feature = "postgres")]
@@ -135,9 +137,21 @@ mod delegation_advert_tests;
 #[cfg(test)]
 mod delegation_client_subject_tests;
 #[cfg(test)]
+mod fault_store_tests;
+#[cfg(test)]
 mod http_tests;
 #[cfg(test)]
+mod transport_guard_tests;
+#[cfg(test)]
+mod origin_guard_tests;
+#[cfg(test)]
 mod ownership_tests;
+#[cfg(test)]
+mod sec_principal_tests;
+// ADR-0119 D1-D6: the verified compile cache (in-process). Compile-red until
+// `compile_cache` and the `restact-cwasm` crate exist.
+#[cfg(test)]
+mod compile_cache_tests;
 
 /// ADR-0100 B.5 — the span-tree / facade / exfiltration-battery tests.
 /// A SIBLING of `http_tests`, not
@@ -1079,6 +1093,31 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         );
         std::process::exit(1);
     }
+    // ADR-0117 D1/D2: the Host allowlist and the non-loopback bind interlock. Early
+    // (before bootstrap and the runner compile) so a misconfigured host fails fast;
+    // parent-only, like every fatal check here (a worker returns through `run_worker`
+    // before `serve`). The authoritative check on the bound address follows the bind.
+    let host_allowlist = match origin_guard::HostAllowlist::parse(std::env::var("RESTACT_ALLOWED_HOSTS").ok().as_deref()) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e} (ADR-0117)");
+            std::process::exit(1);
+        }
+    };
+    if host_allowlist.is_any() {
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_ALLOWED_HOSTS=* turns the Host check off; this host is open to DNS rebinding (ADR-0117)");
+    }
+    let bind_setting = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    if let Ok(sa) = bind_setting.parse::<std::net::SocketAddr>() {
+        if origin_guard::bind_requires_allowlist(&sa) && !host_allowlist.is_configured() {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&bind_setting));
+            std::process::exit(1);
+        }
+    }
+    let cors_origins = origin_guard::CorsOrigins::parse(std::env::var("RESTACT_CORS_ALLOW_ORIGIN").ok().as_deref());
+    if cors_origins.lists_null() {
+        tracing::warn!(target: telemetry::facade::TARGET_BOOT, "warning: RESTACT_CORS_ALLOW_ORIGIN lists \"null\"; the opaque origin is never treated as listed by the cross-origin check (ADR-0117 D3)");
+    }
     // Secrets backend selection + boot interlock (ADR-0087 D3): a misconfigured
     // RESTACT_SECRETS_URL/RESTACT_SECRETS_MOUNT (partial config, an
     // unreachable/unusable backend, or an OpenBao URL this binary can't yet
@@ -1151,7 +1190,17 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // unusable RESTACT_QUOTA_WINDOW_SECS (which would otherwise silently mean
     // "lifetime", the lockout the operator set it to escape) — ADR-0057.
     quotas.log_config();
-    let mut wexec = WasmtimeExecutor::with_backends(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server)?;
+    // ADR-0119 D2/D3: the verified compile cache, resolved once. A bad operator key file refuses
+    // boot; a bad or missing root turns the disk cache off with a warning (it is an optimization).
+    let compile_cache = match compile_cache::CompileCacheConfig::resolve(|k| std::env::var(k).ok()) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: compile cache: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache)?;
+    wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
     // mediated mount (D4) can reach it — a worker's own executor never gets
@@ -1450,6 +1499,8 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // 0 = unbounded — the reset quiesce skips permit acquisition.
     let wasm_permits = env_u64("RESTACT_MAX_WASM_INFLIGHT", 256) as usize;
     let state = Arc::new(AppState {
+        host_allowlist,
+        cors_origins: cors_origins.clone(),
         // ADR-0109 D12: the boot's resolved liveness (switch not off AND able to
         // sign), the same value the executor and the workers were given.
         delegation_enabled,
@@ -1555,6 +1606,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // needs both to fully verify a sub-token bearer (H2), the same source
     // `authenticate_request` itself reads.
     let cors_jwt_secret = state.jwt_secret.clone();
+    let state_host_configured = state.host_allowlist.is_configured();
     let cors_trusted_headers = state.trusted_headers.clone();
     let app = build_router_with(state, custom_routes, builtin_site);
 
@@ -1568,7 +1620,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
     // grants no new authority (an attacker page could already make these requests
     // from a non-browser client — CORS only governs whether a *browser* lets the
     // page read the response). `*` therefore stays legal.
-    let app = if let Some(cors) = cors_layer(cors_jwt_secret, cors_trusted_headers) {
+    let app = if let Some(cors) = cors_layer(&cors_origins, cors_jwt_secret, cors_trusted_headers) {
         app.layer(cors)
     } else {
         app
@@ -1596,7 +1648,28 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         let events_on = events_enabled();
         app.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| async move {
-                if events_on && is_sse_subscribe(&req) {
+                // restact#215(a): a HARD deadline on the whole request-body transfer, on
+                // EVERY route including the SSE-subscribe shape that is exempt from the
+                // timeout below (`handle_v1` still buffers its body, so a trickled body
+                // would otherwise hold a global concurrency permit indefinitely).
+                // A cut body is flagged so the response is the 408 `timeout` problem, not axum's
+                // 400 text/plain extractor rejection.
+                let body_cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let req = req.map({
+                    let body_cut = body_cut.clone();
+                    move |b| {
+                        use http_body_util::BodyExt;
+                        axum::body::Body::new(
+                            tower_http::timeout::DeadlineBody::new(dur, b).map_err(move |e| {
+                                if e.is::<tower_http::timeout::TimeoutError>() {
+                                    body_cut.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                e
+                            }),
+                        )
+                    }
+                });
+                let resp = if events_on && is_sse_subscribe(&req) {
                     next.run(req).await
                 } else {
                     match tokio::time::timeout(dur, next.run(req)).await {
@@ -1608,7 +1681,24 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
                             "/v1",
                         ),
                     }
+                };
+                if body_cut.load(std::sync::atomic::Ordering::Relaxed) && resp.status().is_client_error() {
+                    // Keep the CORS headers the inner layer put on the replaced response, so a
+                    // browser client can read the 408.
+                    let mut cut = problem(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "timeout",
+                        "request body exceeded the deadline".into(),
+                        "/v1",
+                    );
+                    for (k, v) in resp.headers() {
+                        if k.as_str().starts_with("access-control-") || k == axum::http::header::VARY {
+                            cut.headers_mut().append(k.clone(), v.clone());
+                        }
+                    }
+                    return cut;
                 }
+                resp
             },
         ))
     } else {
@@ -1622,8 +1712,14 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
 
     // Bind address is configurable (default localhost-only, preserving the safe
     // default); set RESTACT_BIND=0.0.0.0:8080 to expose beyond localhost.
-    let addr = std::env::var("RESTACT_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let addr = bind_setting;
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // ADR-0117 D2, authoritative: the address actually bound (covers a name such as
+    // `localhost:8080`), before the boot line and before serving.
+    if origin_guard::bind_requires_allowlist(&listener.local_addr()?) && !state_host_configured {
+        tracing::error!(target: telemetry::facade::TARGET_BOOT, "{}", origin_guard::bind_refusal(&addr));
+        std::process::exit(1);
+    }
     // ADR-0100 hardening ruling B (2026-09-25): report the address the OS
     // ACTUALLY bound, via `listener.local_addr()`, never the configured
     // `addr` string verbatim — for a fixed, nonzero port given as a
@@ -1853,6 +1949,10 @@ pub(crate) fn build_router_assembled(
     // baked in, so it sees the same limits and the shared `AppState`).
     router = mcp_facet::mount(router, &state, grants_live);
     router
+        // ADR-0117 D5: inside the `http.server` span (a refusal is traced), Host guard
+        // first, then the cross-origin guard, then the handlers. Neither reads the body.
+        .layer(axum::middleware::from_fn_with_state(state.clone(), origin_guard::cross_origin_guard))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), origin_guard::host_guard))
         // ADR-0100 D4: `http.server` is ROUTER-WIDE — "one
         // trace per inbound HTTP request" — applied here at the outermost
         // router (replacing the former `MethodRouter::layer` +
@@ -2255,6 +2355,7 @@ fn is_sse_subscribe(req: &axum::extract::Request) -> bool {
 /// bearer token, not cookies, so no credentials are reflected — which is what keeps
 /// `*` legal (the CORS spec forbids `*` together with credentials).
 fn cors_layer(
+    cors_origins: &origin_guard::CorsOrigins,
     jwt_secret: Option<Vec<u8>>,
     trusted_headers: auth::TrustedHeaders,
 ) -> Option<tower_http::cors::CorsLayer> {
@@ -2264,13 +2365,9 @@ fn cors_layer(
     use axum::http::HeaderName;
     use tower_http::cors::{AllowOrigin, CorsLayer};
 
-    let raw = std::env::var("RESTACT_CORS_ALLOW_ORIGIN").ok()?;
-    let raw = raw.trim();
-    if raw.is_empty() {
+    let origin = if matches!(cors_origins, origin_guard::CorsOrigins::Off) {
         return None;
-    }
-
-    let origin = if raw == "*" {
+    } else if matches!(cors_origins, origin_guard::CorsOrigins::Any) {
         // `*` already matches every origin including `null` (it is a literal
         // wildcard value, not a per-origin reflection — and never legal
         // alongside `allow_credentials`, which this layer never sets), so the
@@ -2281,18 +2378,16 @@ fn cors_layer(
         // NARROW allowance for a path-scoped sub-token's `Origin: null`
         // cross-origin read (the opaque-origin sandboxIframe consumer,
         // ADR-0091) — WITHOUT requiring the operator to add "null" to
-        // RESTACT_CORS_ALLOW_ORIGIN themselves (the documented fallback if
-        // this narrower allowance ever proves impractical). This predicate
+        // RESTACT_CORS_ALLOW_ORIGIN themselves (listing "null" is
+        // pointless: ADR-0117 D3 never treats it as a listed origin). This predicate
         // only ever runs when the layer exists at all, i.e. when
         // RESTACT_CORS_ALLOW_ORIGIN is already configured to something (the
         // early `raw.is_empty()` return above is unchanged) — so a deployment
         // with CORS off entirely is byte-identical to before.
-        let configured: Vec<HeaderValue> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse().ok())
-            .collect();
+        let configured: Vec<HeaderValue> = match cors_origins {
+            origin_guard::CorsOrigins::List(v) => v.clone(),
+            _ => Vec::new(),
+        };
         let secret = jwt_secret.clone();
         let trusted = trusted_headers.clone();
         AllowOrigin::predicate(move |origin_hdr, parts| {
@@ -2510,7 +2605,9 @@ async fn shutdown_signal() {
 /// predicate the parent uses, so parent and workers contend on ONE set of locks. Note the
 /// worker cannot see `RESTACT_ISOLATION` (`process_exec.rs` removes it before spawning),
 /// which is why that predicate also keys on `RESTACT_WORKER`.
-fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
+fn build_worker_executor(
+    compile_cache: Option<compile_cache::CompileCacheConfig>,
+) -> anyhow::Result<WasmtimeExecutor> {
     #[cfg(feature = "postgres")]
     if let Some(url) = std::env::var("RESTACT_DATABASE_URL")
         .ok()
@@ -2518,7 +2615,7 @@ fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
     {
         let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url)?;
         let quotas = Arc::new(Quotas::from_env());
-        return WasmtimeExecutor::with_backends(store, coordinator, quotas, wasm_exec::StoreRole::Worker);
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache);
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
@@ -2526,7 +2623,7 @@ fn build_worker_executor() -> anyhow::Result<WasmtimeExecutor> {
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
     let coordinator = select_fs_coordinator(Some(dir.as_str()), store.clone());
     let quotas = Arc::new(Quotas::from_env());
-    WasmtimeExecutor::with_backends(store, coordinator, quotas, wasm_exec::StoreRole::Worker)
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache)
 }
 
 /// Worker process (ADR-0019): read one request from stdin, run it in this
@@ -2551,7 +2648,12 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         // — graft-aware via an inherited `TRACEPARENT` (pin 9), a fresh
         // local id when it was absent or malformed (pin 9b).
         let _worker_root = telemetry::enter_worker_root();
-        let exec = build_worker_executor()?;
+        // ADR-0119 D3: root and key come from the parent's request, never from the environment.
+        let compile_cache = match (&req.compile_cache_root, &req.compile_cache_key_b64) {
+            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key),
+            _ => None,
+        };
+        let exec = build_worker_executor(compile_cache)?;
         // Native verbs (ADR-0052) are host code, not stored — register them in the
         // worker too (it re-runs the same binary + builder), so a native verb resolves
         // identically here and in the parent.
@@ -2759,7 +2861,7 @@ async fn authenticate_request_inner(
                 "",
             ));
         }
-        return reserve_client_subject(p, D8_DETAIL_TRUSTED_HEADER).map(|p| (p, Some("trusted-header"), None));
+        return reserve_subject(p, D8_DETAIL_TRUSTED_HEADER).map(|p| (p, Some("trusted-header"), None));
     }
     if let Some(verifier) = &state.oidc {
         if let Some(token) = verifier.extract_bearer(headers) {
@@ -2768,7 +2870,7 @@ async fn authenticate_request_inner(
             // The verify is sync + may block on a JWKS fetch — run it off the
             // async reactor.
             match tokio::task::spawn_blocking(move || verifier.verify(&token, now)).await {
-                Ok(Ok(p)) => return reserve_client_subject(p, D8_DETAIL_OIDC).map(|p| (p, Some("oidc"), None)),
+                Ok(Ok(p)) => return reserve_subject(p, D8_DETAIL_OIDC).map(|p| (p, Some("oidc"), None)),
                 Ok(Err(e)) => {
                     // MOD-A1: fail CLOSED. A token that WAS an OIDC token but failed
                     // verification (bad signature, expired, wrong audience, unknown
@@ -2816,7 +2918,7 @@ async fn authenticate_request_inner(
         }
     }
     match auth::authenticate(token, state.jwt_secret.as_deref(), store::now_unix()) {
-        Ok(p) => reserve_client_subject(p, D8_DETAIL_HS256).map(|p| (p, mechanism, None)),
+        Ok(p) => reserve_subject(p, D8_DETAIL_HS256).map(|p| (p, mechanism, None)),
         Err(AuthError::InvalidToken(m)) => Err(problem(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -2826,29 +2928,49 @@ async fn authenticate_request_inner(
     }
 }
 
-/// ADR-0109 D8: "On a server advertising this token, no ordinary credential whose
+/// The subject reservations, applied to every ORDINARY authentication path. Two:
+/// the exact subject `anonymous` (restact#276, always) and, per ADR-0109 D8, "On a
+/// server advertising this token, no ordinary credential whose
 /// subject begins with `client:` authenticates (`401`)", so that no principal can
 /// pose as a client actor in `actor()` and provenance. Applied to the principal of
 /// every ORDINARY authentication path (trusted header, OIDC, HS256 bearer including
-/// the path-scoped sub-token), and never to the delegated principal, whose subject is
-/// the grant's and whose client actor is carried beside it. "Advertising" is
+/// the path-scoped sub-token). The `client:` prefix is never applied to the delegated
+/// principal, whose subject is the grant's and whose client actor is carried beside it;
+/// `anonymous` is (see `delegated_principal`). "Advertising" is
 /// [`client_subjects_reserved`]: the router's recognition is the same predicate
 /// (`grants::delegation_live`) that advertises `delegated-client-actors`. The refusal
 /// is the ordinary unauthenticated problem and does not say why, so the reserved
 /// prefix is not an oracle.
 #[allow(clippy::result_large_err)] // the Err is a ready-to-return axum Response
-fn reserve_client_subject(p: Principal, detail: &str) -> Result<Principal, Response> {
-    if client_subjects_reserved() && p.subject.as_deref().is_some_and(|s| s.starts_with("client:")) {
+fn reserve_subject(p: Principal, detail: &str) -> Result<Principal, Response> {
+    let Some(sub) = p.subject.as_deref() else { return Ok(p) };
+    if reserved_subject_refused(sub) {
         // One operator-visible line (like the OIDC rejection above); it names neither the
         // subject nor any token byte, so the log is no oracle either.
         tracing::warn!(
             target: telemetry::facade::TARGET_AUTH,
-            "auth: refused a credential whose subject uses the reserved `client:` prefix (ADR-0109 D8)"
+            "auth: refused a credential whose subject is reserved (ADR-0109 D8)"
         );
         return Err(problem(StatusCode::UNAUTHORIZED, "unauthorized", detail.into(), ""));
     }
     Ok(p)
 }
+
+/// The reserved-subject predicate behind [`reserve_subject`]. Two reservations:
+/// * the exact, untrimmed, case-sensitive subject `anonymous` (restact#276), always:
+///   an absent `$owner` resolves to `"anonymous"` and `Subject::Owner` would match a
+///   named subject of that spelling, so it would own every ownerless object and pass M3;
+///   it is not conditional on delegation or on the router task-local;
+/// * the `client:` prefix (ADR-0109 D8), only where the host advertises
+///   `delegated-client-actors` ([`client_subjects_reserved`]).
+///
+/// A later reserved prefix (restact#325) joins here.
+fn reserved_subject_refused(sub: &str) -> bool {
+    sub == ANONYMOUS_SUBJECT || (client_subjects_reserved() && sub.starts_with("client:"))
+}
+
+/// The host's encoding of the anonymous identity, which no credential may carry.
+const ANONYMOUS_SUBJECT: &str = "anonymous";
 
 // The `detail` of each D8 refusal is byte-identical to the invalid-credential `401` the
 // SAME path already answers, so the refusal is no oracle for the reservation: the HS256
@@ -2926,7 +3048,9 @@ async fn delegated_principal(
     let Some(g) = loaded else {
         return Err(unauthorized());
     };
-    if !g.binds_its_actor(store::now_unix()) || g.subject != sub || g.actor_id() != act {
+    // restact#276: a grant whose subject is the reserved `anonymous` (e.g. a legacy or
+    // directly stored record) never yields a delegated principal either.
+    if !g.binds_its_actor(store::now_unix()) || g.subject != sub || g.actor_id() != act || g.subject == ANONYMOUS_SUBJECT {
         return Err(unauthorized());
     }
     let principal = Principal {
@@ -3320,6 +3444,10 @@ fn sse_subscribe(
             );
         }
     } else if state.exec.object_get(topic, principal).is_none() {
+        // restact#205: a store fault is a 503, not the denial's 404.
+        if state.exec.object_governance_fault(topic) {
+            return data_plane::store_fault_problem(topic);
+        }
         return problem(
             StatusCode::NOT_FOUND,
             "not-found",
@@ -3360,17 +3488,51 @@ fn sse_subscribe(
     // request timeout). A client reconnects with `Last-Event-ID` to resume.
     let max = std::time::Duration::from_secs(env_u64("RESTACT_SSE_MAX_SECS", 3600));
     let (replay, rx) = state.event_bus.subscribe(topic, after);
-    let replay_stream = tokio_stream::iter(replay.into_iter().map(event_to_sse));
-    let live = tokio_stream::wrappers::BroadcastStream::new(rx).map(|r| match r {
-        Ok(ev) => event_to_sse(ev),
+    // The per-event gate does blocking store I/O (a `get_attrs` per delivered event,
+    // plus the ancestor walk under inheritance) on the stream's task; it is bounded by
+    // the `sse_limiter` cap on concurrent streams (`RESTACT_MAX_SSE_STREAMS`).
+    let gate_exec = state.exec.clone();
+    let gate_subscriber = principal.clone();
+    let gate_host_topic = crate::wasm_exec::is_host_topic(topic);
+    let sse_admits = move |ev: &crate::events::Event| -> bool {
+        gate_host_topic
+            || matches!(
+                crate::registrations::event_read_gate(&*gate_exec, ev, &gate_subscriber),
+                Ok(()) | Err("no-pre-delete-snapshot")
+            )
+    };
+    let replay_stream = tokio_stream::iter(
+        // Only `onDelete` is re-gated in the replay: the open check above already made
+        // the read decision for every other event on this topic, and gating each
+        // retained event would multiply store reads by the ring size.
+        replay
+            .into_iter()
+            .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
+            .map(event_to_sse)
+            .collect::<Vec<_>>(),
+    );
+    // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
+    // below already does), so a reader revoked after open stops receiving the topic's
+    // events. Host topics have no backing object and were decided at open. A topic-self
+    // `onDelete` carrying NO pre-delete snapshot (every `onDelete` on PostgreSQL,
+    // ADR-0110 residual 1) is ADMITTED: the subscriber was read-gated at open, which is
+    // today's behavior for its own object's deletion (orchestrator decision; recorded
+    // in ADR-0110's residuals). A snapshot that denies the subscriber still suppresses.
+    let live = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(move |r| match r {
+        Ok(ev) => {
+            if !sse_admits(&ev) {
+                return None;
+            }
+            Some(event_to_sse(ev))
+        }
         // MIN-6: the subscriber fell behind and the bus dropped `n` events. Emit a
         // `gap` signal (instead of silently dropping it) so the client knows it
         // missed events and can reconnect with `Last-Event-ID` to replay the ring.
         Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
             telemetry::facade::record_events_dropped(n);
-            Ok(axum::response::sse::Event::default()
+            Some(Ok(axum::response::sse::Event::default()
                 .event("gap")
-                .data(n.to_string()))
+                .data(n.to_string())))
         }
     });
     // ADR-0083 half 2: merge in the subtree (descendant) deliveries, live-only —
@@ -3947,19 +4109,19 @@ mod cors_tests {
 
         // 1. Unset → no layer.
         std::env::remove_var(VAR);
-        assert!(cors_layer(None, no_trusted()).is_none(), "unset env var → CORS off");
+        assert!(cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).is_none(), "unset env var → CORS off");
 
         // 2. Empty → still no layer.
         std::env::set_var(VAR, "  ");
         assert!(
-            cors_layer(None, no_trusted()).is_none(),
+            cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).is_none(),
             "empty/whitespace env var → CORS off"
         );
 
         // 3. A specific origin → a layer that emits the allow-origin header on a
         //    preflight. Drive it through a tiny router via `oneshot`.
         std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer(None, no_trusted()).expect("set env var → CORS on");
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -3999,7 +4161,7 @@ mod cors_tests {
 
         // 4. `*` → wildcard allow-origin.
         std::env::set_var(VAR, "*");
-        let layer = cors_layer(None, no_trusted()).expect("`*` → CORS on");
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), None, no_trusted()).expect("`*` → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -4034,7 +4196,7 @@ mod cors_tests {
         // all get NO allowance, and credentials are never reflected either
         // way (this layer never calls `.allow_credentials(true)`).
         std::env::set_var(VAR, "http://localhost:8090");
-        let layer = cors_layer(Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
+        let layer = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), Some(cors_secret.clone()), no_trusted()).expect("set env var → CORS on");
         let app = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer);
@@ -4219,7 +4381,7 @@ mod cors_tests {
             subject_header: Some("x-forwarded-user".into()),
             ..Default::default()
         };
-        let layer2 = cors_layer(Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
+        let layer2 = cors_layer(&origin_guard::CorsOrigins::parse(std::env::var(VAR).ok().as_deref()), Some(cors_secret.clone()), trusted).expect("set env var → CORS on");
         let app2 = axum::Router::new()
             .route("/v1", get(|| async { "ok" }))
             .layer(layer2);

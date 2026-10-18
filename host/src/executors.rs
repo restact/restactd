@@ -45,6 +45,10 @@ pub enum ObjectRepr {
     Json(std::collections::BTreeMap<String, String>),
     /// No data (object absent) or the read was denied (absent-indistinguishable).
     Absent,
+    /// The object store failed (own record unreadable, or the governing-policy
+    /// walk could not complete, restact#205): the handler answers a 5xx, never a
+    /// `404` that would misreport a fault as absence.
+    Fault,
 }
 
 /// A verb registration found at an EXACT `(object-path-pattern, verb)` key — no
@@ -323,6 +327,15 @@ pub trait Executor: Send + Sync {
     /// to answer from its own in-process `inner` rather than a worker round-trip,
     /// exactly like `object_get_blob` above.
     fn object_directly_readable(&self, object_path: &str, principal: &Principal) -> bool;
+
+    /// restact#205: did a denial of `object_path` come from the object store failing
+    /// (its own record unreadable, or the governing-policy walk could not complete)
+    /// rather than from a policy decision? The handlers call this only on a denial,
+    /// to answer `503` instead of the absent-indistinguishable `404`. Default `false`
+    /// (an executor with no store of its own has no such fault).
+    fn object_governance_fault(&self, _object_path: &str) -> bool {
+        false
+    }
 
     /// ADR-0108 D7: the `readers:<path>` resolver — may exactly `principal` read
     /// `object_path` right now? Live, fail closed on any store error (with a

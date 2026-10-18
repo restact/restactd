@@ -50,6 +50,7 @@ mod types;
 // `impl WasmtimeExecutor` over `super`'s items (`use super::*`). What stays in
 // this parent is the execution *engine*: the bindgen world, `HostState` + its
 // `Host` impls, `ExecCtx`, and `invoke_core`/`run_tree`/`instantiate_and_call`.
+mod clocks;
 mod data;
 mod deploy;
 mod executor_impl;
@@ -74,6 +75,7 @@ pub use types::*;
 // an `&ExecCtx`, never a `WasmtimeExecutor` — see the narrow-accessors block above),
 // so it needs this precondition type; `data` is otherwise a private submodule.
 pub(crate) use data::WritePrecondition;
+pub(crate) use data::capture_store_fault;
 
 /// A native (host-implemented) verb body (ADR-0052): a host Rust closure invoked
 /// with a [`NativeCtx`] (the trusted analogue of a wasm guest's capabilities), it
@@ -130,6 +132,8 @@ struct ScriptRuntime {
 #[derive(Clone)]
 pub(crate) struct ExecCtx {
     engine: Engine,
+    /// ADR-0119: the host-owned verified compile cache; `None` compiles every component.
+    compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
     linker: Arc<Linker<HostState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
     registry: Arc<Registry>,
@@ -374,8 +378,7 @@ impl ExecCtx {
             return Ok(p.clone());
         }
         let bytes = self.load_blob(sha)?;
-        let component = Component::from_binary(&self.engine, &bytes)
-            .map_err(|e| InvokeError::Trap(e.to_string()))?;
+        let component = self.load_component(&bytes).map_err(|e| InvokeError::Trap(e.to_string()))?;
         let ip = self
             .linker
             .instantiate_pre(&component)
@@ -385,6 +388,12 @@ impl ExecCtx {
         );
         cache.insert(sha.to_string(), pre.clone());
         Ok(pre)
+    }
+
+    /// Compile component bytes through the ADR-0119 verified disk cache when one is configured.
+    /// The only way a component is compiled (D1).
+    fn load_component(&self, bytes: &[u8]) -> anyhow::Result<Component> {
+        crate::compile_cache::load_component(self.compile_cache.as_deref(), &self.engine, bytes)
     }
 
     /// The registered runtime for a source media type (ADR-0024), if any.
@@ -930,6 +939,26 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             );
                             return Ok(());
                         }
+                        // ADR-0094 amendment item 6 / restact#327: the connector birth
+                        // rule, after the admission gate above. A bound `set` never
+                        // carries `$policy` (R2), so a create under the declared
+                        // connector prefix always refuses: drop the write, best-effort
+                        // like the other commit-time refusals.
+                        if let Some(e) = crate::egress::connector_birth_refusal(
+                            ctx.egress_connector_prefix.as_deref(),
+                            &d.object_path,
+                            true,
+                            None,
+                        ) {
+                            let object_path_esc = crate::egress::escape_field(&d.object_path);
+                            tracing::warn!(
+                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                                "warning: dropped bound object.set create of '{}' ({}: it must be born governed)",
+                                object_path_esc,
+                                e.code
+                            );
+                            return Ok(());
+                        }
                     }
                     for name in &d.wrote_instance {
                     if let Some(v) = d.instance_attrs.get(name) {
@@ -1200,9 +1229,23 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             &merged,
                             &incoming,
                             &effective,
-                            false,
-                            false,
+                            data::WriteFlags::default(),
                         )
+                    })
+                    // ADR-0094 amendment item 6 / restact#327: the connector birth
+                    // rule, AFTER the authorization gates (an unauthorized writer
+                    // never learns the prefix). A verb never carries `$policy`, so
+                    // a create under the prefix always refuses and discards the set.
+                    .and_then(|()| {
+                        match crate::egress::connector_birth_refusal(
+                            ctx.egress_connector_prefix.as_deref(),
+                            op,
+                            created,
+                            incoming.get("$policy").map(String::as_str),
+                        ) {
+                            Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
+                            None => Ok(()),
+                        }
                     })
                 {
                     drop(effective);
@@ -1670,6 +1713,7 @@ impl HostState {
             let effective = ctx.effective_object_policy(&path, &buf.attrs);
             let checked = ctx
                 .check_creation_gate(&path, &buf.attrs, &self.principal, incoming.contains_key("$policy"))
+                .and_then(|()| effective.require_resolved())
                 .and_then(|()| {
                     data::check_object_write(
                         &ctx.registry,
@@ -1678,9 +1722,15 @@ impl HostState {
                         &buf.attrs,
                         &incoming,
                         &effective,
-                        false,
-                        buf.pending_create,
+                        data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
                     )
+                })
+                // ADR-0094 amendment item 6 / restact#327: refused HERE, at the call,
+                // AFTER the authorization gates (no existence oracle for the prefix),
+                // so the guest sees `connector-birth-ungoverned` instead of losing
+                // the write silently; the commit-time recheck is the race backstop.
+                .and_then(|()| {
+                    ctx.connector_birth_check(&path, !buf.attrs.contains_key("$owner"))
                 });
             if let Err(e) = checked {
                 return Err(invoke_error_to_ie(e));
@@ -1815,6 +1865,7 @@ impl rest_act::plugin::object::Host for HostState {
             }
             Err(Deny::Forbidden(m)) => Err(ie("forbidden", m)),
             Err(Deny::PropertyFinal(m)) => Err(ie("property-final", m)),
+            Err(Deny::Refused { code, detail }) => Err(ie(&code, detail)),
         }
     }
 
@@ -2389,9 +2440,9 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
         // must be exhaustive.
         InvokeError::Remote { code, detail, .. } => ie(&code, detail),
         InvokeError::Trap(m) => ie("trap", m),
-        // ADR-0087: the mediated mount is only reachable from the HTTP data
-        // plane (`data_plane.rs`), never from a guest's composed sub-invocation
-        // — this arm exists only so the match stays exhaustive.
+        // A store fault or unresolvable governing policy (restact#205) reaches a
+        // guest through the synchronous `set-at` and `require_resolved` in
+        // `buffer_foreign_set`; ADR-0087's mount backend outage is HTTP-only.
         InvokeError::Unavailable(m) => ie("unavailable", m),
         // A host rule's own reserved code, honored verbatim (ADR-0094's
         // creating-write rule) — the same shape a guest's structured error takes.
@@ -2766,7 +2817,7 @@ fn invoke_core(
                 None
             };
             let state = HostState {
-                wasi: WasiCtxBuilder::new().build(),
+                wasi: clocks::verb_wasi_ctx(),
                 table: ResourceTable::new(),
                 max_memory: dv.limits.memory_bytes,
                 oom: false,

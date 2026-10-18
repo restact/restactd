@@ -427,7 +427,7 @@ impl WasmtimeExecutor {
         let pre = self.ctx.pre_for_sha(runner_sha)?;
         let deadline = (limits.wall_clock_ms / self.ctx.tick_ms).max(1);
         let state = HostState {
-            wasi: WasiCtxBuilder::new().build(),
+            wasi: super::clocks::verb_wasi_ctx(),
             table: ResourceTable::new(),
             max_memory: limits.memory_bytes,
             oom: false,

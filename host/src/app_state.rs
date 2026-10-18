@@ -103,6 +103,10 @@ impl<V> BoundedMap<V> {
 }
 
 pub(crate) struct AppState {
+    /// ADR-0117 D1: the parsed `RESTACT_ALLOWED_HOSTS`; the Host guard reads it.
+    pub(crate) host_allowlist: crate::origin_guard::HostAllowlist,
+    /// ADR-0117 D3: the parsed `RESTACT_CORS_ALLOW_ORIGIN`, shared with `cors_layer`.
+    pub(crate) cors_origins: crate::origin_guard::CorsOrigins,
     /// Is delegation live on this node (ADR-0109 D12): the `RESTACT_DELEGATION`
     /// switch is not off AND the node can sign. `serve()` computes it once;
     /// `grants::delegation_live` (also checking `jwt_secret`), the stock router's

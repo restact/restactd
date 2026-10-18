@@ -52,7 +52,7 @@ one.
   9181+ so they don't reap a `run-host` host on 9180); their cleanup is port-scoped, never
   `pkill -f`, and they exit 2 if a non-restact process holds the port (restact#300).
 - **Guests build with `cargo-component`** (target `wasm32-wasip2`); `examples/` and `sdk/` are
-  **excluded from the Cargo workspace** (the workspace is `host` + `conformance` + `mcp` — the
+  **excluded from the Cargo workspace** (the workspace is `host` + `host/cwasm` (the one reviewed `unsafe`, ADR-0119) + `conformance` + `mcp` — the
   vendored verbsmith MCP bridge, see `mcp/CLAUDE.md` — + `demo/tabularasa`, the presentation-verbs demo, ADR-0056).
 - **The `restact-sdk` crate** (`sdk/rust/`, ADR-0036) is the ergonomic alternative to hand-managing a
   `bindings` module: a verb is a `cdylib` depending on `restact-sdk`, implementing the `Verb` trait +
@@ -127,7 +127,8 @@ below are the ones a session can break by not knowing them:
 - **M3 posture.** Once ANY auth is configured (HS256, OIDC or a trusted identity header), an anonymous caller may not
   mutate (deploy, `:verb` management writes, data-plane PUT/PATCH/DELETE return `401`); reads and
   public action invocation stay open. With no auth configured the deployment is intentionally
-  open.
+  open. The subject `anonymous` is reserved: a credential naming it is refused `401`, and a
+  stored grant whose subject is `anonymous` never yields a delegated principal.
 - **PostgreSQL is fail-safe on TLS.** `RESTACT_DATABASE_URL` defaults to `sslmode=require`; the
   downgradeable modes (`disable`/`allow`/`prefer`) are refused unless
   `RESTACT_PG_ALLOW_PLAINTEXT=1`, a loopback/dev opt-out.
@@ -136,6 +137,10 @@ below are the ones a session can break by not knowing them:
   entry is fatal without `RESTACT_EGRESS_ALLOW_LOOPBACK`.
 - **`RESTACT_TRUSTED_IDENTITY_HEADER` is unsigned.** It is safe only when restact is reachable
   solely through the proxy that sets it.
+- **Host allowlist and cross-origin checks (ADR-0117).** Every request's `Host` must be
+  `localhost`, `127.0.0.1`, `[::1]` or in `RESTACT_ALLOWED_HOSTS` (else `403`); a non-loopback
+  `RESTACT_BIND` without that variable refuses to start. Unsafe methods and all of `/mcp` refuse a
+  browser cross-origin request unless its origin is in `RESTACT_CORS_ALLOW_ORIGIN`.
 - **`RESTACT_BIND` defaults to loopback** (`127.0.0.1:8080`); set `0.0.0.0:8080` to expose.
 
 The reference host also unconditionally serves `GET /openapi.json` — a generated OpenAPI 3.1

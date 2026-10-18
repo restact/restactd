@@ -337,7 +337,7 @@ bindings::export!(Component with_types_in bindings);
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_frame, FRAME_RUN, FRAME_VALIDATE};
+    use super::{parse_frame, run, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
 
     /// Build a frame exactly as the host's `frame()` does, for round-trip tests.
     fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
@@ -377,5 +377,33 @@ mod tests {
         oob.extend_from_slice(&100u32.to_le_bytes());
         oob.extend_from_slice(b"short");
         assert!(parse_frame(&oob).is_err());
+    }
+
+    /// restact#198: the names a Python verb can resolve are exactly the externals plus the
+    /// `obj`/`caller` dataclasses (see `run`'s NameLookup arm). Adding one is a TCB change.
+    #[test]
+    fn external_names_are_pinned() {
+        assert_eq!(EXTERNALS, &["log", "compose", "publish"]);
+    }
+
+    /// restact#198: ambient-authority builtins and imports are refused (never reach the host).
+    #[test]
+    fn ambient_authority_names_and_imports_are_refused() {
+        for body in [
+            "return open('/etc/passwd').read()",
+            "return __import__('os')",
+            "return exec('1')",
+            "return eval('1')",
+            "import time\n    return str(time.time())",
+            "import socket\n    return 'x'",
+            "import subprocess\n    return 'x'",
+        ] {
+            let script = format!("def invoke(i):\n    {body}\n");
+            let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {body}"));
+            assert_eq!(e.code, "script-error", "{body}: {e:?}");
+            assert!(e.message.contains("Error") || e.message.contains("unsupported"), "{body}: not a refusal: {e:?}");
+        }
+        // Positive control: the same entry shape works when the script is benign.
+        assert_eq!(run(b"def invoke(i):\n    return 'ok'\n", b"").unwrap(), b"ok");
     }
 }

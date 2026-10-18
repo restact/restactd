@@ -153,6 +153,10 @@ jobs:
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # Compiles host/cwasm with --profile check, so it lives here and not in `static`;
+      # clippy below reuses the wasmtime metadata it builds.
+      - name: the one unsafe call stays the one reviewed call in host/cwasm (ADR-0119 D7)
+        run: make check-unsafe
       - name: clippy (workspace, warnings are errors)
         run: cargo clippy --workspace --all-targets -- -D warnings
       # The `openbao` feature has its own lint surface (secrets_openbao.rs); the
@@ -169,6 +173,7 @@ jobs:
         run: |
           cargo build --release --target wasm32-wasip2 --manifest-path examples/word-count-sdk/Cargo.toml
           cargo build --release --target wasm32-wasip2 --manifest-path examples/summarize-sdk/Cargo.toml
+          cargo build --release --target wasm32-wasip2 --manifest-path examples/clock-probe-sdk/Cargo.toml
       # The examples cover only the plugin + plugin-compose worlds; compile the SDK
       # under ALL world feature combos so the object / plugin-object-compose /
       # plugin-object-event `generate!` arms + per-world export-macro wiring are
@@ -186,7 +191,7 @@ jobs:
         # at 0775 and secrets.rs::check_secure_permissions (correctly) refuses it — five
         # file_backend tests go red for a reason that is the runner's, not the code's.
         # GitHub-hosted ubuntu has umask 022 already, so this is a no-op there.
-        run: umask 022 && cargo test --workspace
+        run: umask 022 && RESTACT_REQUIRE_SDK=1 cargo test --workspace
       # The js-runner is workspace-excluded and wasm-only, but its pure logic
       # (parse_frame / the frame contract) has host-native unit tests.
       - name: unit tests (js-runner / frame contract)
@@ -262,7 +267,7 @@ jobs:
       # (`cargo test -- a b c` runs a test matching ANY of a/b/c) picks them
       # up for free.
       - name: ADR-0095 llm conformance (JS + process-isolation) — required
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- llm message_cap description
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- llm message_cap description js_runner_verb_globals
       # ADR-0108 (verbs born private): six of these tests need the demo example
       # verb (built by build-examples.sh above) and, like every test above that
       # needs a built artifact, skip silently where it is absent -- which was
@@ -435,6 +440,17 @@ jobs:
       # build-runners step). Mirror of `make suites`.
       - name: verb self-path (ADR-0080)
         run: bash scripts/self-path-test.sh
+      # Host allowlist and cross-origin checks (ADR-0117): a forged Host and a
+      # cross-site unsafe request are refused (403) on the data plane and /mcp, the
+      # trusted-identity-header CSRF exploit is pinned, and a non-loopback bind
+      # without RESTACT_ALLOWED_HOSTS refuses to start, on BOTH backends. Needs the
+      # JS runner. Mirror of `make suites`.
+      - name: host allowlist + cross-origin checks (ADR-0117)
+        run: bash scripts/transport-test.sh
+      # Request-body transfer deadline (restact#215 a): a trickled body is cut at
+      # RESTACT_REQUEST_TIMEOUT_MS on every route, including the SSE-subscribe shape.
+      - name: request-body deadline (restact#215)
+        run: bash scripts/body-deadline-test.sh
       # Operator clean-reset (ADR-0047): deny-by-default gating (404/401/403),
       # full wipe + idempotent re-bootstrap on BOTH backends, on-disk wipe
       # verified across a restart. Needs the JS runner.

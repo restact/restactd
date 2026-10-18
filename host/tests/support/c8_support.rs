@@ -261,6 +261,29 @@ pub fn deploy_js_with_wall_ms(base: &str, bearer: &str, route: &str, kind: &str,
     r.status
 }
 
+/// Like [`deploy_js`], but with an explicit `fuel` grant. A verb that busy-waits on a
+/// wall-clock deadline pays one host clock call per iteration, so how long the default 200 M
+/// fuel lasts depends on how fast the host runtime is (it ran out near 350 ms once the dev
+/// profile optimized wasmtime, long before a 1.5 s spin finished). Such a verb is bounded by
+/// its wall budget, so grant fuel enough that the wall clock decides.
+pub fn deploy_js_with_fuel(base: &str, bearer: &str, route: &str, kind: &str, fuel: u64, src: &str) -> u16 {
+    let req = ureq::post(&format!("{base}/v1/modules"))
+        .set("Authorization", &format!("Bearer {bearer}"))
+        .set("Content-Type", "text/javascript")
+        .query("verb", route)
+        .query("kind", kind)
+        .query("lang", "text/javascript")
+        .query("fuel", &fuel.to_string());
+    let r = into_resp(req.send_string(src));
+    assert!(
+        (200..300).contains(&r.status),
+        "harness: deploying {route} ({kind}, fuel={fuel}) must succeed; got {} {}",
+        r.status,
+        r.body
+    );
+    r.status
+}
+
 // ── OTLP/JSON span readers ───────────────────────────────────────────────
 
 fn hex_field(span: &serde_json::Value, key: &str) -> String {

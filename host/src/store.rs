@@ -576,15 +576,17 @@ pub fn object_policy_marked_inherit(raw: &str) -> bool {
 }
 
 /// Is a stored `$policy` value well-formed (parses as an [`ObjectPolicyRecord`])?
-/// The data plane treats an unparseable value as the default policy; the `readers:`
-/// resolver (ADR-0108 D7) instead fails closed on it.
+/// An unparseable value is "cannot evaluate": the object plane resolves it to
+/// deny-all (restact#205) and the `readers:` resolver (ADR-0108 D7) fails closed.
 pub fn object_policy_parseable(raw: &str) -> bool {
     serde_json::from_str::<ObjectPolicyRecord>(raw).is_ok()
 }
 
 /// The object's effective policy from its attribute map: parse the reserved
-/// `$policy` attribute, or [`ObjectPolicy::default`] when absent/unparseable
-/// (fail-safe to today's behavior). Defined here so both the data plane and the
+/// `$policy` attribute, or [`ObjectPolicy::default`] when absent. An UNPARSEABLE
+/// value also yields the default here, so object-plane callers MUST screen it with
+/// [`object_policy_parseable`] first (`effective_object_policy_from` does, and denies).
+/// Defined here so both the data plane and the
 /// executor read `$policy` identically.
 pub fn object_policy_from_attrs(attrs: &BTreeMap<String, String>) -> ObjectPolicy {
     match attrs.get("$policy") {
@@ -2186,8 +2188,13 @@ impl Store for FsStore {
         // Same tripwire as `put_deployment` — `registrations.json` has the
         // identical whole-file-manifest shape and the identical risk (F-2).
         read_manifest_or_refuse::<RegistrationRecord>(&self.regs_path, "registrations")?;
-        map.insert(rec.id.clone(), rec.clone());
-        self.write_regs(&map)
+        // Write first, cache after (restact#280): a failed manifest write must never leave
+        // the cache holding a record the disk does not.
+        let mut next = map.clone();
+        next.insert(rec.id.clone(), rec.clone());
+        self.write_regs(&next)?;
+        *map = next;
+        Ok(())
     }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> {
         let mut v: Vec<RegistrationRecord> = self.regs.lock_safe().values().cloned().collect();
@@ -2200,8 +2207,11 @@ impl Store for FsStore {
             return Ok(());
         }
         read_manifest_or_refuse::<RegistrationRecord>(&self.regs_path, "registrations")?;
-        map.remove(id);
-        self.write_regs(&map)
+        let mut next = map.clone();
+        next.remove(id);
+        self.write_regs(&next)?;
+        *map = next;
+        Ok(())
     }
     fn put_grant(&self, rec: &GrantRecord) -> io::Result<()> {
         let mut map = self.grants.lock_safe();
@@ -2490,25 +2500,44 @@ impl Store for FsStore {
         let mut regs = self.regs.lock_safe();
         let mut grants = self.grants.lock_safe();
         let mut objects = self.objects.lock_safe();
+        // Disk first, caches after (restact#280): a wipe that fails part-way must not leave
+        // the caches empty while the disk still holds data (a later write would then
+        // half-commit the wipe), so on error the caches are rebuilt from what is on disk.
+        let wiped = (|| -> io::Result<()> {
+            for dir in [&self.blobs_dir, &self.state_dir] {
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_file() {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+            }
+            for f in [&self.manifest_path, &self.regs_path, &self.grants_path, &self.objects_path] {
+                match fs::remove_file(f) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = wiped {
+            if let Ok(v) = read_manifest_or_refuse::<DeploymentRecord>(&self.manifest_path, "deployments") {
+                *manifest = v.into_iter().map(|r| (r.route.clone(), r)).collect();
+            }
+            if let Ok(v) = read_manifest_or_refuse::<RegistrationRecord>(&self.regs_path, "registrations") {
+                *regs = v.into_iter().map(|r| (r.id.clone(), r)).collect();
+            }
+            if let Ok(v) = read_manifest_or_refuse::<GrantRecord>(&self.grants_path, "grants") {
+                *grants = v.into_iter().map(|r| (r.id.clone(), r)).collect();
+            }
+            *objects = read_object_index(&self.objects_path);
+            return Err(e);
+        }
         manifest.clear();
         regs.clear();
         grants.clear();
         objects.clear();
-        for dir in [&self.blobs_dir, &self.state_dir] {
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    fs::remove_file(entry.path())?;
-                }
-            }
-        }
-        for f in [&self.manifest_path, &self.regs_path, &self.grants_path, &self.objects_path] {
-            match fs::remove_file(f) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
         // The wipe emptied the index on disk; retire the cached parse with it
         // (ADR-0077 amendment 2) — an emptied store must stop listing objects.
         let generation = self.bump_index_gen();
@@ -4832,5 +4861,94 @@ mod tests {
         assert_eq!(store.deployments().unwrap().len(), 1);
         let reopened = FsStore::open(dir.path()).unwrap();
         assert!(reopened.deployment("ws/o:v").unwrap().is_some(), "and the disk still has it");
+    }
+
+    // ---- restact#280: registration writes and wipe_all keep the cache honest ----
+
+    /// `put_registration` whose manifest write fails must leave reads exactly as they were: a
+    /// "failed" (500) registration may not be readable, nor get persisted by the next
+    /// successful registration write (where a failed schedule would silently become durable).
+    #[test]
+    fn fs_put_registration_write_failure_leaves_reads_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_registration(&sample_registration("sch-old")).unwrap();
+        let Some(r) = with_unwritable_dir(dir.path(), || {
+            store.put_registration(&sample_registration("sch-phantom"))
+        }) else {
+            eprintln!("  (skip) the data dir is writable despite 0555 (running as root)");
+            return;
+        };
+        assert!(r.is_err(), "precondition: the registration manifest write fails");
+        let ids: Vec<String> = store.registrations().unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec!["sch-old".to_string()], "a failed put leaves no phantom registration readable");
+        // The next successful write must not smuggle the failed record to disk.
+        store.put_registration(&sample_registration("sch-next")).unwrap();
+        let reopened = FsStore::open(dir.path()).unwrap();
+        let mut disk: Vec<String> = reopened.registrations().unwrap().into_iter().map(|r| r.id).collect();
+        disk.sort();
+        assert_eq!(disk, vec!["sch-next".to_string(), "sch-old".to_string()], "the failed record was persisted by a later write");
+    }
+
+    /// `delete_registration` whose manifest write fails must leave the record readable: a
+    /// dropped cache entry would let the next write silently persist the deletion.
+    #[test]
+    fn fs_delete_registration_write_failure_leaves_reads_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.put_registration(&sample_registration("sch-1")).unwrap();
+        store.put_registration(&sample_registration("sch-2")).unwrap();
+        let Some(r) = with_unwritable_dir(dir.path(), || store.delete_registration("sch-1")) else {
+            eprintln!("  (skip) the data dir is writable despite 0555 (running as root)");
+            return;
+        };
+        assert!(r.is_err(), "precondition: the registration manifest write fails");
+        assert_eq!(store.registrations().unwrap().len(), 2, "a failed delete leaves the record readable");
+        // A later successful write must not persist the failed deletion.
+        store.put_registration(&sample_registration("sch-3")).unwrap();
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.registrations().unwrap().len(), 3, "the failed delete was persisted by a later write");
+    }
+
+    /// A `wipe_all` that fails part-way (a blob cannot be removed) must not leave the caches
+    /// empty while the disk still holds the data: reads must agree with what a restart would see.
+    #[test]
+    fn fs_wipe_all_failure_leaves_reads_agreeing_with_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        let bytes = b"component bytes";
+        store.put_blob(&sha256_hex(bytes), bytes).unwrap();
+        store.put_deployment(&sample_deployment("things:poke")).unwrap();
+        store.put_registration(&sample_registration("sch-1")).unwrap();
+        store.put_grant(&grant_fixture("g-1")).unwrap();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("k".to_string(), "v".to_string());
+        store.put_attrs("things/1", &attrs).unwrap();
+        let Some(r) = with_unwritable_dir(&dir.path().join("blobs"), || store.wipe_all()) else {
+            eprintln!("  (skip) the data dir is writable despite 0555 (running as root)");
+            return;
+        };
+        assert!(r.is_err(), "precondition: removing the blob fails, so wipe_all fails");
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.deployments().unwrap().len(),
+            reopened.deployments().unwrap().len(),
+            "live deployments disagree with the disk after a failed wipe"
+        );
+        assert_eq!(
+            store.registrations().unwrap().len(),
+            reopened.registrations().unwrap().len(),
+            "live registrations disagree with the disk after a failed wipe"
+        );
+        assert_eq!(
+            store.grants().unwrap().len(),
+            reopened.grants().unwrap().len(),
+            "live grants disagree with the disk after a failed wipe"
+        );
+        assert_eq!(
+            store.list_objects().unwrap(),
+            reopened.list_objects().unwrap(),
+            "the live object index disagrees with the disk after a failed wipe"
+        );
     }
 }

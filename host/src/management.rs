@@ -172,8 +172,8 @@ pub(crate) enum GateDecision {
 /// operator configured nobody may. An anonymous-open host (no auth) is unchanged:
 /// every caller is the same anonymous principal, so there is no one to protect.
 /// The detail names the reason without revealing the operator matcher.
-pub(crate) fn root_scope_gate(state: &AppState, principal: &Principal, route: &str) -> Option<GateDecision> {
-    root_scope_decision(state.auth_configured(), state.reset_policy.as_deref(), principal, route)
+pub(crate) fn root_scope_gate(state: &AppState, principal: &Principal, delegated: bool, route: &str) -> Option<GateDecision> {
+    root_scope_decision(state.auth_configured(), state.reset_policy.as_deref(), principal, delegated, route)
 }
 
 /// Root scope, decided by the registry's OWN parse (`concrete_ancestor`, which
@@ -186,9 +186,13 @@ fn is_root_scope(route: &str) -> bool {
     crate::registry::concrete_ancestor(route).is_none()
 }
 
-/// The operator: the `RESTACT_ADMIN_RESET` matcher, never a path-scoped sub-token.
-fn is_operator(operator: Option<&[Subject]>, principal: &Principal) -> bool {
-    principal.sub_scope.is_none()
+/// The operator: the `RESTACT_ADMIN_RESET` matcher, never a path-scoped sub-token and
+/// never a DELEGATED request (restact#285, ADR-0109 D7): a delegated principal carries
+/// the grant subject's identity, but host administration is not delegable, so a grant
+/// whose subject matches the operator matcher confers no operator privilege on its actor.
+fn is_operator(operator: Option<&[Subject]>, principal: &Principal, delegated: bool) -> bool {
+    !delegated
+        && principal.sub_scope.is_none()
         && operator.is_some_and(|subs| subs.iter().any(|s| s.matches(principal, "")))
 }
 
@@ -215,6 +219,7 @@ fn root_scope_decision(
     auth_configured: bool,
     operator: Option<&[Subject]>,
     principal: &Principal,
+    delegated: bool,
     route: &str,
 ) -> Option<GateDecision> {
     let (_object_path, verb) = crate::wasm_exec::split_route(route);
@@ -225,7 +230,7 @@ fn root_scope_decision(
     {
         return None;
     }
-    if is_operator(operator, principal) {
+    if is_operator(operator, principal, delegated) {
         return None;
     }
     Some(GateDecision::Reject {
@@ -244,10 +249,10 @@ fn root_scope_decision(
 /// resolved registry-wide, so declaring one on ANY verb at root scope would
 /// reshape every object's reads and writes. On an auth-on host only the operator
 /// may declare properties there.
-fn root_props_decision(state: &AppState, principal: &Principal, route: &str) -> Option<GateDecision> {
+fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool, route: &str) -> Option<GateDecision> {
     if !state.auth_configured()
         || !is_root_scope(route)
-        || is_operator(state.reset_policy.as_deref(), principal)
+        || is_operator(state.reset_policy.as_deref(), principal, delegated)
     {
         return None;
     }
@@ -971,7 +976,7 @@ async fn upload_module_inner(
             }
         }
         if let Some(GateDecision::Reject { status, code, detail }) =
-            root_scope_decision(root_gate_auth, root_gate_operator.as_deref(), &who, &verb)
+            root_scope_decision(root_gate_auth, root_gate_operator.as_deref(), &who, deleg.is_some(), &verb)
         {
             return Err(GateOrDeploy::Gate { status, code, detail });
         }
@@ -1024,8 +1029,10 @@ async fn upload_module_inner(
         })
         .map_err(GateOrDeploy::Deploy)?;
         if let Some(obj) = auto_obj {
-            let put = crate::delegation::with_request_actor(req_actor, || {
-                exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None)
+            let (put, cause) = crate::wasm_exec::capture_store_fault(|| {
+                crate::delegation::with_request_actor(req_actor, || {
+                    exec.object_put(&obj, &who, std::collections::BTreeMap::new(), None)
+                })
             });
             if let Err(e) = put {
                 // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix B-2(a)):
@@ -1040,7 +1047,12 @@ async fn upload_module_inner(
                 // (`escape_for_audit`, never `.to_string()` echoed raw) so
                 // every embedded newline anywhere in it is closed.
                 let obj = crate::egress::escape_field(&obj);
-                let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
+                // restact#205: the store-fault cause (operators need it) rides this one record.
+                let e = match cause {
+                    Some(c) => format!("{e}: {c}"),
+                    None => e.to_string(),
+                };
+                let e = crate::egress::escape_for_audit(&e).into_owned();
                 tracing::warn!(
                     target: crate::telemetry::facade::TARGET_MGMT,
                     "warning: auto-create object '{obj}' failed: {e}"
@@ -1274,7 +1286,7 @@ fn property_op_locked(
     // and policy/props writes are not code introduction and stay as they were.
     if matches!((prop, method), ("code", &Method::PUT) | ("rollback", &Method::POST)) {
         if let Some(GateDecision::Reject { status, code, detail }) =
-            root_scope_gate(state, principal, route)
+            root_scope_gate(state, principal, deleg.is_some(), route)
         {
             return problem(status, code, detail, route);
         }
@@ -1282,7 +1294,7 @@ fn property_op_locked(
     // restact#279 review N1 (root vector): declaring data properties at root scope.
     if matches!((prop, method), ("props", &Method::PUT)) {
         if let Some(GateDecision::Reject { status, code, detail }) =
-            root_props_decision(state, principal, route)
+            root_props_decision(state, principal, deleg.is_some(), route)
         {
             return problem(status, code, detail, route);
         }
@@ -1295,7 +1307,7 @@ fn property_op_locked(
     let operator_root_delete = matches!((prop, method), ("code", &Method::DELETE))
         && state.auth_configured()
         && is_root_scope(route)
-        && is_operator(state.reset_policy.as_deref(), principal);
+        && is_operator(state.reset_policy.as_deref(), principal, deleg.is_some());
     if is_verb_mutation && !operator_root_delete {
         let enforce_ancestor_ownership = prop != "rollback";
         match object_binding_gate(
@@ -2328,7 +2340,7 @@ mod root_scope_predicate_tests {
         let sub = principal("ops", Some(SubScope { prefix: "ws/1".into(), read_only: true }));
         for route in [":get", ":onCreate", "{id}:get", "{id}/x:onCreate"] {
             assert!(
-                is_refused(root_scope_decision(true, Some(&op), &sub, route)),
+                is_refused(root_scope_decision(true, Some(&op), &sub, false, route)),
                 "sub-token carrying the operator's subject must be refused at '{route}'"
             );
         }
@@ -2340,10 +2352,22 @@ mod root_scope_predicate_tests {
         let plain = principal("ops", None);
         for route in [":get", ":onCreate", "{id}:get", "{id}/x:onCreate"] {
             assert!(
-                root_scope_decision(true, Some(&op), &plain, route).is_none(),
+                root_scope_decision(true, Some(&op), &plain, false, route).is_none(),
                 "the operator proper must pass at '{route}'"
             );
         }
-        assert!(is_refused(root_scope_decision(true, Some(&op), &principal("carol", None), ":get")));
+        assert!(is_refused(root_scope_decision(true, Some(&op), &principal("carol", None), false, ":get")));
+    }
+
+    /// restact#285: the operator's subject on a DELEGATED request is not the operator.
+    #[test]
+    fn a_delegated_request_whose_subject_matches_the_operator_is_refused_at_root_scope() {
+        let op = operator();
+        let plain = principal("ops", None);
+        for route in [":get", ":onCreate", "{id}:get", "{id}/x:onCreate"] {
+            assert!(is_refused(root_scope_decision(true, Some(&op), &plain, true, route)), "'{route}'");
+        }
+        assert!(!is_operator(Some(&op), &plain, true));
+        assert!(is_operator(Some(&op), &plain, false));
     }
 }

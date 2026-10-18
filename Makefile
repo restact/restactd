@@ -137,6 +137,11 @@ secrets-scan: ## gitleaks over HEAD's whole history, as CI's supply-chain job ru
 check-toolchain-pin: ## Guard: mise.toml rust == rust-toolchain.toml channel, Cargo.toml rust-version == its major.minor
 	./scripts/check-toolchain-pin.sh
 
+.PHONY: check-unsafe
+check-unsafe: ## Guard: one allow(unsafe_code), counted by rustc, in host/cwasm; none in host/src (ADR-0119 D7)
+	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe.sh
+	CHECK_UNSAFE_TARGET_DIR=$(CURDIR)/target ./scripts/check-unsafe-selftest.sh
+
 .PHONY: check-bin-name
 check-bin-name: ## Fail unless the host binary is named restactd
 	@cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); assert any(t["name"]=="restactd" and "bin" in t["kind"] for p in m["packages"] for t in p["targets"]), "restactd bin missing"'
@@ -169,7 +174,7 @@ STATIC_GATES := check-toolchain-pin check-old-name check-bin-name check-sdk-wit 
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
 
 .PHONY: ci
-ci: $(STATIC_GATES) clippy clippy-otel test test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) check-unsafe clippy clippy-otel test test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -236,9 +241,17 @@ cas-test: build ## Atomic conditional writes (If-Match) + verb-tier compare-and-
 query-test: build ## Verb-tier object query (obj.query): order/predicate pushdown, cursor paging, per-call limit cap, ACL parity, both backends (ADR-0071)
 	./scripts/query-test.sh
 
+.PHONY: transport-test
+transport-test: build ## Host allowlist + cross-origin checks + non-loopback bind interlock, both backends (ADR-0117)
+	./scripts/transport-test.sh
+
 .PHONY: self-path-test
 self-path-test: build ## Verb self-path (obj.path()): concrete-not-pattern, unbound/deny none, composition/runs-as-owner/accessor/hook corner cases, both backends (ADR-0080)
 	./scripts/self-path-test.sh
+
+.PHONY: body-deadline-test
+body-deadline-test: build ## Request-body transfer deadline: a trickled body is cut on every route incl. the SSE-subscribe shape, permits returned, bodyless stream stays exempt, both backends (restact#215)
+	./scripts/body-deadline-test.sh
 
 .PHONY: reset-test
 reset-test: ## Operator clean-reset (POST /admin/reset): gating, wipe + reseed, both backends (ADR-0047)
@@ -258,7 +271,7 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 
 .PHONY: suites
 suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
-	RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- llm message_cap description
+	RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- llm message_cap description js_runner_verb_globals
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
@@ -275,6 +288,8 @@ suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/bindin
 	./scripts/cas-test.sh
 	./scripts/query-test.sh
 	./scripts/self-path-test.sh
+	./scripts/transport-test.sh
+	./scripts/body-deadline-test.sh
 	./scripts/reset-test.sh
 	./scripts/checkpoint-test.sh
 	./scripts/persistence-test.sh
@@ -371,7 +386,7 @@ docker-build-pg: ## Build the image with the optional PostgreSQL backend (ADR-00
 	docker build --build-arg WITH_PG=true -t $(IMAGE):$(TAG)-pg .
 
 .PHONY: docker-run
-docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it), persisting to volume $(DATA_VOL), with the built-in site
+docker-run: ## Run the image in the foreground, $(PORT) -> 8080 (default loopback only; PORT=0.0.0.0:8080 exposes it; the image answers only to Host localhost, 127.0.0.1 and [::1] by default; set RESTACT_ALLOWED_HOSTS in the container environment for other names), persisting to volume $(DATA_VOL), with the built-in site
 	docker run --rm -p $(PORT):8080 -v $(DATA_VOL):/data -e RESTACT_BUILTIN_SITE=1 --name $(CONTAINER) $(IMAGE):$(TAG)
 
 .PHONY: docker-run-d

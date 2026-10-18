@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Guard (ADR-0119 D7, amending ADR-0022): the workspace's ONE `unsafe` call lives in the
+# `restact-cwasm` crate (host/cwasm), behind exactly one `#[allow(unsafe_code)]`.
+#   - host/cwasm/src carries exactly one `allow(unsafe_code)` (a second needs another visible
+#     allow and a review, so any other count fails);
+#   - that allow is next to a `SAFETY:` comment;
+#   - host/src has none, and no `unsafe` block/fn/impl in non-comment code;
+#   - host/Cargo.toml still inherits the workspace lints (so `unsafe_code = "forbid"` holds there)
+#     and does not override unsafe_code;
+#   - host/cwasm sets `unsafe_code = "deny"` (not allow, not forbid-less) in its own [lints].
+# Run via `make check-unsafe`; CI's lint-test job and `make ci` run it. Exits non-zero on drift.
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+fail=0
+err() { echo "check-unsafe: $*" >&2; fail=1; }
+
+CW="${CHECK_UNSAFE_CWASM_DIR:-host/cwasm}"
+if [ ! -f "$CW/Cargo.toml" ] || [ ! -d "$CW/src" ]; then
+  err "$CW is not the restact-cwasm crate (Cargo.toml and src/ missing, ADR-0119 D7)"
+else
+  # Every .rs file under the crate directory (not just src/, so a #[path] module is covered):
+  # exactly one allow/expect(unsafe_code) attribute (multiline, combined lists included) and
+  # exactly one `unsafe` token in code (comments, strings and char literals stripped); the
+  # manifest's own [lints.rust] table, read table by table, must say unsafe_code = "deny".
+  python3 - "$CW" <<'PY' || fail=1
+import re, sys, pathlib
+try:
+    import tomllib
+except ImportError:
+    print("check-unsafe: python3 tomllib (3.11+) is required", file=sys.stderr); sys.exit(1)
+root = pathlib.Path(sys.argv[1])
+bad = []
+
+literals = []
+
+def strip(src):
+    """Blank out comments, string/char/raw-string literals (keeping newlines)."""
+    out, i, n = [], 0, len(src)
+    while i < n:
+        c = src[i]
+        if src.startswith("//", i):
+            j = src.find("\n", i); j = n if j < 0 else j
+            out.append(" " * (j - i)); i = j
+        elif src.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith("/*", j): depth += 1; j += 2
+                elif src.startswith("*/", j): depth -= 1; j += 2
+                else: j += 1
+            out.append(re.sub(r"[^\n]", " ", src[i:j])); i = j
+        elif re.match(r'c"|cr#*"', src[i:i+8]) and (i == 0 or not (src[i-1].isalnum() or src[i-1] == "_")):
+            # C string literals: the crate uses none, and a lexer that mis-sizes one can be
+            # desynchronised to hide code, so any occurrence fails the guard outright.
+            literals.append(i)
+            out.append(c); i += 1
+        elif (m := re.match(r'b?r(#*)"', src[i:])) and (i == 0 or not (src[i-1].isalnum() or src[i-1] == "_")):
+            end = '"' + m.group(1)
+            j = src.find(end, i + m.end()); j = n if j < 0 else j + len(end)
+            out.append(re.sub(r"[^\n]", " ", src[i:j])); i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            j = min(j + 1, n)
+            out.append(re.sub(r"[^\n]", " ", src[i:j])); i = j
+        elif c == "'" and (m := re.match(r"'(\\.[^']*|[^\\'])'", src[i:])):
+            out.append(" " * m.end()); i += m.end()
+        else:
+            out.append(c); i += 1
+    return "".join(out)
+
+allows = unsafes = 0
+lits = paths = 0
+safety = False
+for f in sorted(root.rglob("*.rs")):
+    if "target" in f.relative_to(root).parts:
+        continue
+    raw = f.read_text()
+    safety = safety or "SAFETY:" in raw
+    code = strip(raw)
+    allows += len(re.findall(r"\bunsafe_code\b", code))
+    paths += len(re.findall(r"#\s*!?\s*\[\s*path\b|\binclude(?:_str|_bytes)?\s*!", code))
+    lits += len(literals); literals.clear()
+    unsafes += len(re.findall(r"\bunsafe\b", code))
+if allows != 1: bad.append(f"{allows} `unsafe_code` tokens under {root}; exactly one (the allow) is permitted")
+if paths: bad.append("#[path] or include! in the crate: code outside the guarded tree could be compiled in")
+if lits: bad.append("a C string literal in the crate; the guard lexer cannot size them safely")
+if unsafes != 1: bad.append(f"{unsafes} `unsafe` tokens in code under {root}; exactly one is permitted")
+if not safety: bad.append(f"no SAFETY: comment under {root}")
+man = tomllib.loads((root / "Cargo.toml").read_text())
+if man.get("lints", {}).get("rust", {}).get("unsafe_code") != "deny":
+    bad.append('Cargo.toml must set [lints.rust] unsafe_code = "deny"')
+# Keys that move compiled code out of src/lib.rs's tree.
+if "path" in man.get("lib", {}): bad.append("[lib] path is not allowed")
+if "build" in man.get("package", {}): bad.append("package.build is not allowed")
+if (root / "build.rs").exists(): bad.append("build.rs is not allowed (cargo runs it without a package.build key)")
+def has_build_deps(t):
+    return any(k in t for k in ("build-dependencies", "build_dependencies"))
+if has_build_deps(man) or any(has_build_deps(t) for t in man.get("target", {}).values()):
+    bad.append("build-dependencies are not allowed")
+for kind in ("bin", "test", "example", "bench"):
+    for t in man.get(kind, []):
+        if "path" in t: bad.append(f"[[{kind}]] path is not allowed")
+for b in bad: print("check-unsafe: " + b, file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+  # The compiler counts what the lexer only approximates: compile the lib with unsafe_code
+  # FORBIDDEN and require exactly one E0453 (the one allow) and one unsafe_code diagnostic (the one
+  # block), both in src/lib.rs. `--profile check` shares the dependency metadata `make clippy`
+  # builds, so wasmtime is not compiled again; CHECK_UNSAFE_TARGET_DIR overrides the target dir.
+  if [ "$fail" = 0 ]; then
+    export CARGO_TARGET_DIR="${CHECK_UNSAFE_TARGET_DIR:-${CARGO_TARGET_DIR:-$ROOT/target}}"
+    manifest="$(cd "$CW" && pwd)/Cargo.toml"
+    wsdir="$(dirname "$(cd "$CW" && cargo locate-project --workspace --message-format plain 2>/dev/null)")"
+    jsonlog="$(mktemp)"
+    (cd "$wsdir" && cargo rustc --offline --profile check --manifest-path "$manifest" --lib \
+       --message-format=json -- -F unsafe_code >"$jsonlog" 2>/dev/null) || true
+    python3 -I - "$jsonlog" "$wsdir" "$(cd "$CW" && pwd)/src/lib.rs" <<'PY' || fail=1
+import json, sys, pathlib
+log, ws, lib = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]).resolve()
+counts = {"E0453": 0, "unsafe_code": 0}
+elsewhere = []
+for line in open(log):
+    try: m = json.loads(line)
+    except ValueError: continue
+    if m.get("reason") != "compiler-message": continue
+    msg = m["message"]; code = (msg.get("code") or {}).get("code")
+    if code not in counts: continue
+    prim = [sp for sp in msg["spans"] if sp.get("is_primary")]
+    if not prim or any((ws / sp["file_name"]).resolve() != lib for sp in prim):
+        elsewhere.append(code); continue
+    counts[code] += 1
+bad = []
+for code, n in counts.items():
+    if n != 1: bad.append(f"the compiler reports {n} {code} diagnostics in src/lib.rs; exactly one is permitted")
+if elsewhere: bad.append(f"{len(elsewhere)} unsafe_code diagnostics outside src/lib.rs ({', '.join(elsewhere)})")
+for b in bad: print("check-unsafe: " + b, file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+    rm -f "$jsonlog"
+  fi
+fi
+
+if grep -rEn 'allow\(\s*unsafe_code\s*\)' host/src >/dev/null 2>&1; then
+  err "host/src contains allow(unsafe_code): $(grep -rEln 'allow\(\s*unsafe_code\s*\)' host/src | tr '\n' ' ')"
+fi
+if grep -rEn --exclude='*_tests.rs' '(^|[^a-z_"])unsafe[[:space:]]*(\{|fn |impl )' host/src | grep -Ev ':[0-9]+:[[:space:]]*//' >/dev/null 2>&1; then
+  err "host/src contains an unsafe block/fn/impl"
+fi
+
+awk '/^\[lints\]/{f=1;next} /^\[/{f=0} f && /workspace[[:space:]]*=[[:space:]]*true/{ok=1} END{exit !ok}' host/Cargo.toml \
+  || err "host/Cargo.toml must keep [lints] workspace = true"
+grep -v '^[[:space:]]*#' host/Cargo.toml | grep -q 'unsafe_code' && err "host/Cargo.toml must not mention unsafe_code (it inherits forbid)"
+
+[ "$fail" = 0 ] && echo "check-unsafe: ok"
+exit "$fail"

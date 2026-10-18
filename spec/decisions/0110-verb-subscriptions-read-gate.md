@@ -418,10 +418,18 @@ exception. Each channel only has to surface the `404`/`403` refusal.
    are silent (D3), so the burst is bounded by the retained events no node had attempted, times the
    failing subscriptions on each event's topic. The real burst is smaller: the subscription loop's
    tap buffer holds 256 events, so a large drain lags and only its tail is evaluated.
-3. **SSE exact-topic streams are gated only when they open** (no per-event check), bounded by
-   `RESTACT_SSE_MAX_SECS` (default 1 h). On SSE, a revoked reader therefore keeps receiving a topic's
-   events until the stream next reconnects. Verb subscriptions have no lifetime bound, which is why
-   their gate must run per delivery. Bringing SSE up to the same standard is restact#308.
+3. **SSE exact-topic streams are gated at open and per delivery** (restact#308), through the same
+   `event_read_gate` as the subtree branch, so a reader revoked after open stops receiving the
+   topic's events. One carve-out, by decision: a topic-self `onDelete` carrying no pre-delete
+   snapshot (every `onDelete` on PostgreSQL, residual 1) is ADMITTED to the exact-topic subscriber,
+   who was read-gated at open. That keeps the subscriber's own object's deletion visible; a
+   snapshot that denies the subscriber still suppresses the frame. A snapshot-less `onDelete` can be
+   forged by a guest (residual 5, restact#311) and reaches a subscriber who could read the topic at
+   open and may since have lost read; the frame carries only what the forging verb chose to publish.
+   On PostgreSQL a subscriber who has since lost read still receives that real
+   `onDelete {event, object, subject}`. The replay of retained events at open re-gates only `onDelete`;
+   the open check already decided read for every other event on the topic, and gating each retained
+   event would multiply store reads by the ring size.
 4. **Adjacent gap: lifecycle hooks resolved from an ancestor.** A hook verb defined on an ancestor
    fires, as its owner, on a descendant's mutation with the payload `{event, object, subject}`
    (`wasm_exec.rs` `fire_hook` resolves up the chain). If the descendant has its own `$policy` that

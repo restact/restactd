@@ -63,13 +63,10 @@ crates already present (`serde`, `serde_json`, `sha2`, `std::fs`).
   (Sigstore + transparency log) needs external infrastructure and is not implemented
   ([ADR-0003](0003-untrusted-upload-trust-model.md)).
 - Per-tenant quotas key on the principal (`quota.rs`, [ADR-0057](0057-windowed-quota.md)).
-- There is no precompiled-`.cwasm` cache in the content store. Compilation caching is wasmtime's
-  own on-disk cache (`Cache::from_file(None)` in `wasm_exec/lifecycle.rs`), used so a
-  process-isolation worker does not recompile the QuickJS runner on every request. The server
-  produces every entry itself, and the host never accepts a precompiled artifact from a client.
-  **Known gap (restact#323):** the draft also requires a server-produced precompiled artifact's
-  integrity to be verified (e.g. by content hash) before use, and this cache does not: wasmtime's
-  cache reads the file named by the hash of the *compile inputs* without checking its content, and
-  the default per-user cache directory is writable by any process running as the same user, which
-  could plant native code. The host is not compliant with that clause until the cache is verified
-  or replaced.
+- There is no precompiled-`.cwasm` cache in the content store. The host keeps its own compile
+  cache under `RESTACT_COMPILE_CACHE_DIR`, so a process-isolation worker does not recompile the
+  QuickJS and monty runners on every request. The server produces every entry itself, seals it with
+  an HMAC and verifies it in memory before loading, and an entry that fails the check is recompiled;
+  the host never accepts a precompiled artifact from a client. wasmtime's own cache is not used
+  ([ADR-0119](0119-verified-compile-cache.md)), which closes the draft's integrity requirement for
+  precompiled artifacts (restact#323).

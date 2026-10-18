@@ -775,21 +775,23 @@ async fn f1_blob_put_on_existing_ownerless_object_never_records_an_owner() {
     }
 }
 
-/// 25. M6 (restact#254 F1 review): does a bearer whose `sub` is literally "anonymous" verify,
-/// and does the owner-equality that ruling 84 relies on then let it re-policy an ownerless
-/// object? Determined by execution (2026-10-12): YES. Such a token verifies and its `$policy`
-/// write on an ownerless object is admitted (204), because an absent owner resolves to the
-/// subject "anonymous". This pins the CURRENT behavior so a fix flips it deliberately; it is a
-/// pre-existing alias, not fixed in this PR.
+/// 25. M6 (restact#254 F1 review, flipped by restact#276): a bearer whose `sub` is literally
+/// "anonymous" used to verify, and the owner-equality that ruling 84 relies on then let it
+/// re-policy an ownerless object (an absent owner resolves to the subject "anonymous").
+/// The subject is now RESERVED: such a credential is refused `401` at authentication, so the
+/// `$policy` write never reaches the object, which is unchanged. Control: another subject's
+/// bearer authenticates (and is refused by the object's policy as a non-owner).
 #[tokio::test]
-async fn f1_m6_bearer_with_sub_anonymous_probe() {
+async fn f1_m6_bearer_with_sub_anonymous_is_refused() {
     for be in backends() {
         let st = state_on(be.store.clone());
-        let tok = token("anonymous");
         seed_ownerless(&st, "nn/10");
-        let r = call(&st, "PUT", "/v1/nn/10", Some(&tok), Some(json!({"$policy": {"write": ["owner"]}}))).await;
-        eprintln!("M6 [{}] sub=anonymous $policy write -> {} {}", be.name, r.status, r.text);
-        assert_eq!(r.status, StatusCode::NO_CONTENT, "[{}] {}", be.name, r.text);
+        let before = st.store.get_attrs("nn/10").unwrap();
+        let c = call(&st, "PUT", "/v1/nn/10", Some(&token("mallory")), Some(json!({"$policy": {"write": ["owner"]}}))).await;
+        assert_eq!(c.status, StatusCode::FORBIDDEN, "[{}] control: a non-owner's policy rewrite: {}", be.name, c.text);
+        let r = call(&st, "PUT", "/v1/nn/10", Some(&token("anonymous")), Some(json!({"$policy": {"write": ["owner"]}}))).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "[{}] {}", be.name, r.text);
+        assert_eq!(st.store.get_attrs("nn/10").unwrap(), before, "[{}] the refused request changed the object", be.name);
     }
 }
 

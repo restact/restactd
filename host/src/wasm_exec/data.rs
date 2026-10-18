@@ -153,6 +153,11 @@ impl WasmtimeExecutor {
         self.ctx.effective_object_policy(path, attrs).allows_read(principal)
     }
 
+    /// restact#205: see [`crate::executors::Executor::object_governance_fault`].
+    pub(crate) fn object_governance_fault(&self, path: &str) -> bool {
+        self.ctx.object_governance_fault(path)
+    }
+
     /// Single-read object representation (binary | JSON | absent) for a data-plane GET.
     pub fn object_get_repr(
         &self,
@@ -271,7 +276,9 @@ impl WasmtimeExecutor {
         if !is_addressable_object_path(object_path) {
             return None;
         }
-        let attrs = self.ctx.store.get_attrs(object_path).unwrap_or_default();
+        // A store error is `None` too; the handler tells it from a denial through
+        // `object_governance_fault` and answers 503 (restact#205).
+        let attrs = self.ctx.store.get_attrs(object_path).ok()?;
         // A non-existent object (no stored attrs) is indistinguishable from a denied
         // read: both `None` → 404.
         if attrs.is_empty() {
@@ -289,6 +296,9 @@ impl WasmtimeExecutor {
         // inheritance (ADR-0062) the effective policy may come from a governing
         // anchor, so a workspace owner can read the policy of a governed child.
         let eff = self.ctx.effective_object_policy(object_path, &attrs);
+        if matches!(eff.source, PolicySource::Unresolvable) {
+            return None; // handler: `object_governance_fault` -> 503
+        }
         // ADR-0100 D4: `restact.policy` — the raw
         // `$policy` READ's manage-authority gate, mirroring
         // `check_object_write`'s span for the SAME authority ("if you can
@@ -332,6 +342,7 @@ impl WasmtimeExecutor {
                 PolicySource::SelfPolicy => "self".to_string(),
                 PolicySource::Default => "default".to_string(),
                 PolicySource::Inherited(p) => p.clone(),
+                PolicySource::Unresolvable => return None, // returned above
             })
         } else {
             None
@@ -381,7 +392,10 @@ impl WasmtimeExecutor {
         // cheap to clone onto every ancestor's subtree fan-out without re-copying.
         let mut pre_delete_attrs: Option<Arc<BTreeMap<String, String>>> = None;
         self.ctx.coordinator.with_locks(&[object_path], &mut || {
-            let attrs = self.ctx.store.get_attrs(object_path).unwrap_or_default();
+            // restact#205: a store error is a fault (503), never an empty "absent".
+            let attrs = self.ctx.store.get_attrs(object_path).map_err(|_| {
+                InvokeError::Unavailable("the object store could not be read".to_string())
+            })?;
             // Atomic conditional DELETE (ADR-0061): the `If-Match` is now checked
             // INSIDE the lock against the same reloaded state the delete gate reads,
             // so a conditional delete and a racing conditional write can't both win.
@@ -409,10 +423,10 @@ impl WasmtimeExecutor {
             // denied READ minted one; a denied DELETE minted none).
             let policy_span = crate::telemetry::facade::policy_span();
             let _policy_entered = policy_span.enter();
-            let delete_allowed = self
-                .ctx
-                .effective_object_policy(object_path, &attrs)
-                .allows_delete(principal);
+            let effective = self.ctx.effective_object_policy(object_path, &attrs);
+            effective.require_resolved()?;
+            let delete_allowed = effective.allows_delete(principal);
+            drop(effective);
             if delete_allowed {
                 crate::telemetry::facade::record_policy_allow(&policy_span);
             } else {
@@ -505,7 +519,7 @@ impl WasmtimeExecutor {
                 .ctx
                 .store
                 .delete_attrs(object_path)
-                .map_err(|e| InvokeError::Trap(e.to_string()));
+                .map_err(|e| store_fault(object_path, "write", &e));
             crate::telemetry::facade::record_store_op_duration(
                 self.ctx.store.backend_tag(),
                 "delete",
@@ -581,8 +595,11 @@ impl WasmtimeExecutor {
                 .ctx
                 .store
                 .get_attrs(object_path)
-                .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
-            was_created = !fresh.contains_key("$owner");
+                .map_err(|e| store_fault(object_path, "read", &e))?;
+            // ADR-0111 D1 / restact#275: a birth is an ABSENT object, not an absent
+            // `$owner`. A legacy ownerless slot is a rotation and must not be claimed.
+            was_created = fresh.is_empty();
+            let ownerless = !fresh.contains_key("$owner");
             restamp_done = false;
             // A slot with NO own `$policy` is stamped owner-only by this write
             // whether it is a birth or not: a slot created before value-less
@@ -601,7 +618,7 @@ impl WasmtimeExecutor {
             // ordinary PUT: a mediated creation self-anchors (D6.1) because it
             // is ABOUT to establish its own `$policy` below.
             self.ctx
-                .check_creation_gate(object_path, &fresh, principal, was_created)?;
+                .check_creation_gate(object_path, &fresh, principal, ownerless)?;
 
             // D6.2/D6.3: the SAME manage-tightening gate an ordinary
             // `$policy`-bearing PUT would clear — under a marked anchor this
@@ -635,8 +652,7 @@ impl WasmtimeExecutor {
                 &fresh,
                 &probe,
                 &effective,
-                policy_write_authorized,
-                false,
+                WriteFlags { policy_write_authorized, pending_create: false },
             )?;
             drop(effective);
 
@@ -645,7 +661,9 @@ impl WasmtimeExecutor {
             // never text revealing the slot's unprotected state.
             if restamp && fresh.get("$owner").map(String::as_str) != Some(caller.as_str()) {
                 return Err(InvokeError::Forbidden(
-                    "only the owner of an unprotected secret slot may fill it".into(),
+                    "only the owner of an unprotected secret slot may fill it; an ownerless legacy slot cannot be \
+filled: delete and recreate the slot as the anchor owner"
+                        .into(),
                 ));
             }
 
@@ -666,7 +684,9 @@ impl WasmtimeExecutor {
             for (name, val) in &incoming {
                 fresh.insert(name.clone(), val.clone());
             }
-            fresh.entry("$owner".to_string()).or_insert_with(|| caller.clone());
+            if was_created {
+                fresh.entry("$owner".to_string()).or_insert_with(|| caller.clone());
+            }
             check_object_size(&fresh)?;
             // ADR-0109 D10: the mediated secrets-mount write is a committed
             // mutation too; stamped into the very map `put_attrs` writes.
@@ -674,7 +694,7 @@ impl WasmtimeExecutor {
             self.ctx
                 .store
                 .put_attrs(object_path, &fresh)
-                .map_err(|e| InvokeError::Trap(e.to_string()))?;
+                .map_err(|e| store_fault(object_path, "write", &e))?;
             restamp_done = restamp;
             Ok(())
         });
@@ -729,7 +749,7 @@ impl WasmtimeExecutor {
             .ctx
             .store
             .get_attrs(object_path)
-            .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
+            .map_err(|e| store_fault(object_path, "read", &e))?;
         if attrs.is_empty() {
             crate::secrets::audit("delete", object_path, principal.label(), audit_outcome(&InvokeError::NotFound));
             return Err(InvokeError::NotFound);
@@ -1088,12 +1108,20 @@ impl ExecCtx {
         principal: &Principal,
     ) -> Option<String> {
         for ancestor in ancestor_paths(object_path) {
-            if let Ok(attrs) = self.store.get_attrs(&ancestor) {
-                if let Some(v) = attrs.get(name) {
-                    if self.object_read_allowed(&ancestor, &attrs, principal) {
-                        return Some(v.clone());
+            match self.store.get_attrs(&ancestor) {
+                Ok(attrs) => {
+                    if let Some(v) = attrs.get(name) {
+                        if self.object_read_allowed(&ancestor, &attrs, principal) {
+                            return Some(v.clone());
+                        }
                     }
                 }
+                // restact#205: an unreadable ancestor contributes no value (it never
+                // discloses one); logged content-free.
+                Err(e) => tracing::warn!(
+                    "value inheritance skipped an unreadable ancestor of '{}': {e}",
+                    crate::egress::escape_field(object_path)
+                ),
             }
         }
         default.clone()
@@ -1275,7 +1303,7 @@ impl ExecCtx {
             let mut fresh = self
                 .store
                 .get_attrs(object_path)
-                .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
+                .map_err(|e| store_fault(object_path, "read", &e))?;
             was_created = fresh.is_empty();
             // ADR-0087 / spec secrets: a NEW object under the secrets mount is
             // born owner-only in its creating write, whatever the body — a
@@ -1334,6 +1362,7 @@ impl ExecCtx {
                 false
             };
             let effective = self.effective_object_policy(object_path, &fresh);
+            effective.require_resolved()?;
             check_object_write(
                 &self.registry,
                 object_path,
@@ -1341,8 +1370,7 @@ impl ExecCtx {
                 &fresh,
                 &incoming,
                 &effective,
-                policy_write_authorized,
-                false,
+                WriteFlags { policy_write_authorized, pending_create: false },
             )?;
             drop(effective);
             // ADR-0094 amendment item 6: an object CREATED under the declared
@@ -1396,7 +1424,7 @@ impl ExecCtx {
             let result = self
                 .store
                 .put_attrs(object_path, &fresh)
-                .map_err(|e| InvokeError::Trap(e.to_string()));
+                .map_err(|e| store_fault(object_path, "write", &e));
             crate::telemetry::facade::record_store_op_duration(
                 self.store.backend_tag(),
                 op,
@@ -1458,7 +1486,7 @@ impl ExecCtx {
             let mut attrs = self
                 .store
                 .get_attrs(path)
-                .map_err(|e| InvokeError::Trap(format!("object reload failed: {e}")))?;
+                .map_err(|e| store_fault(path, "read", &e))?;
             created = attrs.is_empty();
             let owner_existing = attrs.get("$owner").cloned();
             // Creation-admission for a governed tree (ADR-0062 rule 5, extended by
@@ -1519,7 +1547,7 @@ impl ExecCtx {
             let owner = owner_existing.or_else(|| created.then(|| caller.clone()));
             self.store
                 .put_blob(&sha, &bytes)
-                .map_err(|e| InvokeError::Trap(e.to_string()))?;
+                .map_err(|e| store_fault(path, "write", &e))?;
             attrs.insert("$blob".to_string(), sha.clone());
             attrs.insert("$blob-type".to_string(), ct.clone());
             attrs.insert("$blob-size".to_string(), bytes.len().to_string());
@@ -1531,7 +1559,7 @@ impl ExecCtx {
             crate::provenance::stamp(&mut attrs, principal.subject.as_deref(), actor.as_deref(), created);
             self.store
                 .put_attrs(path, &attrs)
-                .map_err(|e| InvokeError::Trap(e.to_string()))
+                .map_err(|e| store_fault(path, "write", &e))
         })?;
         Ok(created)
     }
@@ -1629,17 +1657,30 @@ impl ExecCtx {
             );
             match get_result {
                 Ok(a) => a,
-                Err(_) => return ObjectRepr::Absent,
+                Err(_) => return ObjectRepr::Fault,
             }
         };
         if attrs.is_empty() {
             return ObjectRepr::Absent;
         }
+        // restact#205: a denial caused by an unresolvable governing policy (store
+        // fault on an ancestor, malformed record) is a server fault, not "absent".
+        // Evaluated only on the denial path, so the happy path walks once.
+        let denied = |attrs: &BTreeMap<String, String>| {
+            if matches!(
+                self.effective_object_policy(path, attrs).source,
+                PolicySource::Unresolvable
+            ) {
+                ObjectRepr::Fault
+            } else {
+                ObjectRepr::Absent
+            }
+        };
         if attrs.contains_key("$blob") {
             // Binary: the object-level read gate, exactly as `object_get_blob`
             // (own `$policy.read`, else a governing anchor's, else default).
             if !self.object_read_allowed(path, &attrs, principal) {
-                return ObjectRepr::Absent;
+                return denied(&attrs);
             }
             let Some(sha) = attrs.get("$blob") else {
                 return ObjectRepr::Absent;
@@ -1656,7 +1697,7 @@ impl ExecCtx {
             // JSON: the per-property ACL filter on the attrs we already loaded.
             match self.read_object_from_attrs(path, &attrs, principal) {
                 Some(readable) => ObjectRepr::Json(readable),
-                None => ObjectRepr::Absent,
+                None => denied(&attrs),
             }
         }
     }
@@ -1884,7 +1925,8 @@ impl ExecCtx {
                 }
                 // Own-shared (buffer) or instance (buffer): the per-property ACL,
                 // scope routing, and declared-default fallback are the same decision
-                // the data plane makes — reuse it, against the DECLARING owner.
+                // the data plane makes — reuse it, against `decl_owner` (the OBJECT's `$owner` for
+                // instance scope, the declaring owner for `shared`, as resolved above).
                 let single = std::iter::once((name.to_string(), p)).collect();
                 prop_read(
                     &single,
@@ -1904,13 +1946,83 @@ impl ExecCtx {
     /// Write decision for the `object` capability's bound `set` on `this`, evaluated
     /// against the in-invocation buffer. Mirrors the data plane's `write_object_props`
     /// authorization (C1): a DECLARED property follows its own write ACL resolved
-    /// REGISTRY-WIDE (against the declaring owner) plus `final`/scope; an UNDECLARED
+    /// REGISTRY-WIDE (the `owner` matcher resolves against the OBJECT's `$owner`, with
+    /// `shared` state keeping the declaring owner) plus `final`/scope; an UNDECLARED
     /// property is gated by the object-level `$policy.write` (using the object's
     /// `$owner`) — only once the object is owned, so first-writer-owns still holds.
     /// Returns whether the property is `shared`-scoped so the caller routes the
     /// buffered write to the right map.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn buffered_prop_write_check(
+        &self,
+        object_path: &str,
+        instance_attrs: &BTreeMap<String, String>,
+        shared_attrs: &BTreeMap<String, String>,
+        def_path: &str,
+        principal: &Principal,
+        name: &str,
+        pending_create: bool,
+    ) -> Result<bool, Deny> {
+        let shared = self.buffered_prop_write_authz(
+            object_path,
+            instance_attrs,
+            shared_attrs,
+            def_path,
+            principal,
+            name,
+            pending_create,
+        )?;
+        // ADR-0094 amendment item 6 / restact#327: the connector birth rule, AFTER
+        // the authorization gates (an unauthorized writer never learns the prefix),
+        // at the call so the guest sees the refusal. Shared state writes no object.
+        if !shared {
+            let creating = !instance_attrs.contains_key("$owner");
+            // Creation admission first (governed-tree anchor / governed-creation gate),
+            // so a creator the anchor denies gets that refusal and never learns the
+            // connector prefix from the birth refusal (mirrors the atomic `set-at` order).
+            if creating
+                && self.connector_birth_check(object_path, true).is_err()
+            {
+                self.check_creation_gate(object_path, instance_attrs, principal, false)
+                    .map_err(|e| match e {
+                        // A store fault in the gate stays a fault, not a refusal.
+                        InvokeError::Unavailable(detail) => {
+                            Deny::Refused { code: "unavailable".to_string(), detail }
+                        }
+                        other => Deny::Forbidden(other.to_string()),
+                    })?;
+            }
+            self
+                .connector_birth_check(object_path, creating)
+                .map_err(|e| match e {
+                    InvokeError::Refused { code, detail } => Deny::Refused { code, detail },
+                    other => Deny::Forbidden(other.to_string()),
+                })?;
+        }
+        Ok(shared)
+    }
+
+    /// The connector birth rule (ADR-0094) for a verb-tier write, which never
+    /// carries `$policy` (R2): a CREATE under the declared connector prefix refuses.
+    /// Inert unless `RESTACT_EGRESS_CONNECTOR_PREFIX` is configured.
+    pub(crate) fn connector_birth_check(
+        &self,
+        object_path: &str,
+        creating: bool,
+    ) -> std::result::Result<(), InvokeError> {
+        match crate::egress::connector_birth_refusal(
+            self.egress_connector_prefix.as_deref(),
+            object_path,
+            creating,
+            None,
+        ) {
+            Some(e) => Err(InvokeError::Refused { code: e.code.to_string(), detail: e.detail }),
+            None => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn buffered_prop_write_authz(
         &self,
         object_path: &str,
         instance_attrs: &BTreeMap<String, String>,
@@ -2177,34 +2289,13 @@ impl ExecCtx {
     /// lock-free point-in-time snapshots (no store lock is held across the walk),
     /// preserving the deadlock-safety rule; an anchor changing concurrently is a
     /// benign TOCTOU, identical in kind to a single-object `$policy` read today.
+    ///
+    /// **Fails closed (restact#205).** A store error reading ANY ancestor record,
+    /// or an ancestor `$policy` that is present but malformed, is surfaced as `Err`,
+    /// never skipped: skipping would let the walk fall through to the default
+    /// `read=[public]` and admit everyone. Callers decide what an `Err` means; every
+    /// one denies (a refusal for a gate, a deny-all [`EffectivePolicy`] for a read).
     pub(crate) fn nearest_marked_anchor(
-        &self,
-        object_path: &str,
-    ) -> Option<(String, BTreeMap<String, String>)> {
-        if !self.policy_inheritance {
-            return None;
-        }
-        for anc in ancestor_paths(object_path) {
-            let a_attrs = match self.store.get_attrs(&anc) {
-                Ok(a) => a,
-                Err(_) => continue,
-            };
-            if let Some(raw) = a_attrs.get("$policy") {
-                if crate::store::object_policy_marked_inherit(raw) {
-                    return Some((anc, a_attrs));
-                }
-                // Unmarked ancestor policy → governs only itself; keep walking.
-            }
-        }
-        None
-    }
-
-    /// Fallible twin of [`nearest_marked_anchor`](Self::nearest_marked_anchor) for the
-    /// `readers:` resolver (ADR-0108 D7): a store error reading ANY ancestor record
-    /// is surfaced, never skipped, because skipping would let the walk fall through
-    /// to the default `read=[public]` and admit everyone. The data-plane walk above
-    /// is deliberately unchanged.
-    fn try_nearest_marked_anchor(
         &self,
         object_path: &str,
     ) -> std::result::Result<Option<AnchorRecord>, String> {
@@ -2215,17 +2306,28 @@ impl ExecCtx {
             let a_attrs = self.store.get_attrs(&anc).map_err(|e| e.to_string())?;
             if let Some(raw) = a_attrs.get("$policy") {
                 // A present but malformed `$policy` is "cannot complete the
-                // evaluation", never "not an anchor" (which would fall through
-                // to the default `read=[public]`). Fixed text: no record content.
+                // evaluation", never "not an anchor". Fixed text: no record content.
                 if !crate::store::object_policy_parseable(raw) {
                     return Err("an ancestor's stored $policy is malformed".to_string());
                 }
                 if crate::store::object_policy_marked_inherit(raw) {
                     return Ok(Some((anc, a_attrs)));
                 }
+                // Unmarked ancestor policy → governs only itself; keep walking.
             }
         }
         Ok(None)
+    }
+
+    /// The refusal a gate returns when [`nearest_marked_anchor`](Self::nearest_marked_anchor)
+    /// errs: a `503`-class store fault with fixed text (no path or record content),
+    /// plus one content-free `warn` carrying the escaped path.
+    fn anchor_walk_refusal(&self, object_path: &str, e: &str) -> InvokeError {
+        tracing::warn!(
+            "policy anchor walk failed closed for '{}': {e}",
+            crate::egress::escape_field(object_path)
+        );
+        InvokeError::Unavailable("the governing policy could not be resolved".to_string())
     }
 
     /// Resolve the **effective** object policy governing `object_path`, whose own
@@ -2234,10 +2336,10 @@ impl ExecCtx {
     /// agree on who governs an object:
     ///
     /// 1. **Own policy wins.** If the object holds its own `$policy` (even an
-    ///    explicit `{}`, or an unparseable one — fail-safe), it self-governs
-    ///    exactly as before; the `owner` matcher resolves against its own
-    ///    `$owner`. Inheritance is never consulted for an object that stated a
-    ///    policy of its own.
+    ///    explicit `{}`), it self-governs exactly as before; the `owner` matcher
+    ///    resolves against its own `$owner`. Inheritance is never consulted for an
+    ///    object that stated a policy of its own. An UNPARSEABLE own `$policy`
+    ///    resolves to deny-all ([`PolicySource::Unresolvable`], restact#205).
     /// 2. **Else the nearest marked ancestor governs**, supplying the WHOLE
     ///    effective record — and its `owner`/`prop:` matchers resolve against the
     ///    ANCHOR's `$owner`/attrs, not the child's (so a workspace owner keeps
@@ -2245,22 +2347,30 @@ impl ExecCtx {
     /// 3. **Else the global default** (`read=[public]`, `write`/`delete=[owner]`)
     ///    — today's behavior, byte-identical, and the ONLY outcome when the
     ///    feature is off (step 2 never fires).
+    ///
+    /// A store error or malformed record on the step-2 walk also resolves to
+    /// deny-all (`Unresolvable`); it never reaches step 3.
     pub(crate) fn effective_object_policy<'a>(
         &self,
         object_path: &str,
         own_attrs: &'a BTreeMap<String, String>,
     ) -> EffectivePolicy<'a> {
         if own_attrs.contains_key("$policy") {
-            let owner = own_attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
-            return EffectivePolicy {
-                policy: crate::store::object_policy_from_attrs(own_attrs),
-                owner: std::borrow::Cow::Borrowed(owner),
-                ctx_attrs: std::borrow::Cow::Borrowed(own_attrs),
-                source: PolicySource::SelfPolicy,
-            };
+            return self.effective_object_policy_from(own_attrs, None);
         }
-        let anchor = self.nearest_marked_anchor(object_path);
-        self.effective_object_policy_from(own_attrs, anchor)
+        match self.nearest_marked_anchor(object_path) {
+            Ok(anchor) => self.effective_object_policy_from(own_attrs, anchor),
+            Err(e) => {
+                // restact#205: an unreadable or malformed ancestor record is
+                // "cannot tell who governs", which denies; it never resolves to the
+                // public default.
+                tracing::warn!(
+                    "policy anchor walk failed closed for '{}': {e}",
+                    crate::egress::escape_field(object_path)
+                );
+                EffectivePolicy::unresolvable(own_attrs)
+            }
+        }
     }
 
     /// Steps 2-3 of [`effective_object_policy`](Self::effective_object_policy) (and
@@ -2271,7 +2381,12 @@ impl ExecCtx {
         own_attrs: &'a BTreeMap<String, String>,
         anchor: Option<AnchorRecord>,
     ) -> EffectivePolicy<'a> {
-        if own_attrs.contains_key("$policy") {
+        if let Some(raw) = own_attrs.get("$policy") {
+            // restact#205: an unparseable own `$policy` denies (ADR-0062 amendment);
+            // it no longer defaults to `read=[public]`.
+            if !crate::store::object_policy_parseable(raw) {
+                return EffectivePolicy::unresolvable(own_attrs);
+            }
             let owner = own_attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
             return EffectivePolicy {
                 policy: crate::store::object_policy_from_attrs(own_attrs),
@@ -2324,6 +2439,22 @@ impl ExecCtx {
         allowed
     }
 
+    /// restact#205: did a denial of `path` come from the store failing (own record
+    /// unreadable, or an unresolvable governing policy) rather than a policy decision?
+    pub(crate) fn object_governance_fault(&self, path: &str) -> bool {
+        if !is_addressable_object_path(path) {
+            return false;
+        }
+        match self.store.get_attrs(path) {
+            Err(_) => true,
+            Ok(attrs) if attrs.is_empty() => false,
+            Ok(attrs) => matches!(
+                self.effective_object_policy(path, &attrs).source,
+                PolicySource::Unresolvable
+            ),
+        }
+    }
+
     /// ADR-0083 half 1 disclosure filter: would `principal` be able to read `path`
     /// DIRECTLY right now — i.e. would a `GET /v1/<path>` by `principal` return `200`
     /// rather than `404`? That is exactly "exists" (`attrs` non-empty) AND the
@@ -2358,9 +2489,8 @@ impl ExecCtx {
     /// record, an unreadable record anywhere on the governing-anchor walk, and a
     /// path-scoped sub-token whose scope does not contain `path`, and a stored
     /// `$policy` that is present but malformed (on the object or an ancestor the
-    /// walk visits; the data plane reads such a value as the default policy). An
-    /// error never
-    /// falls through to the default `read=[public]`.
+    /// walk visits; the data plane resolves such a value to deny-all, restact#205). An
+    /// error never falls through to the default `read=[public]`.
     pub(crate) fn readers_can_read(&self, path: &str, principal: &Principal) -> bool {
         if !is_addressable_object_path(path) {
             return false;
@@ -2393,7 +2523,7 @@ impl ExecCtx {
             }
             self.effective_object_policy_from(&attrs, None)
         } else {
-            match self.try_nearest_marked_anchor(path) {
+            match self.nearest_marked_anchor(path) {
                 Ok(anchor) => self.effective_object_policy_from(&attrs, anchor),
                 Err(e) => {
                     warn(&e);
@@ -2440,7 +2570,10 @@ impl ExecCtx {
         if current.contains_key("$owner") {
             return Ok(());
         }
-        let Some((anchor, a_attrs)) = self.nearest_marked_anchor(object_path) else {
+        let anchor = self
+            .nearest_marked_anchor(object_path)
+            .map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
+        let Some((anchor, a_attrs)) = anchor else {
             // Ungoverned: today's first-writer-owns, UNLESS the governed-creation
             // gate (ADR-0085) is on and the creating write doesn't self-anchor.
             if self.governed_creation && !incoming_has_policy {
@@ -2485,7 +2618,10 @@ impl ExecCtx {
         object_path: &str,
         principal: &Principal,
     ) -> std::result::Result<bool, InvokeError> {
-        let Some((anchor, a_attrs)) = self.nearest_marked_anchor(object_path) else {
+        let anchor = self
+            .nearest_marked_anchor(object_path)
+            .map_err(|e| self.anchor_walk_refusal(object_path, &e))?;
+        let Some((anchor, a_attrs)) = anchor else {
             return Ok(false); // ungoverned → ADR-0031 write-gated `$policy` stands.
         };
         let anchor_owner = a_attrs.get("$owner").map(String::as_str).unwrap_or("anonymous");
@@ -2572,6 +2708,10 @@ pub(crate) enum PolicySource {
     Default,
     /// Inherited from the marked ancestor anchor at this path.
     Inherited(String),
+    /// Governance cannot be resolved (restact#205): an ancestor record could not
+    /// be read or is malformed, or the object's own `$policy` is unparseable.
+    /// The effective policy is deny-all.
+    Unresolvable,
 }
 
 /// The effective object policy for a path (ADR-0062): the record that governs
@@ -2587,7 +2727,34 @@ pub(crate) struct EffectivePolicy<'a> {
     pub source: PolicySource,
 }
 
+impl<'a> EffectivePolicy<'a> {
+    /// The deny-all outcome (restact#205): empty `read`/`write`/`delete` lists admit
+    /// no one, so a store fault or corrupt record fails closed.
+    fn unresolvable(own_attrs: &'a BTreeMap<String, String>) -> Self {
+        Self {
+            policy: crate::policy::ObjectPolicy {
+                read: Vec::new(),
+                write: Vec::new(),
+                delete: Vec::new(),
+            },
+            owner: std::borrow::Cow::Borrowed("anonymous"),
+            ctx_attrs: std::borrow::Cow::Borrowed(own_attrs),
+            source: PolicySource::Unresolvable,
+        }
+    }
+}
+
 impl EffectivePolicy<'_> {
+    /// restact#205: an unresolvable governing policy is a store fault, so a write
+    /// or delete answers `503` rather than the deny-all's `403`/`404`.
+    pub(crate) fn require_resolved(&self) -> std::result::Result<(), InvokeError> {
+        if matches!(self.source, PolicySource::Unresolvable) {
+            return Err(InvokeError::Unavailable(
+                "the governing policy could not be resolved".to_string(),
+            ));
+        }
+        Ok(())
+    }
     pub(crate) fn allows_read(&self, p: &Principal) -> bool {
         self.policy.allows_read_ctx(p, &self.owner, Some(&self.ctx_attrs))
     }
@@ -2658,6 +2825,102 @@ pub(super) fn acl_owner_of(attrs: &BTreeMap<String, String>, creator: Option<&st
     }
 }
 
+/// One captured `store_fault`: the fully rendered (escaped) stderr record and the bare io cause.
+type FaultRecord = (String, String);
+
+thread_local! {
+    /// `Some` while a caller runs under [`capture_store_fault`]: every fault seen, in order.
+    static STORE_FAULT_CAPTURE: std::cell::RefCell<Option<Vec<FaultRecord>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Log a rendered record, or hand it to the enclosing capture when one is active.
+fn emit_fault_record(rec: FaultRecord) {
+    let rec = STORE_FAULT_CAPTURE.with(|c| match c.borrow_mut().as_mut() {
+        Some(v) => {
+            v.push(rec);
+            None
+        }
+        None => Some(rec),
+    });
+    if let Some((line, _)) = rec {
+        tracing::warn!("{line}");
+    }
+}
+
+/// What a captured closure's value says about failure (`Err` = the caller will log one record).
+pub(crate) trait FaultOutcome {
+    fn failed(&self) -> bool;
+}
+impl<T, E> FaultOutcome for Result<T, E> {
+    fn failed(&self) -> bool {
+        self.is_err()
+    }
+}
+// Only the panic unit test captures a closure that returns nothing.
+#[cfg(test)]
+impl FaultOutcome for () {
+    fn failed(&self) -> bool {
+        false
+    }
+}
+
+/// Restores the previous capture state on every exit (a panic included, cf. `HookDepthGuard`)
+/// and re-emits whatever the capture still holds, so no fault is ever silenced.
+struct CaptureGuard {
+    prev: Option<Vec<FaultRecord>>,
+    taken: Vec<FaultRecord>,
+    done: bool,
+}
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        let mine = STORE_FAULT_CAPTURE.with(|c| std::mem::replace(&mut *c.borrow_mut(), self.prev.take()));
+        let leftover = if self.done { std::mem::take(&mut self.taken) } else { mine.unwrap_or_default() };
+        for rec in leftover {
+            emit_fault_record(rec);
+        }
+    }
+}
+
+/// Run `f` (synchronous, same thread) with [`store_fault`]'s stderr lines held back. If `f`
+/// FAILED (`Err`), the caller will log one record for it: the last fault is that failure's own
+/// cause and is returned for the caller to fold in, and every earlier fault is still logged.
+/// If `f` succeeded (or panicked), every fault is logged as `store_fault` would have, so a
+/// fault the caller does not own (a lifecycle hook's) is never swallowed (restact#205).
+pub(crate) fn capture_store_fault<T: FaultOutcome>(f: impl FnOnce() -> T) -> (T, Option<String>) {
+    let prev = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().replace(Vec::new()));
+    let mut guard = CaptureGuard { prev, taken: Vec::new(), done: false };
+    let out = f();
+    let mut mine = STORE_FAULT_CAPTURE.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    let cause = if out.failed() { mine.pop().map(|(_, cause)| cause) } else { None };
+    guard.taken = mine;
+    guard.done = true;
+    drop(guard);
+    (out, cause)
+}
+
+/// restact#205: an object-store I/O failure on a non-guest path. The client gets a
+/// fixed `503` message (a store error can name internal hosts); the error goes to the
+/// log with the escaped path and no record content.
+pub(crate) fn store_fault(path: &str, op: &str, e: &std::io::Error) -> InvokeError {
+    emit_fault_record((
+        format!("object store {op} failed for '{}': {e}", crate::egress::escape_field(path)),
+        e.to_string(),
+    ));
+    InvokeError::Unavailable(format!("the object store could not be {}", if op == "read" { "read" } else { "written" }))
+}
+
+/// The two caller-resolved facts [`check_object_write`] cannot derive from its
+/// arguments, named so a call site cannot transpose them.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WriteFlags {
+    /// A `$policy` write on a GOVERNED descendant (or a marked anchor's own
+    /// record) already cleared its manage-authority gate (ADR-0062 Q3 / ADR-0064).
+    pub policy_write_authorized: bool,
+    /// The object is being CREATED by this writer (a buffered object the invocation
+    /// is still creating): the writer is its pending owner for `owner` matchers.
+    pub pending_create: bool,
+}
+
 /// The write-authorization core of `write_object_props` (ADR-0034/ADR-0031,
 /// factored out for ADR-0046): every per-name gate, evaluated against an
 /// arbitrary CURRENT view of the object's attrs — a fresh reload under the
@@ -2667,7 +2930,7 @@ pub(super) fn acl_owner_of(attrs: &BTreeMap<String, String>, creator: Option<&st
 ///
 /// Gates, in order: the `$owner` ownership-is-fixed rule (ADR-0111 D1);
 /// then per name — a DECLARED property's shared-scope refusal + write ACL
-/// (registry-wide, against the declaring owner, with `current` as the `prop:`
+/// (registry-wide, the `owner` matcher against the OBJECT's `$owner`, with `current` as the `prop:`
 /// matcher context) + `final`; an UNDECLARED one's reserved-name refusal
 /// (`$policy` excepted) + the object-level `$policy.write` (only once owned —
 /// first-writer-owns).
@@ -2677,12 +2940,11 @@ pub(super) fn acl_owner_of(attrs: &BTreeMap<String, String>, creator: Option<&st
 /// write to a governed descendant is gated by the anchor (full governance). When
 /// the inheritance feature is off it is exactly `object_policy_from_attrs(current)`
 /// against the object's own `$owner`, so this path is byte-identical to before.
-/// `policy_write_authorized` is set by the caller (which has store access to
+/// `flags.policy_write_authorized` is set by the caller (which has store access to
 /// resolve the anchor) when a `$policy` write on a GOVERNED descendant has already
 /// cleared the manage-authority gate (anchor owner, ADR-0062 Q3); it then skips
 /// the object's own write-policy `$policy` self-gate, which the anchor owner may
 /// not satisfy against a child owned by another principal.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_object_write(
     registry: &Registry,
     object_path: &str,
@@ -2690,9 +2952,9 @@ pub(crate) fn check_object_write(
     current: &BTreeMap<String, String>,
     incoming: &BTreeMap<String, String>,
     effective: &EffectivePolicy<'_>,
-    policy_write_authorized: bool,
-    pending_create: bool,
+    flags: WriteFlags,
 ) -> std::result::Result<(), InvokeError> {
+    let WriteFlags { policy_write_authorized, pending_create } = flags;
     let caller = principal.label();
     // restact#257 / ADR-0109 D12: the delegation paths are reserved on every server.
     // The data plane already answers them 404; this is the wasm host-import write
@@ -3266,8 +3528,8 @@ mod tests {
     }
 
     /// C1 (bound set, declared ACL): a property declared `write:[owner]` is enforced
-    /// against the declaring owner, registry-wide — a foreign verb cannot overwrite
-    /// it even though it didn't declare it.
+    /// registry-wide, with `owner` resolving to the object's `$owner` — a foreign verb
+    /// cannot overwrite it even though it didn't declare it.
     #[test]
     fn buffered_write_honors_declared_property_acl() {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
@@ -4156,11 +4418,11 @@ mod tests {
         seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
         seed(&exec, "ws/team", "alice", &[("$policy", &policy_json(false, &["public"], &["owner"], &["owner"]))]);
         // From ws/team/p1 the nearest MARKED anchor is ws (ws/team is unmarked → skipped).
-        let (anchor, _) = exec.ctx.nearest_marked_anchor("ws/team/p1").expect("anchor");
+        let (anchor, _) = exec.ctx.nearest_marked_anchor("ws/team/p1").expect("walk").expect("anchor");
         assert_eq!(anchor, "ws");
         // A second marked anchor NEARER wins.
         seed(&exec, "ws/team", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
-        let (anchor2, _) = exec.ctx.nearest_marked_anchor("ws/team/p1").expect("anchor");
+        let (anchor2, _) = exec.ctx.nearest_marked_anchor("ws/team/p1").expect("walk").expect("anchor");
         assert_eq!(anchor2, "ws/team", "the nearest of two marked ancestors wins");
     }
 
@@ -4172,7 +4434,7 @@ mod tests {
         let exec = WasmtimeExecutor::new(store).expect("executor"); // inheritance OFF
         seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
         seed(&exec, "ws/p1", "alice", &[("body", "secret")]);
-        assert!(exec.ctx.nearest_marked_anchor("ws/p1").is_none(), "feature off → never walks");
+        assert!(exec.ctx.nearest_marked_anchor("ws/p1").expect("walk").is_none(), "feature off → never walks");
         assert!(
             exec.object_get("ws/p1", &bob()).is_some(),
             "with the feature off a policy-less child stays world-readable"
@@ -4343,7 +4605,7 @@ mod tests {
         exec.object_put("ws2", &bob(), a, None).expect("self-anchoring create is admitted");
         assert_eq!(exec.object_owner("ws2").as_deref(), Some("bob"));
         // A subsequent policy-less descendant is governed by ws2 (marked anchor).
-        let (anchor, _) = exec.ctx.nearest_marked_anchor("ws2/child").expect("ws2 is now an anchor");
+        let (anchor, _) = exec.ctx.nearest_marked_anchor("ws2/child").expect("walk").expect("ws2 is now an anchor");
         assert_eq!(anchor, "ws2");
     }
 
@@ -4361,7 +4623,7 @@ mod tests {
         exec.object_put("plain", &bob(), a, None).expect("unmarked self-anchoring create is admitted");
         assert_eq!(exec.object_owner("plain").as_deref(), Some("bob"));
         assert!(
-            exec.ctx.nearest_marked_anchor("plain/child").is_none(),
+            exec.ctx.nearest_marked_anchor("plain/child").expect("walk").is_none(),
             "an UNMARKED self-anchoring record governs only itself, not a subtree"
         );
     }
@@ -4948,7 +5210,9 @@ mod tests {
     /// rule (amendment item 6). The data-plane half is pinned in `http_tests`;
     /// this is the other entry into the same engine gate — and it matters more,
     /// because a verb can never write `$policy` at all (ADR-0062 R2), so a verb
-    /// can never create an object under the declared connector prefix. That is
+    /// can never create an object under the declared connector prefix, whether the
+    /// create is immediate (`set-at`), a bound `set`, or an atomic commit (the
+    /// buffered paths are pinned by the `issue_327_*` tests). That is
     /// the intended reading: connectors are born through the embedder's own
     /// governed creation flow, never conjured by a verb.
     #[test]
@@ -6061,5 +6325,412 @@ mod tests {
             Some("ancestor-secret"),
             "a reader of the ancestor inherits"
         );
+    }
+
+    // ---- restact#205: the object plane fails CLOSED on an unreadable ancestor ----
+
+    /// Inheritance-on host over a [`FaultStore`] (a store whose `get_attrs` can be
+    /// armed to error per path, modelling a transient PG pool/connection error).
+    /// Seeds, BEFORE any fault: a marked owner-only anchor `ws`, alice's policy-less
+    /// child `ws/p1`, and a public sibling tree `other/x1`.
+    fn exec_inherit_faulty() -> (WasmtimeExecutor, Arc<crate::fault_store_tests::FaultStore>) {
+        let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        seed(&exec, "ws", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
+        seed(&exec, "ws/p1", "alice", &[("body", "SECRET")]);
+        seed(&exec, "other/x1", "alice", &[("body", "public")]);
+        (exec, fs)
+    }
+
+    /// An ancestor record that cannot be READ (store error, not "absent") must deny
+    /// the read of its descendants, never fall through to the public default. RED
+    /// today: `nearest_marked_anchor` is `Err(_) => continue`, so the walk finds no
+    /// anchor and `ws/p1` resolves to `read=[public]`.
+    #[test]
+    fn issue_205_ancestor_get_attrs_error_denies_reads_instead_of_defaulting_public() {
+        let (exec, fs) = exec_inherit_faulty();
+        // Control, no fault: the anchor governs, the stranger is denied, alice reads.
+        assert!(exec.object_get("ws/p1", &bob()).is_none(), "control: anchor hides ws/p1 from bob");
+        assert!(exec.object_get("ws/p1", &alice()).is_some(), "control: the owner reads");
+
+        fs.fail_get_attrs("ws");
+        let anon = Principal::anonymous();
+        for who in [&bob(), &anon] {
+            assert!(
+                exec.object_get("ws/p1", who).is_none(),
+                "{:?}: an unreadable ancestor must deny, not serve the public default",
+                who.subject
+            );
+            assert!(
+                exec.ctx.object_get_at("ws/p1", "body", who).is_none(),
+                "{:?}: get-at must fail closed too",
+                who.subject
+            );
+            assert!(
+                !exec.ctx.object_directly_readable("ws/p1", who),
+                "{:?}: the read-set / event disclosure filter must fail closed too",
+                who.subject
+            );
+        }
+        // The intercept fired (the walk really hit the injected error) ...
+        assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
+        // ... and the fault is scoped: an object that does not walk through `ws` is untouched.
+        assert!(exec.object_get("other/x1", &bob()).is_some(), "an unrelated tree still reads");
+
+        // Healed: governance resumes exactly as before (the fault was transient).
+        fs.heal();
+        assert!(exec.object_get("ws/p1", &bob()).is_none());
+        assert!(exec.object_get("ws/p1", &alice()).is_some());
+    }
+
+    /// Creation under an unreadable anchor must be refused (not admitted as
+    /// "ungoverned"), and nothing may be stored. RED today: `check_creation_gate`
+    /// sees no anchor and admits the first write.
+    #[test]
+    fn issue_205_ancestor_get_attrs_error_refuses_creation_under_the_anchor() {
+        let (exec, fs) = exec_inherit_faulty();
+        fs.fail_get_attrs("ws");
+        let mut a = BTreeMap::new();
+        a.insert("body".to_string(), "sneak".to_string());
+        let r = exec.object_put("ws/new1", &bob(), a, None);
+        assert!(r.is_err(), "a create under an unresolvable anchor must be refused, got {r:?}");
+        assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
+        fs.heal();
+        assert!(
+            exec.ctx.store.get_attrs("ws/new1").unwrap().is_empty(),
+            "the refused create must leave nothing behind"
+        );
+    }
+
+    /// The manage-tightening gate must not read "cannot tell whether an anchor
+    /// governs" as "no anchor". RED today: `authorize_governed_policy_write` answers
+    /// `Ok(false)`, so alice (owner of the CHILD only) can rewrite its `$policy`
+    /// to public while the anchor that would forbid it is unreadable.
+    #[test]
+    fn issue_205_ancestor_get_attrs_error_refuses_a_descendant_policy_rewrite() {
+        let (exec, fs) = exec_inherit_faulty();
+        fs.fail_get_attrs("ws");
+        let r = exec.ctx.authorize_governed_policy_write("ws/p1", &alice());
+        assert!(r.is_err(), "unresolvable governance must not read as 'ungoverned', got {r:?}");
+        let mut open = BTreeMap::new();
+        open.insert("$policy".to_string(), policy_json(false, &["public"], &["owner"], &["owner"]));
+        let r = exec.object_put("ws/p1", &alice(), open, None);
+        assert!(r.is_err(), "un-privating a child under an unreadable anchor must be refused, got {r:?}");
+        assert!(fs.injected() > 0, "the injected ancestor fault was never exercised");
+        fs.heal();
+        assert!(
+            !exec.ctx.store.get_attrs("ws/p1").unwrap().contains_key("$policy"),
+            "the refused rewrite must not have stored a $policy"
+        );
+        assert!(exec.object_get("ws/p1", &bob()).is_none(), "the child is still governed by the anchor");
+    }
+
+    /// A MALFORMED ancestor `$policy` is "cannot complete the evaluation", never
+    /// "not an anchor" (the fallible `readers:` twin already treats it so). RED today:
+    /// `object_policy_marked_inherit` is false for garbage, the walk skips it, and the
+    /// descendant is served the public default.
+    #[test]
+    fn issue_205_malformed_ancestor_policy_denies_the_descendant_read() {
+        let exec = exec_inherit();
+        seed(&exec, "ws", "alice", &[("$policy", "{not json")]);
+        seed(&exec, "ws/p1", "alice", &[("body", "SECRET")]);
+        assert!(
+            exec.object_get("ws/p1", &bob()).is_none(),
+            "an unparseable anchor record must deny, not fall through to read=[public]"
+        );
+    }
+
+    /// An object's OWN unparseable `$policy` must deny too (triage-B: today it maps
+    /// to `ObjectPolicy::default()`, i.e. world-readable). Feature-independent.
+    #[test]
+    fn issue_205_malformed_own_policy_denies_the_read_instead_of_defaulting_public() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor"); // inheritance OFF
+        seed(&exec, "doc/1", "alice", &[("$policy", "{not json"), ("body", "SECRET")]);
+        assert!(
+            exec.object_get("doc/1", &bob()).is_none(),
+            "an unparseable own $policy must deny a stranger, not default to read=[public]"
+        );
+    }
+
+    // ---- restact#327: the connector birth rule on the buffered commit paths ----
+
+    /// A bound `object.set` (non-atomic commit, `persist_object_data`) that would
+    /// CREATE an object under the connector prefix is dropped. RED today: only
+    /// `write_object_props_pre` / `object_put_blob` call `connector_birth_refusal`.
+    #[test]
+    fn issue_327_bound_set_create_under_the_connector_prefix_is_dropped() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+        let mk = || {
+            verb_owned_by(
+                "carol",
+                acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public),
+            )
+        };
+        let commit = |path: &str| {
+            exec.ctx.registry.insert(path, "edit", mk());
+            let dv = mk();
+            let mut d = super::load_object_snapshot(&exec.ctx, path, path, &dv, &alice());
+            d.instance_attrs.insert("pub".into(), "x".into());
+            d.wrote_instance.insert("pub".into());
+            super::persist_object_data(&exec.ctx, &d, &alice());
+            exec.ctx.store.get_attrs(path).expect("attrs")
+        };
+        // Control: the same buffered create outside the prefix lands (the harness works).
+        let ok = commit("ws/1/plain/new");
+        assert_eq!(ok.get("pub").map(String::as_str), Some("x"), "control create lands: {ok:?}");
+        // Under the prefix the birth is refused: nothing stored.
+        let born = commit("ws/1/connectors/new");
+        assert!(born.is_empty(), "a bound set must not conjure a connector-shaped object: {born:?}");
+    }
+
+    /// Review I2: the birth rule also refuses AT THE CALL (the guest's `set` gets the
+    /// error), only for a create, and only after the authorization gates.
+    #[test]
+    fn issue_327_buffered_set_check_refuses_a_create_under_the_prefix_at_the_call() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+        let empty = BTreeMap::new();
+        let r = exec.ctx.buffered_prop_write_check(
+            "ws/1/connectors/new", &empty, &empty, "ws/1/connectors/new", &alice(), "k", true,
+        );
+        match r {
+            Err(Deny::Refused { code, .. }) => assert_eq!(code, "connector-birth-ungoverned"),
+            other => panic!("expected a birth refusal, got ok={:?}", other.is_ok()),
+        }
+        // Outside the prefix, and an UPDATE of an owned object under it, are untouched.
+        assert!(exec.ctx.buffered_prop_write_check("ws/1/plain/new", &empty, &empty, "x", &alice(), "k", true).is_ok());
+        let mut owned = BTreeMap::new();
+        owned.insert("$owner".to_string(), "alice".to_string());
+        assert!(exec
+            .ctx
+            .buffered_prop_write_check("ws/1/connectors/api", &owned, &empty, "x", &alice(), "k", false)
+            .is_ok());
+    }
+
+    /// Review R2: creation admission runs BEFORE the birth refusal at the call, so a
+    /// creator the governing anchor denies gets a forbidden, never the prefix oracle.
+    #[test]
+    fn issue_327_anchor_denied_creator_gets_forbidden_not_the_birth_refusal() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+        seed(&exec, "ws/1", "alice", &[("$policy", &policy_json(true, &["owner"], &["owner"], &["owner"]))]);
+        let empty = BTreeMap::new();
+        let check = |who: &Principal| {
+            exec.ctx.buffered_prop_write_check(
+                "ws/1/connectors/new", &empty, &empty, "ws/1/connectors/new", who, "k", true,
+            )
+        };
+        assert!(matches!(check(&bob()), Err(Deny::Forbidden(_))), "denied creator must see forbidden");
+        assert!(matches!(check(&alice()), Err(Deny::Refused { .. })), "admitted creator hits the birth rule");
+    }
+
+    /// The atomic-invocation commit (`persist_atomic`): a FOREIGN `set-at` create under
+    /// the prefix discards the WHOLE write set, including the legitimate bound write
+    /// beside it. RED today: no birth check in Phase A, so both land.
+    #[test]
+    fn issue_327_atomic_foreign_set_at_create_under_the_connector_prefix_discards_the_set() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_atomic_invocation(true);
+        exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+        let mk = || {
+            verb_owned_by(
+                "carol",
+                acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public),
+            )
+        };
+        let foreign = |attrs: &[(&str, &str)]| super::ForeignBuf {
+            attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            wrote: attrs.iter().map(|(k, _)| k.to_string()).collect(),
+            pending_create: true,
+        };
+        let commit = |bound: &str, foreign_path: &str| {
+            exec.ctx.registry.insert(bound, "edit", mk());
+            let dv = mk();
+            let mut d = super::load_object_snapshot(&exec.ctx, bound, bound, &dv, &alice());
+            d.instance_attrs.insert("pub".into(), "x".into());
+            d.wrote_instance.insert("pub".into());
+            d.foreign.insert(foreign_path.to_string(), foreign(&[("k", "v")]));
+            super::persist_object_data(&exec.ctx, &d, &alice());
+        };
+        // Control: a foreign create outside the prefix commits with the bound write.
+        commit("ws/1/bound-ok", "ws/1/plain/new");
+        assert!(!exec.ctx.store.get_attrs("ws/1/plain/new").unwrap().is_empty(), "control foreign create lands");
+        assert!(!exec.ctx.store.get_attrs("ws/1/bound-ok").unwrap().is_empty(), "control bound write lands");
+        // Under the prefix: all-or-nothing discard.
+        commit("ws/1/bound-bad", "ws/1/connectors/new");
+        assert!(
+            exec.ctx.store.get_attrs("ws/1/connectors/new").unwrap().is_empty(),
+            "an atomic set-at must not conjure a connector-shaped object"
+        );
+        assert!(
+            exec.ctx.store.get_attrs("ws/1/bound-bad").unwrap().is_empty(),
+            "atomic means the whole write set is discarded with it"
+        );
+    }
+
+    /// The atomic commit of the BOUND object itself under the prefix (a bound `set`
+    /// create in atomic mode) is refused the same way.
+    #[test]
+    fn issue_327_atomic_bound_set_create_under_the_connector_prefix_is_discarded() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_atomic_invocation(true);
+        exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+        let mk = || {
+            verb_owned_by(
+                "carol",
+                acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public),
+            )
+        };
+        let path = "ws/1/connectors/new";
+        exec.ctx.registry.insert(path, "edit", mk());
+        let dv = mk();
+        let mut d = super::load_object_snapshot(&exec.ctx, path, path, &dv, &alice());
+        d.instance_attrs.insert("pub".into(), "x".into());
+        d.wrote_instance.insert("pub".into());
+        super::persist_object_data(&exec.ctx, &d, &alice());
+        assert!(
+            exec.ctx.store.get_attrs(path).unwrap().is_empty(),
+            "an atomic bound set must not conjure a connector-shaped object"
+        );
+    }
+
+    /// Not a birth: an UPDATE under the prefix of an already-governed object still
+    /// lands through both buffered commit paths (the rule must not over-block).
+    #[test]
+    fn issue_327_update_under_the_connector_prefix_is_not_a_birth_on_the_buffered_paths() {
+        for atomic in [false, true] {
+            let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+            let mut exec = WasmtimeExecutor::new(store).expect("executor");
+            exec.set_atomic_invocation(atomic);
+            exec.set_egress_connector_prefix(Some("ws/{ws}/connectors".to_string()));
+            let path = "ws/1/connectors/api";
+            seed(
+                &exec,
+                path,
+                "alice",
+                &[("$policy", &policy_json(false, &["owner"], &["public"], &["owner"]))],
+            );
+            let mk = || {
+                verb_owned_by(
+                    "carol",
+                    acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public),
+                )
+            };
+            exec.ctx.registry.insert(path, "edit", mk());
+            let dv = mk();
+            let mut d = super::load_object_snapshot(&exec.ctx, path, path, &dv, &alice());
+            d.instance_attrs.insert("pub".into(), "x".into());
+            d.wrote_instance.insert("pub".into());
+            super::persist_object_data(&exec.ctx, &d, &alice());
+            let after = exec.ctx.store.get_attrs(path).unwrap();
+            assert_eq!(after.get("pub").map(String::as_str), Some("x"), "atomic={atomic}: {after:?}");
+        }
+    }
+
+    // ---- restact#205: `capture_store_fault` hands over ONLY the failure the caller logs ----
+
+    /// Run `f` under a subscriber that writes every event's formatted message to a buffer
+    /// (the llm.rs `with_default` pattern) and return that text.
+    fn logged(f: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt as _;
+        #[derive(Clone)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mk = {
+            let buf = buf.clone();
+            move || Buf(buf.clone())
+        };
+        let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(mk);
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), f);
+        let bytes = buf.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn io_err(msg: &str) -> std::io::Error {
+        std::io::Error::other(msg.to_string())
+    }
+
+    fn records_for(text: &str, path: &str) -> usize {
+        text.lines()
+            .filter(|l| l.contains(&format!("object store write failed for '{path}'")))
+            .count()
+    }
+
+    /// Finding 1: a fault inside a capture whose closure still returns Ok (e.g. a lifecycle
+    /// hook's `setAt` under the auto-create `put`) is nobody's to absorb: it must still log.
+    #[test]
+    fn capture_store_fault_ok_result_still_logs_the_fault_once() {
+        let text = logged(|| {
+            let (out, _cause) = capture_store_fault(|| {
+                let _ = store_fault("hook/faulted", "write", &io_err("disk gone"));
+                Ok::<(), ()>(())
+            });
+            assert!(out.is_ok());
+        });
+        assert_eq!(records_for(&text, "hook/faulted"), 1, "log was:\n{text}");
+        assert!(text.contains("disk gone"), "the io cause must be in the record:\n{text}");
+    }
+
+    /// Finding 1: the stash keeps only the first cause, so a second fault used to vanish.
+    #[test]
+    fn capture_store_fault_ok_result_logs_every_fault_not_just_the_first() {
+        let text = logged(|| {
+            let (_out, _cause) = capture_store_fault(|| {
+                let _ = store_fault("hook/one", "write", &io_err("first cause"));
+                let _ = store_fault("hook/two", "write", &io_err("second cause"));
+                Ok::<(), ()>(())
+            });
+        });
+        assert_eq!(records_for(&text, "hook/one"), 1, "log was:\n{text}");
+        assert_eq!(records_for(&text, "hook/two"), 1, "log was:\n{text}");
+    }
+
+    /// The property commit e55667b established, kept: a FAILED capture (the closure returns Err)
+    /// logs nothing here and returns its fault's cause for the caller's one record.
+    #[test]
+    fn capture_store_fault_err_result_is_absorbed_into_the_returned_cause() {
+        let text = logged(|| {
+            let (out, cause) = capture_store_fault(|| {
+                let _ = store_fault("auto/failed", "write", &io_err("no space"));
+                Err::<(), ()>(())
+            });
+            assert!(out.is_err());
+            assert!(cause.as_deref().is_some_and(|c| c.contains("no space")), "cause: {cause:?}");
+        });
+        assert_eq!(records_for(&text, "auto/failed"), 0, "log was:\n{text}");
+    }
+
+    /// Finding 2: a panicking closure must not leave the capture installed on a reused
+    /// blocking-pool thread (cf. HookDepthGuard, with_request_actor).
+    #[test]
+    fn capture_store_fault_is_cleared_when_the_closure_panics() {
+        let text = logged(|| {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                capture_store_fault(|| -> () { panic!("native hook boom") })
+            }));
+            assert!(r.is_err());
+            let _ = store_fault("after/panic", "write", &io_err("later fault"));
+        });
+        assert_eq!(records_for(&text, "after/panic"), 1, "log was:\n{text}");
     }
 }

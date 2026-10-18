@@ -62,7 +62,7 @@ make docker-build                        # ghcr.io/stackumi/restactd:dev, with J
 make docker-run                          # data persists in the restact-data volume
 ```
 
-`make docker-run` publishes the port on 127.0.0.1 only. `PORT=0.0.0.0:8080` publishes an
+The image defaults to `RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to loopback names. `make docker-run` publishes the port on 127.0.0.1 only. `PORT=0.0.0.0:8080` publishes an
 unauthenticated server on every interface.
 
 With no authentication configured every caller is anonymous and may deploy, replace or delete any
@@ -195,7 +195,9 @@ Every variable is listed in [Configuration](docs/configuration.md#environment-va
 The Docker image runs as a non-root user (uid 10001), binds `0.0.0.0:8080` inside the container,
 keeps data in the `/data` volume and has a `HEALTHCHECK` on `/healthz`. The build arguments
 `WITH_JS` and `WITH_PY` are on by default and `WITH_PG` is off; `make docker-build-core` omits the
-scripting tiers and `make docker-build-pg` adds the PostgreSQL backend.
+scripting tiers and `make docker-build-pg` adds the PostgreSQL backend. The image sets
+`RESTACT_ALLOWED_HOSTS=localhost`; override it with the host names clients use, or every other `Host` gets `403`
+([ADR-0117](spec/decisions/0117-host-allowlist-and-cross-origin-checks.md)).
 
 `/healthz` is the liveness probe and `/readyz` the readiness probe; it checks the store. Several
 nodes can share one PostgreSQL database through `RESTACT_DATABASE_URL`. See the

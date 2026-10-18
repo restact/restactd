@@ -77,9 +77,16 @@ macro_rules! require_js_runner {
 
 /// A fresh JS-capable state: no auth configured (anonymous may mutate).
 fn js_state() -> Arc<AppState> {
+    js_state_with_hosts(&["example.test"])
+}
+
+/// ADR-0117: the Host guard is on by default, so the tests that send `host: example.test` list
+/// it; the two I1 tests that need a malformed Host to reach the verb pass `&["*"]`.
+fn js_state_with_hosts(hosts: &[&str]) -> Arc<AppState> {
     let store = Arc::new(MemStore::new());
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     let st = crate::http_tests::mk_state(Arc::new(exec), None, Default::default());
+    let st = crate::http_tests::with_allowed_hosts(st, hosts);
     crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
     st
 }
@@ -95,6 +102,7 @@ fn js_auth_state() -> Arc<AppState> {
         Some(TEST_SECRET.to_vec()),
         Default::default(),
     );
+    let st = crate::http_tests::with_allowed_hosts(st, &["example.test"]);
     crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
     st
 }
@@ -110,6 +118,7 @@ fn js_trusted_header_state() -> Arc<AppState> {
         ..Default::default()
     };
     let st = crate::http_tests::mk_state(Arc::new(exec), None, trusted);
+    let st = crate::http_tests::with_allowed_hosts(st, &["example.test"]);
     crate::bootstrap::bootstrap_js_runner(&st, js_runner_path().to_str().unwrap());
     st
 }
@@ -886,7 +895,7 @@ async fn subscription_create_gets_exactly_one_auth_span_child_of_http_server() {
 #[tokio::test]
 async fn server_address_is_absent_for_an_oversized_host_header() {
     require_js_runner!();
-    let st = js_state();
+    let st = js_state_with_hosts(&["*"]);
     deploy_js(&st, "verb=spans:hostoversized&kind=function", "function invoke(i){ return i; }")
         .await;
     let (layer, _guard) = install_capture();
@@ -909,7 +918,7 @@ async fn server_address_is_absent_for_an_oversized_host_header() {
 #[tokio::test]
 async fn server_address_is_absent_for_a_host_header_carrying_userinfo() {
     require_js_runner!();
-    let st = js_state();
+    let st = js_state_with_hosts(&["*"]);
     deploy_js(&st, "verb=spans:hostuserinfo&kind=function", "function invoke(i){ return i; }")
         .await;
     let (layer, _guard) = install_capture();
@@ -4126,4 +4135,26 @@ async fn deleg_traces_a_refused_delegated_token_never_records_delegated() {
         assert_ne!(a.fields.get("restact.caller.kind").map(String::as_str), Some("delegated"), "a refused token is not a delegated caller: {:?}", a.fields);
         assert!(!a.fields.contains_key("restact.auth.actor"), "{:?}", a.fields);
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// ADR-0117 D5: the Host and cross-origin guards sit INSIDE the `http.server`
+// span, so a refused request is traced like any other.
+// ═════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn refused_request_records_one_http_server_span() {
+    let st = crate::http_tests::fresh_state();
+    let (layer, _guard) = install_capture();
+    let (s, b) = get_hdr(&st, "/v1", ("host", "evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+
+    let servers = layer.spans_named("http.server");
+    assert_eq!(servers.len(), 1, "exactly one http.server span; captured: {:?}", layer.spans());
+    assert_eq!(
+        servers[0].fields.get("http.response.status_code").map(String::as_str),
+        Some("403"),
+        "the refusal must be recorded on the span; got {:?}",
+        servers[0].fields
+    );
 }

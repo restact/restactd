@@ -450,9 +450,10 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `200` / `202` | success / accepted (async) |
 | `400` | bad input (e.g. missing `:verb`, invalid policy) |
 | `401` / `403` | unauthenticated / forbidden (incl. `disallowed-import`, undeclared call edge) |
+| `403` (`forbidden`) | also: a `Host` outside `RESTACT_ALLOWED_HOSTS`, or a cross-origin browser request that is not allowed ([ADR-0117](../spec/decisions/0117-host-allowlist-and-cross-origin-checks.md)) |
 | `404` | no such verb/property/resolution |
 | `405` | method/taxonomy mismatch (GET on action, POST on function) |
-| `408` | wall-clock timeout (epoch) |
+| `408` | wall-clock timeout (epoch), the request timeout, or the request-body transfer deadline (`restact_code: timeout`) |
 | `409` | idempotency conflict |
 | `412` | precondition (`If-Match` ETag) failed |
 | `413` | oversized module or input |
@@ -462,6 +463,13 @@ Errors use `application/problem+json` with REST:ACT extension members (`restact_
 | `501` | unsupported feature (host can't satisfy a verb's requirement) |
 | `507` | memory limit exceeded |
 | `508` | composition cycle / depth / fan-out exceeded |
+
+A request whose `Host` is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS` gets
+`403 forbidden` (`/healthz` and `/readyz` are exempt); a duplicate, non-text or malformed `Host` gets
+`400 invalid-input`. A request that is not `GET`/`HEAD`/`OPTIONS`, or any request to `/mcp`, is refused with
+`403 forbidden` when a browser marks it cross-origin (`Sec-Fetch-Site`, else `Origin` against the request's
+authority) and its origin is not listed in `RESTACT_CORS_ALLOW_ORIGIN`. Clients that send neither header
+(curl, SDKs, the bridge) are unaffected. The detail names the variable to set and never echoes the value.
 
 ### Conditional requests
 

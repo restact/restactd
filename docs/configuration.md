@@ -9,11 +9,12 @@ every variable, explains the security posture, and gives a production checklist.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. Set `0.0.0.0:8080` to expose beyond localhost — **only with auth enabled** (see [Security](#security)). |
-| `RESTACT_CORS_ALLOW_ORIGIN` | *(unset)* | Cross-origin access for browser clients ([ADR-0041](../spec/decisions/0041-cors-for-browser-clients.md)). **Absent/empty → CORS off** (same-origin only — the bundled site/playground call same-origin and need nothing). Set to an exact origin (e.g. `http://localhost:8090`, or a comma-separated list) or `*` to emit `Access-Control-*` headers + answer preflight `OPTIONS`, so a browser client on another origin can call the API. Allowed methods GET/POST/PUT/PATCH/DELETE/OPTIONS; request headers `authorization`/`content-type`/`idempotency-key`/`if-match`/`if-none-match`/`prefer`/`last-event-id`; exposes `etag`/`location`/`restact-read-set`/`restact-read-set-coarse` ([ADR-0083](../spec/decisions/0083-targeted-live-view-invalidation.md)). A configured origin list also admits `Origin: null` for a path-scoped sub-token's cross-origin read ([ADR-0092](../spec/decisions/0092-path-scoped-sub-tokens.md) D6). **No credentials reflected** (bearer-token auth, not cookies) — so `*` is legal and CORS grants no new authority. Deployment config, not advertised in discovery. |
+| `RESTACT_BIND` | `127.0.0.1:8080` | Bind address. Set `0.0.0.0:8080` to expose beyond localhost — **only with auth enabled** (see [Security](#security)). A non-loopback address also needs `RESTACT_ALLOWED_HOSTS`, or the host refuses to start ([ADR-0117](../spec/decisions/0117-host-allowlist-and-cross-origin-checks.md) D2). |
+| `RESTACT_ALLOWED_HOSTS` | *(unset)* | Host names the server answers to, beyond the built-in `localhost`, `127.0.0.1` and `[::1]`, which are always accepted ([ADR-0117](../spec/decisions/0117-host-allowlist-and-cross-origin-checks.md)). A comma-separated list of DNS names or IP literals (IPv6 in brackets), matched case-insensitively against the request's `Host` on any port. Any other `Host` gets `403 forbidden`, on every route and on `/mcp`, except `/healthz` and `/readyz`. This is the DNS-rebinding defense. An entry with a port, scheme, path, leading dot or wildcard is a boot error. `*` alone accepts any `Host` and prints a boot warning; use it only when a proxy in front pins `Host`. **Required when `RESTACT_BIND` is not a loopback address**: without it the host refuses to start. The container image sets `localhost`. A host behind a reverse proxy that forwards the public `Host` must list the public name. Deployment config, not advertised in discovery. |
+| `RESTACT_CORS_ALLOW_ORIGIN` | *(unset)* | Cross-origin access for browser clients ([ADR-0041](../spec/decisions/0041-cors-for-browser-clients.md)). **Absent/empty → CORS off** (same-origin only — the bundled site/playground call same-origin and need nothing). Set to an exact origin (e.g. `http://localhost:8090`, or a comma-separated list) or `*` to emit `Access-Control-*` headers + answer preflight `OPTIONS`, so a browser client on another origin can call the API. Allowed methods GET/POST/PUT/PATCH/DELETE/OPTIONS; request headers `authorization`/`content-type`/`idempotency-key`/`if-match`/`if-none-match`/`prefer`/`last-event-id`; exposes `etag`/`location`/`restact-read-set`/`restact-read-set-coarse` ([ADR-0083](../spec/decisions/0083-targeted-live-view-invalidation.md)). A configured origin list also admits `Origin: null` for a path-scoped sub-token's cross-origin read ([ADR-0092](../spec/decisions/0092-path-scoped-sub-tokens.md) D6). **No credentials reflected** (bearer-token auth, not cookies) — so `*` is legal and CORS grants no new authority. The same list drives the cross-origin check on `POST`/`PUT`/`PATCH`/`DELETE` and on every `/mcp` request ([ADR-0117](../spec/decisions/0117-host-allowlist-and-cross-origin-checks.md) D3): a browser request from another origin is refused with `403` unless its origin is listed here, or this is `*` and the request needed a CORS preflight (a JSON body or another non-simple `Content-Type`, or a method other than `POST`; an `Authorization` header does not count, since a browser or proxy can attach one without a preflight). A cross-site form or `text/plain` POST is refused even under `*`. Clients that send no `Origin` (curl, SDKs, servers) are unaffected. Deployment config, not advertised in discovery. |
 | `RESTACT_SITE_DIR` | `site` | Directory the static website + playground are read from when the site is on, and where the example-verb bootstrap finds `examples/` in every mode. |
 | `RESTACT_BUILTIN_SITE` | *(unset)* | **Stock `restactd` binary only.** Set `1`/`true` (trimmed, case-insensitive; anything else, including a typo, stays off) to mount the built-in static website + playground and the `repo_doc` in-repo-docs fallback ([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)). **Off by default** — the reason is the same working-directory disclosure `repo_doc` serves (see [Security](#security)). Read only in `configure_host()`, never by `run()`/`serve()`, so it has **no effect on an embedding binary**, which uses `HostBuilder::with_builtin_site()` in code instead. |
-| `RESTACT_MCP` | *(off)* | Set `1`/`true` to mount the remote MCP facet at `/mcp` ([ADR-0093](../spec/decisions/0093-remote-mcp-facet.md)) and advertise the `mcp-facet` discovery feature; unset, `/mcp` does not exist. Streamable HTTP, stateless (`GET /mcp` returns `405`). Every request authenticates through the ordinary identity chain, so an anonymous-open host serves the facet anonymous-open too; path-scoped sub-tokens and delegated tokens are refused. The tool set is fixed: `invoke_verb`, `list_verbs`, `list_objects`, `get_object` (no raw writes, no deploy). Each tool runs through the same dispatch, policy and quota path as the equivalent HTTP request. Origin validation follows `RESTACT_CORS_ALLOW_ORIGIN` and is skipped when that is unset or `*` (restact#324). Implemented in `host/src/mcp_facet.rs`. |
+| `RESTACT_MCP` | *(off)* | Set `1`/`true` to mount the remote MCP facet at `/mcp` ([ADR-0093](../spec/decisions/0093-remote-mcp-facet.md)) and advertise the `mcp-facet` discovery feature; unset, `/mcp` does not exist. Streamable HTTP, stateless (`GET /mcp` returns `405`). Every request authenticates through the ordinary identity chain, so an anonymous-open host serves the facet anonymous-open too; path-scoped sub-tokens and delegated tokens are refused. The tool set is fixed: `invoke_verb`, `list_verbs`, `list_objects`, `get_object` (no raw writes, no deploy). Each tool runs through the same dispatch, policy and quota path as the equivalent HTTP request. `/mcp` enforces `RESTACT_ALLOWED_HOSTS` and refuses a cross-origin `Origin` on every method, as described under `RESTACT_CORS_ALLOW_ORIGIN` ([ADR-0117](../spec/decisions/0117-host-allowlist-and-cross-origin-checks.md)). Implemented in `host/src/mcp_facet.rs`. |
 | `RESTACT_DATA_DIR` | *(unset)* | Enables the durable content-addressed `FsStore` at this path. **Absent → in-memory, ephemeral** (everything is lost on restart) — that path is unchanged. **Set, but `FsStore::open` fails for any reason** (an unwritable directory, or a corrupt `deployments.json`/`registrations.json`/`format.json`) **is a FATAL boot refusal** (ADR-0100's F-2 amendment, 2026-09-24) — matching a bad `RESTACT_DATABASE_URL` below; it never silently (or loudly) falls back to an ephemeral store, which would lose every write at the next restart. |
 | `RESTACT_DATABASE_URL` | *(unset)* | Enables the optional **PostgreSQL active-active backend** ([ADR-0050](../spec/decisions/0050-postgres-active-active-backend.md)) — N stateless nodes behind a load balancer sharing one Postgres. Takes precedence over `RESTACT_DATA_DIR`. **Requires the `postgres` Cargo feature** (else a warning + fallback to the filesystem/in-memory store). A bad URL is fatal. See [Clustering](#clustering--horizontal-scaling-postgresql) for the full `RESTACT_PG_*` knobs. |
 | `RESTACT_OPENAPI_SPEC` | *(unset)* | Path to an operator-authored OpenAPI 3.1 **base document** ([ADR-0055](../spec/decisions/0055-operator-supplied-openapi-base.md)) that `GET /openapi.json` merges with the live generated parts on every request: `info."x-restact"` and each verb's `x-restact-verb` always stay live, a path/method the base already documents keeps the operator's own operation object (only its descriptor is refreshed), and everything else — notably the data plane, which the generator never documents on its own — passes through untouched. `.yaml`/`.yml` parses as YAML, anything else as JSON. **Absent → exactly today's fully-generated document.** A missing file or a syntax error is fatal at startup. See `openapi/examples/library.openapi.yaml` for a worked example. |
@@ -87,7 +88,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_OIDC_JWT_HEADER` | `Authorization` | Optional. Request header carrying the token (a leading `Bearer ` is stripped). Custom headers (e.g. a proxy-forwarded `X-Id-Token`) carry the raw JWT. |
 | `RESTACT_OIDC_SUBJECT_CLAIM` | `sub` | Optional. Claim mapped to `Principal.subject`. |
 | `RESTACT_OIDC_JWKS_TTL_SECS` | `3600` | Optional. JWKS cache TTL in seconds. |
-| `RESTACT_JWT_SECRET` | *(unset)* | Enables HS256 bearer-token auth and the MOO owner/public policy. **Absent → anonymous-only** (see warning below). Once ANY auth is configured (this, the `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), an anonymous caller may not mutate — deploy, `:verb` management writes and data-plane `PUT`/`PATCH`/`DELETE` answer `401` (so an unauthenticated caller cannot match the `owner` matcher of an anonymously-owned or bootstrapped resource and seize it); reads and execute-policy-gated action invocation stay open. Idempotency replay and async-operation ownership are honored only for an authenticated caller: anonymous callers share one label, so an anonymous `Idempotency-Key` is ignored and its operation ids carry an unguessable random suffix. |
+| `RESTACT_JWT_SECRET` | *(unset)* | Enables HS256 bearer-token auth and the MOO owner/public policy. **Absent → anonymous-only** (see warning below). Once ANY auth is configured (this, the `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), an anonymous caller may not mutate — deploy, `:verb` management writes and data-plane `PUT`/`PATCH`/`DELETE` answer `401` (so an unauthenticated caller cannot match the `owner` matcher of an anonymously-owned or bootstrapped resource and seize it); reads and execute-policy-gated action invocation stay open. **The subject `anonymous` is reserved** (restact#276): an absent `$owner` resolves to `anonymous`, so a credential carrying that exact, case-sensitive subject (an HS256 bearer or sub-token, an OIDC token, the trusted identity header, the remote MCP facet, an exchange `actor_token`) would own every ownerless object and pass the anonymous-mutation rule above; it is refused `401` on every path (and a stored delegation grant whose subject is `anonymous` never yields a delegated principal), whether or not delegation is on. The bearer and OIDC refusals carry the same body as an invalid credential on that path; the trusted-header refusal carries its own plain "credential is not accepted" detail. Near-misses such as `Anonymous` stay ordinary subjects. Idempotency replay and async-operation ownership are honored only for an authenticated caller: anonymous callers share one label, so an anonymous `Idempotency-Key` is ignored and its operation ids carry an unguessable random suffix. |
 
 > **OIDC/JWKS verification (ADR-0026 Phase 2)** cryptographically verifies a forwarded RS256/ES256
 > JWT against the issuer's published keys — the production-grade successor to Phase 1's header trust
@@ -151,6 +152,9 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 |---|---|---|
 | `RESTACT_ISOLATION` | *(unset)* | Set to `process` for per-request worker-process isolation. **Requires `RESTACT_DATA_DIR` _or_ `RESTACT_DATABASE_URL`** (the worker re-opens whichever durable backend the parent uses; [ADR-0019](../spec/decisions/0019-process-isolation-backend.md) / [ADR-0050](../spec/decisions/0050-postgres-active-active-backend.md) Phase 8). |
 | `RESTACT_WORKER_TIMEOUT_MS` | `30000` | Kill deadline for a process-isolation worker. |
+| `RESTACT_COMPILE_CACHE_DIR` | `$XDG_CACHE_HOME/restactd`, else `$HOME/.cache/restactd` | Where compiled verb components are cached between runs and shared with process-isolation workers ([ADR-0119](../spec/decisions/0119-verified-compile-cache.md)). Each entry is sealed with an HMAC and checked before it is loaded; an entry that fails the check is recompiled, never loaded. `off` (any letter case) disables the disk cache, and then every worker compiles each component it loads. The directory must be owned by the server's user and not group- or world-writable, or the cache is disabled with a warning. A root that is a symbolic link turns the cache off with a warning. wasmtime's own `~/.cache/wasmtime` and `~/.config/wasmtime/config.toml` are not used. |
+| `RESTACT_COMPILE_CACHE_KEY_FILE` | `<cache dir>/key` (generated, mode 0600) | The HMAC key for cache entries: a file of 32 to 4096 bytes, used as-is. Point it at a read-only secret on a different filesystem from the cache, so that someone who can write the cache cannot forge entries. A set but missing, unreadable or wrongly sized file refuses boot. |
+| `RESTACT_COMPILE_CACHE_MAX_BYTES` | `2147483648` (2 GiB) | Size cap for the running engine's cache entries, enforced at boot by deleting the oldest entries down to three quarters of the cap. The same sweep removes the directories of other engine configurations whose newest entry is over 30 days old. A value that is not a number falls back to the default, with a boot warning. |
 
 ### Quotas & rate limiting
 
@@ -160,7 +164,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_QUOTA_CALLS` | *(unset)* | Per-tenant cumulative invocation cap. |
 | `RESTACT_QUOTA_WINDOW_SECS` | *(unset)* | Accounting **window** for the fuel/calls quotas ([ADR-0057](../spec/decisions/0057-windowed-quota.md)): a tenant's tally expires this many seconds after its window opened, turning the lifetime circuit breaker into a per-window budget. `86400` gives each tenant a **rolling daily budget measured from its first debit** (each tenant rolls over independently — not a global midnight reset), and a full-budget burst at a window boundary can briefly reach ~2× the cap (the soft-cap overshoot semantics). Unset/`0` → lifetime cumulative (the prior behavior — a tripped tenant stays tripped until a restart or [admin reset](../spec/decisions/0047-admin-clean-reset.md)). The reset is **lazy** (an expired tally reads as zero; the next debit restarts the window) — no sweeper. On PostgreSQL the rollover is judged by the **DB clock**, so all nodes agree (enabling the window on an existing deployment starts every pre-existing tenant's window at migration time). **Storage is not windowed** — stored bytes are a level, not a rate. A windowed 429 carries an honest `Retry-After` (the tenant's actual remaining window) and a `detail` naming the tripped dimension; startup echoes the resolved posture and **warns if the value doesn't parse** (whole seconds only — `1h` is not accepted) instead of silently falling back to lifetime. |
 | `RESTACT_QUOTA_STORAGE_BYTES` | *(unset)* | Per-tenant cumulative **storage** cap for binary object values ([ADR-0053](../spec/decisions/0053-data-plane-enablers-query-negotiation-binary.md)). A separate dimension from fuel/calls — blobs live off the size-capped attribute map, so without this a loop of media `PUT`s is unmetered storage (denial-of-wallet). Checked **before** a blob `PUT` writes (an over-cap `PUT` → `429`, not a rollback); `RESTACT_MAX_BLOB_BYTES` separately bounds a *single* blob. **Note:** the tally is in-process **per node**, so on a PostgreSQL cluster the effective cap is N× the configured value (like the documented best-effort fuel/calls degradation under a DB error); cross-node-exact storage accounting is a follow-up. |
-| `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout (`408` on elapse). `0` disables. The SSE subscribe path (a bare-object `GET` with `Accept: text/event-stream`) is exempt and is bounded instead by `RESTACT_SSE_MAX_SECS`; it is exempt only while eventing is on (with `RESTACT_DISABLE_EVENTS` set it is an ordinary request). The exemption is scoped to the real subscribe path, so a verb invocation that spoofs the `Accept` header cannot bypass the deadline (M2). |
+| `RESTACT_REQUEST_TIMEOUT_MS` | `60000` | Outer HTTP request timeout (`408` on elapse). `0` disables both this timeout and the body deadline below. The SSE subscribe path (a bare-object `GET` with `Accept: text/event-stream`) is exempt and is bounded instead by `RESTACT_SSE_MAX_SECS`; it is exempt only while eventing is on (with `RESTACT_DISABLE_EVENTS` set it is an ordinary request). The exemption is scoped to the real subscribe path, so a verb invocation that spoofs the `Accept` header cannot bypass the deadline (M2). The same value is also a hard deadline on the whole request-BODY transfer on every route, the SSE subscribe shape included (`408` `timeout` problem when it elapses mid-body), so a client that declares a large `Content-Length` and trickles bytes cannot hold a `RESTACT_MAX_INFLIGHT` permit past it (restact#215). |
 | `RESTACT_MAX_INFLIGHT` | `256` | Global in-flight request cap. `0` disables. |
 | `RESTACT_MAX_WASM_INFLIGHT` | `256` | Global cap on concurrently-EXECUTING wasm invocations, held until the wasm finishes (independent of the HTTP request). `0` disables. |
 | `RESTACT_MAX_VERB_FUEL` | `100000000000` | Server **ceiling** an uploader-requested per-verb `?fuel=` is clamped to, so a malicious upload can't self-grant unbounded compute (M1). High by default — the wall-clock ceiling is the real CPU-time bound. |
@@ -469,6 +473,12 @@ The threat model is **untrusted, possibly malicious uploads from day one**
   ([ADR-0106](../spec/decisions/0106-builtin-site-off-by-default.md)).
 - **Resource limits.** Epoch (wall-clock → `408`), fuel (CPU → `429`), memory (`507`) on every
   invocation, on both executor backends.
+- **Host and origin checks.** Every request's `Host` must be a loopback name or listed in
+  `RESTACT_ALLOWED_HOSTS`, which stops DNS-rebinding pages from reaching a local host; a non-loopback
+  bind without that list refuses to start. A browser `POST`/`PUT`/`PATCH`/`DELETE`, and any `/mcp`
+  request, from another origin is refused unless `RESTACT_CORS_ALLOW_ORIGIN` admits it, which stops
+  cross-site request forgery through a cookie-session proxy or against an open host
+  ([ADR-0117](../spec/decisions/0117-host-allowlist-and-cross-origin-checks.md)).
 - **Authorization.** HS256 bearer auth + the MOO `owner`/`public` policy, runs-as-caller — a verb
   can never exceed the caller's authority ([ADR-0008](../spec/decisions/0008-execution-identity-runs-as-caller.md)).
 - **Anonymous mutation (M3).** Once ANY auth is configured (`RESTACT_JWT_SECRET`, the
@@ -642,7 +652,7 @@ declaration on a root-scope verb would reshape every object's reads and writes: 
 (3) **The operator may remove any root-scope verb**: on an auth-on host `DELETE /v1/:get/code` (and
 likewise any other root-scope route) by a caller matching `RESTACT_ADMIN_RESET` succeeds even when the
 operator does not own the verb; everyone else is unchanged. This is the clean-up for a registration
-planted before these checks; `/admin/reset` wipes the whole host and is not the remedy. To find one,
+planted before these checks; `/admin/reset` wipes the whole host and is not the remedy. **A delegated request (ADR-0109) is never the operator**, even when its grant's subject matches `RESTACT_ADMIN_RESET`: it is an ordinary caller at the four operator paths (deploy via `POST /v1/modules`, `PUT :verb/code` and rollback, root `PUT :verb/props`, and the operator root `DELETE`) (restact#285). To find one,
 read the verbs listed in discovery (`GET …/meta` answers `403` to the operator on a verb it does not
 own, so it cannot be used for this). Deployments are stored under their canonical route (an empty segment
 is dropped and every `{name}` is spelled `{id}`). A record stored under another spelling by an older host is
@@ -697,6 +707,8 @@ Before exposing a host beyond localhost:
 - [ ] **`RESTACT_REQUEST_TIMEOUT_MS`** / **`RESTACT_MAX_INFLIGHT`** / **`RESTACT_WORKER_TIMEOUT_MS`**
       reviewed for your load.
 - [ ] **`RESTACT_BIND`** set deliberately, behind TLS termination.
+- [ ] **`RESTACT_ALLOWED_HOSTS`** lists exactly the names clients use (the public name behind a
+      proxy, plus any in-cluster service name). Avoid `*` unless the proxy in front pins `Host`.
 - [ ] The management plane is reachable only by trusted principals (policy review).
 - [ ] **If running active-active (`RESTACT_DATABASE_URL`):** the DB link is encrypted
       (`sslmode=verify-full` with a CA, **not** `RESTACT_PG_ALLOW_PLAINTEXT`); `/readyz` is wired
@@ -717,6 +729,7 @@ RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=dev-secret cargo run -p restactd
 
 # Hardened, exposed.
 RESTACT_BIND=0.0.0.0:8080 \
+RESTACT_ALLOWED_HOSTS=restact.example.com \
 RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_DATA_DIR=/var/lib/restact \
 RESTACT_ISOLATION=process \
@@ -728,7 +741,9 @@ RESTACT_QUOTA_FUEL=1000000000 RESTACT_QUOTA_CALLS=10000 RESTACT_QUOTA_WINDOW_SEC
 # X-Auth-Request-Email (oauth2-proxy), Cf-Access-Authenticated-User-Email
 # (Cloudflare Access), or Remote-User (Authelia). ONLY safe when restact is
 # reachable solely through that proxy, and the proxy strips client-supplied copies.
+# The proxy forwards the public Host, so list it.
 RESTACT_BIND=127.0.0.1:8080 \
+RESTACT_ALLOWED_HOSTS=restact.example.com \
 RESTACT_TRUSTED_IDENTITY_HEADER=X-Auth-Request-Email \
 RESTACT_TRUSTED_ROLES_HEADER=X-Auth-Request-Groups \
 RESTACT_DATA_DIR=/var/lib/restact \
@@ -739,6 +754,7 @@ RESTACT_DATA_DIR=/var/lib/restact \
 # reachability assumption. Point at any OIDC IdP (Auth0, Keycloak, Okta,
 # Entra ID, Google, …); audience validation is mandatory.
 RESTACT_BIND=0.0.0.0:8080 \
+RESTACT_ALLOWED_HOSTS=restact.example.com \
 RESTACT_OIDC_ISSUER="https://your-tenant.example.com/" \
 RESTACT_OIDC_JWKS_URL="https://your-tenant.example.com/.well-known/jwks.json" \
 RESTACT_OIDC_AUDIENCE="restact-api" \
@@ -748,6 +764,7 @@ RESTACT_DATA_DIR=/var/lib/restact \
 # Active-active: N nodes behind a load balancer sharing one PostgreSQL (ADR-0050).
 # Needs a binary built with the `postgres` feature. Wire /readyz as the readiness probe.
 RESTACT_BIND=0.0.0.0:8080 \
+RESTACT_ALLOWED_HOSTS=restact.example.com,restact.internal \
 RESTACT_JWT_SECRET="$SECRET" \
 RESTACT_DATABASE_URL="postgres://user:pass@db.internal:5432/restact?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem" \
 RESTACT_ISOLATION=process \
@@ -761,13 +778,16 @@ A two-node local demo lives in [`docker-compose.postgres.yml`](../docker-compose
 
 ### Container
 
-The [`Dockerfile`](../Dockerfile) image already sets `RESTACT_BIND=0.0.0.0:8080` and
-`RESTACT_DATA_DIR=/data`; pass any other variable with `-e` and persist `/data` with a volume. See
+The [`Dockerfile`](../Dockerfile) image already sets `RESTACT_BIND=0.0.0.0:8080`,
+`RESTACT_DATA_DIR=/data` and `RESTACT_ALLOWED_HOSTS=localhost`, so it answers at
+`http://localhost:8080` and refuses any other `Host` until you set the names clients use. Pass any
+other variable with `-e` and persist `/data` with a volume. See
 [Development → Docker](development.md#docker) for building the image.
 
 ```sh
 # Durable + authenticated + process isolation, mapped to host port 8080.
 docker run -d -p 8080:8080 \
+  -e RESTACT_ALLOWED_HOSTS=restact.example.com \
   -e RESTACT_JWT_SECRET="$SECRET" \
   -e RESTACT_ISOLATION=process \
   -e RESTACT_QUOTA_FUEL=1000000000 -e RESTACT_QUOTA_CALLS=10000 -e RESTACT_QUOTA_WINDOW_SECS=86400 \

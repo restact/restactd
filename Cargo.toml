@@ -8,7 +8,7 @@
 # workspace (different target, different build tool).
 [workspace]
 resolver = "2"
-members = ["host", "conformance", "mcp", "demo/tabularasa"]
+members = ["host", "host/cwasm", "conformance", "mcp", "demo/tabularasa"]
 exclude = ["sdk", "examples"]
 
 [workspace.package]
@@ -31,3 +31,49 @@ all = { level = "deny", priority = -1 }
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+
+# Cold-start compile speed. A host with an empty compile cache (ADR-0119) compiles its
+# bootstrap components (the JS runner, and from the repo root the others) before it prints its boot line, and
+# an unoptimized Cranelift compiling the JS runner is slow enough that several cold hosts started
+# together miss the harnesses' 30s boot bound. Optimizing only the compile path (never our own
+# crates) fixes that; `debug = "line-tables-only"` trims the extra build time. Pinned by
+# host/tests/adr0119_compile_cache_static.rs.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-bforest]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-entity]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-bitset]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.cranelift-control]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.regalloc2]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmtime-environ]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmparser]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.gimli]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.object]
+opt-level = 3
+debug = "line-tables-only"
+[profile.dev.package.wasmtime]
+opt-level = 1
+debug = "line-tables-only"

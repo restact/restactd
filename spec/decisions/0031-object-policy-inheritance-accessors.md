@@ -46,7 +46,8 @@ object owner through the data plane — `$policy` is the **one** `$`-prefixed fi
 (a documented exception to the reserved-field rule), gated by the object's current `write` policy. An
 ownerless object's `$policy` write is gated as if `anonymous` owned it (ADR-0111); under
 `RESTACT_POLICY_INHERITANCE=1` a governed descendant's `$policy` is gated by the anchor owner
-(ADR-0062/0064). A malformed policy (unrecognized matcher) is a `400`, fail-closed (`Subject::Never`).
+(ADR-0062/0064). A malformed policy (unrecognized matcher) is a `400`, fail-closed (`Subject::Never`). A stored `$policy`
+that does not parse at all is deny-all, even with inheritance off (ADR-0062, restact#205).
 
 `ObjectPolicy::default()` is `read=[public]`, `write=[owner]`, `delete=[owner]`, with `owner`
 resolving against `$owner`, so the gate is transparent until an owner sets a restrictive `$policy`.
@@ -144,7 +145,7 @@ root and capture every bare data-plane request, running as the caller.
 - **Refused names** at root scope: the reserved accessors AND the lifecycle hooks
   (`onCreate`, `onChange`, `onDelete`) — a root-scope hook sees every creation's path and creator.
   Creating or replacing one (deploy, `PUT :verb/code`, rollback) is `403` unless auth is off or the
-  caller matches the `RESTACT_ADMIN_RESET` operator matcher. It applies in every binding mode; with
+  caller matches the `RESTACT_ADMIN_RESET` operator matcher (never a path-scoped sub-token or a delegated request: ADR-0109 D7, restact#285). It applies in every binding mode; with
   no operator configured nobody may. Owned-object hooks (`obj:onCreate`) are unaffected.
 - **Non-canonical paths.** An object path with an empty segment, or a leading or trailing `/` (also
   after percent-decoding), is `400 invalid-input` at deploy and on every `:verb/<prop>` route for

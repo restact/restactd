@@ -94,35 +94,7 @@ pub(crate) fn mount(
         return router;
     }
     let factory_state = state.clone();
-    // `StreamableHttpServerConfig` is `#[non_exhaustive]` (upstream can add
-    // fields without breaking this crate), so it's built via its own builder
-    // methods over `default()` rather than a struct literal.
-    let mut config = StreamableHttpServerConfig::default()
-        // D2: stateless, unconditionally — see this module's doc comment for
-        // why `false` here (not merely a "prefer stateless" toggle) forces
-        // EVERY request through rmcp's stateless dispatch, never just the
-        // requests that negotiate the 2026-07-28 protocol version.
-        .with_legacy_session_mode(false)
-        // v1 never emits an intermediate notification/request before the final
-        // response (D7: no sampling/elicitation/tasks), so a plain JSON
-        // response for a "simple request-response tool" call is always
-        // available — prefer it over an SSE stream for a one-shot MCP call
-        // (still falls back to SSE automatically if that assumption is ever
-        // violated; see the field's own doc comment upstream).
-        .with_json_response(true)
-        // Host-header DNS-rebinding allowlist: rmcp's default admits only
-        // loopback names, which would break the facet on any acknowledged
-        // non-loopback bind (see this repo's "Off-box binds are acknowledged
-        // or refused" invariant) — that acknowledgment gate already governs
-        // exposure at the process level, so disable this transport-local
-        // allowlist rather than have it silently 403 every legitimately-
-        // deployed remote MCP client. Not a D3 obligation either way — the
-        // ADR is silent on the `Host` header, only `Origin`.
-        .disable_allowed_hosts();
-    let origins = mcp_allowed_origins();
-    if !origins.is_empty() {
-        config = config.with_allowed_origins(origins);
-    }
+    let config = mcp_server_config(&state.host_allowlist);
     let service = StreamableHttpService::new(
         move || {
             Ok(RestactMcpServer {
@@ -136,28 +108,33 @@ pub(crate) fn mount(
     router.nest_service("/mcp", service)
 }
 
-/// The facet's `Origin` allowlist (D3's last bullet), derived from the SAME
-/// `RESTACT_CORS_ALLOW_ORIGIN` source the HTTP plane's own `cors_layer` reads —
-/// so a browser-origin caller is governed by ONE operator-facing setting, not
-/// two that could disagree. `RESTACT_CORS_ALLOW_ORIGIN=*` or unset both yield an
-/// empty list (rmcp's own "validation disabled" default): `*` because rmcp's
-/// allowlist has no wildcard entry to express "any", and unset because with no
-/// CORS layer at all the HTTP plane emits no `Access-Control-Allow-Origin`
-/// header, so a same-origin-only deployment gains nothing from this transport-
-/// local allowlist either (a non-browser MCP client sends no `Origin` at all and
-/// is unaffected by this list either way, per rmcp's own semantics). A literal
-/// comma-separated origin list is passed through verbatim.
-fn mcp_allowed_origins() -> Vec<String> {
-    let raw = std::env::var("RESTACT_CORS_ALLOW_ORIGIN").unwrap_or_default();
-    let raw = raw.trim();
-    if raw.is_empty() || raw == "*" {
-        return Vec::new();
+/// The facet's rmcp transport config. `StreamableHttpServerConfig` is `#[non_exhaustive]`
+/// (upstream can add fields without breaking this crate), so it is built via its own
+/// builder methods over `default()` rather than a struct literal.
+///
+/// Host check (ADR-0117 D4): rmcp's own DNS-rebinding allowlist mirrors the D1 list
+/// (`localhost`, `127.0.0.1`, `[::1]` plus `RESTACT_ALLOWED_HOSTS`), disabled only for
+/// `*`. The router-wide `host_guard` runs first; rmcp's check matters only if the two
+/// ever disagree, and then it refuses. rmcp's `Origin` list stays empty: the
+/// router-wide `cross_origin_guard` covers `/mcp` on every method (ADR-0117 D3/D4).
+pub(crate) fn mcp_server_config(hosts: &crate::origin_guard::HostAllowlist) -> StreamableHttpServerConfig {
+    let config = StreamableHttpServerConfig::default()
+        // D2: stateless, unconditionally — see this module's doc comment for
+        // why `false` here (not merely a "prefer stateless" toggle) forces
+        // EVERY request through rmcp's stateless dispatch, never just the
+        // requests that negotiate the 2026-07-28 protocol version.
+        .with_legacy_session_mode(false)
+        // v1 never emits an intermediate notification/request before the final
+        // response (D7: no sampling/elicitation/tasks), so a plain JSON
+        // response for a "simple request-response tool" call is always
+        // available — prefer it over an SSE stream for a one-shot MCP call
+        // (still falls back to SSE automatically if that assumption is ever
+        // violated; see the field's own doc comment upstream).
+        .with_json_response(true);
+    match hosts.rmcp_hosts() {
+        Some(list) => config.with_allowed_hosts(list),
+        None => config.disable_allowed_hosts(),
     }
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 /// Recover the inbound HTTP request's headers from the `RequestContext` rmcp
@@ -1112,5 +1089,117 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    // ---- ADR-0117 (D1, D3, D4): Host and Origin checks on /mcp ----------------------------------
+
+    /// Like `mcp_call`, but with explicit extra headers and a `Host` the caller picks (`None`
+    /// sends no Host header). Returns the raw status, content type and body text.
+    async fn mcp_raw(
+        state: &Arc<AppState>,
+        method: &str,
+        host: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> (StatusCode, String, String) {
+        let mut b = Request::builder()
+            .method(method)
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("mcp-protocol-version", TEST_PROTOCOL_VERSION);
+        if let Some(h) = host {
+            b = b.header(header::HOST, h);
+        }
+        for (n, v) in extra {
+            b = b.header(*n, *v);
+        }
+        let body = if method == "POST" {
+            Body::from(serde_json::to_vec(&initialize_body()).unwrap())
+        } else {
+            Body::empty()
+        };
+        let resp = router(state).oneshot(b.body(body).unwrap()).await.unwrap();
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, ct, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    #[tokio::test]
+    async fn mcp_refuses_forged_host_before_rmcp() {
+        let state = with_mcp_enabled(fresh_state());
+        let (status, ct, body) = mcp_raw(&state, "POST", Some("evil.example"), &[]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        // rmcp's own Host refusal is plain text; problem+json proves the router guard answered.
+        assert!(ct.starts_with("application/problem+json"), "content-type {ct:?}; {body}");
+        assert!(!body.contains("evil.example"), "must not echo the Host: {body}");
+    }
+
+    #[tokio::test]
+    async fn mcp_refuses_cross_origin() {
+        let state = with_mcp_enabled(fresh_state());
+        let (s, _, b) = mcp_raw(&state, "POST", Some("localhost"), &[("origin", "http://evil.example")]).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "Origin only: {b}");
+        let (s, _, b) =
+            mcp_raw(&state, "POST", Some("localhost"), &[("sec-fetch-site", "cross-site")]).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "Sec-Fetch-Site cross-site: {b}");
+        // Every method on /mcp, unlike the data plane (a safe GET is checked here too).
+        let (s, _, b) = mcp_raw(&state, "GET", Some("localhost"), &[("origin", "http://evil.example")]).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "GET /mcp with a foreign Origin: {b}");
+    }
+
+    #[tokio::test]
+    async fn mcp_admits_same_origin_and_absent_origin() {
+        let state = with_mcp_enabled(fresh_state());
+        for (what, extra) in [
+            ("same Origin", vec![("origin", "http://localhost")]),
+            ("no Origin", vec![]),
+            ("Sec-Fetch-Site same-origin", vec![("sec-fetch-site", "same-origin")]),
+        ] {
+            let (s, _, b) = mcp_raw(&state, "POST", Some("localhost"), &extra).await;
+            assert_eq!(s, StatusCode::OK, "{what}: {b}");
+        }
+    }
+
+    #[test]
+    fn mcp_server_config_mirrors_allowlist() {
+        use crate::origin_guard::HostAllowlist;
+        let norm = |v: &[String]| {
+            let mut v: Vec<String> = v.iter().map(|h| h.trim_matches(|c| c == '[' || c == ']').to_string()).collect();
+            v.sort();
+            v
+        };
+        let cfg = super::mcp_server_config(&HostAllowlist::parse(None).unwrap());
+        assert_eq!(norm(&cfg.allowed_hosts), vec!["127.0.0.1", "::1", "localhost"]);
+        let cfg = super::mcp_server_config(&HostAllowlist::parse(Some("mcp.example.com")).unwrap());
+        assert_eq!(
+            norm(&cfg.allowed_hosts),
+            vec!["127.0.0.1", "::1", "localhost", "mcp.example.com"]
+        );
+        let cfg = super::mcp_server_config(&HostAllowlist::parse(Some("*")).unwrap());
+        assert!(cfg.allowed_hosts.is_empty(), "`*` disables rmcp's check: {:?}", cfg.allowed_hosts);
+    }
+
+    #[tokio::test]
+    async fn mcp_admits_listed_host_and_listed_origin() {
+        use crate::http_tests::{with_allowed_hosts, with_cors_origins};
+        // rmcp would refuse in plain text if its list were not mirrored from the allowlist.
+        let state = with_allowed_hosts(with_mcp_enabled(fresh_state()), &["mcp.example.com"]);
+        let (s, _, b) = mcp_raw(&state, "POST", Some("mcp.example.com:443"), &[]).await;
+        assert_eq!(s, StatusCode::OK, "listed Host: {b}");
+
+        let state = with_cors_origins(with_mcp_enabled(fresh_state()), "http://app.example");
+        // D4: a same-origin call used to be refused when a CORS list existed and omitted it.
+        let (s, _, b) = mcp_raw(&state, "POST", Some("localhost"), &[("origin", "http://localhost")]).await;
+        assert_eq!(s, StatusCode::OK, "same-origin with a CORS list: {b}");
+        let (s, _, b) = mcp_raw(&state, "POST", Some("localhost"), &[("origin", "http://app.example")]).await;
+        assert_eq!(s, StatusCode::OK, "listed origin: {b}");
+        let (s, _, b) = mcp_raw(&state, "POST", Some("localhost"), &[("origin", "http://evil.example")]).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "unlisted origin: {b}");
     }
 }

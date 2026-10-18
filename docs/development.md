@@ -138,7 +138,9 @@ assertion to the relevant black-box suite rather than reaching for a unit test t
 
 The repo ships a self-contained multi-stage [`Dockerfile`](../Dockerfile). The builder compiles the
 host plus the example verbs and both scripting-tier runners; the runtime image is a slim,
-**non-root** Debian that binds `0.0.0.0:8080` and persists to a `/data` volume.
+**non-root** Debian that binds `0.0.0.0:8080` and persists to a `/data` volume. The image sets
+`RESTACT_ALLOWED_HOSTS=localhost`, so it answers only to `localhost`, `127.0.0.1` and `[::1]` until you
+override it with the names clients use ([ADR-0117](../spec/decisions/0117-host-allowlist-and-cross-origin-checks.md)).
 
 ```sh
 make docker-build                    # docker build -t ghcr.io/stackumi/restactd:dev .

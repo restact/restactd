@@ -94,12 +94,12 @@ unauthenticated caller resolves to the anonymous principal exactly as it would o
   clients arrive credential-less. This facet's v1 consumers are configured clients that
   already hold a bearer. Adding PRM later is purely additive (a metadata document plus an
   issuer delegation) and changes nothing about D3's enforcement path.
-- Per the MCP transport spec's DNS-rebinding guidance, the facet is meant to validate `Origin`
-  against the deployment's CORS configuration ([ADR-0041]). **Known gap (restact#324):** with
-  `RESTACT_CORS_ALLOW_ORIGIN` unset or `*` the allowed-origins list is empty, the underlying
-  transport then skips Origin validation, and allowed hosts are disabled, so a default host has
-  no Host/Origin check at `/mcp`. Only a configured specific-origin list gets the check.
-  Non-browser MCP clients send no `Origin`.
+- Per the MCP transport spec's DNS-rebinding guidance, `/mcp` checks `Host` and `Origin` on every
+  request ([ADR-0117](0117-host-allowlist-and-cross-origin-checks.md)). The host allowlist is
+  enforced by the router guard and again by rmcp's own `allowed_hosts` (ADR-0117 D1, D4). A present
+  `Origin` must be same-origin or listed in `RESTACT_CORS_ALLOW_ORIGIN` ([ADR-0041]), or, under `*`,
+  the request must be one that needed a preflight (ADR-0117 D3). Non-browser MCP clients send no
+  `Origin`.
 
 **D4 — the tool surface is coarse, stable, and derived from discovery — never per-route.**
 `tools/list` returns a **fixed, small set**, identical for every caller and every
