@@ -1,0 +1,136 @@
+# Lifecycle hooks
+
+A lifecycle hook is a verb that restactd runs for you when an object is created, changed or deleted. This guide deploys three hooks that write an audit trail, then shows what runs the hook, how failures are handled and how to switch hooks off.
+
+## Prerequisites
+
+- A running restactd with the JavaScript tier (see [Install](../start/install.md) and [Quickstart](../start/quickstart.md)). The examples use the default `http://localhost:8080` with no authentication configured.
+- `curl`.
+
+## 1. Write the hook
+
+A hook is an ordinary action verb with one of three reserved names: `onCreate`, `onChange` or `onDelete`. The host passes it a JSON event as the input. Save this as `audit.js`:
+
+```js
+function invoke(input) {
+  const event = JSON.parse(input);
+  obj.setAt("audit", event.event, JSON.stringify(event));
+  return "ok";
+}
+```
+
+The hook records each event on a separate `audit` object. It does not write back to the object that fired it, which would be circular for `onDelete`.
+
+## 2. Deploy it for every `notes/{id}`
+
+Bind the hook to the `notes/{id}` pattern so it applies to every note. Deploy the same source under all three names. The `object=allow` parameter grants the hook the `object` capability, which `obj.setAt` needs.
+
+```sh
+for h in onCreate onChange onDelete; do
+  curl -gs -o /dev/null -w "$h %{http_code}\n" -X POST \
+    -H 'Content-Type: text/javascript' --data-binary @audit.js \
+    "http://localhost:8080/v1/modules?verb=notes/{id}:$h&kind=action&lang=text/javascript&object=allow"
+done
+```
+
+```text
+onCreate 201
+onChange 201
+onDelete 201
+```
+
+A hook must be an action. Deploying one with `kind=function` is refused at deploy time:
+
+```json
+{"detail":"lifecycle hook 'onChange' must be an action (got function)","restact_code":"invalid-input","status":400,…}
+```
+
+## 3. Trigger the hooks
+
+Write, rewrite and delete a note, then read the audit object after each step:
+
+```sh
+curl -X PUT -H 'Content-Type: application/json' -d '{"title":"first"}'  http://localhost:8080/v1/notes/1
+curl http://localhost:8080/v1/audit
+```
+
+```json
+{"onCreate":"{\"event\":\"onCreate\",\"object\":\"notes/1\",\"subject\":null}"}
+```
+
+```sh
+curl -X PUT -H 'Content-Type: application/json' -d '{"title":"second"}' http://localhost:8080/v1/notes/1
+curl -X DELETE http://localhost:8080/v1/notes/1
+curl http://localhost:8080/v1/audit
+```
+
+```json
+{"onChange":"{\"event\":\"onChange\",\"object\":\"notes/1\",\"subject\":null}","onCreate":"…","onDelete":"{\"event\":\"onDelete\",\"object\":\"notes/1\",\"subject\":null}"}
+```
+
+The first `PUT` creates the object, so it fires `onCreate`. The second `PUT` changes an existing object and fires `onChange`. The `DELETE` fires `onDelete`. `subject` is `null` here because the host has no authentication configured; with a token it carries the caller's subject.
+
+## What just happened
+
+After each data-plane write, the host looked up a verb with the reserved name on the object, walking up the ancestry and the `{id}` pattern, and invoked it synchronously. The event payload has three members:
+
+| Member | Value |
+|---|---|
+| `event` | `onCreate`, `onChange` or `onDelete` |
+| `object` | the concrete path of the object that changed |
+| `subject` | the caller who made the write, for information only |
+
+Hooks also fire when a verb changes object data with `obj.set` or `obj.setAt`, not only for HTTP requests. A hook that writes an object which has its own hooks can start a chain; the host stops a chain at depth 4.
+
+The discovery document advertises the behaviour as `service.lifecycleHooks: true`, the `lifecycle-hooks` feature, and `"role": "lifecycle-hook"` on each hook verb.
+
+## Whose authority a hook runs with
+
+A hook runs as the user who deployed it, not as the user whose write triggered it. The hook's owner supplies the identity, the `object` permissions and the quota. This lets a hook write to a place the triggering user cannot.
+
+To see it, start a host with authentication ([Add authentication](authentication.md)). Let Alice deploy the hook above and own a read-only `audit` object, then let Bob create `notes/b2`. The hook runs as Alice and writes the audit entry; the entry names Bob as the subject:
+
+```sh
+curl http://localhost:8080/v1/audit
+```
+
+```json
+{"onCreate":"{\"event\":\"onCreate\",\"object\":\"notes/b2\",\"subject\":\"bob\"}"}
+```
+
+A direct write by Bob to `audit` is refused with `403`, because only Alice may write there. A hook can never do more than its owner could do.
+
+## Failure behaviour
+
+Hooks are best-effort. If a hook throws, restactd logs the failure and keeps the write that triggered it. Deploy a hook that always fails and write an object it covers:
+
+```sh
+echo 'function invoke(i){ throw new Error("boom"); }' > boom.js
+curl -gs -X POST -H 'Content-Type: text/javascript' --data-binary @boom.js \
+  'http://localhost:8080/v1/modules?verb=flaky/{id}:onCreate&kind=action&lang=text/javascript' -o /dev/null
+curl -i -X PUT -H 'Content-Type: application/json' -d '{"k":"v"}' http://localhost:8080/v1/flaky/1
+```
+
+The `PUT` still answers `204 No Content` and `GET /v1/flaky/1` returns `{"k":"v"}`. The host log has the reason:
+
+```text
+[hook flaky/1:onCreate] not fired: script-error: Error: boom …
+```
+
+Do not use a hook to enforce a rule that must reject a write. A hook cannot veto the write that triggered it.
+
+## Turn hooks off
+
+Set `RESTACT_LIFECYCLE_HOOKS=off` (also `0` or `false`) when you start restactd:
+
+```sh
+RESTACT_LIFECYCLE_HOOKS=off restactd
+```
+
+Deployed hooks stay deployed but no write fires them. Discovery reports `service.lifecycleHooks: false` and omits the `lifecycle-hooks` feature. You can still call a hook directly, as with any action: `POST /v1/notes/1:onCreate`.
+
+## Next steps
+
+- [Schedules and subscriptions](schedules.md) run a verb on a timer or when an object publishes an event.
+- [Store and query object data](object-data.md) covers the `object` capability a hook uses.
+- [Configuration](../configuration.md#eventing-lifecycle--object-features) lists the eventing variables.

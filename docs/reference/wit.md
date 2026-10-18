@@ -1,0 +1,119 @@
+# WIT interfaces
+
+Every verb is a WebAssembly component that targets one world of the WIT package `rest-act:plugin@0.1.0`. The world a verb targets lists the only host functions it can call, so it doubles as the verb's capability manifest.
+
+The package lives in [`wit/`](../../wit/). Check it with `wasm-tools component wit wit/`.
+
+## Worlds
+
+A world imports interfaces and exports one function, `invoke`. A host links only the imports a component declares, so a verb that does not import `compose` cannot reach it.
+
+| World | Imports | Use |
+|---|---|---|
+| `plugin` | `host` | The minimal verb: structured logging only. |
+| `plugin-compose` | `host`, `compose` | Calls other verbs. |
+| `plugin-identity` | `host`, `identity` | Reads who is calling. |
+| `plugin-object` | `host`, `object`, `identity` | Reads and writes the data of its object. |
+| `plugin-object-compose` | `host`, `compose`, `object`, `identity` | Object data and composition. |
+| `plugin-object-event` | `host`, `object`, `identity`, `event` | Object data and event publishing. |
+| `plugin-object-compose-event` | `host`, `compose`, `object`, `identity`, `event` | Object data, composition and events. |
+| `plugin-llm` | `host`, `llm` | Model completions only. |
+| `plugin-object-llm` | `host`, `object`, `identity`, `llm` | Object data and model completions. |
+| `plugin-object-compose-event-llm` | `host`, `compose`, `object`, `identity`, `event`, `llm` | Everything above. The reference host binds this world, so it can instantiate a verb built against any of the others. |
+
+There is no `wasi:filesystem` and no `wasi:sockets` in any world. Outbound network access goes through the host, not through the guest; see [Outbound calls and secrets](../guides/egress.md).
+
+## The entry point
+
+Every world exports the same function.
+
+```wit
+export invoke: func(input: payload) -> result<payload, invocation-error>;
+```
+
+`payload` is `list<u8>`. The HTTP layer carries the encoding, which is JSON by default. An `invocation-error` has a stable `code` and a human-readable `message`; the host maps the code to an HTTP status and a problem document. See [Errors and status codes](errors.md).
+
+## Interfaces
+
+### host
+
+Ambient: every verb gets it.
+
+| Function | Meaning |
+|---|---|
+| `log(level, message)` | Emit a log record. Levels are `trace`, `debug`, `info`, `warn`, `error`. Rate-limited per tenant. |
+
+### compose
+
+Gated by the `plugin-compose` family of worlds, and by the call graph declared at deploy time with `?calls=`.
+
+| Function | Meaning |
+|---|---|
+| `invoke(verb, input)` | Call another verb by route id, for example `docs:wordCount`. The callee receives a subset of the caller's authority and draws from the same budget. |
+
+See [Compose verbs](../guides/composition.md).
+
+### object
+
+Gated. Reads and writes the data properties of the object the verb is bound to, and of other objects by path. Every call is checked against the caller's access, so a verb never reads or writes what its caller could not.
+
+| Function | Meaning | Feature |
+|---|---|---|
+| `get(name)` | Read a property of the bound object. `none` when absent or not readable. | `object-data-access` |
+| `set(name, value)` | Write a property of the bound object. Buffered and merged only if the invocation succeeds. | `object-data-access` |
+| `get-at(path, name)` | Read a property of another object. | `object-data-access` |
+| `set-at(path, name, value)` | Write a property of another object. Allowed only if the caller could write it through the data plane. | `object-data-access` |
+| `set-at-if(path, name, value, expected)` | Write only if the current value equals `expected` (`none` means absent). Atomic compare-and-swap. | `object-cas` |
+| `shape()` / `shape-at(path)` | List readable property names, readable child paths and invokable verb names. | `object-data-access` |
+| `get-bytes()` / `get-bytes-at(path)` | Read a stored binary value as a content type and bytes. | `object-binary` |
+| `query(prefix, order-by, descending, predicate, limit, cursor)` | One ordered, access-filtered, cursor-paginated page of objects under a path prefix. The host caps `limit`. | `verb-object-query` |
+| `path()` | The concrete path of the object the verb was invoked on, not the route pattern it is deployed at. `none` for an unbound verb. | `object-self-path` |
+
+Properties are UTF-8 strings. `set-at-if` is refused under the `atomic-invocation` consistency level, and the host stops advertising `object-cas` at that level. See [Store and query object data](../guides/object-data.md) and the [features table](features.md).
+
+### identity
+
+Ambient except for `invoker`. A verb already runs as its caller, so reading the caller grants no new authority.
+
+| Function | Meaning | Feature |
+|---|---|---|
+| `subject()` | The authenticated subject, or `none` when anonymous. | `caller-identity` |
+| `is-anonymous()` | True when there is no subject. | `caller-identity` |
+| `roles()` | The caller's roles. | `caller-identity` |
+| `scopes()` | The caller's scopes. | `caller-identity` |
+| `groups()` | The caller's group memberships. | `caller-groups` |
+| `claim(name)` | One scalar token claim, stringified, or `none`. | `caller-identity` |
+| `invoker()` | The subject on whose behalf an authority-switched invocation tree runs. `none` unless the verb was deployed with `?invoker=1`. | `identity-invoker` |
+| `actor()` | The delegation actor that bounds this frame, or `none`. Never reveals the delegating subject. | `identity-actor` |
+
+See [Identity and authority](../concepts/identity-and-authority.md).
+
+### event
+
+Gated.
+
+| Function | Meaning |
+|---|---|
+| `publish(topic, name, data)` | Publish an event on a topic, which is an object path. Subscribers receive it over Server-Sent Events. A `function` verb cannot publish. |
+
+Needs `event-subscriptions`. See [Schedules and subscriptions](../guides/schedules.md).
+
+### llm
+
+Gated. Present only in the `plugin-llm`, `plugin-object-llm` and `plugin-object-compose-event-llm` worlds.
+
+| Function | Meaning |
+|---|---|
+| `complete(req)` | One bounded, synchronous, text-only model completion through a connector object. Returns the text, a stop reason, the model that answered and token usage. |
+
+A completion request names the connector path, an optional system prompt, a list of role/content messages, and optionally a model, an output-token limit and a temperature. `complete` has side effects, so deploy refuses a `function` verb that imports it. It is also refused under process isolation. Needs `llm-connector`. See [Outbound calls and secrets](../guides/egress.md).
+
+## Stability
+
+The package is frozen at `0.1.0`. The declarations in `world.wit` (`types`, `host`, `compose`, and the `plugin` and `plugin-compose` worlds) do not change, so components compiled today keep linking.
+
+New capabilities arrive as additions in the same package: a new interface in its own file, a new world that includes an existing one, or a new method on an interface added after the freeze. Existing worlds never gain an import.
+
+A component that imports a newer method cannot link on a host that predates it. For that reason each such method has its own [feature token](features.md) in discovery, and a client checks for the token before deploying a verb that needs the method.
+
+Choose the smallest world that covers what your verb does. The deploy step rejects a component whose imports are not granted to it.

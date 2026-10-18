@@ -1,0 +1,81 @@
+# Request lifecycle
+
+This page follows two requests through the host: a `GET` that runs a function and a `POST` that runs an action. Module names refer to files under `host/src/`. The two verbs in the example are bootstrapped JavaScript examples that a host with the JS runner deploys at startup.
+
+```sh
+curl 'localhost:8080/v1/hello:greet?input=Ada'          # a function, GET: Hello, Ada!
+curl -X POST localhost:8080/v1/counters/a:increment     # an action, POST: {"count":1}
+```
+
+## The path in one picture
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant R as Router (lib.rs)
+  participant A as Auth (lib.rs, auth.rs, oidc.rs)
+  participant I as Invoke (invoke.rs)
+  participant E as Executor (wasm_exec.rs)
+  participant G as Registry + policy
+  participant V as Verb component
+  participant S as Store
+  C->>R: GET /v1/obj:fn
+  R->>R: host and origin checks
+  R->>A: resolve principal
+  A-->>R: principal
+  R->>R: split path, check method and anonymous-write rule
+  R->>I: invoke_op(route, Function, principal)
+  I->>E: invoke (limited concurrency)
+  E->>G: resolve route, check kind
+  E->>E: quota check
+  G-->>E: verb, policy
+  E->>G: execute allowed for principal?
+  E->>V: instantiate with fuel, deadline, memory
+  V->>S: object.get (ACL checked as caller)
+  V-->>E: output bytes
+  E-->>I: result
+  I-->>C: 200 + ETag (or 304)
+```
+
+## A function call, step by step
+
+1. **Router.** `build_router` in `lib.rs` maps `/v1/{*path}` to `handle_v1`. Two middlewares in `origin_guard.rs` run first: the `Host` allowlist and the cross-origin check. A request timeout and in-flight cap apply to the whole request.
+2. **Path split.** `handle_v1_inner` splits the path at the last colon. With no colon, the request is on the data plane (`data_plane.rs`). With one, the left side is the object and the right side is the verb, optionally followed by `/<property>`.
+3. **Authentication.** `authenticate_request` in `lib.rs` walks the identity chain (trusted header, then OIDC through `oidc.rs`, then an HS256 token through `auth.rs`) and produces a principal. A `restact.auth` tracing span wraps the whole dispatch.
+4. **Admission rules.** The router rejects a mutation by an anonymous caller when authentication is configured. For a bare verb, `GET` means the function kind and `POST` the action kind.
+5. **Invocation.** `invoke_op` in `invoke.rs` hands the request to the executor on a blocking thread, behind a limiter that caps concurrently executing verbs. The request body or the `?input=` query string becomes the verb's input.
+6. **Resolution.** In `wasm_exec.rs`, `WasmtimeExecutor::invoke` asks `registry.rs` to resolve the route: the object path is matched against deployed patterns with an ancestor walk, and the most specific match wins. A kind mismatch is `405`.
+7. **Quota.** `quota.rs` checks the tenant's fuel and call counters. Over quota returns `429`.
+8. **Policy.** `invoke_core` checks the verb's execute policy (`policy.rs`) for the principal. Anonymous callers who fail get `401`, named callers `403`. A verb deployed to run as its owner switches principal after this check.
+9. **Instantiation.** The verb's component, compiled once and cached by `compile_cache.rs`, is instantiated with a fresh store carrying fuel, an epoch deadline and a memory limiter. Script verbs instantiate the shared runner and pass it the stored source with the input.
+10. **Capabilities.** While the verb runs, each host call goes through the linked interfaces. `object.get` consults `store.rs` through the same read rules as the data plane. `compose.invoke` re-enters `invoke_core` for the callee with the shared budget. A function's attempt to write returns `403`.
+11. **Response.** Output bytes return to `invoke_op`. For a function it computes an `ETag`, honours `If-None-Match` with `304`, and adds `Cache-Control: private, no-cache` and `Vary: Authorization`. Errors are mapped to RFC 9457 problem documents by `http_util.rs`.
+
+## An action call, step by step
+
+The first five steps match. The differences:
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant I as invoke_action
+  participant E as Executor
+  participant S as Store
+  C->>I: POST /v1/obj:act (Idempotency-Key)
+  I->>I: claim key, or replay stored result
+  I->>E: invoke
+  E->>E: policy, quota, instantiate
+  E->>S: commit buffered writes on success
+  E-->>I: result
+  I->>I: store result under key
+  I-->>C: 200, or 202 + Location
+```
+
+- `invoke_action` first handles an `Idempotency-Key`. A repeated key from the same authenticated caller replays the original result instead of running again. A claim on a key is released if the request is dropped.
+- The executor runs the action under the same checks. Writes to the verb's own object are buffered and merged into the store only if the invocation succeeds. Writes to other objects commit at the call, unless the server runs at the `atomic-invocation` consistency level, which commits the whole write set together.
+- After the response is decided, a data change the verb made can trigger lifecycle hooks and event delivery. These run as separate invocations under their registrant's authority and do not alter the response.
+- A long-running action may return `202` with a `Location` under `/operations/{id}`, which the client polls.
+
+## With process isolation
+
+With `RESTACT_ISOLATION=process`, step 5 changes: `process_exec.rs` starts a worker subprocess, passes it the principal and the input, and reads back the output. The worker opens the same durable store and applies the same resolution, policy and limits. The `Executor` trait in `executors.rs` is the seam that lets both backends return the same results.

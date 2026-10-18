@@ -1,0 +1,204 @@
+# Write verbs in Python
+
+Upload a Python file and call it over HTTP. The host does not compile it: it stores the source and runs it with monty, a Python interpreter written in Rust, inside the same sandbox and limits as every other verb.
+
+monty runs a subset of Python. This guide shows the working path first, then lists exactly what the subset includes and leaves out. For the cross-language reference, see the [authoring reference](../authoring-verbs.md).
+
+## Prerequisites
+
+- A running restactd with the Python tier enabled. [Install](../start/install.md) shows how to build the runner; a host without it answers `415` to a Python upload.
+- `curl`. Commands use `localhost:8080`, and `-g` keeps curl from treating `{id}` as a glob.
+
+Check that the host accepts Python:
+
+```sh
+curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":\[[^]]*\]'
+```
+
+```text
+"acceptedSourceLanguages":["application/wasm","text/javascript","text/x-python"]
+```
+
+## A function you can call with GET
+
+1. Write the verb. It defines `invoke(input)`, where `input` is the request body or `?input=` value as a string.
+
+   ```python
+   # hello.py
+   def invoke(input):
+       name = input.strip() or "world"
+       log("greeting " + name)
+       return {"greeting": f"Hello, {name}!", "length": len(name)}
+   ```
+
+2. Deploy it as a function. `lang=text/x-python` names the language.
+
+   ```sh
+   curl -gX POST -H 'Content-Type: text/x-python' --data-binary @hello.py \
+     'localhost:8080/v1/modules?verb=py:hello&kind=function&lang=text/x-python'
+   ```
+
+   The `201` body lists the imports the verb ended up with and its content hash.
+
+3. Call it.
+
+   ```sh
+   curl -g 'localhost:8080/v1/py:hello?input=Ada'
+   ```
+
+   ```json
+   {"greeting":"Hello, Ada!","length":3}
+   ```
+
+What just happened: the return value is turned into a response body. A `str` passes through unchanged, `bytes` pass through as bytes, `None` is an empty body, and a `dict`, `list`, number or `bool` is serialized as JSON. A tuple serializes as `{"$tuple":[...]}`, so return a list when a client will read it.
+
+Replace a verb's source with `PUT /v1/py:hello/code` and the same `Content-Type`; the response is `204`. `GET` on the same path with `Accept: text/x-python` returns the stored source.
+
+A script that does not parse is refused at upload. Unsupported syntax is caught there too, with the interpreter's own message:
+
+```sh
+curl -gX POST -H 'Content-Type: text/x-python' --data-binary 'class A:
+    pass
+def invoke(i): return 1' 'localhost:8080/v1/modules?verb=py:bad&kind=function&lang=text/x-python'
+```
+
+```json
+{"detail":"Traceback (most recent call last):\n  File \"verb\", line 1, in <module>\nNotImplementedError: The monty syntax parser does not yet support class definitions","restact_code":"invalid-source","restact_verb":":bad","status":422,"title":"Unprocessable Entity","type":"about:blank"}
+```
+
+## What the Python subset supports
+
+Input and output are text. The interpreter version string is `3.14.0 (Monty)`.
+
+These work:
+
+- `def`, `lambda`, closures, recursion (capped at 1000 frames), default arguments, `*args` and unpacking such as `a, *b = [1, 2, 3]`.
+- `if`, `for`, `while`, `try`/`except`/`raise`, `assert`.
+- List, dict and set comprehensions, slicing (`s[::-1]`), f-strings including format specs (`f"{x:.2f}"`).
+- `str`, `int` (arbitrary size), `float`, `bool`, `list`, `dict`, `set`, `tuple`, `bytes`, and builtins such as `len`, `sorted`, `sum`, `range`, `isinstance` and `type`.
+- `import json`, `import re`, `import math`, `import sys` and `import typing`.
+
+These do not work, and fail either at upload (`422`) or when the line runs:
+
+- `class` definitions, generators (`yield`), `match` statements: refused at upload.
+- `%` string formatting and `str.format`: use f-strings.
+- `open()`, `import os` calls, `datetime.date.today()` and anything else that touches the operating system fail with `unsupported operation (os/filesystem)`.
+- `import time` and `import collections` raise `ModuleNotFoundError`.
+- `async`/`await`. There is no network or filesystem access from any verb.
+
+`print()` does not reach the response; use `log()`.
+
+## An action that uses object data
+
+An entity verb is bound to an object. Inside the script, `obj` reads and writes that object's data.
+
+```python
+# visit.py
+def invoke(input):
+    n = int(obj.get("visits") or 0) + 1
+    obj.set("visits", str(n))
+    log("visit " + str(n))
+    return {"visits": n, "properties": obj.shape().properties}
+```
+
+```sh
+curl -gX POST -H 'Content-Type: text/x-python' --data-binary @visit.py \
+  'localhost:8080/v1/modules?verb=guests/%7Bid%7D:visit&kind=action&lang=text/x-python'
+curl -gX POST localhost:8080/v1/guests/g1:visit
+curl -gX POST localhost:8080/v1/guests/g1:visit
+curl localhost:8080/v1/guests/g1
+```
+
+```json
+{"visits":1,"properties":[]}
+{"visits":2,"properties":["visits"]}
+{"visits":"2"}
+```
+
+Property values are strings. `obj.get` returns `None` when the property is absent or the caller may not read it. A `kind=function` verb may read but not write; a write is refused with `403` and `forbidden-side-effect`.
+
+| Call | Does |
+|---|---|
+| `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
+| `obj.get_at(path, name)`, `obj.set_at(path, name, value)` | Read or write a property of another object, checked against the caller. |
+| `obj.shape()`, `obj.shape_at(path)` | An object with `.properties`, `.children` and `.verbs` lists. |
+
+The Python tier does not bridge `obj.path()`, `obj.set_at_if()` or `obj.query()`. For those, use [JavaScript](javascript.md) or a [Rust verb](rust.md).
+
+## Read the caller
+
+```python
+def invoke(input):
+    return {
+        "subject": caller.subject(),
+        "anonymous": caller.is_anonymous(),
+        "roles": caller.roles(),
+        "scopes": caller.scopes(),
+        "groups": caller.groups(),
+        "dept": caller.claim("dept"),
+    }
+```
+
+On a host with no authentication, a call returns `{"subject":null,"anonymous":true,"roles":[],"scopes":[],"groups":[],"dept":null}`. With a bearer token, the subject and claims come from the token. [Add authentication](authentication.md) shows how to set that up, and [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
+
+## Call another verb
+
+`compose(verb, input)` runs another verb and returns its output as a string. List every verb you call in `calls=` at deploy time:
+
+```python
+def invoke(input):
+    shouted = compose("util:shout", "hello " + input)
+    return shouted + "!"
+```
+
+```sh
+curl -gX POST -H 'Content-Type: text/x-python' --data-binary @loud.py \
+  'localhost:8080/v1/modules?verb=py:loud&kind=action&lang=text/x-python&calls=util:shout'
+curl -gX POST --data-binary ada localhost:8080/v1/py:loud
+```
+
+```text
+HELLO ADA!
+```
+
+This assumes a `util:shout` verb exists, such as the one in [Write verbs in JavaScript](javascript.md#call-another-verb). Verbs can call across languages. [Compose verbs](composition.md) covers budgets, errors and cycles.
+
+## Handle errors
+
+An uncaught exception becomes a `422` with `restact_code: script-error`, and the traceback goes into `detail`. Callers see that text, so keep secrets out of messages.
+
+A failure in a host capability, such as a denied write or an undeclared `compose`, raises `RuntimeError`. The structured code is inside the message, between `\u0001` characters:
+
+```python
+def host_code(e):
+    m = str(e)
+    return m.split("\u0001")[2] if m.startswith("\u0001restact-host-error\u0001") else None
+
+def invoke(input):
+    try:
+        compose("util:shout", "x")      # not listed in calls=
+    except RuntimeError as e:
+        return {"code": host_code(e)}
+    return "no error"
+```
+
+```json
+{"code":"not-declared"}
+```
+
+Rethrow what you do not handle: an uncaught host error reaches the caller with its original status (`403` for `forbidden`), while a replacement exception becomes a generic `script-error`.
+
+## Limits
+
+Each invocation runs under per-request limits that discovery reports under `defaultCapabilities`: 200 million compute units, 2 seconds and 32 MiB by default. The runner caps its own heap at 24 MiB.
+
+- A loop that never ends, or a very large comprehension, stops with `429` and `restact_code: cpu-budget`.
+- Unbounded recursion stops with a Python `RecursionError` traceback in a `script-error`.
+- Source is parsed on every invocation, so keep hot scripts small.
+
+## Next steps
+
+- [Store and query object data](object-data.md): the data plane and what verbs can do with it.
+- [Compose verbs](composition.md): shared budgets and run-as-caller through a call chain.
+- [Language tiers](../concepts/language-tiers.md): how the interpreted tiers differ from compiled verbs.
+- [Authoring reference](../authoring-verbs.md): every global and the compiled-verb path.

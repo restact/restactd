@@ -1,0 +1,270 @@
+# Write verbs in JavaScript
+
+Upload a JavaScript file and call it over HTTP. There is no toolchain and no build step: the host stores your source and runs it in a shared QuickJS runner inside the same sandbox, with the same limits and capability checks as a compiled verb.
+
+This guide takes you from a one-line function to an action that reads and writes object data, reads its caller, and calls another verb. For the full list of globals and the reasoning behind them, see the [authoring reference](../authoring-verbs.md).
+
+## Prerequisites
+
+- A running restactd with the JavaScript tier enabled. [Install](../start/install.md) shows how to build the runner; a host without it answers `415` to a JavaScript upload.
+- `curl`, and a shell. Commands use `localhost:8080`; the `-g` flag stops curl from treating `{id}` as a glob.
+
+Check that the host accepts JavaScript:
+
+```sh
+curl -s localhost:8080/.well-known/restact | grep -o '"acceptedSourceLanguages":\[[^]]*\]'
+```
+
+```text
+"acceptedSourceLanguages":["application/wasm","text/javascript","text/x-python"]
+```
+
+## A function you can call with GET
+
+A verb is a function or an action. A function has no side effects, is called with `GET`, and its responses can be cached. An action may write data and is called with `POST`. You choose the kind at deploy time.
+
+1. Write the verb. It defines `invoke(input)`, where `input` is the request body or `?input=` value as a string.
+
+   ```js
+   // hello.js
+   function invoke(input) {
+     const name = input.trim() || "world";
+     log("greeting " + name);
+     return "Hello, " + name + "!";
+   }
+   ```
+
+2. Deploy it. The `lang` parameter names the source language, and `verb` is the route.
+
+   ```sh
+   curl -gX POST -H 'Content-Type: text/javascript' --data-binary @hello.js \
+     'localhost:8080/v1/modules?verb=greet:hello&kind=function&lang=text/javascript'
+   ```
+
+   The host parses the script before it answers. The `201` body lists the imports the verb ended up with and its content hash.
+
+3. Call it.
+
+   ```sh
+   curl -g 'localhost:8080/v1/greet:hello?input=Ada'
+   ```
+
+   ```text
+   Hello, Ada!
+   ```
+
+   A request body works too: `curl -g -X GET --data-binary 'Grace' localhost:8080/v1/greet:hello`.
+
+4. Try the wrong method. The host enforces the function/action split.
+
+   ```sh
+   curl -gX POST localhost:8080/v1/greet:hello
+   ```
+
+   ```json
+   {"detail":"verb is a Function; invoke it with GET","restact_code":"method-not-allowed","restact_verb":":hello","status":405,"title":"Method Not Allowed","type":"about:blank"}
+   ```
+
+What just happened: `greet:hello` is a route with no object in front of it (a collection verb). The script's return value became the response body. `log` wrote a structured record to the host's log, where it appears as `[guest greet:hello log LogLevel::Info] greeting Ada`.
+
+## Return structured data
+
+A string passes through unchanged. An object or array is serialized with `JSON.stringify`. `null` and `undefined` give an empty body. The input is always text, and the output is always text: for binary payloads, use a [Rust verb](rust.md).
+
+Replace the source with `PUT …/code`. The route stays and the code changes:
+
+```js
+// hello.js
+function invoke(input) {
+  const name = input.trim() || "world";
+  return { greeting: "Hello, " + name + "!", length: name.length };
+}
+```
+
+```sh
+curl -gX PUT -H 'Content-Type: text/javascript' --data-binary @hello.js \
+  localhost:8080/v1/greet:hello/code          # 204
+curl -g 'localhost:8080/v1/greet:hello?input=Ada'
+```
+
+```json
+{"greeting":"Hello, Ada!","length":3}
+```
+
+`GET /v1/greet:hello/code` with `Accept: text/javascript` returns the stored source. A script that does not parse is refused at upload with `422` and `restact_code: invalid-source`, and the stored version stays as it was:
+
+```sh
+curl -gX PUT -H 'Content-Type: text/javascript' --data-binary 'function invoke( {' \
+  localhost:8080/v1/greet:hello/code
+```
+
+```json
+{"detail":"Error: invalid property name\n    at verb:1:19\n","restact_code":"invalid-source","restact_verb":":hello","status":422,"title":"Unprocessable Entity","type":"about:blank"}
+```
+
+## An action that uses object data
+
+An entity verb is bound to an object: the route `pages/{id}:view` runs against `pages/home`, `pages/about` and any other `pages/<name>`. Inside the script, `obj` reads and writes that object's data.
+
+```js
+// view.js
+function invoke(input) {
+  const n = Number(obj.get("views") ?? "0") + 1;
+  obj.set("views", String(n));
+  log("page viewed " + n + " times");
+  return { views: n, path: obj.path() };
+}
+```
+
+```sh
+curl -gX POST -H 'Content-Type: text/javascript' --data-binary @view.js \
+  'localhost:8080/v1/modules?verb=pages/%7Bid%7D:view&kind=action&lang=text/javascript'
+curl -gX POST localhost:8080/v1/pages/home:view
+curl -gX POST localhost:8080/v1/pages/home:view
+curl localhost:8080/v1/pages/home
+```
+
+```json
+{"views":1,"path":"pages/home"}
+{"views":2,"path":"pages/home"}
+{"views":"2"}
+```
+
+The deploy URL spells `{id}` as `%7Bid%7D` so the query string stays valid. The `-g` flag stops curl from treating braces as a glob in the other commands.
+
+Property values are strings, so numbers go through `String()` and `Number()`. `obj.get` returns `undefined` when the property is absent or the caller may not read it. If you declare `kind=function`, the host refuses the write: functions may read object data but not change it (`403`, `forbidden-side-effect`).
+
+The `obj` object has these methods:
+
+| Method | Does |
+|---|---|
+| `obj.get(name)`, `obj.set(name, value)` | Read or write a property of the bound object. |
+| `obj.getAt(path, name)`, `obj.setAt(path, name, value)` | Read or write a property of another object, checked against the caller's permissions. |
+| `obj.setAtIf(path, name, value, expected)` | Write only if the current value equals `expected` (`null` means "absent"). Throws `precondition-failed` otherwise. |
+| `obj.shape()`, `obj.shapeAt(path)` | `{properties, children, verbs}` that the caller can see. |
+| `obj.path()` | The concrete path the verb was invoked on, for example `pages/home`. |
+| `obj.query(options)` | A page of objects under a path prefix. See [Store and query object data](object-data.md). |
+
+## Read the caller
+
+`caller` describes who made the request. It grants no authority; it reports the identity the verb already runs under.
+
+```js
+function invoke(input) {
+  return {
+    subject: caller.subject(),
+    anonymous: caller.isAnonymous(),
+    roles: caller.roles(),
+    scopes: caller.scopes(),
+    groups: caller.groups(),
+    dept: caller.claim("dept"),
+  };
+}
+```
+
+On a host with no authentication configured, every caller is anonymous and the answer is `{"anonymous":true,"roles":[],"scopes":[],"groups":[]}`. Absent values are `undefined`, so `JSON.stringify` leaves them out. With a bearer token for `alice` that carries `roles: ["editor"]` and `dept: "eng"`:
+
+```sh
+curl -g -H "Authorization: Bearer $TOKEN" localhost:8080/v1/util:whoami
+```
+
+```json
+{"subject":"alice","anonymous":false,"roles":["editor"],"dept":"eng"}
+```
+
+[Add authentication](authentication.md) shows how to configure tokens. [Identity and authority](../concepts/identity-and-authority.md) explains why the verb always runs as the caller.
+
+## Call another verb
+
+`compose(verb, input)` runs another verb and returns its output as a string. Declare every verb you intend to call with `calls=` at deploy time:
+
+```sh
+curl -gX POST -H 'Content-Type: text/javascript' \
+  --data-binary 'function invoke(i){ return i.toUpperCase(); }' \
+  'localhost:8080/v1/modules?verb=util:shout&kind=function&lang=text/javascript'
+
+curl -gX POST -H 'Content-Type: text/javascript' \
+  --data-binary 'function invoke(i){ return compose("util:shout", "hello " + i); }' \
+  'localhost:8080/v1/modules?verb=util:greetLoud&kind=function&lang=text/javascript&calls=util:shout'
+
+curl -g 'localhost:8080/v1/util:greetLoud?input=ada'
+```
+
+```text
+HELLO ADA
+```
+
+An undeclared call is refused with `403` and `restact_code: not-declared`. [Compose verbs](composition.md) covers budgets, errors and cycles.
+
+## Handle errors
+
+A thrown error becomes a `422` with `restact_code: script-error`, and the error text, including the line in your script, goes into `detail`:
+
+```js
+function invoke(i) { throw new Error("nope: " + i); }
+```
+
+```json
+{"detail":"Error: nope: x\n    at invoke (eval_script:1:46)\n","restact_code":"script-error","restact_verb":":boom","status":422,"title":"Unprocessable Entity","type":"about:blank"}
+```
+
+Callers see that text, so keep secrets out of error messages.
+
+A failure inside a host capability (a denied write, a failed `setAtIf`, an undeclared `compose`) is also a catchable exception, but it has no `.code` property. The code travels inside the message, between SOH characters (`\u0001`). Use this helper to read it, and rethrow what you do not handle:
+
+```js
+function hostCode(e) {
+  const m = String((e && e.message) || "");
+  return m.startsWith("\u0001restact-host-error\u0001") ? m.split("\u0001")[2] : null;
+}
+```
+
+If an uncaught host error reaches the top of the script, the caller gets the original status, such as `403` for `forbidden`. Throwing a new `Error` in its place turns it into a generic `script-error`.
+
+As a worked example, here is a counter that retries when another request wins the race. It uses `setAtIf`, which writes only if the stored value is still the one you read:
+
+```js
+function invoke(input) {
+  const path = obj.path();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const current = obj.getAt(path, "count");
+    const next = String(Number(current ?? "0") + 1);
+    try {
+      obj.setAtIf(path, "count", next, current);
+      return { count: Number(next), attempts: attempt + 1 };
+    } catch (e) {
+      if (hostCode(e) !== "precondition-failed") throw e;
+    }
+  }
+  throw new Error("too much contention");
+}
+```
+
+```json
+{"count":1,"attempts":1}
+{"count":2,"attempts":1}
+{"count":3,"attempts":1}
+```
+
+## What the runner provides and what it does not
+
+| Available | Not available |
+|---|---|
+| Modern ECMAScript (arrow functions, destructuring, template strings, optional chaining), `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, `BigInt`, typed arrays, `atob`/`btoa`, `encodeURIComponent` | `fetch`, `XMLHttpRequest`, sockets, a filesystem |
+| `log`, `console.log`, `compose`, `obj`, `caller` | `setTimeout`, `require`, ES `import`, `TextEncoder`, `structuredClone` |
+| Synchronous code | Awaiting: an `async` function returns a promise, which is serialized as `{}` |
+
+Every invocation runs under per-request limits, which discovery reports under `defaultCapabilities`: 200 million compute units, 2 seconds of wall-clock time and 32 MiB of memory by default. The runner also caps its own heap at 24 MiB.
+
+- A script that runs out of compute is stopped with `429` and `restact_code: cpu-budget`. A tight `while (true) {}` hits this in a fraction of a second.
+- A script that allocates past the heap cap fails with `script-error` and `Error: out of memory`.
+- Wall-clock overruns are `408`; memory overruns at the sandbox level are `507`.
+
+Source is parsed on every invocation, so keep hot scripts small. The runner is a single trusted component shared by every JavaScript verb; what a script can reach is decided by the host's grants, ACLs and policy, not by the script.
+
+## Next steps
+
+- [Store and query object data](object-data.md): conditional writes, collections, `obj.query`.
+- [Compose verbs](composition.md): shared budgets and run-as-caller through a call chain.
+- [Write verbs in Python](python.md): the same model with a different runner.
+- [Authoring reference](../authoring-verbs.md): every global, the world model and the compiled-verb path.

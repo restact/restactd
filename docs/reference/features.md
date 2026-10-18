@@ -1,0 +1,106 @@
+# Feature flags in discovery
+
+A host lists the optional features it supports as strings in `service.features` of its discovery document. A client reads the list and uses only what it finds there; it never assumes a feature by trial.
+
+```sh
+curl -s localhost:8080/.well-known/restact | jq '.service.features'
+```
+
+A host with no configuration advertises 44 tokens, and 45 when a scripting runner is built, because `source-languages` joins the list. Rows marked **default** are among them. Rows marked **opt-in** appear only after the operator sets what the third column names, and the token disappears again when it is unset. The [Specification repository](https://github.com/stackumi/restact-specs) holds the registry of feature tokens and their normative meaning. See [Discovery and optional features](../concepts/discovery.md) for how clients use them.
+
+Related discovery fields that are not feature tokens: `consistency`, `objectBinding`, `accessorDispatch`, `lifecycleHooks`, `acceptedSourceLanguages` and `openapi`.
+
+## Verb deployment and management
+
+| Token | What it enables | When it is on | Guide |
+|---|---|---|---|
+| `code-management` | Read, replace and delete a verb's code and properties over HTTP (`:verb/code`, `:verb/policy`, `:verb/props`). | **default** | [HTTP API](../http-api.md) |
+| `verb-reference-deployment` | `POST /v1/modules` creates or replaces a verb. | **default** | [HTTP API](../http-api.md) |
+| `verb-private-default` | A new verb is owner-only until the deployer widens its policy. | **default** | [Authoring reference](../authoring-verbs.md) |
+| `verb-conditional-requests` | `ETag` and `If-Match` on verb code, policy and property writes, and `If-None-Match: *` to create without replacing. | **default** | [HTTP API](../http-api.md) |
+| `verb-history` | `GET :verb/history` and `POST :verb/rollback`: the deployment history of a verb and a rollback to an earlier version. | **default** | [HTTP API](../http-api.md) |
+| `source-languages` | At least one source language besides `application/wasm` is accepted on upload. The accepted types are in `acceptedSourceLanguages`. | opt-in: start the host with the JavaScript runner, the Python runner, or both built | [Language tiers](../concepts/language-tiers.md) |
+| `presentation-verbs` | A function verb with `produces=application/vnd.restact.ui+json` returns a declarative UI document. | **default** | [HTTP API](../http-api.md) |
+| `openapi-document` | `service.openapi` points at `/openapi.json`, a generated OpenAPI 3.1 description of the live surface. | **default** | [HTTP API](../http-api.md) |
+
+## Invocation
+
+| Token | What it enables | When it is on | Guide |
+|---|---|---|---|
+| `composition` | A verb can call other verbs through the `compose` capability under a declared call graph and one shared budget. | **default** | [Compose verbs](../guides/composition.md) |
+| `compose-patterns` | The call graph accepts `*:<verbName>` edges, which name a verb on any object. | **default** | [Compose verbs](../guides/composition.md) |
+| `runs-as-owner` | A verb deployed with `runs_as=owner` runs with its owner's authority; the execute policy still checks the real caller. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `query-input` | A function reads its input from `?input=` as well as the request body. | **default** | [HTTP API](../http-api.md) |
+| `async-operations` | A long invocation can return `202` with an operation resource to poll. | **default** | [HTTP API](../http-api.md) |
+| `operations-listing` | `GET /operations` lists the caller's own operations. | **default** | [HTTP API](../http-api.md) |
+| `conditional-requests` | `ETag`, `If-None-Match` and `If-Match` on the data plane. | **default** | [HTTP API](../http-api.md) |
+| `atomic-conditional` | A conditional write is checked inside the object's write lock, so at most one of two racing writers succeeds. | **default** | [HTTP API](../http-api.md) |
+
+## Object data
+
+| Token | What it enables | When it is on | Guide |
+|---|---|---|---|
+| `data-plane` | Object data is readable and writable as a noun: `GET`, `PUT` and `DELETE /v1/<object>`. | **default** | [Store and query object data](../guides/object-data.md) |
+| `data-properties` | An object can declare named properties with a scope, a `final` flag, access lists and a default. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-data-access` | A verb can read and write the data of the object it is bound to through the `object` capability. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-listing` | `GET /v1` lists readable objects under a prefix, with pagination. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-query` | The listing accepts `filter=` and `read_mask=`. | **default** | [Store and query object data](../guides/object-data.md) |
+| `verb-object-query` | A verb can read a whole ordered, filtered, cursor-paginated page of objects with `query`. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-cas` | A verb can write a property only if its current value matches, with `set-at-if`. | **default**; withdrawn when `RESTACT_CONSISTENCY=atomic-invocation` | [Store and query object data](../guides/object-data.md) |
+| `object-self-path` | A verb can read the concrete path of the object it was invoked on with `path`. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-binary` | A verb can read a stored binary value with `get-bytes` and `get-bytes-at`. | **default** | [Store and query object data](../guides/object-data.md) |
+| `binary-values` | A non-JSON `PUT` stores the body as a binary value, and `GET` returns the bytes with the stored content type. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-binding` | The coupling between deploying a verb and the object it binds to is reported in `objectBinding`: `implicit`, `auto-create` or `strict`. | **default**; the mode comes from `RESTACT_OBJECT_BINDING` (`strict` when authentication is on, otherwise `implicit`) | [Configuration](../configuration.md) |
+| `object-provenance` | `GET /v1/<object>?meta=provenance` reports who created and last updated the object. | **default** | [HTTP API](../http-api.md) |
+| `active-properties` | Accessor verbs (`:get`, `:update`, `:create`, `:delete`) mediate access to an object's data. | **default**; off with `RESTACT_ACCESSOR_DISPATCH=off` | [Authoring reference](../authoring-verbs.md) |
+| `bare-path-accessor-dispatch` | A request to a bare object path goes to the matching accessor verb instead of the stored data. | **default**; same switch | [Authoring reference](../authoring-verbs.md) |
+| `set-list-accessors` | The accessor set also includes `:set` and `:list`. | **default**; same switch | [Authoring reference](../authoring-verbs.md) |
+
+## Access control and identity
+
+| Token | What it enables | When it is on | Guide |
+|---|---|---|---|
+| `object-policy` | An object carries a `$policy` record governing read, write, delete and manage. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `object-policy-read` | `GET /v1/<object>?meta=policy` returns the policy to callers who may manage it. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `property-inheritance` | A declared property can inherit its value from an ancestor path. | **default** | [Store and query object data](../guides/object-data.md) |
+| `prop-matchers` | Policies accept `prop:<name>`, which admits the subject named by the object's own property. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `readers-matchers` | Verb policies accept `readers:<path>`, which admits whoever can read that object. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `object-policy-inheritance` | A `$policy` marked `inherit: true` governs every object below it. | opt-in: `RESTACT_POLICY_INHERITANCE=1` | [Identity and authority](../concepts/identity-and-authority.md) |
+| `governed-creation` | A first write is refused unless a governing policy covers its path or the write carries its own `$policy`. | opt-in: `RESTACT_GOVERNED_CREATION=1`, which requires `RESTACT_POLICY_INHERITANCE=1` or the host refuses to start | [Identity and authority](../concepts/identity-and-authority.md) |
+| `caller-identity` | A verb can read its caller through the `identity` capability: subject, roles, scopes and claims. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `caller-groups` | `identity.groups()` returns the caller's groups. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `identity-invoker` | `identity.invoker()` returns the originator of an authority-switched call, for a verb deployed with `?invoker=1`. | **default** | [Identity and authority](../concepts/identity-and-authority.md) |
+| `path-scoped-tokens` | `POST /v1/tokens/sub` mints a short-lived read-only token limited to a path prefix. | opt-in: `RESTACT_JWT_SECRET` | [Add authentication](../guides/authentication.md) |
+| `delegated-tokens` | A subject can grant another party bounded authority to act for it, with both identities visible. | opt-in: `RESTACT_JWT_SECRET`; `RESTACT_DELEGATION=off` turns it off | [Add authentication](../guides/authentication.md) |
+| `delegated-client-actors` | A grant's actor can be a client program redeemed through a loopback code-and-PKCE flow. | with `delegated-tokens` | [Add authentication](../guides/authentication.md) |
+| `identity-actor` | `identity.actor()` returns the delegation actor that bounds the call. | with `delegated-tokens` | [Add authentication](../guides/authentication.md) |
+
+## Events, hooks and schedules
+
+| Token | What it enables | When it is on | Guide |
+|---|---|---|---|
+| `lifecycle-hooks` | A committed `PUT` or `DELETE` runs the object's `onCreate`, `onChange` or `onDelete` verb. | **default**; off with `RESTACT_LIFECYCLE_HOOKS=off` | [Lifecycle hooks](../guides/lifecycle-hooks.md) |
+| `event-subscriptions` | A verb can publish events and a client can tail a topic over Server-Sent Events. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
+| `verb-subscriptions` | A registered subscription runs a verb when an event arrives on a topic. | **default**; off with `RESTACT_DISABLE_EVENTS=1` | [Schedules and subscriptions](../guides/schedules.md) |
+| `verb-subscriptions-read-gate` | Subscriptions are checked against the registrant's read access at registration and at every delivery. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
+| `targeted-invalidation` | Presentation responses carry `Restact-Read-Set` headers, and SSE accepts `?scope=subtree`. | **default**; same switch | [Schedules and subscriptions](../guides/schedules.md) |
+| `schedules` | A registered schedule runs a verb on an interval. | **default**; off with `RESTACT_DISABLE_SCHEDULES=1` | [Schedules and subscriptions](../guides/schedules.md) |
+
+## Outbound calls and secrets
+
+| Token | What it enables | When it is on | Guide |
+|---|---|---|---|
+| `secrets-management` | Objects under a configured mount hold secret values that are sent to a backend and never stored, logged or returned. | opt-in: `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_MOUNT`, both set | [Outbound calls and secrets](../guides/egress.md) |
+| `mediated-egress` | The host makes a bounded outbound HTTP call through a governed connector object. | opt-in: `RESTACT_EGRESS_ALLOW` and `RESTACT_EGRESS_CONNECTOR_PREFIX`, which need the secrets mount | [Outbound calls and secrets](../guides/egress.md) |
+| `llm-connector` | A verb that imports the `llm` interface can request a bounded text completion through a connector. | with `mediated-egress` | [Outbound calls and secrets](../guides/egress.md) |
+
+## Operations and agents
+
+| Token | What it enables | When it is on | Guide |
+|---|---|---|---|
+| `admin-reset` | `POST /admin/reset` wipes the host's data. | opt-in: `RESTACT_ADMIN_RESET` names who may call it | [Production checklist](../operate/production.md) |
+| `admin-reown` | `POST /admin/reown` moves what one owner holds to another. | opt-in: `RESTACT_ADMIN_REOWN` with `sub:` matchers, and authentication configured | [Production checklist](../operate/production.md) |
+| `admin-checkpoint` | Durable checkpoints, by `POST /admin/checkpoint`, an interval, or both. | opt-in: `RESTACT_ADMIN_CHECKPOINT` or `RESTACT_CHECKPOINT_INTERVAL_SECS`; not on the PostgreSQL store | [Storage and scaling](../operate/storage.md) |
+| `mcp-facet` | A Model Context Protocol server is mounted at `/mcp`. | opt-in: `RESTACT_MCP=1` | [Use restactd from AI agents](../guides/ai-agents.md) |
+
+Every environment variable above is described in [Configuration](../configuration.md).

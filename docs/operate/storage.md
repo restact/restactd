@@ -1,0 +1,151 @@
+# Storage and scaling
+
+restactd keeps deployed verbs, object data, registrations and operation state in a store. You pick the store, and separately pick how verbs execute: in the host process or in a worker process per request. This page covers both choices, running several nodes against one PostgreSQL, size limits and backups.
+
+## Pick a store
+
+| Store | Select with | Survives restart | Nodes |
+|---|---|---|---|
+| Memory | nothing set | No | 1 |
+| Filesystem | `RESTACT_DATA_DIR=/var/lib/restact` | Yes | 1 |
+| PostgreSQL | `RESTACT_DATABASE_URL=postgres://…` | Yes | Many |
+
+With neither variable set, everything lives in memory and is lost when the process exits. That is the right setting for development and tests, and the wrong one for anything you intend to keep.
+
+If both variables are set, PostgreSQL wins.
+
+### Filesystem
+
+```sh
+RESTACT_DATA_DIR=/var/lib/restact restactd
+```
+
+The store is content-addressed: verb components and binary values are kept by hash, and deployments, registrations and object data sit beside them. The directory must exist or be creatable and be writable by the server's user.
+
+If the directory cannot be opened (not writable, or a corrupt `deployments.json`, `registrations.json` or `format.json`), the host refuses to start. It never falls back to memory, because that would lose every write at the next restart.
+
+The filesystem store belongs to one host process. Do not point two nodes at the same directory; use PostgreSQL for that.
+
+### PostgreSQL
+
+The PostgreSQL backend is optional and compiled in with a Cargo feature. Build the binary or image with it:
+
+```sh
+cargo build -p restactd --release --features postgres
+# or
+make docker-build-pg
+```
+
+A binary built without the feature that is given `RESTACT_DATABASE_URL` prints a warning and falls back to the filesystem or memory store, so check the boot log.
+
+```sh
+RESTACT_DATABASE_URL='postgres://restact:PASSWORD@db.internal:5432/restact?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem' \
+  restactd
+```
+
+The connection is encrypted by default. The URL's `sslmode` defaults to `require`, and the modes that can silently downgrade to plaintext (`disable`, `allow`, `prefer`) are refused:
+
+```text
+error: … sslmode … RESTACT_PG_ALLOW_PLAINTEXT …
+```
+
+For a database that is reached over an untrusted network use `sslmode=verify-full` with a CA file. Set `RESTACT_PG_ALLOW_PLAINTEXT=1` only for a loopback or throwaway database such as the one in [`docker-compose.postgres.yml`](docker.md#docker-composepostgresyml). A bad URL is fatal at startup. A transient connect failure (a database that is still starting) is retried up to `RESTACT_PG_CONNECT_ATTEMPTS` times (default 5) within `RESTACT_PG_CONNECT_TIMEOUT_SECS` (default 180) so a node does not crash-loop.
+
+Tuning variables, with defaults:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RESTACT_PG_POOL_SIZE` | 16 | Query connections per node. |
+| `RESTACT_PG_LOCK_POOL_SIZE` | 16 | Connections that hold object-write locks; the ceiling on concurrent object writes per node. |
+| `RESTACT_PG_STATEMENT_TIMEOUT_MS` | 30000 | Server-side `statement_timeout`; bounds a stuck write or a hot-key lock wait. |
+| `RESTACT_PG_ACQUIRE_TIMEOUT_MS` | 10000 | How long a writer waits for a pooled connection before failing. |
+| `RESTACT_PG_PRUNE_INTERVAL_SECS` | 300 | How often the leader node prunes idempotency keys, operations and event logs. |
+| `RESTACT_PG_RETENTION_SECS` | 3600 | Age after which settled idempotency keys and async operations are pruned. |
+| `RESTACT_PG_EVENT_LOG_CAP` | 10000 | Most recent events kept for SSE replay, across all topics. |
+
+All of them are listed under [Clustering](../configuration.md#clustering--horizontal-scaling-postgresql).
+
+## PostgreSQL active-active
+
+With `RESTACT_DATABASE_URL` set, you can run any number of identical nodes behind a load balancer. They share one database, and these behaviors span the cluster:
+
+- Object writes are serialized with advisory locks, so concurrent writers on different nodes do not lose updates.
+- A schedule fires once cluster-wide, and another node takes over if the firing node dies.
+- Idempotency keys and asynchronous operations (`202` plus a poll URL) work from any node.
+- Server-sent events and subscriptions are delivered through the database.
+
+Every node needs the same authentication settings. For HS256, set the same `RESTACT_JWT_SECRET` on all of them so a token issued for one node validates on the others. Quotas and some per-node counters (`RESTACT_QUOTA_STORAGE_BYTES`, the egress quotas) are tallied in each process, so on N nodes the effective cap is N times the configured value.
+
+Behavior when the database misbehaves:
+
+- An idempotency claim fails closed: the request gets `409`.
+- The cross-node quota read fails open, and the host logs `restact.pg.quota read_failed fail_open=true`.
+- `/readyz` runs a `SELECT 1`. Use it as the readiness probe so a node that lost its database link is taken out of rotation. Use `/healthz` as the liveness probe. See [Observability](observability.md#health-and-readiness).
+
+Size `max_connections` on the database for the whole fleet: at least N × (`RESTACT_PG_POOL_SIZE` + `RESTACT_PG_LOCK_POOL_SIZE` + a few connections for event listening), plus up to `RESTACT_MAX_WASM_INFLIGHT` more per node under process isolation. For a large fleet put PgBouncer in front in **session** mode; transaction mode breaks the session advisory locks.
+
+## Pick an executor
+
+The store decides where state lives. The executor decides where verb code runs. Both executors run the same components with the same limits, and the full conformance suite passes on each.
+
+| | In-process (default) | Process isolation |
+|---|---|---|
+| Select with | nothing | `RESTACT_ISOLATION=process` |
+| Where a verb runs | A Wasmtime instance inside the host process | A fresh worker process per request, the same binary re-executed |
+| Protects against | Everything the sandbox enforces: no ambient authority, capability confinement, fuel, wall-clock and memory limits | The above, plus a separate address space per request, so a sandbox escape or a side-channel attack cannot reach the host or another request's memory |
+| Costs | Lowest latency | A process spawn and engine start per request, no worker pool |
+| Needs | Nothing | A durable store: `RESTACT_DATA_DIR` or `RESTACT_DATABASE_URL` |
+
+Choose process isolation when untrusted tenants share the host. Choose in-process when verbs come from people you trust or when per-request latency matters more than the extra boundary.
+
+Details of process isolation:
+
+- The worker re-opens the same store as the parent, so composition, shared budgets and capability attenuation all behave as they do in-process. The parent debits quota and fuel and kills a worker that passes `RESTACT_WORKER_TIMEOUT_MS` (default 30000).
+- Workers cache compiled components on disk so they do not recompile on every request. The cache lives in `RESTACT_COMPILE_CACHE_DIR` (default under `$XDG_CACHE_HOME/restactd` or `$HOME/.cache/restactd`), each entry is authenticated with an HMAC before loading, and `RESTACT_COMPILE_CACHE_MAX_BYTES` (default 2 GiB) caps it. In a container, mount a volume there or accept a cold cache after each restart. See [Isolation](../configuration.md#isolation).
+- Workers write diagnostics to stderr only; the parent captures the response from stdout.
+
+## Limits that bound storage and load
+
+| Variable | Default | What it bounds |
+|---|---|---|
+| `RESTACT_MAX_BLOB_BYTES` | 8388608 (8 MiB) | One binary value. A larger `PUT` gets `413`. |
+| `RESTACT_QUOTA_STORAGE_BYTES` | unset | Total binary-value bytes per tenant. A `PUT` over the cap gets `429` before anything is written. |
+| `RESTACT_QUOTA_CALLS` / `RESTACT_QUOTA_FUEL` | unset | Invocations and compute per tenant. |
+| `RESTACT_QUOTA_WINDOW_SECS` | unset | Turns the two caps above into a rolling per-window budget. Without it they are lifetime totals and an active tenant eventually trips permanently. |
+| `RESTACT_MAX_INFLIGHT` | 256 | Concurrent HTTP requests. |
+| `RESTACT_MAX_WASM_INFLIGHT` | 256 | Concurrently executing verbs. |
+| `RESTACT_REQUEST_TIMEOUT_MS` | 60000 | One request, including its body transfer (`408`). |
+| `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`, `RESTACT_MAX_VERB_WALL_MS` | 1e11, 512, 30000 | The ceiling a deployer's per-verb `fuel`, `mem_mb` and `wall_ms` requests are clamped to. |
+
+A verb that exceeds its own limit fails with `429` (fuel), `408` (wall clock) or `507` (memory); see [Troubleshooting](troubleshooting.md#budget-exhaustion).
+
+## Back up
+
+### Filesystem store
+
+Enable the checkpoint endpoint and take snapshots from the host itself:
+
+```sh
+RESTACT_ADMIN_CHECKPOINT=sub:ops-1 \
+RESTACT_CHECKPOINT_INTERVAL_SECS=3600 \
+RESTACT_CHECKPOINT_KEEP=24 \
+  restactd
+```
+
+`POST /admin/checkpoint` (callable only by the subjects you list) copies the store to `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. `RESTACT_CHECKPOINT_INTERVAL_SECS` runs the same copy on a timer, at least every 30 seconds, and `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8). `RESTACT_CHECKPOINT_DIR` moves the snapshot directory. A snapshot is a best-effort point-in-time copy that is consistent after a crash-stop.
+
+Snapshots live on the same disk as the store unless you point `RESTACT_CHECKPOINT_DIR` elsewhere, so copy them off the machine on a schedule. To restore, stop the host, set `RESTACT_DATA_DIR` to a snapshot directory (or copy its contents over an emptied data directory) and start it. Details are in [HTTP API](../http-api.md#durable-checkpoint-post-admincheckpoint).
+
+### PostgreSQL
+
+The checkpoint endpoint is not available on PostgreSQL. Use the database's own tools: `pg_dump`, WAL archiving or managed snapshots. Back up the whole database; restactd keeps nothing important outside it.
+
+### Test the restore
+
+A backup you have not restored is a guess. Restore a snapshot into a scratch directory or database, start a host against it on another port, and check that `GET /v1` and a verb you care about answer.
+
+## Related
+
+- [Run with Docker](docker.md)
+- [Production checklist](production.md)
+- [Observability](observability.md)

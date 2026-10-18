@@ -1,0 +1,183 @@
+# Use restactd from AI agents
+
+An AI agent can call the verbs on a restactd server as MCP tools, deploy new verbs when it needs one that does not exist, and follow skills that teach it the HTTP API. This guide connects an agent three ways: the MCP endpoint built into the server, the standalone `verbsmith` bridge, and the agent plugins.
+
+## Prerequisites
+
+- A running restactd ([Quickstart](../start/quickstart.md)).
+- An MCP client such as Claude Code, or `curl` to follow the protocol by hand.
+- For authentication, a token as described in [Add authentication](authentication.md).
+
+## Choose a connection
+
+| Option | What the agent gets | Runs as |
+|---|---|---|
+| Built-in MCP endpoint (`RESTACT_MCP=1`) | Four fixed tools: list and invoke verbs, list and read objects. No writes, no deploy. | Part of the restactd process |
+| `verbsmith` bridge | One tool per verb on the server, plus tools to deploy, inspect and manage verbs and to read and write object data. | A separate process that is an ordinary HTTP client of the server |
+| Agent plugins | Skills that teach the agent the HTTP API, and the `verbsmith` bridge registered for you in Claude Code. | A skill set plus the bridge |
+
+In every case the agent acts with the caller's token, so it can do exactly what that user can do and nothing more.
+
+## 1. Use the built-in MCP endpoint
+
+Start the server with the endpoint switched on:
+
+```sh
+RESTACT_MCP=1 restactd
+```
+
+The log confirms it:
+
+```text
+mcp facet: on at /mcp
+```
+
+The endpoint speaks MCP over HTTP at `/mcp`. It is stateless, so `GET /mcp` answers `405`, and discovery lists the `mcp-facet` feature. Initialize a session and list the tools:
+
+```sh
+curl -s -X POST http://localhost:8080/mcp \
+  -H 'Authorization: Bearer '"$TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+The server offers four tools:
+
+| Tool | What it does |
+|---|---|
+| `list_verbs` | Returns every deployed verb's route, kind and descriptor, the same inventory as `GET /.well-known/restact`. |
+| `invoke_verb` | Invokes a verb by its concrete route, for example `me:whoami`. A function runs as `GET` and an action as `POST`. Takes an optional `input` object. |
+| `list_objects` | Lists readable objects, like `GET /v1`. |
+| `get_object` | Reads one object by `path`. |
+
+Call a verb the way an agent would:
+
+```sh
+curl -s -X POST http://localhost:8080/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"invoke_verb","arguments":{"route":"me:whoami"}}}'
+```
+
+```json
+{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"anon\":false,\"groups\":[],\"roles\":[],\"scopes\":[],\"subject\":\"alice\"}"}],"structuredContent":{"anon":false,…,"subject":"alice"},"isError":false}}
+```
+
+Each call goes through the same authentication, policy and quota path as the equivalent HTTP request. A missing or bad token comes back as a tool result with `isError: true` and the usual problem body, for example `401 invalid bearer token`. An anonymous request follows whatever the HTTP side allows, so on a host with no authentication configured the endpoint is open too.
+
+For a client that supports remote MCP servers over HTTP, point it at `http://localhost:8080/mcp` and give it the bearer token in its header configuration.
+
+## 2. Use the verbsmith bridge
+
+`verbsmith` is a separate program that translates between MCP and a restactd server. It works against any REST:ACT server, because it builds its tools from the discovery document. It gives the agent more than the built-in endpoint:
+
+| MCP surface | Comes from |
+|---|---|
+| One tool per verb | `/.well-known/restact`, with input and output schemas taken from the server's `/openapi.json` when it publishes one |
+| `invoke_verb` | Any verb by route, including ones deployed after the agent connected |
+| `deploy_verb`, `delete_verb` | `POST /v1/modules` and `PUT`/`DELETE …/code`. The agent can write a JavaScript or Python verb and use it straight away. |
+| `get_verb`, `verb_history`, `rollback_verb` | Verb metadata, source and history |
+| `list_objects`, `get_object`, `put_object`, `delete_object` | The object data plane |
+| Resources | Objects as MCP resources |
+
+The bridge sends `tools/list_changed` after each deploy, so a verb the agent just wrote appears in its tool list. This is the forge loop: the agent finds that no tool answers a question, writes a small function verb, deploys it and calls it once instead of making many calls and carrying the intermediate results.
+
+Build it from source. It is a binary of the same Cargo workspace:
+
+```sh
+cargo build -p verbsmith          # produces target/debug/verbsmith
+```
+
+By default it serves MCP over standard input and output and talks to `http://127.0.0.1:8080`. Configure it with environment variables:
+
+```sh
+VERBSMITH_HOST_URL=http://127.0.0.1:8080 \
+VERBSMITH_BEARER="$TOKEN" \
+./target/debug/verbsmith
+```
+
+To register it with Claude Code, add it to a project `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "restact": {
+      "command": "/path/to/verbsmith",
+      "env": {
+        "VERBSMITH_HOST_URL": "http://127.0.0.1:8080",
+        "VERBSMITH_BEARER": "<token>"
+      }
+    }
+  }
+}
+```
+
+The common settings:
+
+| Variable | Effect |
+|---|---|
+| `VERBSMITH_HOST_URL` | The server to bridge. Default `http://127.0.0.1:8080`. |
+| `VERBSMITH_HOSTS` | Several named servers, `alpha=http://a:8080,beta=http://b:8080`. Tool names then carry the server name as a prefix. |
+| `VERBSMITH_BEARER` | The token presented to the server. Without it the agent is anonymous. |
+| `VERBSMITH_ALLOW_DEPLOY` | Set `false` to hide the deploy and delete tools and give the agent a read and invoke bridge only. |
+| `VERBSMITH_ALLOW_DATA_WRITES` | Set `false` to hide `put_object` and `delete_object`. |
+| `VERBSMITH_ALLOW_VERB_ADMIN`, `VERBSMITH_ALLOW_REGISTRATIONS` | Off by default. `1` adds tools to set verb policy and to create schedules and subscriptions. |
+| `VERBSMITH_LISTEN` | Serve MCP over HTTP at `http://<host:port>/mcp` instead of stdio. |
+
+Over the HTTP transport, an `Authorization: Bearer` header on each MCP request replaces the configured token for that request. Several people can then share one bridge and each act as themselves. A non-loopback `VERBSMITH_LISTEN` address makes the configured token the identity of anyone who can reach the port, so the bridge refuses to start there unless you also set `VERBSMITH_ALLOW_NONLOOPBACK`.
+
+The bridge has no authority of its own. Whatever the agent deploys runs in the server's sandbox with its capability confinement, metering and quotas.
+
+> [!NOTE]
+> The built-in endpoint in section 1 was run against a live server while writing this guide. The bridge instructions above are taken from its README and source and were not run for this guide.
+
+## 3. Install the agent plugins
+
+The repository ships two sets of [Agent Skills](https://agentskills.io). A skill is a `SKILL.md` that tells an agent how to do a task, here checked against the server's discovery document so it works with any compliant server.
+
+| Plugin | For an agent that is |
+|---|---|
+| `restact-client` | Using a live server. Skills cover HTTP basics, auth tokens, publishing verbs, the data plane, and schedules and events. It also registers the `verbsmith` bridge as an MCP server in Claude Code. |
+| `restact-builder` | Building a system on restactd. Skills cover embedding the host, building applications from verbs, the Rust SDK, conformance, and deployment. |
+
+In Claude Code, add the marketplace from a checkout of the repository and install a plugin:
+
+```text
+/plugin marketplace add /path/to/restactd
+/plugin install restact-client@restact
+```
+
+For Codex CLI and Cursor, which both read `.agents/skills/`, copy the skills from a checkout:
+
+```sh
+./plugins/install-skills.sh --plugin restact-client --project /path/to/your/project
+./plugins/install-skills.sh --global        # every project, into ~/.agents/skills
+```
+
+`--check` reports which installed skills are out of date, and `--uninstall` removes them.
+
+On Claude Code, `restact-client` starts the bridge through a script that locates a `verbsmith` binary, so it picks up the same `VERBSMITH_HOST_URL` and `VERBSMITH_BEARER` variables from the environment Claude Code is launched in. The first start can take around 30 seconds if the bridge has to be built. If the connection times out, raise `MCP_TIMEOUT` and reconnect. The binary is cached for later sessions.
+
+## Models in verbs
+
+A verb can also call a language model. The `llm` capability asks the host for one text completion through a connector object that names the provider and holds the credential. The verb never sees the key. From JavaScript the call looks like this:
+
+```js
+const reply = llm.complete({
+  connector: "ws/1/connectors/claude",
+  system: "Answer in one sentence.",
+  messages: [{ role: "user", content: input }],
+  maxOutputTokens: 200,
+});
+// reply: { text, stopReason, model, usage: { inputTokens, outputTokens, … } }
+```
+
+The verb must be an action, because a completion has a cost and varies between calls. A verb deployed with `llm=deny` loses the capability. The connector uses the same destination allowlist, secrets and response scrubbing as [mediated egress](egress.md), and the discovery document lists the `llm-connector` feature. The shape above is taken from the JavaScript runner's source and was not run against a model provider for this guide.
+
+## Next steps
+
+- [Write verbs in JavaScript](javascript.md) covers the verbs an agent is most likely to forge.
+- [Add authentication](authentication.md) shows how to give each agent its own identity and limit what it can do.
+- [Outbound calls and secrets](egress.md) sets up the connectors an `llm` call uses.

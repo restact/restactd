@@ -1,0 +1,150 @@
+# Run with Docker
+
+The repository's `Dockerfile` builds restactd, the example verbs and both scripting-tier runners into a small non-root image. This page covers building it, running it, persisting data, and a single-node deployment with authentication and TLS.
+
+There are no published release images yet. Build the image from a checkout of the repository.
+
+## Build the image
+
+```sh
+git clone https://github.com/stackumi/restactd
+cd restactd
+make docker-build IMAGE=restactd   # tags restactd:dev, with the JavaScript and Python tiers
+```
+
+The first build compiles the host, the QuickJS runner (it downloads a WASI SDK and compiles QuickJS from C) and the Python runner, so expect a long build and a few GB of cache. Later builds reuse the layers.
+
+| Target | Result |
+|---|---|
+| `make docker-build` | Host, example verbs, JavaScript tier and Python tier. |
+| `make docker-build-core` | Host and example verbs only (`WITH_JS=false`, `WITH_PY=false`). `PUT text/javascript` and `PUT text/x-python` return `415`. |
+| `make docker-build-pg` | Adds the PostgreSQL backend (`WITH_PG=true`). Needed for [active-active clusters](storage.md#postgresql-active-active). |
+
+The Dockerfile also takes `--build-arg WITH_OPENBAO=true` to compile the OpenBao secrets backend. `make help` lists every target. `IMAGE` and `TAG` set the image name; the default `IMAGE` is `ghcr.io/stackumi/restactd`, a name for the private registry package, so this page overrides it with a local name. Pass the same `IMAGE` to the other targets, or use `docker build -t restactd:dev .`.
+
+## Run it
+
+```sh
+docker run -d --name restactd -p 8080:8080 -v restact-data:/data restactd:dev
+curl -s localhost:8080/healthz
+```
+
+The image sets these variables, so it works without any:
+
+| Variable | Value in the image | Why |
+|---|---|---|
+| `RESTACT_BIND` | `0.0.0.0:8080` | A container must listen on all interfaces to be reachable. |
+| `RESTACT_DATA_DIR` | `/data` | The [filesystem store](storage.md#filesystem) lives on the `/data` volume. |
+| `RESTACT_ALLOWED_HOSTS` | `localhost` | The host answers only to these `Host` names. See below. |
+
+The container runs as uid 10001. A named volume (`-v restact-data:/data`) inherits the right ownership. A bind mount (`-v ./data:/data`) must be writable by uid 10001, or the container refuses to start: an unwritable data directory is a fatal error, never a silent fallback to memory.
+
+The image has a `HEALTHCHECK` that requests `/healthz` every 30 seconds.
+
+> [!WARNING]
+> A host with no authentication configured is open: any caller can deploy, replace and delete verbs. `docker run` as shown is fine on your machine. Before you publish the port anywhere else, set `RESTACT_JWT_SECRET` (or OIDC) as in the example below.
+
+### Allowed host names
+
+The host rejects any request whose `Host` header is not `localhost`, `127.0.0.1`, `[::1]` or listed in `RESTACT_ALLOWED_HOSTS`. This blocks DNS-rebinding attacks. Requests from another machine to `http://my-server:8080` fail with `403` until you list the name:
+
+```sh
+docker run -d -p 8080:8080 -v restact-data:/data \
+  -e RESTACT_ALLOWED_HOSTS=restact.example.com,restactd \
+  restactd:dev
+```
+
+List the public name your clients use and any in-network service name. `/healthz` and `/readyz` are exempt, so probes by IP keep working. See [`RESTACT_ALLOWED_HOSTS`](../configuration.md#core).
+
+### Configure with environment variables
+
+Pass any variable from the [configuration reference](../configuration.md) with `-e` or `--env-file`. The built-in website and playground are off by default; `make docker-run` turns them on with `RESTACT_BUILTIN_SITE=1`, which you should leave off in production.
+
+`make docker-run` runs the image in the foreground on port `PORT` (default `127.0.0.1:8080`) with the volume `DATA_VOL`; `make docker-stop` removes the container.
+
+## A single-node deployment
+
+This Compose file runs restactd with HS256 authentication, process isolation, per-tenant quotas and a persistent volume, with Caddy in front terminating TLS. restactd is reachable only on the Compose network.
+
+Save it as `compose.yaml` in the repository checkout, next to the `Dockerfile`:
+
+```yaml
+services:
+  restactd:
+    build: .
+    restart: unless-stopped
+    environment:
+      RESTACT_ALLOWED_HOSTS: restact.example.com
+      RESTACT_JWT_SECRET: ${RESTACT_JWT_SECRET:?set RESTACT_JWT_SECRET in .env}
+      RESTACT_ISOLATION: process
+      RESTACT_QUOTA_FUEL: "1000000000"
+      RESTACT_QUOTA_CALLS: "10000"
+      RESTACT_QUOTA_WINDOW_SECS: "86400"
+      RESTACT_ACCESS_LOG: "1"
+    volumes:
+      - restact-data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - restactd
+
+volumes:
+  restact-data:
+  caddy-data:
+```
+
+The `Caddyfile` next to it:
+
+```text
+restact.example.com {
+    reverse_proxy restactd:8080
+}
+```
+
+Create the secret and start the stack:
+
+```sh
+echo "RESTACT_JWT_SECRET=$(openssl rand -hex 32)" > .env
+chmod 600 .env
+docker compose up -d --build
+```
+
+Clients send `Authorization: Bearer <HS256 JWT>` signed with that secret; see [Authentication](../configuration.md#authentication--authorization) for the claims. With authentication on, anonymous callers can read and invoke public verbs but cannot deploy or write data (`401`).
+
+Quota values are in fuel units and calls per tenant per window; see [Storage and scaling](storage.md) and the [production checklist](production.md) for how to size them.
+
+## Compose files in the repository
+
+Both files are local demonstrations, not production templates.
+
+### `docker-compose.postgres.yml`
+
+```sh
+docker compose -f docker-compose.postgres.yml up --build
+```
+
+Starts one PostgreSQL 16 container and two restactd nodes built with `WITH_PG=true`, both pointing at the same database through `RESTACT_DATABASE_URL`. Node A listens on `localhost:8080` and node B on `localhost:8081`. A write, deploy, schedule or event on one node is visible on the other. The demo runs without authentication and sets `RESTACT_PG_ALLOW_PLAINTEXT=1` because the stock `postgres:16` image has no TLS; in production use `sslmode=verify-full` and drop that variable. `down -v` removes the database volume.
+
+### `docker-compose.openbao.yml`
+
+```sh
+docker compose -f docker-compose.openbao.yml up --build
+```
+
+Starts a throwaway OpenBao server in dev mode, a one-shot container that writes a token file readable only by the restactd user, and one restactd node built with `WITH_OPENBAO=true` and pointed at it through `RESTACT_SECRETS_URL` and `RESTACT_SECRETS_TOKEN_FILE`. It exists to develop against the OpenBao secrets backend. The dev-mode server is unsealed, in-memory and uses a fixed root token, so never reuse it outside local development.
+
+## Related
+
+- [Storage and scaling](storage.md): the data volume, PostgreSQL and backups.
+- [Production checklist](production.md)
+- [Troubleshooting](troubleshooting.md)
