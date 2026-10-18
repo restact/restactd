@@ -283,12 +283,12 @@ exec "$realcargo" "\$@"
 SH
 chmod +x "$work/fakebin/cargo"
 if PATH="$work/fakebin:$PATH" run_guard "$d"; then bad "cargo_fails: the guard PASSED when cargo never compiled the crate"; else echo "ok (fails as required): cargo fails before compiling"; fi
-grep -q 'did not compile host/cwasm' "$work/out.log" || bad "cargo_fails: the guard must print 'did not compile host/cwasm'"
+grep -q 'did not compile .*cwasm' "$work/out.log" || bad "cargo_fails: the guard must print 'did not compile <dir>'"
 grep -q 'no matching package named wasmtime found' "$work/out.log" || bad "cargo_fails: the guard must show cargo's stderr"
 if grep -q 'the compiler reports 0' "$work/out.log"; then bad "cargo_fails: the guard blamed the diagnostic counts for a cargo failure"; fi
 
 # 29. the compile must be able to fetch: no --offline
-if rg -q -- '--offline' "$GUARD"; then bad "check-unsafe.sh must not pass --offline (a cold registry must fetch)"; fi
+if grep -q -- '--offline' "$GUARD"; then bad "check-unsafe.sh must not pass --offline (a cold registry must fetch)"; fi
 
 [ "$fail" = 0 ] && echo "check-unsafe-selftest: ok"
 exit "$fail"

@@ -119,25 +119,32 @@ PY
     # ignored and the JSON is what proves cargo reached the crate (restact#403).
     (cd "$wsdir" && cargo rustc --profile check --manifest-path "$manifest" --lib \
        --message-format=json -- -F unsafe_code >"$jsonlog" 2>"$errlog") || true
-    python3 -I - "$jsonlog" "$wsdir" "$(cd "$CW" && pwd)/src/lib.rs" "$errlog" <<'PY' || fail=1
+    python3 -I - "$jsonlog" "$wsdir" "$(cd "$CW" && pwd)/src/lib.rs" "$errlog" "$manifest" "$CW" <<'PY' || fail=1
 import json, sys, pathlib
 log, ws, lib = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]).resolve()
 counts = {"E0453": 0, "unsafe_code": 0}
 elsewhere = []
-compiled = False  # cargo reached restact-cwasm's lib (a message or artifact for it)
+compiled = False  # cargo reached the checked crate (a message or artifact for its manifest)
+errors = []       # rustc errors, which cargo prints as JSON on stdout, not stderr
+manifest = pathlib.Path(sys.argv[5]).resolve()
 for line in open(log):
     try: m = json.loads(line)
     except ValueError: continue
-    if "restact-cwasm" in str(m.get("package_id", "")): compiled = True
+    mp = m.get("manifest_path")
+    if mp and pathlib.Path(mp).resolve() == manifest: compiled = True
     if m.get("reason") != "compiler-message": continue
-    msg = m["message"]; code = (msg.get("code") or {}).get("code")
+    msg = m["message"]
+    if msg.get("level") == "error" and msg.get("rendered"): errors.append(msg["rendered"])
+    code = (msg.get("code") or {}).get("code")
     if code not in counts: continue
     prim = [sp for sp in msg["spans"] if sp.get("is_primary")]
     if not prim or any((ws / sp["file_name"]).resolve() != lib for sp in prim):
         elsewhere.append(code); continue
     counts[code] += 1
 if not compiled:
-    print("check-unsafe: cargo did not compile host/cwasm (a fetch or dependency failure?); cargo said:", file=sys.stderr)
+    print("check-unsafe: cargo did not compile " + sys.argv[6] + " (a fetch or dependency failure?); cargo said:", file=sys.stderr)
+    for r in errors[:3]:
+        for l in r.splitlines()[:20]: print("    " + l, file=sys.stderr)
     lines = open(sys.argv[4], errors="replace").read().splitlines()
     for l in lines[-20:]: print("    " + l, file=sys.stderr)
     sys.exit(1)
