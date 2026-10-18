@@ -8,15 +8,26 @@ Fixtures: `fixtures/gen-c4/{full,minimal}` (the tests copy them to a temp dir be
 ## gen-c4.mjs
 
 `export function generate({ root, wiringPath, minCalls = 8 }) -> string` (Structurizr DSL).
-CLI: `node gen-c4.mjs [--root DIR] [--wiring FILE] [--out FILE] [--min-calls N] [--stdout]`.
+CLI: `node gen-c4.mjs [--root DIR] [--wiring FILE] [--out FILE] [--theme FILE] [--min-calls N] [--stdout | --check]`.
 Defaults: root = repo root (two levels above the script), wiring `<root>/graft/.graph/wiring.json`,
-out `<root>/docs-site/build/c4/workspace.dsl` (parent dirs created). `--stdout` prints instead of writing.
+theme `<root>/docs-site/src/styles/theme.css`, out `<root>/docs/architecture/c4/workspace.dsl` (the committed
+model; parent dirs created). `--stdout` prints instead of writing. `--check` writes nothing: it compares the
+fresh output with the file at `--out`, exit 0 when equal, exit 1 naming the first differing line (or a missing
+file) and `make c4-gen`, exit 2 for a missing source as usual.
+
+Palette: `generate({ themePath })` reads thirteen `--c4-*` custom properties with plain `#rrggbb` values from the
+theme (plate element element-line focus focus-line person person-line external external-line ink ink-soft edge
+edge-label) through exported `readPalette`; a missing token or file is an error naming it (CLI exit 2). Style
+rules: Person, Software System, Container, Component, Deployment Node use the element or person colours;
+External and Infrastructure Node use the external colours (External also `border dashed`); the `Focus` tag
+(on the `restactd` system and the `host` container only) uses the focus colours; the relationship style uses the
+edge colour. The plate, ink-soft and edge-label tokens are required but carried by the page styles.
 
 Errors: a missing required source makes `generate` throw an Error whose message contains the path; the CLI
 prints it to stderr and exits 2. Required: `README.md`, `host/Cargo.toml`, `host/src`,
 `docs/graft-concepts` (directory), the wiring file (its message also says `make graft-build`), and
 `mcp/src` when `mcp/Cargo.toml` exists. An optional `docs-site/c4-descriptions.json`
-(`{ "host": { module: text }, "mcp": { module: text } }`) overrides a module's description.
+(`{ "host": { module: text }, "mcp": { module: text } }`) overrides a module's description. Every module description is one line of at most 120 characters; a longer one is cut at a word with a trailing `…`.
 
 Output: line 1 is a `//` comment containing "generated". No timestamps. Sorted and byte-stable.
 Layout (tests parse this with regexes, so keep it):
@@ -149,3 +160,13 @@ inputs from it). "discovery" is only denied as a host (`ssh ... discovery`,
 
 `scripts/ci/classify-changes.sh`: `docs-site/*` (any depth) is skippable; `docs-site` alone and
 `docs-sitex/...` are not. Cases are in `scripts/ci/test-classify-changes.sh`.
+
+## Site checks (ported from the stackumi site, adapted)
+
+`pnpm test` in `docs-site/` runs the `node:test` files and the plain selftests: `check-images`, `check-no-innerhtml`,
+`check-docs-anchors`, `rehype-base-links`, `diagram-files`. `make docs-site-check` also runs, against the real tree:
+`check-images.mjs`, `check-no-innerhtml.mjs --dir docs-site`, `check-docs-anchors.mjs`, and after the build
+`check-public-leaks.mjs` and `check-site-build.mjs --dist docs-site/dist --manifest docs-site/content.manifest.json
+--build-log docs-site/build.log --repo-root .` (every manifest slug served, `architecture/c4-all-views` always, no
+`[ERROR]` or unknown route-collision line in the log, no page rendered below 20% of its source length).
+`contrast.mjs` measures the theme's colour pairs (`pnpm contrast`, `--check` fails under a floor); it is a tool, not a gate.

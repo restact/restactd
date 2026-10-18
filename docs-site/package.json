@@ -14,8 +14,12 @@
     "preview": "astro preview",
     "astro": "astro",
     "sync": "node scripts/sync-content.mjs",
-    "test": "node --test scripts/*.test.mjs",
-    "check:leaks": "node scripts/check-public-leaks.mjs"
+    "test": "node --test scripts/*.test.mjs && node scripts/check-images.selftest.mjs && node scripts/check-no-innerhtml.selftest.mjs && node scripts/check-docs-anchors.selftest.mjs && node scripts/rehype-base-links.selftest.mjs && node scripts/diagram-files.selftest.mjs",
+    "check:leaks": "node scripts/check-public-leaks.mjs",
+    "contrast": "node scripts/contrast.mjs",
+    "check:images": "node scripts/check-images.mjs",
+    "check:html": "node scripts/check-no-innerhtml.mjs --dir .",
+    "check:anchors": "node scripts/check-docs-anchors.mjs"
   },
   "dependencies": {
     "@astrojs/markdown-remark": "^7.3.1",
@@ -29,6 +33,7 @@
     "rehype-mermaid": "^3.0.0"
   },
   "devDependencies": {
+    "github-slugger": "2.0.0",
     "starlight-links-validator": "^0.26.0"
   }
 }

@@ -8,7 +8,7 @@ This diagram shows how the reference container image and the compose files lay t
 - **The PostgreSQL compose file.** Two host nodes share one PostgreSQL database. This is the active-active layout: the nodes are stateless, and a load balancer in front of them can send any request to either.
 - **The OpenBao compose file.** A host reads credentials from a secrets backend through a mounted token. This is the layout egress mediation requires.
 
-The services and edges are taken from those files, so the diagram follows them when they change.
+The services and edges are taken from those files, so the diagram follows them when they change. The generated model is `docs/architecture/c4/workspace.dsl`, and [How the diagrams are made](c4-model.md) lists the rule for each node.
 
 <!-- c4:DockerDeployment -->
 

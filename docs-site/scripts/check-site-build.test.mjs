@@ -1,0 +1,101 @@
+// check-site-build: the post-build validator (missing pages, build-log errors, thin pages).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { slugPath } from './sync-content.mjs';
+import { checkSiteBuild } from './check-site-build.mjs';
+
+const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), 'check-site-build.mjs');
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'csb-'));
+const page = (dist, slug, text = 'x') => {
+  const f = path.join(dist, ...slugPath('', slug).split('/').filter(Boolean), 'index.html');
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, `<html><div class="sl-markdown-content">${text}</div><footer></footer></html>`);
+};
+const manifestOf = (d, entries) => {
+  const f = path.join(d, 'm.json');
+  fs.writeFileSync(f, JSON.stringify(entries));
+  return f;
+};
+const GEN = { src: 'generated:c4-all-views', slug: 'architecture/c4-all-views' };
+
+test('slugPath collapses a trailing index', () => {
+  assert.equal(slugPath('', 'a/b'), '/a/b/');
+  assert.equal(slugPath('/x', 'a/index'), '/x/a/');
+  assert.equal(slugPath('', 'index'), '/');
+});
+
+test('an empty or missing dist is a violation before anything else', () => {
+  const d = tmp();
+  const m = manifestOf(d, [GEN]);
+  assert.match(checkSiteBuild({ dist: path.join(d, 'none'), manifest: m })[0], /missing or empty/);
+  fs.mkdirSync(path.join(d, 'dist'));
+  assert.match(checkSiteBuild({ dist: path.join(d, 'dist'), manifest: m })[0], /missing or empty/);
+});
+
+test('a manifest slug missing from dist is named; the c4 page is required even if the manifest drops it', () => {
+  const d = tmp();
+  const dist = path.join(d, 'dist');
+  page(dist, 'a/one');
+  const v = checkSiteBuild({ dist, manifest: manifestOf(d, [{ src: 'docs/a.md', slug: 'a/one' }, { src: 'docs/b.md', slug: 'a/two' }]) });
+  assert.deepEqual(v, ['dist missing manifest slug: a/two', 'dist missing hardcoded page: architecture/c4-all-views']);
+});
+
+test('a complete dist passes', () => {
+  const d = tmp();
+  const dist = path.join(d, 'dist');
+  page(dist, 'a/one');
+  page(dist, 'architecture/c4-all-views');
+  assert.deepEqual(checkSiteBuild({ dist, manifest: manifestOf(d, [{ src: 'docs/a.md', slug: 'a/one' }, GEN]) }), []);
+});
+
+test('build log: errors and unknown collisions are violations; the known 404 line is waived; a missing log is one', () => {
+  const d = tmp();
+  const dist = path.join(d, 'dist');
+  page(dist, 'architecture/c4-all-views');
+  const m = manifestOf(d, [GEN]);
+  const log = path.join(d, 'build.log');
+  fs.writeFileSync(log, 'ok\n');
+  assert.deepEqual(checkSiteBuild({ dist, manifest: m, buildLog: log }), []);
+  fs.writeFileSync(log, 'Could not render `/404` from route `/[...slug]` as it conflicts with higher priority route `/404`.\n');
+  assert.deepEqual(checkSiteBuild({ dist, manifest: m, buildLog: log }), []);
+  fs.writeFileSync(log, 'Could not render `/x` from route `/[...slug]` as it conflicts with higher priority route `/x`.\n12:00 [ERROR] [content] boom\n');
+  const v = checkSiteBuild({ dist, manifest: m, buildLog: log });
+  assert.equal(v.length, 2);
+  assert.match(v[0], /route collision/);
+  assert.match(v[1], /\[ERROR\]/);
+  assert.match(checkSiteBuild({ dist, manifest: m, buildLog: path.join(d, 'nope.log') })[0], /does not exist/);
+});
+
+test('minimum body: a page rendered as a bare title fails when --repo-root is given; generated sources are skipped', () => {
+  const d = tmp();
+  const dist = path.join(d, 'dist');
+  fs.mkdirSync(path.join(d, 'repo/docs'), { recursive: true });
+  fs.writeFileSync(path.join(d, 'repo/docs/a.md'), `---\ntitle: A\n---\n${'word '.repeat(200)}`);
+  page(dist, 'a/one', 'tiny');
+  page(dist, 'architecture/c4-all-views', 'tiny');
+  const m = manifestOf(d, [{ src: 'docs/a.md', slug: 'a/one' }, GEN]);
+  assert.deepEqual(checkSiteBuild({ dist, manifest: m }), []);
+  const v = checkSiteBuild({ dist, manifest: m, repoRoot: path.join(d, 'repo') });
+  assert.equal(v.length, 1);
+  assert.match(v[0], /truncated: a\/one/);
+  page(dist, 'a/one', 'word '.repeat(150));
+  assert.deepEqual(checkSiteBuild({ dist, manifest: m, repoRoot: path.join(d, 'repo') }), []);
+});
+
+test('CLI: exit 1 with the violations on stderr, 0 when clean, 1 for a missing argument', () => {
+  const d = tmp();
+  const dist = path.join(d, 'dist');
+  page(dist, 'architecture/c4-all-views');
+  const m = manifestOf(d, [GEN, { src: 'docs/z.md', slug: 'z' }]);
+  const bad = spawnSync(process.execPath, [CLI, '--dist', dist, '--manifest', m], { encoding: 'utf8' });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /manifest slug: z/);
+  const ok = spawnSync(process.execPath, [CLI, '--dist', dist, '--manifest', manifestOf(d, [GEN])], { encoding: 'utf8' });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(spawnSync(process.execPath, [CLI, '--dist', dist], { encoding: 'utf8' }).status, 1);
+});

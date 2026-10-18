@@ -436,7 +436,8 @@ help: ## Show this help
 # Pinned by digest, the same image stackumi's docs gate uses.
 STRUCTURIZR_IMAGE ?= structurizr/structurizr@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
 C4_DIR := docs-site/build/c4
-C4_DSL := $(C4_DIR)/workspace.dsl
+# The model is committed (docs/architecture/c4/workspace.dsl); make check-c4 fails on drift.
+C4_DSL := docs/architecture/c4/workspace.dsl
 C4_WIRING := graft/.graph/wiring.json
 # C4_EXPORT=skip renders placeholders instead of diagrams (no Docker); docs-site-check refuses it.
 C4_EXPORT ?= run
@@ -459,9 +460,14 @@ docs-site/node_modules/.make-stamp: docs-site/pnpm-lock.yaml
 docs-site-install: docs-site/node_modules/.make-stamp ## Install the docs site's dependencies (pnpm, frozen lockfile)
 
 .PHONY: c4-gen
-c4-gen: ## Generate the Structurizr DSL (docs-site/build/c4/workspace.dsl) from the source and graft's call graph (needs make graft-build)
+c4-gen: ## Regenerate the committed Structurizr DSL (docs/architecture/c4/workspace.dsl) from the source and graft's call graph (needs make graft-build); commit the result
 	@test -f $(C4_WIRING) || { echo "$(C4_WIRING) is missing: run make graft-build" >&2; exit 1; }
 	node docs-site/scripts/gen-c4.mjs --wiring $(C4_WIRING) --out $(C4_DSL)
+
+.PHONY: check-c4
+check-c4: ## Drift guard: regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl (needs make graft-build; no Docker; not in make ci because graft is not in the CI image)
+	@test -f $(C4_WIRING) || { echo "$(C4_WIRING) is missing: run make graft-build" >&2; exit 1; }
+	node docs-site/scripts/gen-c4.mjs --check --wiring $(C4_WIRING)
 
 .PHONY: c4-validate
 c4-validate: c4-gen ## Validate the generated DSL with Structurizr (Docker)
@@ -471,10 +477,12 @@ c4-validate: c4-gen ## Validate the generated DSL with Structurizr (Docker)
 c4-export: c4-gen ## Export the C4 views to Mermaid files under docs-site/build/c4 (Docker)
 	@# A view that no longer exists must not survive from an earlier export.
 	rm -f $(C4_DIR)/structurizr-*.mmd $(C4_DIR)/structurizr-*.svg
+	mkdir -p $(C4_DIR)
 	docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR):/repo" $(STRUCTURIZR_IMAGE) export -workspace /repo/$(C4_DSL) -format mermaid -output /repo/$(C4_DIR)
 
 .PHONY: c4-local
 c4-local: c4-gen ## Browse the C4 model in Structurizr local on C4_LOCAL_PORT (default 9190; Docker; dev convenience)
+	mkdir -p $(C4_DIR) && cp $(C4_DSL) $(C4_DIR)/workspace.dsl
 	@# 8080 is the image's own listener. --user is required: the image runs as a non-root uid, and
 	@# local writes a .structurizr/ state directory into the mount.
 	docker run --rm -i --user "$$(id -u):$$(id -g)" -p 127.0.0.1:$(strip $(C4_LOCAL_PORT)):8080 -v "$(CURDIR)/$(C4_DIR):/usr/local/structurizr" $(STRUCTURIZR_IMAGE) local
@@ -492,9 +500,13 @@ docs-site-dev: docs-site-sync ## Serve the docs site with live reload on DOCS_SI
 	cd docs-site && pnpm run dev --host 127.0.0.1 --port $(strip $(DOCS_SITE_PORT))
 
 .PHONY: docs-site-check
-docs-site-check: ## The docs gate: graft wiring, C4 generate + validate + export, sync, build, selftests, leak scan of dist (Docker; refuses C4_EXPORT=skip)
+docs-site-check: ## The docs gate: graft wiring, C4 drift + validate + export, sync, build, selftests, image/anchor/raw-HTML guards, leak scan and structure check of dist (Docker; refuses C4_EXPORT=skip)
 	@test "$(strip $(C4_EXPORT))" = run || { echo "docs-site-check never runs on placeholders: drop C4_EXPORT=skip" >&2; exit 1; }
 	@test -f $(C4_WIRING) || $(MAKE) graft-build
-	$(MAKE) c4-validate c4-export docs-site
+	$(MAKE) check-c4 c4-validate c4-export docs-site
 	cd docs-site && pnpm test
+	node docs-site/scripts/check-images.mjs
+	node docs-site/scripts/check-no-innerhtml.mjs --dir docs-site
+	node docs-site/scripts/check-docs-anchors.mjs
 	node docs-site/scripts/check-public-leaks.mjs --dir docs-site/dist
+	node docs-site/scripts/check-site-build.mjs --dist docs-site/dist --manifest docs-site/content.manifest.json --build-log docs-site/build.log --repo-root .

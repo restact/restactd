@@ -13,16 +13,20 @@ const FULL = path.join(HERE, 'fixtures/gen-c4/full');
 const MINIMAL = path.join(HERE, 'fixtures/gen-c4/minimal');
 const REPO_ROOT = path.resolve(HERE, '../..');
 
-const { generate, scrubInternal } = await import(pathToFileURL(GEN).href);
+const { generate, scrubInternal, readPalette } = await import(pathToFileURL(GEN).href);
 
 function variant(mutate, src = FULL) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'genc4-'));
   fs.cpSync(src, d, { recursive: true });
+  const tp = path.join(d, 'docs-site/src/styles');
+  fs.mkdirSync(tp, { recursive: true });
+  fs.copyFileSync(path.join(HERE, 'fixtures/gen-c4/theme.css'), path.join(tp, 'theme.css'));
   mutate?.(d);
   return d;
 }
+const THEME = path.join(HERE, 'fixtures/gen-c4/theme.css');
 const gen = (root, minCalls) =>
-  generate({ root, wiringPath: path.join(root, 'wiring.json'), ...(minCalls ? { minCalls } : {}) });
+  generate({ root, wiringPath: path.join(root, 'wiring.json'), themePath: THEME, ...(minCalls ? { minCalls } : {}) });
 const cli = (...args) => spawnSync(process.execPath, [GEN, ...args], { encoding: 'utf8' });
 const rm = (d, p) => fs.rmSync(path.join(d, p), { recursive: true, force: true });
 
@@ -196,6 +200,23 @@ test('descriptions: docs-site/c4-descriptions.json overrides a module, by crate'
   assert.equal(comps(block(dsl, /^\s*bridge = container/m.exec(dsl).index)).find((c) => c.name === 'tools').desc, 'Tool catalog.');
 });
 
+test('descriptions: one line, at most 120 characters, a longer one ends with an ellipsis', () => {
+  const long = 'Resolves every incoming request path against the registered routes and then dispatches the matching handler with the caller identity attached to it';
+  const d = variant((r) => {
+    fs.writeFileSync(path.join(r, 'host/src/longdoc.rs'), `//! ${long}.\n`);
+    fs.mkdirSync(path.join(r, 'docs-site'), { recursive: true });
+    fs.writeFileSync(path.join(r, 'docs-site/c4-descriptions.json'), JSON.stringify({ host: { invoke: `${long} and more.` } }));
+  });
+  const cs = comps(containerBlock(gen(d), 'host'));
+  for (const n of ['longdoc', 'invoke']) {
+    const desc = cs.find((c) => c.name === n).desc;
+    assert.ok(desc.length <= 120, `${n}: ${desc.length}`);
+    assert.ok(desc.endsWith('…'), n);
+    assert.doesNotMatch(desc, /\n/);
+  }
+  for (const c of cs) assert.ok(c.desc.length <= 120, c.name);
+});
+
 test('component descriptions are scrubbed of internal references', () => {
   const cases = [
     ['Invocation plane (ADR-0094).', 'Invocation plane.'],
@@ -294,7 +315,7 @@ test('deployment: compose services and Dockerfile become deployment nodes', () =
 });
 
 test('minimal repo generates (no mcp, no externals, no deployment)', () => {
-  const dsl = generate({ root: MINIMAL, wiringPath: path.join(MINIMAL, 'wiring.json') });
+  const dsl = generate({ root: MINIMAL, wiringPath: path.join(MINIMAL, 'wiring.json'), themePath: THEME });
   assert.match(dsl, /HostComponents/);
   assert.deepEqual(groups(containerBlock(dsl, 'host')), { 'HTTP surface': ['lib'] });
   assert.ok(!viewKeys(dsl).includes('VerbsmithComponents'));
@@ -328,7 +349,7 @@ test('missing wiring.json: exit 2, names the path and make graft-build', () => {
   assert.equal(r.status, 2);
   assert.match(r.stderr, /make graft-build/);
   assert.ok(r.stderr.includes('wiring.json'));
-  assert.throws(() => generate({ root: d, wiringPath: path.join(d, 'wiring.json') }), /wiring\.json/);
+  assert.throws(() => generate({ root: d, wiringPath: path.join(d, 'wiring.json'), themePath: THEME }), /wiring\.json/);
 });
 
 test('CLI: --stdout prints the DSL; default wiring and out are under root', () => {
@@ -341,7 +362,7 @@ test('CLI: --stdout prints the DSL; default wiring and out are under root', () =
   assert.match(so.stdout, /HostComponents/);
   const r = cli('--root', d);
   assert.equal(r.status, 0, r.stderr);
-  const out = path.join(d, 'docs-site/build/c4/workspace.dsl');
+  const out = path.join(d, 'docs/architecture/c4/workspace.dsl');
   assert.equal(fs.readFileSync(out, 'utf8'), so.stdout);
   const custom = path.join(d, 'x/y/w.dsl');
   assert.equal(cli('--root', d, '--out', custom, '--min-calls', '2').status, 0);
@@ -353,7 +374,7 @@ const realWiring = process.env.GEN_C4_SMOKE_WIRING || path.join(REPO_ROOT, 'graf
 test('smoke: real repo generates >= 10 host components',
   { skip: fs.existsSync(realWiring) ? false : `no ${realWiring} (run make graft-build or set GEN_C4_SMOKE_WIRING)` },
   () => {
-    const dsl = generate({ root: REPO_ROOT, wiringPath: realWiring });
+    const dsl = generate({ root: REPO_ROOT, wiringPath: realWiring, themePath: THEME });
     assert.match(dsl, /HostComponents/);
     assert.ok(comps(containerBlock(dsl, 'host')).length >= 10);
     const all = [...comps(containerBlock(dsl, 'host')), ...comps(block(dsl, /^\s*bridge = container/m.exec(dsl).index))];
@@ -366,4 +387,88 @@ test('styles: deployment nodes are styled; SystemContext and Containers lay out 
   assert.match(dsl, /element "Infrastructure Node" \{/);
   for (const k of ['SystemContext', 'Containers']) assert.match(viewBody(dsl, k), /autoLayout tb/, k);
   assert.doesNotMatch(dsl, /\\"/, 'no escaped double quotes anywhere');
+});
+
+const hex = (name) => new RegExp(`--c4-${name}:\\s*(#[0-9a-f]{6})`).exec(fs.readFileSync(THEME, 'utf8'))[1];
+const styleOf = (dsl, tag) => new RegExp(`element "${tag}" \\{([^}]*)\\}`).exec(dsl)[1];
+
+test('palette: element styles come from the --c4-* tokens in the theme file', () => {
+  const dsl = gen(FULL);
+  assert.match(styleOf(dsl, 'Person'), new RegExp(`background ${hex('person')}[\\s\\S]*stroke ${hex('person-line')}`));
+  assert.match(styleOf(dsl, 'Container'), new RegExp(`background ${hex('element')}[\\s\\S]*stroke ${hex('element-line')}`));
+  assert.match(styleOf(dsl, 'External'), new RegExp(`background ${hex('external')}[\\s\\S]*stroke ${hex('external-line')}`));
+  assert.match(styleOf(dsl, 'External'), /border dashed/);
+  assert.match(dsl, new RegExp(`relationship "Relationship" \\{[^}]*color ${hex('edge')}`));
+  for (const tag of ['Person', 'Software System', 'Container', 'Component', 'External']) assert.match(styleOf(dsl, tag), new RegExp(`color ${hex('ink')}`), tag);
+});
+
+test('palette: the focus colour marks only the restactd system and host, and no other element', () => {
+  const dsl = gen(FULL);
+  assert.match(styleOf(dsl, 'Focus'), new RegExp(`stroke ${hex('focus-line')}`));
+  const uses = dsl.split('\n').filter((l) => /"Focus"/.test(l) && /=\s*(softwareSystem|container|component|person)\b/.test(l));
+  assert.equal(uses.length, 2, uses.join('\n'));
+  assert.ok(uses.some((l) => /^\s*restactd = softwareSystem/.test(l)));
+  assert.ok(uses.some((l) => /^\s*host = container/.test(l)));
+  const others = dsl.split(hex('focus-line')).length - 1;
+  assert.equal(others, 1, 'the focus line colour appears in one style only');
+});
+
+test('palette: a missing token is an error naming it; so is a missing theme file', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'theme-'));
+  const css = fs.readFileSync(THEME, 'utf8').replace(/\s*--c4-edge-label:[^;]*;/, '');
+  const f = path.join(d, 'theme.css');
+  fs.writeFileSync(f, css);
+  assert.throws(() => generate({ root: FULL, wiringPath: path.join(FULL, 'wiring.json'), themePath: f }), /--c4-edge-label/);
+  assert.throws(() => generate({ root: FULL, wiringPath: path.join(FULL, 'wiring.json'), themePath: path.join(d, 'none.css') }), /none\.css/);
+  const r = cli('--root', FULL, '--wiring', path.join(FULL, 'wiring.json'), '--theme', f, '--stdout');
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /--c4-edge-label/);
+});
+
+test('palette: the exported palette is parsed from the theme, not hard-coded', () => {
+  const p = readPalette(THEME);
+  assert.equal(p.focusLine, hex('focus-line'));
+  assert.equal(Object.keys(p).length, 13);
+});
+
+const wired = () => variant((r) => {
+  fs.mkdirSync(path.join(r, 'graft/.graph'), { recursive: true });
+  fs.renameSync(path.join(r, 'wiring.json'), path.join(r, 'graft/.graph/wiring.json'));
+});
+
+test('--check: passes on the committed file, fails on drift or a missing file, and never writes', () => {
+  const d = wired();
+  const committed = path.join(d, 'docs/architecture/c4/workspace.dsl');
+  const missing = cli('--root', d, '--check');
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /workspace\.dsl/);
+  assert.match(missing.stderr, /make c4-gen/);
+  assert.equal(fs.existsSync(committed), false, '--check must not write the file');
+  assert.equal(cli('--root', d).status, 0);
+  const ok = cli('--root', d, '--check');
+  assert.equal(ok.status, 0, ok.stderr);
+  const before = fs.readFileSync(committed, 'utf8');
+  fs.writeFileSync(committed, before.replace(/host = container/, 'host = container /* drift */'));
+  const bad = cli('--root', d, '--check');
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /drift/i);
+  assert.match(bad.stderr, /make c4-gen/);
+  assert.match(bad.stderr, /line \d+/, 'names the first differing line');
+  fs.writeFileSync(committed, before);
+  assert.equal(cli('--root', d, '--check').status, 0);
+});
+
+test('--check: a missing source is exit 2, not a drift report', () => {
+  const d = wired();
+  assert.equal(cli('--root', d).status, 0);
+  fs.rmSync(path.join(d, 'graft/.graph/wiring.json'));
+  const r = cli('--root', d, '--check');
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /make graft-build/);
+});
+
+test('output is byte-identical across runs', () => {
+  const d = wired();
+  const a = cli('--root', d, '--stdout').stdout;
+  assert.equal(cli('--root', d, '--stdout').stdout, a);
 });

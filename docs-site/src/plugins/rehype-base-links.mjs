@@ -17,7 +17,7 @@
  *
  * That element list is the whole contract, and it is enumerated in ONE place — the table below —
  * so the header cannot drift from the walk. Adding an element or
- * attribute means adding a row here and a case to `docs-site/scripts/rehype-base-links.test.mjs`.
+ * attribute means adding a row here and a case to `docs-site/scripts/rehype-base-links.selftest.mjs`.
  *
  * It rewrites an existing string property in place. It creates no element and parses no markup.
  */

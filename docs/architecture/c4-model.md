@@ -1,27 +1,37 @@
 # How the diagrams are made
 
-The architecture diagrams are generated from the repository on every build of this site. Nothing is drawn by hand, so a diagram cannot show a module that no longer exists or miss one that does.
+The architecture diagrams are derived from the repository, not drawn by hand, so a diagram cannot show a module that no longer exists or miss one that does. The derived model is a Structurizr DSL file, `docs/architecture/c4/workspace.dsl`, which is committed. A check fails when the file no longer matches the source, so a change to the code that moves an arrow shows up as a diff in review.
 
-## Sources
+## What each part comes from
 
-A generator script reads the repository and writes one Structurizr DSL workspace.
+| Part of the model | Derived from | Rule |
+| --- | --- | --- |
+| System description | `README.md` | The first prose paragraph, with the title and badges skipped, markdown removed, cut at 160 characters. |
+| People | Fixed, plus `mcp/Cargo.toml` | A client and a verb author always; an AI agent when the verbsmith bridge crate exists. |
+| Containers | Directories | The host, the verbs and the object store always; the JavaScript runner when `examples/js-runner` exists and the Python runner when `examples/py-runner` exists. The host's technology line carries the Wasmtime and crate versions from `host/Cargo.toml`. |
+| External systems | Files | An external system appears only when its source does: the identity provider needs `host/src/oidc`, PostgreSQL needs `host/src/pg`, outbound origins need `host/src/egress.rs`, telemetry needs `host/src/telemetry`, the secrets backend needs `docker-compose.openbao.yml`, and the conformance suite needs `conformance/Cargo.toml`. |
+| Host components | `host/src` | One component per `.rs` file or subdirectory. Test files and the `tests` and `bin` directories are left out. |
+| Component description | The module's leading `//!` comment | The first sentence of the first paragraph, with markdown and references to internal documents removed, cut at 120 characters with a trailing `…`. A module whose comment cannot be made to read well on its own gets an entry in `docs-site/c4-descriptions.json`. |
+| Groups | `docs/graft-concepts/*.md` | Each concept note lists the files of one concern. A module belongs to the first group, in a fixed priority order, that lists its file or a path inside its directory. Modules in none go to Support. |
+| Arrows between components | Graft's call graph | An arrow exists when one module imports another, as graft records it in `graft/.graph/wiring.json`. Its label is `uses (≈N calls)`, where N counts the call edges for that ordered pair of modules, or plain `uses` when graft saw none. Calls that graft only guessed from names never create an arrow. |
+| Which arrows show | `--min-calls` (default 8) | An arrow with fewer calls is minor. The `HostComponents` overview hides minor arrows. A group view shows its members and the neighbours joined to a member by a non-minor arrow. |
+| Split views | Member count | A group of more than 12 members becomes numbered views (`HostSupport1`, `HostSupport2`, …) over the module names in sorted order. |
+| Verbsmith components | `mcp/src` | The same module rule as the host, without groups. |
+| Deployment | `Dockerfile`, `docker-compose.postgres.yml`, `docker-compose.openbao.yml` | One node per service in the compose files and one for the image. |
 
-- **Context and containers** come from files. A component is present only when its source is: the OIDC provider needs the OIDC module, PostgreSQL needs the `pg` module, and so on. The system description is the first paragraph of the README. The containers come from the crate and example directories.
-- **Host components** come from the modules under `host/src`: one component per module, with its description taken from the module's leading doc comment. Test files are excluded.
-- **Relationships between components** come from the code-intelligence tool graft. Graft extracts the import edges between modules (`use crate::…`) into `graft/.graph/wiring.json`. Each arrow is labelled `uses (≈N calls)`, where N counts graft's call edges for that pair of modules. The `HostComponents` overview hides arrows under 8 calls. A group view shows its members plus the neighbours joined to a member by an arrow of at least 8 calls.
-- **Groups** come from the concept notes in `docs/graft-concepts/`. Each note lists the files of one concern. A module belongs to the first group, in a fixed priority order, that lists it, and modules in none go to support. A group with more than 12 members is split into numbered views in module-name order.
-- **Deployment** comes from the `Dockerfile` and the compose files.
+## Colours
 
-If a required source is missing, the generator exits with an error that names the path. If the call graph is missing, it tells you to run `make graft-build`. Output is sorted and has no timestamps, so two runs on the same tree are byte-identical.
+The diagram colours are not set in the generator. It reads the `--c4-*` colour tokens from the site's stylesheet, `docs-site/src/styles/theme.css`, and exits with an error naming any token that is missing. One element carries the accent outline in every view: the restactd system, or its host container when a view opens it. Other elements use the neutral element, person and external colours. Relationship lines use the edge colour; the plate, soft ink and edge-label tokens are carried by the page styles and the Mermaid theme, which the DSL cannot set.
 
 ## From DSL to page
 
-1. The generator writes `docs-site/build/c4/workspace.dsl`.
-2. Structurizr exports each view to Mermaid with `export -format mermaid`, run from a Docker image pinned by digest.
-3. The site build replaces each `<!-- c4:ViewKey -->` line in the architecture pages with the matching diagram. A marker ending in `*`, such as `<!-- c4:HostSupport* -->`, embeds every numbered view of that name (`HostSupport1`, `HostSupport2`, …).
-4. The Mermaid renders to SVG at build time.
+1. `make c4-gen` writes `docs/architecture/c4/workspace.dsl`. Commit the result.
+2. `make check-c4` regenerates the model in memory and fails if it differs from the committed file. The message names the first line that differs. It needs the call graph from `make graft-build` but no Docker.
+3. Structurizr validates the file and exports each view to Mermaid with `export -format mermaid`, run from a Docker image pinned by digest. The exports land under `docs-site/build/c4/` and are not committed.
+4. The site build replaces each `<!-- c4:ViewKey -->` line in the architecture pages with the matching diagram. A marker ending in `*`, such as `<!-- c4:HostSupport* -->`, embeds every numbered view of that name.
+5. The Mermaid renders to SVG at build time.
 
-The files under `docs-site/build/` are build output and are not committed. The call graph is a local cache for the same reason, so the generator needs a local `make graft-build` first.
+If a required source is missing, the generator exits with an error that names the path. If the call graph is missing, it tells you to run `make graft-build`. Output is sorted and has no timestamps, so two runs on the same tree are byte-identical, and a fresh checkout reproduces the committed file.
 
 ## Build the site locally
 
@@ -30,14 +40,16 @@ You need the tools in `mise.toml` (`mise install` gives Node 24, pnpm and graft)
 ```sh
 make graft-build                       # once per checkout: builds the call graph
 make docs-site-install                 # dependencies and the diagram browser
-make c4-gen                            # writes docs-site/build/c4/workspace.dsl
+make c4-gen                            # rewrites docs/architecture/c4/workspace.dsl
+make check-c4                          # fails if the committed file is stale
 make c4-local                          # serves the Structurizr views for browsing
 make docs-site-dev C4_EXPORT=skip      # site dev server with placeholders, no Docker
 make docs-site-dev                     # dev server with real diagrams (needs Docker)
+make docs-site-check                   # the full gate
 ```
 
-The dev server listens on `http://127.0.0.1:9191/restactd/`. It serves the copy of the pages under `docs-site/src/content/docs/`, so an edit under `docs/` shows up only after you run `make docs-site-sync` again. `C4_EXPORT=skip` lets you edit pages without Docker. The generator has its own self-test in `docs-site/scripts/`.
+The dev server listens on `http://127.0.0.1:9191/restactd/`. It serves the copy of the pages under `docs-site/src/content/docs/`, so an edit under `docs/` shows up only after you run `make docs-site-sync` again. `C4_EXPORT=skip` lets you edit pages without Docker. The generator and the site checks have their own tests in `docs-site/scripts/`.
 
 ## Changing what the diagrams show
 
-To change a group, edit the concept note that lists the files. To change an edge, change the code: the diagram reports the calls that exist. To change a description, edit the module's doc comment; if the comment cannot be made to read well on its own, add an entry for the module to `docs-site/c4-descriptions.json`. Do not edit the generated files.
+To change a group, edit the concept note that lists the files. To change an arrow, change the code: the diagram reports the calls that exist. To change a description, edit the module's doc comment, or add an entry to `docs-site/c4-descriptions.json`. To change a colour, edit the `--c4-*` tokens. Then run `make c4-gen` and commit the DSL with the change. Do not edit the generated file by hand.

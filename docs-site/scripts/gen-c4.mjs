@@ -8,20 +8,23 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../..');
 
-/** The one home of the diagram colours. The theme mirrors these; Structurizr's mermaid export bakes
- *  them into each node as inline styles, so the workspace `styles` block is the only lever. */
-export const C4_PALETTE = {
-  ink: '#ffffff',
-  inkOnLight: '#062320',
-  person: '#0f4f4a',
-  personLine: '#56d5c9',
-  system: '#14625b',
-  container: '#1b756d',
-  component: '#8ee6dc',
-  line: '#56d5c9',
-  external: '#4a5963',
-  externalLine: '#a3b0b8',
-};
+const TOKENS = ['plate', 'element', 'element-line', 'focus', 'focus-line', 'person', 'person-line', 'external', 'external-line', 'ink', 'ink-soft', 'edge', 'edge-label'];
+const camel = (n) => n.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+
+/** The diagram colours live in the theme (`--c4-*` custom properties with plain hex values); this reads
+ *  them, so the site look has one source. Structurizr's mermaid export bakes colours into each node as
+ *  inline styles, so the workspace `styles` block is the only lever. A missing token or file is an error. */
+export function readPalette(themePath) {
+  if (!themePath || !fs.existsSync(themePath)) throw new Error(`theme file missing: ${themePath}`);
+  const css = fs.readFileSync(themePath, 'utf8');
+  const out = {};
+  for (const n of TOKENS) {
+    const m = new RegExp(`--c4-${n}\\s*:\\s*(#[0-9a-fA-F]{6})\\s*;`).exec(css);
+    if (!m) throw new Error(`${themePath}: token --c4-${n} missing or not a plain #rrggbb value`);
+    out[camel(n)] = m[1].toLowerCase();
+  }
+  return out;
+}
 
 // Concept nodes in priority order (first listing a module wins) with their display names and view keys.
 export const GROUPS = [
@@ -34,7 +37,7 @@ export const GROUPS = [
 const SUPPORT = { slug: null, name: 'Support', key: 'HostSupport' };
 
 const DESC_MAX = 160;
-const COMP_DESC_MAX = 110;
+const COMP_DESC_MAX = 120;
 // A group with more members than this is split into numbered views (HostSupport1, HostSupport2, ...).
 const GROUP_VIEW_MAX = 12;
 
@@ -154,7 +157,7 @@ function modulesOf(srcDir, overrides = {}) {
   const out = [...mods.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const m of out) {
     const docFile = m.file ?? (m.dir && exists(path.join(m.dir, 'mod.rs')) ? path.join(m.dir, 'mod.rs') : null);
-    m.desc = overrides[m.name] ?? (firstDocSentence(docFile) || (m.file && m.dir ? firstDocSentence(path.join(m.dir, 'mod.rs')) : ''));
+    m.desc = (overrides[m.name] !== undefined ? scrubInternal(truncate(overrides[m.name].replace(/\s+/g, ' ').trim(), COMP_DESC_MAX)) : null) ?? (firstDocSentence(docFile) || (m.file && m.dir ? firstDocSentence(path.join(m.dir, 'mod.rs')) : ''));
   }
   return out;
 }
@@ -235,7 +238,7 @@ function serviceKeys(file) {
 const pad = (n) => '    '.repeat(n);
 
 // minCalls: the overview HostComponents hides edges whose call weight is below it (Minor tag).
-export function generate({ root, wiringPath, minCalls = 8 }) {
+export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   root = path.resolve(root);
   const readme = read(need(root, 'README.md'));
   const hostCargo = read(need(root, 'host/Cargo.toml'));
@@ -246,6 +249,7 @@ export function generate({ root, wiringPath, minCalls = 8 }) {
   if (!wiringPath || !exists(wiringPath)) {
     throw new Error(`graft wiring graph missing: ${wiringPath} (run make graft-build)`);
   }
+  const P = readPalette(themePath ?? path.join(root, 'docs-site/src/styles/theme.css'));
   const wiring = JSON.parse(read(wiringPath));
 
   const has = (rel) => exists(path.join(root, rel));
@@ -280,8 +284,8 @@ export function generate({ root, wiringPath, minCalls = 8 }) {
   const conf = ext.find((e) => e[0] === 'conformance');
   if (conf) L.push(`${pad(2)}conformance = softwareSystem ${q(conf[2])} ${q(conf[3])} "External"`);
   L.push('');
-  L.push(`${pad(2)}restactd = softwareSystem "restactd" ${q(readmeDescription(readme))} {`);
-  L.push(`${pad(3)}host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." ${q(`Rust · Wasmtime ${wasmtime}, restactd ${version}`)} {`);
+  L.push(`${pad(2)}restactd = softwareSystem "restactd" ${q(readmeDescription(readme))} "Focus" {`);
+  L.push(`${pad(3)}host = container "Host" "Serves the HTTP API, runs verbs under fuel, memory and time limits." ${q(`Rust · Wasmtime ${wasmtime}, restactd ${version}`)} "Focus" {`);
 
   const byGroup = new Map();
   for (const m of hostMods) {
@@ -388,17 +392,18 @@ export function generate({ root, wiringPath, minCalls = 8 }) {
   if (hasMcp) L.push(`${pad(2)}component verbsmith.bridge "VerbsmithComponents" {`, `${pad(3)}include *`, `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout lr`, `${pad(2)}}`);
   if (hasDocker || nodes.length) L.push(`${pad(2)}deployment restactd "Docker" "DockerDeployment" {`, `${pad(3)}include *`, `${pad(3)}autoLayout lr`, `${pad(2)}}`);
 
-  const P = C4_PALETTE;
   L.push('');
   L.push(`${pad(2)}styles {`);
   const style = (tag, body) => L.push(`${pad(3)}element ${q(tag)} {`, ...body.map((b) => `${pad(4)}${b}`), `${pad(3)}}`);
   style('Person', ['shape person', `background ${P.person}`, `color ${P.ink}`, `stroke ${P.personLine}`]);
-  style('Software System', [`background ${P.system}`, `color ${P.ink}`, `stroke ${P.line}`]);
-  style('Container', [`background ${P.container}`, `color ${P.ink}`, `stroke ${P.line}`]);
-  style('Component', [`background ${P.component}`, `color ${P.inkOnLight}`, `stroke ${P.line}`]);
-  style('External', [`background ${P.external}`, `color ${P.ink}`, `stroke ${P.externalLine}`]);
-  style('Deployment Node', [`background ${P.system}`, `color ${P.ink}`, `stroke ${P.line}`]);
+  for (const tag of ['Software System', 'Container', 'Component', 'Deployment Node']) {
+    style(tag, [`background ${P.element}`, `color ${P.ink}`, `stroke ${P.elementLine}`]);
+  }
+  style('External', [`background ${P.external}`, `color ${P.ink}`, `stroke ${P.externalLine}`, 'border dashed']);
   style('Infrastructure Node', [`background ${P.external}`, `color ${P.ink}`, `stroke ${P.externalLine}`]);
+  // The one light: only the system in scope and its host container carry the focus line.
+  style('Focus', [`background ${P.focus}`, `color ${P.ink}`, `stroke ${P.focusLine}`]);
+  L.push(`${pad(3)}relationship "Relationship" {`, `${pad(4)}color ${P.edge}`, `${pad(3)}}`);
   L.push(`${pad(2)}}`);
   L.push(`${pad(1)}}`);
   L.push('}');
@@ -410,7 +415,8 @@ function main(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--stdout') opt.stdout = true;
-    else if (/^--(root|wiring|out|min-calls)$/.test(a)) opt[a.slice(2)] = argv[++i];
+    else if (a === '--check') opt.check = true;
+    else if (/^--(root|wiring|out|min-calls|theme)$/.test(a)) opt[a.slice(2)] = argv[++i];
     else { console.error(`unknown argument: ${a}`); return 2; }
   }
   const root = path.resolve(opt.root ?? REPO_ROOT);
@@ -419,10 +425,27 @@ function main(argv) {
       root,
       wiringPath: path.resolve(opt.wiring ?? path.join(root, 'graft/.graph/wiring.json')),
       minCalls: opt['min-calls'] ? Number(opt['min-calls']) : 8,
+      themePath: opt.theme ? path.resolve(opt.theme) : undefined,
     });
+    const out = path.resolve(opt.out ?? path.join(root, 'docs/architecture/c4/workspace.dsl'));
+    if (opt.check) {
+      const rel = path.relative(root, out);
+      if (!fs.existsSync(out)) {
+        console.error(`gen-c4: ${rel} is missing; run make c4-gen and commit it`);
+        return 1;
+      }
+      const have = fs.readFileSync(out, 'utf8').split('\n');
+      const want = dsl.split('\n');
+      const n = Math.max(have.length, want.length);
+      for (let i = 0; i < n; i++) {
+        if (have[i] === want[i]) continue;
+        console.error(`gen-c4: ${rel} has drifted from the source at line ${i + 1}:\n  committed: ${have[i] ?? '(end of file)'}\n  generated: ${want[i] ?? '(end of file)'}\nrun make c4-gen and commit the result`);
+        return 1;
+      }
+      return 0;
+    }
     if (opt.stdout) process.stdout.write(dsl);
     else {
-      const out = path.resolve(opt.out ?? path.join(root, 'docs-site/build/c4/workspace.dsl'));
       fs.mkdirSync(path.dirname(out), { recursive: true });
       fs.writeFileSync(out, dsl);
     }

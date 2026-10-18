@@ -28,6 +28,12 @@ function mapLines(md, fn) {
   return out.join('\n');
 }
 
+/** The URL path a slug is served at: a trailing `/index` collapses to the parent. `base` has no trailing slash. */
+export function slugPath(base, slug) {
+  const served = slug.replace(/(^|\/)index$/, '');
+  return served ? `${base}/${served}/` : `${base}/`;
+}
+
 // A marker line: optional blockquote prefixes, any case, spaces inside the comment optional.
 const OMIT_MARK = /^(?:>\s*)*<!--\s*(\/?)site:omit\s*-->$/i;
 

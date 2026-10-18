@@ -2,11 +2,11 @@
 
 This diagram opens the host container. Each component is one module of the host crate, and an arrow means that one module imports and uses the other (`use crate::…`). Each arrow is labelled with the number of calls between the pair, taken from a static call graph, so an arrow is evidence of a real dependency in the source and nothing else.
 
-Modules are grouped by the architectural concern they serve. The groups come from the repository's concept notes, and a module with no concept falls into support.
+The host container carries the accent outline; modules are neutral. Modules are grouped by the architectural concern they serve. The groups come from the repository's concept notes, and a module with no concept falls into support.
 
 <!-- c4:HostComponents -->
 
-The overview hides arrows under 8 calls. Each group below has its own view with the group's modules and the neighbours joined to a member by an arrow of at least 8 calls. A group with more than 12 modules is split into several views.
+The overview hides arrows under 8 calls, the minor ones. Each group below has its own view with the group's modules and the neighbours joined to a member by an arrow of at least 8 calls. A group with more than 12 modules is split into several views.
 
 ## HTTP surface
 

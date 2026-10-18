@@ -97,7 +97,7 @@ test('CLI: clean tree exits 0', () => {
   assert.equal(cli('--dir', d).status, 0);
 });
 
-test('CLI: leaks in html/txt/xml/json exit 1, listing file: match; other extensions are not scanned', () => {
+test('CLI: leaks in html/txt/xml/json exit 1, listing file: match; css and js are not scanned', () => {
   const d = dist({
     'index.html': '<p>ok</p>', 'deep/page/index.html': '<p>see #195</p>', 'robots.txt': 'pathfinder',
     'sitemap.xml': '<a>restact#407</a>', 'pagefind/meta.json': '{"t":"residual risk"}', 'app.js': 'pathfinder #195', 'x.css': 'tailscale',
