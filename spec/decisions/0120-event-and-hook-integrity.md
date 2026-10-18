@@ -127,7 +127,7 @@ contain `"` and `\`: deploy validates only the verb name, and `is_addressable_ob
 only `@` and empty segments. A pattern such as `a","kind":"host","x":":notify` formatted into the
 text would produce a second `kind`, and `JSON.parse` keeps the last duplicate, so the verb would
 read as the host. Serialized, the whole pattern is one escaped string. (The operator log line
-already escapes `route_pattern`, with `escape_field` in `host::log`.)
+already escapes `route_pattern`, with `egress::escape_field` (host/src/egress.rs), which the guest log also uses.)
 
 Order of checks in `publish`, each refusal ending it:
 
