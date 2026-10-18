@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 amends: [26, 52]
 summary: >-
   A subject from OIDC or the trusted identity header is refused 401 when it starts with a reserved
@@ -9,7 +9,7 @@ summary: >-
 ---
 # ADR-0121 — Reserved subjects from external identity sources (restact#325)
 
-Proposed 2026-10-18; nothing here is implemented. Driven by restact#325. Amends ADR-0026 (its "flat
+Accepted 2026-10-18 (Chris, on PR #409); not yet implemented. Driven by restact#325. Amends ADR-0026 (its "flat
 subject namespace" trade-off, which this partly enforces in code) and ADR-0052 §3 (`HostBuilder` gains
 a fourth method). Extends the reservation list that ADR-0109 D8 and restact#276 started. No feature
 token and no discovery change: like every ADR-0026 mode this is deployment auth config, and
@@ -192,8 +192,8 @@ them would hand out the namespace map.
 **D7 — Control characters are refused on every path.** The host refuses a control character in the
 subject on HS256 as well. The reason is store parity, not #325: a NUL subject behaves differently on
 PostgreSQL than on Mem and Fs, and NUL is the separator of the idempotency and `ck_owner` keys. No
-minting code has a reason to emit one. This is the only new rule HS256 subjects see. It goes past the
-approved scope ("allowed on HS256"), so it is listed under Open questions.
+minting code has a reason to emit one. This is the only new rule HS256 subjects see; Chris approved
+it with the rest on 2026-10-18 (Rulings).
 
 ## Alternatives considered
 
@@ -247,12 +247,12 @@ approved scope ("allowed on HS256"), so it is listed under Open questions.
   note rewritten around D3 and D4 with the colon issuers listed, and a line in the trusted-header
   caveat. The two variables go into the restact-builder `config-cheatsheet.md` (re-bless with
   `./plugins/tools/sync-vendored.sh --update-lock`). The root `CLAUDE.md` postures list gains a bullet
-  for D4. ADR-0026 and ADR-0052 get amendment notes when this ADR is accepted.
+  for D4. ADR-0026 and ADR-0052 get amendment notes when the implementation lands, not before.
 
 ### Downstream: stackumi
 
-stackumi is the embedder behind #325. Before it relies on the reservation it confirms, in a
-`stackumi/stackumi` issue:
+stackumi is the embedder behind #325. Before it relies on the reservation it confirms, in
+stackumi/stackumi#688:
 
 1. Every `agent:` subject reaches restactd as an HS256 bearer: the `/demo/token` mint
    (`src/demo_users.rs`, `mint_with_roles`), the sidecar's bearer (`agent/src/agentBearer.ts`, through
@@ -350,9 +350,9 @@ Unchanged and still green: `d8cs_*`, `sp276_*`, `scripts/conformance-test.sh` on
    `oidc-test.sh` and `conformance-test.sh`. One dispatch.
 3. **code-reviewer**: the diff against this ADR and the D8 invariants (identical bodies, no subject in
    logs, fail closed outside the task-local).
-4. **docs-keeper**: the Docs bullet under Consequences, the ADR-0026 and ADR-0052 notes, this ADR to
-   `accepted`, `make adr-check`, `make plugins-check`.
-5. **stackumi** (a `stackumi/stackumi` issue, blocked by the release carrying step 2): Downstream.
+4. **docs-keeper**: the Docs bullet under Consequences, the ADR-0026 and ADR-0052 notes,
+   `make adr-check`, `make plugins-check`.
+5. **stackumi** (stackumi/stackumi#688, blocked by the release carrying step 2): Downstream.
 
 ## Channel reach
 
@@ -382,17 +382,19 @@ Unchanged and still green: `d8cs_*`, `sp276_*`, `scripts/conformance-test.sh` on
   HS256, or the embedder cannot reserve that namespace.
 - One warning per refused request, as with the existing OIDC rejection line; no rate limit is added.
 
-## Open questions for Chris
+## Rulings
 
-1. The combined rule (prefix floor plus character defaults with an opt-out) rather than prefixes alone.
-2. Whitespace refused by default. It is not part of the #325 attack, but it stops display-name claims.
-3. D7: control characters refused on HS256 too, which goes past "allowed on HS256".
-4. Whether to file the implementation and stackumi issues now or when this ADR is accepted.
+Chris, 2026-10-18, on PR #409:
+
+1. The combined rule: the reserved-prefix floor (D3) plus the default refusal of `:` (D4).
+2. Interior whitespace is refused by default (D4).
+3. Control characters are refused on HS256 too (D7).
+4. restact#325 stays the restactd implementation issue; the stackumi side is stackumi/stackumi#688.
 
 ## References
 
-restact#325, restact#276; ADR-0017, ADR-0026, ADR-0052 §3, ADR-0092, ADR-0094 (A1), ADR-0109 (D4,
-D8, D12); stackumi ADR-0023, ADR-0025, ADR-0041. Issuer sources: GitHub Actions OIDC subject claim
-docs; GitLab CI ID token docs; Kubernetes `serviceaccount.MakeUsername`; Keycloak `StorageId`;
-Tailscale `tailcfg.UserID.String` and tsidp `server/token.go`; Casdoor `object/token_jwt.go`; the
-SPIFFE JWT-SVID specification; Auth0 user ID format; Microsoft Entra ID token claims reference.
+restact#325, restact#276, PR #409, stackumi/stackumi#688; ADR-0017, ADR-0026, ADR-0052 §3, ADR-0092,
+ADR-0094 (A1), ADR-0109 (D4, D8, D12); stackumi ADR-0023, ADR-0025, ADR-0041. Issuer sources: GitHub
+Actions OIDC subject claim docs; GitLab CI ID token docs; Kubernetes `serviceaccount.MakeUsername`;
+Keycloak `StorageId`; Tailscale `tailcfg.UserID.String`, tsidp `server/token.go`; Casdoor
+`object/token_jwt.go`; SPIFFE JWT-SVID; Auth0 user ID format; Microsoft Entra ID token claims.
