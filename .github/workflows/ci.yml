@@ -141,6 +141,8 @@ jobs:
         run: node --test site/play.test.mjs
       - name: classify-changes self-test
         run: make ci-classify-test
+      - name: persistent workdir self-test
+        run: make ci-workdir-test
       # Last on purpose: an ADR typo must never hide the guard results above.
       - name: ADR index + lint
         run: make adr-check

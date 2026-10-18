@@ -166,9 +166,13 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh, the docs-only skip decision (restact#365)
 	./scripts/ci/test-classify-changes.sh
 
+.PHONY: ci-workdir-test
+ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)
+	./scripts/ci/test-workdir.sh
+
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-bindings openapi-validate js-test ci-classify-test
+STATIC_GATES := check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-bindings openapi-validate js-test ci-classify-test ci-workdir-test
 
 .PHONY: ci-static
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
