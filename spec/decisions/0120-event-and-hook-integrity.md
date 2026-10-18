@@ -61,11 +61,11 @@ can read must therefore travel inside `data`. The `id` line is the replay cursor
 anything else.
 
 **Downstream.** stackumi publishes `onChange` itself, on anchor topics, to tell its live views that
-a collection changed: 100 `publish(…, "onChange", "")` calls in 72 files under `verbs/` and
-`scenarios/`. The presentation draft recommends exactly that idiom (§Relationship to other REST:ACT
-features, the Events/SSE bullet), and the `page.subscribe` row of the catalog registry lists the
-names a client re-invokes on: `onCreate`, `onChange`, `onDelete` and `gap`. Ruling (b) turns every
-one of those calls into a 403. stackumi deploys no lifecycle hooks
+a collection changed: about 85 `publish(…, "onChange", …)` calls in 57 files under `verbs/` and
+`scenarios/` (stackumi `main`, 2026-10-18). The presentation draft recommends exactly that idiom
+(§Relationship to other REST:ACT features, the Events/SSE bullet), and the `page.subscribe` row of
+the catalog registry lists the names a client re-invokes on: `onCreate`, `onChange`, `onDelete` and
+`gap`. Ruling (b) turns every one of those calls into a 403. stackumi deploys no lifecycle hooks
 (`scripts/smoke-h2-presence.sh` asserts that), so #307's gate does not touch it.
 
 ## Decisions
@@ -109,11 +109,25 @@ names, so the escaped spelling `"\u0024publisher"` is caught too. A `$` name dee
 is the publisher's own business and passes through. Chris approved this narrowing of the payload
 (Rulings, item 4).
 
-The host then inserts one member, `"$publisher": {…}`, as the object's first member. It does this
-by inserting text after the opening brace of the validated object, not by re-serializing it:
-re-serializing through `serde_json` would turn an integer above 2^53 into a float and reorder the
-members. Everything the verb wrote stays byte-for-byte. Exactly one `$publisher` can exist, because
-the verb's own `$` members were refused.
+The host then inserts one member, `"$publisher": {…}`, as the object's first member. It does not
+re-serialize the verb's object, because re-serializing through `serde_json` would turn an integer
+above 2^53 into a float and reorder the members. Instead it skips any leading JSON whitespace
+(space, tab, line feed, carriage return) to the object's opening `{` and writes the member
+immediately after that brace, followed by a comma only when the parsed object has at least one
+member. Everything else stays where the verb put it: `{}` becomes `{"$publisher":{…}}`, `{ }` and
+`{\n}` keep their inner whitespace after the member with no comma, ` {"a":1}` becomes
+` {"$publisher":{…},"a":1}`, and empty `data` becomes `{"$publisher":{…}}`. The host does not
+re-serialize the data afterwards either (an SSE client can still see line endings normalized,
+because SSE splits `data` on line breaks and `EventSource` rejoins the lines with line feeds).
+Exactly one `$publisher` can exist, because the verb's own `$` members were refused.
+
+The inserted member is produced by a JSON serializer (`serde_json`), never by formatting strings.
+That matters because D4's `verb` value is a route pattern, and the object path of a pattern may
+contain `"` and `\`: deploy validates only the verb name, and `is_addressable_object_path` rejects
+only `@` and empty segments. A pattern such as `a","kind":"host","x":":notify` formatted into the
+text would produce a second `kind`, and `JSON.parse` keeps the last duplicate, so the verb would
+read as the host. Serialized, the whole pattern is one escaped string. (The operator log line
+already escapes `route_pattern`, with `escape_field` in `host::log`.)
 
 Order of checks in `publish`, each refusal ending it:
 
@@ -151,7 +165,8 @@ For an event a verb publishes:
 from the registry (`HostState.route_pattern`, the form ADR-0100 D6 already uses in the operator
 log). It is never the concrete route the frame was invoked on (`HostState.verb`), which would name
 the bound object, and that object may be one the topic's readers cannot read. Under composition it
-is the frame that called `publish`, not the root.
+is the frame that called `publish`, not the root. It travels as a JSON string, serialized as D3
+requires, so a `"` or `\` in the pattern cannot add members to `$publisher`.
 
 The attestation names code, not people. It carries no subject, no verb owner and no delegation
 actor. The reason is that attesting the code is enough: a consumer that trusts the verb at
@@ -181,8 +196,9 @@ transport:
   its shape; `data` is the stamped event text. No top-level `publisher` member is added, since it
   would repeat what `data` holds.
 - **Transports.** The worker's captured `(topic, name, data)` triples, the PostgreSQL `event_log`
-  row and its `NOTIFY`, the LISTEN loop's `publish_local`, and the durable `@events/log` all carry
-  `data` as text today and carry the stamped text unchanged. No migration, no wire change, and no
+  row (its `NOTIFY` carries only the row's seq, and the LISTEN loop reads the row back), the LISTEN
+  loop's `publish_local`, and the durable `@events/log` all carry `data` as text today and carry the
+  stamped text unchanged. No migration, no wire change, and no
   new `Event` field. The stamping happens once, in the process that runs `publish`: the worker,
   under `RESTACT_ISOLATION=process`, which is trusted host code, and its parent republishes the
   stamped text as it receives it. Both executor backends and all three stores therefore carry
@@ -197,7 +213,9 @@ There are no deployments, so no migration rewrites them.
 - **The lifecycle hook payload is unchanged.** It stays `{event, object, subject, actor?}` with no
   `$publisher`. A hook is a verb any principal with execute on it can call directly with any
   input, so a host-attested-looking member in hook input would be forgeable and misleading.
-  ADR-0039's rule stands: the hook payload is information, never a trust signal.
+  ADR-0039's rule stands: the hook payload is information, never a trust signal. Today
+  `on_object_write` and `on_object_delete` build one payload value for both the bus and the hook,
+  so the implementation adds `$publisher` to the bus copy only (test 9 pins it).
 - **A subscription target's input is forgeable the same way.** The `data` it receives carries a
   real `$publisher` when the host delivers it, but a caller who may execute the target can invoke
   it with a fabricated `data`. The attestation reaches the target intact only when the target's
@@ -243,8 +261,8 @@ before the depth and quota checks, it evaluates whether the hook's registrant ma
   policy if it had one, else its governing anchor read live, exactly as a `GET` an instant earlier
   would have been gated, and exactly as ADR-0083 gates a subtree `onDelete`. An empty snapshot
   cannot come from a committed delete (the store treats an attribute-less object as absent) and is
-  refused if it ever appears. A policy changed earlier in the same request is already in the
-  snapshot, because the snapshot is the last committed state.
+  refused as `not-readable` if it ever appears, as `event_read_gate` does. A policy changed earlier
+  in the same request is already in the snapshot, because the snapshot is the last committed state.
 
 A refused hook is **skipped**:
 
@@ -262,11 +280,12 @@ tracing::warn!(target: TARGET_GUEST_WASM,
 
 `def_route` is the definition pattern `resolve_def` returned joined to the hook name (for example
 `widget/{id}:onChange`), escaped with `escape_field`; `owner` is escaped as on the over-quota line;
-`reason` is `not-readable` or `no-pre-delete-snapshot`. The line never carries the payload, the
-writer's subject or the actor, and names the hook by its definition rather than by the written
-object, following ADR-0110 D3's log line. (A hook defined on one concrete path has that path as its
-definition; its owner chose it, so naming it discloses nothing to anyone.) The existing
-paused, stamp, depth and quota lines keep their current text.
+`reason` is `not-readable`, the value `event_read_gate` uses; the hook path always has a
+snapshot, so `event_read_gate`'s other value, `no-pre-delete-snapshot`, cannot arise there. The
+line never carries the payload, the writer's subject or the actor, and names the hook by its
+definition rather than by the written object, following ADR-0110 D3's log line. (A hook defined
+on one concrete path has that path as its definition; its owner chose it, so naming it discloses
+nothing to anyone.) The existing paused, stamp, depth and quota lines keep their current text.
 
 The gate sits in `fire_hook`, which every hook firing goes through, so it covers data-plane
 `PUT`/`DELETE`, accessor-mediated writes (they write through `object.set`), the object capability's
@@ -377,8 +396,10 @@ PR #410 and stackumi/restact-specs#13):
 
 - **Breaking for verbs.** A verb that publishes `onCreate`, `onChange`, `onDelete` or `gap` gets
   403. A verb that publishes non-JSON, non-object data or a top-level `$` member gets 400. Known
-  callers: stackumi's 100 anchor publishes (brief 0, stackumi/stackumi#687). No verb in this
-  repository does either, and the Rust SDK cheat-sheet's example already passes an object.
+  callers: stackumi's anchor publishes, about 85 (brief 0, stackumi/stackumi#687). No shipped verb
+  or example in this repository does either, and the Rust SDK cheat-sheet's example already passes
+  an object. Three host tests publish `onChange` from a JavaScript guest
+  (`host/tests/adr0100_c9_table.rs`, and `adr0100_c9_review1.rs` twice); brief 2 renames them.
 - **Breaking for SSE clients that parse `gap` data as a number.** It becomes an object with
   `missed`. stackumi's client listens for the name and does not parse the count.
 - **Breaking for hook authors** whose hooks fire on objects they cannot read. Those hooks stop
@@ -400,9 +421,10 @@ surfaces as), the verbsmith bridge (it passes Problem Details through and does n
 the `plugins/` skills. Edits:
 
 - `docs/http-api.md` §Event streams: `$publisher`, the `gap` data shape, the reserved names.
-- `docs/building-applications.md`'s `publish` row, `mcp/src/guide/authoring-js.md`'s `publish` row
-  and its Python counterpart, the builder `sdk-cheatsheet.md` and `restact-rust-verb-sdk/SKILL.md`:
-  data is empty or a JSON object, four names are refused, the route is disclosed.
+- `docs/building-applications.md`'s `publish` row, `mcp/src/guide/authoring-js.md`'s `publish` row,
+  the builder `sdk-cheatsheet.md`, `restact-rust-verb-sdk/SKILL.md`, and the native `publish` row
+  of `plugins/restact-builder/skills/restact-embed-host/references/hostbuilder.md`: data is empty
+  or a JSON object, four names are refused, the route is disclosed.
 - The client `listing-and-sse.md` and `schedules-subscriptions.md` cheat-sheets: `$publisher`, the
   `gap` shape, and that a delivered `data.$publisher` is only as trustworthy as the target's execute
   policy.
@@ -461,16 +483,22 @@ Cargo (host):
 3. Names: empty, `a\nb`, `a\rb`, NUL, DEL and 129 bytes are refused `invalid-input`; 128 bytes is
    accepted.
 4. Steps 4 to 6 refuse with `RESTACT_DISABLE_EVENTS` set.
-5. Data: `""` and `{}` publish `{"$publisher":…}`; `[]`, `"x"`, `1`, `null`, `hi` and `{} x` are
+5. Data: `""` and `{}` publish `{"$publisher":…}`; ` {}`, `{ }` and `{\n}` publish exactly one
+   member and no comma; ` {"a":1}` publishes `$publisher` then `"a":1`; `[]`, `"x"`, `1`, `null`,
+   `hi` and `{} x` are
    refused; `{"$publisher":1}`, `{"$x":1}` and `{"\u0024publisher":1}` are refused;
    `{"a":{"$publisher":1}}` passes unchanged.
 6. Byte preservation: `{"z":1,"n":12345678901234567890,"a":2}` keeps its member order and the
    integer's digits after stamping.
 7. A bound verb invoked as `widget/42:notify` stamps `"verb":"widget/{id}:notify"`; a composed
-   callee stamps its own pattern; a `runs_as=owner` verb stamps the same shape.
+   callee stamps its own pattern; a `runs_as=owner` verb stamps the same shape. A verb deployed at
+   a pattern whose object path contains `"` and `\` (for example `a\","kind":"host","x":"` with
+   verb `notify`) stamps data that parses with exactly one `kind`, equal to `"verb"`, and a `verb`
+   member equal to the pattern.
 8. A native verb's publish is refused and stamped by the same rules.
 9. Auto-published `onCreate`/`onChange`/`onDelete` data and the checkpoint events carry
-   `{"kind":"host"}` beside their existing members.
+   `{"kind":"host"}` beside their existing members, and the lifecycle hook fired by the same write
+   receives an input with no `$publisher` member (D6).
 10. `event_to_sse` and `event_to_sse_no_id` through the real body encoder: stamped data unchanged;
     the `gap` frame's data; an unframeable stored name skipped without a panic (restact#408).
 11. A worker-captured event republished by the parent keeps its data byte-for-byte.
@@ -481,7 +509,7 @@ Cargo (host):
     neither the concrete path nor the writer's subject.
 14. `onCreate` with the same policy is skipped; with no `$policy` it fires.
 15. `onDelete`: a snapshot that denies the registrant skips; one that admits fires; an empty
-    snapshot skips with `reason=no-pre-delete-snapshot`.
+    snapshot skips with `reason=not-readable`.
 16. No fall-through: with hooks on `org/{id}` (owner bob, refused) and an ancestor definition
     owned by alice who can read, nothing runs.
 17. The principal is the registrant: the writer can read and the registrant cannot (skip); the
@@ -523,8 +551,9 @@ Each brief is test-engineer first, then the implementer, then code-reviewer, on 
    total SSE writers. Tests 3 and 10's unframeable case. Independent of the other briefs.
 2. **Publish integrity** (host-engineer; `wasm_exec.rs`, `wasm_exec/native.rs`, `events.rs`,
    `lib.rs`, `checkpoint.rs`). D1, D3, D4 and D5: the checks in D3's order, the stamp, the host
-   publishers' `$publisher`, the `gap` frame, and the `wit/event.wit` comment. Tests 1 to 12, 22
-   and 23. Waits for brief 0.
+   publishers' `$publisher`, the `gap` frame, and the `wit/event.wit` comment. It also renames the
+   three guest `onChange` publishes in `host/tests/adr0100_c9_table.rs` and
+   `adr0100_c9_review1.rs` to an unreserved name. Tests 1 to 12, 22 and 23. Waits for brief 0.
 3. **Hook read gate** (host-engineer; `wasm_exec.rs`). D8. Tests 13 to 21. Independent of brief 2.
 4. **Conformance** (test-engineer, then host-engineer for `conformance/`). The SSE frame helper
    and test 24's checks, after briefs 2 and 3.
