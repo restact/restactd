@@ -13,7 +13,7 @@
 #                         re-execs the test binary; serial keeps the shared runner quiet.
 #       --test-threads=4  the ADR-0100 B.6 binaries; each test spawns its own host on an
 #                         ephemeral port.
-#     Cargo cannot exclude a test target, so the main run names every other host/tests/*.rs.
+#     Cargo cannot exclude a test target, so the main run names every other target from `cargo metadata`.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -28,15 +28,25 @@ FOUR=(adr0100_b6_c7b_final_sites adr0100_b6_c7a_secrets_bootstrap adr0100_b6_sec
 
 flags() { local t; for t in "$@"; do printf -- '--test\n%s\n' "$t"; done; }
 
+# Every restactd integration-test target, from cargo itself (so tests/<dir>/main.rs counts).
+all=$(cargo metadata --no-deps --format-version 1 | python3 -c '
+import json, sys
+for p in json.load(sys.stdin)["packages"]:
+    if p["name"] == "restactd":
+        for t in p["targets"]:
+            if "test" in t["kind"]:
+                print(t["name"])
+')
+[ -n "$all" ] || { echo "host-tests: cargo metadata found no restactd test targets" >&2; exit 2; }
+
 pinned=" ${SERIAL[*]} ${FOUR[*]} "
 main=()
-for f in host/tests/*.rs; do
-  n=$(basename "$f" .rs)
+while IFS= read -r n; do
   case "$pinned" in *" $n "*) ;; *) main+=("$n") ;; esac
-done
+done <<< "$all"
 # A pinned name that no longer exists would silently drop a binary from the suite.
 for n in "${SERIAL[@]}" "${FOUR[@]}"; do
-  [ -f "host/tests/$n.rs" ] || { echo "host-tests: pinned binary host/tests/$n.rs is gone; update scripts/ci/host-tests.sh" >&2; exit 2; }
+  case $'\n'"$all"$'\n' in *$'\n'"$n"$'\n'*) ;; *) echo "host-tests: pinned test target $n is gone; update scripts/ci/host-tests.sh" >&2; exit 2 ;; esac
 done
 
 rc=0

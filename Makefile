@@ -118,7 +118,7 @@ test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runne
 
 .PHONY: ci-otel
 ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, RESTACT_REQUIRE_JS=1, umask 022
-	scripts/ci/otel-tests.sh
+	umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
 
 .PHONY: openapi-validate
 openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install pyyaml jsonschema)
@@ -278,7 +278,8 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
+suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
+	scripts/ci/host-tests.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh

@@ -7165,7 +7165,7 @@ async fn restact_sdk_function_deploys_and_invokes() {
 // / `SystemTime::now()` and reports every distinct reading in nanoseconds.
 #[tokio::test]
 async fn verb_clocks_are_coarse_one_millisecond() {
-    // Skips when the fixture is unbuilt, unless RESTACT_REQUIRE_SDK=1 (CI's lint-test, which
+    // Skips when the fixture is unbuilt, unless RESTACT_REQUIRE_SDK=1 (CI's host-tests, which
     // builds it) where a missing artifact is a failure.
     let wasm = match read_artifact(SDK_CLOCK) {
         Some(v) => v,
@@ -8823,10 +8823,9 @@ fn llm_egress_config() -> crate::egress::EgressConfig {
 /// mutation, which would race parallel tests), mirroring `js_auth_state`
 /// and `llm.rs`'s own `executor_with` combined.
 /// Fix round 1 (I-8): the ADR-0095 part 4 conformance tests below silently
-/// skipped in EVERY hosted CI job — none of them runs `cargo test -p
-/// restactd` after building the js-runner artifact (`lint-test`'s
-/// `cargo test --workspace` runs before any runner build; `postgres`'s
-/// `cargo test -p restactd --features postgres` likewise). A CI leg that
+/// skipped wherever the js-runner artifact was not built (`postgres`'s
+/// `cargo test -p restactd --features postgres` builds none). CI's
+/// `host-tests` step builds it first. A CI leg that
 /// opts in (`RESTACT_REQUIRE_JS=1`, the SAME env var
 /// `spike-smoke.sh`/`conformance-test.sh` already use for this exact
 /// purpose) gets a hard failure instead of a silent skip when the artifact

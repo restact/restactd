@@ -16,22 +16,19 @@
 #   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao),
 #                              the restact-sdk world builds, `cargo test --workspace --exclude restactd`
 #                              (conformance, mcp, demo) and both runners' native tests.
-#   host-tests     arc-restact heavy, needs lint-test: restactd's whole suite, run ONCE with both
-#                              runners and every example built and RESTACT_REQUIRE_JS/PY/DEMO/SDK=1
-#                              (a missing artifact FAILS instead of skipping). scripts/ci/host-tests.sh
-#                              owns the --test-threads pins; `make host-tests` runs it locally.
-#   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs as REQUIRED
-#                              steps, then every black-box suite with RESTACT_REQUIRE_JS/PY=1 (a missing
+#   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs and the
+#                              examples as REQUIRED steps, runs restactd's whole suite once
+#                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, owns the
+#                              --test-threads pins; `make host-tests` locally), then every black-box suite with RESTACT_REQUIRE_JS/PY=1 (a missing
 #                              runner FAILS instead of skipping) on both executor backends, plus the
 #                              verbsmith MCP bridge suites (`make mcp-black-box`).
 #   plugins-e2e    arc-restact heavy, needs lint-test: the shipped plugin scripts against a local host.
 #   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container).
-#   otel           arc-restact heavy, needs lint-test: the `otel` feature's clippy + the tests the feature
-#                              changes (lib/bin with it on + the otel-gated binaries; scripts/ci/otel-tests.sh).
+#   otel           arc-restact heavy, needs lint-test: the `otel` feature's clippy + tests.
 #
-# The five heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
+# The four heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
 # lint-test starts nothing). `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
-# anyway, so a clippy or unit-test failure now stops the ~60 minutes behind it for free.
+# anyway, so a clippy or unit-test failure now stops the ~70 minutes behind it for free.
 #
 # Runners (self-hosted ARC on discovery): the heavy jobs run on `arc-restact` (one runner, 6
 # dedicated CPUs, request = limit, because restactd enforces a hard 2000 ms per-verb deadline).
@@ -59,7 +56,7 @@ permissions:
   contents: read
 
 # A new push to the same ref cancels the in-flight run, main included (Chris, 2026-10-17): the
-# six heavy jobs share ONE arc-restact runner and take ~60 min end to end, so a run that is
+# five heavy jobs share ONE arc-restact runner and take ~60 min end to end, so a run that is
 # already superseded only delays the one that matters. The cost is that a main push can be
 # cancelled by the next merge before it finishes; the latest main commit always runs to the end.
 concurrency:
@@ -184,7 +181,7 @@ jobs:
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,object
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features event
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,event
-      # restactd's own suite runs in `host-tests`, once, with every artifact built; here it would
+      # restactd's own suite runs in `suites` (scripts/ci/host-tests.sh), once, with every artifact built; here it would
       # run with none (the JS/py/demo/SDK-gated tests skip), so only the other members run.
       - name: unit tests (workspace except restactd)
         # umask 022: the self-hosted runner image's ambient umask is 002, so a tempdir lands
@@ -203,48 +200,13 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh end
 
-  # restactd's whole test suite, once, with every artifact built and required (restact#366).
-  # It used to run three times (lint-test with no artifacts, filtered steps in suites, the otel
-  # job across the crate), and the first of those silently skipped every JS/py/demo-gated test.
-  # scripts/ci/host-tests.sh holds the thread pins; `make host-tests` runs the same script.
-  host-tests:
-    name: restactd tests (all artifacts required)
-    runs-on: arc-restact
-    needs: [classify, lint-test]
-    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    # Measured on pathfinder: ~10 min of tests cold, plus the runner and example builds.
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-      - name: cpu throttling probe (start)
-        continue-on-error: true
-        run: scripts/ci/cpu-probe.sh start
-      - uses: ./.github/actions/rust-toolchain
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: Install cargo-component
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
-        with:
-          tool: cargo-component
-      - name: Build JS runner (TCB) — required
-        run: bash scripts/build-js-runner.sh
-      - name: Build Python runner (TCB) — required
-        run: bash scripts/build-py-runner.sh
-      # The Rust example verbs (demo, netizen, obj-probe, ...) and the restact-sdk examples.
-      - name: Build example verbs — required
-        run: bash scripts/build-examples.sh
-      - name: host tests (RESTACT_REQUIRE_JS/PY/DEMO/SDK=1)
-        run: scripts/ci/host-tests.sh
-      - name: cpu throttling probe (end)
-        if: always()
-        continue-on-error: true
-        run: scripts/ci/cpu-probe.sh end
-
   suites:
     name: spike-smoke + conformance (JS + Python required)
     runs-on: arc-restact
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    timeout-minutes: 60
+    # ~29 min of black-box suites + ~11 min of restactd tests, plus headroom.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
       - name: cpu throttling probe (start)
@@ -278,6 +240,11 @@ jobs:
       # monty git dep), so a broken pin fails here with a clear message.
       - name: Build Python runner (TCB) — required
         run: bash scripts/build-py-runner.sh
+      # restactd's whole suite, once, with every artifact above built and required (restact#366).
+      # scripts/ci/host-tests.sh owns the --test-threads pins; a unit failure stops the suites
+      # behind it. `make host-tests` runs the same script.
+      - name: restactd tests (RESTACT_REQUIRE_JS/PY/DEMO/SDK=1)
+        run: scripts/ci/host-tests.sh
       - name: spike-smoke
         run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 bash scripts/spike-smoke.sh
       - name: conformance (in-process + process-isolation)
@@ -602,10 +569,10 @@ jobs:
           tool: cargo-component
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
-      # Only what the feature changes: the lib and bin tests built with it, plus the integration
-      # binaries gated on it. The default-feature binaries run in `host-tests`.
       - name: host tests (--features otel, JS required)
-        run: scripts/ci/otel-tests.sh
+        # umask 022 for the same reason as lint-test's unit tests (the runner
+        # image's ambient umask is 002; secrets.rs refuses a 0775 tempdir).
+        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true
