@@ -152,9 +152,23 @@ jobs:
     runs-on: arc-restact
     needs: [classify]
     if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
-    timeout-minutes: 20
+    timeout-minutes: 30  # the weekly wipe makes one PR run fully cold
     steps:
       - uses: actions/checkout@v7
+      # restact#367b: PR runs build in a persistent checkout on a host volume so cargo is incremental.
+      # Rulings: main and workflow_dispatch never use the volume (they keep rust-cache exactly as
+      # before); there is no extra scheduled run; the weekly wipe (--weekly-wipe, here only) makes the
+      # next PR run fully cold; the ADR-0119 compile cache (~/.cache/restactd) never persists, and the
+      # script fails the job if one exists. Dependabot PRs stay on rust-cache (a third-party writer).
+      # Repository variable RESTACT_CI_WORKDIR=off is the kill switch. Any attach failure falls back
+      # to mode=cache, which is the rust-cache path below.
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach --weekly-wipe
       - name: cpu throttling probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
@@ -163,6 +177,7 @@ jobs:
       # cache is visible to that PR alone, yet counts against the 10 GB repo cap and evicted main's
       # entries, so the next PR ran cold. Main's five entries (~6 GB) fit the cap.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Compiles host/cwasm with --profile check, so it lives here and not in `static`;
@@ -225,12 +240,21 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
       - name: cpu throttling probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v7
@@ -531,12 +555,21 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
       - name: cpu throttling probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v7
@@ -595,12 +628,21 @@ jobs:
       - name: docker info (proves the dind sidecar's daemon is reachable)
         run: docker info
       - uses: actions/checkout@v7
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
       - name: cpu throttling probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The `postgres` feature has its own lint surface (sqlx queries, the PG impls);
@@ -677,12 +719,21 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
       - name: cpu throttling probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
       # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: clippy (--features otel, warnings are errors)
