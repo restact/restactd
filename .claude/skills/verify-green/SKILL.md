@@ -15,10 +15,11 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 |---|---|---|---|
 | Static guards | `make ci-static` (toolchain pin, old-name, bin-name, sdk-wit, bindings, openapi-validate, js-test, classify self-test, adr-check; compiles no crate) | `static` (arc-light; runs on every PR, docs-only included) | yes |
 | Unit + lint | `make clippy` + `cargo test -p <pkg> [filter]` | part of `lint-test` | yes |
-| Full gate | `make ci` (`ci-static`, clippy + clippy-otel, tests, runner tests, `cargo deny`, `secrets-scan`, plugins-check) | `static` + `lint-test` + `supply-chain` + `plugins-static` | yes |
+| restactd's whole suite | `make host-tests` (builds both runners + examples; JS/PY/DEMO/SDK required; ~10 min) | `host-tests` (arc-restact) | yes |
+| Full gate | `make ci` (`ci-static`, clippy + clippy-otel, workspace tests minus restactd, `host-tests`, runner tests, `cargo deny`, `secrets-scan`, plugins-check) | `static` + `lint-test` + `host-tests` + `supply-chain` + `plugins-static` | yes |
 | One black-box suite | `make <suite>` (`smoke`, `conformance`, `auth-test`, `egress-test`, …) | one step of `suites` | see the port caveat below |
 | All black-box suites | `make suites` (builds both runners; spike-smoke + conformance + ~20 suites + `mcp-black-box`) | `suites` | see the port caveat below |
-| otel leg | `make ci-otel` | `otel` | yes |
+| otel leg | `make ci-otel` (clippy + `scripts/ci/otel-tests.sh`: lib/bin + otel-gated binaries only) | `otel` | yes |
 | PostgreSQL leg | `make postgres-test` (needs docker; builds `--features postgres`) | `postgres` | yes |
 
 Run the **smallest tier that covers the change** while iterating, then the tiers CI will run on
