@@ -3,9 +3,9 @@ status: accepted
 amends: [26, 52]
 summary: >-
   A subject from OIDC or the trusted identity header is refused 401 when it starts with a reserved
-  prefix (RESTACT_RESERVED_SUBJECT_PREFIXES, HostBuilder::reserve_subject_prefix) or contains ':' or
-  whitespace. RESTACT_EXTERNAL_SUBJECT_ALLOW relaxes only the two character rules. HS256 subjects are
-  exempt. A control character is refused on every ordinary authentication path.
+  prefix (RESTACT_RESERVED_SUBJECT_PREFIXES, HostBuilder::reserve_subject_prefix) or contains ':',
+  U+FF1A, whitespace or a format character; RESTACT_EXTERNAL_SUBJECT_ALLOW relaxes only the colon and
+  whitespace rules. HS256 is exempt. Control characters are refused on every ordinary path.
 ---
 # ADR-0121 — Reserved subjects from external identity sources (restact#325)
 
@@ -106,7 +106,9 @@ Host rules, on every ordinary path, not configurable:
 External rules, only when the mechanism is `oidc` or `trusted-header`:
 
 - a reserved prefix (D3), always;
-- `:` anywhere in the subject, unless relaxed (D4);
+- a format character, Unicode general category Cf (bidi controls, zero-width characters, the BOM, tag
+  characters), always (D4);
+- `:` or its fullwidth look-alike `：` (U+FF1A) anywhere in the subject, unless relaxed (D4);
 - Unicode whitespace (`char::is_whitespace`) anywhere in the subject, unless relaxed (D4). Both paths
   already trim the ends, so in practice this is interior whitespace.
 
@@ -117,8 +119,8 @@ user authenticated, and it keeps its own `anonymous` check.
 
 The check reads `Principal.subject` as stored, after the mechanism's own trimming, as bytes and
 case-sensitively, the way every matcher and `$owner` comparison reads it; no Unicode normalization.
-Rules run host rules first, then reserved prefix, `:`, whitespace. The order only picks the class the
-log names: `agent:x` under a reserved `agent:` logs `reserved-prefix`.
+Rules run host rules first, then reserved prefix, format character, colon, whitespace. The order only
+picks the class the log names: `agent:x` under a reserved `agent:` logs `reserved-prefix`.
 
 **D2 — Refuse, never rewrite.** A subject that breaks a rule is refused before any store access. The
 host does not rewrite or prefix it. The refusal is handled exactly as a credential that failed to
@@ -141,13 +143,14 @@ facet, as a tool result with `isError: true` and `restact_code` `unauthorized`; 
 `actor_token` (`grants.rs` `classify_bearer`), as the constant `401 invalid_grant`, counted toward the
 exchange failure limit like any bad proof.
 
-Custom routes are the one surface where a refusal does not answer `401`. `custom_route_handler`
-already runs the handler as `Principal::anonymous()` for any credential that fails to verify (ADR-0094
-A1); only a delegated-audience bearer is refused there. A reserved or ill-formed subject gets the same
-treatment, which keeps it indistinguishable from a forged token. This fails closed: a refused caller gets
-no more than one who sends no credential, and `RouteContext::mediated_call` refuses anonymous. Making custom routes
-answer `401` for the reservation alone would be an oracle; making them answer `401` for every failed
-credential would change ADR-0094 A1 for all embedders, which is Chris's call (Residual risk).
+Custom routes are, today, the one surface where a refusal does not answer `401`.
+`custom_route_handler` runs the handler as `Principal::anonymous()` for any credential that fails to
+verify (ADR-0094 A1); only a delegated-audience bearer is refused there. A reserved or ill-formed
+subject gets the same treatment, which keeps it indistinguishable from a forged token. This fails
+closed: a refused caller gets no more than one who sends no credential, and
+`RouteContext::mediated_call` refuses anonymous. Answering `401` for the reservation alone would be an
+oracle. restact#419 (Chris, 2026-10-18) removes the exception: custom routes will answer `401` for
+any credential that is sent but fails, a refused subject included, amending ADR-0094 A1.
 
 **D3 — Reserved prefixes.** Two sources, combined as a union:
 
@@ -172,14 +175,22 @@ scope or make the list carry per-entry modes, so they stay host rules and cannot
 parent authenticates, so the process-isolation worker needs neither source.
 
 **D4 — Character rules on by default, with an operator opt-out.** `RESTACT_EXTERNAL_SUBJECT_ALLOW` is
-a comma-separated list of tokens from `colon` and `whitespace`; each relaxes one external character
-rule. Entries are trimmed; unset or blank relaxes nothing. An unknown token is a boot error naming it,
-so a typo cannot leave an operator thinking a rule is relaxed when it is not. The variable cannot
-relax the control-character rule or any reserved prefix.
+a comma-separated list of tokens from `colon` and `whitespace`: `colon` relaxes `:` and U+FF1A
+together, `whitespace` relaxes whitespace. Entries are trimmed; unset or blank relaxes nothing. An
+unknown token is a boot error naming it, so a typo cannot leave an operator thinking a rule is relaxed
+when it is not. The variable cannot relax the control-character rule, the format-character rule or
+any reserved prefix.
 
-Both default to on. `:` separates every namespaced machine identity, so the default also protects
-namespaces nobody listed. Interior whitespace means a display-name claim, which merges two people
-with the same name into one principal. No interactive IdP in the table produces either.
+All default to on. `:` separates every namespaced machine identity, so the default also protects
+namespaces nobody listed. U+FF1A goes with it because it is drawn as a colon: without it,
+`agent：ws：slug` would pass, not start with `agent:`, and still read as an agent. Interior whitespace
+means a display-name claim, which merges two people with the same name into one principal. No
+interactive IdP in the table produces any of these.
+
+Format characters have no opt-out: no IdP issues them in `sub`, and in an identifier their only effect
+is to make two different subjects render alike (a zero-width space, a bidi override). The cost: a
+username claim in a script that needs ZWNJ or ZWJ (Persian, several Indic scripts), or a display name
+with an emoji ZWJ sequence, is refused; such a deployment maps the subject claim to an opaque id.
 
 An operator whose IdP issues colon subjects (GitHub Actions, GitLab CI or Kubernetes workload tokens,
 SPIFFE, tsidp, Keycloak federation without import) sets `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`, and
@@ -189,9 +200,9 @@ the operator's call.
 
 **D5 — Logging.** Each refusal writes one `warn` on `TARGET_AUTH` naming the mechanism and the rule
 class, for example `auth: refused an oidc credential, rule reserved-prefix (ADR-0121)`. The classes
-are `anonymous`, `client-prefix`, `control-character`, `reserved-prefix`, `colon` and `whitespace`;
-the last two also name `RESTACT_EXTERNAL_SUBJECT_ALLOW`. The line never holds the subject, the matched
-prefix or a token byte. It replaces today's D8 line for `anonymous` and `client:` refusals.
+are `anonymous`, `client-prefix`, `control-character`, `reserved-prefix`, `format-character`, `colon`
+and `whitespace`; the last two also name `RESTACT_EXTERNAL_SUBJECT_ALLOW`. The line never holds the
+subject, the matched prefix or a token byte. It replaces today's D8 line for `anonymous` and `client:` refusals.
 
 At boot one `info` line on `TARGET_BOOT` lists the reserved prefixes (operator configuration, not a
 secret) and which character rules are on, or says the external rules are inactive when neither OIDC
@@ -224,7 +235,7 @@ it with the rest on 2026-10-18 (Rulings).
   becomes a principal neither they nor the operator named.
 - **Downgrade a refused subject to anonymous everywhere.** Contradicts ADR-0026's fail-closed OIDC
   rule and lets a public action run as if the request were unauthenticated. Custom routes already do
-  this for every failed credential, and D2 leaves them as they are.
+  this for every failed credential today; restact#419 ends that (D2).
 - **Answer `401` on custom routes for a refused subject only.** Keeps D2's `401` everywhere, but a
   forged token there still runs as anonymous, so the different answer would reveal a reservation.
 - **A per-prefix source map** (`agent:=hs256`, `wf:=oidc`). More general. Today there are two kinds of
@@ -319,6 +330,9 @@ with `token(sub)`), moved into a shared `pub(crate)` test-support module. `Cfg` 
 | `rxs_control_characters_always_refused` | allow `colon,whitespace` | OIDC `al\u0000ice`, `al\nice`, `al\tice`, `al\u007fice`, `al\u0085ice` refused |
 | `rxs_trusted_header_tab_is_refused` | allow `whitespace` | header `alice\tsmith` refused (the one control a header can carry) |
 | `rxs_hs256_control_character_is_refused` | none | HS256 `al\u0000ice` refused, body `invalid bearer token: signature mismatch` |
+| `rxs_format_characters_always_refused` | allow `colon,whitespace` | OIDC `al\u200Bice`, `al\u200Dice`, `al\u202Eice`, `\uFEFFalice`, `al\u00ADice`, `al\u{E0041}ice` refused |
+| `rxs_fullwidth_colon_follows_the_colon_rule` | none, then allow `colon` | OIDC `agent\uFF1Aws\uFF1Aslug` and `repo\uFF1Ax` refused, then served |
+| `rxs_hs256_keeps_only_the_control_rule` | prefix `agent:` | HS256 `al\u200Bice`, `agent\uFF1Ax` and `alice smith` served; `al\u0000ice` refused |
 | `rxs_prefix_match_is_exact_and_case_sensitive` | prefix `agent:`, allow `colon` | OIDC `Agent:ws`, `agent`, `xagent:ws` served; `agent:` refused |
 | `rxs_refusal_bodies_are_byte_identical` | prefix `agent:` | OIDC prefix, colon and whitespace refusals equal each other and the OIDC damaged-signature `401`; header refusals equal `the credential is not accepted`; no body contains `reserved`, `prefix`, `colon`, `whitespace`, `agent` or the subject |
 | `rxs_refused_write_creates_nothing` | prefix `agent:` | `PUT /v1/x` as OIDC `agent:ws:slug` is `401`; a later HS256 `GET /v1/x` is `404` |
@@ -327,6 +341,7 @@ with `token(sub)`), moved into a shared `pub(crate)` test-support module. `Cfg` 
 | `rxs_builtin_reservations_unchanged` | allow `colon,whitespace` | `anonymous` refused on every path; HS256 `client:x` refused with delegation live |
 | `rxs_refusal_log_names_class_not_subject` | prefix `agent:` | capture the dispatcher as `admin_reown.rs` and `sub_tokens.rs` tests do (the warn fires on the request task after the OIDC join); exactly one `TARGET_AUTH` warn containing `oidc` and `reserved-prefix`, not containing `agent:` or `slug` |
 | `rxs_character_refusal_log_names_the_opt_out` | none | OIDC `repo:o/r:x` refused; its warn contains `colon` and `RESTACT_EXTERNAL_SUBJECT_ALLOW`, not `repo:` |
+| `rxs_format_refusal_log_names_no_opt_out` | none | OIDC `al\u200Bice` refused; its warn contains `format-character` and not `RESTACT_EXTERNAL_SUBJECT_ALLOW` |
 | `rxs_boot_line_states_the_rules` | the pure boot-line formatter | external source, prefix `agent:`: names `agent:` and both character rules as on; allow `colon`: colon shown relaxed; no external source: says inactive |
 
 Parser tests in `auth.rs`:
@@ -334,7 +349,7 @@ Parser tests in `auth.rs`:
 - `rxs_parse_prefixes`: `agent:, svc-` gives `agent:` and `svc-`; unset, `""` and `" , "` give none;
   `agent :x` and `ag\u0001ent:` are errors whose message names the entry.
 - `rxs_parse_allow`: `colon`, `whitespace`, `colon,whitespace` and ` colon , whitespace ` parse;
-  `colons`, `control`, `prefix` and `*` are errors naming the token; blank relaxes nothing.
+  `colons`, `control`, `format`, `prefix` and `*` are errors naming the token; blank relaxes nothing.
 - `rxs_builder_and_env_union`: builder `agent:` plus env `svc-` refuses both; a builder entry of `""`
   or `a b` is a boot error. The test calls the pure merge function `serve()` uses, without booting.
 
@@ -349,11 +364,12 @@ character rules. `PUT /v1/rxs/x` with `X-Forwarded-User` set to `agent:ws:slug`,
 `RESTACT_RESERVED_SUBJECT_PREFIXES='agent :'` and `RESTACT_EXTERNAL_SUBJECT_ALLOW=colons` each stop
 the host at boot with a `fatal:` line naming the entry.
 
-`scripts/oidc-test.sh`: three tokens join the node matrix through `base(sub)`: `AGENT`
-(`agent:ws:slug`), `COLON` (`repo:o/r:ref:refs/heads/main`) and `SPACE` (`alice smith`). With
+`scripts/oidc-test.sh`: four tokens join the node matrix through `base(sub)`: `AGENT`
+(`agent:ws:slug`), `COLON` (`repo:o/r:ref:refs/heads/main`), `SPACE` (`alice smith`) and `ZWSP`
+(`al\u200Bice`). With
 `RESTACT_RESERVED_SUBJECT_PREFIXES=agent:`, each gets `401` on `who:me` and on a `PUT`, and `VALID`
 still works. After a restart with `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`, `who:me` with `COLON`
-returns `repo:o/r:ref:refs/heads/main`, while `AGENT` and `SPACE` are still `401`. A last restart adds
+returns `repo:o/r:ref:refs/heads/main`, while `AGENT`, `SPACE` and `ZWSP` are still `401`. A last restart adds
 `RESTACT_JWT_SECRET`, and an HS256 `agent:ws:slug` token minted in the node block is served on the
 same header.
 
@@ -397,8 +413,8 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
 ## Channel reach
 
 - **HTTP API:** every `/v1` route (data plane, management, invocation, sub-tokens, grants, the
-  exchange) answers `401`. A custom route runs a refused caller as anonymous (D2). A handler that reads
-  identity from `RouteContext.headers` itself is outside the check: no public API hands a handler the
+  exchange) answers `401`. A custom route runs a refused caller as anonymous until restact#419 (D2).
+  A handler that reads identity from `RouteContext.headers` itself is outside the check: no public API hands a handler the
   host-resolved principal (`RouteContext.principal` is `pub(crate)`, read only by `mediated_call`), so
   such a handler has to apply the same rules itself.
 - **Verbsmith bridge (`mcp/`):** forwards the caller's bearer, so it sees an ordinary `401`. No change.
@@ -416,20 +432,18 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
   through `registrant_principal` (`wasm_exec.rs`). An operator who adds a prefix to a live deployment
   audits `$owner` values, grants and registrations in that namespace.
 - Under `RESTACT_EXTERNAL_SUBJECT_ALLOW=colon`, an unreserved namespace is open to external subjects,
-  as today, and `аgent:x` with a Cyrillic `а` passes the prefix check. It matches no `sub:agent:…`
-  grant and owns nothing of the agent's (bytes compare), but a UI may draw it as an agent.
+  as today, and `аgent:x` with a Cyrillic `а`, or `agent：x` with U+FF1A, passes the prefix check. It
+  matches no `sub:agent:…` grant and owns nothing of the agent's (bytes compare), but a UI may draw
+  it as an agent.
+- Colon look-alikes other than U+FF1A (`∶` U+2236, `﹕` U+FE55, `꞉` U+A789) pass even the default
+  rules; the ruling covers U+FF1A only.
 - Overlap of plain names (`alice` from OIDC and HS256) still rests on ADR-0026's deployment rule.
 - A user stopped by a character rule sees a bare `401`; only the operator log says why. That
   includes the rare email with a quoted local part (`"a:b"@example.com`).
 - A proxy that forwards machine identities in a reserved namespace has to move those callers to
   HS256, or the embedder cannot reserve that namespace.
 - One warning per refused request, as with the existing OIDC rejection line; no rate limit is added.
-- Unicode format characters (general category Cf: bidi controls, zero-width characters) and colon
-  lookalikes such as fullwidth `：` (U+FF1A) pass even the default rules: `agent：ws：slug` has no `:`
-  and does not start with `agent:`. It matches no grant of the agent's, but a UI may draw it as one.
-  Candidate follow-up, pending Chris: refuse Cf and U+FF1A in external subjects.
-- Custom routes run a refused caller as anonymous (D2). Candidate follow-up, pending Chris: custom
-  routes answer `401` for every credential that fails to verify, which amends ADR-0094 A1.
+- Custom routes run a refused caller as anonymous until restact#419 lands (D2).
 
 ## Rulings
 
@@ -439,10 +453,14 @@ Chris, 2026-10-18, on PR #409:
 2. Interior whitespace is refused by default (D4).
 3. Control characters are refused on HS256 too (D7).
 4. restact#325 stays the restactd implementation issue; the stackumi side is stackumi/stackumi#688.
+5. External subjects refuse format characters (Cf) and U+FF1A by default; U+FF1A follows the colon
+   rule (D1, D4). This ADR gives Cf no opt-out, as above.
+6. Custom routes will answer `401` for a credential that is sent but fails: restact#419, later work
+   that amends ADR-0094 A1 (D2).
 
 ## References
 
-restact#325, restact#276, PR #409, stackumi/stackumi#688; ADR-0017, ADR-0026, ADR-0052 §3, ADR-0092,
+restact#325, restact#276, restact#419, PR #409, stackumi/stackumi#688; ADR-0017, ADR-0026, ADR-0052 §3, ADR-0092,
 ADR-0094 (A1), ADR-0109 (D4, D8, D12); stackumi ADR-0023, ADR-0025, ADR-0041. Issuer sources: GitHub
 Actions OIDC subject claim docs; GitLab CI ID token docs; Kubernetes `serviceaccount.MakeUsername`;
 Keycloak `StorageId`; Tailscale `tailcfg.UserID.String`, tsidp `server/token.go`; Casdoor
