@@ -1,213 +1,505 @@
-/* theme.css -- restact-site's visual identity mapped onto Starlight.
+/* theme.css -- the REST:ACT identity (docs/design/restact-visual-identity.md) on Starlight.
  *
- * SOURCE. The colour, type and radius tokens come from restact-site (src/styles/tokens.css).
- * Dark is the default look and light is fully supported. Starlight's `--sl-color-*` scale runs
- * from `white` (strongest text) to `black` (page ground) in both schemes, so each scheme below
- * binds that scale to the matching restact-site tokens:
+ * SOURCE OF TRUTH. §1 below is restact-site's src/styles/tokens.css, same names, same values, same
+ * data-theme + prefers-color-scheme mechanism. §2 maps Starlight's `--sl-*` variables onto those
+ * tokens and nothing else; every colour after that reads a token, never a hex. Dark is the default.
  *
- *   white, gray-1   ink          headings, body text
- *   gray-2          ink-2        secondary text
- *   gray-3          ink-3        tertiary text, placeholders
- *   gray-4          line-strong  strong borders
- *   gray-5          line         borders
- *   gray-6          surface-2    raised fills
- *   gray-7          surface      cards, code blocks
- *   black           ground       page background
+ * THE ONE-LIGHT RULE (identity §5). --signal marks links, focus, the primary action and the current
+ * nav item, and nothing else. --action is for POST method tags only (no page in the docs carries
+ * one yet; the token is declared so the first one cannot invent a colour). Callouts take the
+ * semantic colours as a 4 px left rule; the note callout is neutral, because a lit note would make a
+ * second light.
  *
- * CONTRAST (WCAG AA, 4.5:1 for text), computed from the hex values below:
- *   dark   ink #e7edf0 on ground #0d1418 15.7, ink-2 8.4, ink-3 6.0, accent #56d5c9 10.4
- *   light  ink #14212a on ground #f4f6f8 15.1, ink-2 7.4, ink-3 5.6, accent #0d7a70 4.8,
- *          accent-high #095c55 7.3
+ * NEVER SHARED WITH STACKUMI (identity §2): topaz, the rising plate stack, Sora. Nothing here
+ * borrows from stackumi's theme; only the mechanism (a Starlight theme file) is the same.
  *
- * THE DIAGRAM PLATE. The `--rd-plate*` tokens in the base :root block are the diagram backdrop.
- * They are never re-bound for the light scheme: a diagram is drawn once at build time and keeps
- * its own dark plate in both. astro.config.mjs reads them from this block (the first :root block,
- * up to the light-scheme rule). The C4 element fills are not here: C4_PALETTE in
- * scripts/gen-c4.mjs is their one home (white label ink on each dark fill measures 5.5 or better,
- * and component uses dark ink on #8ee6dc).
+ * CONTRAST (WCAG 2.x, computed from the hex values):
+ *   dark   ink on ground 15.72, ink-2 8.37, ink-3 5.99, signal 10.40, on-signal on signal 9.26
+ *   light  ink on ground 15.14, ink-2 7.39, ink-3 5.61, signal 4.80, on-signal (white) on signal 5.20
  */
 
+/* ---- 0. Tokens that do not change with the scheme ----------------------------------------- */
+/* astro.config.mjs reads this FIRST `:root` block (up to the light-scheme rule) for the diagram
+   plate; scripts/gen-c4.mjs reads the --c4-* names from it. Keep every value here a plain hex. */
 :root {
-  /* Diagram plate (scheme-invariant). */
-  --rd-plate: #0b1114;
-  --rd-plate-ink: #e7edf0;
-  --rd-plate-ink-soft: #a3b0b8;
-  --rd-plate-line: #36444d;
-  --rd-font-sans: 'Space Grotesk Variable', 'Space Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --rd-font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
-  --rd-radius: 12px;
-  --rd-radius-lg: 16px;
+  --font-sans: 'Space Grotesk Variable', 'Space Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --gutter: clamp(16px, 4vw, 40px);
+
+  /* >>> C4 DIAGRAM TOKENS (read by name by scripts/gen-c4.mjs and by the mermaid theme) >>>
+     The diagram plate is the dark scheme's recessed ground in BOTH schemes: a diagram is drawn
+     once at build time (rehype-mermaid) and keeps its own light, like a photograph.
+     One light: only the system or container in scope (restactd, the host) carries the signal
+     edge. Every other element is a slate surface edged in a strong line; an external element is
+     a darker surface, drawn with a dashed edge, with faint text.
+     Contrast on --c4-plate #0b1114 (WCAG 2.x):
+       lines   --c4-edge #8794a0 6.13:1 (needs 3)  --c4-focus-line #56d5c9 10.64:1
+               --c4-element-line #4a5963 2.63:1 and --c4-external-line #36444d 1.89:1 are the
+               hairlines of filled boxes, not information-bearing lines
+       text    --c4-ink #e7edf0 16.09:1  --c4-edge-label #a3b0b8 8.56:1  --c4-ink-soft #8794a0 6.13:1
+       on element fills (needs 4.5):
+               --c4-ink on --c4-element 13.36, on --c4-focus 12.61, on --c4-person 14.59,
+               --c4-ink-soft on --c4-external #0f171c 5.84 */
+  --c4-plate: #0b1114;
+  --c4-element: #1a242a;
+  --c4-element-line: #4a5963;
+  --c4-focus: #132b2c;
+  --c4-focus-line: #56d5c9;
+  --c4-person: #141c21;
+  --c4-person-line: #4a5963;
+  --c4-external: #0f171c;
+  --c4-external-line: #36444d;
+  --c4-ink: #e7edf0;
+  --c4-ink-soft: #8794a0;
+  --c4-edge: #8794a0;
+  --c4-edge-label: #a3b0b8;
+  /* <<< C4 DIAGRAM TOKENS <<< */
 }
 
-/* Dark (default). Starlight sets dark on :root and overrides for [data-theme='light']. */
+/* ---- 1. restact-site's tokens (src/styles/tokens.css) ------------------------------------- */
+
 :root,
 :root[data-theme='dark'] {
-  --sl-color-white: #e7edf0;
-  --sl-color-gray-1: #e7edf0;
-  --sl-color-gray-2: #a3b0b8;
-  --sl-color-gray-3: #8794a0;
-  --sl-color-gray-4: #36444d;
-  --sl-color-gray-5: #26323a;
-  --sl-color-gray-6: #1a242a;
-  --sl-color-gray-7: #141c21;
-  --sl-color-black: #0d1418;
-
-  --sl-color-accent-low: #0f2e2c;
-  --sl-color-accent: #56d5c9;
-  --sl-color-accent-high: #8ee6dc;
-  --sl-color-text-accent: #56d5c9;
-  --sl-color-text-invert: #062320;
-
-  --sl-color-bg-nav: rgb(13 20 24 / 0.9);
-  --sl-color-bg-sidebar: #0d1418;
-  --sl-color-bg-inline-code: #1a242a;
-  --sl-color-hairline-light: #1d282f;
-  --sl-color-hairline: #1d282f;
-  --sl-color-hairline-shade: #0b1114;
-
-  --sl-color-blue-low: #0f2e2c;
-  --sl-color-blue: #56d5c9;
-  --sl-color-blue-high: #8ee6dc;
-  --sl-color-green-low: #12301f;
-  --sl-color-green: #63cc9a;
-  --sl-color-green-high: #a6e6c8;
-  --sl-color-orange-low: #3a2710;
-  --sl-color-orange: #eaa24e;
-  --sl-color-orange-high: #f4cd97;
-  --sl-color-red-low: #3b1717;
-  --sl-color-red: #ec7373;
-  --sl-color-red-high: #f6b4b4;
+  color-scheme: dark;
+  --ground: #0d1418;
+  --band: #0f171c;
+  --surface: #141c21;
+  --surface-2: #1a242a;
+  --raised: #111a1f;
+  --sunk: #0b1114; /* code blocks */
+  --sunk-head: #111a1f; /* strip above a code block, tab bars */
+  --hair: #1d282f;
+  --line: #26323a;
+  --line-strong: #36444d;
+  --ink: #e7edf0;
+  --ink-2: #a3b0b8;
+  --ink-3: #8794a0;
+  --signal: #56d5c9;
+  --signal-hover: #8ee6dc;
+  --on-signal: #062320;
+  --action: #f2906f;
+  --good: #63cc9a;
+  --warn: #eaa24e;
+  --danger: #ec7373;
+  --header-bg: rgb(13 20 24 / 0.86);
+  --venn: rgb(86 213 201 / 0.07);
 }
 
 :root[data-theme='light'] {
-  --sl-color-white: #14212a;
-  --sl-color-gray-1: #14212a;
-  --sl-color-gray-2: #45525e;
-  --sl-color-gray-3: #57646f;
-  --sl-color-gray-4: #8a97a1;
-  --sl-color-gray-5: #d5dce2;
-  --sl-color-gray-6: #e9edf1;
-  --sl-color-gray-7: #eef1f4;
-  --sl-color-black: #f4f6f8;
-
-  --sl-color-accent-low: #cfeae7;
-  --sl-color-accent: #0d7a70;
-  --sl-color-accent-high: #095c55;
-  --sl-color-text-accent: #0d7a70;
-  --sl-color-text-invert: #ffffff;
-
-  --sl-color-bg-nav: rgb(244 246 248 / 0.9);
-  --sl-color-bg-sidebar: #f4f6f8;
-  --sl-color-bg-inline-code: #e9edf1;
-  --sl-color-hairline-light: #e2e7ec;
-  --sl-color-hairline: #e2e7ec;
-  --sl-color-hairline-shade: #d5dce2;
-
-  --sl-color-blue-low: #cfeae7;
-  --sl-color-blue: #0d7a70;
-  --sl-color-blue-high: #095c55;
-  --sl-color-green-low: #d5eddf;
-  --sl-color-green: #177a4e;
-  --sl-color-green-high: #0f5836;
-  --sl-color-orange-low: #f6e5cc;
-  --sl-color-orange: #9a5b0b;
-  --sl-color-orange-high: #6e4108;
-  --sl-color-red-low: #f6d9d9;
-  --sl-color-red: #b93a3a;
-  --sl-color-red-high: #8a2626;
+  color-scheme: light;
+  --ground: #f4f6f8;
+  --band: #eef1f4;
+  --surface: #ffffff;
+  --surface-2: #e9edf1;
+  --raised: #ffffff;
+  --sunk: #ffffff;
+  --sunk-head: #f8fafb;
+  --hair: #e2e7ec;
+  --line: #d5dce2;
+  --line-strong: #b3bfc8;
+  --ink: #14212a;
+  --ink-2: #45525e;
+  --ink-3: #57646f;
+  --signal: #0d7a70;
+  --signal-hover: #095c55;
+  --on-signal: #ffffff;
+  --action: #b8461f;
+  --good: #177a4e;
+  --warn: #9a5b0b;
+  --danger: #b93a3a;
+  --header-bg: rgb(244 246 248 / 0.9);
+  --venn: rgb(13 122 112 / 0.07);
 }
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --ground: #f4f6f8;
+    --band: #eef1f4;
+    --surface: #ffffff;
+    --surface-2: #e9edf1;
+    --raised: #ffffff;
+    --sunk: #ffffff;
+    --sunk-head: #f8fafb;
+    --hair: #e2e7ec;
+    --line: #d5dce2;
+    --line-strong: #b3bfc8;
+    --ink: #14212a;
+    --ink-2: #45525e;
+    --ink-3: #57646f;
+    --signal: #0d7a70;
+    --signal-hover: #095c55;
+    --on-signal: #ffffff;
+    --action: #b8461f;
+    --good: #177a4e;
+    --warn: #9a5b0b;
+    --danger: #b93a3a;
+    --header-bg: rgb(244 246 248 / 0.9);
+    --venn: rgb(13 122 112 / 0.07);
+  }
+}
+
+/* ---- 2. Starlight's variables, mapped ------------------------------------------------------ */
 
 :root {
-  --sl-font: var(--rd-font-sans);
-  --sl-font-mono: var(--rd-font-mono);
-  --sl-content-width: 46rem;
-  --sl-sidebar-width: 17.5rem;
+  --sl-color-white: var(--ink);
+  --sl-color-gray-1: var(--ink);
+  --sl-color-gray-2: var(--ink-2);
+  --sl-color-gray-3: var(--ink-3);
+  --sl-color-gray-4: var(--line-strong);
+  --sl-color-gray-5: var(--line);
+  --sl-color-gray-6: var(--surface-2);
+  --sl-color-gray-7: var(--surface);
+  --sl-color-black: var(--ground);
+
+  /* Signal is the accent. text-accent colours links, so links are lit. */
+  --sl-color-accent-low: color-mix(in srgb, var(--signal) 14%, var(--ground));
+  --sl-color-accent: var(--signal);
+  --sl-color-accent-high: var(--signal-hover);
+  --sl-color-text-accent: var(--signal);
+  --sl-color-text-invert: var(--on-signal);
+
+  --sl-color-bg-nav: var(--header-bg);
+  --sl-color-bg-sidebar: var(--ground);
+  --sl-color-bg-inline-code: var(--surface-2);
+  --sl-color-hairline-light: var(--hair);
+  --sl-color-hairline: var(--hair);
+  --sl-color-hairline-shade: var(--line);
+
+  /* Semantic colours, used as callout rules. The remaining hues Starlight defines are mapped onto
+     the same three so nothing outside the identity can appear. */
+  --sl-color-green: var(--good);
+  --sl-color-green-high: var(--good);
+  --sl-color-green-low: var(--surface);
+  --sl-color-orange: var(--warn);
+  --sl-color-orange-high: var(--warn);
+  --sl-color-orange-low: var(--surface);
+  --sl-color-red: var(--danger);
+  --sl-color-red-high: var(--danger);
+  --sl-color-red-low: var(--surface);
+  --sl-color-blue: var(--ink-3);
+  --sl-color-blue-high: var(--ink-2);
+  --sl-color-blue-low: var(--surface);
+  --sl-color-purple: var(--good);
+  --sl-color-purple-high: var(--good);
+  --sl-color-purple-low: var(--surface);
+
+  --sl-font: var(--font-sans);
+  --sl-font-mono: var(--font-mono);
+
+  /* The restact-site docs scale: 17/1.68 prose, a 760 px column, a 240 px nav. */
+  --sl-text-body: 1.0625rem;
+  --sl-text-body-sm: 0.9375rem;
+  --sl-text-h1: clamp(2.25rem, 4.6vw, 3.375rem);
+  --sl-text-h2: 1.875rem;
+  --sl-text-h3: 1.3125rem;
+  --sl-text-h4: 1.0625rem;
+  --sl-line-height: 1.68;
+  --sl-line-height-headings: 1.15;
+  --sl-content-width: 47.5rem;
+  --sl-sidebar-width: 17rem;
+  --sl-nav-height: 4.0625rem;
 }
 
-/* Headings: Space Grotesk, tight tracking, as on restact-site. */
+body {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---- 3. Prose ------------------------------------------------------------------------------- */
+
+.sl-markdown-content {
+  color: var(--ink-2);
+}
 .sl-markdown-content h1,
 .sl-markdown-content h2,
 .sl-markdown-content h3,
 .sl-markdown-content h4,
+.sl-markdown-content strong {
+  color: var(--ink);
+}
+.sl-markdown-content h2 {
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+.sl-markdown-content h3 {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.sl-markdown-content h4 {
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
 h1#_top {
   font-weight: 700;
-  letter-spacing: -0.02em;
+  line-height: 1.02;
+  letter-spacing: -0.04em;
 }
-
-/* Prose links are underlined in the signal colour; sidebar and header links are not. */
-.sl-markdown-content a:not(.not-content a, :where(.not-content *)) {
-  text-underline-offset: 0.18em;
+.sl-markdown-content a:not(:where(.not-content *)) {
+  text-decoration: underline;
   text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, var(--signal) 50%, transparent);
+}
+.sl-markdown-content a:not(:where(.not-content *)):hover {
+  color: var(--signal-hover);
+  text-decoration-color: currentColor;
+}
+.sl-markdown-content li::marker {
+  color: var(--ink-3);
+}
+.sl-markdown-content hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+.sl-markdown-content blockquote:not(.starlight-aside) {
+  margin-inline: 0;
+  padding-inline-start: 18px;
+  border-inline-start: 1px solid var(--line-strong);
+  color: var(--ink-2);
 }
 
-/* The brand mark beside the site title. */
-.site-title {
+/* Inline code: restact-site's pill. */
+:not(pre) > code {
+  font-size: 0.88em;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+/* Tables: a framed box that scrolls inside itself; the head is the wire face in small caps. */
+.sl-markdown-content table:not(:where(.not-content *)) {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  border-spacing: 0;
+  border-collapse: separate;
+  font-size: 0.96875rem;
+  line-height: 1.5;
+}
+.sl-markdown-content :is(th, td):not(:where(.not-content *)) {
+  padding: 12px 16px;
+  text-align: start;
+  vertical-align: top;
+  border: 0;
+  border-bottom: 1px solid var(--surface-2);
+}
+.sl-markdown-content tr:last-child td {
+  border-bottom: 0;
+}
+.sl-markdown-content th:not(:where(.not-content *)) {
+  background: var(--sunk-head);
+  border-bottom: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.sl-markdown-content td code {
+  white-space: nowrap;
+}
+
+/* ---- 4. Callouts: the 4 px left rule carries the tone ------------------------------------- */
+
+.starlight-aside {
+  padding: 14px 18px 14px 22px;
+  border: 1px solid var(--line);
+  border-inline-start: 4px solid var(--rule);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 0.96875rem;
+  line-height: 1.6;
+}
+.starlight-aside--note {
+  --rule: var(--line-strong);
+}
+.starlight-aside--tip {
+  --rule: var(--good);
+}
+.starlight-aside--caution {
+  --rule: var(--warn);
+}
+.starlight-aside--danger {
+  --rule: var(--danger);
+}
+.starlight-aside .starlight-aside__title {
+  color: var(--ink);
+  font-weight: 700;
+}
+.starlight-aside .starlight-aside__icon {
+  display: none;
+}
+.starlight-aside .starlight-aside__content a {
+  color: var(--signal);
+}
+
+/* ---- 5. Code (Expressive Code) ------------------------------------------------------------- */
+/* The frame colours come from astro.config.mjs's styleOverrides, which read these tokens; the
+   syntax colours are src/lib/ec-themes.mjs (quiet: signal lights keywords only). */
+.expressive-code .frame pre {
+  line-height: 1.8;
+}
+
+/* ---- 6. Header, sidebar, table of contents ------------------------------------------------- */
+
+header.header {
+  background: var(--header-bg);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--hair);
+}
+.sidebar-pane {
+  background: var(--ground);
+  border-inline-end: 1px solid var(--hair);
+}
+/* Group titles: the wire face in small caps, as restact-site's docs nav. */
+.sidebar-content .large {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.sidebar-content a {
+  font-size: 0.90625rem;
+  border-radius: 8px;
+  color: var(--ink-2);
+}
+.sidebar-content a:hover {
+  color: var(--ink);
+  background: var(--surface-2);
+}
+/* The current page is the lit nav item: signal text on the raised surface. */
+.sidebar-content a[aria-current='page'] {
+  background: var(--surface-2);
+  color: var(--signal);
+  font-weight: 500;
+}
+:root[data-theme='light'] .sidebar-content a[aria-current='page'] {
+  color: var(--signal-hover);
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) .sidebar-content a[aria-current='page'] {
+    color: var(--signal-hover);
+  }
+}
+.right-sidebar h2 {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.right-sidebar a {
+  color: var(--ink-2);
+}
+.right-sidebar a:hover {
+  color: var(--ink);
+}
+.right-sidebar a[aria-current='true'] {
+  color: var(--signal);
+  font-weight: 500;
+}
+:root[data-theme='light'] .right-sidebar a[aria-current='true'] {
+  color: var(--signal-hover);
+}
+
+/* Search: a control, not a banner. */
+site-search button[data-open-modal] {
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink-2);
+}
+site-search button[data-open-modal]:hover {
+  border-color: var(--ink-3);
+}
+
+/* ---- 7. Buttons, cards, focus -------------------------------------------------------------- */
+
+.sl-link-button {
+  min-height: 48px;
+  align-items: center;
+  border-radius: 11px;
+  font-size: 1rem;
+  font-weight: 500;
+}
+.sl-link-button.minimal {
+  padding: 0.9rem 1.375rem;
+}
+.sl-link-button.primary {
+  background: var(--signal);
+  border-color: var(--signal);
+  color: var(--on-signal);
+  font-weight: 700;
+}
+.sl-link-button.primary:hover {
+  background: var(--signal-hover);
+  border-color: var(--signal-hover);
+  color: var(--on-signal);
+}
+.sl-link-button.secondary,
+.sl-link-button.minimal {
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+}
+.sl-link-button.secondary:hover,
+.sl-link-button.minimal:hover {
+  border-color: var(--ink-3);
+  color: var(--ink);
+}
+
+.card,
+.card:nth-child(n) {
+  --sl-card-border: var(--line-strong);
+  --sl-card-bg: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+}
+.card .icon {
+  color: var(--ink-2);
+}
+.card .title {
   font-weight: 700;
   letter-spacing: -0.02em;
-  gap: 0.6rem;
-}
-.site-title img {
-  height: 1.6rem;
-  width: auto;
 }
 
-/* Code: inline pills and framed blocks use the restact-site surfaces and radii. */
-:not(pre) > code {
-  border-radius: 5px;
+:focus-visible {
+  outline: 2px solid var(--signal);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
-.expressive-code {
-  --ec-brdRad: 10px;
+::selection {
+  background: color-mix(in srgb, var(--signal) 35%, transparent);
 }
-:root,
-:root[data-theme='dark'] {
-  --ec-codeBg: #0b1114;
-  --ec-brdCol: #26323a;
-}
-:root[data-theme='light'] {
-  --ec-codeBg: #ffffff;
-  --ec-brdCol: #d5dce2;
-}
-
-/* Cards (CardGrid) and asides pick up the larger radius. */
-.card {
-  border-radius: var(--rd-radius);
-}
-.starlight-aside {
-  border-radius: 8px;
-}
-
-/* Tables: head in the secondary ink, hairline rows. */
-.sl-markdown-content table {
-  font-size: var(--sl-text-sm);
-}
-.sl-markdown-content th {
-  color: var(--sl-color-gray-2);
-  font-weight: 600;
-}
-
-/* Splash landing: a column of sentences with room around it. */
 [data-has-hero] .hero h1 {
   font-size: clamp(2.4rem, 6vw, 3.6rem);
   line-height: 1.05;
   letter-spacing: -0.035em;
 }
 
-/* Focus ring in the signal colour. */
-:focus-visible {
-  outline-color: var(--sl-color-text-accent);
-}
-
-/* ---- Diagrams -------------------------------------------------------------------------- */
-/* rehype-diagram-figure wraps each build-time-rendered mermaid drawing in a figure
-   (the plugin names its classes `ta-diagram*`, styled here). The plate
-   is scheme-invariant: see the header comment. */
+/* ---- 8. Diagrams ---------------------------------------------------------------------------- */
+/* rehype-diagram-figure wraps each build-time-rendered mermaid drawing in a figure (the plugin's
+   classes are `ta-diagram*`, styled here). The plate is --c4-plate in both schemes. */
 .ta-diagram {
   margin: 1.75rem 0;
   padding: 1.5rem 1.25rem;
-  background: var(--rd-plate);
-  border: 1px solid var(--rd-plate-line);
-  border-radius: var(--rd-radius);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  background: var(--c4-plate);
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
   overflow-x: auto;
 }
 .ta-diagram-canvas {
@@ -233,18 +525,18 @@ h1#_top {
   font-size: var(--sl-text-sm);
 }
 .ta-diagram-actions a {
-  color: var(--rd-plate-ink-soft);
+  color: var(--c4-edge-label);
   text-decoration: underline;
-  text-decoration-color: var(--rd-plate-line);
+  text-decoration-color: var(--c4-element-line);
   text-underline-offset: 0.2em;
 }
 .ta-diagram-actions a:hover,
 .ta-diagram-actions a:focus-visible {
-  color: var(--rd-plate-ink);
+  color: var(--c4-ink);
   text-decoration-color: currentColor;
 }
 .ta-diagram-actions a:focus-visible {
-  outline-color: #56d5c9;
+  outline-color: var(--c4-focus-line);
 }
 
 @media (prefers-reduced-motion: reduce) {

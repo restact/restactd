@@ -1,5 +1,5 @@
 // @ts-check
-import { readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
@@ -9,8 +9,8 @@ import rehypeMermaid from 'rehype-mermaid';
 import rehypeDiagramFigure from './src/plugins/rehype-diagram-figure.mjs';
 import diagramFiles from './src/plugins/diagram-files.mjs';
 import rehypeBaseLinks from './src/plugins/rehype-base-links.mjs';
+import { ecThemes } from './src/lib/ec-themes.mjs';
 import { buildSidebar } from './scripts/sync-content.mjs';
-import { C4_PALETTE } from './scripts/gen-c4.mjs';
 import {
   INDEXABLE,
   SITE_DESCRIPTION,
@@ -27,9 +27,10 @@ const manifest = JSON.parse(
   readFileSync(fileURLToPath(new URL('./content.manifest.json', import.meta.url)), 'utf8'),
 );
 
-/* The diagram plate (backdrop, ink, line) lives in theme.css as `--rd-plate*` tokens in its base
-   `:root` block. They are never re-bound for the light scheme (a diagram keeps its own plate in
-   both), which is what makes one build-time render correct in both. */
+/* The diagram palette lives in theme.css as the `--c4-*` tokens in its base `:root` block, and
+   scripts/gen-c4.mjs reads the same names for the DSL `styles`. They are never re-bound for the
+   light scheme (a diagram keeps its own plate in both), which is what makes one build-time render
+   correct in both. */
 function themeTokens() {
   const css = readFileSync(
     fileURLToPath(new URL('./src/styles/theme.css', import.meta.url)),
@@ -38,7 +39,7 @@ function themeTokens() {
   const rootBlock = css.slice(css.indexOf(':root {'), css.indexOf(":root[data-theme='light']"));
   /** @type {Record<string, string>} */
   const tokens = {};
-  for (const [, name, value] of rootBlock.matchAll(/(--rd-[\w-]+)\s*:\s*([^;]+);/g)) {
+  for (const [, name, value] of rootBlock.matchAll(/(--(?:c4|font)-[\w-]+)\s*:\s*([^;]+);/g)) {
     tokens[name] = value.replace(/\s+/g, ' ').trim();
   }
   return tokens;
@@ -49,16 +50,33 @@ const token = (name) => {
   if (!t[name]) throw new Error(`theme.css has no ${name} token in its base :root block`);
   return t[name];
 };
-const plate = token('--rd-plate');
-const plateInk = token('--rd-plate-ink');
-const plateInkSoft = token('--rd-plate-ink-soft');
-const plateLine = token('--rd-plate-line');
-const sans = token('--rd-font-sans');
-/* The element colours have one home: C4_PALETTE in scripts/gen-c4.mjs, which writes them into the
-   DSL `styles` block. Structurizr's mermaid export bakes them into each node. */
-const lit = C4_PALETTE.line;
-const system = C4_PALETTE.system;
-const container = C4_PALETTE.container;
+const plate = token('--c4-plate');
+const plateInk = token('--c4-ink');
+const plateInkSoft = token('--c4-edge');
+const plateLine = token('--c4-element-line');
+const edgeLabel = token('--c4-edge-label');
+const sans = token('--font-sans');
+const lit = token('--c4-focus-line');
+const system = token('--c4-element');
+const container = token('--c4-focus');
+
+/* The brand marks have one source, docs/images/. This copies them into the build (git-ignored
+   copies, never edited by hand): the logo pair into src/assets/brand/ for Starlight's `logo`
+   option, and the favicon cut into public/. It runs before Starlight's own setup. */
+const brandAssets = {
+  name: 'restactd:brand',
+  hooks: {
+    'astro:config:setup': () => {
+      const from = (/** @type {string} */ f) => fileURLToPath(new URL(`../docs/images/${f}`, import.meta.url));
+      const to = (/** @type {string} */ f) => fileURLToPath(new URL(f, import.meta.url));
+      mkdirSync(to('./src/assets/brand'), { recursive: true });
+      mkdirSync(to('./public'), { recursive: true });
+      copyFileSync(from('restact-mark.svg'), to('./src/assets/brand/restact-mark.svg'));
+      copyFileSync(from('restact-mark-light.svg'), to('./src/assets/brand/restact-mark-light.svg'));
+      copyFileSync(from('restact-favicon.svg'), to('./public/favicon.svg'));
+    },
+  },
+};
 
 /* While the site is not indexable, say so twice: a robots meta on every page (in `head` below) and
    a disallow-all robots.txt in the build output. */
@@ -77,6 +95,7 @@ export default defineConfig({
   base,
   trailingSlash: 'ignore',
   integrations: [
+    brandAssets,
     diagramFiles(),
     robotsTxt,
     starlight({
@@ -92,12 +111,36 @@ export default defineConfig({
         }),
       ],
       logo: {
-        light: './src/assets/restact-mark-light.svg',
-        dark: './src/assets/restact-mark.svg',
+        light: './src/assets/brand/restact-mark-light.svg',
+        dark: './src/assets/brand/restact-mark.svg',
         alt: '',
       },
       favicon: '/favicon.svg',
       pagefind: true,
+      /* Code blocks sit on the recessed surface (--sunk) with a --sunk-head strip, as restact-site's
+         CodeBlock does. The frame colours are the theme tokens; the syntax themes are quiet. */
+      expressiveCode: {
+        themes: ecThemes,
+        useStarlightDarkModeSwitch: true,
+        useStarlightUiThemeColors: true,
+        styleOverrides: {
+          borderRadius: '14px',
+          borderColor: 'var(--line)',
+          codeBackground: 'var(--sunk)',
+          codeFontFamily: 'var(--font-mono)',
+          codeFontSize: '0.875rem',
+          frames: {
+            editorTabBarBackground: 'var(--sunk-head)',
+            editorActiveTabBackground: 'var(--sunk-head)',
+            editorActiveTabBorderColor: 'var(--line)',
+            editorTabBarBorderBottomColor: 'var(--hair)',
+            terminalTitlebarBackground: 'var(--sunk-head)',
+            terminalTitlebarBorderBottomColor: 'var(--hair)',
+            terminalBackground: 'var(--sunk)',
+            frameBoxShadowCssValue: 'none',
+          },
+        },
+      },
       lastUpdated: false,
       credits: false,
       /* No editLink: the repository is private, so an "Edit page" link would 404 for readers. */
@@ -110,6 +153,8 @@ export default defineConfig({
         // Replaces the icon-only social links with text links to the project site and the
         // specification, plus the GitHub icon.
         SocialIcons: './src/components/SocialIcons.astro',
+        // The mark, the REST:ACT wordmark and the product name (restact-site's header lockup).
+        SiteTitle: './src/components/SiteTitle.astro',
         // Adds the deployment base to the hero action links (see the component).
         Hero: './src/components/Hero.astro',
       },
@@ -146,7 +191,7 @@ export default defineConfig({
                 secondaryColor: container,
                 tertiaryColor: plate,
                 lineColor: plateInkSoft,
-                textColor: plateInkSoft,
+                textColor: edgeLabel,
                 mainBkg: system,
                 nodeBorder: lit,
                 nodeTextColor: plateInk,
