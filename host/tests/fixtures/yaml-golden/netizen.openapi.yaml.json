@@ -1,0 +1,339 @@
+{
+  "components": {
+    "parameters": {
+      "Handle": {
+        "in": "path",
+        "name": "handle",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "responses": {
+      "Problem": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "An RFC 9457 Problem Details error with REST:ACT members."
+      }
+    },
+    "schemas": {
+      "Problem": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "restact_code": {
+            "type": "string"
+          },
+          "restact_verb": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "x-restact-verbs": {
+      "onEnter": {
+        "binding": "entity",
+        "capabilities": {
+          "interfaces": [
+            "rest-act:plugin/host"
+          ],
+          "maxDurationSeconds": 1,
+          "networkAccess": "none",
+          "sideEffects": [
+            "analytics-write"
+          ],
+          "world": "plugin"
+        },
+        "consistency": "eventual",
+        "description": "Runs (as the owner) when a visitor enters the profile.",
+        "kind": "action",
+        "name": "onEnter",
+        "properties": [
+          "code",
+          "policy",
+          "meta"
+        ],
+        "role": "lifecycle-hook"
+      },
+      "onPoke": {
+        "binding": "entity",
+        "capabilities": {
+          "interfaces": [
+            "rest-act:plugin/host"
+          ],
+          "maxDurationSeconds": 1,
+          "networkAccess": "none",
+          "sideEffects": [
+            "notify"
+          ],
+          "world": "plugin"
+        },
+        "consistency": "atomic-invocation",
+        "description": "The owner's reaction to a poke.",
+        "kind": "action",
+        "name": "onPoke",
+        "role": "lifecycle-hook"
+      }
+    }
+  },
+  "info": {
+    "title": "Netizen (REST:ACT profile demo)",
+    "version": "1.0.0",
+    "x-restact": {
+      "asyncStatusPath": "/operations",
+      "consistency": "transactional",
+      "defaultCapabilities": {
+        "interfaces": [
+          "rest-act:plugin/host"
+        ],
+        "maxDurationSeconds": 2,
+        "maxMemoryBytes": 33554432,
+        "networkAccess": "none",
+        "world": "plugin"
+      },
+      "discovery": "/.well-known/restact",
+      "features": [
+        "data-plane",
+        "code-management",
+        "composition",
+        "active-properties",
+        "events",
+        "conditional-requests",
+        "bare-path-accessor-dispatch"
+      ],
+      "version": "0.1.0"
+    }
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/v1/netizens/{handle}:get": {
+      "get": {
+        "operationId": "profileGet",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "read_mask",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/restact+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The assembled profile.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Assemble a profile representation via the get accessor.",
+        "x-restact-verb": {
+          "binding": "entity",
+          "callGraph": [
+            {
+              "kind": "function",
+              "verb": "netizens/{handle}/avatar:get"
+            },
+            {
+              "kind": "function",
+              "verb": "netizens/{handle}/status:get"
+            }
+          ],
+          "capabilities": {
+            "interfaces": [
+              "rest-act:plugin/host",
+              "rest-act:plugin/compose"
+            ],
+            "maxDurationSeconds": 2,
+            "networkAccess": "none",
+            "sideEffects": [],
+            "world": "plugin-compose"
+          },
+          "consistency": "conditional",
+          "description": "Composes child accessors; honors read_mask to prune children.",
+          "kind": "function",
+          "name": "get",
+          "role": "accessor"
+        }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/Handle"
+        }
+      ]
+    },
+    "/v1/netizens/{handle}:onEnter/code": {
+      "get": {
+        "operationId": "getOnEnterCode",
+        "responses": {
+          "200": {
+            "content": {
+              "application/wasm": {},
+              "text/javascript": {}
+            },
+            "description": "The verb source or executable (selected by Accept)."
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Read the effective onEnter hook code."
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/Handle"
+        }
+      ],
+      "put": {
+        "operationId": "putOnEnterCode",
+        "requestBody": {
+          "content": {
+            "application/wasm": {},
+            "text/javascript": {}
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Stored."
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Upload/replace the onEnter hook (owner only)."
+      }
+    },
+    "/v1/netizens/{handle}:onEnter/policy": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/Handle"
+        }
+      ],
+      "put": {
+        "operationId": "putOnEnterPolicy",
+        "requestBody": {
+          "content": {
+            "application/yaml": {
+              "example": {
+                "execute": "public",
+                "owner": "alice",
+                "read": "public",
+                "write": "owner"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Stored."
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Set the hook's authorization policy (MOO-style profile)."
+      }
+    },
+    "/v1/netizens/{handle}:poke": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/Handle"
+        }
+      ],
+      "post": {
+        "operationId": "poke",
+        "responses": {
+          "200": {
+            "content": {
+              "application/restact+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Poke delivered."
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "508": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Poke a profile; the owner's reaction verb runs in response.",
+        "x-restact-verb": {
+          "binding": "entity",
+          "callGraph": [
+            {
+              "kind": "action",
+              "verb": "netizens/{handle}:onPoke"
+            }
+          ],
+          "capabilities": {
+            "interfaces": [
+              "rest-act:plugin/host",
+              "rest-act:plugin/compose"
+            ],
+            "maxDurationSeconds": 5,
+            "networkAccess": "none",
+            "sideEffects": [
+              "publish-event",
+              "notify"
+            ],
+            "world": "plugin-compose"
+          },
+          "consistency": "atomic-invocation",
+          "idempotent": false,
+          "kind": "action",
+          "name": "poke",
+          "requiresFeatures": [
+            "composition",
+            "events"
+          ]
+        }
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "https://netizen.example.com"
+    }
+  ]
+}

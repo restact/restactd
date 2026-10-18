@@ -1338,4 +1338,49 @@ mod tests {
         let result = resolve("test-host", None, &host).await.unwrap();
         assert!(result.is_none());
     }
+
+    // --- restact#273: the YAML parser swap is pinned end to end ---------------------------
+
+    const GOLDEN_CORPUS: &[(&str, &str)] = &[
+        ("docs.openapi.yaml", "openapi/examples/docs.openapi.yaml"),
+        ("library.openapi.yaml", "openapi/examples/library.openapi.yaml"),
+        ("netizen.openapi.yaml", "openapi/examples/netizen.openapi.yaml"),
+        ("m5-tests.openapi.yaml", "mcp/tests/fixtures/m5.openapi.yaml"),
+        ("m5-scripts.openapi.yaml", "mcp/scripts/fixtures/m5.openapi.yaml"),
+    ];
+
+    /// Every committed YAML document parses, through the real loader, to the JSON snapshot
+    /// recorded with the pre-swap parser. A replacement parser must reproduce it exactly.
+    #[test]
+    fn yaml_corpus_parses_to_the_committed_golden_json() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for (name, rel) in GOLDEN_CORPUS {
+            let got = parse_document(&std::fs::read_to_string(root.join(rel)).unwrap()).unwrap();
+            let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/yaml-golden")
+                .join(format!("{name}.json"));
+            let want: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&golden_path).unwrap()).unwrap();
+            assert_eq!(got, want, "{rel} no longer parses to {}", golden_path.display());
+        }
+    }
+
+    fn yaml_value(body: &str) -> serde_json::Value {
+        parse_document(body).unwrap()
+    }
+
+    /// YAML 1.2 core schema: yes/no/on/off are plain strings, not booleans.
+    #[test]
+    fn yaml_12_yes_no_on_off_stay_strings() {
+        let v = yaml_value("e: [yes, no, on, off, y, n]\n");
+        assert_eq!(v["e"], serde_json::json!(["yes", "no", "on", "off", "y", "n"]));
+    }
+
+    /// YAML 1.2: `0o17` is octal 15; a leading-zero `017` is decimal 17 (not octal 15).
+    #[test]
+    fn yaml_12_octal_and_leading_zero_integers() {
+        let v = yaml_value("a: 0o17\nb: 017\n");
+        assert_eq!(v["a"], serde_json::json!(15));
+        assert_eq!(v["b"], serde_json::json!(17));
+    }
 }

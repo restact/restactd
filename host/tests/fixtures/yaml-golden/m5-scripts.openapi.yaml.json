@@ -1,0 +1,149 @@
+{
+  "components": {
+    "responses": {
+      "Problem": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "An RFC 9457 Problem Details error."
+      }
+    },
+    "schemas": {
+      "GreetOptions": {
+        "description": "Optional greeting modifiers.",
+        "properties": {
+          "loud": {
+            "description": "Shout the greeting in capitals.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "Problem": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "restact_code": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "format": "uri-reference",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "summary": "Minimal REST:ACT service description for scripts/m5-affordances.sh.",
+    "title": "M5 black-box fixture service",
+    "version": "1.0.0",
+    "x-restact": {
+      "acceptedSourceLanguages": [
+        "text/javascript"
+      ],
+      "defaultCapabilities": {
+        "interfaces": [
+          "rest-act:plugin/host"
+        ],
+        "maxComputeUnits": 200000000,
+        "maxDurationSeconds": 2,
+        "maxInputBytes": 1048576,
+        "maxMemoryBytes": 33554432,
+        "maxOutputBytes": 1048576,
+        "networkAccess": "none",
+        "world": "plugin"
+      },
+      "discovery": "/.well-known/restact",
+      "features": [
+        "data-plane",
+        "code-management"
+      ],
+      "version": "0.1.0"
+    }
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/v1/demo:greet": {
+      "get": {
+        "operationId": "demoGreet",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "name": {
+                    "description": "Who to greet.",
+                    "type": "string"
+                  },
+                  "options": {
+                    "$ref": "#/components/schemas/GreetOptions"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "greeting": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The greeting."
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Greet a caller by name, optionally shouting.",
+        "x-restact-verb": {
+          "binding": "collection",
+          "capabilities": {
+            "interfaces": [
+              "rest-act:plugin/host"
+            ],
+            "maxDurationSeconds": 1,
+            "networkAccess": "none",
+            "sideEffects": [],
+            "world": "plugin"
+          },
+          "description": "Return a greeting for the given name.",
+          "kind": "function",
+          "name": "greet",
+          "properties": [
+            "code"
+          ],
+          "sourceMediaType": "text/javascript"
+        }
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8080"
+    }
+  ]
+}

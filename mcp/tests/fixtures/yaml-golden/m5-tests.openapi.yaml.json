@@ -1,0 +1,309 @@
+{
+  "components": {
+    "schemas": {
+      "CountOptions": {
+        "properties": {
+          "caseSensitive": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "RefObjectBody": {
+        "properties": {
+          "tag": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "StatusEnum": {
+        "enum": [
+          "draft",
+          "published",
+          "archived"
+        ],
+        "type": "string"
+      }
+    }
+  },
+  "info": {
+    "title": "M5 Schema Fixture",
+    "version": "1.0.0",
+    "x-restact": {
+      "features": [
+        "data-plane",
+        "object-listing"
+      ],
+      "version": "0.1.0"
+    }
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/v1/docs/{id}": {
+      "get": {
+        "operationId": "getDoc",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "doc"
+          }
+        }
+      }
+    },
+    "/v1/docs/{id}:bulkTag": {
+      "post": {
+        "operationId": "bulkTag",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "tagged"
+          }
+        },
+        "x-restact-verb": {
+          "kind": "action",
+          "name": "bulkTag"
+        }
+      }
+    },
+    "/v1/docs/{id}:legacyImport": {
+      "post": {
+        "operationId": "legacyImport",
+        "requestBody": {
+          "content": {
+            "text/csv": {
+              "schema": {
+                "properties": {
+                  "raw": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "imported"
+          }
+        },
+        "x-restact-verb": {
+          "kind": "action",
+          "name": "legacyImport"
+        }
+      }
+    },
+    "/v1/docs/{id}:mismatched": {
+      "get": {
+        "operationId": "mismatched",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "mismatch"
+          }
+        },
+        "x-restact-verb": {
+          "kind": "action",
+          "name": "mismatched"
+        }
+      }
+    },
+    "/v1/docs/{id}:refNonObject": {
+      "post": {
+        "operationId": "refNonObject",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StatusEnum"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "status set via ref"
+          }
+        },
+        "x-restact-verb": {
+          "kind": "action",
+          "name": "refNonObject"
+        }
+      }
+    },
+    "/v1/docs/{id}:refObject": {
+      "post": {
+        "operationId": "refObject",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefObjectBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "tagged via ref"
+          }
+        },
+        "x-restact-verb": {
+          "kind": "action",
+          "name": "refObject"
+        }
+      }
+    },
+    "/v1/docs/{id}:summarize": {
+      "post": {
+        "operationId": "summarize",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "maxSentences": {
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "summary": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "application/restact+json": {
+                "schema": {
+                  "properties": {
+                    "language": {
+                      "type": "string"
+                    },
+                    "summary": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "summary"
+          }
+        },
+        "x-restact-verb": {
+          "kind": "action",
+          "name": "summarize"
+        }
+      }
+    },
+    "/v1/docs/{id}:wordCount": {
+      "get": {
+        "operationId": "wordCount",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "options": {
+                    "$ref": "#/components/schemas/CountOptions"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/restact+json": {
+                "schema": {
+                  "properties": {
+                    "count": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "word count"
+          }
+        },
+        "x-restact-verb": {
+          "kind": "function",
+          "name": "wordCount"
+        }
+      }
+    }
+  }
+}
