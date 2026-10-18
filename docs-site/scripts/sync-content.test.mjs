@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SYNC = path.join(HERE, 'sync-content.mjs');
 const FIX = path.join(HERE, 'fixtures/sync');
-const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, oneLight, orderViews, viewLabel, rewriteImages } = await import(pathToFileURL(SYNC).href);
+const { toStarlight, convertAlerts, rewriteLinks, embedC4, buildSidebar, stripOmitted, oneLight, dropSystemBoundary, orderViews, viewLabel, rewriteImages } = await import(pathToFileURL(SYNC).href);
 
 const REPO = 'https://github.com/stackumi/restactd';
 const PAGES = [
@@ -312,4 +312,13 @@ test('oneLight: the restactd boundary loses the focus stroke; the host and other
   const out = oneLight(src);
   assert.match(out, /style 10 fill:#ffffff\n/);
   assert.match(out, /style 11 fill:#ffffff,stroke:#56d5c9,color:#56d5c9/);
+});
+
+test('dropSystemBoundary: the restactd box goes, its children and the other nodes stay', () => {
+  const src = ['graph TB', '  subgraph diagram ["View"]', '    4["Other"]', '    subgraph 10 ["restactd"]', '      style 10 fill:#ffffff', '      11["Host"]', '    end', '    11-. "Uses" .->4', '  end'].join('\n');
+  const out = dropSystemBoundary(src);
+  assert.doesNotMatch(out, /restactd|style 10/);
+  assert.match(out, /11\["Host"\]/);
+  assert.equal(out.split('\n').filter((l) => /^\s*end$/.test(l)).length, 1, 'only the diagram end is left');
+  assert.equal(dropSystemBoundary('graph TB\n  a-->b'), 'graph TB\n  a-->b');
 });

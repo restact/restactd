@@ -232,7 +232,29 @@ export function oneLight(mmd) {
     '$1',
   );
 }
-const fence = (c4Dir, key) => `\`\`\`mermaid\n${oneLight(fs.readFileSync(path.join(c4Dir, `structurizr-${key}.mmd`), 'utf8')).replace(/\n+$/, '')}\n\`\`\``;
+/* The Containers view without its restactd boundary box. Mermaid lays the nodes outside a boundary
+   out badly: the five external systems stack in one column, one rank each, and the host's Uses edges
+   run behind the boxes in between. With no boundary they share a rank and every edge is clear. The
+   host's Container label already says what it belongs to, and the view title names the system.
+   Structurizr's own switch for this (structurizr.softwareSystemBoundaries) is not honoured by its
+   Mermaid exporter, so the box is removed from the exported text: the subgraph opener, its style line
+   and its closing `end` (the boundary holds no nested subgraph). */
+export function dropSystemBoundary(mmd) {
+  const lines = mmd.split('\n');
+  const open = lines.findIndex((l) => /^\s*subgraph \w+ \["restactd"\]$/.test(l));
+  if (open === -1) return mmd;
+  const close = lines.findIndex((l, i) => i > open && /^\s*end$/.test(l));
+  if (close === -1) throw new Error('dropSystemBoundary: the restactd boundary has no closing end');
+  const id = /subgraph (\w+)/.exec(lines[open])[1];
+  return lines
+    .filter((l, i) => i !== open && i !== close && !(i > open && i < close && new RegExp(`^\\s*style ${id} `).test(l)))
+    .join('\n');
+}
+const fence = (c4Dir, key) => {
+  const raw = fs.readFileSync(path.join(c4Dir, `structurizr-${key}.mmd`), 'utf8');
+  const mmd = key === 'Containers' ? dropSystemBoundary(raw) : raw;
+  return `\`\`\`mermaid\n${oneLight(mmd).replace(/\n+$/, '')}\n\`\`\``;
+};
 
 /** `<!-- c4:Key -->` embeds one view; `<!-- c4:Prefix* -->` embeds every view whose key starts with Prefix. */
 export function embedC4(md, c4Dir, mode = 'fail') {

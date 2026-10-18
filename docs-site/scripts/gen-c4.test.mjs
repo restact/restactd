@@ -382,11 +382,13 @@ test('smoke: real repo generates >= 10 host components',
     for (const c of all) assert.ok(looksClean(c.desc.replace(/\\"/g, '"')), `${c.name}: ${c.desc}`);
   });
 
-test('styles: deployment nodes are styled; SystemContext and Containers lay out top to bottom', () => {
+test('styles: deployment nodes are styled; each view has its chosen layout direction', () => {
   const dsl = gen(FULL);
   assert.match(dsl, /element "Deployment Node" \{/);
   assert.match(dsl, /element "Infrastructure Node" \{/);
-  for (const k of ['SystemContext', 'Containers']) assert.match(viewBody(dsl, k), /autoLayout tb/, k);
+  for (const [k, dir] of Object.entries({ SystemContext: 'tb', Containers: 'tb', HostComponents: 'tb', HostCapabilityConfinement: 'lr', DockerDeployment: 'tb' })) {
+    assert.match(viewBody(dsl, k), new RegExp(`autoLayout ${dir}\\b`), k);
+  }
   assert.doesNotMatch(dsl, /\\"/, 'no escaped double quotes anywhere');
 });
 

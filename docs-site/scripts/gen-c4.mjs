@@ -36,6 +36,15 @@ export const GROUPS = [
 ];
 const SUPPORT = { slug: null, name: 'Support', key: 'HostSupport' };
 
+// Layout direction per view, chosen by exporting each view both ways and keeping the one with the
+// smaller rendered width (the text is larger when the drawing is fitted to the page column) unless
+// its height passes about 2.5 times its width. Top to bottom wins everywhere except Capability
+// confinement, a shallow row top to bottom (2314 by 556) and a narrow column left to right.
+// Containers is top to bottom too, but sync-content.mjs drops its restactd boundary box (see
+// dropSystemBoundary there).
+const DEFAULT_LAYOUT = 'tb';
+const VIEW_LAYOUT = { HostCapabilityConfinement: 'lr' };
+
 const DESC_MAX = 160;
 const COMP_DESC_MAX = 120;
 // A group with more members than this is split into numbered views (HostSupport1, HostSupport2, ...).
@@ -377,11 +386,12 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
   L.push('');
 
   // Views
+  const dirOf = (key) => process.env.C4_FORCE_DIR || VIEW_LAYOUT[key] || DEFAULT_LAYOUT;
   const strongNames = [...new Set(hostEdges.filter((e) => !e.minor).flatMap((e) => [e.a, e.b]))].sort();
   L.push(`${pad(1)}views {`);
-  L.push(`${pad(2)}systemContext restactd "SystemContext" {`, `${pad(3)}include *`, `${pad(3)}autoLayout tb`, `${pad(2)}}`);
-  L.push(`${pad(2)}container restactd "Containers" {`, `${pad(3)}include *`, `${pad(3)}autoLayout tb`, `${pad(2)}}`);
-  L.push(`${pad(2)}component restactd.host "HostComponents" {`, ...(strongNames.length ? strongNames.map((n) => `${pad(3)}include restactd.host.${n}`) : [`${pad(3)}include *`]), `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout lr`, `${pad(2)}}`);
+  L.push(`${pad(2)}systemContext restactd "SystemContext" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('SystemContext')}`, `${pad(2)}}`);
+  L.push(`${pad(2)}container restactd "Containers" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('Containers')}`, `${pad(2)}}`);
+  L.push(`${pad(2)}component restactd.host "HostComponents" {`, ...(strongNames.length ? strongNames.map((n) => `${pad(3)}include restactd.host.${n}`) : [`${pad(3)}include *`]), `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout ${dirOf('HostComponents')}`, `${pad(2)}}`);
   for (const { g, mods } of ordered) {
     const parts = Math.ceil(mods.length / GROUP_VIEW_MAX);
     const size = Math.ceil(mods.length / parts);
@@ -398,11 +408,11 @@ export function generate({ root, wiringPath, minCalls = 8, themePath }) {
       for (const e of hostEdges) {
         if (e.minor && inc.has(e.a) && inc.has(e.b) && !(members.has(e.a) && members.has(e.b))) L.push(`${pad(3)}exclude ${e.id}`);
       }
-      L.push(`${pad(3)}autoLayout lr`, `${pad(2)}}`);
+      L.push(`${pad(3)}autoLayout ${dirOf(g.key)}`, `${pad(2)}}`);
     }
   }
-  if (hasMcp) L.push(`${pad(2)}component verbsmith.bridge "VerbsmithComponents" {`, `${pad(3)}include *`, `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout lr`, `${pad(2)}}`);
-  if (hasDocker || nodes.length) L.push(`${pad(2)}deployment restactd "Docker" "DockerDeployment" {`, `${pad(3)}include *`, `${pad(3)}autoLayout lr`, `${pad(2)}}`);
+  if (hasMcp) L.push(`${pad(2)}component verbsmith.bridge "VerbsmithComponents" {`, `${pad(3)}include *`, `${pad(3)}exclude "relationship.tag==Minor"`, `${pad(3)}autoLayout ${dirOf('VerbsmithComponents')}`, `${pad(2)}}`);
+  if (hasDocker || nodes.length) L.push(`${pad(2)}deployment restactd "Docker" "DockerDeployment" {`, `${pad(3)}include *`, `${pad(3)}autoLayout ${dirOf('DockerDeployment')}`, `${pad(2)}}`);
 
   L.push('');
   L.push(`${pad(2)}styles {`);

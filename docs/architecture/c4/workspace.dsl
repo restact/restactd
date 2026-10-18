@@ -330,7 +330,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.telemetry
             include restactd.host.wasm_exec
             exclude "relationship.tag==Minor"
-            autoLayout lr
+            autoLayout tb
         }
         component restactd.host "HostHttpSurface" {
             include restactd.host.app_state
@@ -354,7 +354,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_registrations_wasm_exec
             exclude r_telemetry_egress
             exclude r_telemetry_wasm_exec
-            autoLayout lr
+            autoLayout tb
         }
         component restactd.host "HostExecutionEngine" {
             include restactd.host.budget
@@ -377,7 +377,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_process_exec_store
             exclude r_registry_policy
             exclude r_store_policy
-            autoLayout lr
+            autoLayout tb
         }
         component restactd.host "HostCapabilityConfinement" {
             include restactd.host.auth
@@ -405,12 +405,12 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_coordinator
             exclude r_wasm_exec_executors
-            autoLayout lr
+            autoLayout tb
         }
         component restactd.host "HostDiscovery" {
             include restactd.host.discovery
             include restactd.host.openapi_doc
-            autoLayout lr
+            autoLayout tb
         }
         component restactd.host "HostSupport1" {
             include restactd.host.admin
@@ -430,7 +430,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.wasm_exec
             exclude r_bootstrap_wasm_exec
             exclude r_budget_egress
-            autoLayout lr
+            autoLayout tb
         }
         component restactd.host "HostSupport2" {
             include restactd.host.management
@@ -451,16 +451,16 @@ workspace "restactd" "Architecture of the restactd reference server." {
             exclude r_mcp_facet_wasm_exec
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_sync
-            autoLayout lr
+            autoLayout tb
         }
         component verbsmith.bridge "VerbsmithComponents" {
             include *
             exclude "relationship.tag==Minor"
-            autoLayout lr
+            autoLayout tb
         }
         deployment restactd "Docker" "DockerDeployment" {
             include *
-            autoLayout lr
+            autoLayout tb
         }
 
         styles {
