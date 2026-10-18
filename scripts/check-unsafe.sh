@@ -113,17 +113,22 @@ PY
     export CARGO_TARGET_DIR="${CHECK_UNSAFE_TARGET_DIR:-${CARGO_TARGET_DIR:-$ROOT/target}}"
     manifest="$(cd "$CW" && pwd)/Cargo.toml"
     wsdir="$(dirname "$(cd "$CW" && cargo locate-project --workspace --message-format plain 2>/dev/null)")"
-    jsonlog="$(mktemp)"
-    (cd "$wsdir" && cargo rustc --offline --profile check --manifest-path "$manifest" --lib \
-       --message-format=json -- -F unsafe_code >"$jsonlog" 2>/dev/null) || true
-    python3 -I - "$jsonlog" "$wsdir" "$(cd "$CW" && pwd)/src/lib.rs" <<'PY' || fail=1
+    jsonlog="$(mktemp)"; errlog="$(mktemp)"
+    # Offline mode is not used: a cold registry (CI's first run after a Cargo.toml change) must fetch. The
+    # compile is expected to exit non-zero (the one allow becomes E0453), so the exit code is
+    # ignored and the JSON is what proves cargo reached the crate (restact#403).
+    (cd "$wsdir" && cargo rustc --profile check --manifest-path "$manifest" --lib \
+       --message-format=json -- -F unsafe_code >"$jsonlog" 2>"$errlog") || true
+    python3 -I - "$jsonlog" "$wsdir" "$(cd "$CW" && pwd)/src/lib.rs" "$errlog" <<'PY' || fail=1
 import json, sys, pathlib
 log, ws, lib = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]).resolve()
 counts = {"E0453": 0, "unsafe_code": 0}
 elsewhere = []
+compiled = False  # cargo reached restact-cwasm's lib (a message or artifact for it)
 for line in open(log):
     try: m = json.loads(line)
     except ValueError: continue
+    if "restact-cwasm" in str(m.get("package_id", "")): compiled = True
     if m.get("reason") != "compiler-message": continue
     msg = m["message"]; code = (msg.get("code") or {}).get("code")
     if code not in counts: continue
@@ -131,6 +136,11 @@ for line in open(log):
     if not prim or any((ws / sp["file_name"]).resolve() != lib for sp in prim):
         elsewhere.append(code); continue
     counts[code] += 1
+if not compiled:
+    print("check-unsafe: cargo did not compile host/cwasm (a fetch or dependency failure?); cargo said:", file=sys.stderr)
+    lines = open(sys.argv[4], errors="replace").read().splitlines()
+    for l in lines[-20:]: print("    " + l, file=sys.stderr)
+    sys.exit(1)
 bad = []
 for code, n in counts.items():
     if n != 1: bad.append(f"the compiler reports {n} {code} diagnostics in src/lib.rs; exactly one is permitted")
@@ -138,7 +148,7 @@ if elsewhere: bad.append(f"{len(elsewhere)} unsafe_code diagnostics outside src/
 for b in bad: print("check-unsafe: " + b, file=sys.stderr)
 sys.exit(1 if bad else 0)
 PY
-    rm -f "$jsonlog"
+    rm -f "$jsonlog" "$errlog"
   fi
 fi
 
