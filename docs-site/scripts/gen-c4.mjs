@@ -62,7 +62,7 @@ function stripMarkdown(s) {
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/<[^>]+>/g, '')
     .replace(/`([^`]*)`/g, '$1')
-    .replace(/(\*\*|__|\*|_)(\S(?:.*?\S)?)\1/g, '$2')
+    .replace(/(?<![\w*])(\*\*|__|\*|_)(\S(?:.*?\S)?)\1(?![\w*])/g, '$2')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -87,32 +87,58 @@ function cargoInfo(text) {
   return { version: pkg ? pkg[1] : '?', wasmtime: wt ? wt[1] || wt[2] : '?' };
 }
 
-const REF = '(?:ADR-\\d+|restactd?#\\d+|#\\d+|spec/decisions/\\S*)';
+// Internal references that mean nothing to a reader of the public site.
+const REF = '(?:ADR-\\d+|restactd?#\\d+|#\\d+|spec/decisions/\\S*|\\bD\\d+(?:/D\\d+)*\\b|\\bM\\d+\\b(?: task \\d+)?|\\bT\\d+[a-z]?\\.\\d+(?:\\.\\d+)?|SEC-\\w+|(?:DESIGN|CLAUDE)\\.md|\\bPhase \\d+\\w*|\\b[Mm]ilestones?\\s+[A-Z0-9][\\w–-]*|amendment §\\d+|\\bspike\\b)';
+// A parenthetical holding one of these (or project history) is dropped whole.
+const IN_PAREN = `(?:${REF}|[Mm]ilestone|\\bPhase\\b)`;
 
-/** Remove internal references (ADR numbers, issue refs, decision-record paths) from a description. */
+/** Remove internal references and project history from a description. */
 export function scrubInternal(text) {
-  return text
-    .replace(new RegExp(`\\s*\\([^)]*${REF}[^)]*\\)`, 'g'), '')
+  let t = text
+    .replace(new RegExp(`\\s*\\([^()]*${IN_PAREN}[^()]*\\)`, 'g'), '')
     .replace(new RegExp(`,?\\s*(?:(?:see|per|cf\\.?)\\s+)?${REF}(?:\\s*(?:,|and|&)\\s*${REF})*`, 'g'), '')
     .replace(/\(\s*\)/g, '')
-    .replace(/\s+([.,;:])/g, '$1')
-    .replace(/[,;:]\s*$/, '')
+    .replace(/\s+([.,;:])/g, '$1');
+  for (let i = t.lastIndexOf('('); (t.match(/\(/g) ?? []).length > (t.match(/\)/g) ?? []).length && i >= 0; i = t.lastIndexOf('(')) {
+    t = t.slice(0, i);
+  }
+  while ((t.match(/\)/g) ?? []).length > (t.match(/\(/g) ?? []).length) t = t.replace(/\)(?![\s\S]*\))/, '');
+  t = t
+    .replace(/^[\s—–:,;.\-]+/, '')
+    .replace(/[\s,;:(—–-]+$/, (m) => (/\.$/.test(m) ? m : ''))
     .replace(/\s{2,}/g, ' ')
+    .replace(/,\s*\./g, '.')
     .trim();
+  return t.charAt(0).toUpperCase() + t.slice(1);
 }
 
-function firstDocLine(file) {
+const ABBREV = /(?:e\.g|i\.e|vs|etc|cf|approx)\.$/i;
+
+/** First sentence of the first `//!` paragraph, wrapped lines joined. */
+function firstDocSentence(file) {
   if (!file || !exists(file)) return '';
+  const para = [];
   for (const l of read(file).split('\n')) {
     const m = /^\s*\/\/!\s?(.*)$/.exec(l);
-    if (m && m[1].trim()) return truncate(scrubInternal(stripMarkdown(m[1])), COMP_DESC_MAX);
-    if (l.trim() && !/^\s*\/\/!/.test(l)) break;
+    if (!m) { if (l.trim()) break; if (para.length) break; continue; }
+    if (!m[1].trim()) { if (para.length) break; continue; }
+    para.push(m[1].trim());
   }
-  return '';
+  const text = stripMarkdown(para.join(' '));
+  let end = text.length;
+  for (const m of text.matchAll(/[.!?](?=\s|$)/g)) {
+    if (!ABBREV.test(text.slice(0, m.index + 1))) { end = m.index + 1; break; }
+  }
+  return scrubInternal(truncate(text.slice(0, end), COMP_DESC_MAX));
+}
+
+function curated(root) {
+  const f = path.join(root, 'docs-site/c4-descriptions.json');
+  return exists(f) ? JSON.parse(read(f)) : {};
 }
 
 /** Modules of a crate's src dir: one per `*.rs` stem or subdirectory; tests/bin/`*_tests.rs` excluded. */
-function modulesOf(srcDir) {
+function modulesOf(srcDir, overrides = {}) {
   const mods = new Map(); // name -> { name, files:[], dir:bool }
   const add = (name) => mods.get(name) ?? mods.set(name, { name, file: null, dir: null }).get(name);
   for (const e of fs.readdirSync(srcDir, { withFileTypes: true })) {
@@ -128,7 +154,7 @@ function modulesOf(srcDir) {
   const out = [...mods.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const m of out) {
     const docFile = m.file ?? (m.dir && exists(path.join(m.dir, 'mod.rs')) ? path.join(m.dir, 'mod.rs') : null);
-    m.desc = firstDocLine(docFile) || (m.file && m.dir ? firstDocLine(path.join(m.dir, 'mod.rs')) : '');
+    m.desc = overrides[m.name] ?? (firstDocSentence(docFile) || (m.file && m.dir ? firstDocSentence(path.join(m.dir, 'mod.rs')) : ''));
   }
   return out;
 }
@@ -224,7 +250,8 @@ export function generate({ root, wiringPath, minCalls = 8 }) {
 
   const has = (rel) => exists(path.join(root, rel));
   const { version, wasmtime } = cargoInfo(hostCargo);
-  const hostMods = modulesOf(hostSrc);
+  const overrides = curated(root);
+  const hostMods = modulesOf(hostSrc, overrides.host);
   const hostNames = new Set(hostMods.map((m) => m.name));
   const hostEdges = importEdges(wiring, 'host/src/', hostNames, minCalls);
   const concepts = conceptSources(root);
@@ -277,7 +304,7 @@ export function generate({ root, wiringPath, minCalls = 8 }) {
 
   let bridgeEdges = [];
   if (hasMcp) {
-    const mods = modulesOf(mcpSrc);
+    const mods = modulesOf(mcpSrc, overrides.mcp);
     bridgeEdges = importEdges(wiring, 'mcp/src/', new Set(mods.map((m) => m.name)), minCalls);
     L.push('');
     L.push(`${pad(2)}verbsmith = softwareSystem "verbsmith" "MCP bridge that exposes a host's verbs as tools. A plain HTTP client of the host." {`);

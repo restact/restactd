@@ -175,6 +175,27 @@ test('edges: --min-calls only decides which edges the overview HostComponents hi
   assert.doesNotMatch(gen(FULL, 1), /verbsmith\.bridge\.tools -> verbsmith\.bridge\.client .*Minor/);
 });
 
+const INTERNAL = [/\bADR-?\d/i, /#\d+/, /spec\/decisions/, /\bD\d+\b/, /\bM\d+\b/, /\bT\d+[a-z]?\.\d+/, /SEC-\w+/, /DESIGN\.md|CLAUDE\.md/, /\bPhase \d/, /[Mm]ilestone/, /amendment §/, /\bspike\b/i];
+const looksClean = (d) =>
+  !INTERNAL.some((r) => r.test(d)) && !/^[\s—–:,;.\-)]/.test(d) && (d.match(/\(/g) ?? []).length === (d.match(/\)/g) ?? []).length;
+
+test('descriptions: first sentence of the first doc paragraph, wrapped lines joined', () => {
+  const d = variant((r) => fs.writeFileSync(path.join(r, 'host/src/wrap.rs'), '//! Registers things across\n//! two wrapped lines. More text here.\n//!\n//! Second paragraph.\n'));
+  assert.equal(comps(containerBlock(gen(d), 'host')).find((c) => c.name === 'wrap').desc, 'Registers things across two wrapped lines.');
+  const e = variant((r) => fs.writeFileSync(path.join(r, 'host/src/abbr.rs'), '//! Reads e.g. the config and vs. the cache. Next.\n'));
+  assert.equal(comps(containerBlock(gen(e), 'host')).find((c) => c.name === 'abbr').desc, 'Reads e.g. the config and vs. the cache.');
+});
+
+test('descriptions: docs-site/c4-descriptions.json overrides a module, by crate', () => {
+  const d = variant((r) => {
+    fs.mkdirSync(path.join(r, 'docs-site'), { recursive: true });
+    fs.writeFileSync(path.join(r, 'docs-site/c4-descriptions.json'), JSON.stringify({ host: { invoke: 'Runs a verb "now".' }, mcp: { tools: 'Tool catalog.' } }));
+  });
+  const dsl = gen(d);
+  assert.equal(comps(containerBlock(dsl, 'host')).find((c) => c.name === 'invoke').desc, "Runs a verb 'now'.");
+  assert.equal(comps(block(dsl, /^\s*bridge = container/m.exec(dsl).index)).find((c) => c.name === 'tools').desc, 'Tool catalog.');
+});
+
 test('component descriptions are scrubbed of internal references', () => {
   const cases = [
     ['Invocation plane (ADR-0094).', 'Invocation plane.'],
@@ -186,6 +207,16 @@ test('component descriptions are scrubbed of internal references', () => {
     ['Empty () parens', 'Empty parens'],
     ['ADR-0094', ''],
     ['Plain text stays.', 'Plain text stays.'],
+    ['D4/D5/D7: the delegation record.', 'The delegation record.'],
+    ['M9 task 4, DESIGN.md D26: file-root confinement.', 'File-root confinement.'],
+    ['Poison-free lock helpers (SEC-H1).', 'Poison-free lock helpers.'],
+    ['Per-tenant quotas (Milestone C-3, draft §Security: denial-of-wallet).', 'Per-tenant quotas.'],
+    ['In-memory registry (Phase 1 spike, hardened in Phase 4 Milestone A).', 'In-memory registry.'],
+    ['amendment §8 — the budget spend plane.', 'The budget spend plane.'],
+    ['— the mediated outbound call.', 'The mediated outbound call.'],
+    ['Schedules and subscriptions (as resources ( — the', 'Schedules and subscriptions'],
+    ['Bridge configuration (see CLAUDE.md \'Configuration surface\').', 'Bridge configuration.'],
+    ['Part 2 (T24b.71): the llm dispatch.', 'Part 2: the llm dispatch.'],
   ];
   for (const [i, o] of cases) assert.equal(scrubInternal(i), o, i);
   const d = variant((r) => fs.writeFileSync(path.join(r, 'host/src/scrub.rs'), '//! Scrubbed plane (ADR-0094), see restact#12.\n'));
@@ -325,6 +356,8 @@ test('smoke: real repo generates >= 10 host components',
     const dsl = generate({ root: REPO_ROOT, wiringPath: realWiring });
     assert.match(dsl, /HostComponents/);
     assert.ok(comps(containerBlock(dsl, 'host')).length >= 10);
+    const all = [...comps(containerBlock(dsl, 'host')), ...comps(block(dsl, /^\s*bridge = container/m.exec(dsl).index))];
+    for (const c of all) assert.ok(looksClean(c.desc.replace(/\\"/g, '"')), `${c.name}: ${c.desc}`);
   });
 
 test('styles: deployment nodes are styled; SystemContext and Containers lay out top to bottom', () => {

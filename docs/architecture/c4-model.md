@@ -23,18 +23,21 @@ If a required source is missing, the generator exits with an error that names th
 
 The files under `docs-site/build/` are build output and are not committed. The call graph is a local cache for the same reason, so the generator needs a local `make graft-build` first.
 
-## Regenerate and browse locally
+## Build the site locally
+
+You need the tools in `mise.toml` (`mise install` gives Node 24, pnpm and graft) and Docker for real diagrams. `make docs-site-install` installs the site's dependencies and also downloads the headless Chromium that draws the diagrams; it draws them even when `C4_EXPORT=skip` replaces the C4 views with placeholders.
 
 ```sh
 make graft-build                       # once per checkout: builds the call graph
+make docs-site-install                 # dependencies and the diagram browser
 make c4-gen                            # writes docs-site/build/c4/workspace.dsl
 make c4-local                          # serves the Structurizr views for browsing
 make docs-site-dev C4_EXPORT=skip      # site dev server with placeholders, no Docker
 make docs-site-dev                     # dev server with real diagrams (needs Docker)
 ```
 
-`C4_EXPORT=skip` replaces each diagram with a placeholder, which lets you edit pages without Docker. The generator has its own self-test in `docs-site/scripts/`.
+The dev server listens on `http://127.0.0.1:9191/restactd/`. It serves the copy of the pages under `docs-site/src/content/docs/`, so an edit under `docs/` shows up only after you run `make docs-site-sync` again. `C4_EXPORT=skip` lets you edit pages without Docker. The generator has its own self-test in `docs-site/scripts/`.
 
 ## Changing what the diagrams show
 
-To change a group, edit the concept note that lists the files. To change an edge, change the code: the diagram reports the calls that exist. To change a description, edit the module's doc comment. Do not edit the generated files.
+To change a group, edit the concept note that lists the files. To change an edge, change the code: the diagram reports the calls that exist. To change a description, edit the module's doc comment; if the comment cannot be made to read well on its own, add an entry for the module to `docs-site/c4-descriptions.json`. Do not edit the generated files.

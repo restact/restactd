@@ -6,7 +6,7 @@
  * including the two recovery links on the 404 page itself.
  *
  * This has to be a build step rather than a rule for authors, because most of this site's prose is
- * SYNCED from `docs/` in the stackumi repository. Those files are written for a repository, not
+ * SYNCED from the repository's `docs/`. Those files are written for a repository, not
  * for this base path, and nobody will hand-prefix them on the way in.
  *
  * WHAT IT TOUCHES. URL-valued attributes whose value starts with a single `/`, on the elements
@@ -16,11 +16,8 @@
  * as they are, and a value already carrying the base is not prefixed twice.
  *
  * That element list is the whole contract, and it is enumerated in ONE place — the table below —
- * so the header cannot drift from the walk. It did: until M9 (the docs program's whole-branch
- * review) this paragraph said "only `href`/`src` values that start with a single `/`" while the
- * walk reached three shapes, so `link`, `video`, `poster` and `srcset` were silently untouched and
- * would 404 on a project-page deployment with nothing to catch it. Adding an element or attribute
- * means adding a row here and a case to `docs-site/scripts/rehype-base-links.selftest.mjs`.
+ * so the header cannot drift from the walk. Adding an element or
+ * attribute means adding a row here and a case to `docs-site/scripts/rehype-base-links.test.mjs`.
  *
  * It rewrites an existing string property in place. It creates no element and parses no markup.
  */

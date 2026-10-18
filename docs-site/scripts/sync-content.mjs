@@ -9,8 +9,6 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../..');
 const GENERATED_C4 = 'generated:c4-all-views';
 const KEEP = new Set(['index.mdx', '404.md']);
-const OMIT_OPEN = '<!-- site:omit -->';
-const OMIT_CLOSE = '<!-- /site:omit -->';
 
 const FENCE = /^\s{0,3}(`{3,}|~{3,})/;
 
@@ -30,32 +28,45 @@ function mapLines(md, fn) {
   return out.join('\n');
 }
 
-/** Remove regions between `<!-- site:omit -->` and `<!-- /site:omit -->` lines, markers included. */
+// A marker line: optional blockquote prefixes, any case, spaces inside the comment optional.
+const OMIT_MARK = /^(?:>\s*)*<!--\s*(\/?)site:omit\s*-->$/i;
+
+/**
+ * Remove regions between site:omit markers, markers included. Fails closed: after stripping, any
+ * line outside a code fence that still mentions site:omit is an error.
+ */
 export function stripOmitted(md, srcPath = '') {
   const out = [];
   let open = false;
   let fence = null;
   const lines = md.split('\n');
   lines.forEach((line, i) => {
-    const t = line.trim();
+    const mark = OMIT_MARK.exec(line.trim());
     if (!open) {
-      const m = FENCE.exec(line);
+      const m = FENCE.exec(line.replace(/^(?:>\s*)+/, ''));
       if (m) {
         if (fence === null) fence = m[1][0];
         else if (m[1][0] === fence) fence = null;
       }
-      if (fence === null && !m) {
-        if (t === OMIT_OPEN) { open = true; return; }
-        if (t === OMIT_CLOSE) throw new Error(`${srcPath}:${i + 1}: ${OMIT_CLOSE} without an opening marker`);
+      if (fence === null && !m && mark) {
+        if (mark[1]) throw new Error(`${srcPath}:${i + 1}: closing site:omit marker without an opening marker`);
+        open = true;
+        return;
       }
       out.push(line);
-    } else if (t === OMIT_OPEN) {
-      throw new Error(`${srcPath}:${i + 1}: nested ${OMIT_OPEN}`);
-    } else if (t === OMIT_CLOSE) {
+    } else if (mark && !mark[1]) {
+      throw new Error(`${srcPath}:${i + 1}: nested site:omit marker`);
+    } else if (mark) {
       open = false;
     }
   });
-  if (open) throw new Error(`${srcPath}: ${OMIT_OPEN} is never closed`);
+  if (open) throw new Error(`${srcPath}: site:omit marker is never closed`);
+  let f = null;
+  out.forEach((line, i) => {
+    const m = FENCE.exec(line.replace(/^(?:>\s*)+/, ''));
+    if (m) { if (f === null) f = m[1][0]; else if (m[1][0] === f) f = null; return; }
+    if (f === null && /site:omit/i.test(line)) throw new Error(`${srcPath}: malformed site:omit marker near output line ${i + 1}`);
+  });
   return out.join('\n');
 }
 
@@ -168,7 +179,8 @@ export function rewriteLinks(md, { srcPath, pages, repoUrl, base = '', root }) {
     const ref = /^(\s{0,3}\[[^\]]+\]:\s*)(\S+)(.*)$/.exec(line);
     if (ref) {
       const r = rewrite(ref[2]);
-      return r === null ? [] : [`${ref[1]}${r}${ref[3]}`];
+      if (r === null) throw new Error(`${srcPath}: reference-style link to a decision record; use an inline link so it can be dropped`);
+      return [`${ref[1]}${r}${ref[3]}`];
     }
     // Code spans are left alone unless they are part of a link's text.
     return [line.replace(/(`+[^`]*`+)|(?<!!)(\[(?:[^\]`]|`[^`]*`)*\]\()([^)\s]+)((?:\s+"[^"]*")?\))/g, (whole, code, a, t, c) => {

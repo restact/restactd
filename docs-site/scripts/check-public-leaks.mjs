@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const EXT = new Set(['.html', '.txt', '.xml', '.json']);
+const EXT = new Set(['.html', '.txt', '.xml', '.json', '.svg', '.md', '.mmd']);
 
 /** denylist: array of regex sources, compiled with flags gi. Returns hits ordered by index. */
 export function scan(text, denylist) {

@@ -7,7 +7,7 @@ Fixtures: `fixtures/gen-c4/{full,minimal}` (the tests copy them to a temp dir be
 
 ## gen-c4.mjs
 
-`export function generate({ root, wiringPath, minCalls = 3 }) -> string` (Structurizr DSL).
+`export function generate({ root, wiringPath, minCalls = 8 }) -> string` (Structurizr DSL).
 CLI: `node gen-c4.mjs [--root DIR] [--wiring FILE] [--out FILE] [--min-calls N] [--stdout]`.
 Defaults: root = repo root (two levels above the script), wiring `<root>/graft/.graph/wiring.json`,
 out `<root>/docs-site/build/c4/workspace.dsl` (parent dirs created). `--stdout` prints instead of writing.
@@ -15,7 +15,8 @@ out `<root>/docs-site/build/c4/workspace.dsl` (parent dirs created). `--stdout` 
 Errors: a missing required source makes `generate` throw an Error whose message contains the path; the CLI
 prints it to stderr and exits 2. Required: `README.md`, `host/Cargo.toml`, `host/src`,
 `docs/graft-concepts` (directory), the wiring file (its message also says `make graft-build`), and
-`mcp/src` when `mcp/Cargo.toml` exists.
+`mcp/src` when `mcp/Cargo.toml` exists. An optional `docs-site/c4-descriptions.json`
+(`{ "host": { module: text }, "mcp": { module: text } }`) overrides a module's description.
 
 Output: line 1 is a `//` comment containing "generated". No timestamps. Sorted and byte-stable.
 Layout (tests parse this with regexes, so keep it):
@@ -38,27 +39,37 @@ Layout (tests parse this with regexes, so keep it):
 - Host components: modules of `host/src`: each `*.rs` file (stem) or each subdirectory (collapsed to one
   module named after the dir). Excluded: `*_tests.rs`, directories `tests/` and `bin/`. Line form
   `<name> = component "<name>" "<desc>" "Rust module"` inside the `host` container, wrapped in
-  `group "<Group>" { ... }`. desc = first `//!` line (`"` escaped as `\"`, empty if none).
+  `group "<Group>" { ... }`.
+- Descriptions: the first sentence of the first `//!` paragraph (wrapped lines joined), markdown-free,
+  passed through exported `scrubInternal` (removes ADR numbers, issue references, `spec/decisions/` paths,
+  design-document and milestone history, leading punctuation and unbalanced parentheses), or the override
+  file's text. A `"` becomes `'`; a missing doc comment gives "".
 - Groups: concept nodes `docs/graft-concepts/<slug>.md` list files as `  - path: X` entries under
   `sources:`. A module is in a concept if it is listed as its file, its `mod.rs`, or any path inside its dir.
   Priority (first wins) and display names: http-surface "HTTP surface", restact-execution-engine
   "Execution engine", capability-confinement "Capability confinement", executor-backends "Executor
   backends", discovery-gated-features "Discovery". Ungrouped: "Support". Groups are emitted in that order
   (Support last), only when non-empty; components sorted by name within a group. `verbsmith-bridge` is ignored.
-- Edges: from wiring.json `edges[]`, only `relation == "calls"` and `confidence == "extracted"`. Node id is
-  `path#symbol`; the module is derived from the path (`host/src/<x>.rs` or `host/src/<x>/...` ->
-  `<x>`). Edges whose either end is not an included host module (tests, bin, off-disk, other crates) are
-  ignored, as are same-module edges. Each remaining edge entry counts 1 for its ordered (source, target)
-  pair. Pairs with count >= minCalls are emitted as `restactd.host.<a> -> restactd.host.<b> "calls (N)"`,
-  sorted. The same rule over `mcp/src` yields `verbsmith.bridge.<a> -> verbsmith.bridge.<b> "calls (N)"`.
+- Edges: the SET is graft `imports` + `extracted` edges between two different included modules (node id is
+  `path#symbol` or a bare path; the module is derived from the path, `host/src/<x>.rs` or
+  `host/src/<x>/...` -> `<x>`). Edges whose either end is not an included host module (tests, bin, off-disk,
+  other crates) and same-module edges are ignored. The weight is the count of `calls` edges (any confidence)
+  for the same ordered pair; inferred calls alone never make an edge. Label `uses (≈N calls)` (weight > 0) or
+  `uses`. Host edge line: `r_<a>_<b> = restactd.host.<a> -> restactd.host.<b> "<label>"` (id collisions get
+  `_2`...; lines sorted by id), plus ` "" "Minor"` when the weight is below `--min-calls` (default 8). Bridge
+  edges: `verbsmith.bridge.<a> -> verbsmith.bridge.<b> "<label>"`, Minor likewise.
 - Views. Header on one line ending `"<Key>" {`, the Key being the LAST quoted string on the line (so
-  `deployment restactd "Docker" "DockerDeployment" {` is fine). Every view body has `autoLayout`.
-  Keys: `SystemContext`, `Containers`, `HostComponents` (bodies `include *`), `Host<Group>` per non-empty
-  group (`HostHttpSurface`, `HostExecutionEngine`, `HostCapabilityConfinement`, `HostExecutorBackends`,
-  `HostDiscovery`, `HostSupport`), `VerbsmithComponents` (iff mcp; `include *`), `DockerDeployment` (iff
-  `Dockerfile` exists).
-  **Decision:** a `Host<Group>` view does NOT use `include *`; it has one `include restactd.host.<mod>` line
-  per member plus one per direct neighbour over the kept (>= minCalls) edges, either direction.
+  `deployment restactd "Docker" "DockerDeployment" {` is fine). Every view body has `autoLayout`
+  (`tb` for `SystemContext` and `Containers`, else `lr`). Keys: `SystemContext`, `Containers`,
+  `HostComponents` (`include *` and `exclude "relationship.tag==Minor"`), `Host<Group>` per non-empty group
+  (`HostHttpSurface`, `HostExecutionEngine`, `HostCapabilityConfinement`, `HostExecutorBackends`,
+  `HostDiscovery`, `HostSupport`), `VerbsmithComponents` (iff mcp; `include *`, excludes Minor), `DockerDeployment`
+  (iff `Dockerfile` exists).
+  A `Host<Group>` view does not use `include *`: it includes the group's members plus the neighbours joined to a
+  member by a non-Minor edge, and `exclude r_<a>_<b>` for each Minor edge whose endpoints are both in the view
+  but not both members. A group with more than 12 members splits into `<Key>1`, `<Key>2`, ... over sorted module
+  names in equal chunks (no plain `<Key>` then); 12 or fewer keeps `<Key>`. Pages embed a split group with
+  `<!-- c4:HostSupport* -->`.
 - Deployment: `deploymentNode "<service>"` for each service key (two-space indent under top-level
   `services:`) of `docker-compose.postgres.yml` and `docker-compose.openbao.yml` that exist, plus a node for
   the Dockerfile image.
@@ -75,7 +86,7 @@ fail|placeholder] [--allow-missing] [--repo-url URL] [--base PATH]`. Added flag 
 Errors print to stderr and exit 1 (never 0): missing src (unless `--allow-missing`), duplicate slug (message
 names it), a link to a nonexistent file (names the target), a missing C4 view in fail mode (names the key).
 
-Pipeline per page: `toStarlight` -> `convertAlerts` -> `rewriteLinks` -> `embedC4`. Output `<out>/<slug>.md`:
+Pipeline per page: `stripOmitted` -> `toStarlight` -> `convertAlerts` -> `rewriteLinks` -> `rewriteImages` -> `embedC4`. Output `<out>/<slug>.md`:
 ```
 ---
 title: "<JSON-quoted>"
@@ -100,49 +111,38 @@ Helpers (exported, pure unless noted):
   for NOTE/TIP/IMPORTANT/WARNING/CAUTION. Other blockquotes and anything in fences untouched.
 - `rewriteLinks(md, {srcPath, pages, repoUrl, base, root})`: `pages` = manifest array; `root` is where
   existence of non-page targets is checked. Inline links `[t](target)` and reference definitions only;
-  images (`![..](..)`) untouched; fenced code untouched. Untouched targets: `scheme:` URLs, `mailto:`,
+  images (`![..](..)`) untouched here (see `rewriteImages`); fenced code untouched; code spans are untouched
+  unless they are the text of a link. Untouched targets: `scheme:` URLs, `mailto:`,
   `#anchor`, `/root-absolute`. Relative targets resolve against `dirname(srcPath)`. A target equal to a page
   `src` (checked first, no disk check) -> `${base}/${slug}/` + `#anchor`. Otherwise it must exist under
   `root` (else throw naming the target and srcPath); file -> `${repoUrl}/blob/main/<repo-path>`,
   directory -> `${repoUrl}/tree/main/<repo-path>` (no trailing slash); `#anchor` is kept.
-  **Exception (orchestrator, 2026-10-18):** a target under `spec/decisions/` is never linked: the link becomes its
-  plain text (or "the design record" when the text itself contains `spec/decisions`), no disk check. Decision
-  records are not published and their file names must not reach the site.
+  A target under `spec/decisions/` is never linked: an inline link becomes its plain text (or "the design
+  record" when the text itself contains `spec/decisions`), with no disk check; a reference-style definition
+  pointing there throws. Decision records are not published and their file names must not reach the site.
 - `embedC4(md, c4Dir, mode)` (also `<!-- c4:Prefix* -->`: every view whose key starts with Prefix, naturally sorted, each as `**Key**` + blank line + fence, joined by blank lines; zero matches = same missing rule with label `Prefix*`): a line that is exactly `<!-- c4:Key -->` becomes ```` ```mermaid ````, the file
   `structurizr-Key.mmd` without its trailing newline, ```` ``` ````. Missing file: throw (message has Key) in
   `fail`; in `placeholder` a blockquote containing `C4 view Key unavailable` and no mermaid fence.
 - `buildSidebar(manifest) -> [{label: group, items: [{label, slug}]}]`; groups by first appearance, items
   by ascending `order` (ties keep manifest order).
 
-## Edge model, description scrub, images (orchestrator, 2026-10-18)
-
-gen-c4 edges: the SET is graft `imports` + `extracted` edges between two different included modules; the weight is
-the count of `calls` edges (any confidence) for the same ordered pair; label `uses (≈N calls)` (weight > 0) or `uses`.
-Inferred calls alone never make an edge. The edge line carries tag `Minor` (`a -> b "label" "" "Minor"`) when the
-weight is below `--min-calls` (default 8); `HostComponents` has `exclude "relationship.tag==Minor"`, group views and
-`VerbsmithComponents` show every edge among their elements. Component descriptions pass through exported
-`scrubInternal` (removes ADR-NNNN, restact#N, #N, spec/decisions/ paths with wrapping parens or "see" clauses).
-sync-content: exported `rewriteImages(md, {srcPath, base, root}) -> {md, assets}` re-points relative markdown images to
-`<base>/docs-assets/<repo-relative path>` and `sync` copies them to `<public>/docs-assets/` (flag `--public`, default
-`<root>/docs-site/public`; the directory is wiped and rebuilt each run, so gitignore it). A missing image is an error.
-
-### Group views and edge lines (supersedes the group-view and edge-line wording above)
-Host edge line: `r_<a>_<b> = restactd.host.<a> -> restactd.host.<b> "<label>"` plus ` "" "Minor"` when weight < `--min-calls`
-(id collisions get `_2`...; lines sorted by id). Bridge edges: `verbsmith.bridge.<a> -> verbsmith.bridge.<b> "<label>"`
-(+ Minor tag likewise; `VerbsmithComponents` excludes `relationship.tag==Minor`). A `Host<Group>` view includes the group's
-members plus neighbours joined to a member by a non-Minor edge, and `exclude r_<a>_<b>` for each Minor edge whose endpoints are
-both in the view but not both members. A group with more than 12 members splits into `<Key>1`, `<Key>2`, ... over sorted
-module names in equal chunks (no plain `<Key>` then); 12 or fewer keeps `<Key>`. Pages should embed split groups with
-`<!-- c4:HostSupport* -->`.
+- `stripOmitted(md, srcPath)`: removes the region between a line `<!-- site:omit -->` and a line
+  `<!-- /site:omit -->`, markers included, for passages that must not be public. Markers match case-insensitively,
+  with or without inner spaces, and behind blockquote prefixes (`> `). Unclosed, stray-close and nested markers
+  throw; after stripping, any line outside a code fence that still mentions `site:omit` throws (fail closed).
+- `rewriteImages(md, {srcPath, base, root}) -> {md, assets}` re-points relative markdown images to
+  `<base>/docs-assets/<repo-relative path>`; `sync` copies them to `<public>/docs-assets/` (flag `--public`,
+  default `<root>/docs-site/public`; the directory is wiped and rebuilt each run, so it is gitignored). A
+  missing image is an error.
 
 ## check-public-leaks.mjs / embargo.json
 
 `scan(text, denylist) -> [{match, index}]`: `denylist` is an array of regex source strings, compiled with
 flags `gi`; results from all patterns, ordered by index. CLI `node check-public-leaks.mjs --dir DIST
 [--denylist FILE]` (FILE = `{ "patterns": [...] }`, default `embargo.json` beside the script): scans
-`.html .txt .xml .json` recursively; exit 0 clean, exit 1 printing `<path relative to DIST>: <match>` per
-hit, exit 2 for a missing dir. `embargo.json` is provided (already written; tests pin its behaviour,
-including #375, ADR-0120/0121 and any `spec/decisions/` string). "discovery" is only denied as a host (`ssh ... discovery`,
+`.html .txt .xml .json .svg .md .mmd` recursively; exit 0 clean, exit 1 printing `<path relative to DIST>: <match>` per
+hit, exit 2 for a missing dir. `embargo.json` is the embargo list (tests pin its behaviour and derive their
+inputs from it). "discovery" is only denied as a host (`ssh ... discovery`,
 `--context discovery`, `discovery.local`).
 
 ## CI

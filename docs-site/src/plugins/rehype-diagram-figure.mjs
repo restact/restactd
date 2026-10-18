@@ -4,7 +4,7 @@
  * rehype-mermaid replaces a ```mermaid fence with a bare <svg>. A bare <svg> is awkward to style:
  * it is the drawing, so it cannot also be the frame — padding around the drawing, a hairline, a
  * radius, and a scroll container for a diagram wider than the column all belong to something
- * else. This wraps it in one <figure> so theme.css §6 has an element to dress.
+ * else. This wraps it in one <figure> so theme.css (the `.ta-diagram` rules) has an element to dress.
  *
  * THE FIGURE IS `not-content`, and the diagram is unreadable without it. Starlight spaces prose
  * with `.sl-markdown-content :not(…) + :not(…) { margin-top: 1rem }`, and a mermaid label is
@@ -30,13 +30,13 @@
  *
  * THE DRAWING IS NOT INSIDE A LINK. Its labels are real text a screen reader can walk, and a link
  * wrapped round them would be read by its own name instead, hiding all of it. So the click target
- * is a separate, EMPTY overlay anchor laid over the drawing (theme.css §6), `aria-hidden` and out of
+ * is a separate, EMPTY overlay anchor laid over the drawing (theme.css (the `.ta-diagram` rules)), `aria-hidden` and out of
  * the tab order: a mouse convenience only. The two actions under the drawing are the keyboard and
  * screen-reader path, and they sit in a plain `<div>`, not a `<figcaption>`, because a caption
  * would name the figure "Open full size Download SVG".
  *
  * THE SVG CARRIES ITS OWN CORRECTIONS, so the standalone file looks like the inline one. They used
- * to live in theme.css §6, where a standalone copy could not see them; a `<style>` scoped to the
+ * to live in theme.css (the `.ta-diagram` rules), where a standalone copy could not see them; a `<style>` scoped to the
  * drawing's own id and a backdrop `<rect>` now travel inside the `<svg>` (see `ownStyles` below).
  *
  * It builds hast nodes — tag names and property objects — and moves the already-parsed <svg> into
@@ -55,7 +55,7 @@ export const DIAGRAM_DIR = 'diagrams';
 
 /* The corrections every exported diagram needs, scoped to one drawing by its id.
 
-   THE TWO RECTS THE DSL CANNOT REACH. theme.css §1's element styles colour every NODE, but
+   THE TWO RECTS THE DSL CANNOT REACH. the element styles in the generated DSL (from the `--ta-c4-*` tokens in theme.css) colour every NODE, but
    Structurizr's Mermaid exporter writes `fill:#ffffff` for the outer `diagram` subgraph and for
    every boundary subgraph with no style consulted at all — so without these rules the whole
    diagram sits on a white slab. `fill` itself is unwinnable: mermaid emits it inline with
@@ -63,7 +63,7 @@ export const DIAGRAM_DIR = 'diagrams';
    property that the inline declaration never sets, which is why it lands where `fill` cannot.
 
    The outer wrapper additionally strokes itself white; it is the only cluster whose border is
-   hidden, because the boundary rects' own stroke is `--ta-c4-line` and is worth keeping. Matching it
+   hidden, because the boundary rects' own stroke is the `--ta-c4-line` colour and is worth keeping. Matching it
    by the exporter's own subgraph id (`…-diagram`, from `subgraph diagram [...]`) is deliberate: if a
    future exporter renames it, the diagram goes visibly wrong rather than quietly wrong. Re-check
    this on any mermaid or Structurizr bump.

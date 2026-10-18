@@ -451,6 +451,8 @@ export DOCS_SITE DOCS_BASE
 # is the prerequisite because --frozen-lockfile treats it as the contract.
 docs-site/node_modules/.make-stamp: docs-site/pnpm-lock.yaml
 	cd docs-site && pnpm install --frozen-lockfile
+	@# Mermaid fences are drawn by a headless Chromium even with C4_EXPORT=skip.
+	cd docs-site && pnpm exec playwright install chromium
 	touch docs-site/node_modules/.make-stamp
 
 .PHONY: docs-site-install
@@ -467,6 +469,8 @@ c4-validate: c4-gen ## Validate the generated DSL with Structurizr (Docker)
 
 .PHONY: c4-export
 c4-export: c4-gen ## Export the C4 views to Mermaid files under docs-site/build/c4 (Docker)
+	@# A view that no longer exists must not survive from an earlier export.
+	rm -f $(C4_DIR)/structurizr-*.mmd $(C4_DIR)/structurizr-*.svg
 	docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR):/repo" $(STRUCTURIZR_IMAGE) export -workspace /repo/$(C4_DSL) -format mermaid -output /repo/$(C4_DIR)
 
 .PHONY: c4-local

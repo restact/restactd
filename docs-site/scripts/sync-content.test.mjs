@@ -274,3 +274,24 @@ test('embedC4: a wildcard with no match throws in fail mode and shows a placehol
   assert.match(out, /C4 view Nope\* unavailable/);
   assert.doesNotMatch(out, /```mermaid/);
 });
+
+test('stripOmitted: case, spacing and blockquote variants are all markers', () => {
+  for (const [open, close] of [['<!-- SITE:OMIT -->', '<!-- /Site:Omit -->'], ['<!--site:omit-->', '<!--/site:omit-->'], ['<!--   site:omit   -->', '<!--  /site:omit  -->'], ['> <!-- site:omit -->', '> <!-- /site:omit -->'], ['>> <!-- site:omit -->', '>> <!-- /site:omit -->']]) {
+    const out = stripOmitted(`keep\n${open}\n> secret\nmore\n${close}\nend\n`, 'docs/a.md');
+    assert.equal(out, 'keep\nend\n', open);
+  }
+  const alert = stripOmitted('> [!NOTE]\n> shown\n> <!-- site:omit -->\n> hidden\n> <!-- /site:omit -->\n> shown too\n', 'docs/a.md');
+  assert.equal(alert, '> [!NOTE]\n> shown\n> shown too\n');
+});
+
+test('stripOmitted: fails closed on a marker that is not a whole line, but not inside a code fence', () => {
+  assert.throws(() => stripOmitted('text <!-- site:omit --> more\n', 'docs/a.md'), /docs\/a\.md/);
+  assert.throws(() => stripOmitted('<!-- site:omit -->\nx\n<!-- /site:omit --> trailing\n', 'docs/a.md'), /docs\/a\.md/);
+  assert.throws(() => stripOmitted('<!-- site:omit x -->\n', 'docs/a.md'), /docs\/a\.md/);
+  assert.equal(stripOmitted('```md\n<!-- site:omit -->\n```\n', 'docs/a.md'), '```md\n<!-- site:omit -->\n```\n');
+});
+
+test('rewriteLinks: a reference-style link to a decision record throws', () => {
+  assert.throws(() => rw('See [the record][adr].\n\n[adr]: ../../spec/decisions/0001-x.md\n'), /decision record/);
+  assert.equal(rw('See [x][r].\n\n[r]: ../../host/src/lib.rs\n'), `See [x][r].\n\n[r]: ${REPO}/blob/main/host/src/lib.rs\n`);
+});

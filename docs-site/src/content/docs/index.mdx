@@ -21,6 +21,8 @@ JavaScript, Python or any language that compiles to WebAssembly, and call them w
 `POST`. Each call runs in a sandbox under compute, time and memory limits, with only the access it
 was granted and only the authority of its caller.
 
+Build restactd and the JavaScript runner first: see [Install](/start/install/).
+
 ```sh
 cargo run -p restactd                                   # start the server on :8080
 curl -X POST --data-binary @hello.js \

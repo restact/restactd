@@ -12,6 +12,8 @@ const CHECK = path.join(HERE, 'check-public-leaks.mjs');
 const EMBARGO = JSON.parse(fs.readFileSync(path.join(HERE, 'embargo.json'), 'utf8')).patterns;
 const { scan } = await import(pathToFileURL(CHECK).href);
 const hits = (t) => scan(t, EMBARGO);
+// The issue numbers come from the shipped list, so this file never has to state them.
+const IDS = /\(\?:((?:\d+\|)+\d+)\)/.exec(EMBARGO[0])[1].split('|');
 
 test('scan: returns match and index, ordered by index', () => {
   const r = scan('xx foo yy bar', ['bar', 'foo']);
@@ -20,8 +22,8 @@ test('scan: returns match and index, ordered by index', () => {
 });
 
 test('embargo: issue references in every form, word-bounded', () => {
-  for (const n of [195, 213, 230, 291, 292, 295, 307, 310, 311, 375, 407]) {
-    for (const t of [`see #${n}.`, `restactd#${n}`, `restact#${n}`, `github.com/x/y/issues/${n}`, `(#${n})`]) {
+  for (const n of IDS) {
+    for (const t of [`see #${n}.`, `restactd#${n}`, `restact#${n}`, `github.com/x/y/issues/${n}`, `github.com/x/y/pull/${n}`, `(#${n})`]) {
       assert.ok(hits(t).length > 0, t);
     }
   }
@@ -36,11 +38,31 @@ test('embargo: ADR-0120 and ADR-0121, as names and filename prefixes', () => {
 });
 
 test('embargo: any spec/decisions/ path is a leak', () => {
-  for (const t of ['spec/decisions/0001-x.md', 'github.com/o/r/blob/main/spec/decisions/']) assert.ok(hits(t).length > 0, t);
-  for (const t of ['github.com/o/r/tree/main/spec/decisions', 'restactd#408', 'see #409', 'issues/410', 'restact-specs#13', 'stackumi#687',
-    'an event name with a newline crashes the stream', 'event names containing CR/LF break SSE']) assert.ok(hits(t).length > 0, t);
-  for (const t of ['records live in the `spec/decisions/` directory', 'HTTP 408 Request Timeout', 'restact-specs#130', 'name the event in the topic', 'href="#409-object-binding-when-deploying-a-verb"']) assert.deepEqual(hits(t), [], t);
-  assert.deepEqual(hits('the decisions of the spec'), []);
+  for (const t of ['spec/decisions/0001-x.md', 'github.com/o/r/blob/main/spec/decisions/', 'github.com/o/r/tree/main/spec/decisions']) assert.ok(hits(t).length > 0, t);
+  for (const t of ['records live in the `spec/decisions/` directory', 'the decisions of the spec']) assert.deepEqual(hits(t), [], t);
+});
+
+test('embargo: cross-repository references and ADR spellings', () => {
+  for (const t of ['restact-specs#13', 'restact-specs # 13', 'stackumi#687', 'stackumi #687', 'github.com/stackumi/restact-specs/issues/13', 'restact-specs/pull/13',
+    'github.com/stackumi/restactd/issues/687', 'stackumi/pull/687', 'ADR 0120', 'adr-121', 'ADR0121', 'the known gaps', 'a known gap']) {
+    assert.ok(hits(t).length > 0, t);
+  }
+  for (const t of ['restact-specs#130', 'restact-specs/issues/130', 'stackumi#6870', 'ADR-0012', 'ADR 1200', 'HTTP 408 Request Timeout', 'href="#409-object-binding-when-deploying-a-verb"']) {
+    assert.deepEqual(hits(t), [], t);
+  }
+});
+
+test('embargo: the event/topic-name rule fires on each trigger word and on an escaped CR or LF', () => {
+  // Inputs are built from the shipped pattern, not written out in prose.
+  const rule = EMBARGO.find((p) => p.startsWith('\\b(?:event|topic)'));
+  const words = /\\b\(\?:([^)]*)\)\|/.exec(rule)[1].split('|').map((w) => w.replace(/\\\//g, '/').replace('CR/?LF', 'CRLF'));
+  assert.ok(words.length >= 8);
+  for (const subject of ['event name', 'event names', 'topic name', 'topic-name']) {
+    for (const w of words) assert.ok(hits(`the ${subject} ZZ ${w}`).length > 0, `${subject} ${w}`);
+    assert.ok(hits(`the ${subject} ZZ a\\rb`).length > 0, `${subject} escaped`);
+    assert.ok(hits(`the ${subject} ZZ a\\nb`).length > 0, `${subject} escaped n`);
+  }
+  for (const t of ['name the event in the topic', 'the event name is a string', 'a topic name segment', 'the path C:\\data']) assert.deepEqual(hits(t), [], t);
 });
 
 test('embargo: phrases, emails and private hostnames', () => {
@@ -88,6 +110,13 @@ test('CLI: leaks in html/txt/xml/json exit 1, listing file: match; other extensi
   assert.match(o, /sitemap\.xml: restact#407/);
   assert.match(o, /pagefind\/meta\.json: residual risk/);
   assert.doesNotMatch(o, /app\.js|x\.css/);
+});
+
+test('CLI: svg, md and mmd files are scanned too', () => {
+  const d = dist({ 'a.svg': '<text>pathfinder</text>', 'b.md': 'pathfinder', 'c/d.mmd': 'pathfinder' });
+  const o = cli('--dir', d);
+  assert.equal(o.status, 1);
+  for (const f of ['a.svg', 'b.md', 'c/d.mmd']) assert.ok((o.stdout + o.stderr).includes(f), f);
 });
 
 test('CLI: --denylist overrides the default; a missing dir exits 2', () => {
