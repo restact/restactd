@@ -911,7 +911,10 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     // R2) so the create refuses. Drop the whole write if denied
                     // (best-effort commit). No-op when governed-tree-admitted /
                     // gate off / already owned.
-                    if created {
+                    // restact#375: an EXISTING ownerless object (legacy data, no
+                    // `$owner`) is held to the same anchor admission, as on the data
+                    // plane; a no-op without a governing anchor.
+                    if !fresh.contains_key("$owner") {
                         if let Err(e) = ctx.check_creation_gate(&d.object_path, &fresh, principal, false) {
                             // ADR-0100 ruling 9 (2026-09-24, P-1, round-1 fix
                             // B-2(b)): `d.object_path` is the CALLER's written
@@ -932,13 +935,24 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             // path's live HTTP 403 `detail` byte-identically.
                             let object_path_esc = crate::egress::escape_field(&d.object_path);
                             let e = crate::egress::escape_for_audit(&e.to_string()).into_owned();
-                            tracing::warn!(
-                                target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                                "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
-                                object_path_esc
-                            );
+                            if created {
+                                tracing::warn!(
+                                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                                    "warning: dropped bound object.set create of '{}' (governed-tree admission denied: {e})",
+                                    object_path_esc
+                                );
+                            } else {
+                                // restact#375: an existing ownerless object, not a creation.
+                                tracing::warn!(
+                                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                                    "warning: dropped bound object.set write to '{}' (governed-tree admission denied: {e})",
+                                    object_path_esc
+                                );
+                            }
                             return Ok(());
                         }
+                    }
+                    if created {
                         // ADR-0094 amendment item 6 / restact#327: the connector birth
                         // rule, after the admission gate above. A bound `set` never
                         // carries `$policy` (R2), so a create under the declared

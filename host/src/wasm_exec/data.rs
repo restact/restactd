@@ -2002,6 +2002,33 @@ impl ExecCtx {
         Ok(shared)
     }
 
+    /// restact#375: a bound write to an EXISTING but ownerless object (legacy data
+    /// with no `$owner`; ADR-0111 reads its owner as `anonymous`) is governed by the
+    /// same anchor admission the data plane applies to it (`check_creation_gate`
+    /// treats an ownerless object as unowned): a marked anchor's `write` policy must
+    /// admit the caller. With no governing anchor it stays writable, as before. A
+    /// true creation (empty attrs, or `pending_create`) is left to the commit-time
+    /// creation gate.
+    fn existing_ownerless_gate(
+        &self,
+        object_path: &str,
+        instance_attrs: &BTreeMap<String, String>,
+        principal: &Principal,
+        pending_create: bool,
+    ) -> Result<(), Deny> {
+        if pending_create || instance_attrs.is_empty() || instance_attrs.contains_key("$owner") {
+            return Ok(());
+        }
+        self.check_creation_gate(object_path, instance_attrs, principal, false)
+            .map_err(|e| match e {
+                InvokeError::Unavailable(detail) => Deny::Refused { code: "unavailable".to_string(), detail },
+                // The data plane answers 404 when the caller may not even read under the
+                // anchor (oracle avoidance); the verb plane answers 403 for both, with a
+                // message that names nothing about the anchor.
+                _ => Deny::Forbidden(format!("'{}' may not write '{object_path}'", principal.label())),
+            })
+    }
+
     /// The connector birth rule (ADR-0094) for a verb-tier write, which never
     /// carries `$policy` (R2): a CREATE under the declared connector prefix refuses.
     /// Inert unless `RESTACT_EGRESS_CONNECTOR_PREFIX` is configured.
@@ -2084,6 +2111,7 @@ impl ExecCtx {
                 let acl_owner = if p.scope == PropScope::Shared {
                     decl_owner
                 } else {
+                    self.existing_ownerless_gate(object_path, instance_attrs, principal, pending_create)?;
                     let eff = instance_attrs
                         .contains_key("$owner")
                         .then(|| self.effective_object_policy(object_path, instance_attrs));
@@ -2125,6 +2153,7 @@ impl ExecCtx {
                 // verb-bound `object.set` write gate on an undeclared
                 // property, mirroring `check_object_write`'s span for the
                 // data-plane's own version of the SAME decision.
+                self.existing_ownerless_gate(object_path, instance_attrs, principal, pending_create)?;
                 let eff = instance_attrs
                     .contains_key("$owner")
                     .then(|| self.effective_object_policy(object_path, instance_attrs));
@@ -2797,8 +2826,10 @@ fn cached_object_write_allowed(
 /// The ONE object-grant decision for a data member write (ruling 124, restact#284),
 /// shared by the declared and undeclared arms of both write cores so they cannot
 /// drift. An object with a recorded `$owner` admits only what its EFFECTIVE
-/// `$policy.write` admits; an unowned object admits (first-writer-owns, and the
-/// creation gate decides a creating write). `effective` is `None` only when
+/// `$policy.write` admits; an unowned object admits HERE (first-writer-owns, and the
+/// creation gate decides a creating write). An EXISTING ownerless object under a
+/// governing anchor is refused by `existing_ownerless_gate` (the data plane's
+/// `check_creation_gate`) before this runs (restact#375). `effective` is `None` only when
 /// `current` has no `$owner` (the caller skips resolving the policy then).
 fn data_member_object_grant(
     current: &BTreeMap<String, String>,
@@ -3718,7 +3749,7 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -3771,14 +3802,14 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
         let wc = match word_count_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) word_count.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
                 return;
             }
         };
@@ -3841,7 +3872,7 @@ mod tests {
         let js_runner = match js_runner_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) js-runner.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -3907,14 +3938,14 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
         let js_runner = match js_runner_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) js-runner.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -6146,6 +6177,53 @@ mod tests {
         let after = exec.ctx.store.get_attrs("doc/1").expect("attrs");
         assert_eq!(after.get("pub").map(String::as_str), Some("x"));
         assert_eq!(after.get("$owner").map(String::as_str), Some("bob"));
+    }
+
+    /// restact#375, the commit-time backstop (`persist_object_data`): a bound write to an
+    /// EXISTING ownerless object passes the per-call gate while nothing governs it, then a
+    /// governing anchor (write: alice only) appears before the commit. The commit must drop
+    /// bob's write. Reverting the backstop's `!fresh.contains_key("$owner")` to `created`
+    /// lands the write and fails this test.
+    #[test]
+    fn s375_commit_backstop_drops_a_write_to_an_ownerless_object_a_new_anchor_governs() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let mut exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.set_policy_inheritance(true);
+        let mk = || {
+            verb_owned_by(
+                "carol",
+                acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public),
+            )
+        };
+        exec.ctx.registry.insert("doc/1", "edit", mk());
+        let dv = mk();
+        let mut legacy = BTreeMap::new();
+        legacy.insert("note".to_string(), "legacy".to_string());
+        exec.ctx.store.put_attrs("doc/1", &legacy).expect("seed ownerless");
+        let mut d = super::load_object_snapshot(&exec.ctx, "doc/1", "doc/1", &dv, &bob());
+        assert!(
+            matches!(
+                exec.ctx.buffered_prop_write_check(
+                    "doc/1", &d.instance_attrs, &d.shared_attrs, "doc/1", &bob(), "pub", false,
+                ),
+                Ok(false)
+            ),
+            "ungoverned, the per-call gate passes"
+        );
+        d.instance_attrs.insert("pub".into(), "x".into());
+        d.wrote_instance.insert("pub".into());
+        // The anchor appears between the per-call gate and the commit.
+        let mut anchor = BTreeMap::new();
+        anchor.insert("$owner".to_string(), "alice".to_string());
+        anchor.insert(
+            "$policy".to_string(),
+            r#"{"read":["public"],"write":["sub:alice"],"inherit":true}"#.to_string(),
+        );
+        exec.ctx.store.put_attrs("doc", &anchor).expect("seed anchor");
+        super::persist_object_data(&exec.ctx, &d, &bob());
+        let after = exec.ctx.store.get_attrs("doc/1").expect("attrs");
+        assert!(!after.contains_key("pub"), "bob's write must be dropped at commit: {after:?}");
+        assert_eq!(after.get("note").map(String::as_str), Some("legacy"));
     }
 
     /// #284 (e) + F2: `get-at`'s SHARED arm must also apply the addressed object's
