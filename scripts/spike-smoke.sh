@@ -143,6 +143,7 @@ if ! curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1; then
 fi
 
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental deploys only; the bound probes (slow:op, js/py loop, recursion, heap) keep the 2 s default (restact#342)
 # MOD-T8: the JSON content-type header used across the data-plane/object sections.
 # Set unconditionally (under `set -u`) — it was previously assigned ONLY inside the
 # JS/Python runner-gated blocks, so a fresh checkout without either runner aborted
@@ -169,26 +170,26 @@ check_code "unknown verb"           404    -X POST --data-binary x "$B/v1/no:suc
 check_code "forged Host refused (ADR-0117)" 403 -H 'Host: evil.example' "$B/v1"
 
 say "Upload pipeline (untrusted code)"
-check_code "upload demo -> text:wc" 201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc"
+check_code "upload demo -> text:wc" 201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc&$WALL"
 check_body "uploaded verb runs"     "5"    -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
 # ADR-0060 regression guard: on an anonymous-open host, re-deploying an already
 # registered route as the SAME (anonymous) caller stays unchanged — anonymous
 # matches the existing registration's owner, so redeploy succeeds and `exec=`
 # is honored exactly as a fresh deploy.
-check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc&exec=owner"
+check_code "re-upload text:wc (anonymous redeploy unchanged)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc&exec=owner&$WALL"
 check_body "re-uploaded verb still runs (anon owner-execute)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/text:wc"
 # ADR-0108 (Task 7): D2 strict exec; D5/D13 tokens. The born policy itself is
 # unobservable on this anonymous-open host (D6), so only the observable parts.
-check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:bogus&exec=bogus"
-check_code "empty exec refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:empty&exec="
-check_code "exec=public upload (ADR-0108 D2)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub&exec=public"
+check_code "exec=bogus refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:bogus&exec=bogus&$WALL"
+check_code "empty exec refused (ADR-0108 D2)" 400 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:empty&exec=&$WALL"
+check_code "exec=public upload (ADR-0108 D2)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub&exec=public&$WALL"
 check_body "exec=public verb runs (anonymous-open)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/bp:pub"
-check_code "fresh upload without exec (ADR-0108 D1)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:fresh"
+check_code "fresh upload without exec (ADR-0108 D1)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=bp:fresh&$WALL"
 check_body "born-private verb still runs on an anonymous-open host (D6)" "5" -X POST --data-binary 'count a b c d e' "$B/v1/bp:fresh"
 check_body "discovery advertises verb-private-default" "verb-private-default" "$B/.well-known/restact"
 check_body "discovery advertises verb-reference-deployment" "verb-reference-deployment" "$B/.well-known/restact"
-check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub"
-check_code "other precondition on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub"
+check_code "create-only on existing route -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub&$WALL"
+check_code "other precondition on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:pub&$WALL"
 # ADR-0108 D8-D12 (Task 7c): conditional verb management.
 check_body "discovery advertises verb-conditional-requests (ADR-0108 D12)" "verb-conditional-requests" "$B/.well-known/restact"
 check_header "GET policy carries ETag (ADR-0108 D8)" "etag" "$B/v1/bp:pub/policy"
@@ -203,10 +204,10 @@ HEAD_SHA="$(curl -gs -o /dev/null -D - "$B/v1/bp:pub/code" | awk 'tolower($1)=="
 check_code "stale If-Match on rollback -> 412 (ADR-0108 D9)" 412 -X POST -H 'Content-Type: application/json' -H 'If-Match: "stale"' --data "{\"sha256\":\"$HEAD_SHA\"}" "$B/v1/bp:pub/rollback"
 check_code "stale If-Match on DELETE code -> 412 (ADR-0108 D9)" 412 -X DELETE -H 'If-Match: "stale"' "$B/v1/bp:pub/code"
 check_code "verb survives a refused conditional DELETE" 200 "$B/v1/bp:pub/code"
-check_code "create-only on a fresh route -> 201 (ADR-0108 D10)" 201 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once"
-check_code "create-only again -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once"
-check_code "other If-None-Match on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-None-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once"
-check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1/modules?verb=evil:net"
+check_code "create-only on a fresh route -> 201 (ADR-0108 D10)" 201 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once&$WALL"
+check_code "create-only again -> 412 (ADR-0108 D10)" 412 -X POST -H 'If-None-Match: *' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once&$WALL"
+check_code "other If-None-Match on POST /v1/modules -> 400 (ADR-0108 D10)" 400 -X POST -H 'If-None-Match: "x"' --data-binary @"$DEMO" "$B/v1/modules?verb=bp:once&$WALL"
+check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1/modules?verb=evil:net&$WALL"
 # ADR-0082: the accepted wasm proposal surface is PINNED — a component whose
 # core module uses the gc proposal (default-on in wasmtime 47+) is refused as
 # invalid-component, like any malformed upload. The probe is the wat-compiled
@@ -214,11 +215,11 @@ check_code "wasi:sockets rejected"  403    -X POST --data-binary @"$NET"  "$B/v1
 # embedded base64 so the check needs no toolchain at run time.
 GC_PROBE="$(mktemp)"
 printf '%s' "AGFzbQ0AAQABGgBhc20BAAAAAQUBYAABbgMCAQAKBQEDAAAL" | base64 -d > "$GC_PROBE"
-check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc"
-check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc"
+check_code "gc-proposal upload rejected (ADR-0082)" 400 -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
+check_body "gc-proposal rejection is invalid-component" "invalid-component" -X POST --data-binary @"$GC_PROBE" "$B/v1/modules?verb=evil:gc&$WALL"
 
 say "Routing & method taxonomy (function=GET, action=POST)"
-check_code "upload text:wc2 (function)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc2&kind=function"
+check_code "upload text:wc2 (function)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=text:wc2&kind=function&$WALL"
 check_body "GET a function works"    "3"    -X GET  --data-binary 'count a b c' "$B/v1/text:wc2"
 # GET functions are cacheable: carry an ETag, and a matching If-None-Match -> 304 (M-perf3).
 check_header "GET function carries ETag" "etag" -X GET --data-binary 'count a b c' "$B/v1/text:wc2"
@@ -231,13 +232,13 @@ check_code "GET an action  -> 405"   405    -X GET  --data-binary 'count a b c' 
 check_body "GET function reads ?input" "3" -X GET "$B/v1/text:wc2?input=count%20a%20b%20c"
 check_body "body beats ?input"         "2" -X GET --data-binary 'count a b' "$B/v1/text:wc2?input=count%20a%20b%20c"
 # Bound-verb {id} pattern matching: docs/{id}:wc matches docs/42:wc.
-check_code "upload docs/{id}:wc (fn)" 201   -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=docs/{id}:wc&kind=function"
+check_code "upload docs/{id}:wc (fn)" 201   -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=docs/{id}:wc&kind=function&$WALL"
 check_body "bound-verb {id} match"   "bound-ok" -X GET --data-binary 'echo bound-ok' "$B/v1/docs/42:wc"
 # Ancestor resolution: ping defined on `docs`, invoked on `docs/42`.
-check_code "upload docs:ping (fn)"   201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=docs:ping&kind=function"
+check_code "upload docs:ping (fn)"   201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=docs:ping&kind=function&$WALL"
 check_body "ancestor resolution"     "ok"   -X GET  --data-binary 'echo ok' "$B/v1/docs/42:ping"
 # Unbound verb at the service root (/:verb).
-check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=:bulkPing"
+check_code "upload :bulkPing"        201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=:bulkPing&$WALL"
 check_body "unbound root verb"       "hey"  -X POST --data-binary 'echo hey' "$B/v1/:bulkPing"
 
 say "ADR-0108 D7: readers:<path> verb-policy matcher (live, fails closed)"
@@ -245,14 +246,14 @@ say "ADR-0108 D7: readers:<path> verb-policy matcher (live, fails closed)"
 # (200); once the object's read policy no longer admits it the SAME verb refuses
 # (401 for an anonymous caller, 403 for an authenticated one), with no redeploy.
 check_code "PUT readers object (public read)" 204 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["public"],"write":["owner"],"delete":["owner"]}}' "$B/v1/rdr/ws"
-check_code "upload rdr:run" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=rdr:run&exec=owner"
+check_code "upload rdr:run" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=rdr:run&exec=owner&$WALL"
 check_code "PUT policy execute readers:rdr/ws" 204 -X PUT -H "$JA" --data-binary '{"execute":["readers:rdr/ws"]}' "$B/v1/rdr:run/policy"
 check_code "granted reader invokes readers: verb" 200 -X POST --data-binary 'echo hi' "$B/v1/rdr:run"
 check_code "PUT readers object (read revoked)" 204 -X PUT -H "$JA" --data-binary '{"n":"1","$policy":{"read":["sub:nobody"],"write":["owner"],"delete":["owner"]}}' "$B/v1/rdr/ws"
 check_code "non-reader refused on the next call (live)" 401 -X POST --data-binary 'echo hi' "$B/v1/rdr:run"
 
 say "Verb-property management plane (code/policy/meta; anonymous owner)"
-check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function&exec=public"
+check_code "upload mgmt:op (function)"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=mgmt:op&kind=function&exec=public&$WALL"
 check_code "GET :verb/code -> 200"       200 -X GET "$B/v1/mgmt:op/code"
 check_code "conditional GET (If-None-Match *) -> 304" 304 -X GET -H 'If-None-Match: *' "$B/v1/mgmt:op/code"
 check_body "GET :verb/meta kind=function" "function" -X GET "$B/v1/mgmt:op/meta"
@@ -269,12 +270,12 @@ check_code "DELETE code -> 204"          204 -X DELETE "$B/v1/mgmt:op/code"
 check_code "GET deleted verb code -> 404" 404 -X GET "$B/v1/mgmt:op/code"
 
 say "ADR-0102: verb description (declared at deploy, carried in discovery)"
-check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText&description=Counts%20the%20words."
+check_code "upload desc:hasText (with description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText&description=Counts%20the%20words.&$WALL"
 check_body "description reaches discovery" '"description":"Counts the words."' "$B/.well-known/restact"
 check_body "description reaches :meta"     '"description":"Counts the words."' -X GET "$B/v1/desc:hasText/meta"
 # A POST replacement WITHOUT the parameter re-declares every deploy-time
 # profile field (exactly like `produces`) — the description clears.
-check_code "redeploy desc:hasText (no description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText"
+check_code "redeploy desc:hasText (no description)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=desc:hasText&$WALL"
 check_json "description gone from discovery after redeploy" \
   "'description' not in next(v['verb'] for v in d['verbs'] if v['route'] == 'desc:hasText')" \
   "$B/.well-known/restact"
@@ -283,9 +284,9 @@ check_json "description gone from :meta after redeploy" \
   "$B/v1/desc:hasText/meta"
 
 say "Clean examples: word-count (function) + summarize (action composes it)"
-check_code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=docs:wordCount&kind=function"
+check_code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=docs:wordCount&kind=function&$WALL"
 check_body "wordCount counts 5"      "5"    -X GET --data-binary 'the quick brown fox jumps' "$B/v1/docs:wordCount"
-check_code "upload docs:summarize (action, composes)" 201 -X POST --data-binary @"$SUM" "$B/v1/modules?verb=docs:summarize&calls=docs:wordCount"
+check_code "upload docs:summarize (action, composes)" 201 -X POST --data-binary @"$SUM" "$B/v1/modules?verb=docs:summarize&calls=docs:wordCount&$WALL"
 check_body "summarize composes wordCount" "summary (5 words)" -X POST --data-binary 'the quick brown fox jumps' "$B/v1/docs:summarize"
 
 say "Wall-clock epoch timeout (high fuel, short wall -> epoch fires before fuel)"
@@ -294,21 +295,21 @@ check_code "epoch deadline kills loop" 408 -X POST --data-binary 'loop'    "$B/v
 
 say "Composition"
 check_body "1-level compose"        "via demo:other: hi"   -X POST --data-binary 'call demo:other echo hi' "$B/v1/demo:run"
-check_code "upload wrap:a"          201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=wrap:a&calls=demo:run"
+check_code "upload wrap:a"          201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=wrap:a&calls=demo:run&$WALL"
 check_body "2-level compose"        "via demo:run: via demo:other: deep" -X POST --data-binary 'call demo:run call demo:other echo deep' "$B/v1/wrap:a"
 # Composition errors must surface with the FROZEN restact_code + HTTP status
 # (draft §Errors), even though they originate in a sub-invocation that
 # round-trips through the guest: not-declared->403, cycle->508, sub-cpu->429.
 check_body "undeclared call denied" "not-declared"         -X POST --data-binary 'call demo:run x' "$B/v1/demo:other"
 check_code "undeclared -> 403"      403    -X POST --data-binary 'call demo:run x' "$B/v1/demo:other"
-check_code "upload loopy:a"         201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=loopy:a&calls=loopy:a"
+check_code "upload loopy:a"         201    -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=loopy:a&calls=loopy:a&$WALL"
 check_body "cycle code"             "composition-cycle"    -X POST --data-binary 'call loopy:a echo hi' "$B/v1/loopy:a"
 check_code "cycle -> 508"           508    -X POST --data-binary 'call loopy:a echo hi' "$B/v1/loopy:a"
 check_body "sub-verb CPU limit"     "cpu-budget"           -X POST --data-binary 'call demo:other loop' "$B/v1/demo:run"
 check_code "sub-verb cpu -> 429"    429    -X POST --data-binary 'call demo:other loop' "$B/v1/demo:run"
 # E-3 attenuation: a verb whose code imports compose but is GRANTED no compose
 # (compose=deny) cannot compose, even though the call edge is declared.
-check_code "upload noco:run (compose denied)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=noco:run&calls=demo:other&compose=deny"
+check_code "upload noco:run (compose denied)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=noco:run&calls=demo:other&compose=deny&$WALL"
 check_body "attenuated: compose not granted" "forbidden" -X POST --data-binary 'call demo:other echo hi' "$B/v1/noco:run"
 check_code "attenuated -> 403"      403    -X POST --data-binary 'call demo:other echo hi' "$B/v1/noco:run"
 
@@ -345,16 +346,16 @@ if [ -f "$RUNNER" ] && [ -f site/examples/counter.js ]; then
   JS='Content-Type: text/javascript'; JA='Content-Type: application/json'
   Q='&kind=action&lang=text/javascript'
   # shared: one `count` across all {id} instances.
-  check_code "deploy dp/{id}:bump (js)" 201 -X POST -H "$JS" --data-binary "$CJS" "$B/v1/modules?verb=dp/{id}:bump$Q"
+  check_code "deploy dp/{id}:bump (js)" 201 -X POST -H "$JS" --data-binary "$CJS" "$B/v1/modules?verb=dp/{id}:bump$Q&$WALL"
   check_code "declare count shared -> 204"  204 -X PUT -H "$JA" -d '[{"name":"count","scope":"shared"}]' "$B/v1/dp/{id}:bump/props"
   check_body "shared dp/1 -> count 1"       '"count":1' -X POST "$B/v1/dp/1:bump"
   check_body "shared dp/2 -> count 2 (shared across ids)" '"count":2' -X POST "$B/v1/dp/2:bump"
   # instance (undeclared): independent per id (regression).
-  check_code "deploy dpi/{id}:bump (js)" 201 -X POST -H "$JS" --data-binary "$CJS" "$B/v1/modules?verb=dpi/{id}:bump$Q"
+  check_code "deploy dpi/{id}:bump (js)" 201 -X POST -H "$JS" --data-binary "$CJS" "$B/v1/modules?verb=dpi/{id}:bump$Q&$WALL"
   check_body "instance dpi/1 -> count 1"    '"count":1' -X POST "$B/v1/dpi/1:bump"
   check_body "instance dpi/2 -> count 1 (independent)" '"count":1' -X POST "$B/v1/dpi/2:bump"
   # final: a second write to a write-once property -> 409 property-final.
-  check_code "deploy dpf/{id}:bump (js)" 201 -X POST -H "$JS" --data-binary "$CJS" "$B/v1/modules?verb=dpf/{id}:bump$Q"
+  check_code "deploy dpf/{id}:bump (js)" 201 -X POST -H "$JS" --data-binary "$CJS" "$B/v1/modules?verb=dpf/{id}:bump$Q&$WALL"
   check_code "declare count final -> 204"   204 -X PUT -H "$JA" -d '[{"name":"count","final":true}]' "$B/v1/dpf/{id}:bump/props"
   check_code "final 1st bump -> 200"        200 -X POST "$B/v1/dpf/3:bump"
   check_code "final 2nd bump -> 409"        409 -X POST "$B/v1/dpf/3:bump"
@@ -369,22 +370,22 @@ if [ -f "$RUNNER" ]; then
   check_body "discovery advertises source-languages"       "source-languages" "$B/.well-known/restact"
   check_body "accepted languages include text/javascript"  "text/javascript"  "$B/.well-known/restact"
   check_body "bootstrapped js hello greets"                "Hello, Ada!"      "$B/v1/hello:greet?input=Ada"
-  check_code "deploy js function -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "js:"+i;}' "$B/v1/modules?verb=jst:echo&kind=function&lang=text/javascript"
+  check_code "deploy js function -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){return "js:"+i;}' "$B/v1/modules?verb=jst:echo&kind=function&lang=text/javascript&$WALL"
   check_body "invoke js function"        "js:hey"  "$B/v1/jst:echo?input=hey"
   check_header "GET :code default is JS source"     "text/javascript"  "$B/v1/jst:echo/code"
   check_header "GET :code Accept wasm is component" "application/wasm" -H 'Accept: application/wasm' "$B/v1/jst:echo/code"
-  check_code "deploy throwing js -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(){throw new Error("boom");}' "$B/v1/modules?verb=jst:boom&kind=function&lang=text/javascript"
+  check_code "deploy throwing js -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(){throw new Error("boom");}' "$B/v1/modules?verb=jst:boom&kind=function&lang=text/javascript&$WALL"
   check_body "invoke throwing js -> script-error" "script-error" "$B/v1/jst:boom?input=x"
-  check_code "unsupported language -> 415" 415 -X POST -H 'Content-Type: text/x-bogus' --data-binary 'x' "$B/v1/modules?verb=bog:us&kind=function&lang=text/x-bogus"
+  check_code "unsupported language -> 415" 415 -X POST -H 'Content-Type: text/x-bogus' --data-binary 'x' "$B/v1/modules?verb=bog:us&kind=function&lang=text/x-bogus&$WALL"
   # Compile-only syntax check at upload (ADR-0024): a parse error is rejected at
   # deploy; a valid-but-buggy script deploys and fails only at invoke.
-  check_code "syntax error rejected at upload -> 422" 422 -X POST -H "$JS" --data-binary 'function invoke(x){ return ' "$B/v1/modules?verb=jst:broken&kind=function&lang=text/javascript"
-  check_body "syntax error reports invalid-source" "invalid-source" -X POST -H "$JS" --data-binary 'function invoke(x){ return ' "$B/v1/modules?verb=jst:broken2&kind=function&lang=text/javascript"
-  check_code "runtime-only error still deploys -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(x){ return nope.y; }' "$B/v1/modules?verb=jst:rt&kind=function&lang=text/javascript"
+  check_code "syntax error rejected at upload -> 422" 422 -X POST -H "$JS" --data-binary 'function invoke(x){ return ' "$B/v1/modules?verb=jst:broken&kind=function&lang=text/javascript&$WALL"
+  check_body "syntax error reports invalid-source" "invalid-source" -X POST -H "$JS" --data-binary 'function invoke(x){ return ' "$B/v1/modules?verb=jst:broken2&kind=function&lang=text/javascript&$WALL"
+  check_code "runtime-only error still deploys -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(x){ return nope.y; }' "$B/v1/modules?verb=jst:rt&kind=function&lang=text/javascript&$WALL"
   check_body "runtime error surfaces at invoke" "script-error" "$B/v1/jst:rt?input=x"
   # H1 regression: a host error the script CATCHES and replaces must surface as the
   # script's own throw (script-error), not leak the swallowed capability code.
-  check_code "deploy swallow-then-throw -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ try { compose("nope:nope", i); } catch(e) {} throw new Error("after-catch"); }' "$B/v1/modules?verb=jst:swallow&kind=action&lang=text/javascript"
+  check_code "deploy swallow-then-throw -> 201" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ try { compose("nope:nope", i); } catch(e) {} throw new Error("after-catch"); }' "$B/v1/modules?verb=jst:swallow&kind=action&lang=text/javascript&$WALL"
   check_body "swallowed host error not leaked -> script-error" "script-error" -X POST "$B/v1/jst:swallow" --data 'x'
 else
   skip_or_fail "JavaScript tier — JS runner unavailable (run scripts/build-js-runner.sh)"
@@ -400,25 +401,25 @@ if [ -f "$RUNNER" ]; then
   # compose is gated by allowed_calls: an UNDECLARED target is denied (not-declared
   # -> 403) — and the SAME script with the target declared composes fine, proving
   # it is gated, not blanket-blocked.
-  check_code "deploy jc:nocall (composes; calls= omitted)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return compose("jst:echo", i); }' "$M?verb=jc:nocall&kind=action&lang=text/javascript"
+  check_code "deploy jc:nocall (composes; calls= omitted)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ return compose("jst:echo", i); }' "$M?verb=jc:nocall&kind=action&lang=text/javascript&$WALL"
   check_code "js undeclared compose -> 403"          403 -X POST --data 'x' "$B/v1/jc:nocall"
   check_body "js undeclared compose -> not-declared" "not-declared" -X POST --data 'x' "$B/v1/jc:nocall"
-  check_code "deploy jc:cancall (calls=jst:echo)"    201 -X POST -H "$JS" --data-binary 'function invoke(i){ return compose("jst:echo", i); }' "$M?verb=jc:cancall&kind=action&calls=jst:echo&lang=text/javascript"
+  check_code "deploy jc:cancall (calls=jst:echo)"    201 -X POST -H "$JS" --data-binary 'function invoke(i){ return compose("jst:echo", i); }' "$M?verb=jc:cancall&kind=action&calls=jst:echo&lang=text/javascript&$WALL"
   check_body "js declared compose runs callee (gated, not blocked)" "js:hey" -X POST --data 'hey' "$B/v1/jc:cancall"
   # object data is gated by the grant: object=deny withholds it -> forbidden (403).
-  check_code "deploy jo:noobj (object=deny)"         201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.set("k","v"); return "ok"; }' "$M?verb=jo:noobj&kind=action&object=deny&lang=text/javascript"
+  check_code "deploy jo:noobj (object=deny)"         201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.set("k","v"); return "ok"; }' "$M?verb=jo:noobj&kind=action&object=deny&lang=text/javascript&$WALL"
   check_code "js object write denied -> 403"         403 -X POST --data 'x' "$B/v1/jo:noobj"
   check_body "js object write denied -> forbidden"   "forbidden" -X POST --data 'x' "$B/v1/jo:noobj"
 
   # ADR-0033: object introspection (obj.shape) + cross-object write (obj.setAt).
   JA='Content-Type: application/json'
-  check_code "deploy cat:probe (js obj.shape)"       201 -X POST -H "$JS" --data-binary 'function invoke(i){ return JSON.stringify(obj.shape()); }' "$M?verb=cat:probe&kind=action&lang=text/javascript"
+  check_code "deploy cat:probe (js obj.shape)"       201 -X POST -H "$JS" --data-binary 'function invoke(i){ return JSON.stringify(obj.shape()); }' "$M?verb=cat:probe&kind=action&lang=text/javascript&$WALL"
   check_code "seed object cat"                       204 -X PUT -H "$JA" -d '{"title":"x"}' "$B/v1/cat"
   check_code "seed child cat/sub"                    204 -X PUT -H "$JA" -d '{"y":"1"}' "$B/v1/cat/sub"
   check_body "js shape lists a property"             "title"   -X POST --data 'x' "$B/v1/cat:probe"
   check_body "js shape lists a child object"         "cat/sub" -X POST --data 'x' "$B/v1/cat:probe"
   check_body "js shape lists a verb name"            "probe"   -X POST --data 'x' "$B/v1/cat:probe"
-  check_code "deploy jsa:writer (js obj.setAt)"      201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.setAt("tgt","note", i); return "ok"; }' "$M?verb=jsa:writer&kind=action&lang=text/javascript"
+  check_code "deploy jsa:writer (js obj.setAt)"      201 -X POST -H "$JS" --data-binary 'function invoke(i){ obj.setAt("tgt","note", i); return "ok"; }' "$M?verb=jsa:writer&kind=action&lang=text/javascript&$WALL"
   check_code "js setAt writes a foreign object -> 200" 200 -X POST --data 'hello' "$B/v1/jsa:writer"
   check_body "the foreign object got the value"      "hello" "$B/v1/tgt"
 
@@ -474,17 +475,17 @@ if [ -f "$PYRUNNER" ]; then
   PY='Content-Type: text/x-python'
   check_body "accepted languages include text/x-python"   "text/x-python"  "$B/.well-known/restact"
   check_body "bootstrapped py hello greets"               "Hello, Ada!"    "$B/v1/hello-py:greet?input=Ada"
-  check_code "deploy py function -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "py:"+i' "$B/v1/modules?verb=pyt:echo&kind=function&lang=text/x-python"
+  check_code "deploy py function -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return "py:"+i' "$B/v1/modules?verb=pyt:echo&kind=function&lang=text/x-python&$WALL"
   check_body "invoke py function"        "py:hey"  "$B/v1/pyt:echo?input=hey"
   check_header "GET :code default is Python source"  "text/x-python"    "$B/v1/pyt:echo/code"
   check_header "GET :code Accept wasm is component"  "application/wasm" -H 'Accept: application/wasm' "$B/v1/pyt:echo/code"
-  check_code "deploy raising py -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): raise Exception("boom")' "$B/v1/modules?verb=pyt:boom&kind=function&lang=text/x-python"
+  check_code "deploy raising py -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): raise Exception("boom")' "$B/v1/modules?verb=pyt:boom&kind=function&lang=text/x-python&$WALL"
   check_body "invoke raising py -> script-error" "script-error" "$B/v1/pyt:boom?input=x"
   # Parse-only syntax check at upload (ADR-0025): a parse error is rejected at
   # deploy; a valid-but-buggy script deploys and fails only at invoke.
-  check_code "py syntax error rejected at upload -> 422" 422 -X POST -H "$PY" --data-binary 'def invoke(i:' "$B/v1/modules?verb=pyt:broken&kind=function&lang=text/x-python"
-  check_body "py syntax error reports invalid-source" "invalid-source" -X POST -H "$PY" --data-binary 'def invoke(i:' "$B/v1/modules?verb=pyt:broken2&kind=function&lang=text/x-python"
-  check_code "py runtime-only error still deploys -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return nope.y' "$B/v1/modules?verb=pyt:rt&kind=function&lang=text/x-python"
+  check_code "py syntax error rejected at upload -> 422" 422 -X POST -H "$PY" --data-binary 'def invoke(i:' "$B/v1/modules?verb=pyt:broken&kind=function&lang=text/x-python&$WALL"
+  check_body "py syntax error reports invalid-source" "invalid-source" -X POST -H "$PY" --data-binary 'def invoke(i:' "$B/v1/modules?verb=pyt:broken2&kind=function&lang=text/x-python&$WALL"
+  check_code "py runtime-only error still deploys -> 201" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return nope.y' "$B/v1/modules?verb=pyt:rt&kind=function&lang=text/x-python&$WALL"
   check_body "py runtime error surfaces at invoke" "script-error" "$B/v1/pyt:rt?input=x"
   # H1 regression: a host error the script CATCHES and replaces must surface as the
   # script's own raise (script-error), not leak the swallowed capability code.
@@ -493,7 +494,7 @@ if [ -f "$PYRUNNER" ]; then
         compose("nope:nope", i)
     except Exception:
         pass
-    raise Exception("after-catch")' "$B/v1/modules?verb=pyt:swallow&kind=action&lang=text/x-python"
+    raise Exception("after-catch")' "$B/v1/modules?verb=pyt:swallow&kind=action&lang=text/x-python&$WALL"
   check_body "py swallowed host error not leaked -> script-error" "script-error" -X POST "$B/v1/pyt:swallow" --data 'x'
 else
   skip_or_fail_py "Python tier — Python runner unavailable (run scripts/build-py-runner.sh)"
@@ -503,26 +504,26 @@ say "Python capability gating + resource bounds (ADR-0025)"
 if [ -f "$PYRUNNER" ]; then
   PY='Content-Type: text/x-python'; M="$B/v1/modules"
   # Same per-verb gates as a wasm/JS verb — no Python-specific deny-default.
-  check_code "deploy pc:nocall (composes; calls= omitted)" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return compose("pyt:echo", i)' "$M?verb=pc:nocall&kind=action&lang=text/x-python"
+  check_code "deploy pc:nocall (composes; calls= omitted)" 201 -X POST -H "$PY" --data-binary 'def invoke(i): return compose("pyt:echo", i)' "$M?verb=pc:nocall&kind=action&lang=text/x-python&$WALL"
   check_code "py undeclared compose -> 403"          403 -X POST --data 'x' "$B/v1/pc:nocall"
   check_body "py undeclared compose -> not-declared" "not-declared" -X POST --data 'x' "$B/v1/pc:nocall"
-  check_code "deploy pc:cancall (calls=pyt:echo)"    201 -X POST -H "$PY" --data-binary 'def invoke(i): return compose("pyt:echo", i)' "$M?verb=pc:cancall&kind=action&calls=pyt:echo&lang=text/x-python"
+  check_code "deploy pc:cancall (calls=pyt:echo)"    201 -X POST -H "$PY" --data-binary 'def invoke(i): return compose("pyt:echo", i)' "$M?verb=pc:cancall&kind=action&calls=pyt:echo&lang=text/x-python&$WALL"
   check_body "py declared compose runs callee (gated, not blocked)" "py:hey" -X POST --data 'hey' "$B/v1/pc:cancall"
   # object data is gated by the grant: object=deny withholds it -> forbidden (403).
   check_code "deploy po:noobj (object=deny)"         201 -X POST -H "$PY" --data-binary 'def invoke(i):
     obj.set("k", "v")
-    return "ok"' "$M?verb=po:noobj&kind=action&object=deny&lang=text/x-python"
+    return "ok"' "$M?verb=po:noobj&kind=action&object=deny&lang=text/x-python&$WALL"
   check_code "py object write denied -> 403"         403 -X POST --data 'x' "$B/v1/po:noobj"
   check_body "py object write denied -> forbidden"   "forbidden" -X POST --data 'x' "$B/v1/po:noobj"
 
   # ADR-0033: obj.shape() (dataclass with .properties/.children/.verbs) + obj.set_at.
   JA='Content-Type: application/json'
-  check_code "deploy pcat:probe (py obj.shape)"      201 -X POST -H "$PY" --data-binary 'def invoke(i): return ",".join(obj.shape().verbs)' "$M?verb=pcat:probe&kind=action&lang=text/x-python"
+  check_code "deploy pcat:probe (py obj.shape)"      201 -X POST -H "$PY" --data-binary 'def invoke(i): return ",".join(obj.shape().verbs)' "$M?verb=pcat:probe&kind=action&lang=text/x-python&$WALL"
   check_code "seed object pcat"                      204 -X PUT -H "$JA" -d '{"title":"x"}' "$B/v1/pcat"
   check_body "py shape exposes verb names"           "probe" -X POST --data 'x' "$B/v1/pcat:probe"
   check_code "deploy psa:writer (py obj.set_at)"     201 -X POST -H "$PY" --data-binary 'def invoke(i):
     obj.set_at("ptgt", "note", i)
-    return "ok"' "$M?verb=psa:writer&kind=action&lang=text/x-python"
+    return "ok"' "$M?verb=psa:writer&kind=action&lang=text/x-python&$WALL"
   check_code "py set_at writes a foreign object -> 200" 200 -X POST --data 'hi' "$B/v1/psa:writer"
   check_body "the foreign object got the value (py)" "hi" "$B/v1/ptgt"
 
@@ -583,7 +584,7 @@ check_body "GET /v1 carries a property count"   '"properties"' -X GET "$B/v1"
 
 say "Object-data capability (component object interface; ADR-0023)"
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
-check_code "deploy op/{id}:probe (object+compose)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=op/{id}:probe&kind=action"
+check_code "deploy op/{id}:probe (object+compose)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=op/{id}:probe&kind=action&$WALL"
 check_body "component set this -> ok"       "ok"     -X POST --data-binary 'set greeting hello' "$B/v1/op/1:probe"
 check_body "component get this (persists)"  "hello"  -X POST --data-binary 'get greeting' "$B/v1/op/1:probe"
 check_body "instance isolation (op/2)"      "<none>" -X POST --data-binary 'get greeting' "$B/v1/op/2:probe"
@@ -614,22 +615,22 @@ check_code "C1 reopen op/1 \$policy read=public -> 204" 204 -gX PUT -H "$JA" -d 
 check_body "C1 bound get readable again"                "hello" -X POST --data-binary 'get greeting' "$B/v1/op/1:probe"
 # Review C2: function purity — a function (GET) verb may neither mutate observable
 # state nor invoke an action, so a GET stays safe/cacheable. Reads still work.
-check_code "C2 deploy fpr/{id}:probe (function)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=fpr/{id}:probe&kind=function"
+check_code "C2 deploy fpr/{id}:probe (function)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=fpr/{id}:probe&kind=function&$WALL"
 check_body "C2 function read ok -> <none>"         "<none>" -X GET "$B/v1/fpr/1:probe?input=get%20greeting"
 check_code "C2 function write -> 403"              403 -X GET "$B/v1/fpr/1:probe?input=set%20greeting%20x"
 check_body "C2 write is forbidden-side-effect"     "forbidden-side-effect" -X GET "$B/v1/fpr/1:probe?input=set%20greeting%20x"
 # A function may not declare a call to an action — refused at deploy (400), so the
 # function's advertised call graph stays function-only (the x-restact schema rule).
-check_code "C2 deploy fca:act (action callee)"     201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=fca:act&kind=action"
-check_code "C2 function->action deploy -> 400"     400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=fca:fn&kind=function&calls=fca:act"
-check_body "C2 deploy code invalid-call-graph"     "invalid-call-graph" -X POST --data-binary @"$OP" "$B/v1/modules?verb=fca:fn&kind=function&calls=fca:act"
+check_code "C2 deploy fca:act (action callee)"     201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=fca:act&kind=action&$WALL"
+check_code "C2 function->action deploy -> 400"     400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=fca:fn&kind=function&calls=fca:act&$WALL"
+check_body "C2 deploy code invalid-call-graph"     "invalid-call-graph" -X POST --data-binary @"$OP" "$B/v1/modules?verb=fca:fn&kind=function&calls=fca:act&$WALL"
 # A function MAY declare + compose another function.
-check_code "C2 deploy ffn:callee (function)"       201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ffn:callee&kind=function"
-check_code "C2 deploy ffn:caller (fn, calls fn)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ffn:caller&kind=function&calls=ffn:callee"
+check_code "C2 deploy ffn:callee (function)"       201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ffn:callee&kind=function&$WALL"
+check_code "C2 deploy ffn:caller (fn, calls fn)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=ffn:caller&kind=function&calls=ffn:callee&$WALL"
 check_body "C2 function->function compose ok"      "<none>" -X GET "$B/v1/ffn:caller?input=call%20ffn:callee%20get%20x"
 # Review H-sec1: a shared-scoped property may not be written via the data plane,
 # but a VERB may write it (object::set) and it is visible across instances.
-check_code "deploy sh/{id}:probe"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh/{id}:probe&kind=action"
+check_code "deploy sh/{id}:probe"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh/{id}:probe&kind=action&$WALL"
 check_code "declare shared prop glob -> 204" 204 -X PUT -H "$JA" -d '[{"name":"glob","scope":"shared"}]' "$B/v1/sh/{id}:probe/props"
 check_code "data-plane PUT shared prop -> 403" 403 -gX PUT -H "$JA" -d '{"glob":"x"}' "$B/v1/sh/1"
 check_body "verb writes shared glob -> ok"   "ok" -gX POST --data-binary 'set glob G' "$B/v1/sh/1:probe"
@@ -640,12 +641,12 @@ check_body "data-plane GET shows public greeting" 'greeting' -gX GET "$B/v1/op/1
 python3 -c "import json;print(json.dumps({'big':'x'*1100000}))" > "${TMPDIR:-/tmp}/restact-big.json"
 check_code "data-plane PUT >1 MiB -> 413"   413 -gX PUT -H "$JA" --data-binary @"${TMPDIR:-/tmp}/restact-big.json" "$B/v1/things/big"
 # Review H4: object capability is deny-by-default — `?object=deny` withholds it.
-check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=noobj:probe&kind=action&object=deny"
+check_code "deploy noobj:probe (object denied)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=noobj:probe&kind=action&object=deny&$WALL"
 check_body "object grant withheld -> forbidden" "forbidden" -X POST --data-binary 'set k v' "$B/v1/noobj:probe"
 # Review M-sec1: a property name declared by one verb cannot be re-declared by a
 # different verb on the same object (deterministic ACL resolution).
-check_code "deploy confl:a"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:a&kind=action"
-check_code "deploy confl:b"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:b&kind=action"
+check_code "deploy confl:a"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:a&kind=action&$WALL"
+check_code "deploy confl:b"                 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=confl:b&kind=action&$WALL"
 check_code "declare tag on confl:a -> 204"  204 -gX PUT -H "$JA" -d '[{"name":"tag"}]' "$B/v1/confl:a/props"
 check_code "conflicting tag on confl:b -> 409" 409 -gX PUT -H "$JA" -d '[{"name":"tag"}]' "$B/v1/confl:b/props"
 # Review M-sec2: reserved $-prefixed names are not client-writable, EXCEPT the two
@@ -657,8 +658,8 @@ check_code 'create xfer/1 (anonymous owns)'        204 -gX PUT -H "$JA" -d '{"k"
 check_code 'data-plane PUT $owner (give-away) -> 403' 403 -gX PUT -H "$JA" -d '{"$owner":"newowner"}' "$B/v1/xfer/1"
 check_code 'data-plane PUT $owner (restate owner) -> 204' 204 -gX PUT -H "$JA" -d '{"$owner":"anonymous"}' "$B/v1/xfer/1"
 # compose + data must not deadlock: dlk:a composes dlk:b; both write object "dlk".
-check_code "deploy dlk:a (calls dlk:b)"     201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=dlk:a&kind=action&calls=dlk:b"
-check_code "deploy dlk:b"                   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=dlk:b&kind=action"
+check_code "deploy dlk:a (calls dlk:b)"     201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=dlk:a&kind=action&calls=dlk:b&$WALL"
+check_code "deploy dlk:b"                   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=dlk:b&kind=action&$WALL"
 check_body "compose+data: no deadlock"      "ok"  --max-time 15 -X POST --data-binary 'call dlk:b set x 1' "$B/v1/dlk:a"
 check_body "nested write persisted"         "1"   --max-time 15 -X POST --data-binary 'get x' "$B/v1/dlk:a"
 check_body "discovery advertises object-data" "object-data-access" "$B/.well-known/restact"
@@ -684,7 +685,7 @@ check_code "DELETE dg/1 denied -> 403"          403 -X DELETE "$B/v1/dg/1"
 # --- Property value inheritance (ADR-0031): inheritance ENRICHES an existing
 #     object's unset declared properties; it must NOT make a never-created path
 #     readable (existence == has its own stored data, consistent with GET /v1) ----
-check_code "deploy cfg:init (action)"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action"
+check_code "deploy cfg:init (action)"           201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action&$WALL"
 check_code "declare inherit props on cfg -> 204" 204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"},{"name":"plain"}]' "$B/v1/cfg:init/props"
 check_body "verb sets theme on cfg -> ok"       "ok"   -X POST --data-binary 'set theme blue' "$B/v1/cfg:init"
 check_body "verb sets plain on cfg -> ok"       "ok"   -X POST --data-binary 'set plain P' "$B/v1/cfg:init"
@@ -700,25 +701,25 @@ check_code "PUT cfg/2 local theme=red -> 204"   204 -X PUT -H "$JA" -d '{"theme"
 check_body "child cfg/2 local override wins"    'red'  -X GET "$B/v1/cfg/2"
 check_code "PUT cfg/9 local data -> 204"        204 -X PUT -H "$JA" -d '{"own":"y"}' "$B/v1/cfg/9"
 check_body "sibling cfg/9 still inherits blue"  'blue' -X GET "$B/v1/cfg/9"
-check_code "deploy sh2:p (shared+inherit clash)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh2:p&kind=action"
+check_code "deploy sh2:p (shared+inherit clash)" 201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=sh2:p&kind=action&$WALL"
 check_code "inherit on shared scope -> 400"     400 -X PUT -H "$JA" -d '[{"name":"g","scope":"shared","inherit":true}]' "$B/v1/sh2:p/props"
 # --- Accessor dispatch (on by default): GET->get, POST->create ----------------
 check_code "GET acc/1 (no accessor, no data) -> 404" 404 -X GET "$B/v1/acc/1"
 check_code "POST acc/1 (no create accessor) -> 405"  405 -X POST -d 'x' "$B/v1/acc/1"
-check_code "deploy acc/{id}:get (function)"     201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=acc/{id}:get&kind=function"
+check_code "deploy acc/{id}:get (function)"     201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=acc/{id}:get&kind=function&$WALL"
 check_body "GET acc/1 dispatches to :get"       '3' -X GET "$B/v1/acc/1?input=a%20b%20c"
-check_code "deploy acc/{id}:create (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=acc/{id}:create&kind=action"
+check_code "deploy acc/{id}:create (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=acc/{id}:create&kind=action&$WALL"
 check_body "POST acc/1 dispatches to :create"   'ok' -X POST --data-binary 'set k v' "$B/v1/acc/1"
 check_header "OPTIONS acc/1 Allow includes POST" "POST" -X OPTIONS "$B/v1/acc/1"
 # Accessor's execute policy OVERRIDES the baseline $policy read gate (layering).
 check_code "PUT ovr/1 data -> 204"              204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/ovr/1"
 check_code 'ovr/1 $policy read=nobody -> 204'   204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/ovr/1"
 check_code "GET ovr/1 stored read gated -> 404" 404 -X GET "$B/v1/ovr/1"
-check_code "deploy ovr/{id}:get (function)"     201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=ovr/{id}:get&kind=function"
+check_code "deploy ovr/{id}:get (function)"     201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=ovr/{id}:get&kind=function&$WALL"
 check_body "GET ovr/1 accessor overrides gate"  '2' -X GET "$B/v1/ovr/1?input=a%20b"
 # --- Deploy-time accessor name/kind validation --------------------------------
-check_code "deploy x:get as action -> 400"      400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:get&kind=action"
-check_code "deploy x:create as function -> 400" 400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:create&kind=function"
+check_code "deploy x:get as action -> 400"      400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:get&kind=action&$WALL"
+check_code "deploy x:create as function -> 400" 400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:create&kind=function&$WALL"
 # --- Discovery advertises the new features ------------------------------------
 check_body "discovery advertises object-policy"        '"object-policy"' "$B/.well-known/restact"
 check_body "discovery advertises property-inheritance" '"property-inheritance"' "$B/.well-known/restact"
@@ -727,7 +728,7 @@ check_body "discovery advertises accessorDispatch flag" '"accessorDispatch":true
 
 say "Caller identity (ambient; ADR-0027) — anonymous on this host"
 IDP=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
-check_code "deploy who:me (plugin-identity)"  201 -X POST --data-binary @"$IDP" "$B/v1/modules?verb=who:me&kind=action"
+check_code "deploy who:me (plugin-identity)"  201 -X POST --data-binary @"$IDP" "$B/v1/modules?verb=who:me&kind=action&$WALL"
 check_body "anonymous subject -> anonymous"   "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
 check_body "anonymous is-anonymous -> true"   "true"      -X POST --data-binary 'anon'   "$B/v1/who:me"
 # MIN-14: scope the world check to the who:me ENTRY (a whole-document substring
@@ -901,7 +902,7 @@ else
     check_code "stamp: the delegated token deploys a runs_as=owner action" 201 -X POST \
       -H "Authorization: Bearer $DT" -H 'Content-Type: text/javascript' \
       --data-binary 'function invoke(i){ return "ok"; }' \
-      "$DB/v1/modules?verb=dgspike:act&kind=action&runs_as=owner&exec=public&lang=text/javascript"
+      "$DB/v1/modules?verb=dgspike:act&kind=action&runs_as=owner&exec=public&lang=text/javascript&$WALL"
     META="$(curl -gs -H "Authorization: Bearer $DA" "$DB/v1/dgspike:act/meta")"
     if [ "$(printf '%s' "$META" | d_json "d['verb'].get('boundVia')")" = bob ] && ! printf '%s' "$META" | grep -qF "$GID"; then
       ok "stamp: meta shows boundVia = bob and never a grant id"

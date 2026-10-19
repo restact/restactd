@@ -73,7 +73,7 @@ run_invoke_loop_round() {
 
   # -- deploy demo:shout via MCP; the success text must hand the agent the invoke_verb recipe ----
   mcp_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
-    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src}}')"
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -q "invoke_verb"; then
     ok "deploy_verb success text names invoke_verb as the immediate-call path for cached-tool-list clients"

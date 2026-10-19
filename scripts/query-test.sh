@@ -34,6 +34,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-query.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 # Must match `MAX_VERB_QUERY_LIMIT` in host/src/wasm_exec/data.rs (itself the HTTP
@@ -88,9 +89,9 @@ matrix() {
   local p="$1"
 
   say "[$p] deploy the query verbs (functions — a pure read is not a side effect)"
-  code "[$p] deploy q:one"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE"   "$B/v1/modules?verb=q:one&kind=function&lang=text/javascript"
-  code "[$p] deploy q:shape" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_SHAPE" "$B/v1/modules?verb=q:shape&kind=function&lang=text/javascript"
-  code "[$p] deploy q:walk"  201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_WALK"  "$B/v1/modules?verb=q:walk&kind=function&lang=text/javascript"
+  code "[$p] deploy q:one"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE"   "$B/v1/modules?verb=q:one&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy q:shape" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_SHAPE" "$B/v1/modules?verb=q:shape&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy q:walk"  201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_WALK"  "$B/v1/modules?verb=q:walk&kind=function&lang=text/javascript&$WALL"
 
   # `ord` is zero-padded so lexicographic == numeric — the only kind of ordering
   # ADR-0071 says is honest to push down to a string-typed store.
@@ -181,7 +182,7 @@ if command -v openssl >/dev/null 2>&1; then
   A=(-H "Authorization: Bearer $(mint alice)")
   BOB=(-H "Authorization: Bearer $(mint bob)")
 
-  code "deploy q:one as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:one&exec=public&kind=function&lang=text/javascript"
+  code "deploy q:one as alice" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:one&exec=public&kind=function&lang=text/javascript&$WALL"
   # Two owner-only objects and one public one, all under the same prefix.
   code "alice seeds vault/1"   204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s1","$policy":{"read":["owner"]}}' "$B/v1/vault/1"
   code "alice seeds vault/2"   204 "${A[@]}" -X PUT -H 'Content-Type: application/json' --data '{"body":"s2","$policy":{"read":["owner"]}}' "$B/v1/vault/2"
