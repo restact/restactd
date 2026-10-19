@@ -4,8 +4,8 @@
 # ONE trusted artifact, reused for every `text/x-python` verb: the host stores a
 # user's Python as the verb's source and interprets it through this runner (no
 # per-upload compilation). Unlike build-js-runner.sh this is PURE RUST — no
-# WASI-SDK / C cross-compile — but the first build fetches the pinned monty git
-# dependency (and the Ruff parser fork it vendors), so it is network-dependent.
+# WASI-SDK / C cross-compile — but the first build fetches the pinned monty crate
+# and its dependencies from crates.io, so it is network-dependent.
 # A fresh checkout that skips this just starts without the Python tier (discovery
 # omits it; PUT text/x-python -> 415).
 #

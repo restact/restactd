@@ -109,7 +109,7 @@ accepted, with the mitigations in that sub-decision.
    it lands, serve both runners identically.
 
 6. **monty joins the untrusted-code TCB; pin it and watch it.** `monty` is pre-1.0 and **git-only** — the crates.io `monty` is a placeholder stub, so the dependency is a
-   pinned git commit. Like the vendored QuickJS C behind `rquickjs`,
+   pinned git commit (superseded: see the 2026-10-19 amendment below). Like the vendored QuickJS C behind `rquickjs`,
    the embedded interpreter is the trusted computing base for untrusted Python, and the wasmtime
    sandbox + limits contain a VM bug to the guest. Two practical costs follow: API churn across
    monty bumps (the runner glue may break and must be re-pinned), and a new advisory-watch obligation
@@ -162,6 +162,17 @@ accepted, with the mitigations in that sub-decision.
 
 In-runner static type checking is out of scope (the type checker is not in the wasm build);
 parse-only validation is the contract, consistent with ADR-0024.
+
+
+## Amendments
+
+- 2026-10-19 (restact#208): monty is now the published crate, pinned `monty = "=1.1.0"` with
+  `monty-types` and `monty-alloc` at the same exact version, replacing the git rev; the Ruff git
+  fork is gone from the lock, so `deny.toml` no longer allows any git source. The memory limit
+  reads the allocator's live-byte count, so the runner installs `monty-alloc` as its global
+  allocator and records a baseline at run start (the soft limit is unchanged at 24 MiB).
+  monty no longer ships a JSON renderer for returned values; the runner renders the same
+  natural form itself, with a size and depth cap.
 
 [ADR-0003]: 0003-untrusted-upload-trust-model.md
 [ADR-0009]: 0009-layered-capability-interfaces.md
