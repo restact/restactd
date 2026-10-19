@@ -3406,16 +3406,25 @@ fn last_event_id(headers: &HeaderMap, params: &HashMap<String, String>) -> u64 {
 /// has a `data:` line" holds unconditionally.
 fn event_to_sse(
     ev: crate::events::Event,
-) -> Result<axum::response::sse::Event, std::convert::Infallible> {
+) -> Option<Result<axum::response::sse::Event, std::convert::Infallible>> {
+    if !crate::events::event_name_is_valid(&ev.name) {
+        tracing::warn!(
+            target: crate::telemetry::facade::TARGET_EVENTS,
+            "warning: skipping an SSE event with an unframeable name (topic {}, seq {})",
+            crate::egress::escape_field(&ev.topic),
+            ev.seq
+        );
+        return None;
+    }
     let data = if ev.data.is_empty() {
         "{}".to_string()
     } else {
         ev.data
     };
-    Ok(axum::response::sse::Event::default()
+    Some(Ok(axum::response::sse::Event::default()
         .id(ev.seq.to_string())
         .event(ev.name)
-        .data(data))
+        .data(data)))
 }
 
 /// Render a SUBTREE-DELIVERED frame (ADR-0083 half 2): identical to [`event_to_sse`]
@@ -3431,13 +3440,17 @@ fn event_to_sse(
 /// coarse refresh, then resumes targeted mode).
 fn event_to_sse_no_id(
     ev: crate::events::Event,
-) -> Result<axum::response::sse::Event, std::convert::Infallible> {
+) -> Option<Result<axum::response::sse::Event, std::convert::Infallible>> {
+    if !crate::events::event_name_is_valid(&ev.name) {
+        tracing::warn!(topic = %ev.topic, seq = ev.seq, "skipping an SSE event with an unframeable name");
+        return None;
+    }
     let data = if ev.data.is_empty() {
         "{}".to_string()
     } else {
         ev.data
     };
-    Ok(axum::response::sse::Event::default().event(ev.name).data(data))
+    Some(Ok(axum::response::sse::Event::default().event(ev.name).data(data)))
 }
 
 #[cfg(test)]
@@ -3452,7 +3465,7 @@ mod event_to_sse_frame_tests {
     /// EventSource dispatch algorithm operates on those bytes) rather than on
     /// axum internals this crate doesn't own.
     async fn wire_bytes(ev: crate::events::Event) -> Vec<u8> {
-        let sse_ev = event_to_sse(ev).unwrap();
+        let sse_ev = event_to_sse(ev).unwrap().unwrap();
         let stream = stream::once(async move { Ok::<_, std::convert::Infallible>(sse_ev) });
         let resp = Sse::new(stream)
             .keep_alive(KeepAlive::default())
@@ -3599,7 +3612,7 @@ fn sse_subscribe(
         replay
             .into_iter()
             .filter(|ev| ev.name != "onDelete" || sse_admits(ev))
-            .map(event_to_sse)
+            .filter_map(event_to_sse)
             .collect::<Vec<_>>(),
     );
     // restact#308: an exact-topic stream re-checks read PER EVENT (the subtree branch
@@ -3614,7 +3627,7 @@ fn sse_subscribe(
             if !sse_admits(&ev) {
                 return None;
             }
-            Some(event_to_sse(ev))
+            event_to_sse(ev)
         }
         // MIN-6: the subscriber fell behind and the bus dropped `n` events. Emit a
         // `gap` signal (instead of silently dropping it) so the client knows it
@@ -3649,7 +3662,7 @@ fn sse_subscribe(
                             let allowed =
                                 crate::registrations::event_read_gate(&*exec, &ev, &subscriber).is_ok();
                             if allowed {
-                                Some(event_to_sse_no_id(ev))
+                                event_to_sse_no_id(ev)
                             } else {
                                 // Suppressed: the SSE surface's existing read-gate MUST
                                 // NOT (spec §event-sse) applied per delivered object —

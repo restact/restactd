@@ -81,7 +81,7 @@ RFC 9457 problem (`not-found` → 404; an unrecognized code → 422).
 | `get_bytes(path) -> Option<(String, Vec<u8>)>` | read a binary object value `(content_type, bytes)` |
 | `query(prefix, order_by: Option<&str>, descending: bool, predicate: Option<(&str,&str)>, limit: usize, cursor: Option<Cursor>) -> (Vec<QueryObject>, Option<Cursor>)` | ordered, prefix-scoped, ACL-filtered collection query |
 | `compose(verb, input: Vec<u8>) -> Result<Vec<u8>, _>` | invoke another verb under the shared budget |
-| `publish(topic, name, data) -> Result<(), _>` | emit an event (needs `granted_event`) |
+| `publish(topic, name, data) -> Result<(), _>` | emit an event (needs `granted_event`); name 1-128 bytes, no ASCII control chars, else `invalid-input` |
 | `subject()` / `is_anonymous()` / `roles()` / `scopes()` / `groups()` / `claim(name)` | run-as-caller identity |
 | `accept()` / `header(name)` / `method()` / `set_content_type(ct)` | request context for representation negotiation |
 | `block_on(future) -> Option<F::Output>` | drive an async future (outbound HTTP) from the sync handler |

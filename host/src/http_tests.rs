@@ -20440,3 +20440,215 @@ async fn issue_327_guest_set_at_create_is_refused_at_the_call() {
     birth_327(false, true).await;
     birth_327(true, true).await;
 }
+
+// =========================================================================
+// restact#408 / ADR-0120 D2 -- SSE framing is total over event names
+// =========================================================================
+
+/// Names the framing layer must never hand to axum: axum's `Event::event` asserts
+/// there is no CR or LF and panics, which drops the stream.
+const BAD_FRAME_NAMES_408: &[&str] = &["x\ny", "x\ry", "x\r\ny", "\n"];
+
+/// After the poisoned event the stream must still deliver `marker`, then stay open
+/// (a timeout, not end-of-stream).
+async fn assert_delivers_then_stays_open_408(stream: &mut axum::body::BodyDataStream, marker: &str, what: &str) {
+    use tokio_stream::StreamExt;
+    let mut text = String::new();
+    for _ in 0..30 {
+        if text.contains(marker) {
+            break;
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await {
+            Ok(Some(Ok(chunk))) => text.push_str(&String::from_utf8_lossy(&chunk)),
+            Ok(Some(Err(e))) => panic!("{what}: stream errored: {e}"),
+            Ok(None) => panic!("{what}: stream ended before '{marker}' arrived: {text:?}"),
+            Err(_) => {}
+        }
+    }
+    assert!(text.contains(marker), "{what}: the valid event after a bad-named one must arrive: {text:?}");
+    assert!(
+        !text.contains("x\ny") && !text.contains("event: x"),
+        "{what}: a frame with a CR/LF name must be skipped, never emitted: {text:?}"
+    );
+    match tokio::time::timeout(std::time::Duration::from_millis(300), stream.next()).await {
+        Err(_) => {}
+        Ok(None) => panic!("{what}: the stream closed after the valid event; it must stay open"),
+        Ok(Some(_)) => {}
+    }
+}
+
+/// The replay-ring scenario: a bad-named event already retained on the topic must not
+/// kill a fresh subscriber, nor the reconnect after it; the following good event
+/// still arrives and the stream stays open.
+#[tokio::test]
+async fn sse_replay_of_a_crlf_named_event_is_skipped_and_the_stream_survives() {
+    for bad in BAD_FRAME_NAMES_408 {
+        let st = fresh_state();
+        assert_eq!(
+            send(&st, put_json("/v1/room/408", br#"{"k":"v"}"#)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        st.event_bus.publish("room/408", bad, "{\"n\":1}");
+        st.event_bus.publish("room/408", "good-event", "{\"n\":2}");
+        for round in 0..2 {
+            let resp = router(&st)
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/v1/room/408")
+                        .header(header::ACCEPT, "text/event-stream")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut stream = resp.into_body().into_data_stream();
+            assert_delivers_then_stays_open_408(&mut stream, "good-event", &format!("exact replay {bad:?} round {round}")).await;
+        }
+    }
+}
+
+/// Live delivery (no replay): the subscriber is already attached when the bad-named
+/// event is fanned out.
+#[tokio::test]
+async fn sse_live_crlf_named_event_is_skipped_and_the_stream_survives() {
+    let st = fresh_state();
+    assert_eq!(
+        send(&st, put_json("/v1/room/408live", br#"{"k":"v"}"#)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let resp = router(&st)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/room/408live")
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+    st.event_bus.publish("room/408live", "x\ny", "{}");
+    st.event_bus.publish("room/408live", "good-event", "{}");
+    assert_delivers_then_stays_open_408(&mut stream, "good-event", "exact live").await;
+}
+
+/// Subtree streams (ADR-0083) frame through `event_to_sse_no_id`: a descendant's
+/// bad-named event must be skipped there too.
+#[tokio::test]
+async fn subtree_stream_skips_a_crlf_named_descendant_event_and_survives() {
+    let st = auth_state_inherit();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    assert_eq!(
+        put_json_as(
+            &st,
+            "/v1/ws408",
+            &alice,
+            br#"{"$policy":{"inherit":true,"read":["owner"],"write":["owner"],"delete":["owner"]}}"#
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/ws408/pages/p1", &alice, br#"{"body":"hi"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (status, mut stream) = open_sse(&st, "ws408", &alice, /* subtree = */ true).await;
+    assert_eq!(status, StatusCode::OK);
+    st.event_bus.publish(
+        "ws408/pages/p1",
+        "x\ny",
+        r#"{"event":"onChange","object":"ws408/pages/p1","subject":"alice"}"#,
+    );
+    st.event_bus.publish(
+        "ws408/pages/p1",
+        "onChange",
+        r#"{"event":"onChange","object":"ws408/pages/p1","subject":"alice","marker":"good-event"}"#,
+    );
+    assert_delivers_then_stays_open_408(&mut stream, "good-event", "subtree live").await;
+}
+
+// =========================================================================
+// restact#408 / ADR-0120 D2 -- native publish refuses a malformed event name
+// =========================================================================
+
+fn native_publish_probe_408() -> WasmtimeExecutor {
+    let store: Arc<dyn crate::store::Store> = Arc::new(MemStore::new());
+    let exec = WasmtimeExecutor::new(store).expect("build");
+    // Publishes `{"name": ...}` (a JSON string) on topic `room/408n`; answers the
+    // error code, or "ok".
+    let handler: crate::wasm_exec::NativeHandler =
+        std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
+            let name: String = serde_json::from_slice(ctx.input()).unwrap_or_default();
+            let code = match ctx.publish("room/408n", &name, "{}") {
+                Ok(()) => "ok".to_string(),
+                Err(e) => e.code,
+            };
+            Ok(code.into_bytes())
+        });
+    let mut spec = crate::wasm_exec::NativeVerbSpec::new(
+        crate::wasm_exec::VerbKind::Action,
+        crate::policy::Policy::default_for("anonymous"),
+    );
+    spec.granted_event = true;
+    exec.register_native_verb(":pub408", spec, handler);
+    exec
+}
+
+fn native_publish_code_408(exec: &WasmtimeExecutor, name: &str) -> String {
+    let out = exec
+        .invoke(
+            ":pub408",
+            Some(crate::wasm_exec::VerbKind::Action),
+            &crate::auth::Principal::anonymous(),
+            serde_json::to_vec(name).unwrap(),
+        )
+        .expect("native invoke ok");
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn native_publish_accepts_a_well_formed_event_name() {
+    let exec = native_publish_probe_408();
+    assert_eq!(native_publish_code_408(&exec, "ok-name"), "ok");
+    assert_eq!(native_publish_code_408(&exec, &"a".repeat(128)), "ok", "128 bytes is the maximum");
+    assert_eq!(native_publish_code_408(&exec, "a\u{85}b"), "ok", "C1 controls are not refused");
+}
+
+#[test]
+fn native_publish_refuses_a_malformed_event_name_with_invalid_input() {
+    let exec = native_publish_probe_408();
+    // Positive control first: the probe itself reaches the publish path.
+    assert_eq!(native_publish_code_408(&exec, "ok-name"), "ok");
+    for (label, bad) in [
+        ("LF", "x\ny".to_string()),
+        ("CR", "x\ry".to_string()),
+        ("CRLF", "x\r\ny".to_string()),
+        ("empty", String::new()),
+        ("129 bytes", "a".repeat(129)),
+        ("NUL", "\u{0}".to_string()),
+        ("ESC", "a\u{1b}b".to_string()),
+        ("DEL", "a\u{7f}b".to_string()),
+    ] {
+        assert_eq!(
+            native_publish_code_408(&exec, &bad),
+            "invalid-input",
+            "native publish of a {label} event name must be refused"
+        );
+    }
+}
+
+/// Defence in depth: whatever the publish path does with a bad name, nothing
+/// malformed may reach the bus ring (which the replay path re-serves on reconnect).
+#[test]
+fn native_publish_of_a_malformed_name_leaves_nothing_on_the_bus() {
+    let exec = native_publish_probe_408();
+    let _ = native_publish_code_408(&exec, "x\ny");
+    let _ = native_publish_code_408(&exec, "ok-name");
+    let (ring, _rx) = exec.event_bus().subscribe("room/408n", 0);
+    let names: Vec<&str> = ring.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["ok-name"], "only the well-formed event is retained");
+}
