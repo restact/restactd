@@ -1,0 +1,31 @@
+# docs-site
+
+The public documentation site for restactd, built with Astro Starlight from the pages under `docs/`.
+
+```sh
+mise install            # Node 24, pnpm, graft
+make docs-site-install  # dependencies and the headless Chromium that draws diagrams
+make docs-site-dev      # http://127.0.0.1:9191/restactd/ (add C4_EXPORT=skip without Docker)
+make docs-site-check    # the full gate
+```
+
+Pages are copied from `docs/` by `scripts/sync-content.mjs` using `content.manifest.json`; an edit under `docs/` needs `make docs-site-sync` again. How the C4 diagrams are made is on the architecture page `docs/architecture/c4-model.md`.
+
+## Diagrams
+
+The diagrams are Mermaid fences drawn to SVG at build time by `rehype-mermaid`. `src/plugins/rehype-diagram-figure.mjs` wraps each one in a figure, and `src/plugins/diagram-files.mjs` writes it again as a standalone file under `dist/diagrams/`. These steps parse only this build's own output at build time, never anything a visitor's browser runs.
+
+## Checks
+
+`make docs-site-check` is the gate. It runs, in order: the C4 drift check (`make check-c4`), Structurizr validation and export, the sync and build, `pnpm test` (unit tests and the selftests of the checks below), the image, raw-HTML and anchor guards against the sources, then the leak scan and structure check against `dist/`, and `pnpm contrast --check` (the theme's colour pairs against their floors). On Linux, if Chromium fails to start, run `pnpm exec playwright install-deps chromium` once.
+
+| Check | What it guards |
+| --- | --- |
+| `scripts/gen-c4.mjs --check` | The committed `docs/architecture/c4/workspace.dsl` equals what the source and the call graph generate. |
+| `scripts/check-images.mjs` | Every image a published page references exists, is small enough and has alternative text. |
+| `scripts/check-no-innerhtml.mjs` | No raw-HTML sink in the site's own code. |
+| `scripts/check-docs-anchors.mjs` | Every `file.md#anchor` link in a published page matches a heading that exists. |
+| `scripts/check-public-leaks.mjs` | The built site contains nothing on the embargo list (`scripts/embargo.json`). |
+| `scripts/check-site-build.mjs` | Every page in the manifest was built, the build log has no error, and no page rendered as a bare title. |
+
+`pnpm contrast` prints the contrast ratio of the theme's colour pairs.

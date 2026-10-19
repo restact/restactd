@@ -19,6 +19,12 @@
 #                       the always-running `static` job.
 #   .claude/**          skippable. Nothing reads it except check-old-name (`static`).
 #                       `.claude-plugin/` is a different directory and stays heavy.
+#   docs-site/**        skippable (2026-10-18). The public docs site (Astro, pnpm, its own workflow
+#                       .github/workflows/docs-site.yml) is outside the Cargo workspace; an rg sweep of
+#                       host/, conformance/, mcp/, scripts/, plugins/, sdk/, examples/, site/ and
+#                       .github/ finds no heavy job that names docs-site/ (the Makefile's own `##@ Docs
+#                       site` block and the docs-site workflow are its only readers). A bare `docs-site`
+#                       path and `docs-sitex/` stay heavy.
 #   top-level *.md, LICENSE, LICENSE.*, LICENSE-*   skippable. No include_str!, read_to_string, cat or
 #                       fixture path names a root-level markdown file.
 # Deliberately HEAVY, because a heavy job reads them:
@@ -35,7 +41,7 @@ skippable() {
     \"*) return 1 ;;                                       # a git-quoted path: unusual, so heavy
     spec/decisions/0100-observability-tracing-otlp.md) return 1 ;;
     spec/decisions/[0-9][0-9][0-9][0-9]-*.md) case "${1#spec/decisions/}" in */*) return 1 ;; *) return 0 ;; esac ;;
-    docs/*/*|.claude/*) return 0 ;;                        # docs/<subdir>/..., never top-level docs/*.md
+    docs/*/*|.claude/*|docs-site/*) return 0 ;;             # docs/<subdir>/..., never top-level docs/*.md
     */*) return 1 ;;                                       # any other nested path is heavy
     *.md|LICENSE|LICENSE.*|LICENSE-*) return 0 ;;          # top-level files only (no '/')
   esac

@@ -1,0 +1,270 @@
+# Add authentication
+
+By default restactd has no authentication: every caller is anonymous and can do anything. This guide turns on authentication with signed tokens, shows two users getting different results from the same verb, and then covers verifying tokens from a real identity provider and running behind an authenticating proxy.
+
+## Prerequisites
+
+- restactd built from source with the JavaScript tier ([Install](../start/install.md)).
+- `curl` and `openssl`. Node is needed only for the OIDC section.
+
+## Pick a mode
+
+restactd resolves the caller in a fixed order and uses the first source that identifies someone:
+
+1. A trusted identity header set by your proxy, if `RESTACT_TRUSTED_IDENTITY_HEADER` is configured.
+2. An OIDC bearer token verified against your identity provider's keys, if `RESTACT_OIDC_*` is configured.
+3. An HS256 bearer token signed with a shared secret, if `RESTACT_JWT_SECRET` is configured.
+4. Anonymous.
+
+A request with a bearer token that fails verification is rejected with `401`.
+
+| Mode | Use it for |
+|---|---|
+| HS256 (`RESTACT_JWT_SECRET`) | Local development, tests and service-to-service tokens you mint yourself. |
+| OIDC/JWKS (`RESTACT_OIDC_*`) | Production with an identity provider that publishes signing keys. |
+| Trusted header (`RESTACT_TRUSTED_IDENTITY_HEADER`) | Production behind a proxy that already authenticated the user. |
+
+## 1. Start restactd with HS256
+
+```sh
+export RESTACT_JWT_SECRET=dev-secret-change-me
+cargo run -p restactd
+```
+
+The log confirms the mode:
+
+```text
+auth: HS256 bearer tokens
+…
+object binding: strict (…)
+…
+```
+
+Once any authentication is configured two things change. Anonymous callers can still read, but any write (deploy, data `PUT`, `PATCH` or `DELETE`) answers `401`. And new verbs can only be deployed on objects that already exist, which is the `strict` binding mode.
+
+```sh
+curl -i -X PUT -H 'Content-Type: application/json' -d '{}' http://localhost:8080/v1/x
+```
+
+```text
+HTTP/1.1 401 Unauthorized
+{"detail":"authentication required to mutate on this server",…}
+```
+
+## Mint a test token
+
+An HS256 token is a signed JWT. This script signs one for any subject. Extra claims are passed as a JSON fragment. Save it as `mint.sh`:
+
+```sh
+#!/usr/bin/env bash
+# usage: mint.sh SUBJECT ['"roles":["editor"],"scope":"a b"']
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+exp=$(( $(date +%s) + 3600 ))
+extra=${2:+,$2}
+h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+p=$(printf '%s' "{\"sub\":\"$1\",\"exp\":$exp$extra}" | b64url)
+s=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$RESTACT_JWT_SECRET" -binary | b64url)
+printf '%s.%s.%s\n' "$h" "$p" "$s"
+```
+
+```sh
+chmod +x mint.sh
+ALICE=$(./mint.sh alice '"roles":["editor"],"scope":"notes:read notes:write","groups":["eng"],"dept":"platform"')
+BOB=$(./mint.sh bob '"roles":["viewer"]')
+```
+
+The claims restactd reads:
+
+| Claim | Becomes |
+|---|---|
+| `sub` | the caller's subject |
+| `roles` | an array of roles |
+| `scope` | a space-separated list of scopes |
+| `groups` | an array of groups |
+| any other scalar | available by name through `caller.claim` |
+
+A token whose subject is exactly `anonymous` is refused, because that name is reserved for unauthenticated callers.
+
+## 2. Show who is calling
+
+A verb can read the caller through the `caller` global. Save this as `whoami.js`:
+
+```js
+function invoke(input) {
+  return JSON.stringify({
+    subject: caller.subject(),
+    anon: caller.isAnonymous(),
+    roles: caller.roles(),
+    scopes: caller.scopes(),
+    groups: caller.groups(),
+    dept: caller.claim("dept"),
+  });
+}
+```
+
+Create the object it lives on, then deploy the verb as Alice:
+
+```sh
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' -d '{}' \
+  http://localhost:8080/v1/me
+
+curl -gX POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+  --data-binary @whoami.js \
+  'http://localhost:8080/v1/modules?verb=me:whoami&kind=function&lang=text/javascript'
+```
+
+```sh
+curl -H "Authorization: Bearer $ALICE" 'http://localhost:8080/v1/me:whoami'
+```
+
+```json
+{"subject":"alice","anon":false,"roles":["editor"],"scopes":["notes:read","notes:write"],"groups":["eng"],"dept":"platform"}
+```
+
+## 3. See two users get different answers
+
+A new verb is private to its owner. Bob, Carol and anonymous callers are refused:
+
+```sh
+curl -i -H "Authorization: Bearer $BOB" 'http://localhost:8080/v1/me:whoami'
+```
+
+```json
+{"detail":"'bob' may not execute 'me:whoami'","restact_code":"forbidden","status":403,…}
+```
+
+Anonymous callers get `401 authentication required` instead, since there is no identity to refuse.
+
+Share the verb with anyone who has the `viewer` role. Policies are lists of matchers; `public`, `owner`, `sub:<id>`, `role:<r>`, `group:<g>`, `scope:<s>` and `claim:<k>=<v>` are available:
+
+```sh
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"execute":["owner","role:viewer"]}' \
+  'http://localhost:8080/v1/me:whoami/policy'
+```
+
+Bob has the `viewer` role in his token, so his request now succeeds and reports his own identity:
+
+```sh
+curl -H "Authorization: Bearer $BOB" 'http://localhost:8080/v1/me:whoami'
+```
+
+```json
+{"subject":"bob","anon":false,"roles":["viewer"],"scopes":[],"groups":[]}
+```
+
+Carol has a token with no roles, so she still gets `403`. To open a verb to everyone, deploy it with `exec=public` or use `{"execute":"public"}`.
+
+Objects carry the same kind of policy. Alice creates a note only she can read:
+
+```sh
+curl -X PUT -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"title":"private","$policy":{"read":["owner"],"write":["owner"],"delete":["owner"]}}' \
+  http://localhost:8080/v1/notes/a1
+```
+
+When Bob reads `/v1/notes/a1` he gets `404`, the same answer as for an object that does not exist.
+
+## What just happened
+
+Every verb runs as the caller who invoked it. The host checks the verb's `execute` policy against the caller, and the verb can then read or write only what that caller could. `caller` is read-only and grants nothing the caller does not already hold. [Identity and authority](../concepts/identity-and-authority.md) explains the model.
+
+## Verify tokens from an identity provider
+
+For production, have restactd verify RS256 or ES256 tokens against your provider's published keys. Set all three of the following. All three variables are required: setting only some of them (or any to an empty value) refuses boot and names what is missing. The JWKS URL must be `https://` (plain `http://` only to a loopback address). Confirm the boot line `auth: OIDC/JWKS verification enabled …`.
+
+| Variable | Meaning |
+|---|---|
+| `RESTACT_OIDC_ISSUER` | The expected `iss` claim. |
+| `RESTACT_OIDC_JWKS_URL` | The provider's JWKS URL. It must be `https://`, except for a loopback address in development. Redirects are not followed. |
+| `RESTACT_OIDC_AUDIENCE` | The expected `aud` claim. Audience checking cannot be turned off. |
+
+Optional settings: `RESTACT_OIDC_JWT_HEADER` (the header carrying the token, `Authorization` by default), `RESTACT_OIDC_SUBJECT_CLAIM` (default `sub`) and `RESTACT_OIDC_JWKS_TTL_SECS` (key cache lifetime, default 3600).
+
+The signing algorithm is taken from the key (RSA means RS256, EC P-256 means ES256), never from the token header, so `alg: none` and algorithm-swap tokens are rejected. `exp`, `nbf`, `iat`, `iss` and `aud` are all checked. The host fetches the key set over HTTPS, so allow outbound access to your provider on port 443.
+
+### Try it without a provider
+
+This Node script plays the identity provider: it serves a key set on `127.0.0.1:9400` and prints a signed token for each name you give it. Save it as `fake-idp.js`:
+
+```js
+const http = require('http');
+const crypto = require('crypto');
+
+const ISSUER = 'https://idp.example.test';
+const AUDIENCE = 'restactd';
+const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'dev-key-1', alg: 'RS256', use: 'sig' };
+
+const b64 = (b) => Buffer.from(b).toString('base64url');
+function token(sub, extra = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = b64(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: jwk.kid }));
+  const claims = b64(JSON.stringify({ sub, iss: ISSUER, aud: AUDIENCE, iat: now, nbf: now, exp: now + 3600, ...extra }));
+  const sig = crypto.sign('RSA-SHA256', Buffer.from(`${header}.${claims}`), privateKey);
+  return `${header}.${claims}.${b64(sig)}`;
+}
+
+for (const name of process.argv.slice(2)) console.log(`${name}=${token(name, { roles: ['editor'] })}`);
+
+http.createServer((req, res) => {
+  if (req.url === '/jwks') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ keys: [jwk] }));
+  } else { res.writeHead(404); res.end(); }
+}).listen(9400, '127.0.0.1');
+```
+
+```sh
+node fake-idp.js alice bob        # prints alice=<token> and bob=<token>, then keeps serving
+
+RESTACT_OIDC_ISSUER=https://idp.example.test \
+RESTACT_OIDC_JWKS_URL=http://127.0.0.1:9400/jwks \
+RESTACT_OIDC_AUDIENCE=restactd \
+cargo run -p restactd
+```
+
+```text
+auth: OIDC/JWKS verification enabled (issuer 'https://idp.example.test', aud 'restactd', header 'authorization', jwks 'http://127.0.0.1:9400/jwks')
+```
+
+Tokens pass through the same checks as HS256 ones. A token with a damaged signature answers `401` with `OIDC token verification failed`. When OIDC and HS256 are both configured, an OIDC token is tried first, and a token that is not an OIDC token falls through to HS256 so service tokens keep working. Keep the two sets of subject names apart, because both produce plain subjects and the same name is the same person.
+
+## Run behind an authenticating proxy
+
+If a proxy such as oauth2-proxy, Authelia or a cloud access gateway has already authenticated the user, restactd can take the identity from a header:
+
+```sh
+RESTACT_TRUSTED_IDENTITY_HEADER=X-Forwarded-User \
+RESTACT_TRUSTED_ROLES_HEADER=X-Forwarded-Roles \
+RESTACT_TRUSTED_GROUPS_HEADER=X-Forwarded-Groups \
+cargo run -p restactd
+```
+
+`RESTACT_TRUSTED_SCOPES_HEADER` works the same way for scopes. The headers carry the subject and lists: roles and groups may be separated by commas or spaces, scopes by spaces only:
+
+```sh
+curl -H 'X-Forwarded-User: alice' -H 'X-Forwarded-Roles: viewer' \
+     -H 'X-Forwarded-Groups: eng,oncall' 'http://localhost:8080/v1/me:whoami'
+```
+
+```json
+{"subject":"alice","anon":false,"roles":["viewer"],"scopes":[],"groups":["eng","oncall"]}
+```
+
+> [!WARNING]
+> restactd does not check a signature on these headers. Any client that can reach restactd directly can claim any identity by sending the header. Use this mode only when the proxy is the sole route to restactd, and the proxy removes any copy of the header the client sends. Keep restactd bound to a private address or network so nothing bypasses the proxy. Prefer OIDC when your provider supports it.
+
+At startup the host logs which header it trusts, so the mode is never silent.
+
+## Check your setup
+
+- A request without a token can read but not write. Verify with the `PUT` shown in step 1.
+- `RESTACT_BIND` defaults to loopback. Set `0.0.0.0:8080` only when something in front of restactd enforces authentication, or when `RESTACT_JWT_SECRET` or OIDC is set.
+- Store `RESTACT_JWT_SECRET` in your secret manager and rotate it like any signing key. Whoever holds it can mint a token for any subject.
+
+## Next steps
+
+- [Identity and authority](../concepts/identity-and-authority.md) explains runs-as-caller and ownership.
+- [Production checklist](../operate/production.md) lists the settings to review before you expose a host.
+- [Configuration](../configuration.md#authentication--authorization) has the full variable table.

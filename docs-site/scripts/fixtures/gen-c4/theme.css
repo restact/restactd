@@ -1,0 +1,16 @@
+/* test fixture: the --c4 token block gen-c4 reads from docs-site/src/styles/theme.css */
+:root {
+  --c4-plate: #0b0f14;
+  --c4-element: #1a2430;
+  --c4-element-line: #3a4a5c;
+  --c4-focus: #1f2b3a;
+  --c4-focus-line: #ffb000;
+  --c4-person: #162029;
+  --c4-person-line: #5a7088;
+  --c4-external: #12161c;
+  --c4-external-line: #7a8794;
+  --c4-ink: #e8edf2;
+  --c4-ink-soft: #a9b4bf;
+  --c4-edge: #8aa0b6;
+  --c4-edge-label: #cfd8e1;
+}

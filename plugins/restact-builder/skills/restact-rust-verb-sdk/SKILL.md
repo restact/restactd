@@ -21,8 +21,8 @@ line — no hand-managed `bindings` module, and it builds with **plain cargo** (
   either. A function that mutates observable state (`object::set`, `publish`) is refused at
   runtime (`403 forbidden-side-effect`).
 - **The world IS the capability manifest.** A verb targets exactly one WIT world = the
-  exhaustive, deny-by-default list of host capabilities it can reach. There is no
-  `wasi:filesystem` / `wasi:sockets` in any world. You pick the world with a **Cargo feature**.
+  exhaustive, deny-by-default list of host capabilities it can reach. No world offers
+  `wasi:sockets`, and `wasi:filesystem` is linked with no directories. You pick the world with a **Cargo feature**.
 - **Run-as-caller.** The verb executes with the caller's authority, intersected with what it
   declared and what the target's policy allows — it can never exceed the caller.
 

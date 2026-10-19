@@ -1,0 +1,259 @@
+# Troubleshooting
+
+Find the symptom, read the cause, apply the fix. Errors from the HTTP API are `application/problem+json` documents; the `restact_code` member names the exact cause, and the examples below show the real bodies. Startup failures print one `fatal:` or `error:` line to stderr and exit non-zero.
+
+## Startup
+
+### Address already in use
+
+```text
+Error: Address already in use (os error 98)
+```
+
+Another process holds the port; the default is `127.0.0.1:8080`. Find and stop it, or bind elsewhere:
+
+```sh
+lsof -tiTCP:8080 -sTCP:LISTEN          # who owns the port
+RESTACT_BIND=127.0.0.1:9180 restactd   # or pick another port
+```
+
+Stop an old restactd by the port it listens on. Matching by process name also kills hosts you did not mean to stop.
+
+### Refuses to start on a non-loopback address
+
+```text
+fatal: RESTACT_BIND=0.0.0.0:8080 is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host (ADR-0117)
+```
+
+A host bound beyond loopback must say which `Host` names it answers to. Set `RESTACT_ALLOWED_HOSTS=restact.example.com`. See [Allowed host names](docker.md#allowed-host-names).
+
+### Cannot open the data directory
+
+```text
+fatal: cannot open RESTACT_DATA_DIR=/data: Permission denied (os error 13)
+```
+
+The directory is not writable by the server's user, or its `deployments.json`, `registrations.json` or `format.json` is corrupt. The host will not fall back to memory. In the Docker image the user is uid 10001: use a named volume, or `chown 10001 ./data` for a bind mount.
+
+### Refuses to start over an authentication setting
+
+A set-but-unusable authentication setting stops the host before it serves, and the message names the variable. The cases:
+
+- Only some of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE` are set, or any `RESTACT_OIDC_*` variable is set while one of the three is missing or blank. OIDC errors start with `fatal: OIDC configuration:`.
+- `RESTACT_OIDC_JWKS_URL` is a remote `http://` URL or does not parse, `RESTACT_OIDC_JWKS_TTL_SECS` is not a whole number, or `RESTACT_OIDC_JWT_HEADER` is not a valid header name.
+- `RESTACT_JWT_SECRET` or `RESTACT_TRUSTED_IDENTITY_HEADER` is set but empty or blank.
+- `RESTACT_TRUSTED_ROLES_HEADER`, `RESTACT_TRUSTED_SCOPES_HEADER` or `RESTACT_TRUSTED_GROUPS_HEADER` is set without `RESTACT_TRUSTED_IDENTITY_HEADER`.
+- Any of these variables holds a value that is not valid UTF-8.
+
+Set the missing value, or unset the variable you did not mean to set. The boolean switches `RESTACT_PG_ALLOW_PLAINTEXT` and `RESTACT_EGRESS_ALLOW_LOOPBACK` refuse boot too when they hold anything other than `1`, `true`, `on`, `yes`, `0`, `false`, `off` or `no`.
+
+### PostgreSQL refuses `sslmode=disable`
+
+`RESTACT_DATABASE_URL` connections use TLS by default, and the modes `disable`, `allow` and `prefer` are refused at startup:
+
+```text
+fatal: cannot connect to RESTACT_DATABASE_URL: RESTACT_DATABASE_URL permits a plaintext/downgradeable TLS connection (sslmode=disable|allow|prefer); set sslmode=require or verify-full, or set RESTACT_PG_ALLOW_PLAINTEXT=1 to allow it (loopback/dev only)
+```
+
+The fix is to use TLS (`sslmode=require`, or `verify-full` with a CA). For a throwaway local database only, set `RESTACT_PG_ALLOW_PLAINTEXT=1`. See [PostgreSQL](storage.md#postgresql).
+
+If instead the boot log says the database URL is set but the binary was built without the `postgres` feature, the host has fallen back to its other store:
+
+```text
+warning: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; falling back to the filesystem/in-memory store
+```
+
+Rebuild with `--features postgres` (or `make docker-build-pg`).
+
+### Egress boot refusals
+
+Setting `RESTACT_EGRESS_ALLOW` turns on mediated outbound calls, and the host checks the surrounding configuration before it starts. Three messages, in the order you will meet them:
+
+```text
+error: RESTACT_EGRESS_ALLOW is set but no secrets mount is in service — a destination allowlist with nothing to splice is a misconfiguration (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.
+```
+
+Configure the secrets mount: `RESTACT_SECRETS_URL=file:/etc/restact/secrets.json` and `RESTACT_SECRETS_MOUNT=ws/{ws}/secrets/{name}` (or an OpenBao URL on a build with the `openbao` feature). The secrets file must be mode `0600` in a directory that is not group- or world-writable, or the host reports `fatal: cannot open RESTACT_SECRETS_URL=…`.
+
+```text
+error: RESTACT_EGRESS_ALLOW is set but RESTACT_EGRESS_CONNECTOR_PREFIX is not — the host must know where connectors live before it will call through one … Set it to the positional prefix connectors are created under, e.g. 'ws/{ws}/connectors'.
+```
+
+Set `RESTACT_EGRESS_CONNECTOR_PREFIX=ws/{ws}/connectors`.
+
+```text
+error: RESTACT_EGRESS_ALLOW names the loopback destination(s) [127.0.0.1] — the only path by which a non-public destination is ever reachable, and never the default. Set RESTACT_EGRESS_ALLOW_LOOPBACK to acknowledge it …, or remove the entry.
+```
+
+Remove the loopback entry from the allowlist. `RESTACT_EGRESS_ALLOW_LOOPBACK` exists for test harnesses only.
+
+### Export is configured but nothing arrives
+
+The first boot line tells you:
+
+```text
+telemetry: off (otel feature not compiled)
+```
+
+The binary was built without `--features otel`. See [OpenTelemetry](observability.md#opentelemetry).
+
+## Requests
+
+### `403` on every request from another machine
+
+```json
+{"detail":"the request's Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)","restact_code":"forbidden","status":403,"title":"Forbidden",…}
+```
+
+The `Host` header names something not in `RESTACT_ALLOWED_HOSTS`. Add the name clients use, including the public name behind a proxy, and make the proxy forward the original `Host`. `/healthz` and `/readyz` are exempt.
+
+### `401` on every write after enabling auth
+
+```json
+{"detail":"authentication required to deploy on this server","restact_code":"unauthorized","status":401,"title":"Unauthorized",…}
+```
+
+Once any authentication is configured, anonymous callers cannot deploy, change verbs, or write object data. Send a bearer token:
+
+```sh
+curl -X POST -H "Authorization: Bearer $TOKEN" --data-binary @verb.wasm \
+  'localhost:8080/v1/modules?verb=mine:hi&kind=function'
+```
+
+If you do send a token and still get `401`, the body says why:
+
+```json
+{"detail":"invalid bearer token: bad signature encoding","restact_code":"unauthorized",…}
+```
+
+Check that the token is signed with the host's `RESTACT_JWT_SECRET` (the same value on every node of a cluster), has not expired, and, for OIDC, that the issuer, audience and JWKS URL match. A token that fails verification is rejected with `401`.
+
+### `409 object-binding` when deploying a verb
+
+```json
+{"detail":"object 'mine' does not exist; create it (PUT /v1/mine) before deploying a verb on it (strict object-binding)","restact_code":"object-binding",…}
+```
+
+With authentication on, `RESTACT_OBJECT_BINDING` defaults to `strict`: a verb can bind only to an object that already exists. Create the object first, then deploy:
+
+```sh
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"mine"}' localhost:8080/v1/mine
+```
+
+For a wildcard route such as `ws/{id}:action`, create the collection root (`ws`) first. Property values on the data plane are strings, so `{"a":1}` is refused with `400` and `property 'a' must be a string value`.
+
+### `405` when invoking a verb
+
+```json
+{"detail":"verb is a Action; invoke it with POST","restact_code":"method-not-allowed",…}
+```
+
+A `function` verb is invoked with `GET`, an `action` with `POST`. Match the method to the verb's kind.
+
+### `415` on a JavaScript or Python upload
+
+```json
+{"detail":"no runtime for source language 'text/javascript'","restact_code":"unsupported-language","status":415,…}
+```
+
+The host started without the scripting tier because the runner component was not found. At startup you will see warnings like `could not bootstrap JS example 'hello:greet': unsupported source language: text/javascript`. Build the runner and point the host at it:
+
+```sh
+./scripts/build-js-runner.sh      # QuickJS runner, needs cargo-component
+./scripts/build-py-runner.sh      # Python runner
+```
+
+The host looks for them at `examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm` and `examples/py-runner/…/py_runner.wasm` relative to its working directory; `RESTACT_JS_RUNNER_WASM` and `RESTACT_PY_RUNNER_WASM` override the paths. The Docker image includes both unless built with `make docker-build-core`.
+
+### `422 invalid-source` on a JavaScript or Python upload
+
+The script failed the syntax check at deploy time:
+
+```json
+{"detail":"Error: invalid property name\n    at verb:1:19\n","restact_code":"invalid-source","status":422,"title":"Unprocessable Entity",…}
+```
+
+The `detail` carries the interpreter's message and position. Fix the script and upload again. Runtime errors appear later, at invocation, as `script-error`.
+
+### `501` feature not supported
+
+```json
+{"detail":"server schedules are disabled (RESTACT_DISABLE_SCHEDULES)","restact_code":"unsupported-feature","status":501,…}
+```
+
+The request needs a feature this host has turned off or does not have. The `detail` names the switch. Check what the host advertises before you rely on a feature:
+
+```sh
+curl -s localhost:8080/.well-known/restact | jq '.service.features'
+```
+
+If the feature is missing from the list, the host does not support it. If it is disabled by an environment variable the message names, remove that variable.
+
+### curl changes the `{id}` in a route
+
+```sh
+curl -X POST --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=things/{id}:poke&kind=function'
+```
+
+This deploys the verb as `things/id:poke`. curl treats `{id}` as a glob set and sends only `id`. The same happens when you call `GET /v1/things/{id}:poke`. Pass `-g` (globoff), or URL-encode the braces as `%7B` and `%7D`:
+
+```sh
+curl -g -X POST --data-binary @verb.wasm 'localhost:8080/v1/modules?verb=things/{id}:poke&kind=function'
+```
+
+Remove the wrongly named verb with `DELETE /v1/things/id:poke/code` (answers `204`), then deploy again with `-g`.
+
+## Deploy validation errors
+
+`POST /v1/modules` rejects a bad upload with a specific code:
+
+| Status | `restact_code` | Cause |
+|---|---|---|
+| `400` | `invalid-component` | The body is not a WebAssembly component (`not a valid WebAssembly component: failed to parse WebAssembly module`). Build with `cargo component build --release`, or with the SDK's `cargo build --target wasm32-wasip2`. |
+| `400` | `invalid-input` | A bad query parameter. Examples: `exec must be 'public' or 'owner' (got 'nobody')`; `verb name 'b_x' is not a valid identifier (camelCase: [a-z][a-zA-Z0-9]*)`. |
+| `400` | (none) | The `verb` query parameter is missing: `Failed to deserialize query string: missing field `verb``. |
+| `401` | `unauthorized` | Anonymous deploy on a host with auth configured. |
+| `403` | `disallowed-import` | The component imports something outside the sandbox, such as sockets or filesystem access beyond the allow-list. Remove the import. |
+| `409` | `object-binding` | Strict binding and the object does not exist; see above. |
+| `412` | `precondition-failed` | You sent `If-None-Match: *` and the route already holds a verb. |
+| `413` | `module-too-large` | The upload is over the 10 MiB module limit (`module is N bytes; limit is 10485760`). A request body over 12 MiB is refused earlier by the HTTP layer with a plain-text `413`, not a problem document. |
+| `415` | `unsupported-language` | No runtime for that source language; see above. |
+| `422` | `invalid-source` | The script has a syntax error. |
+
+Verb names are camelCase identifiers: letters and digits, starting with a lowercase letter, no underscores or hyphens.
+
+## Budget exhaustion
+
+Every invocation runs under fuel, wall-clock, memory and quota limits. The status and `restact_code` tell you which one:
+
+| Status | `restact_code` | Body `detail` | Meaning and fix |
+|---|---|---|---|
+| `429` | `cpu-budget` | `CPU budget exhausted` | The verb used its fuel. It was deployed with a low `fuel=`, or the verb needs more. Redeploy with a higher `fuel=`, up to `RESTACT_MAX_VERB_FUEL`. A composed call tree shares one budget (`shared request compute budget exhausted`). |
+| `429` | `quota` | `per-tenant calls quota exhausted` | The caller used up their `RESTACT_QUOTA_CALLS`, `RESTACT_QUOTA_FUEL` or `RESTACT_QUOTA_STORAGE_BYTES`. Without `RESTACT_QUOTA_WINDOW_SECS` the cap is a lifetime total and the tenant stays blocked until the host restarts or the state is reset. Set a window so caps reset. |
+| `408` | `timeout` | `wall-clock deadline exceeded` | The verb ran past its `wall_ms` (ceiling `RESTACT_MAX_VERB_WALL_MS`, default 30 seconds). The same code covers `RESTACT_REQUEST_TIMEOUT_MS` and a request body that arrives too slowly. |
+| `507` | `memory-limit` | `memory limit exceeded` | The verb needed more than its `mem_mb` (ceiling `RESTACT_MAX_VERB_MEMORY_MB`, default 512). |
+| `508` | `composition-cycle` | | A verb called itself, or composition went too deep or too wide. |
+| `503` | `unavailable` | `too many concurrent event subscriptions`, `backing store is unreachable` | `RESTACT_MAX_SSE_STREAMS` reached, or `/readyz` reporting the store down. Retry later; the first case clears when a subscriber disconnects. |
+
+The per-verb limits are set at deploy time, with `fuel`, `mem_mb` and `wall_ms` query parameters on `POST /v1/modules`. The host clamps each to its ceiling, so a request above the ceiling is silently lowered, not refused. A real example, a verb deployed with `fuel=1`:
+
+```json
+{"detail":"CPU budget exhausted","restact_code":"cpu-budget","restact_verb":":b1","status":429,"title":"Too Many Requests",…}
+```
+
+and with `mem_mb=1`:
+
+```json
+{"detail":"memory limit exceeded","restact_code":"memory-limit","restact_verb":":b4","status":507,"title":"Insufficient Storage",…}
+```
+
+## Still stuck
+
+Turn on more logging and look at the line for your request:
+
+```sh
+RESTACT_LOG=debug RESTACT_ACCESS_LOG=1 RESTACT_ACCESS_LOG_INVOCATIONS=1 restactd
+```
+
+Then see [Observability](observability.md). For a suspected vulnerability, report it privately as described in [Reporting a vulnerability](../architecture/security-model.md#reporting-a-vulnerability), not in a public issue.

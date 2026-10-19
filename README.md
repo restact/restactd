@@ -52,7 +52,6 @@ the example verbs, and `make run` also serves a browser playground at
 
 ### Run with Docker
 
-<!-- TODO(stackumi/restactd#357): lead with docker run -p 127.0.0.1:8080:8080 -v restact-data:/data ghcr.io/stackumi/restactd:latest once public -->
 *No image is published yet; build one from a checkout.*
 
 ```sh
@@ -127,7 +126,7 @@ curl localhost:8080/openapi.json          # OpenAPI 3.1 of the live surface
 curl localhost:8080/v1                    # the objects you can read
 ```
 
-More in [Getting started](docs/getting-started.md) and the [HTTP API](docs/http-api.md).
+More in the [Quickstart](docs/start/quickstart.md) and the [HTTP API](docs/http-api.md).
 
 ## Verb languages
 
@@ -149,7 +148,7 @@ curl 'localhost:8080/v1/text:wordCount?input=one%20two%20three'    # 3
 
 See [JavaScript](docs/authoring-verbs.md#javascript-server-side-no-toolchain),
 [Python](docs/authoring-verbs.md#python-server-side-no-toolchain),
-[Rust](docs/authoring-verbs.md#authoring-in-rust-the-reference-path) and
+[Rust](docs/authoring-verbs.md#authoring-in-rust-without-the-sdk) and
 [other languages](docs/authoring-verbs.md#language-agnostic-uploads) in the authoring guide, plus
 [`sdk/README.md`](sdk/README.md) and [`examples/README.md`](examples/README.md).
 
@@ -162,7 +161,6 @@ Three things are specific to this host:
 - Each call gets its own Wasmtime store with a fuel budget, an epoch deadline and a memory cap. The
   defaults are 200,000,000 fuel, 2 s and 32 MiB; exceeding them returns `429`, `408` or `507`
   respectively (`429` because the call spent its compute budget, which HTTP treats like a rate limit).
-  <!-- TODO(stackumi/restactd#357): add measured per-call latency and cold-compile time from the benchmark run -->
 - A verb that asks for more is clamped to the `RESTACT_MAX_VERB_FUEL`, `RESTACT_MAX_VERB_MEMORY_MB`
   and `RESTACT_MAX_VERB_WALL_MS` ceilings.
 - Imports are the capability list. A verb may import the `rest-act:plugin@0.1.0` interfaces plus
@@ -197,12 +195,12 @@ keeps data in the `/data` volume and has a `HEALTHCHECK` on `/healthz`. The buil
 `WITH_JS` and `WITH_PY` are on by default and `WITH_PG` is off; `make docker-build-core` omits the
 scripting tiers and `make docker-build-pg` adds the PostgreSQL backend. The image sets
 `RESTACT_ALLOWED_HOSTS=localhost`; override it with the host names clients use, or every other `Host` gets `403`
-([ADR-0117](spec/decisions/0117-host-allowlist-and-cross-origin-checks.md)).
+(see [Run with Docker](docs/operate/docker.md)).
 
 `/healthz` is the liveness probe and `/readyz` the readiness probe; it checks the store. Several
 nodes can share one PostgreSQL database through `RESTACT_DATABASE_URL`. See the
-[production checklist](docs/configuration.md#production-checklist) and
-[Docker](docs/development.md#docker).
+[production checklist](docs/operate/production.md) and
+[Docker](docs/operate/docker.md).
 
 ## AI agents and MCP
 
@@ -224,7 +222,7 @@ For Codex CLI and Cursor:
 
 [`verbsmith`](mcp/README.md) is an MCP server (stdio, or Streamable HTTP) that exposes any
 REST:ACT server's verbs as tools. Setting `RESTACT_MCP=1` mounts a Streamable HTTP MCP endpoint at `/mcp` on restactd itself;
-it is described in [ADR-0093](spec/decisions/0093-remote-mcp-facet.md) and listed in
+it is described in [Use restactd from AI agents](docs/guides/ai-agents.md) and listed in
 [Configuration](docs/configuration.md#environment-variables).
 
 ## Demos
@@ -251,15 +249,20 @@ server advertises. `make conformance` runs it against restactd on both executor 
 
 ## Documentation
 
-| Document | Covers |
+| Section | Covers |
 |---|---|
-| [Getting started](docs/getting-started.md) | the first run, step by step |
-| [Authoring verbs](docs/authoring-verbs.md) | writing verbs in Rust, JavaScript and Python |
+| [Get started](docs/start/introduction.md) | [introduction](docs/start/introduction.md), [install](docs/start/install.md), [quickstart](docs/start/quickstart.md) and [tutorial](docs/start/tutorial.md) |
+| [Concepts](docs/concepts/overview.md) | verbs and objects, capabilities and budgets, identity and authority, discovery, language tiers |
+| [Guides](docs/guides/javascript.md) | JavaScript, Python, Rust, object data, composition, authentication, lifecycle hooks, schedules, external calls, AI agents, [embedding](docs/building-applications.md) and [authoring verbs](docs/authoring-verbs.md) |
+| [Operate](docs/operate/production.md) | production checklist, Docker, storage, observability, troubleshooting |
+| [Reference](docs/reference/errors.md) | errors, features, WIT, conformance, plus the top-level references below |
 | [HTTP API](docs/http-api.md) | every route, header and status |
 | [Configuration](docs/configuration.md) | environment variables, security, the production checklist |
+| [Authoring verbs](docs/authoring-verbs.md) | writing verbs in Rust, JavaScript and Python |
 | [Building applications](docs/building-applications.md) | embedding restactd |
-| [Architecture](docs/architecture.md) | how the host is put together |
+| [Architecture](docs/architecture.md) | how the host is put together; deeper pages in the [security model](docs/architecture/security-model.md), [request lifecycle](docs/architecture/request-lifecycle.md) and C4 views |
 | [Development](docs/development.md) | building, testing, Docker, the [repository layout](docs/development.md#repository-layout) |
+| [Project](docs/project/status.md) | status, FAQ and contributing |
 | [Decisions](spec/decisions/README.md) | the architecture decision records, with a generated index |
 | [Specification](https://github.com/stackumi/restact-specs) | the draft, concepts and registries |
 
@@ -275,14 +278,12 @@ on both executor backends. A non-obvious design decision gets an ADR. See
 
 ## Security
 
-restactd treats every upload as hostile; [Configuration](docs/configuration.md#security) lists the
-defenses.
+restactd treats every upload as hostile; the [security model](docs/architecture/security-model.md)
+explains the design and [Configuration](docs/configuration.md#security) lists the defenses.
 
 Report vulnerabilities privately through GitHub private vulnerability reporting (this repository's
-Security tab), not in a public issue. A `SECURITY.md` will follow.
-<!-- TODO(stackumi/restactd#357): link SECURITY.md -->
+Security tab), not in a public issue. [SECURITY.md](SECURITY.md) has the details.
 
 ## License
 
-<!-- TODO(stackumi/restactd#357): add LICENSE -->
 *No license file yet. The crates declare `Apache-2.0 OR MIT`, not yet final.*

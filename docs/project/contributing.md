@@ -1,0 +1,60 @@
+# Contributing
+
+restactd welcomes bug reports, fixes, new examples and documentation changes. This page covers how to propose a change and what a change has to satisfy before it merges.
+
+## Report a problem or propose a change
+
+Open an issue at [github.com/stackumi/restactd/issues](https://github.com/stackumi/restactd/issues). A bug report is most useful with the request you sent, the response you got, the response you expected, and the `GET /.well-known/restact` document of the host. For a larger change, open an issue first and describe the problem before the solution, so the design can be agreed before you write code.
+
+Report a security problem privately, not in a public issue. See [`SECURITY.md`](../../SECURITY.md).
+
+## Set up
+
+[Development setup](../development.md) lists the toolchain, the `make` targets and the test suites. The short version:
+
+```sh
+git clone https://github.com/stackumi/restactd
+cd restactd
+./scripts/bootstrap.sh     # Rust toolchain, wasm target, cargo-component and friends
+make build-all             # host, example verbs, and both scripting-tier runners
+make run                   # serves http://127.0.0.1:8080
+```
+
+Rust is pinned to an exact version in `mise.toml`, `rust-toolchain.toml` and the workspace `rust-version`. `make check-toolchain-pin` fails if the three disagree.
+
+## Branch and pull request
+
+1. Fork the repository or create a branch from `main`. Do your work on that branch, not on `main`.
+2. Keep a pull request to one concern. A change to behavior comes with its tests and its documentation in the same pull request.
+3. In the description, name the issue the change touches: `Closes #N` for a full fix, `Part of #N` for a partial one.
+4. CI runs on the pull request. A change that touches only pages under `docs/<section>/` (such as `docs/guides/`) or `docs-site/` skips the heavy jobs. A change to a top-level `docs/*.md` page, or to `docs/README.md`, still runs them, because the host seeds those pages at startup and the test suites read them.
+
+## Tests are the source of truth
+
+When you change observable behavior, extend the tests in the same change:
+
+- `./scripts/spike-smoke.sh` is the fast black-box suite for the security spine (invocation, limits, routing, upload allow-list, composition, auth).
+- `./scripts/conformance-test.sh` runs the [conformance suite](../reference/conformance.md).
+- The other `scripts/*-test.sh` suites cover one area each: auth, persistence, quotas, isolation, lifecycle hooks, schedules, egress and more. [Development setup](../development.md#test) lists them.
+
+Both the smoke suite and the conformance suite must pass on both executor backends, the in-process executor and the process-isolation worker. `make ci` runs the whole gate set that CI runs: clippy with warnings as errors, unit tests, dependency checks, the secrets scan and the lint for the agent plugins.
+
+## Rules that protect compatibility
+
+- The WIT package `rest-act:plugin@0.1.0` is frozen. Do not change an existing declaration in `wit/world.wit`. Add a capability as a new interface or world in the same package, so compiled verbs keep linking. See [WIT interfaces](../reference/wit.md#stability).
+- Every optional feature is advertised in discovery and works only when advertised. A new feature gets its own token, and the host answers `501` for a verb that requires an unsupported feature. See [Feature flags in discovery](../reference/features.md).
+- The `x-restact` JSON Schema in `openapi/x-restact-extension.schema.json` is strict. Extend it with a new `$defs` entry, then run `python3 openapi/scripts/validate.py`.
+- In the process-isolation worker, only the response goes to stdout. Write diagnostics with `eprintln!`.
+- The protocol itself lives in the [Specification repository](https://github.com/stackumi/restact-specs). A change to the wire format, to a registry, or to the meaning of a feature token is a pull request there, and it needs agreement before the implementation follows.
+
+## Secrets
+
+A pre-commit hook runs [gitleaks](https://github.com/gitleaks/gitleaks) over staged changes. Enable it once per clone with `make bootstrap` or `git config core.hooksPath .githooks`. CI also scans the full history (`make secrets-scan`). If the hook flags a real secret, unstage it and rotate it. If it flags a false positive, mark the line with `gitleaks:allow` and say why in the pull request.
+
+## Design decisions
+
+Non-obvious design decisions are recorded as numbered Architecture Decision Records in the `spec/decisions/` directory, with an index in its README. If your change makes a decision that is not obvious from the code, add or extend a record in the same pull request. `make adr-check` validates the format.
+
+## Documentation
+
+These pages live under [`docs/`](https://github.com/stackumi/restactd/tree/main/docs) and are plain Markdown, readable on GitHub. If you change the HTTP surface, update [HTTP API](../http-api.md) and, for configuration, [Configuration](../configuration.md). The agent skills under `plugins/` carry cheat-sheets distilled from these pages; `make plugins-check` tells you when one needs a review.

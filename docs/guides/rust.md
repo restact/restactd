@@ -1,0 +1,219 @@
+# Write verbs in Rust
+
+Build a verb as a WebAssembly component with the `restact-sdk` crate, upload the `.wasm` file, and call it over HTTP. Compiled verbs run without an interpreter, accept and return binary payloads, and can read binary object values.
+
+This guide builds two verbs: a function that turns text into a URL slug, and an action that counts hits on an object. It then shows composition.
+
+## Prerequisites
+
+- A checkout of the restactd repository: the SDK is not published to crates.io, so a verb depends on it by path.
+- Rust 1.85 or newer with the `wasm32-wasip2` target: `rustup target add wasm32-wasip2`. The repository's [Install](../start/install.md) page covers the pinned toolchain.
+- A running restactd (`localhost:8080` below).
+
+## A function: slugify text
+
+1. Create a library crate. The verb is a `cdylib`, and the SDK is the only dependency.
+
+   ```toml
+   # Cargo.toml
+   [package]
+   name = "slug"
+   version = "0.1.0"
+   edition = "2021"
+
+   [dependencies]
+   restact-sdk = { path = "/path/to/restactd/sdk/rust" }
+
+   [lib]
+   crate-type = ["cdylib"]
+
+   [workspace]
+   ```
+
+2. Implement the `Verb` trait and export it with one macro.
+
+   ```rust
+   // src/lib.rs
+   use restact_sdk::{export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
+
+   struct Slug;
+
+   impl Verb for Slug {
+       fn invoke(input: Payload) -> Result<Payload, Error> {
+           let text = String::from_utf8(input)
+               .map_err(|_| Error::invalid_input("input is not UTF-8"))?;
+           if text.trim().is_empty() {
+               return Err(Error::invalid_input("send some text to slugify"));
+           }
+           log(LogLevel::Debug, "slugifying");
+           let slug = text
+               .to_lowercase()
+               .split(|c: char| !c.is_alphanumeric())
+               .filter(|w| !w.is_empty())
+               .collect::<Vec<_>>()
+               .join("-");
+           Ok(slug.into_bytes())
+       }
+   }
+
+   export_verb!(Slug);
+   ```
+
+   `Payload` is a `Vec<u8>`. The input and output are raw bytes, so a verb can handle any media type; this one treats them as UTF-8 text.
+
+3. Build with plain cargo. The `wasm32-wasip2` target produces a component directly, so `cargo-component` is not needed.
+
+   ```sh
+   cargo build --release --target wasm32-wasip2
+   ```
+
+   The component is `target/wasm32-wasip2/release/slug.wasm`.
+
+4. Deploy it. A component upload uses `Content-Type: application/wasm`.
+
+   ```sh
+   curl -gX POST -H 'Content-Type: application/wasm' \
+     --data-binary @target/wasm32-wasip2/release/slug.wasm \
+     'localhost:8080/v1/modules?verb=text:slug&kind=function'
+   ```
+
+   The `201` response lists the component's imports, which are the capabilities it can reach. This one imports only `rest-act:plugin/host` (logging) beside the WASI base.
+
+5. Call it.
+
+   ```sh
+   curl -g -G --data-urlencode 'input=Hello, REST:ACT World!' localhost:8080/v1/text:slug
+   ```
+
+   ```text
+   hello-rest-act-world
+   ```
+
+   An empty input returns the error the verb built, with the HTTP status the host maps it to:
+
+   ```sh
+   curl -g 'localhost:8080/v1/text:slug?input=%20'
+   ```
+
+   ```json
+   {"detail":"send some text to slugify","restact_code":"invalid-input","restact_verb":":slug","status":422,"title":"Unprocessable Entity","type":"about:blank"}
+   ```
+
+What just happened: the SDK exported your `Verb` as the frozen `rest-act:plugin` component interface. The host read the component's imports at upload and granted exactly those capabilities, nothing more. `Error::not_found(...)` maps to `404`. Reserved codes keep their statuses (`forbidden` is `403`, `conflict` is `409`), and any other code you pass to `Error::new(code, message)` surfaces as `422`.
+
+## Choose capabilities with Cargo features
+
+The SDK's features decide which world, and so which host capabilities, the component imports. A verb that does not enable a feature cannot reach that capability at all.
+
+| Features | Capabilities the verb can reach |
+|---|---|
+| none | `log` |
+| `compose` | `log`, `restact_sdk::compose` |
+| `object` | `log`, object data (`restact_sdk::object`), caller identity (`restact_sdk::caller`) |
+| `compose`, `object` | all of the above |
+| `event` | everything in `object`, plus `restact_sdk::publish`; implies `object` |
+
+Keep the verb crate a leaf in its dependency graph. Cargo unifies features across a build, so a dependency that turned on `compose` would widen your verb's world.
+
+## An action with object data
+
+Enable the `object` feature and bind the verb to an object route:
+
+```toml
+[dependencies]
+restact-sdk = { path = "/path/to/restactd/sdk/rust", features = ["object"] }
+```
+
+```rust
+use restact_sdk::{caller, export_verb, object, Error, ErrorExt, Payload, Verb};
+
+struct Hits;
+
+impl Verb for Hits {
+    fn invoke(_input: Payload) -> Result<Payload, Error> {
+        let who = caller::subject().unwrap_or_else(|| "anonymous".to_string());
+        let hits: u64 = object::get("hits").and_then(|h| h.parse().ok()).unwrap_or(0) + 1;
+        object::set("hits", &hits.to_string())?;
+        object::set("last", &who)?;
+        let path = object::path()
+            .ok_or_else(|| Error::not_found("verb is not bound to an object"))?;
+        Ok(format!("{path}: {hits} hits, last by {who}").into_bytes())
+    }
+}
+
+export_verb!(Hits);
+```
+
+```sh
+curl -gX POST -H 'Content-Type: application/wasm' \
+  --data-binary @target/wasm32-wasip2/release/hits.wasm \
+  'localhost:8080/v1/modules?verb=pages/%7Bid%7D:hit&kind=action'
+curl -gX POST localhost:8080/v1/pages/about:hit
+curl -gX POST localhost:8080/v1/pages/about:hit
+curl localhost:8080/v1/pages/about
+```
+
+```text
+pages/about: 1 hits, last by anonymous
+pages/about: 2 hits, last by anonymous
+{"hits":"2","last":"anonymous"}
+```
+
+With authentication configured, `last` holds the caller's subject. The `object` module also has `get_at`, `set_at`, `set_at_if`, `shape`, `shape_at`, `query` and `path`, and `get_bytes` for binary values; see [Store and query object data](object-data.md). Reads and writes are checked against the caller's permissions, and `object::set` fails with `forbidden` where the caller could not write.
+
+## Compose another verb
+
+With the `compose` feature, `restact_sdk::compose(route, input)` runs another verb. The repository ships a pair you can deploy as-is: `examples/word-count-sdk` (a function) and `examples/summarize-sdk` (an action that calls it).
+
+```rust
+use restact_sdk::{compose, export_verb, log, Error, ErrorExt, LogLevel, Payload, Verb};
+
+const COUNT: &str = "wcsdk:count";
+
+struct Summarize;
+
+impl Verb for Summarize {
+    fn invoke(input: Payload) -> Result<Payload, Error> {
+        log(LogLevel::Info, "summarize-sdk composing wcsdk:count");
+        let counted = compose(COUNT, &input)?;
+        let n = String::from_utf8(counted)
+            .map_err(|_| Error::new("compose-bad-output", "callee output not UTF-8"))?;
+        Ok(format!("words={n}").into_bytes())
+    }
+}
+
+export_verb!(Summarize);
+```
+
+```sh
+cd examples/word-count-sdk && cargo build --release --target wasm32-wasip2 && cd ../..
+cd examples/summarize-sdk  && cargo build --release --target wasm32-wasip2 && cd ../..
+
+curl -gX POST -H 'Content-Type: application/wasm' \
+  --data-binary @examples/word-count-sdk/target/wasm32-wasip2/release/word_count_sdk.wasm \
+  'localhost:8080/v1/modules?verb=wcsdk:count&kind=function&exec=public'
+curl -gX POST -H 'Content-Type: application/wasm' \
+  --data-binary @examples/summarize-sdk/target/wasm32-wasip2/release/summarize_sdk.wasm \
+  'localhost:8080/v1/modules?verb=wcsdk:summarize&kind=action&calls=wcsdk:count'
+
+curl -gX POST --data-binary 'one two three four' localhost:8080/v1/wcsdk:summarize
+```
+
+```text
+words=4
+```
+
+The `calls=` list is the declared call graph; the host refuses any edge that is not on it. See [Compose verbs](composition.md).
+
+## Other ways to produce a component
+
+- `cargo-component`: an alternative, with a generated `bindings` module instead of the SDK. [`examples/word-count`](../../examples/word-count/src/lib.rs) and [`examples/summarize`](../../examples/summarize/src/lib.rs) use it, and `scripts/build-examples.sh` builds all the examples.
+- Any other language whose toolchain can emit a WebAssembly component for the `rest-act:plugin@0.1.0` world in [`wit/`](../../wit) can upload with `Content-Type: application/wasm`. The host checks the component's imports against the world, so it accepts any component that stays inside it. The repository ships and tests the Rust path; other toolchains are not covered here.
+- No toolchain at all: [JavaScript](javascript.md) and [Python](python.md) verbs.
+
+## Next steps
+
+- [Store and query object data](object-data.md): everything the `object` module can do.
+- [Compose verbs](composition.md): shared budgets and run-as-caller.
+- [Capabilities and budgets](../concepts/capabilities-and-budgets.md): why a verb can only reach what it imports.
+- [Authoring reference](../authoring-verbs.md): the worlds, in detail.
