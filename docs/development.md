@@ -51,7 +51,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
 | `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make smoke` / `make conformance` | the headline black-box suites |
-| `make suites` | the CI `suites` job: builds the runners, then every black-box suite (smoke and conformance included) and the MCP bridge suites, with the JS/Python tiers **required** |
+| `make suites` | the CI `suites` job: builds the runners and the example verbs, then restactd's own tests, the black-box suites and the MCP bridge suites; smoke and conformance run with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
 
 Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
@@ -168,7 +168,7 @@ static guards, the plugin lint and the supply-chain scans. The docs-site build
 ([`docs-site.yml`](../.github/workflows/docs-site.yml)) also runs when the change touches its inputs.
 Test locally with `make ci` and the suites that cover your change, then mark the pull request ready
 with `gh pr ready` when the change is final. That starts the heavy jobs: clippy and the unit tests
-first, then restactd's own tests and every black-box suite. Each later push runs them again.
+first, then restactd's own tests and the black-box suites. Each later push runs them again.
 
 A ready pull request skips the heavy jobs when every file it changes is on the skip-list in
 [`scripts/ci/classify-changes.sh`](../scripts/ci/classify-changes.sh): files under a `docs/`
