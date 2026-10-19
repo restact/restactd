@@ -143,7 +143,7 @@ if ! curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1; then
 fi
 
 B=localhost:$RESTACT_TEST_PORT
-WALL=wall_ms=30000   # incidental deploys only; the bound probes (slow:op, js/py loop, recursion, heap) keep the 2 s default (restact#342)
+WALL=wall_ms=30000   # incidental deploys; slow:op keeps its own 500 ms and the js/py loop probes the 2 s default, which they assert (restact#342)
 # MOD-T8: the JSON content-type header used across the data-plane/object sections.
 # Set unconditionally (under `set -u`) — it was previously assigned ONLY inside the
 # JS/Python runner-gated blocks, so a fresh checkout without either runner aborted
@@ -433,7 +433,7 @@ if [ -f "$RUNNER" ]; then
   # not reliably pre-empt the wasm guard in the wasm build; see new_runtime) without
   # taking down the host. The security property is "bounded + host survives", which
   # the follow-up liveness check asserts.
-  check_code "deploy jr:rec (unbounded recursion)"   201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }' "$M?verb=jr:rec&kind=function&lang=text/javascript"
+  check_code "deploy jr:rec (unbounded recursion)"   201 -X POST -H "$JS" --data-binary 'function invoke(i){ function r(n){ return r(n+1) + 1; } return r(0); }' "$M?verb=jr:rec&kind=function&lang=text/javascript&$WALL"
   check_code_any "js deep recursion bounded -> 422|500" "422|500" --max-time 10 "$B/v1/jr:rec?input=x"
   check_body "host survives deep-recursion overflow" "Hello, Ada!" "$B/v1/hello:greet?input=Ada"
   # A JS HEAP BOMB is contained and the host survives it. Until now nothing
@@ -456,7 +456,7 @@ if [ -f "$RUNNER" ]; then
   #     than a wasm trap for allocation shapes the accounting does reach), but its
   #     guard is the resolved-feature-set review in examples/js-runner/Cargo.toml
   #     — `rust-alloc`/`allocator` must stay off — not this check.
-  check_code "deploy jm:heap (unbounded allocation)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ var a=[]; for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } return "UNBOUNDED-"+a.length; }' "$M?verb=jm:heap&kind=function&lang=text/javascript"
+  check_code "deploy jm:heap (unbounded allocation)" 201 -X POST -H "$JS" --data-binary 'function invoke(i){ var a=[]; for(var n=0;n<64;n++){ a.push(new Uint8Array(1048576).fill(1)); } return "UNBOUNDED-"+a.length; }' "$M?verb=jm:heap&kind=function&lang=text/javascript&$WALL"
   check_code "js heap bomb contained -> 422"         422 --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "js heap bomb is a catchable OOM"       "out of memory" --max-time 30 "$B/v1/jm:heap?input=x"
   check_body "js heap bomb surfaces as script-error" "script-error"  --max-time 30 "$B/v1/jm:heap?input=x"
@@ -539,7 +539,7 @@ if [ -f "$PYRUNNER" ]; then
   check_code "deploy pr:rec (unbounded recursion)"   201 -X POST -H "$PY" --data-binary 'def invoke(i):
     def r(n):
         return r(n+1)+1
-    return r(0)' "$M?verb=pr:rec&kind=function&lang=text/x-python"
+    return r(0)' "$M?verb=pr:rec&kind=function&lang=text/x-python&$WALL"
   check_code_any "py deep recursion bounded -> 422|500" "422|500" --max-time 10 "$B/v1/pr:rec?input=x"
   check_body "host survives deep-recursion overflow (py)" "Hello, Ada!" "$B/v1/hello-py:greet?input=Ada"
   # Oversized source is rejected at UPLOAD (MAX_SOURCE_BYTES) -> 422 invalid-source.
