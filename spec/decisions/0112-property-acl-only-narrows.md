@@ -1,6 +1,6 @@
 ---
 status: accepted
-amends: [20, 23, 31, 33]
+amends: [20, 23, 31, 33, 42]
 summary: >-
   A declared data property's ACL only narrows the object's own policy: a write needs the object grant AND the
   property ACL (then `final`), a read needs both, and `owner` in a property ACL is the object's owner. Inherited
@@ -42,7 +42,11 @@ internally inconsistent: §Object data said a declared member "additionally" fol
   `read`.
 - **D5 — `owner`.** `owner` in a property ACL is the OBJECT's `$owner` (an ownerless existing
   object is owned by `anonymous`, ADR-0111; on a creating write, the writer), never the declaring
-  verb's owner. No owner exception to a denied read.
+  verb's owner. No owner exception to a denied read. *Note 2026-10-19 (restact#407): for an
+  inherited value, "the object" is the ancestor holding the value (Amendment A1); the declared
+  default stays gated against the inheriting object (A2). For a `shared` member (D4), the code
+  resolves `owner` to the declaring verb's owner (`object_get_at_in`, `buffered_prop_read`). That
+  records current behaviour only; whether D5 states it as the rule is open (#295 M2).*
 - **D6 — Inherited values.** A value inherited from an ancestor needs the caller's read on the
   ancestor that holds it (that ancestor's own or governing `$policy.read`); an unreadable ancestor
   reads as absent and the next one, then the declared `default`, applies. This holds on the data
@@ -106,11 +110,18 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
   supplies it to principal `P` only if all three of these hold:
   1. `H`'s effective `$policy.read` admits `P` (D6 as before).
   2. The declaration of `n` in effect at `O` admits `P`, with `owner` taken as `H`'s `$owner` and
-     `prop:` resolved against `H`'s stored attributes.
+     `prop:x` resolved against `H`'s stored `x`. A `prop:x` matches only if `P` may read `x` on a
+     direct read of `H` (the test of condition 3, applied to `x`). A `prop:x` naming a member
+     that `P` cannot read on `H` does not match. Whoever may declare at `O` (D9) chooses this
+     ACL. Without the filter, each read would answer whether a member of `H` hidden from `P`
+     equals `P`'s subject.
   3. A direct read of `H` would return `n`: `H`'s own resolved declaration of `n`, if any, is
      instance-scoped and its ACL admits `P` against `H`. An undeclared `n` counts as public.
 
-  `O`'s owner, its pending creator and its attributes play no part.
+  `O`'s owner, its pending creator and its attributes play no part. An attacker who controls the
+  verb, `O` and the declaration at `O` gains nothing beyond `P`'s direct read of `H`. Condition 2
+  only removes values, and its only inputs from `H` are `H`'s `$owner` and members `P` can
+  already read there. `H`'s `$owner` tells `P` only whether `P` owns `H`.
 - **A2: a refused holder reads as absent.** The walk continues to the next holder, then to the
   declared `default`. The default belongs to the declaration, not to an ancestor, so its ACL is
   still evaluated against `O`: `O`'s `$owner` (the creator on a creating write) and `O`'s attributes.
@@ -133,11 +144,38 @@ of alice's object, then read her `read:[owner]` value through it. He could do th
 **Consequences.**
 - The holder's owner can now read her value through a child she does not own, provided she can
   read that child. This is never more than her direct read of `H`.
-- A1 adds no store reads, since the walk already loads each holder. It costs one registry
-  resolution per holder.
+- The walk reads the same ancestors, at most one `get_attrs` each. Before, it stopped at the
+  first holder whose `$policy.read` admitted `P`. Now it also walks past a holder that condition 2
+  or 3 refuses (A2), so a refused read can load every ancestor up to the root. Each holder it
+  tests costs one registry resolution for condition 3, plus one per `prop:` name in condition 2.
+- Seeding follows the declaration in effect at `O`. A verb's snapshot holds an inherited value only
+  when the declaration that resolves at `O` is `inherit` and instance-scoped. A more specific
+  declaration at `O` without `inherit` stops the verb's own `inherit` declaration from seeding.
+- Inherited values no longer satisfy `prop:` matchers in `O`'s own `$policy.read` or `write` on
+  the verb path, where a seeded value could before. The data plane already read `O`'s `$policy`
+  against stored values only.
+- The condition 2 filter narrows one legitimate pattern. Suppose the declaration at `O` admits
+  `prop:approver`, and `approver` is hidden from the approver on `H`. Then the approver reads
+  `n` on `H` directly but not through `O`. This fails closed.
+- Under A4, one invocation that sets `editor` and then a member whose ACL is `prop:editor`
+  commits only the first. Two sequential `PUT`s would commit both, because the second is decided
+  after the first lands. A single `PUT` carrying both members already behaves like A4. The
+  call-time check still admits the second `set` (restact#448).
 - A `final` `inherit` member is now writable once by a verb on a child, as on the data plane.
 - The change is host-side and channel-neutral. The HTTP API, the verbsmith bridge and the plugins
   see only the narrower result. No feature token or env flag is added (as D6).
+
+**Alternatives considered.**
+- Evaluate the ACL at `O` (the code before this amendment): `O` is attacker-controlled. That is
+  the leak.
+- Drop condition 2 and use only `H`'s own declaration: a stricter declaration at `O` would no
+  longer narrow, contrary to D1-D2.
+- Resolve condition 2's `prop:` against `H` unfiltered: the oracle described in A1.
+- Skip the filter when `O` and `H` resolve the same declaration (then condition 2 equals
+  condition 3, so no oracle): it saves the pattern above at the cost of comparing declaration
+  identity. Rejected for now as extra code for a narrow case. Revisit if a user needs it.
+- Seed defaults into the snapshot as before: they would count as `O`'s state for `prop:`,
+  `final` and size.
 
 **Draft.** §Declared Data Properties says inheritance is "gated by the property's read `acl`
 exactly as a local read is, so it never reveals more than a direct read". A1 reads "local read"
