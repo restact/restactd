@@ -42,11 +42,11 @@ w="$(PR_DRAFT_CMD="$D/wgarb" "$S" 7 2>&1 >/dev/null)"
 case "$w" in *"::warning::"*) echo "ok   warning on garbage output";; *) echo "FAIL no warning on garbage: '$w'"; fail=1;; esac
 w="$(PR_DRAFT_CMD="$D/f" "$S" 7 2>&1 >/dev/null)"
 if [ -z "$w" ]; then echo "ok   no warning on a clean false"; else echo "FAIL warning on clean false: '$w'"; fail=1; fi
-# Wiring guard: ci.yml's classify step must call pr-draft.sh and never feed the payload's draft flag
-# to classify-event.sh (CI_YML overrides the file, for proving the guard fails).
+# Wiring guard: ci.yml's classify step must call pr-draft.sh, and ci.yml must not read the payload's
+# draft flag anywhere (it is stale after a push races `gh pr ready`, #445) (CI_YML overrides the file, for proving the guard fails).
 Y="${CI_YML:-.github/workflows/ci.yml}"
 # shellcheck disable=SC2016  # the greps match literal $( text
 if grep -q 'DRAFT="$(scripts/ci/pr-draft.sh ' "$Y"; then echo "ok   ci.yml calls pr-draft.sh"; else echo "FAIL ci.yml does not call pr-draft.sh"; fail=1; fi
 # shellcheck disable=SC2016  # the greps match literal ${{ }} text
-if grep -q 'DRAFT: *\${{ *github.event.pull_request.draft' "$Y" || grep -q 'classify-event.sh.*pull_request.draft' "$Y"; then echo "FAIL ci.yml feeds the payload draft flag to classify"; fail=1; else echo "ok   ci.yml ignores the payload draft flag"; fi
+if grep -q 'github\.event\.pull_request\.draft' "$Y"; then echo "FAIL ci.yml feeds the payload draft flag to classify"; fail=1; else echo "ok   ci.yml ignores the payload draft flag"; fi
 exit "$fail"
