@@ -266,8 +266,9 @@ pub fn deploy_js_with_wall_ms(base: &str, bearer: &str, route: &str, kind: &str,
 /// Like [`deploy_js`], but with an explicit `fuel` grant. A verb that busy-waits on a
 /// wall-clock deadline pays one host clock call per iteration, so how long the default 200 M
 /// fuel lasts depends on how fast the host runtime is (it ran out near 350 ms once the dev
-/// profile optimized wasmtime, long before a 1.5 s spin finished). Such a verb is bounded by
-/// its wall budget, so grant fuel enough that the wall clock decides.
+/// profile optimized wasmtime, long before a 1.5 s spin finished). Such a verb ends itself at
+/// its own `Date.now()` deadline (the wall budget only caps it), so grant fuel enough that
+/// the verb's own deadline, not fuel exhaustion, ends it.
 pub fn deploy_js_with_fuel(base: &str, bearer: &str, route: &str, kind: &str, fuel: u64, src: &str) -> u16 {
     let req = ureq::post(&format!("{base}/v1/modules"))
         .set("Authorization", &format!("Bearer {bearer}"))

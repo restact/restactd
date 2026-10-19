@@ -194,6 +194,7 @@ fn the_implicit_warning_is_not_repeated_by_worker_processes() {
         .query("verb", "wk:echo")
         .query("kind", "action")
         .query("lang", "text/javascript")
+        // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
         .query("wall_ms", "30000")
         .send_string(r#"function invoke(i){ return "hi"; }"#);
     assert_eq!(c7a_host::status_of(dep), 201);

@@ -45,7 +45,7 @@ use otlp_stub::{span_name, spans, trace_id, OtlpStub, Recorded};
 
 const SPIN_JS: &str =
     r#"function invoke(i){ var e = Date.now() + 1500; var n = 0; while (Date.now() < e) { n++; } return "spun:" + n; }"#;
-/// Fuel for `SPIN_JS`: the 1.5 s wall spin, not the default 200 M fuel, must end it (the
+/// Fuel for `SPIN_JS`: the loop's own `Date.now()+1500` deadline, not the default 200 M fuel, must end it (the
 /// server ceiling is 100 G).
 const SPIN_FUEL: u64 = 100_000_000_000;
 const QUICK_JS: &str = r#"function invoke(i){ return "quick"; }"#;

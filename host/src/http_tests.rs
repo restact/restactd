@@ -458,6 +458,7 @@ async fn deploy_demo_as(state: &Arc<AppState>, verb_query: &str, token: &str, by
 }
 
 /// Authenticated source upload (M3), e.g. a `text/javascript`/`text/x-python` verb.
+/// restact#342: `wall_ms=30000` on every deploy here; none asserts timing and the 2 s default 408s on a loaded runner.
 async fn upload_src_as(
     state: &Arc<AppState>,
     query: &str,
@@ -467,7 +468,7 @@ async fn upload_src_as(
 ) -> (StatusCode, String) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}"))
+        .uri(format!("/v1/modules?{query}&wall_ms=30000"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, media)
         .body(Body::from(src.as_bytes().to_vec()))
@@ -17378,7 +17379,7 @@ async fn deploy_root_js(
 ) -> (StatusCode, HeaderMap, String) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?verb=:{name}&kind={kind}&lang=text/javascript"))
+        .uri(format!("/v1/modules?verb=:{name}&kind={kind}&lang=text/javascript&wall_ms=30000"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(root_accessor_src(kind).into_bytes()))
@@ -17527,7 +17528,7 @@ async fn reserved_accessor_bound_to_an_owned_object_still_works() {
         );
         let req = Request::builder()
             .method("POST")
-            .uri("/v1/modules?verb=ownedobj:get&kind=function&lang=text/javascript")
+            .uri("/v1/modules?verb=ownedobj:get&kind=function&lang=text/javascript&wall_ms=30000")
             .header(header::AUTHORIZATION, format!("Bearer {alice}"))
             .header(header::CONTENT_TYPE, "text/javascript")
             .body(Body::from(r#"function invoke(i){ return "BOUND-ACCESSOR-OUTPUT"; }"#))
@@ -17573,7 +17574,7 @@ async fn anonymous_open_host_root_accessor_deploy_is_unchanged_pin() {
     crate::bootstrap::bootstrap_js_runner(&st, artifact(JS_RUNNER).to_str().unwrap());
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/modules?verb=:get&kind=function&lang=text/javascript")
+        .uri("/v1/modules?verb=:get&kind=function&lang=text/javascript&wall_ms=30000")
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(r#"function invoke(i){ return "anon-root-get"; }"#))
         .unwrap();
@@ -17682,7 +17683,7 @@ async fn deploy_route_js(
     let enc = verb.replace('{', "%7B").replace('}', "%7D");
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?verb={enc}&kind={kind}&lang=text/javascript"))
+        .uri(format!("/v1/modules?verb={enc}&kind={kind}&lang=text/javascript&wall_ms=30000"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(root_accessor_src(kind).into_bytes()))
@@ -17922,7 +17923,7 @@ async fn c1_deploy(st: &Arc<AppState>, token: &str, route: &str, kind: &str, src
     let req = Request::builder()
         .method("POST")
         .uri(format!(
-            "/v1/modules?verb={}&kind={kind}&lang=text/javascript&exec=public",
+            "/v1/modules?verb={}&kind={kind}&lang=text/javascript&wall_ms=30000&exec=public",
             c1_enc(route)
         ))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -18302,7 +18303,7 @@ async fn anonymous_open_host_root_verb_delete_is_unchanged_pin() {
     // And a root accessor deploy stays allowed there (existing pin, kept in the family).
     let req = Request::builder()
         .method("POST")
-        .uri("/v1/modules?verb=:get&kind=function&lang=text/javascript")
+        .uri("/v1/modules?verb=:get&kind=function&lang=text/javascript&wall_ms=30000")
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(C1_HIJACK_SRC))
         .unwrap();
@@ -18736,7 +18737,7 @@ async fn operator_delete_of_non_root_verb_it_does_not_own_is_403() {
             put_json_as(&st, "/v1/alicedata", &alice, br#"{"secret":"a","$policy":{"read":["owner"],"write":["owner"]}}"#).await;
             let req = Request::builder()
                 .method("POST")
-                .uri("/v1/modules?verb=alicedata:peek&kind=function&lang=text/javascript&exec=public")
+                .uri("/v1/modules?verb=alicedata:peek&kind=function&lang=text/javascript&wall_ms=30000&exec=public")
                 .header(header::AUTHORIZATION, format!("Bearer {alice}"))
                 .header(header::CONTENT_TYPE, "text/javascript")
                 .body(Body::from(r#"function invoke(i){ return "peek"; }"#))
