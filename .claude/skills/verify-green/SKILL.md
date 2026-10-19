@@ -16,29 +16,31 @@ contains (`make help` lists the targets; CLAUDE.md §"Build / run / test" descri
 | Static guards | `make ci-static` (toolchain pin, old-name, bin-name, sdk-wit, bindings, openapi-validate, js-test, classify self-test, adr-check; compiles no crate) | `static` (arc-light; runs on every PR, docs-only included) | yes |
 | Unit + lint | `make clippy` + `cargo test -p <pkg> [filter]` | part of `lint-test` (workspace minus restactd) | yes |
 | restactd's whole suite | `make host-tests` (builds both runners + examples; JS/PY/DEMO/SDK required; ~10 min) | the `host-tests.sh` step of `suites` | yes |
-| Full gate | `make ci` (`ci-static`, clippy + clippy-otel/-postgres/-openbao, workspace tests minus restactd, `host-tests`, runner tests, `cargo deny`, `secrets-scan`, plugins-check) | `static` + `lint-test` + the `host-tests.sh` step of `suites` + `supply-chain` + `plugins-static` | yes |
+| Full gate | `make ci` (`ci-static`, `check-unsafe`, clippy + clippy-otel/-postgres/-openbao, workspace tests minus restactd, `host-tests`, runner tests, `cargo deny`, `secrets-scan`, plugins-check) | `static` + `lint-test` + the `host-tests.sh` step of `suites` + `supply-chain` + `plugins-static` | yes |
 | One black-box suite | `make <suite>` (`smoke`, `conformance`, `auth-test`, `egress-test`, …) | one step of `suites` | see the port caveat below |
 | All black-box suites | `make suites` (builds both runners; spike-smoke + conformance + ~20 suites + `mcp-black-box`) | `suites` | see the port caveat below |
-| otel leg | `make ci-otel` | `otel` (ready PRs: only when the change touches its paths) | yes |
+| otel leg | `make ci-otel` | `otel` (path-gated on a ready PR) | yes |
 | PostgreSQL leg | `make postgres-test` (needs docker; builds `--features postgres`) | `postgres` (path-gated on a ready PR) | yes |
 
-Run the **smallest tier that covers the change** while iterating, then the tiers CI will run on
-the PR. PRs open as drafts (`gh pr create --draft`), and a draft runs only the light jobs
-(`classify`, `static`, `plugins-static`, `supply-chain`), so the local tiers carry the iteration.
-The heavy jobs (`lint-test`, `suites`, `plugins-e2e`, `postgres`, `otel`) start at `gh pr ready`;
-on a ready PR `otel`, `postgres`, `plugins-e2e` and the `mcp-black-box` step run only when the
-changed paths need them (`scripts/ci/classify-jobs.sh`), and pushes to main and manual runs run
-everything. A host change that alters observable behaviour needs its black-box suite on **both
-backends** (the suites run in-process and `RESTACT_ISOLATION=process` themselves) and, if storage
-is touched, `make postgres-test`. Rust bumps also need the postgres and openbao clippy legs.
+Run the **smallest tier that covers the change** while iterating, then the tiers CI will run on the
+PR. PRs open as drafts (`gh pr create --draft`), and a draft runs only the light jobs (`classify`,
+`static`, `plugins-static`, `supply-chain`), so the local tiers carry the iteration. The heavy jobs
+(`lint-test`, `suites`, `plugins-e2e`, `postgres`, `otel`) start at `gh pr ready` unless every
+changed path is on `classify-changes.sh`'s docs skip-list; on a ready PR `otel`, `postgres`,
+`plugins-e2e` and the `mcp-black-box` step run only when the changed paths need them
+(`scripts/ci/classify-jobs.sh`), and pushes to main and manual runs run everything. A host change
+that alters observable behaviour needs its black-box suite on **both backends** (the suites run
+in-process and `RESTACT_ISOLATION=process` themselves) and, if storage is touched,
+`make postgres-test`. Rust bumps also need the postgres and openbao clippy legs.
 
 ## Merge check
 
-Merge only when every check is green AND `lint-test` (job "clippy + unit tests") is `success` on
-the PR's CURRENT head SHA (`gh run list --commit <sha>`). Right after `gh pr ready`, `gh pr checks` can
-still show the draft run (heavy jobs "skipping") and exit 0 before the new run registers. Never
-re-run an old run to pick up a CI change: a re-run reuses that commit's `ci.yml`, so push or merge
-main instead.
+Merge only when every check is green on the PR's CURRENT head SHA, from a run made while the PR was
+ready: `lint-test` (job "clippy + unit tests") is `success`, or `classify` gave `heavy=false`
+(docs-only). Read the job itself (`gh run view <id> --json jobs`), not the run's conclusion: right
+after `gh pr ready` the draft run on the same SHA still shows success with `lint-test` skipped, and
+`gh pr checks` can exit 0 on it before the new run registers. Never re-run an old run to pick up a
+CI change: a re-run reuses that commit's `ci.yml`, so push or merge main instead.
 
 ## The pathfinder port caveat (read before running a black-box suite)
 
@@ -51,7 +53,8 @@ default port fails its preflight (exit 2, naming the process that holds the port
    restactd it finds on its own port. Some suites also use port+1 (postgres node B, m4's
    second host) or fixed ports (spike-smoke's delegation host on 8087, m4's HTTP bridge on
    18080), so check those are free too.
-2. Mark the draft ready (`gh pr ready`) and let CI run `suites` on `arc-restact` — that is the authoritative run.
+2. Mark the draft ready (`gh pr ready`) and let CI run `suites` on `arc-restact` — that is the
+   authoritative run.
 3. Only with Chris's OK: `k3d cluster stop dev` (it holds the local registry and app-run deploy
    targets, so leaving it up is the default).
 
