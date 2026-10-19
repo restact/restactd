@@ -318,7 +318,7 @@ run_suite() {
 
   # 11. deploy_verb with broken JS source -> 422 tool error, text carries the guide hint (D8).
   mcp_req tools/call "$(jq -nc --arg src "$BROKEN_JS" \
-    '{name:"deploy_verb", arguments:{object:"demo", verb:"broken", kind:"function", source:$src}}')"
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"broken", kind:"function", source:$src, wall_ms:30000}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError == true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -q "verbsmith:guide/authoring"; then
     ok "deploy_verb broken JS source: 422 tool error text carries the guide hint"

@@ -92,6 +92,7 @@ body() {
 }
 
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 
 say "Build + start host (HS256 auth, data dir $DATA)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
@@ -105,12 +106,12 @@ AH=(-H "Authorization: Bearer $ALICE")
 BH=(-H "Authorization: Bearer $BOB")
 
 say "Public verb (exec=public opt-in; born policy is owner-only, ADR-0108)"
-code "upload pub:op (alice)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=pub:op&exec=public"
+code "upload pub:op (alice)"        201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=pub:op&exec=public&$WALL"
 code "anonymous invokes public"     200 -X POST --data-binary 'echo hi' "$B/v1/pub:op"
 code "invalid token -> 401"         401 -H "Authorization: Bearer not.a.jwt" -X POST --data-binary 'echo hi' "$B/v1/pub:op"
 
 say "Owner-only verb (execute=owner, owner=alice)"
-code "upload secret:op owner=alice" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=secret:op&exec=owner"
+code "upload secret:op owner=alice" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=secret:op&exec=owner&$WALL"
 code "anonymous -> 401"             401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "bob (not owner) -> 403"       403 "${BH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "alice (owner) -> 200"         200 "${AH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
@@ -122,7 +123,7 @@ VIEWER="$(mint_claims '"roles":["viewer"]')"
 GROUP="$(mint_claims '"groups":["platform"]')"
 EDH=(-H "Authorization: Bearer $EDITOR"); ADH=(-H "Authorization: Bearer $ADMIN")
 VWH=(-H "Authorization: Bearer $VIEWER"); GPH=(-H "Authorization: Bearer $GROUP")
-code "upload rich:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=rich:op"
+code "upload rich:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=rich:op&$WALL"
 # Re-policy execute to an OR-list of role matchers (alice owns write).
 code "PUT policy execute=[role:editor,role:admin] -> 204" 204 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"execute":["role:editor","role:admin"]}' "$B/v1/rich:op/policy"
@@ -163,7 +164,7 @@ code "PUT policy empty list -> 400"  400 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"execute":[]}' "$B/v1/rich:op/policy"
 
 say "Caller identity: a verb reads its runs-as-caller (ADR-0027, ambient)"
-code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public"
+code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public&$WALL"
 body "alice sees her subject"       "alice"     "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
 body "anonymous sees 'anonymous'"   "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
 body "alice is not anonymous"       "false"     "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
@@ -180,11 +181,11 @@ code "bob PUT code -> 403"          403 "${BH[@]}" -X PUT -H 'Content-Type: appl
 code "alice PUT code -> 204"        204 "${AH[@]}" -X PUT -H 'Content-Type: application/wasm' --data-binary @"$DEMO" "$B/v1/secret:op/code"
 
 say "Redeploy honors the write ACL (ADR-0060)"
-code "upload redeploy:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op"
-code "bob re-POST (no write grant) -> 403" 403 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op"
+code "upload redeploy:op (alice owns)" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op&$WALL"
+code "bob re-POST (no write grant) -> 403" 403 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op&$WALL"
 code "alice opens write to sub:bob -> 204" 204 "${AH[@]}" -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"write":["owner","sub:bob"]}' "$B/v1/redeploy:op/policy"
-code "bob re-POST (write-grantee) -> 201" 201 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op"
+code "bob re-POST (write-grantee) -> 201" 201 "${BH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=redeploy:op&$WALL"
 body "policy GET still owner alice"  "\"owner\":\"alice\"" "${AH[@]}" -X GET "$B/v1/redeploy:op/policy"
 code "bob PUT :policy (manage, owner-only) -> 403" 403 "${BH[@]}" -X PUT -H 'Content-Type: application/json' \
   --data-binary '{"execute":"public"}' "$B/v1/redeploy:op/policy"
@@ -195,7 +196,7 @@ code "bob DELETE :code (manage, owner-only) -> 403" 403 "${BH[@]}" -X DELETE "$B
 # in-crate tests — mirroring ADR-0060's own precedent (its "Redeploy honors
 # the write ACL" section immediately above this one).
 say "Verb deployment history and rollback (ADR-0089)"
-code "upload hist:op (alice owns)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hist:op"
+code "upload hist:op (alice owns)"  201 "${AH[@]}" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hist:op&$WALL"
 DEMO_SHA="$(shasum -a 256 "$DEMO" | awk '{print $1}')"
 code "alice PUT code v2 (identity-probe) -> 204" 204 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/hist:op/code"
@@ -243,7 +244,7 @@ code "sub-token WRITE, even in-scope -> 403"        403 "${SH[@]}" -X PUT -H 'Co
   --data-binary '{"name":"changed"}' "$B/v1/tok/ws1"
 code "sub-token DELETE, even in-scope -> 403"       403 "${SH[@]}" -X DELETE "$B/v1/tok/ws1"
 code "sub-token cannot deploy a verb -> 403"        403 "${SH[@]}" -X POST --data-binary @"$DEMO" \
-  "$B/v1/modules?verb=tok/ws1:op"
+  "$B/v1/modules?verb=tok/ws1:op&$WALL"
 code "sub-token cannot mint a further sub-token -> 403" 403 "${SH[@]}" -X POST -H 'Content-Type: application/json' \
   --data-binary '{"prefix":"tok/ws1"}' "$B/v1/tokens/sub"
 code "sub-token cannot list the object collection -> 403" 403 "${SH[@]}" -X GET "$B/v1"
@@ -255,7 +256,7 @@ body "tok/ws1 unchanged after refused writes" '"name":"one"' "${AH[@]}" -X GET "
 # checked only HTTP method + object-path prefix, so verb invocation and the
 # management plane (which live BELOW that gate) were never confined at all.
 code "alice deploys tok/ws1:echo as a FUNCTION" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" \
-  "$B/v1/modules?verb=tok/ws1:echo&kind=function"
+  "$B/v1/modules?verb=tok/ws1:echo&kind=function&$WALL"
 code "alice invokes tok/ws1:echo -> 200 (sanity)" 200 "${AH[@]}" -X GET "$B/v1/tok/ws1:echo?input=echo%20hi"
 code "C1: sub-token CANNOT invoke a verb, even in-scope, even GET" 403 "${SH[@]}" -X GET \
   "$B/v1/tok/ws1:echo?input=echo%20hi"
@@ -289,7 +290,7 @@ start_host_strict_binding || { echo "host did not start under strict object-bind
 code "alice creates rbstrict/one (strict binding needs the object first)" 204 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/json' --data-binary '{"title":"x"}' "$B/v1/rbstrict/one"
 code "alice deploys rbstrict/one:v -> 201" 201 "${AH[@]}" -X POST --data-binary @"$DEMO" \
-  "$B/v1/modules?verb=rbstrict/one:v&kind=action"
+  "$B/v1/modules?verb=rbstrict/one:v&kind=action&$WALL"
 code "alice PUT code v2 (identity-probe), giving history an entry -> 204" 204 "${AH[@]}" -X PUT \
   -H 'Content-Type: application/wasm' --data-binary @"$IDENT" "$B/v1/rbstrict/one:v/code"
 code "alice grants bob an ordinary (non-public) write grant on the verb -> 204" 204 "${AH[@]}" -X PUT \

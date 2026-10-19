@@ -19,7 +19,7 @@
 //! advertised and the prefix is an ordinary subject again.
 //!
 //! No test here needs the JS runner (no guest module runs), so they run under plain
-//! `cargo test --workspace` (lint-test) and under the postgres step's whole-lib run.
+//! `cargo test -p restactd` (the `host-tests` step) and under the postgres step's whole-lib run.
 //! Every test name starts with `d8cs_`.
 
 use std::sync::Arc;

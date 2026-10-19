@@ -14,6 +14,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-binary.log"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/restact-binary-tmp.XXXXXX")"
 
@@ -86,12 +87,12 @@ run_matrix() {  # run_matrix <label> [extra env...]
     code "[$label] PUT known avatar (12 bytes)" 204 \
          -X PUT -H 'Content-Type: image/png' --data-binary @"$TMP/known.png" "$B/v1/users/carol/avatar"
     code "[$label] deploy users/carol/avatar:probe (action)" 201 \
-         -X POST --data-binary @"$OP" "$B/v1/modules?verb=users/carol/avatar:probe&kind=action"
+         -X POST --data-binary @"$OP" "$B/v1/modules?verb=users/carol/avatar:probe&kind=action&$WALL"
     body "[$label] VERB object.get-bytes reads this blob" 'type=image/png len=12' \
          -X POST --data-binary 'bytes' "$B/v1/users/carol/avatar:probe"
     # get-bytes-at: a verb bound elsewhere reads a FOREIGN object's blob, ACL-gated.
     code "[$label] deploy tools:probe (action)" 201 \
-         -X POST --data-binary @"$OP" "$B/v1/modules?verb=tools:probe&kind=action"
+         -X POST --data-binary @"$OP" "$B/v1/modules?verb=tools:probe&kind=action&$WALL"
     body "[$label] VERB object.get-bytes-at reads foreign blob" 'type=image/png len=12' \
          -X POST --data-binary 'bytesat users/carol/avatar' "$B/v1/tools:probe"
     # A non-binary object yields <none> (the JSON-valued users/alice has no $blob).
