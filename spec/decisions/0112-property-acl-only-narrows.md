@@ -4,7 +4,8 @@ amends: [20, 23, 31, 33]
 summary: >-
   A declared data property's ACL only narrows the object's own policy: a write needs the object grant AND the
   property ACL (then `final`), a read needs both, and `owner` in a property ACL is the object's owner. Inherited
-  values need read on the ancestor holding them. One helper, data_member_object_grant, enforces it.
+  values read only as a direct read of the ancestor holding them would (amended 2026-10-19). One helper,
+  data_member_object_grant, enforces the write side.
 ---
 # ADR-0112 — A declared data property's ACL only narrows the object's policy
 
@@ -45,7 +46,8 @@ internally inconsistent: §Object data said a declared member "additionally" fol
 - **D6 — Inherited values.** A value inherited from an ancestor needs the caller's read on the
   ancestor that holds it (that ancestor's own or governing `$policy.read`); an unreadable ancestor
   reads as absent and the next one, then the declared `default`, applies. This holds on the data
-  plane, `get-at`, and a verb's bound `get`.
+  plane, `get-at`, and a verb's bound `get`. *Amended 2026-10-19 (restact#407): the member ACL is
+  also evaluated at the holder, not at the inheriting object; see the Amendment below.*
 - **D7 — One helper.** `data_member_object_grant` (with the `restact.policy` span cached once per call,
   ADR-0100 D4) is called by the declared and the undeclared arm of both write cores
   (`check_object_write`, `buffered_prop_write_check`), so the two cannot drift.
@@ -91,6 +93,67 @@ gains or loses a path to a feature's outcome except where the above makes a wide
   until the WIT `query-cursor` record is changed (a standard change).
 - A declaration on a wildcard route reaches every instance's subtree.
 
+## Amendment (2026-10-19, restact#407)
+
+Driven by restact#407 (#295 M10). D6 checked only the holder's `$policy.read`. It then evaluated
+the member ACL against the inheriting object `O`: `O`'s `$owner`, the pending creator of `O` in
+a verb snapshot, and `O`'s attributes for `prop:`. So bob could create, own or merely name a child
+of alice's object, then read her `read:[owner]` value through it. He could do the same with a
+`read:[public]` `inherit` declaration of his own on that child.
+
+- **A1: an inherited value is read at its holder.** When `O` stores no value for an `inherit`
+  member `n`, the walk visits `O`'s ancestors, nearest first. An ancestor `H` that stores `n`
+  supplies it to principal `P` only if all three of these hold:
+  1. `H`'s effective `$policy.read` admits `P` (D6 as before).
+  2. The declaration of `n` in effect at `O` admits `P`, with `owner` taken as `H`'s `$owner` and
+     `prop:` resolved against `H`'s stored attributes.
+  3. A direct read of `H` would return `n`: `H`'s own resolved declaration of `n`, if any, is
+     instance-scoped and its ACL admits `P` against `H`. An undeclared `n` counts as public.
+
+  `O`'s owner, its pending creator and its attributes play no part.
+- **A2: a refused holder reads as absent.** The walk continues to the next holder, then to the
+  declared `default`. The default belongs to the declaration, not to an ancestor, so its ACL is
+  still evaluated against `O`: `O`'s `$owner` (the creator on a creating write) and `O`'s attributes.
+- **A3: an inherited value is never `O`'s stored state.** It is not a `prop:` source. It does not
+  make a `final` member set, does not count toward `O`'s size caps, and is never persisted.
+  - A verb's snapshot keeps inherited values apart from `O`'s stored values and its own writes. A
+    member the verb writes becomes `O`'s own and reads back under `O`'s rules.
+  - A1 applies on every read path, on both executor backends:
+    - the data-plane `GET` and its ETag;
+    - `GET /v1` and `query` rows and predicates;
+    - `shape`/`shape-at` names;
+    - `get-at` and `set-at-if`'s compare;
+    - a verb's bound `get`, including accessor and lifecycle-hook invocations.
+- **A4: the conditional commit decides before it merges.** `persist_object_data` evaluates every
+  written member's `final`, object-policy and ACL recheck against the unmodified reload, then
+  folds in the admitted members, as the data plane and the atomic commit already do. It
+  rechecks the size caps after the fold, and the call-time cap counts the `$owner` a creating
+  write stamps (#295 M7, M1).
+
+**Consequences.**
+- The holder's owner can now read her value through a child she does not own, provided she can
+  read that child. This is never more than her direct read of `H`.
+- A1 adds no store reads, since the walk already loads each holder. It costs one registry
+  resolution per holder.
+- A `final` `inherit` member is now writable once by a verb on a child, as on the data plane.
+- The change is host-side and channel-neutral. The HTTP API, the verbsmith bridge and the plugins
+  see only the narrower result. No feature token or env flag is added (as D6).
+
+**Draft.** §Declared Data Properties says inheritance is "gated by the property's read `acl`
+exactly as a local read is, so it never reveals more than a direct read". A1 reads "local read"
+as the read of the member where it is stored, and reads `prop:`'s "concrete object the access
+targets" as `H`. That is the only reading under which the final clause holds. No draft change
+is needed. restact-specs#14 proposes a clarifying sentence.
+
+**Residual.**
+- The call-time `prop:` check sees the invocation's own earlier writes, but the commit does not
+  (restact#448). This fails closed and deterministically.
+- A member that only another verb declares `inherit` is not seeded into a verb's snapshot
+  (restact#451). The result is narrower, never wider.
+- The ADR-0083 read set does not name the holder (restact#449).
+- A shared-scope `set` has no size cap (restact#450).
+
 ## References
 
-restact#284; ADR-0020, ADR-0023, ADR-0031, ADR-0033, ADR-0111, ADR-0113.
+restact#284; restact#407, #295; ADR-0020, ADR-0023, ADR-0031, ADR-0033, ADR-0042, ADR-0083, ADR-0111,
+ADR-0113.
