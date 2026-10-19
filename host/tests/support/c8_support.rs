@@ -276,7 +276,9 @@ pub fn deploy_js_with_fuel(base: &str, bearer: &str, route: &str, kind: &str, fu
         .query("verb", route)
         .query("kind", kind)
         .query("lang", "text/javascript")
-        .query("fuel", &fuel.to_string());
+        .query("fuel", &fuel.to_string())
+        // restact#342: the 1.5 s spin must not race the 2 s default under load.
+        .query("wall_ms", "30000");
     let r = into_resp(req.send_string(src));
     assert!(
         (200..300).contains(&r.status),

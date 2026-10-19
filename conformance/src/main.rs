@@ -156,7 +156,7 @@ fn fixture(var: &str) -> Vec<u8> {
     }
 }
 
-/// restact#342: every JS fixture in this file carries `wall_ms=30000` (the reference-profile
+/// restact#342: every JS and Python fixture in this file carries `wall_ms=30000` (the reference-profile
 /// parameter `conf:slow` already sends); none asserts timing, and the 2 s default 408s on a loaded runner.
 /// Deploy a JavaScript action fixture (source) under `route_q` (URL-encoded);
 /// the host interprets it via the shared runtime (ADR-0024).
@@ -906,7 +906,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/PY-COMPOSE-DENY", "§Composition", Optional("source-languages"), |c| {
             let src = b"def invoke(i): return compose(\"noexist:verb\", i)";
             let h = [("content-type", "text/x-python")];
-            let dep = c.send("POST", "/v1/modules?verb=pyx-nc:go&kind=action&lang=text/x-python", &h, Some(src))?;
+            let dep = c.send("POST", "/v1/modules?verb=pyx-nc:go&kind=action&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
             status(&dep, 201)?;
             let inv = c.send("POST", "/v1/pyx-nc:go", &[], Some(b"x"))?;
             status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
@@ -914,7 +914,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/PY-OBJECT-DENY", "§Object data", Optional("source-languages"), |c| {
             let src = b"def invoke(i):\n    obj.set(\"k\", \"v\")\n    return \"ok\"";
             let h = [("content-type", "text/x-python")];
-            let dep = c.send("POST", "/v1/modules?verb=pyx-no:go&kind=action&object=deny&lang=text/x-python", &h, Some(src))?;
+            let dep = c.send("POST", "/v1/modules?verb=pyx-no:go&kind=action&object=deny&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
             status(&dep, 201)?;
             let inv = c.send("POST", "/v1/pyx-no:go", &[], Some(b"x"))?;
             status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
@@ -2017,7 +2017,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             let py = b"def invoke(i): return \"secret\"";
             let h = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
             let dep =
-                c.send("POST", "/v1/modules?verb=pyconf:secret&kind=action&exec=owner&lang=text/x-python", &h, Some(py))?;
+                c.send("POST", "/v1/modules?verb=pyconf:secret&kind=action&exec=owner&lang=text/x-python&wall_ms=30000", &h, Some(py))?;
             status(&dep, 201)?;
             status(&c.send("POST", "/v1/pyconf:secret", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
             status(&c.send("POST", "/v1/pyconf:secret", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
@@ -2026,8 +2026,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             let callee = b"def invoke(i): return \"inner\"";
             let caller = b"def invoke(i): return compose(\"pychain:inner\", i)";
             let ha = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
-            status(&c.send("POST", "/v1/modules?verb=pychain:inner&kind=action&exec=owner&lang=text/x-python", &ha, Some(callee))?, 201)?;
-            status(&c.send("POST", "/v1/modules?verb=pychain:outer&kind=action&exec=public&calls=pychain:inner&lang=text/x-python", &ha, Some(caller))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=pychain:inner&kind=action&exec=owner&lang=text/x-python&wall_ms=30000", &ha, Some(callee))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=pychain:outer&kind=action&exec=public&calls=pychain:inner&lang=text/x-python&wall_ms=30000", &ha, Some(caller))?, 201)?;
             status(&c.send("POST", "/v1/pychain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
             status(&c.send("POST", "/v1/pychain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
         });
