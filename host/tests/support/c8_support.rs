@@ -223,7 +223,9 @@ pub fn deploy_js(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -
         .set("Content-Type", "text/javascript")
         .query("verb", route)
         .query("kind", kind)
-        .query("lang", "text/javascript");
+        .query("lang", "text/javascript")
+        // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+        .query("wall_ms", "30000");
     let r = into_resp(req.send_string(src));
     assert!(
         (200..300).contains(&r.status),

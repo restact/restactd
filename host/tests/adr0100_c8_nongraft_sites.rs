@@ -113,7 +113,7 @@ fn c8_non_d8_auth_sites_management_and_sub_token_ignore_inbound_traceparent() {
         let refs: Vec<(&str, &str)> = h.iter().map(|(k, v)| (*k, v.as_str())).collect();
         send(
             "POST",
-            &format!("{}/v1/modules?verb=c8nd8%2F%7Bid%7D%3Ahi&kind=action&lang=text%2Fjavascript", host.base),
+            &format!("{}/v1/modules?verb=c8nd8%2F%7Bid%7D%3Ahi&kind=action&lang=text%2Fjavascript&wall_ms=30000", host.base),
             &refs,
             Some(r#"function invoke(i){ return "hi"; }"#),
         )

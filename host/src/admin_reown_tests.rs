@@ -184,7 +184,7 @@ impl Fx {
     }
 
     async fn deploy(&self, who: &str, route: &str, src: &str, extra: &str) -> Resp {
-        let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript{extra}");
+        let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000{extra}");
         raw(&self.st, "POST", &format!("/v1/modules?{q}"), Some(self.tok(who)), Some("text/javascript"), src).await
     }
 

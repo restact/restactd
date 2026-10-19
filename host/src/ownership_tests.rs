@@ -62,11 +62,12 @@ fn router(st: &Arc<AppState>) -> axum::Router {
     crate::grants::test_router(st)
 }
 
-/// Deploy a `text/javascript` source verb as `tok`; asserts 201.
+/// Deploy a `text/javascript` source verb as `tok`; asserts 201. `wall_ms=30000`:
+/// not a timing test; the 2 s default 408s on a loaded runner (restact#342).
 async fn deploy_js(st: &Arc<AppState>, query: &str, tok: &str, src: &str) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}&lang=text/javascript"))
+        .uri(format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000"))
         .header(header::AUTHORIZATION, format!("Bearer {tok}"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(src.to_string()))
