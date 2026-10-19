@@ -120,6 +120,8 @@ pub mod telemetry;
 mod wasm_exec;
 
 #[cfg(test)]
+mod require_artifact;
+#[cfg(test)]
 mod grants_tests;
 #[cfg(test)]
 mod grants_exchange_tests;

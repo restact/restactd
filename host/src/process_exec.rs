@@ -1264,13 +1264,13 @@ mod tests {
     #[test]
     fn a_worker_reuses_the_parents_entry_and_recompiles_a_tampered_one() {
         let Some(demo) = demo_bytes() else {
-            eprintln!("  (skip) demo.wasm unavailable");
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
         let cfg = cc_tiny_cfg(dir.path());
         let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
-            eprintln!("  (skip) restactd binary not built");
+            require_llm_test_artifacts_or_skip("restactd binary not built");
             return;
         };
         let anon = Principal::anonymous();
@@ -1314,13 +1314,13 @@ mod tests {
         // A filesystem attacker plants a valid-looking entry for the right component, sealed under
         // a key of their own. The worker (key from the parent) must not load it.
         let Some(demo) = demo_bytes() else {
-            eprintln!("  (skip) demo.wasm unavailable");
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
             return;
         };
         let dir = tempfile::tempdir().unwrap();
         let cfg = cc_tiny_cfg(dir.path());
         let Some(pe) = cc_process_executor(dir.path(), &cfg) else {
-            eprintln!("  (skip) restactd binary not built");
+            require_llm_test_artifacts_or_skip("restactd binary not built");
             return;
         };
         pe.deploy("ccw:echo", &demo, opts()).expect("deploy");
@@ -1383,7 +1383,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -1432,7 +1432,7 @@ mod tests {
             assert!(pe.verb_history("nope:nope").is_none());
             assert!(pe.rollback("nope:nope", &demo_sha, None, None, None, None).is_none());
         } else {
-            eprintln!("  (skip) word_count.wasm unavailable for verb_history/rollback delegation coverage");
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
         }
 
         // Data plane delegations.
@@ -1621,14 +1621,14 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -1671,14 +1671,14 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -1952,14 +1952,14 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
         let host = match host_binary() {
             Some(h) => h,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -1998,14 +1998,14 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
         let (mut pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2319,11 +2319,11 @@ mod tests {
     #[test]
     fn the_isolated_invoke_span_of_a_delegated_request_is_labelled_delegated() {
         let Some(js_runner) = js_runner_bytes() else {
-            eprintln!("  (skip) js-runner.wasm unavailable");
+            crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
             return;
         };
         let Some((pe, _dir)) = process_executor_with_host() else {
-            eprintln!("  (skip) restactd binary not built");
+            require_llm_test_artifacts_or_skip("restactd binary not built");
             return;
         };
         pe.register_script_runtime("text/javascript", &js_runner).expect("register js runner");
@@ -2569,14 +2569,14 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) js-runner.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2619,14 +2619,14 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) js-runner.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2675,14 +2675,14 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) js-runner.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
         let (pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2726,14 +2726,14 @@ mod tests {
         let js_runner = match js_runner_bytes() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) js-runner.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
         let (mut pe, _dir) = match process_executor_with_host() {
             Some(x) => x,
             None => {
-                eprintln!("  (skip) restactd binary not built");
+                require_llm_test_artifacts_or_skip("restactd binary not built");
                 return;
             }
         };
@@ -2856,7 +2856,7 @@ mod tests {
         let demo = match demo_bytes() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
