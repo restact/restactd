@@ -12,6 +12,12 @@ for ex in demo render-html render-pdf obj-probe identity-probe word-count summar
     ( cd "examples/$ex" && cargo component build --release )
   fi
 done
+# netizen imports wasi:sockets on purpose: the upload-rejection tests need a component the
+# host must refuse. It targets wasm32-wasip2 explicitly.
+if [ -d examples/netizen ]; then
+  echo "==> building examples/netizen (wasm32-wasip2)"
+  ( cd examples/netizen && cargo component build --release --target wasm32-wasip2 )
+fi
 echo "built Rust example verbs -> examples/*/target/wasm32-wasip1/release/*.wasm"
 
 # SDK-authored examples (restact-sdk, ADR-0036) build with PLAIN cargo: the SDK

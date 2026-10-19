@@ -1186,10 +1186,18 @@ pub(crate) fn egress_from_env(mount_in_service: bool) -> Option<Arc<EgressConfig
             EgressCeilings::default().max_request_header_bytes,
         ),
     };
+    // restact#432: a parsed switch, not "is present" (`=0` must not acknowledge).
+    let allow_loopback = match crate::env_switch("RESTACT_EGRESS_ALLOW_LOOPBACK") {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(target: crate::telemetry::facade::TARGET_EGRESS, "error: {e}");
+            std::process::exit(1);
+        }
+    };
     match decide_egress_boot(
         allow.as_deref(),
         prefix.as_deref(),
-        std::env::var("RESTACT_EGRESS_ALLOW_LOOPBACK").is_ok(),
+        allow_loopback,
         mount_in_service,
         ceilings,
     ) {

@@ -41,6 +41,9 @@ fn text(log: &Log) -> String {
     String::from_utf8_lossy(&log.lock().expect("log")).into_owned()
 }
 
+#[path = "../src/require_artifact.rs"]
+mod require_artifact;
+
 fn js_runner() -> Option<PathBuf> {
     let p = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()?
@@ -227,7 +230,7 @@ fn no_home_or_xdg_boots_with_one_warning_naming_the_variable_on_both_backends() 
 #[test]
 fn a_healthy_boot_writes_sealed_entries_and_ignores_the_wasmtime_config_file() {
     let Some(runner) = js_runner() else {
-        eprintln!("  (skip) js_runner.wasm unavailable");
+        require_artifact::missing(require_artifact::Artifact::Js, "js_runner.wasm");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -435,7 +438,7 @@ fn a_fifo_at_a_cached_components_entry_path_does_not_hang_boot() {
     use sha2::{Digest, Sha256};
     let demo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
     let Ok(bytes) = std::fs::read(&demo) else {
-        eprintln!("  (skip) demo.wasm unavailable");
+        require_artifact::missing(require_artifact::Artifact::Demo, "demo.wasm");
         return;
     };
     let hex: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
@@ -558,7 +561,7 @@ fn a_refused_cache_write_is_logged_once_at_warn_level() {
     // racy). A symlinked v1 refuses the demo component's write.
     let demo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("examples/demo/target/wasm32-wasip1/release/demo.wasm");
     if !demo.exists() {
-        eprintln!("  (skip) demo.wasm unavailable");
+        require_artifact::missing(require_artifact::Artifact::Demo, "demo.wasm");
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -594,11 +597,7 @@ fn a_refused_cache_write_is_logged_once_at_warn_level() {
 fn concurrent_cold_cache_hosts_each_boot_within_the_harness_bound() {
     const HOSTS: usize = 4;
     let Some(runner) = js_runner() else {
-        assert!(
-            std::env::var_os("RESTACT_REQUIRE_JS").is_none(),
-            "RESTACT_REQUIRE_JS is set but js_runner.wasm is missing; run scripts/build-js-runner.sh"
-        );
-        eprintln!("  (skip) js_runner.wasm unavailable");
+        require_artifact::missing(require_artifact::Artifact::Js, "js_runner.wasm");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();

@@ -28,6 +28,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 HOOK=examples/lifecycle-hook/target/wasm32-wasip1/release/lifecycle_hook.wasm
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-lifecycle.log"
 
@@ -58,9 +59,9 @@ start_host() {
 # deploy the three hooks on widget/{id} (all actions).
 deploy_hooks() {
   local p="$1"
-  code "[$p] deploy widget/{id}:onCreate" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow"
-  code "[$p] deploy widget/{id}:onChange" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onChange&kind=action&object=allow"
-  code "[$p] deploy widget/{id}:onDelete" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onDelete&kind=action&object=allow"
+  code "[$p] deploy widget/{id}:onCreate" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow&$WALL"
+  code "[$p] deploy widget/{id}:onChange" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onChange&kind=action&object=allow&$WALL"
+  code "[$p] deploy widget/{id}:onDelete" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
 }
 
 # firing_checks <label> — onCreate/onChange/onDelete observable via the hooklog.
@@ -86,12 +87,12 @@ start_host || exit 1
 firing_checks "in-proc"
 
 # Deploy-time kind gate: a hook deployed as a function is refused.
-code "[gate] onChange as function -> 400" 400 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget:onChange&kind=function"
-body "[gate] error says must be an action" "must be an action" -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget:onChange&kind=function"
+code "[gate] onChange as function -> 400" 400 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget:onChange&kind=function&$WALL"
+body "[gate] error says must be an action" "must be an action" -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget:onChange&kind=function&$WALL"
 
 # Best-effort: a hook whose object capability is withheld errors, but the PUT is
 # kept (the hook's set-at to its log object is forbidden, so no log is written).
-code "[besteffort] deploy flaky/{id}:onCreate (object=deny)" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=flaky/%7Bid%7D:onCreate&kind=action&object=deny"
+code "[besteffort] deploy flaky/{id}:onCreate (object=deny)" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=flaky/%7Bid%7D:onCreate&kind=action&object=deny&$WALL"
 code "[besteffort] PUT flaky/1 still -> 204" 204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/flaky/1"
 body "[besteffort] mutation kept"            '"k"' -X GET "$B/v1/flaky/1"
 
@@ -102,7 +103,7 @@ body "[disc] hook verb role"           '"role":"lifecycle-hook"' -X GET "$B/.wel
 
 say "RESTACT_LIFECYCLE_HOOKS=off makes a deployed hook inert + omits the feature"
 start_host RESTACT_LIFECYCLE_HOOKS=off || exit 1
-code "[off] deploy widget/{id}:onCreate -> 201" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow"
+code "[off] deploy widget/{id}:onCreate -> 201" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=widget/%7Bid%7D:onCreate&kind=action&object=allow&$WALL"
 code "[off] PUT widget/1 -> 204"                204 -X PUT -H "$JA" -d '{"color":"red"}' "$B/v1/widget/1"
 code "[off] hook inert: GET hooklog -> 404"     404 -X GET "$B/v1/hooklog"
 # off disables AUTO-firing, NOT direct invocation: the hook is still a plain action.
@@ -116,8 +117,8 @@ say "onDelete after a coupled-mode cascade: an {id} hook survives + fires (ADR-0
 # A hook bound to the {id} pattern (not the exact path) survives the cascade and
 # still fires onDelete; an exactly-bound hook would have been removed first.
 start_host RESTACT_OBJECT_BINDING=auto-create || exit 1
-code "[cascade] deploy gear/{id}:onDelete (auto-creates gear)" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=gear/%7Bid%7D:onDelete&kind=action&object=allow"
-code "[cascade] deploy gear/5:probe exact (auto-creates gear/5)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=gear/5:probe&kind=action"
+code "[cascade] deploy gear/{id}:onDelete (auto-creates gear)" 201 -X POST --data-binary @"$HOOK" "$B/v1/modules?verb=gear/%7Bid%7D:onDelete&kind=action&object=allow&$WALL"
+code "[cascade] deploy gear/5:probe exact (auto-creates gear/5)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=gear/5:probe&kind=action&$WALL"
 code "[cascade] GET gear/5 -> 200 (materialized)" 200 -X GET "$B/v1/gear/5"
 code "[cascade] DELETE gear/5 -> 204"             204 -X DELETE "$B/v1/gear/5"
 code "[cascade] gear/5:probe cascade-deleted"     404 -X GET "$B/v1/gear/5:probe/code"

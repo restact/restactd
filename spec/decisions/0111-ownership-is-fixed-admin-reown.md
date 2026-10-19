@@ -116,8 +116,11 @@ Consequences of the rule as stated:
 - **No write records an owner on an existing ownerless object.** Ownerless legacy data stays
   ownerless whoever writes it, so a later writer can never claim it. This includes the mediated secrets-mount value write (restact#275: a birth there is an absent object, not an absent `$owner`). A consequence: a legacy ownerless mount slot with no `$policy` can no longer be filled by anyone; the anchor owner deletes and recreates it. The subject `anonymous` is reserved so no credential can equal the ownerless owner (restact#276, ADR-0109 D8).
 - An ownerless object's `$policy` and `$owner` writes are gated as if `anonymous` owned it: a
-  named caller is refused unless the object's write policy admits the caller. Data-member writes to it keep their first-writer semantics
-  (admitted, and they claim nothing).
+  named caller is refused unless the object's write policy admits the caller. Data-member writes to it claim nothing, and they pass the same
+  anchor admission as a creating write (restact#375): a governing anchor's `write` policy must admit
+  the caller (its `owner` matcher means the anchor's `$owner`), and with no governing anchor the write
+  is admitted unless `RESTACT_GOVERNED_CREATION` is on, which refuses it. The data plane, the bound
+  `object.set` and the foreign `set-at` agree on this.
 
 **Verb plane.** `PUT …:verb/policy` keeps its `manage` gate (owner only, ADR-0060 D3) and its
 `If-Match` handling. Once the body parses, its `owner` member is read like this:

@@ -126,7 +126,7 @@ impl Fx {
 
     /// Bob registers a JS action under `route` (a pattern route like `pw<tag>/{id}:onCreate`).
     async fn deploy(&self, route: &str, src: &str, extra: &str) -> Resp {
-        let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript{extra}");
+        let q = format!("verb={route}&kind=action&object=allow&lang=text/javascript&wall_ms=30000{extra}");
         raw(&self.st, "POST", &format!("/v1/modules?{q}"), &self.bob, Some("text/javascript"), src).await
     }
 

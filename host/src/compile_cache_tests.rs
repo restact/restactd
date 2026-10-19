@@ -268,7 +268,7 @@ fn every_kind_of_tampered_entry_is_rejected_recompiled_and_rewritten() {
 #[test]
 fn a_tampered_entry_for_a_deployed_verb_still_returns_the_right_output() {
     let Some(demo) = demo_bytes() else {
-        eprintln!("  (skip) demo.wasm unavailable");
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -299,7 +299,7 @@ fn a_tampered_entry_for_a_deployed_verb_still_returns_the_right_output() {
 #[test]
 fn an_entry_for_component_b_planted_at_component_as_path_never_runs_as_a() {
     let (Some(a), Some(b)) = (demo_bytes(), wc_bytes()) else {
-        eprintln!("  (skip) demo.wasm / word_count.wasm unavailable");
+        crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm / word_count.wasm");
         return;
     };
     assert_ne!(sha_hex(&a), sha_hex(&b));

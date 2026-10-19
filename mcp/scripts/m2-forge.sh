@@ -97,7 +97,7 @@ run_forge_loop_round() {
 
   # -- deploy_verb a NEW JS function (new route -> POST /v1/modules under the hood) ---------------
   mcp_req tools/call "$(jq -nc --arg src "$SHOUT_JS" \
-    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src}}')"
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"shout", kind:"function", source:$src, wall_ms:30000}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -q "demo:shout" && printf '%s' "$BODY" | grep -q "demo__shout"; then
     ok "deploy_verb demo:shout (new route): success, result names the route and the new tool demo__shout"
@@ -160,7 +160,7 @@ run_forge_loop_round() {
   # MCP tool errors (M0's "problems become tool errors" posture, DESIGN.md), so this must surface
   # as `isError: true` carrying that detail, not a JSON-RPC-level error.
   mcp_req tools/call "$(jq -nc --arg src "$BROKEN_JS" \
-    '{name:"deploy_verb", arguments:{object:"demo", verb:"broken", kind:"function", source:$src}}')"
+    '{name:"deploy_verb", arguments:{object:"demo", verb:"broken", kind:"function", source:$src, wall_ms:30000}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
       .result.isError == true
       and ((.result.structuredContent.status? == 422) or (.result.structuredContent.restact_code? == "invalid-source"))

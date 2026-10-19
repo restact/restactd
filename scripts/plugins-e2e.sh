@@ -124,7 +124,7 @@ DEPLOY="$CLIENT/restact-publish-verbs/scripts/deploy-verb.sh"
 TPL="$CLIENT/restact-publish-verbs/references/templates"
 INVOKE="$CLIENT/restact-http-basics/scripts/invoke.sh"
 
-if "$DEPLOY" "$B" e2e:hello "$TPL/hello.js" --kind function --token "$TOKEN" >/dev/null; then
+if "$DEPLOY" "$B" e2e:hello "$TPL/hello.js" --kind function --wall-ms 30000 --token "$TOKEN" >/dev/null; then
   ok "deployed e2e:hello (function, text/javascript)"
 else
   bad "deploy of e2e:hello failed"
@@ -136,7 +136,7 @@ case "$out" in
 esac
 
 say "action verb with object state (counter template)"
-if "$DEPLOY" "$B" e2e:count "$TPL/counter.js" --token "$TOKEN" >/dev/null; then
+if "$DEPLOY" "$B" e2e:count "$TPL/counter.js" --wall-ms 30000 --token "$TOKEN" >/dev/null; then
   ok "deployed e2e:count (action)"
 else
   bad "deploy of e2e:count failed"

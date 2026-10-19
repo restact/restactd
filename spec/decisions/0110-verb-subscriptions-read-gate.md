@@ -426,7 +426,8 @@ exception. Each channel only has to surface the `404`/`403` refusal.
    snapshot that denies the subscriber still suppresses the frame. A snapshot-less `onDelete` can be
    forged by a guest (residual 5, restact#311) and reaches a subscriber who could read the topic at
    open and may since have lost read; the frame carries only what the forging verb chose to publish.
-   On PostgreSQL a subscriber who has since lost read still receives that real
+   [ADR-0120](0120-event-and-hook-integrity.md) D1 reserves the lifecycle names for the
+   server, which ends that forgery. On PostgreSQL a subscriber who has since lost read still receives that real
    `onDelete {event, object, subject}`. The replay of retained events at open re-gates only `onDelete`;
    the open check already decided read for every other event on the topic, and gating each retained
    event would multiply store reads by the ring size.
@@ -435,10 +436,14 @@ exception. Each channel only has to surface the `404`/`403` refusal.
    (`wasm_exec.rs` `fire_hook` resolves up the chain). If the descendant has its own `$policy` that
    denies the hook's owner, that owner still learns the path, the event and the actor. That is the
    same metadata class as this defect, reached by a different mechanism. It is restact#307.
+   [ADR-0120](0120-event-and-hook-integrity.md) D8 skips a hook whose registrant cannot
+   read the object, with the same subject-only principal and the same pre-delete rule as D3 here.
 5. **Adjacent gap: `event.publish` needs no authority over its topic.** Any verb granted the `event`
    capability can publish any name and payload, including the lifecycle names, onto any addressable
    topic. That is an integrity gap (forged events), not a confidentiality one. Under D3 a forged
    `onDelete` carries no snapshot and is skipped, so a forgery cannot widen what the gate admits. Tracked as restact#311.
+   [ADR-0120](0120-event-and-hook-integrity.md) refuses the lifecycle names to verbs (D1)
+   and has the host add a `$publisher` member to every event's data (D3 to D5).
 6. **A skip whose claim errors is not final.** `claim_subscription_fire` fails closed on a PostgreSQL
    error: it returns `false` and writes no row (`pg/coordinator.rs`). A skip whose claim errors
    drops the event now, but leaves the pair unclaimed, so a later start-up drain can evaluate it
@@ -446,7 +451,7 @@ exception. Each channel only has to surface the `404`/`403` refusal.
    because only the claim winner logs. A delivery whose claim errors behaves the same way today, so
    this is not new. It is bounded by event retention and needs a database error at the exact
    moment of the skip.
-7. **Deny attenuation elsewhere in the draft.** The same latent widening exists for `runs_as=owner` execution and path-scoped sub-tokens on a deny-capable server (restact#310); the reference host is deny-free, so it is a text-only risk today.
+7. **Deny attenuation elsewhere in the draft.** The same latent widening exists for `runs_as=owner` execution and path-scoped sub-tokens on a deny-capable server (restact#310); the reference host is deny-free, so it is a text-only risk today. [ADR-0120](0120-event-and-hook-integrity.md) D9 moves D2's clause to the draft's §Authorization as one rule for every attenuated principal, and §Verb subscriptions keeps a cross-reference.
 
 ## References
 

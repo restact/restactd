@@ -32,6 +32,7 @@ body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" 
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 
 say "Build host + guests"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
@@ -47,15 +48,15 @@ for _ in $(seq 1 3000); do curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/n
 grep -q 'per-request worker process' "$LOG" && ok "host enabled per-request worker isolation" || bad "isolation not enabled (see $LOG)"
 
 say "Invocation + composition run in the worker subprocess"
-code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=docs:wordCount&kind=function"
+code "upload docs:wordCount (function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=docs:wordCount&kind=function&$WALL"
 body "GET wordCount -> 3 (in worker)" "3" -X GET --data-binary 'alpha beta gamma' "$B/v1/docs:wordCount"
-code "upload docs:summarize (composes)" 201 -X POST --data-binary @"$SUM" "$B/v1/modules?verb=docs:summarize&calls=docs:wordCount"
+code "upload docs:summarize (composes)" 201 -X POST --data-binary @"$SUM" "$B/v1/modules?verb=docs:summarize&calls=docs:wordCount&$WALL"
 body "summarize composes wordCount (whole tree in worker)" "summary (3 words)" -X POST --data-binary 'alpha beta gamma' "$B/v1/docs:summarize"
 
 say "Limits + error-code fidelity cross the process boundary"
 code "memory bomb denied (507) via worker" 507 -X POST --data-binary 'grow 100' "$B/v1/demo:run"
 code "infinite loop (fuel 429) via worker"  429 -X POST --data-binary 'loop'     "$B/v1/demo:run"
-code "upload loopy:a"                        201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=loopy:a&calls=loopy:a"
+code "upload loopy:a"                        201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=loopy:a&calls=loopy:a&$WALL"
 body "cycle detected (508 code) via worker" "composition-cycle" -X POST --data-binary 'call loopy:a echo hi' "$B/v1/loopy:a"
 
 say "SEC-H2: per-tenant FUEL quota is enforced across the worker boundary"
@@ -88,7 +89,7 @@ cc_entries() { find "$CC/v1" -name '*.cwasm' 2>/dev/null | sort; }
 trap 'cleanup; rm -rf "$CCBASE"' EXIT
 cc_start
 JSV='function invoke(i){ return "cc:" + i; }'
-code "upload a JavaScript verb (interpreted by the shared runner component)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$JSV" "$B/v1/modules?verb=cc:js&kind=action&lang=text/javascript"
+code "upload a JavaScript verb (interpreted by the shared runner component)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$JSV" "$B/v1/modules?verb=cc:js&kind=action&lang=text/javascript&$WALL"
 body "JS verb invoked in a worker (1st)" "cc:one" -X POST --data-binary 'one' "$B/v1/cc:js"
 body "JS verb invoked in a worker (2nd)" "cc:two" -X POST --data-binary 'two' "$B/v1/cc:js"
 [ "$(stat -c %a "$CC")" = 700 ] && ok "cache root is mode 0700" || bad "cache root mode is $(stat -c %a "$CC" 2>/dev/null) (want 700)"

@@ -13,10 +13,13 @@
 #                              JS tests, adr-check and the classify self-test. Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
-#   lint-test      arc-restact heavy: clippy (-D warnings, incl. --features openbao), the restact-sdk
-#                              builds and `cargo test --workspace` plus both runners' native tests.
-#   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs as REQUIRED
-#                              steps, then every black-box suite with RESTACT_REQUIRE_JS/PY=1 (a missing
+#   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao),
+#                              the restact-sdk world builds, `cargo test --workspace --exclude restactd`
+#                              (conformance, mcp, demo) and both runners' native tests.
+#   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs and the
+#                              examples as REQUIRED steps, runs restactd's whole suite once
+#                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, owns the
+#                              --test-threads pins; `make host-tests` locally), then every black-box suite with RESTACT_REQUIRE_JS/PY=1 (a missing
 #                              runner FAILS instead of skipping) on both executor backends, plus the
 #                              verbsmith MCP bridge suites (`make mcp-black-box`).
 #   plugins-e2e    arc-restact heavy, needs lint-test: the shipped plugin scripts against a local host.
@@ -25,7 +28,7 @@
 #
 # The four heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
 # lint-test starts nothing). `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
-# anyway, so a clippy or unit-test failure now stops the ~50 minutes behind it for free.
+# anyway, so a clippy or unit-test failure now stops the ~70 minutes behind it for free.
 #
 # Runners (self-hosted ARC on discovery): the heavy jobs run on `arc-restact` (one runner, 6
 # dedicated CPUs, request = limit, because restactd enforces a hard 2000 ms per-verb deadline).
@@ -63,6 +66,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Line tables only for CI's dev/test builds (restact#412): backtraces keep file:line and
+  # function names, but target/ and each rust-cache entry shrink by about half, and linking
+  # the ~60 test binaries gets faster. Local builds keep full debuginfo.
+  # Set on dev only: test inherits it, and a separate test value would split target/ in two.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   classify:
@@ -136,6 +144,8 @@ jobs:
         run: node --test site/play.test.mjs
       - name: classify-changes self-test
         run: make ci-classify-test
+      - name: persistent workdir self-test
+        run: make ci-workdir-test
       # Last on purpose: an ADR typo must never hide the guard results above.
       - name: ADR index + lint
         run: make adr-check
@@ -145,14 +155,34 @@ jobs:
     runs-on: arc-restact
     needs: [classify]
     if: ${{ !cancelled() && needs.classify.outputs.heavy != 'false' }}
-    timeout-minutes: 20
+    timeout-minutes: 30  # the weekly wipe makes one PR run fully cold
     steps:
       - uses: actions/checkout@v7
+      # restact#367b: PR runs build in a persistent checkout on a host volume so cargo is incremental.
+      # Rulings: main and workflow_dispatch never use the volume (they keep rust-cache exactly as
+      # before); there is no extra scheduled run; the weekly wipe (--weekly-wipe, here only) makes the
+      # next PR run fully cold; the ADR-0119 compile cache (~/.cache/restactd) never persists, and the
+      # script fails the job if one exists. Dependabot PRs stay on rust-cache (a third-party writer).
+      # Repository variable RESTACT_CI_WORKDIR=off is the kill switch. Any attach failure falls back
+      # to mode=cache, which is the rust-cache path below.
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach --weekly-wipe
       - name: cpu throttling probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
+      # Only main saves (restact#367). A PR restores main's entry but never saves its own: a PR-scoped
+      # cache is visible to that PR alone, yet counts against the 10 GB repo cap and evicted main's
+      # entries, so the next PR ran cold. Main's five entries (~6 GB) fit the cap.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.ws.outputs.mode != 'volume'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Compiles host/cwasm with --profile check, so it lives here and not in `static`;
       # clippy below reuses the wasmtime metadata it builds.
       - name: the one unsafe call stays the one reviewed call in host/cwasm (ADR-0119 D7)
@@ -166,14 +196,6 @@ jobs:
       # cheapest.
       - name: clippy (--features openbao, warnings are errors)
         run: cargo clippy -p restactd --features openbao --all-targets -- -D warnings
-      # restact-sdk examples (ADR-0036) build with PLAIN cargo (no cargo-component),
-      # so build them here — before the workspace tests — so the SDK integration
-      # tests (restact_sdk_*) run for real instead of skipping on a missing artifact.
-      - name: Build restact-sdk examples (ADR-0036)
-        run: |
-          cargo build --release --target wasm32-wasip2 --manifest-path examples/word-count-sdk/Cargo.toml
-          cargo build --release --target wasm32-wasip2 --manifest-path examples/summarize-sdk/Cargo.toml
-          cargo build --release --target wasm32-wasip2 --manifest-path examples/clock-probe-sdk/Cargo.toml
       # The examples cover only the plugin + plugin-compose worlds; compile the SDK
       # under ALL world feature combos so the object / plugin-object-compose /
       # plugin-object-event `generate!` arms + per-world export-macro wiring are
@@ -186,12 +208,12 @@ jobs:
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,object
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features event
           cargo build --target wasm32-wasip2 --manifest-path sdk/rust/Cargo.toml --features compose,event
-      - name: unit tests (workspace)
+      # restactd's own suite runs in `suites` (scripts/ci/host-tests.sh), once, with every artifact built; here it would
+      # run with none (the JS/py/demo/SDK-gated tests skip), so only the other members run.
+      - name: unit tests (workspace except restactd)
         # umask 022: the self-hosted runner image's ambient umask is 002, so a tempdir lands
-        # at 0775 and secrets.rs::check_secure_permissions (correctly) refuses it — five
-        # file_backend tests go red for a reason that is the runner's, not the code's.
-        # GitHub-hosted ubuntu has umask 022 already, so this is a no-op there.
-        run: umask 022 && RESTACT_REQUIRE_SDK=1 cargo test --workspace
+        # at 0775 and secrets.rs::check_secure_permissions (correctly) refuses it.
+        run: umask 022 && cargo test --workspace --exclude restactd
       # The js-runner is workspace-excluded and wasm-only, but its pure logic
       # (parse_frame / the frame contract) has host-native unit tests.
       - name: unit tests (js-runner / frame contract)
@@ -210,14 +232,27 @@ jobs:
     runs-on: arc-restact
     needs: [classify, lint-test]
     if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
-    timeout-minutes: 60
+    # ~29 min of black-box suites + ~11 min of restactd tests, plus headroom.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
       - name: cpu throttling probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
+      # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.ws.outputs.mode != 'volume'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
@@ -235,116 +270,20 @@ jobs:
       # would otherwise surface it as a test failure).
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
-      # examples/demo (the Rust example verb `bootstrap_demo` deploys) was
-      # missing from build-examples.sh's own loop despite that script's header
-      # comment already claiming to serve `bootstrap_demo` -- so it was never
-      # built in ANY CI job. adr0100_b6_sec_log_hygiene.rs's hook tests spawn
-      # a host that bootstraps the demo example on boot; without the wasm
-      # present, `HostProc::start` never reports healthy and 24 of its tests
-      # time out (observed locally). Reusing build-examples.sh (now fixed to
-      # include demo) rather than a one-off `cargo component build` step here,
-      # since it is a pure build script with no dev-only side effects. This
-      # also builds the other Rust example verbs, none of which are built by
-      # any other CI job today -- a related, wider gap left unaddressed here.
+      # The black-box suites below deploy the Rust example verbs (demo, obj-probe, word-count, ...),
+      # and a host started with bootstrap_demo reads examples/demo. build-examples.sh builds all of
+      # them, netizen included, so spike-smoke's and conformance's own netizen build is a cargo no-op.
       - name: Build example verbs (for demo bootstrap) — required
         run: bash scripts/build-examples.sh
-      # ADR-0095 part 4 (T24b.73, fix round 1/I-8): the js-runner llm.complete
-      # conformance tests (host/src/http_tests.rs, host/src/process_exec.rs)
-      # skip silently everywhere the js-runner artifact is not built — which,
-      # before this step, was EVERY hosted CI job (lint-test's `cargo test
-      # --workspace` runs before any runner build; the postgres job's `cargo
-      # test -p restactd --features postgres` likewise). Runs here, right
-      # after the required js-runner build above, with RESTACT_REQUIRE_JS=1 so
-      # a missing/broken artifact is a hard failure, not a false green.
-      # `description` (ADR-0102 fix-forward, R1): the same gap bit the two
-      # JS-path description tests (`http_tests.rs`'s
-      # `description_lifecycle_over_the_js_source_path`,
-      # `wasm_exec/deploy.rs`'s
-      # `description_survives_a_reload_for_a_source_backed_verb_too`) — every
-      # hosted job printed "(skip) js-runner unavailable" for both, since this
-      # was the only step that ever builds the runner first. Both test names
-      # contain "description", so this filter's OR-of-substrings semantics
-      # (`cargo test -- a b c` runs a test matching ANY of a/b/c) picks them
-      # up for free.
-      - name: ADR-0095 llm conformance (JS + process-isolation) — required
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- llm message_cap description js_runner_verb_globals
-      # ADR-0108 (verbs born private): six of these tests need the demo example
-      # verb (built by build-examples.sh above) and, like every test above that
-      # needs a built artifact, skip silently where it is absent -- which was
-      # every hosted job, since only this one builds the examples and it runs
-      # only filtered lib tests. RESTACT_REQUIRE_DEMO=1 / RESTACT_REQUIRE_JS=1
-      # turn a missing artifact into a failure. The filter is an
-      # OR-of-substrings: the six demo tests (born_private, exec_public,
-      # owner_replacement, no_exposure_window, anonymous_open_host,
-      # other_registration_sites), the JS source-tier born-private pin
-      # (js_upload_without_exec), the per-hop compose execute pin
-      # (compose_hop_checks), and the Task 7c tests: the two R1 policy-race
-      # tests (r1_policy_put, which need the demo verb) plus the conditional
-      # verb-management tests (D8-D12). Python lib tests stay out: the Python runner is
-      # built only after this point.
-      - name: ADR-0108 born-private lib tests (demo + JS) — required
-        run: RESTACT_REQUIRE_DEMO=1 RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- born_private exec_public owner_replacement no_exposure_window anonymous_open_host other_registration_sites js_upload_without_exec compose_hop_checks r1_policy_put discovery_advertises_verb_conditional_requests policy_and_props_validators if_match_on partial_policy_put_with_if_match unauthorized_caller_with_stale concurrent_if_match create_only other_preconditions_on_post_modules instance_path_policy lock_key_is_canonical undecodable_precondition policy_and_props_put_204 bad_post_modules_precondition object_binding_gate_precedes
-      # ADR-0100 stage A (guest-log limiter + access-log escaping): this
-      # file's tests spawn the real binary and read its process-level
-      # stderr, so like the llm conformance step above they need the built
-      # js-runner artifact and would otherwise skip silently — lint-test's
-      # `cargo test --workspace` runs before any runner build, so it never
-      # exercises them. `--test-threads=1`: each test spawns its own host on
-      # its own ephemeral port; serial keeps this shared-runner box quiet.
-      # ADR-0109 U2 (whole-branch review B1/M1): the N1 no-secret pin spawns the real binary
-      # and deploys a JS verb, and `delegation_stamp_tests` (D6 b/c stamp sites, the b1_/n1_
-      # off-node pins, every process-isolation variant) gate on the built runner, so they
-      # SKIP in lint-test and postgres, which run before any runner exists. Run here with
-      # RESTACT_REQUIRE_JS=1 so a missing runner is a failure, never a vacuous green.
-      - name: ADR-0109 U2 delegation (no-secret pin + stamp tests, JS) — required
-        run: |
-          umask 022
-          RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0109_delegation_nosign -- --test-threads=1
-          RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- delegation_stamp_tests
-      - name: ADR-0100 stage A guest-log/access-log (JS, process-level stderr) — required
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0100_guestlog_accesslog -- --test-threads=1
-      # ADR-0100 B.6 cluster 7b close-out (review-B6-c7b.md m-7): both files
-      # spawn the real binary and need the js-runner artifact built above,
-      # same reason as the guest-log/access-log step — lint-test's `cargo
-      # test --workspace` runs before any runner build, so 14 of
-      # final_sites's 32 tests (the rule-8 sentinel twins, both worker pins)
-      # and secrets_bootstrap's JS-path tests silently SKIP there.
-      # `adr0100_b6_sec_log_hygiene` was in the same boat (its
-      # `sec_p1_hook_not_fired_*` tests gate on `js_runner()`/
-      # `require_js_runner!` and never ran under RESTACT_REQUIRE_JS=1 in any
-      # hosted job, which is how its `eval_script:1:30` expectation drifted
-      # from the built runner's real `1:31` unnoticed). A sweep of every
-      # other `adr0100_*` file for the same `require_js_runner!`/
-      # `js_runner_path` gate found six more never wired into any job the
-      # same way: `adr0100_b6_c1_registrations_events`,
-      # `adr0100_b6_c2_store_pg` (runs without the `postgres` feature; the
-      # feature-gated backend has its own separate hosted job),
-      # `adr0100_b6_c5_wasm_guest`, `adr0100_b6_c6_lib_boot`,
-      # `adr0100_b6_c34_mgmt_invoke_egress_llm` and
-      # `adr0100_span_stderr_unchanged`, plus `adr0100_telemetry_boot`. All
-      # seven pass locally under RESTACT_REQUIRE_JS=1 (umask 022), so all are
-      # wired in here. `adr0100_b6_c7b_print_allowlist` and
-      # `adr0100_logbridge_credential_leak` carry no such gate and are
-      # unaffected. `--test-threads=4`: each test spawns its own host on its
-      # own ephemeral port.
-      - name: ADR-0100 B.6 cluster 7b close-out (JS, process-level stderr) — required
-        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0100_b6_c7b_final_sites --test adr0100_b6_c7a_secrets_bootstrap --test adr0100_b6_sec_log_hygiene --test adr0100_b6_c1_registrations_events --test adr0100_b6_c2_store_pg --test adr0100_b6_c5_wasm_guest --test adr0100_b6_c6_lib_boot --test adr0100_b6_c34_mgmt_invoke_egress_llm --test adr0100_span_stderr_unchanged --test adr0100_telemetry_boot -- --test-threads=4
-      # ADR-0109 U3 Task 7 (D6 a / D9 frames / D10 provenance): the `prov_` lib tests and the
-      # worker-wire binary test deploy JS verbs and, for the process-isolation legs, re-exec the
-      # host. lint-test's `cargo test --workspace` runs before any runner build and would skip
-      # them silently (the ruling-46 failure), so they are selected here with
-      # RESTACT_REQUIRE_JS=1. `deleg_a_hooks_own_writes_carry_the_actor` is U2's hook-actor
-      # pin, rewritten by Task 7. umask 022: the runner image's ambient umask is 002.
-      # ADR-0109 U3 Task 8 (D11 identity.actor()): the `idactor_` lib tests (JS verbs reading
-      # caller.actor(), both executor backends) and the native-verb test (it re-execs its own test
-      # binary as an embedder host) deploy JS verbs, so they are selected here with
-      # RESTACT_REQUIRE_JS=1 too (ruling 46).
-      - name: ADR-0109 U3 provenance + frame actor (JS, worker wire) — required
-        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- prov_ idactor_ deleg_a_hooks_own_writes_carry_the_actor && RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0109_delegation_frames_worker --test adr0109_actor_native -- --test-threads=1
       # Build the Python TCB explicitly too (pure Rust, but fetches the pinned
       # monty git dep), so a broken pin fails here with a clear message.
       - name: Build Python runner (TCB) — required
         run: bash scripts/build-py-runner.sh
+      # restactd's whole suite, once, with every artifact above built and required (restact#366).
+      # scripts/ci/host-tests.sh owns the --test-threads pins; a unit failure stops the suites
+      # behind it. `make host-tests` runs the same script.
+      - name: restactd tests (RESTACT_REQUIRE_JS/PY/DEMO/SDK=1)
+        run: scripts/ci/host-tests.sh
       - name: spike-smoke
         run: RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 bash scripts/spike-smoke.sh
       - name: conformance (in-process + process-isolation)
@@ -516,11 +455,23 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
       - name: cpu throttling probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
+      # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.ws.outputs.mode != 'volume'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
@@ -577,11 +528,23 @@ jobs:
       - name: docker info (proves the dind sidecar's daemon is reachable)
         run: docker info
       - uses: actions/checkout@v7
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
       - name: cpu throttling probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
+      # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.ws.outputs.mode != 'volume'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The `postgres` feature has its own lint surface (sqlx queries, the PG impls);
       # the default `lint-test` clippy does NOT compile it, so gate it here.
       - name: clippy (--features postgres, warnings are errors)
@@ -656,11 +619,23 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+      # persistent PR workdir: see lint-test's attach step
+      - name: persistent workdir (PR only)
+        id: ws
+        if: >-
+          github.event_name == 'pull_request'
+          && github.event.pull_request.user.login != 'dependabot[bot]'
+          && vars.RESTACT_CI_WORKDIR != 'off'
+        run: scripts/ci/workdir.sh attach
       - name: cpu throttling probe (start)
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
+      # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: steps.ws.outputs.mode != 'volume'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: clippy (--features otel, warnings are errors)
         run: cargo clippy -p restactd --features otel --all-targets -- -D warnings
       - name: Install cargo-component
@@ -672,7 +647,7 @@ jobs:
       - name: host tests (--features otel, JS required)
         # umask 022 for the same reason as lint-test's unit tests (the runner
         # image's ambient umask is 002; secrets.rs refuses a 0775 tempdir).
-        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
+        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
       - name: cpu throttling probe (end)
         if: always()
         continue-on-error: true

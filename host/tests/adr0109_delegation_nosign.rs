@@ -181,7 +181,8 @@ fn run(process: bool) {
     let dt = json_get(&x, "access_token");
     let (s, b) = host.req(
         "POST",
-        &format!("/v1/modules?verb={sw}:act&lang=text/javascript&kind=action&runs_as=owner&exec=public"),
+        // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+        &format!("/v1/modules?verb={sw}:act&lang=text/javascript&wall_ms=30000&kind=action&runs_as=owner&exec=public"),
         &[("Authorization", &format!("Bearer {dt}")), ("Content-Type", "text/javascript")],
         COUNT,
     );
