@@ -103,6 +103,12 @@ coverage-functional: ## FUNCTIONAL (black-box) line coverage — instruments the
 clippy: ## Clippy across the workspace (warnings are errors) — the enforced style gate
 	cargo clippy --workspace --all-targets -- -D warnings
 
+.PHONY: clippy-openbao clippy-postgres
+clippy-openbao: ## Clippy on the host with the `openbao` feature on (warnings are errors)
+	cargo clippy -p restactd --features openbao --all-targets -- -D warnings
+clippy-postgres: ## Clippy on the host with the `postgres` feature on (warnings are errors)
+	cargo clippy -p restactd --features postgres --all-targets -- -D warnings
+
 # ADR-0100 C.7a: the `otel` feature (OTLP export) has its own lint + test
 # surface — the default `clippy`/`test` above never compile it. `test-otel`'s
 # process-level pins spawn the host against an in-repo stub collector and
@@ -171,8 +177,9 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 	./scripts/check-bindings.sh
 
 .PHONY: ci-classify-test
-ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh, the docs-only skip decision (restact#365)
+ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip, restact#365) and classify-jobs.sh + the draft flag (restact#439)
 	./scripts/ci/test-classify-changes.sh
+	./scripts/ci/test-classify-jobs.sh
 
 .PHONY: ci-workdir-test
 ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)
@@ -193,7 +200,7 @@ quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
 
 .PHONY: ci
-ci: $(STATIC_GATES) check-unsafe clippy clippy-otel test-members host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) check-unsafe clippy clippy-openbao clippy-otel clippy-postgres test-members host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
