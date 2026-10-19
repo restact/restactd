@@ -108,6 +108,12 @@ clippy: ## Clippy across the workspace (warnings are errors) — the enforced st
 # process-level pins spawn the host against an in-repo stub collector and
 # deploy JS verbs, so it wants the JS runner (`make build-js-runner`) and
 # RESTACT_REQUIRE_JS=1 to make a missing runner a failure, not a skip.
+.PHONY: clippy-openbao clippy-postgres
+clippy-openbao: ## Clippy on the host with the `openbao` feature on (warnings are errors)
+	cargo clippy -p restactd --features openbao --all-targets -- -D warnings
+clippy-postgres: ## Clippy on the host with the `postgres` feature on (warnings are errors)
+	cargo clippy -p restactd --features postgres --all-targets -- -D warnings
+
 .PHONY: clippy-otel
 clippy-otel: ## Clippy on the host with the ADR-0100 `otel` feature on (warnings are errors)
 	cargo clippy -p restactd --features otel --all-targets -- -D warnings
@@ -187,7 +193,7 @@ STATIC_GATES := check-toolchain-pin check-old-name check-bin-name check-sdk-wit 
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
 
 .PHONY: ci
-ci: $(STATIC_GATES) check-unsafe clippy clippy-otel test-members host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) check-unsafe clippy clippy-openbao clippy-otel clippy-postgres test-members host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
