@@ -24,6 +24,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm
 WC=examples/word-count/target/wasm32-wasip1/release/word_count.wasm
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-accessor.log"
 
@@ -102,7 +103,7 @@ suite() {
   code "[$m] empty \$owner -> 400"                400 -X PUT -H "$JA" -d '{"$owner":""}' "$B/v1/own/1"
 
   say "[$m] Property value inheritance (REST and via a verb)"
-  code "[$m] deploy cfg:init (action)"          201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action"
+  code "[$m] deploy cfg:init (action)"          201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg:init&kind=action&$WALL"
   code "[$m] declare inherit props on cfg"      204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"},{"name":"lang","inherit":true,"default":"en"}]' "$B/v1/cfg:init/props"
   body "[$m] verb sets theme on cfg -> ok"      "ok"   -X POST --data-binary 'set theme blue' "$B/v1/cfg:init"
   # A never-created instance is ABSENT even though `theme`/`lang` would inherit:
@@ -117,7 +118,7 @@ suite() {
   body "[$m] REST: local override wins (cfg/2)" 'red'  -X GET "$B/v1/cfg/2"
   # Via a verb's object capability: the inherited value is seeded in the snapshot —
   # under process isolation this happens in the worker, proving backend parity.
-  code "[$m] deploy cfg/{id}:probe (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg/{id}:probe&kind=action"
+  code "[$m] deploy cfg/{id}:probe (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=cfg/{id}:probe&kind=action&$WALL"
   code "[$m] declare theme inherit on probe"    204 -X PUT -H "$JA" -d '[{"name":"theme","inherit":true,"default":"D"}]' "$B/v1/cfg/{id}:probe/props"
   body "[$m] VERB: object.get inherits theme"   'blue' -X POST --data-binary 'get theme' "$B/v1/cfg/5:probe"
   body "[$m] VERB: local instance wins"         'red'  -X POST --data-binary 'get theme' "$B/v1/cfg/2:probe"
@@ -135,29 +136,29 @@ suite() {
   say "[$m] Accessor-verb dispatch (on by default)"
   code "[$m] GET acc/1 no accessor/no data 404" 404 -X GET "$B/v1/acc/1"
   code "[$m] POST acc/1 no create accessor 405" 405 -X POST -d 'x' "$B/v1/acc/1"
-  code "[$m] deploy acc/{id}:get (function)"    201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=acc/{id}:get&kind=function"
+  code "[$m] deploy acc/{id}:get (function)"    201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=acc/{id}:get&kind=function&$WALL"
   body "[$m] GET acc/1 dispatches to :get"      '3' -X GET "$B/v1/acc/1?input=a%20b%20c"
-  code "[$m] deploy acc/{id}:create (action)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=acc/{id}:create&kind=action"
+  code "[$m] deploy acc/{id}:create (action)"   201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=acc/{id}:create&kind=action&$WALL"
   body "[$m] POST acc/1 dispatches to :create"  'ok' -X POST --data-binary 'set k v' "$B/v1/acc/1"
   hdr  "[$m] OPTIONS acc/1 Allow has POST"      'POST' -X OPTIONS "$B/v1/acc/1"
   # :list (collection enumeration) on GET, :set (partial/property write) on PATCH,
   # and PATCH's back-compat fall-through to :update (ADR-0037).
-  code "[$m] deploy lst/{id}:list (function)"   201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=lst/{id}:list&kind=function"
+  code "[$m] deploy lst/{id}:list (function)"   201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=lst/{id}:list&kind=function&$WALL"
   body "[$m] GET lst/1 dispatches to :list"     '3' -X GET "$B/v1/lst/1?input=a%20b%20c"
-  code "[$m] deploy st/{id}:set (action)"       201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=st/{id}:set&kind=action"
+  code "[$m] deploy st/{id}:set (action)"       201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=st/{id}:set&kind=action&$WALL"
   body "[$m] PATCH st/1 dispatches to :set"     'ok' -X PATCH --data-binary 'set k v' "$B/v1/st/1"
   hdr  "[$m] OPTIONS st/1 Allow has PATCH"      'PATCH' -X OPTIONS "$B/v1/st/1"
-  code "[$m] deploy up/{id}:update (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=up/{id}:update&kind=action"
+  code "[$m] deploy up/{id}:update (action)"    201 -X POST --data-binary @"$OP" "$B/v1/modules?verb=up/{id}:update&kind=action&$WALL"
   body "[$m] PATCH up/1 falls back to :update"  'ok' -X PATCH --data-binary 'set k v' "$B/v1/up/1"
-  code "[$m] deploy x:list as action -> 400"    400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:list&kind=action"
-  code "[$m] deploy x:set as function -> 400"   400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:set&kind=function"
-  code "[$m] deploy x:get as action -> 400"     400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:get&kind=action"
-  code "[$m] deploy x:create as function -> 400" 400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:create&kind=function"
+  code "[$m] deploy x:list as action -> 400"    400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:list&kind=action&$WALL"
+  code "[$m] deploy x:set as function -> 400"   400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:set&kind=function&$WALL"
+  code "[$m] deploy x:get as action -> 400"     400 -X POST --data-binary @"$OP" "$B/v1/modules?verb=x:get&kind=action&$WALL"
+  code "[$m] deploy x:create as function -> 400" 400 -X POST --data-binary @"$WC" "$B/v1/modules?verb=x:create&kind=function&$WALL"
   # The accessor's execute policy OVERRIDES the baseline object read gate.
   code "[$m] PUT ovr/1 -> 204"                  204 -X PUT -H "$JA" -d '{"x":"1"}' "$B/v1/ovr/1"
   code "[$m] ovr/1 \$policy read=nobody -> 204" 204 -X PUT -H "$JA" -d '{"$policy":{"read":["sub:nobody"]}}' "$B/v1/ovr/1"
   code "[$m] GET ovr/1 stored read gated 404"   404 -X GET "$B/v1/ovr/1"
-  code "[$m] deploy ovr/{id}:get (function)"    201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=ovr/{id}:get&kind=function"
+  code "[$m] deploy ovr/{id}:get (function)"    201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=ovr/{id}:get&kind=function&$WALL"
   body "[$m] GET ovr/1 accessor overrides gate" '2' -X GET "$B/v1/ovr/1?input=a%20b"
 
   say "[$m] Discovery advertises the features"
@@ -182,7 +183,7 @@ start_host RESTACT_ISOLATION=process && suite "process"
 # Accessor dispatch can be disabled, falling back to stored data on the same routes.
 say "RESTACT_ACCESSOR_DISPATCH=off — CRUD always serves stored data"
 start_host RESTACT_ACCESSOR_DISPATCH=off || true
-code "[off] deploy nodisp/{id}:get (function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=nodisp/{id}:get&kind=function"
+code "[off] deploy nodisp/{id}:get (function)" 201 -X POST --data-binary @"$WC" "$B/v1/modules?verb=nodisp/{id}:get&kind=function&$WALL"
 code "[off] PUT nodisp/1 data -> 204"          204 -X PUT -H "$JA" -d '{"z":"9"}' "$B/v1/nodisp/1"
 body "[off] GET nodisp/1 serves stored data"   '"z"' -X GET "$B/v1/nodisp/1"
 body "[off] discovery accessorDispatch=false"  '"accessorDispatch":false' -X GET "$B/.well-known/restact"
