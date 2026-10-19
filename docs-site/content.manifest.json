@@ -1,0 +1,324 @@
+[
+  {
+    "src": "docs/start/introduction.md",
+    "slug": "start/introduction",
+    "group": "Get started",
+    "order": 10,
+    "label": "Introduction"
+  },
+  {
+    "src": "docs/start/install.md",
+    "slug": "start/install",
+    "group": "Get started",
+    "order": 20,
+    "label": "Install"
+  },
+  {
+    "src": "docs/start/quickstart.md",
+    "slug": "start/quickstart",
+    "group": "Get started",
+    "order": 30,
+    "label": "Quickstart"
+  },
+  {
+    "src": "docs/start/tutorial.md",
+    "slug": "start/tutorial",
+    "group": "Get started",
+    "order": 40,
+    "label": "Tutorial: build a small app"
+  },
+  {
+    "src": "docs/concepts/overview.md",
+    "slug": "concepts/overview",
+    "group": "Concepts",
+    "order": 10,
+    "label": "The model in one page"
+  },
+  {
+    "src": "docs/concepts/verbs-and-objects.md",
+    "slug": "concepts/verbs-and-objects",
+    "group": "Concepts",
+    "order": 20,
+    "label": "Verbs, objects and routes"
+  },
+  {
+    "src": "docs/concepts/capabilities-and-budgets.md",
+    "slug": "concepts/capabilities-and-budgets",
+    "group": "Concepts",
+    "order": 30,
+    "label": "Capabilities and budgets"
+  },
+  {
+    "src": "docs/concepts/identity-and-authority.md",
+    "slug": "concepts/identity-and-authority",
+    "group": "Concepts",
+    "order": 40,
+    "label": "Identity and authority"
+  },
+  {
+    "src": "docs/concepts/discovery.md",
+    "slug": "concepts/discovery",
+    "group": "Concepts",
+    "order": 50,
+    "label": "Discovery and optional features"
+  },
+  {
+    "src": "docs/concepts/language-tiers.md",
+    "slug": "concepts/language-tiers",
+    "group": "Concepts",
+    "order": 60,
+    "label": "Language tiers"
+  },
+  {
+    "src": "docs/guides/javascript.md",
+    "slug": "guides/javascript",
+    "group": "Guides",
+    "order": 10,
+    "label": "Write verbs in JavaScript"
+  },
+  {
+    "src": "docs/guides/python.md",
+    "slug": "guides/python",
+    "group": "Guides",
+    "order": 20,
+    "label": "Write verbs in Python"
+  },
+  {
+    "src": "docs/guides/rust.md",
+    "slug": "guides/rust",
+    "group": "Guides",
+    "order": 30,
+    "label": "Write verbs in Rust"
+  },
+  {
+    "src": "docs/authoring-verbs.md",
+    "slug": "guides/authoring-verbs",
+    "group": "Guides",
+    "order": 40,
+    "label": "Authoring reference"
+  },
+  {
+    "src": "docs/guides/object-data.md",
+    "slug": "guides/object-data",
+    "group": "Guides",
+    "order": 50,
+    "label": "Store and query object data"
+  },
+  {
+    "src": "docs/guides/composition.md",
+    "slug": "guides/composition",
+    "group": "Guides",
+    "order": 60,
+    "label": "Compose verbs"
+  },
+  {
+    "src": "docs/guides/lifecycle-hooks.md",
+    "slug": "guides/lifecycle-hooks",
+    "group": "Guides",
+    "order": 70,
+    "label": "Lifecycle hooks"
+  },
+  {
+    "src": "docs/guides/schedules.md",
+    "slug": "guides/schedules",
+    "group": "Guides",
+    "order": 80,
+    "label": "Schedules and subscriptions"
+  },
+  {
+    "src": "docs/guides/egress.md",
+    "slug": "guides/egress",
+    "group": "Guides",
+    "order": 90,
+    "label": "Outbound calls and secrets"
+  },
+  {
+    "src": "docs/guides/authentication.md",
+    "slug": "guides/authentication",
+    "group": "Guides",
+    "order": 100,
+    "label": "Add authentication"
+  },
+  {
+    "src": "docs/guides/ai-agents.md",
+    "slug": "guides/ai-agents",
+    "group": "Guides",
+    "order": 110,
+    "label": "Use restactd from AI agents"
+  },
+  {
+    "src": "docs/building-applications.md",
+    "slug": "guides/embedding",
+    "group": "Guides",
+    "order": 120,
+    "label": "Embed restactd in a Rust app"
+  },
+  {
+    "src": "docs/operate/docker.md",
+    "slug": "operate/docker",
+    "group": "Operate",
+    "order": 10,
+    "label": "Run with Docker"
+  },
+  {
+    "src": "docs/operate/storage.md",
+    "slug": "operate/storage",
+    "group": "Operate",
+    "order": 20,
+    "label": "Storage and scaling"
+  },
+  {
+    "src": "docs/operate/observability.md",
+    "slug": "operate/observability",
+    "group": "Operate",
+    "order": 30,
+    "label": "Observability"
+  },
+  {
+    "src": "docs/operate/production.md",
+    "slug": "operate/production",
+    "group": "Operate",
+    "order": 40,
+    "label": "Production checklist"
+  },
+  {
+    "src": "docs/operate/troubleshooting.md",
+    "slug": "operate/troubleshooting",
+    "group": "Operate",
+    "order": 50,
+    "label": "Troubleshooting"
+  },
+  {
+    "src": "docs/http-api.md",
+    "slug": "reference/http-api",
+    "group": "Reference",
+    "order": 10,
+    "label": "HTTP API"
+  },
+  {
+    "src": "docs/configuration.md",
+    "slug": "reference/configuration",
+    "group": "Reference",
+    "order": 20,
+    "label": "Configuration"
+  },
+  {
+    "src": "docs/reference/features.md",
+    "slug": "reference/features",
+    "group": "Reference",
+    "order": 30,
+    "label": "Feature flags in discovery"
+  },
+  {
+    "src": "docs/reference/wit.md",
+    "slug": "reference/wit",
+    "group": "Reference",
+    "order": 40,
+    "label": "WIT interfaces"
+  },
+  {
+    "src": "docs/reference/errors.md",
+    "slug": "reference/errors",
+    "group": "Reference",
+    "order": 50,
+    "label": "Errors and status codes"
+  },
+  {
+    "src": "docs/reference/conformance.md",
+    "slug": "reference/conformance",
+    "group": "Reference",
+    "order": 60,
+    "label": "Conformance suite"
+  },
+  {
+    "src": "docs/architecture.md",
+    "slug": "architecture/overview",
+    "group": "Architecture",
+    "order": 10,
+    "label": "Overview"
+  },
+  {
+    "src": "docs/architecture/c4-context.md",
+    "slug": "architecture/c4-context",
+    "group": "Architecture",
+    "order": 20,
+    "label": "System context"
+  },
+  {
+    "src": "docs/architecture/c4-containers.md",
+    "slug": "architecture/c4-containers",
+    "group": "Architecture",
+    "order": 30,
+    "label": "Containers"
+  },
+  {
+    "src": "docs/architecture/c4-components.md",
+    "slug": "architecture/c4-components",
+    "group": "Architecture",
+    "order": 40,
+    "label": "Host components"
+  },
+  {
+    "src": "docs/architecture/c4-deployment.md",
+    "slug": "architecture/c4-deployment",
+    "group": "Architecture",
+    "order": 50,
+    "label": "Deployment"
+  },
+  {
+    "src": "docs/architecture/c4-model.md",
+    "slug": "architecture/c4-model",
+    "group": "Architecture",
+    "order": 60,
+    "label": "How the diagrams are made"
+  },
+  {
+    "src": "docs/architecture/security-model.md",
+    "slug": "architecture/security-model",
+    "group": "Architecture",
+    "order": 70,
+    "label": "Security model"
+  },
+  {
+    "src": "docs/architecture/request-lifecycle.md",
+    "slug": "architecture/request-lifecycle",
+    "group": "Architecture",
+    "order": 80,
+    "label": "Request lifecycle"
+  },
+  {
+    "src": "generated:c4-all-views",
+    "slug": "architecture/c4-all-views",
+    "group": "Architecture",
+    "order": 90,
+    "label": "All diagrams"
+  },
+  {
+    "src": "docs/project/contributing.md",
+    "slug": "project/contributing",
+    "group": "Project",
+    "order": 10,
+    "label": "Contributing"
+  },
+  {
+    "src": "docs/development.md",
+    "slug": "project/development",
+    "group": "Project",
+    "order": 20,
+    "label": "Development setup"
+  },
+  {
+    "src": "docs/project/faq.md",
+    "slug": "project/faq",
+    "group": "Project",
+    "order": 30,
+    "label": "FAQ"
+  },
+  {
+    "src": "docs/project/status.md",
+    "slug": "project/status",
+    "group": "Project",
+    "order": 40,
+    "label": "Status and roadmap"
+  }
+]

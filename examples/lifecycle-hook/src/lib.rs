@@ -1,7 +1,7 @@
 //! `lifecycle-hook` — a test/diagnostic lifecycle-hook verb (ADR-0035). The host
 //! invokes a verb named `onCreate`/`onChange`/`onDelete` on the bound object after
 //! a data-plane mutation, passing a small JSON event payload
-//! (`{"event","path","subject"}`) as the input. This hook records that payload on
+//! (`{"event","object","subject"}`) as the input. This hook records that payload on
 //! a SEPARATE `hooklog` object (via the `object` capability's `set-at`, ADR-0033),
 //! so a test can observe that the hook fired and for which event — without writing
 //! back to the object being mutated (which would be circular for `onDelete`).

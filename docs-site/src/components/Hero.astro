@@ -1,0 +1,18 @@
+---
+/* Hero -- Starlight's own hero, with the deployment base added to the action links.
+   Starlight renders a hero action's `link` exactly as written in the frontmatter, so on a site
+   served under /restactd/ a link written as /start/quickstart/ would miss the base. The page
+   frontmatter stays base-free; this prefixes it at render time, once. The links validator
+   excludes these two targets for the same reason (astro.config.mjs). */
+import Default from '@astrojs/starlight/components/Hero.astro';
+
+const base = import.meta.env.BASE_URL.replace(/\/+$/, '');
+const hero = Astro.locals.starlightRoute.entry.data.hero;
+for (const action of hero?.actions ?? []) {
+  if (action.link.startsWith('/') && !action.link.startsWith('//') && base && !action.link.startsWith(`${base}/`)) {
+    action.link = base + action.link;
+  }
+}
+---
+
+<Default {...Astro.props}><slot /></Default>

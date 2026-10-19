@@ -1,37 +1,68 @@
-# REST:ACT Documentation
+# REST:ACT documentation
 
-This directory is the practical, task-oriented documentation for working *with* and *on*
-REST:ACT. It complements — but does not replace — the two canonical sources:
+These pages document restactd, the reference implementation of REST:ACT. The conceptual model is in
+[`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) and the normative wire format is in the
+[Internet-Draft](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md).
 
-- **The conceptual model** lives in [`concepts.md`](https://github.com/stackumi/restact-specs/blob/main/concepts.md) (the *why*).
-- **The normative wire format** lives in the Internet-Draft,
-  [`draft-byrd-restact-protocol-00.md`](https://github.com/stackumi/restact-specs/blob/main/draft-byrd-restact-protocol-00.md) (the *what*).
+## Get started
 
-These docs are the *how*.
-
-## Contents
-
-| Doc | Read it when you want to… |
+| Page | Read it when you want to |
 |---|---|
-| [Getting Started](getting-started.md) | Install the toolchain, run the host, upload and invoke your first verb. |
-| [Building Applications](building-applications.md) | Build a *whole product* on the host: embed it as a library, expose your own native verbs + custom routes, and let untrusted users safely extend the experience (the embedding API, the query/binary/negotiation enablers, a worked ActivityPub example). |
-| [Architecture](architecture.md) | Understand the components — repo layout, host internals, the execution and capability model, request flow. |
-| [Authoring Verbs](authoring-verbs.md) | Write a verb: Rust with `cargo-component`, JavaScript / Python (server-side, no toolchain), the WIT worlds, object data, and composition. |
-| [HTTP API](http-api.md) | Use the wire surface: invocation plane, management plane, the data plane (incl. binary values + object collections), discovery, errors, conditional/idempotent/async requests. |
-| [Configuration](configuration.md) | Configure and secure a host: every environment variable, the security posture, production checklist. |
-| [Development](development.md) | Build, run, and test the project; toolchain gotchas; conventions; how to extend it. |
-| [Formal Verification](formal-verification.md) | Evaluate formally verifying the host's core security guarantees (C1/C2/C3): a 2026 research report on AI-assisted Rust verification, the host's verification surface, and a tiered feasibility read — future consideration, not started. |
-| [Visual identity](design/restact-visual-identity.md) | Use the REST:ACT identity: the name, the mark and wordmark, colour, type, motion and voice, with SVG assets in `docs/images/` and a [brand board](design/restact-brand-board.html). |
-| [Dependency majors (2026-09)](dependency-majors-2026-09.md) | See which dependencies have a newer major available, what was taken or held and why, and the product-improvement opportunities the newer majors open. A point-in-time audit from the 2026-09 currency pass. |
+| [Introduction](start/introduction.md) | See what restactd is and how the pieces fit. |
+| [Install](start/install.md) | Build the host from source or as a Docker image. |
+| [Quickstart](start/quickstart.md) | Deploy and call your first verb. |
+| [Tutorial](start/tutorial.md) | Build a small application end to end. |
 
-## See also
+## Concepts
 
-- [`spec/decisions/`](../spec/decisions/) — Architecture Decision Records, indexed in its README.
-- [GitHub issues](https://github.com/stackumi/restactd/issues) — work intentionally postponed and why; old `DEFERRED.md`/`TODO.md` rows map in [`deferred-issue-map.md`](deferred-issue-map.md).
-- [`CLAUDE.md`](../CLAUDE.md) — the repo's working notes / agent guidance.
-- [`plugins/`](../plugins/README.md) — AI-agent skills distilled from these docs (Claude Code
-  plugin marketplace + Codex/Cursor `.agents/skills`); if you change a doc above, run
-  `make plugins-check` to see whether a derived cheat-sheet needs a review.
-- Component-local READMEs: [`host/`](../host/) · [`wit/`](../wit/) · [`sdk/`](../sdk/) ·
-  [`examples/`](../examples/) · [`openapi/`](../openapi/) · [`conformance/`](../conformance/) ·
-  [`scripts/`](../scripts/).
+[Overview](concepts/overview.md), [verbs and objects](concepts/verbs-and-objects.md),
+[capabilities and budgets](concepts/capabilities-and-budgets.md),
+[identity and authority](concepts/identity-and-authority.md), [discovery](concepts/discovery.md) and
+[language tiers](concepts/language-tiers.md).
+
+## Guides
+
+[JavaScript](guides/javascript.md), [Python](guides/python.md), [Rust](guides/rust.md),
+[object data](guides/object-data.md), [composition](guides/composition.md),
+[authentication](guides/authentication.md), [lifecycle hooks](guides/lifecycle-hooks.md),
+[schedules and subscriptions](guides/schedules.md), [external calls](guides/egress.md),
+[AI agents](guides/ai-agents.md), and [embedding the host](building-applications.md). Writing verbs
+across all languages is covered in [authoring verbs](authoring-verbs.md).
+
+## Operate
+
+[Production checklist](operate/production.md), [Docker](operate/docker.md),
+[storage](operate/storage.md), [observability](operate/observability.md) and
+[troubleshooting](operate/troubleshooting.md).
+
+## Reference
+
+| Page | Contents |
+|---|---|
+| [HTTP API](http-api.md) | The invocation, management and data planes, discovery, errors, and conditional, idempotent and async requests. |
+| [Configuration](configuration.md) | Every environment variable, the security posture and the production checklist. |
+| [Authoring verbs](authoring-verbs.md) | Writing verbs in Rust, JavaScript and Python, the WIT worlds, object data and composition. |
+| [Building applications](building-applications.md) | Embedding the host as a library, native verbs, custom routes and the query primitive. |
+| [Development](development.md) | Building, running and testing the project. |
+| [Errors](reference/errors.md), [features](reference/features.md), [WIT](reference/wit.md), [conformance](reference/conformance.md) | Lookup tables. |
+
+## Architecture
+
+[Architecture](architecture.md) maps the repository and the host's modules. The
+[security model](architecture/security-model.md), [request lifecycle](architecture/request-lifecycle.md)
+and C4 views ([context](architecture/c4-context.md), [containers](architecture/c4-containers.md),
+[components](architecture/c4-components.md), [deployment](architecture/c4-deployment.md)) go deeper.
+[Formal verification](formal-verification.md) is a research report on verifying the host's core guarantees.
+
+## Project
+
+[Status](project/status.md), [FAQ](project/faq.md) and [contributing](project/contributing.md).
+Deferred work is tracked in [GitHub issues](https://github.com/stackumi/restactd/issues).
+
+## Visual identity
+
+The name, mark, colour and type are described in [Visual identity](design/restact-visual-identity.md),
+with SVG assets in `docs/images/` and a [brand board](design/restact-brand-board.html).
+
+Agent skills distilled from these pages live in [`plugins/`](../plugins/README.md); after changing a
+page, run `make plugins-check` to see whether a derived cheat-sheet needs review.

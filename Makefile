@@ -450,3 +450,86 @@ help: ## Show this help
 		/^[a-zA-Z0-9_-]+:.*?##/ { printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2 } \
 		/^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) }' $(MAKEFILE_LIST)
 	@printf "\nvars: IMAGE=%s TAG=%s PORT=%s DATA_VOL=%s\n" "$(IMAGE)" "$(TAG)" "$(PORT)" "$(DATA_VOL)"
+
+##@ Docs site
+# The public documentation site (Astro Starlight) in docs-site/. Pages are copied from docs/ by
+# docs-site/scripts/sync-content.mjs; the C4 diagrams are generated from the source and graft's
+# call graph. None of these targets is part of `make ci`: they need Docker, graft and a Chromium
+# for Playwright, which the CI image does not carry (.github/workflows/docs-site.yml runs them).
+# Gotcha: an inline `#` comment on a `?=` line bakes trailing whitespace into the value, so every
+# comment in this block sits on its own line.
+
+# Pinned by digest, the same image stackumi's docs gate uses.
+STRUCTURIZR_IMAGE ?= structurizr/structurizr@sha256:251905a1a2d73195e84b784966babc71b329223fdbb25368261a9e3ba39041c4
+C4_DIR := docs-site/build/c4
+# The model is committed (docs/architecture/c4/workspace.dsl); make check-c4 fails on drift.
+C4_DSL := docs/architecture/c4/workspace.dsl
+C4_WIRING := graft/.graph/wiring.json
+# C4_EXPORT=skip renders placeholders instead of diagrams (no Docker); docs-site-check refuses it.
+C4_EXPORT ?= run
+C4_LOCAL_PORT ?= 9190
+DOCS_SITE_PORT ?= 9191
+# The deployed shape; the Pages workflow overrides both from actions/configure-pages.
+DOCS_SITE ?= https://stackumi.github.io
+DOCS_BASE ?= /restactd
+export DOCS_SITE DOCS_BASE
+
+# Installed by a stamp rule: a warm node_modules never reinstalls. The lockfile (not package.json)
+# is the prerequisite because --frozen-lockfile treats it as the contract.
+docs-site/node_modules/.make-stamp: docs-site/pnpm-lock.yaml
+	cd docs-site && pnpm install --frozen-lockfile
+	@# Mermaid fences are drawn by a headless Chromium even with C4_EXPORT=skip.
+	cd docs-site && pnpm exec playwright install chromium
+	touch docs-site/node_modules/.make-stamp
+
+.PHONY: docs-site-install
+docs-site-install: docs-site/node_modules/.make-stamp ## Install the docs site's dependencies (pnpm, frozen lockfile)
+
+.PHONY: c4-gen
+c4-gen: graft-build ## Rebuild the call graph, then regenerate the committed Structurizr DSL (docs/architecture/c4/workspace.dsl); commit the result
+	node docs-site/scripts/gen-c4.mjs --wiring $(C4_WIRING) --out $(C4_DSL)
+
+.PHONY: check-c4
+check-c4: graft-build ## Drift guard: rebuild the call graph, regenerate the C4 DSL in memory and diff it against the committed docs/architecture/c4/workspace.dsl (no Docker; not in make ci because graft is not in the CI image)
+	node docs-site/scripts/gen-c4.mjs --check --wiring $(C4_WIRING)
+
+.PHONY: c4-validate
+c4-validate: ## Validate the committed DSL with Structurizr (Docker)
+	docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR):/repo" $(STRUCTURIZR_IMAGE) validate -workspace /repo/$(C4_DSL)
+
+.PHONY: c4-export
+c4-export: ## Export the committed DSL's views to Mermaid files under docs-site/build/c4 (Docker)
+	@# A view that no longer exists must not survive from an earlier export.
+	rm -f $(C4_DIR)/structurizr-*.mmd $(C4_DIR)/structurizr-*.svg
+	mkdir -p $(C4_DIR)
+	docker run --rm --user "$$(id -u):$$(id -g)" -v "$(CURDIR):/repo" $(STRUCTURIZR_IMAGE) export -workspace /repo/$(C4_DSL) -format mermaid -output /repo/$(C4_DIR)
+
+.PHONY: c4-local
+c4-local: ## Browse the C4 model in Structurizr local on C4_LOCAL_PORT (default 9190; Docker; dev convenience)
+	mkdir -p $(C4_DIR) && cp $(C4_DSL) $(C4_DIR)/workspace.dsl
+	@# 8080 is the image's own listener. --user is required: the image runs as a non-root uid, and
+	@# local writes a .structurizr/ state directory into the mount.
+	docker run --rm -i --user "$$(id -u):$$(id -g)" -p 127.0.0.1:$(strip $(C4_LOCAL_PORT)):8080 -v "$(CURDIR)/$(C4_DIR):/usr/local/structurizr" $(STRUCTURIZR_IMAGE) local
+
+.PHONY: docs-site-sync
+docs-site-sync: docs-site/node_modules/.make-stamp $(if $(filter run,$(strip $(C4_EXPORT))),c4-export) ## Copy docs/ into docs-site/src/content/docs via the manifest (C4_EXPORT=skip renders diagram placeholders)
+	cd docs-site && pnpm run sync $(if $(filter skip,$(strip $(C4_EXPORT))),--c4-missing placeholder)
+
+.PHONY: docs-site
+docs-site: docs-site-sync ## Build the docs site into docs-site/dist, logging to docs-site/build.log
+	set -o pipefail; cd docs-site && pnpm run build 2>&1 | tee build.log
+
+.PHONY: docs-site-dev
+docs-site-dev: docs-site-sync ## Serve the docs site with live reload on DOCS_SITE_PORT (default 9191)
+	cd docs-site && pnpm run dev --host 127.0.0.1 --port $(strip $(DOCS_SITE_PORT))
+
+.PHONY: docs-site-check
+docs-site-check: ## The docs gate: graft wiring, C4 drift + validate + export, sync, build, selftests, theme contrast, image/anchor/raw-HTML guards, leak scan and structure check of dist (Docker; refuses C4_EXPORT=skip)
+	@test "$(strip $(C4_EXPORT))" = run || { echo "docs-site-check never runs on placeholders: drop C4_EXPORT=skip" >&2; exit 1; }
+	$(MAKE) check-c4 c4-validate c4-export docs-site
+	cd docs-site && pnpm test && pnpm -s contrast --check
+	node docs-site/scripts/check-images.mjs
+	node docs-site/scripts/check-no-innerhtml.mjs --dir docs-site
+	node docs-site/scripts/check-docs-anchors.mjs
+	node docs-site/scripts/check-public-leaks.mjs --dir docs-site/dist
+	node docs-site/scripts/check-site-build.mjs --dist docs-site/dist --manifest docs-site/content.manifest.json --build-log docs-site/build.log --repo-root .

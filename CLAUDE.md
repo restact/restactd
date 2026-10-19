@@ -227,6 +227,11 @@ features and runs against any compliant server.
   never `grep -r` from the root, which crawls `target/`, `examples/*/target/` and `.superpowers/`;
   read big docs (this file, the draft, `docs/configuration.md`) by heading. Each agent file
   carries the full block.
+- **Draft PRs, ready when green.** Open PRs with `gh pr create --draft`; a draft runs only the
+  light CI jobs (`arc-restact` runs one heavy job at a time, and never beside an `arc-stackumi`
+  one: they split discovery's CPU). Iterate on the local tiers, then `gh pr ready` starts the
+  authoritative run. Merge on that run's checks, not the draft's, and never re-run an old run to
+  pick up CI changes (`verify-green` §Merge check; Chris, 2026-10-19).
 - **Issues and PRs are kept managed** (Chris, 2026-10-08). Every fix has an issue and every PR
   names the issues it touches (`Closes #N` full fix / `Part of #N` partial or stacked / `Refs #N`
   related). A follow-up found in review becomes an issue. A stacked PR, whose base is a feature

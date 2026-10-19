@@ -1,0 +1,5 @@
+[
+  { "src": "docs/intro.md", "slug": "start/intro", "group": "Get started", "order": 1, "label": "Intro" },
+  { "src": "docs/guide.md", "slug": "guides/guide", "group": "Guides", "order": 1, "label": "Guide" },
+  { "src": "generated:c4-all-views", "slug": "architecture/c4-all-views", "group": "Architecture", "order": 9, "label": "All diagrams" }
+]
