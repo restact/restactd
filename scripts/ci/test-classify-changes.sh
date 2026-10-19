@@ -2,7 +2,7 @@
 # Self-test for classify-changes.sh: sample path lists -> expected answer. Run by `make ci-static`
 # and CI's `static` job.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 2
 fail=0
 check() { # expected, then the paths (printf'd one per line; none = empty stdin)
   local want="$1"; shift
@@ -61,7 +61,7 @@ here="$PWD"
 base="$(git -C "$T" rev-parse HEAD)"
 ( cd "$T" && echo b >>docs/x/a.md && git commit -qam docs ) >/dev/null; docs="$(git -C "$T" rev-parse HEAD)"
 ( cd "$T" && echo b >>host/r.rs && git commit -qam code ) >/dev/null; code="$(git -C "$T" rev-parse HEAD)"
-ev() { local want="$1"; shift; local got; got="$(cd "$T" && "$here/classify-event.sh" "$@" 2>/dev/null)"
+ev() { local want="$1"; shift; local got; got="$(cd "$T" && "$here/classify-event.sh" "$@" 2>/dev/null | sed -n "/^heavy=/p")"   # the gate outputs are test-classify-jobs.sh's
   if [ "$got" = "heavy=$want" ]; then echo "ok   event heavy=$want <- $*"; else echo "FAIL event want $want got '$got' <- $*"; fail=1; fi; }
 ev true  push "$base" "$docs"
 ev true  workflow_dispatch "" ""

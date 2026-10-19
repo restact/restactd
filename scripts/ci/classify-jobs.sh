@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# classify-jobs.sh — which gated CI jobs a pull request needs (restact#439).
+#
+# stdin : changed paths, one per line, repo-relative (e.g. `git diff --name-only --no-renames`).
+#         Run from the repo root of the checked-out tree (the PR merge ref in CI): a changed file's CONTENT is checked.
+# stdout: otel=, postgres=, plugins_e2e=, mcp= (each true|false; CI appends them to $GITHUB_OUTPUT).
+#
+# Each is `true` when a changed path is on that job's trigger set. An empty list, a blank line or a
+# git-quoted path is all `true`: a mistake here must cost minutes, never a silently skipped gate.
+# classify-event.sh prints all `true` for push / manual runs and all `false` for a draft PR; the
+# jobs test `!= 'false'`, so an unset output also runs. A deleted file has no HEAD content and
+# counts by path only.
+#
+# Trigger sets. Evidence from an rg sweep at origin/main bb52966 (2026-10-19):
+#   common   .github/workflows/**, scripts/ci/**, scripts/lib/**, Makefile, Cargo.toml, Cargo.lock,
+#            host/Cargo.toml, rust-toolchain.toml, mise.toml, wit/**: the toolchain, the build and
+#            the CI plumbing every one of these jobs runs through. Triggers all four.
+#   otel     HEAD content `feature = "otel"` (host/src/telemetry.rs, telemetry/facade.rs,
+#            process_exec.rs, delegation_stamp_tests.rs, every host/tests/adr0100_*), plus
+#            host/src/telemetry*, host/tests/adr0100_* and spec/decisions/0100-* (which
+#            adr0100_c9_table.rs parses).
+#   postgres HEAD content `feature = "postgres"` (events.rs, quota.rs, registrations.rs, lib.rs,
+#            executors.rs, http_tests.rs, ...), host/src/pg/** (incl. migrations), store.rs,
+#            grants*, delegation* (all delegation_*_tests; the prov_/idactor_ filters live in
+#            delegation_provenance_tests.rs and delegation_actor_tests.rs, their backends() helper
+#            in grants_tests.rs), provenance.rs (code under the prov_ tests), postgres-test.sh,
+#            and examples/js-runner/** (the job builds and deploys it).
+#   plugins_e2e  plugins/**, .claude-plugin/**, mcp/**, verbsmith-pins.env, scripts/plugins-e2e.sh,
+#            examples/js-runner/** (plugins/restact-client/mcp/** is under plugins/**).
+#   otel also: host/tests/support/{otlp_stub,c7a_host,c8_support,c9_d5,c9_host}.rs (only otel tests use them).
+#   postgres also: host/src/shared_state.rs (the ADR-0050 cross-node seam).
+#   mcp and plugins_e2e also: host/src/{openapi_doc,discovery,registrations,provenance}.rs (the
+#            discovery/OpenAPI/registration surface the bridge and plugin scripts read).
+#   mcp      mcp/**, examples/js-runner/** (scripts/lib/** is already in the common set).
+# Accepted gaps, covered by the main-push run (no content match on `telemetry::`, no `invoke.rs`:
+# ~30 core host files use the facade, so that would trigger otel on nearly every host PR):
+#   - facade callers that only otel-only pins assert on (e.g. a metric label added in llm.rs);
+#   - invoke.rs's use of shared_state (postgres).
+set -u
+
+otel=false; postgres=false; plugins=false; mcp=false
+all() { otel=true; postgres=true; plugins=true; mcp=true; }
+
+seen=0
+while IFS= read -r p || [ -n "$p" ]; do
+  seen=1
+  case "$p" in
+    ''|\"*) all; continue ;;                               # blank or git-quoted: conservative
+    .github/workflows/*|scripts/ci/*|scripts/lib/*|Makefile|Cargo.toml|Cargo.lock|host/Cargo.toml|rust-toolchain.toml|mise.toml|wit/*) all; continue ;;
+    host/src/telemetry*|host/tests/adr0100_*|spec/decisions/0100-*) otel=true ;;
+    host/tests/support/otlp_stub.rs|host/tests/support/c7a_host.rs|host/tests/support/c8_support.rs|host/tests/support/c9_d5.rs|host/tests/support/c9_host.rs) otel=true ;;
+    host/src/openapi_doc.rs|host/src/discovery.rs|host/src/registrations.rs) plugins=true; mcp=true ;;
+    host/src/provenance.rs) plugins=true; mcp=true; postgres=true ;;
+    host/src/shared_state.rs) postgres=true ;;
+    host/src/pg/*|host/src/store.rs|host/src/grants*|host/src/delegation*|scripts/postgres-test.sh) postgres=true ;;
+    examples/js-runner/*) postgres=true; plugins=true; mcp=true ;;
+    plugins/*|.claude-plugin/*|verbsmith-pins.env|scripts/plugins-e2e.sh) plugins=true ;;
+    mcp/*) plugins=true; mcp=true ;;
+  esac
+  if [ -f "$p" ]; then
+    # `--` and </dev/null: a path named `-` must not make grep read the loop's stdin.
+    grep -qIF -e 'feature = "otel"' -- "$p" </dev/null 2>/dev/null && otel=true
+    grep -qIF -e 'feature = "postgres"' -- "$p" </dev/null 2>/dev/null && postgres=true
+  fi
+done
+[ "$seen" -eq 1 ] || all
+echo "otel=$otel"; echo "postgres=$postgres"; echo "plugins_e2e=$plugins"; echo "mcp=$mcp"
+exit 0

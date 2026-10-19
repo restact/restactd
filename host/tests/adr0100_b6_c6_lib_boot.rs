@@ -796,7 +796,7 @@ fn database_url_bogus_fatal_line() -> &'static str {
 /// `127.0.0.1:1` -- past `run_to_exit`'s own 30s deadline, so the test
 /// PANICS rather than observing the fatal line (`run_to_exit`'s own
 /// "did not exit within 30s"), and CI's `postgres` job (`.github/workflows/
-/// ci.yml:389`, no path filter, no `if:`) goes red on it. Setting
+/// ci.yml`, the `postgres` job's DB-free step, which names `database_url_bogus`) goes red on it. Setting
 /// `RESTACT_PG_CONNECT_ATTEMPTS=1`/`RESTACT_PG_ACQUIRE_TIMEOUT_MS=300`
 /// (`pg/mod.rs`'s own tunables) makes the failure fast and deterministic.
 /// Layer 2: `build_and_locate_host_binary` (`process_exec.rs`, this crate's

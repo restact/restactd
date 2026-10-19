@@ -2,18 +2,26 @@
 # restact#365).
 #
 # Job graph (`make ci-static` mirrors `static`; `make ci` covers every gate here):
-#   classify       arc-light   decides `heavy`: pushes and manual runs are always heavy, a PR is heavy
+#   classify       arc-light   decides `heavy`: pushes and manual runs are always heavy, a DRAFT PR is never
+#                              heavy (heavy CI starts at ready_for_review), and a ready PR is heavy
 #                              unless EVERY changed path is on scripts/ci/classify-changes.sh's skip-list
 #                              (docs/<subdir>/**, docs-site/**, ADRs no test reads, .claude/**, top-level *.md and
 #                              LICENSE*; top-level docs/*.md and spec/decisions/README.md stay heavy
 #                              because bootstrap/spike-smoke/tests read them). A classify failure
 #                              runs everything heavy. Docs-only PRs skip the heavy jobs.
+#                              It also emits per-job gates (scripts/ci/classify-jobs.sh, restact#439):
+#                              `otel`, `postgres`, `plugins_e2e` and `mcp`. On a ready PR each job
+#                              runs only when the change touches its trigger paths (the evidence is
+#                              in that script, with the accepted gaps the main-push run covers:
+#                              facade callers that only otel-only pins assert on, and invoke.rs's
+#                              use of shared_state); push, manual runs and any classify failure run all
+#                              of them, because the jobs test `!= 'false'`, so an unset output runs.
 #   static         arc-light   always runs (queued behind classify), docs-only PRs included: toolchain-pin / old-name / bin-name /
 #                              sdk-wit / bindings guards, the OpenAPI x-restact validator, the playground
 #                              JS tests, adr-check and the classify self-test. Builds no crate.
 #   plugins-static arc-light   always runs: skill lint + vendored-copy drift (reads docs/).
 #   supply-chain   arc-light   always runs: cargo-deny over the workspace and the TCBs + gitleaks.
-#   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao),
+#   lint-test      arc-restact heavy: `make check-unsafe`, clippy (-D warnings, incl. --features openbao/otel/postgres),
 #                              the restact-sdk world builds, `cargo test --workspace --exclude restactd`
 #                              (conformance, mcp, demo) and both runners' native tests.
 #   suites         arc-restact heavy, needs lint-test: builds the JS and Python runner TCBs and the
@@ -21,10 +29,10 @@
 #                              (scripts/ci/host-tests.sh, RESTACT_REQUIRE_JS/PY/DEMO/SDK=1, owns the
 #                              --test-threads pins; `make host-tests` locally), then every black-box suite with RESTACT_REQUIRE_JS/PY=1 (a missing
 #                              runner FAILS instead of skipping) on both executor backends, plus the
-#                              verbsmith MCP bridge suites (`make mcp-black-box`).
-#   plugins-e2e    arc-restact heavy, needs lint-test: the shipped plugin scripts against a local host.
-#   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container).
-#   otel           arc-restact heavy, needs lint-test: the `otel` feature's clippy + tests.
+#                              verbsmith MCP bridge suites (`make mcp-black-box`, only when `mcp` is true).
+#   plugins-e2e    arc-restact heavy, needs lint-test: the shipped plugin scripts against a local host (gated: `plugins_e2e`).
+#   postgres       arc-restact heavy, needs lint-test: the PostgreSQL backend (Docker service container) (gated: `postgres`).
+#   otel           arc-restact heavy, needs lint-test: the `otel` feature's tests (gated: `otel`).
 #
 # The four heavy jobs after lint-test start only when lint-test SUCCEEDED (a red or skipped
 # lint-test starts nothing). `needs: lint-test` is fail-fast ordering: the heavy jobs share one runner and run one at a time
@@ -48,6 +56,9 @@ on:
   push:
     branches: [main]
   pull_request:
+    # ready_for_review: a draft PR runs only the light jobs; the heavy ones start when it is marked
+    # ready. Not `labeled`: label churn would cancel a running heavy run (cancel-in-progress).
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 # Least privilege: every job only reads the repo (checkout). No job pushes, comments or
@@ -79,6 +90,10 @@ jobs:
     timeout-minutes: 10
     outputs:
       heavy: ${{ steps.c.outputs.heavy }}
+      otel: ${{ steps.c.outputs.otel }}
+      postgres: ${{ steps.c.outputs.postgres }}
+      plugins_e2e: ${{ steps.c.outputs.plugins_e2e }}
+      mcp: ${{ steps.c.outputs.mcp }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -89,10 +104,11 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        # The decision (push / manual / failed diff => heavy) lives in the script, which
-        # scripts/ci/test-classify-changes.sh covers; a failure here leaves `heavy` unset and the
-        # heavy jobs treat anything but an explicit 'false' as heavy.
-        run: scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
+          DRAFT: ${{ github.event.pull_request.draft }}
+        # The decision (push / manual / failed diff => heavy; draft PR => nothing heavy) lives in the
+        # script, which scripts/ci/test-classify-changes.sh and test-classify-jobs.sh cover; a failure
+        # here leaves the outputs unset and the heavy jobs treat anything but an explicit 'false' as heavy.
+        run: scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" | tee -a "$GITHUB_OUTPUT"
 
   # Static gates (restact#365): nothing here compiles a crate, boots a host or needs Docker, so
   # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
@@ -196,6 +212,13 @@ jobs:
       # cheapest.
       - name: clippy (--features openbao, warnings are errors)
         run: cargo clippy -p restactd --features openbao --all-targets -- -D warnings
+      # otel and postgres are compile-gated on every ready PR here, so the gated otel/postgres jobs
+      # (which run only when the change touches their paths) need not repeat clippy: a host change
+      # that breaks cfg(feature) code still fails this job.
+      - name: clippy (--features otel, warnings are errors)
+        run: cargo clippy -p restactd --features otel --all-targets -- -D warnings
+      - name: clippy (--features postgres, warnings are errors)
+        run: cargo clippy -p restactd --features postgres --all-targets -- -D warnings
       # The examples cover only the plugin + plugin-compose worlds; compile the SDK
       # under ALL world feature combos so the object / plugin-object-compose /
       # plugin-object-event `generate!` arms + per-world export-macro wiring are
@@ -420,6 +443,7 @@ jobs:
       # JS runner (already built above) since every suite deploys JavaScript verbs;
       # jq is preinstalled on ubuntu-latest.
       - name: mcp bridge black-box suites (mcp/scripts/m0..m10)
+        if: ${{ needs.classify.outputs.mcp != 'false' }}
         run: make mcp-black-box
       - name: cpu throttling probe (end)
         if: always()
@@ -451,7 +475,7 @@ jobs:
     name: agent plugins — e2e vs local host
     runs-on: arc-restact
     needs: [classify, lint-test]
-    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.plugins_e2e != 'false' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -504,7 +528,7 @@ jobs:
     # 127.0.0.1:5432 below still means the same thing it meant on a hosted runner.
     runs-on: arc-restact
     needs: [classify, lint-test]
-    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.postgres != 'false' }}
     timeout-minutes: 25
     services:
       postgres:
@@ -545,17 +569,20 @@ jobs:
         if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The `postgres` feature has its own lint surface (sqlx queries, the PG impls);
-      # the default `lint-test` clippy does NOT compile it, so gate it here.
-      - name: clippy (--features postgres, warnings are errors)
-        run: cargo clippy -p restactd --features postgres --all-targets -- -D warnings
-      - name: unit tests (--features postgres)
+      # The `postgres` feature's clippy runs in lint-test on every ready PR. The full
+      # `cargo test --features postgres` was dropped (restact#439): with no database URL its PG legs
+      # SKIP, the URL'd steps below and postgres-test.sh are the real PG coverage, and suites already
+      # runs the whole suite without the feature. This step keeps the DB-free tests that exist only
+      # under the feature: pg::store::tests (8), pg::tests (4), events::tests::publish_local_fans_out_*
+      # spans_tests::export_filter_admits_the_cluster_2_store_pg_target and
+      # the two database_url_bogus tests in host/tests/adr0100_b6_c6_lib_boot.rs.
+      - name: DB-free unit tests that exist only under --features postgres
         # umask 022, for the SAME reason the lint-test job's workspace unit tests set it:
         # the self-hosted runner image's ambient umask is 002, a tempdir lands at 0775,
         # and secrets.rs::check_secure_permissions (correctly) refuses it. Needed here as
         # of 2026-09-14, when this job moved off GitHub-hosted ubuntu (whose umask is
         # already 022, making this a no-op there).
-        run: umask 022 && cargo test -p restactd --features postgres
+        run: 'umask 022 && cargo test -p restactd --features postgres --lib --test adr0100_b6_c6_lib_boot -- pg:: publish_local_fans_out export_filter_admits_the_cluster_2_store_pg_target database_url_bogus'
       # ADR-0109 U1: the grants tests (host/src/grants_tests.rs) add a PostgreSQL leg when the
       # feature is on AND a database is named; without the URL that leg prints SKIP and passes,
       # leaving the PG store of record untested. REQUIRE_PG turns a missing URL into a failure.
@@ -606,16 +633,16 @@ jobs:
         run: scripts/ci/cpu-probe.sh end
 
   otel:
-    name: otel feature — clippy + tests (ADR-0100 C.7a)
-    # The `otel` feature (OTLP export) is off by default, so neither lint-test's
-    # workspace clippy nor its `cargo test --workspace` compiles it. Its pins are
+    name: otel feature — tests (ADR-0100 C.7a)
+    # The `otel` feature (OTLP export) is off by default, so lint-test's
+    # `cargo test --workspace` does not run its tests (its clippy is a lint-test step). Its pins are
     # process-level: they spawn the host against an in-repo stub OTLP receiver
     # bound on :0 (never a real collector — CI opens no socket to one, ADR-0100
     # D2 residual) and deploy JS verbs, so the JS runner is built first and
     # RESTACT_REQUIRE_JS=1 turns a missing runner into a failure, not a skip.
     runs-on: arc-restact
     needs: [classify, lint-test]
-    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' }}
+    if: ${{ !cancelled() && needs.lint-test.result == 'success' && needs.classify.outputs.heavy != 'false' && needs.classify.outputs.otel != 'false' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
@@ -636,8 +663,6 @@ jobs:
         if: steps.ws.outputs.mode != 'volume'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: clippy (--features otel, warnings are errors)
-        run: cargo clippy -p restactd --features otel --all-targets -- -D warnings
       - name: Install cargo-component
         uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
