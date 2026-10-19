@@ -234,7 +234,7 @@ impl W {
 
     /// `POST /v1/modules?verb=<route>&<extra>` with source `s`. Every verb here gets a
     /// generous explicit `wall_ms` (restact#342): none of these tests asserts timing, and
-    /// the 2 s default budget also covers worker spawn, runner boot and store fsyncs,
+    /// the 2 s default budget also covers runner boot and store fsyncs,
     /// which a loaded CI runner can stretch into a spurious 408.
     async fn deploy(&self, tok: &str, route: &str, extra: &str, s: &str) -> Resp {
         self.src(
