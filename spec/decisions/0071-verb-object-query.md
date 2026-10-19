@@ -212,8 +212,9 @@ dependency; `ring` is already compiled into every host build through `ureq` and 
 dependency tree does not grow. A token is base64url without padding (URL-safe as issued) of
 `version 0x01 ‖ nonce(12) ‖ ciphertext ‖ tag(16)`, with a fresh random 96-bit nonce per token. The
 plaintext is `u32be(len(order_value)) ‖ order_value ‖ u32be(len(path)) ‖ path`, zero-padded to a
-multiple of 64 bytes so the token's length gives no more than a 64-byte bucket for its row. The stored
-32 bytes are the AEAD key, with no derivation step.
+multiple of 64 bytes. Under path order (effective `order_by` none) the order value is the path, so
+that field is left empty and opening restores it from the path; a non-empty one there is refused.
+The stored 32 bytes are the AEAD key, with no derivation step.
 
 **A3. What a token is bound to.** The AEAD's associated data is
 `"restact-page-token" ‖ version ‖ plane ‖ lp(prefix) ‖ opt(order_by) ‖ u8(descending) ‖
@@ -249,14 +250,18 @@ discovery field or OpenAPI document can reach it, and it is never logged.
   not null check (octet_length(key) = 32))`. `INSERT … ON CONFLICT (name) DO NOTHING`, then
   `SELECT`: two nodes booting together both read back the row that won. `wipe_all` leaves the
   table alone.
-- Every executor loads the key once, at construction, parent and worker alike. A process-isolation
-  worker already reopens the same data directory or database, so it reads the same key and the
-  data plane (run in the parent) and the verb query (run in the worker) agree. A failed load is a
-  fatal boot refusal in the parent and a failed invocation in a worker. The key is never written
-  on a request path, so C2 (function purity) is unaffected.
+- Only the server creates the key, at boot, before it builds its executor: it draws 32 random
+  bytes and calls the insert-if-absent method, and a failure is a fatal boot refusal, as a bad
+  compile-cache key file is. The executor constructor takes the loaded key and does no key I/O.
+- A process-isolation worker builds its executor per invocation and uses a second, load-only
+  method, `load_page_token_key`: it reopens the same data directory or database and reads the
+  server's key, so the data plane (run in the server) and the verb query (run in the worker)
+  agree. An absent or unreadable key fails that invocation and creates nothing. The key is
+  therefore written only at server boot, never on a request path, and C2 (function purity) holds.
 - No configuration and no rotation mechanism. Deleting the key with every node stopped invalidates
-  outstanding tokens and is the whole procedure; deleting it while nodes run leaves them on
-  different keys until each restarts.
+  outstanding tokens and is the whole procedure. Deleting it while nodes run is unsupported: a
+  running server keeps its in-memory key, its isolation workers fail every invocation until it
+  restarts, and a node restarted first creates a key the others do not share.
 
 **A5. Refusal.** Any failure to open a token (not base64url, wrong version, too short, failed
 authentication: tampered, truncated, sealed under another key, or bound to another query, plane or
@@ -271,8 +276,8 @@ subject) is one outcome with one message, so the response says nothing about whi
   "invalid-input" }`. The invocation answers `422 invalid-input` (the code's existing status; the
   draft gives `invalid-input` 400 or 422), a composing parent receives `invocation-error { code:
   "invalid-input" }`, and the isolation worker reports the same. A cursor with a non-empty `path`
-  is refused the same way. Deny-by-default comes first: without the `object` grant the page is
-  empty whatever cursor is passed.
+  or an empty `order-value` is refused the same way; the first page is `none`. Deny-by-default
+  comes first: without the `object` grant the page is empty whatever cursor is passed.
 - **Native verbs:** `NativeCtx::query` returns the refusal as `InvocationError { code:
   "invalid-input" }`.
 - Order in the core: the reserved-column check (an empty page, as today), then the effective
@@ -307,6 +312,8 @@ would only re-open the disclosure.
 - **The worker receives the key on stdin**, as ADR-0119 D3 passes the cache key. The worker already
   opens the store; a second channel adds a wire field and a second source of truth for one 32-byte
   read per spawn.
+- **Every executor inserts the key if absent.** The worker builds its executor per invocation, so a
+  key deleted under a running server would be recreated on a request path, one the server lacks.
 - **A per-process, per-boot or configured key.** The first two break tokens across PostgreSQL
   nodes, the worker and restarts; the third is an operator step with nothing to decide.
 - **An empty page, or a restart from page one, for a refused verb cursor.** The first makes a stale
@@ -327,8 +334,9 @@ would only re-open the disclosure.
   order column). Such a verb needs a way to reset its stored cursor.
 - A function verb that returns a cursor in its output gets a new `ETag` on every call, so
   revalidating it never answers `304`.
-- Tokens grow by about 45 bytes, the padding and the base64 expansion. No new size bound: the URI
-  limit and guest memory already bound what arrives, and opening is linear.
+- Tokens are longer: a position whose plaintext fits 64 bytes (a path of up to 56 bytes under path
+  order) seals to 124 characters, and each further 64 bytes adds about 86. No new size bound: the
+  URI limit and guest memory already bound what arrives, and opening is linear.
 - Embedding API: `Executor::query_objects`, `WasmtimeExecutor::query_objects` and
   `NativeCtx::query` take and return `String` tokens and can return a refusal; `Cursor` is no longer
   exported.
@@ -351,10 +359,19 @@ unchanged round trip. Python tier: no query bridge.
 ### Residual risk
 
 - Count: a capped empty page still says "at least 10 000 candidates here that you cannot read".
-- Length: a token discloses its position row's length to within 64 bytes.
-- Nonces: random 96-bit nonces stay safe to about 2^32 tokens per key (collision chance near
-  2^-33). A collision lets someone holding both tokens XOR the two plaintexts and forge positions
-  under that nonce; a forged position only moves the forger's own ACL-filtered scan.
+- Length: a token discloses, to within 64 bytes, the length of its position's path (path order)
+  or of its order value plus path (property order).
+- Nonces: with random 96-bit nonces the chance of any collision after 2^32 tokens under one key is
+  about 2^-33, and every caller sets its own issue rate (each page issues one). A collision gives
+  the XOR of the two plaintexts and allows forgery under that nonce; with one of the two positions
+  known (the last row of a page its holder read), the other is revealed. A forged position only
+  moves the forger's own ACL-filtered scan.
+- Subjectless principals: an authenticated principal with no `sub` binds as anonymous, so its
+  tokens and anonymous ones are interchangeable; rows are filtered for whoever presents them.
+- Hard links: the Fs key file is hard-linked into place, so a data directory on a filesystem
+  without hard links refuses boot (the compile cache, an optimization, turns itself off instead).
+- Empty tokens: an empty `pageToken` is the first page (AIP-158), but an empty verb `order-value`
+  is refused, since the verb plane's first page is `none`.
 - The key: whoever can read `page-token.key` or the `host_keys` row can open old tokens and mint
   positions. That reader already holds the store, and `pg_dump` output carries the row with the data
   it protects.

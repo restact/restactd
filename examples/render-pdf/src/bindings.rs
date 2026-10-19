@@ -235,9 +235,9 @@ pub mod rest_act {
             /// constructs or interprets one. The host seals the scan position with authenticated
             /// encryption (ADR-0071, amended for restact#291): `order-value` carries the sealed
             /// token and `path` is always empty. The token is bound to the query (`prefix`,
-            /// ordering, `descending`, `predicate`) and to the caller's subject; a cursor the host
-            /// did not issue for that query and caller, or one whose `path` is not empty, fails
-            /// the invocation with `invalid-input`.
+            /// ordering, `descending`, `predicate`) and to the subject the query runs as; a cursor
+            /// the host did not issue for that query and subject, or one whose `path` is not
+            /// empty, fails the invocation with `invalid-input`. The first page is `none`.
             #[derive(Clone)]
             pub struct QueryCursor {
                 pub order_value: _rt::String,
@@ -265,7 +265,8 @@ pub mod rest_act {
                 /// A read-denied property is absent — indistinguishable from unset, as in `get-at`.
                 pub properties: _rt::Vec<(_rt::String, _rt::String)>,
                 /// The value this row was ordered on (the `order-by` property, or the path when
-                /// `order-by` is none). Informational; the cursor carries it for continuation.
+                /// `order-by` is none). Informational only: continuation goes through the opaque
+                /// `cursor`, never through this value.
                 pub order_value: _rt::String,
             }
             impl ::core::fmt::Debug for QueryObject {
