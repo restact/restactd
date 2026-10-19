@@ -49,7 +49,7 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make build-all` | host + the example verbs + both scripting-tier runners |
 | `make run` | `cargo run -p restactd` (`make kill` stops a running instance) |
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
-| `make ci` | the full CI gate set locally (clippy + tests + OpenAPI + cargo-deny) |
+| `make ci` | the full CI gate set locally: the static guards, clippy (default features plus `openbao`, `otel` and `postgres`), unit and host tests, cargo-deny, the secrets scan and the plugin checks |
 | `make smoke` / `make conformance` | the headline black-box suites |
 | `make suites` | the CI `suites` job: builds the runners, then smoke + conformance with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
@@ -160,6 +160,18 @@ curl localhost:8080/healthz          # -> ok
   [Configuration](configuration.md#examples) for a Docker example and the full variable reference.
 - No prebuilt image is published; build it from a checkout as above. The image targets
   `linux/amd64`. [`.github/workflows/docker.yml`](../.github/workflows/docker.yml) holds the CI build.
+
+## Pull requests
+
+Open a pull request as a draft (`gh pr create --draft`). A draft runs only the light CI jobs: the
+static guards, the plugin lint and the supply-chain scans. Work against the local targets
+(`make ci` and the suites your change touches), then run `gh pr ready` once, when the change is
+final. That starts the heavy jobs, clippy with the unit tests and then smoke plus conformance. A
+pull request that changes only documentation the host does not serve skips them.
+
+On a ready pull request, the otel, PostgreSQL, plugin end-to-end and MCP jobs run only when the
+change touches files they cover; [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh)
+lists the paths. A push to `main` runs every job.
 
 ## Conventions & constraints
 
