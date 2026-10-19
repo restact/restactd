@@ -52,17 +52,8 @@ test('embargo: cross-repository references and ADR spellings', () => {
   }
 });
 
-test('embargo: the event/topic-name rule fires on each trigger word and on an escaped CR or LF', () => {
-  // Inputs are built from the shipped pattern, not written out in prose.
-  const rule = EMBARGO.find((p) => p.startsWith('\\b(?:event|topic)'));
-  const words = /\\b\(\?:([^)]*)\)\|/.exec(rule)[1].split('|').map((w) => w.replace(/\\\//g, '/').replace('CR/?LF', 'CRLF'));
-  assert.ok(words.length >= 8);
-  for (const subject of ['event name', 'event names', 'topic name', 'topic-name']) {
-    for (const w of words) assert.ok(hits(`the ${subject} ZZ ${w}`).length > 0, `${subject} ${w}`);
-    assert.ok(hits(`the ${subject} ZZ a\\rb`).length > 0, `${subject} escaped`);
-    assert.ok(hits(`the ${subject} ZZ a\\nb`).length > 0, `${subject} escaped n`);
-  }
-  for (const t of ['name the event in the topic', 'the event name is a string', 'a topic name segment', 'the path C:\\data']) assert.deepEqual(hits(t), [], t);
+test('embargo: the published event-name rule passes now that its fix has shipped', () => {
+  for (const t of ['An event name is 1-128 bytes with no ASCII control characters (U+0000-U+001F, U+007F)', 'the event name is refused with `invalid-input`']) assert.deepEqual(hits(t), [], t);
 });
 
 test('embargo: phrases, emails and private hostnames', () => {

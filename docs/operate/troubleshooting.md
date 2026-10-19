@@ -40,7 +40,7 @@ The directory is not writable by the server's user, or its `deployments.json`, `
 A set-but-unusable authentication setting stops the host before it serves, and the message names the variable. The cases:
 
 - Only some of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE` are set, or any `RESTACT_OIDC_*` variable is set while one of the three is missing or blank. OIDC errors start with `fatal: OIDC configuration:`.
-- `RESTACT_OIDC_JWKS_URL` is a remote `http://` URL or does not parse, or `RESTACT_OIDC_JWKS_TTL_SECS` is not a whole number.
+- `RESTACT_OIDC_JWKS_URL` is a remote `http://` URL or does not parse, `RESTACT_OIDC_JWKS_TTL_SECS` is not a whole number, or `RESTACT_OIDC_JWT_HEADER` is not a valid header name.
 - `RESTACT_JWT_SECRET` or `RESTACT_TRUSTED_IDENTITY_HEADER` is set but empty or blank.
 - `RESTACT_TRUSTED_ROLES_HEADER`, `RESTACT_TRUSTED_SCOPES_HEADER` or `RESTACT_TRUSTED_GROUPS_HEADER` is set without `RESTACT_TRUSTED_IDENTITY_HEADER`.
 - Any of these variables holds a value that is not valid UTF-8.

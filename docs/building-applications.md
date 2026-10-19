@@ -130,7 +130,7 @@ identical capability cores so native and wasm behavior match:
 | `get_bytes(path)` | read a binary object value `(content_type, bytes)` ([binary values](#binary--media-values)) |
 | `query(prefix, order_by, descending, predicate, limit, cursor)` | the [ordered collection query](#the-query-primitive-collections), ACL-filtered as the caller |
 | `compose(verb, input)` | invoke another verb under the shared attenuated budget |
-| `publish(topic, name, data)` | emit an event (gated by `granted_event`) |
+| `publish(topic, name, data)` | emit an event (gated by `granted_event`); name 1-128 bytes, no ASCII control chars, else `invalid-input` |
 | `subject` / `is_anonymous` / `roles` / `scopes` / `groups` / `claim` | the run-as-caller identity |
 | `accept` / `header` / `method` / `set_content_type` | the request context, for [representation negotiation](#representation-negotiation) |
 | `block_on(future)` | drive an `async` future to completion (e.g. an outbound HTTP call) from the synchronous handler |
