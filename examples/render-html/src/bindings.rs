@@ -230,11 +230,14 @@ pub mod rest_act {
                         .finish()
                 }
             }
-            /// A keyset continuation cursor for `query` (ADR-0071): the `(order-value, path)`
-            /// of the last row of the previous page. OPAQUE to the guest — a verb threads the
-            /// `cursor` it received back into the next `query` unmodified and never constructs
-            /// or interprets one. (`path` is the stable tiebreaker; `order-value` is the row's
-            /// `order-by` property value, or its path when `order-by` is none.)
+            /// A keyset continuation cursor for `query` (ADR-0071). OPAQUE to the guest: a verb
+            /// threads the `cursor` it received back into the next `query` unmodified and never
+            /// constructs or interprets one. The host seals the scan position with authenticated
+            /// encryption (ADR-0071, amended for restact#291): `order-value` carries the sealed
+            /// token and `path` is always empty. The token is bound to the query (`prefix`,
+            /// ordering, `descending`, `predicate`) and to the caller's subject; a cursor the host
+            /// did not issue for that query and caller, or one whose `path` is not empty, fails
+            /// the invocation with `invalid-input`.
             #[derive(Clone)]
             pub struct QueryCursor {
                 pub order_value: _rt::String,
@@ -1300,7 +1303,7 @@ pub mod rest_act {
             ///   `0` as "the maximum"; a query can therefore never materialize an unbounded
             ///   result set inside the guest's heap. Chunk deliberately (a few hundred rows)
             ///   and thread the cursor.
-            /// - `cursor` resumes strictly after a previous page's last row.
+            /// - `cursor` resumes where the previous page's scan stopped (see `query-cursor`).
             ///
             /// Every row is filtered against the runs-as-caller principal by exactly the gate
             /// `get-at` applies (whole-object `$policy` read + per-property ACL, with the
