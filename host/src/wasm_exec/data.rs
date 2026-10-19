@@ -3718,7 +3718,7 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
@@ -3771,14 +3771,14 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
         let wc = match word_count_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) word_count.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "word_count.wasm");
                 return;
             }
         };
@@ -3841,7 +3841,7 @@ mod tests {
         let js_runner = match js_runner_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) js-runner.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
@@ -3907,14 +3907,14 @@ mod tests {
         let demo = match demo_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) demo.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "demo.wasm");
                 return;
             }
         };
         let js_runner = match js_runner_component() {
             Some(b) => b,
             None => {
-                eprintln!("  (skip) js-runner.wasm unavailable");
+                crate::require_artifact::missing(crate::require_artifact::Artifact::Js, "js-runner.wasm");
                 return;
             }
         };
