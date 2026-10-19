@@ -130,6 +130,17 @@ test('host components: one per non-test module, tests/bin excluded, dirs collaps
   for (const bad of ['invoke_tests', 'it', 'tool', 'mem', 'tests', 'bin']) assert.ok(!names.includes(bad), bad);
 });
 
+test('host components: a module the crate root declares under #[cfg(test)] is excluded', () => {
+  const d = variant((r) => {
+    fs.writeFileSync(path.join(r, 'host/src/testkit.rs'), '//! Shared test helpers.\n');
+    fs.writeFileSync(path.join(r, 'host/src/probe.rs'), '//! A probe.\n');
+    fs.appendFileSync(path.join(r, 'host/src/lib.rs'), '\n#[cfg(test)]\nmod testkit;\n#[cfg(test)]\npub(crate) mod probe;\n');
+  });
+  const names = comps(containerBlock(gen(d), 'host')).map((c) => c.name);
+  for (const bad of ['testkit', 'probe']) assert.ok(!names.includes(bad), bad);
+  assert.ok(names.includes('util'), 'ungated modules stay');
+});
+
 test('component description is the first //! line, quotes escaped', () => {
   const host = comps(containerBlock(gen(FULL), 'host'));
   assert.equal(host.find((c) => c.name === 'invoke').desc, 'Invocation plane.');

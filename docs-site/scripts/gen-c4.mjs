@@ -161,17 +161,27 @@ function curated(root) {
   return exists(f) ? JSON.parse(read(f)) : {};
 }
 
-/** Modules of a crate's src dir: one per `*.rs` stem or subdirectory; tests/bin/`*_tests.rs` excluded. */
+/** Modules the crate root (`lib.rs`, else `main.rs`) declares under `#[cfg(test)]`: test code, not architecture. */
+function testOnlyModules(srcDir) {
+  const root = ['lib.rs', 'main.rs'].map((f) => path.join(srcDir, f)).find(exists);
+  const names = new Set();
+  if (!root) return names;
+  for (const m of read(root).matchAll(/#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/g)) names.add(m[1]);
+  return names;
+}
+
+/** Modules of a crate's src dir: one per `*.rs` stem or subdirectory; tests/bin/`*_tests.rs` and `#[cfg(test)]` modules excluded. */
 function modulesOf(srcDir, overrides = {}) {
   const mods = new Map(); // name -> { name, files:[], dir:bool }
   const add = (name) => mods.get(name) ?? mods.set(name, { name, file: null, dir: null }).get(name);
+  const testOnly = testOnlyModules(srcDir);
   for (const e of fs.readdirSync(srcDir, { withFileTypes: true })) {
     if (e.isFile() && e.name.endsWith('.rs')) {
       const stem = e.name.slice(0, -3);
-      if (stem.endsWith('_tests')) continue;
+      if (stem.endsWith('_tests') || testOnly.has(stem)) continue;
       add(stem).file = path.join(srcDir, e.name);
     } else if (e.isDirectory()) {
-      if (e.name === 'tests' || e.name === 'bin') continue;
+      if (e.name === 'tests' || e.name === 'bin' || testOnly.has(e.name)) continue;
       add(e.name).dir = path.join(srcDir, e.name);
     }
   }
