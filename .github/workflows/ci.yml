@@ -66,6 +66,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Line tables only for CI's dev/test builds (restact#412): backtraces keep file:line and
+  # function names, but target/ and each rust-cache entry shrink by about half, and linking
+  # the ~60 test binaries gets faster. Local builds keep full debuginfo.
+  # Set on dev only: test inherits it, and a separate test value would split target/ in two.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   classify:
@@ -155,7 +160,12 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
+      # Only main saves (restact#367). A PR restores main's entry but never saves its own: a PR-scoped
+      # cache is visible to that PR alone, yet counts against the 10 GB repo cap and evicted main's
+      # entries, so the next PR ran cold. Main's five entries (~6 GB) fit the cap.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Compiles host/cwasm with --profile check, so it lives here and not in `static`;
       # clippy below reuses the wasmtime metadata it builds.
       - name: the one unsafe call stays the one reviewed call in host/cwasm (ADR-0119 D7)
@@ -213,7 +223,10 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
+      # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
@@ -420,7 +433,10 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
+      # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-python@v7
         with:
           python-version: '3.x'
@@ -481,7 +497,10 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
+      # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The `postgres` feature has its own lint surface (sqlx queries, the PG impls);
       # the default `lint-test` clippy does NOT compile it, so gate it here.
       - name: clippy (--features postgres, warnings are errors)
@@ -560,7 +579,10 @@ jobs:
         continue-on-error: true
         run: scripts/ci/cpu-probe.sh start
       - uses: ./.github/actions/rust-toolchain
+      # main-only save: see lint-test's rust-cache step
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: clippy (--features otel, warnings are errors)
         run: cargo clippy -p restactd --features otel --all-targets -- -D warnings
       - name: Install cargo-component
