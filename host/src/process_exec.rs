@@ -1784,7 +1784,8 @@ mod tests {
     fn js_llm_opts() -> DeployOptions {
         DeployOptions {
             kind: VerbKind::Action,
-            limits: Limits::default(),
+            // restact#342: not a timing test; the 2 s default budget 408s on a loaded runner.
+            limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
             allowed_calls: HashSet::new(),
             source_media_type: "text/javascript".to_string(),
             policy: Policy::default_for("anonymous"),
@@ -2530,7 +2531,8 @@ mod tests {
     fn js_opts_with_policy(policy: Policy) -> DeployOptions {
         DeployOptions {
             kind: VerbKind::Action,
-            limits: Limits::default(),
+            // restact#342: not a timing test; the 2 s default budget 408s on a loaded runner.
+            limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
             allowed_calls: HashSet::new(),
             source_media_type: "text/javascript".to_string(),
             policy,

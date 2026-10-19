@@ -194,11 +194,12 @@ async fn post_as(state: &Arc<AppState>, uri: &str, token: &str, body: &str) -> (
     send(state, req).await
 }
 
-/// Deploy a `text/javascript` source verb (asserts 201).
+/// Deploy a `text/javascript` source verb (asserts 201). `wall_ms=30000`:
+/// no test here asserts timing, and the 2 s default 408s on a loaded runner (restact#342).
 async fn deploy_js(state: &Arc<AppState>, query: &str, src: &str) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}&lang=text/javascript"))
+        .uri(format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(src.to_string()))
         .unwrap();
@@ -210,7 +211,7 @@ async fn deploy_js(state: &Arc<AppState>, query: &str, src: &str) {
 async fn deploy_js_as(state: &Arc<AppState>, query: &str, token: &str, src: &str) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}&lang=text/javascript"))
+        .uri(format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(src.to_string()))
@@ -227,7 +228,7 @@ async fn deploy_js_as(state: &Arc<AppState>, query: &str, token: &str, src: &str
 async fn deploy_js_hdr(state: &Arc<AppState>, query: &str, hdr: (&str, &str), src: &str) {
     let req = Request::builder()
         .method("POST")
-        .uri(format!("/v1/modules?{query}&lang=text/javascript"))
+        .uri(format!("/v1/modules?{query}&lang=text/javascript&wall_ms=30000"))
         .header(hdr.0, hdr.1)
         .header(header::CONTENT_TYPE, "text/javascript")
         .body(Body::from(src.to_string()))

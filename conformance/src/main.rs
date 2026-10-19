@@ -156,10 +156,12 @@ fn fixture(var: &str) -> Vec<u8> {
     }
 }
 
+/// restact#342: every JS and Python fixture in this file carries `wall_ms=30000` (the reference-profile
+/// parameter `conf:slow` already sends); none asserts timing, and the 2 s default 408s on a loaded runner.
 /// Deploy a JavaScript action fixture (source) under `route_q` (URL-encoded);
 /// the host interprets it via the shared runtime (ADR-0024).
 fn dp_deploy(c: &Client, route_q: &str, bytes: &[u8]) -> Result<(), String> {
-    let path = format!("/v1/modules?verb={route_q}&kind=action&lang=text/javascript");
+    let path = format!("/v1/modules?verb={route_q}&kind=action&lang=text/javascript&wall_ms=30000");
     status(&c.send("POST", &path, &[("content-type", "text/javascript")], Some(bytes))?, 201)
 }
 
@@ -371,14 +373,14 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // KIND, and nothing else.
             status(&c.send("PUT", "/v1/confpureact", &hj, Some(br#"{"a":"1"}"#))?, 204)?;
             status(
-                &c.send("POST", "/v1/modules?verb=confpureact:actwrite&kind=action&lang=text/javascript", &hs, Some(src))?,
+                &c.send("POST", "/v1/modules?verb=confpureact:actwrite&kind=action&lang=text/javascript&wall_ms=30000", &hs, Some(src))?,
                 201,
             )?;
             status(&c.send("POST", "/v1/confpureact:actwrite", &[], Some(b"own"))?, 200)?;
             let acted = c.send("GET", "/v1/confpureact", &[], None)?;
             status(&acted, 200).and_then(|_| contains(&acted.body, "\"a\":\"2\""))?;
             status(
-                &c.send("POST", "/v1/modules?verb=confpure:fnwrite&kind=function&lang=text/javascript", &hs, Some(src))?,
+                &c.send("POST", "/v1/modules?verb=confpure:fnwrite&kind=function&lang=text/javascript&wall_ms=30000", &hs, Some(src))?,
                 201,
             )?;
             // Bound-object write.
@@ -407,12 +409,12 @@ fn checks(r: &mut Runner, disc: &Resp) {
             // below is attributable to the verb's KIND and not to a missing grant,
             // a bad topic, or a disabled event plane.
             status(
-                &c.send("POST", "/v1/modules?verb=confpurepub:act&kind=action&lang=text/javascript", &hs, Some(src))?,
+                &c.send("POST", "/v1/modules?verb=confpurepub:act&kind=action&lang=text/javascript&wall_ms=30000", &hs, Some(src))?,
                 201,
             )?;
             status(&c.send("POST", "/v1/confpurepub:act", &[], Some(b""))?, 200)?;
             status(
-                &c.send("POST", "/v1/modules?verb=confpurepub:fn&kind=function&lang=text/javascript", &hs, Some(src))?,
+                &c.send("POST", "/v1/modules?verb=confpurepub:fn&kind=function&lang=text/javascript&wall_ms=30000", &hs, Some(src))?,
                 201,
             )?;
             let refused = c.send("GET", "/v1/confpurepub:fn", &[], Some(b""))?;
@@ -813,7 +815,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // is denied (not-declared → 403), exactly as for a wasm verb.
         let src = br#"function invoke(i){ return compose("noexist:verb", i); }"#;
         let h = [("content-type", "text/javascript")];
-        let dep = c.send("POST", "/v1/modules?verb=jsx-nc:go&kind=action&lang=text/javascript", &h, Some(src))?;
+        let dep = c.send("POST", "/v1/modules?verb=jsx-nc:go&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(src))?;
         status(&dep, 201)?;
         let inv = c.send("POST", "/v1/jsx-nc:go", &[], Some(b"x"))?;
         status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
@@ -822,7 +824,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // object data withheld at deploy (`object=deny`) → forbidden (403) at invoke.
         let src = br#"function invoke(i){ obj.set("k","v"); return "ok"; }"#;
         let h = [("content-type", "text/javascript")];
-        let dep = c.send("POST", "/v1/modules?verb=jsx-no:go&kind=action&object=deny&lang=text/javascript", &h, Some(src))?;
+        let dep = c.send("POST", "/v1/modules?verb=jsx-no:go&kind=action&object=deny&lang=text/javascript&wall_ms=30000", &h, Some(src))?;
         status(&dep, 201)?;
         let inv = c.send("POST", "/v1/jsx-no:go", &[], Some(b"x"))?;
         status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
@@ -871,9 +873,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/EVENT-PUBLISH", "§Event subscriptions", Optional("event-subscriptions"), |c| {
             let src = br#"function invoke(i){ publish("confpub/1","ping","{}"); return "ok"; }"#;
             let h = [("content-type", "text/javascript")];
-            status(&c.send("POST", "/v1/modules?verb=confpub:go&kind=action&lang=text/javascript", &h, Some(src))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=confpub:go&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(src))?, 201)?;
             status(&c.send("POST", "/v1/confpub:go", &[], Some(b""))?, 200)?;
-            status(&c.send("POST", "/v1/modules?verb=confpubd:go&kind=action&event=deny&lang=text/javascript", &h, Some(src))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=confpubd:go&kind=action&event=deny&lang=text/javascript&wall_ms=30000", &h, Some(src))?, 201)?;
             let denied = c.send("POST", "/v1/confpubd:go", &[], Some(b""))?;
             status(&denied, 403).and_then(|_| contains(&denied.body, "forbidden"))
         });
@@ -904,7 +906,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/PY-COMPOSE-DENY", "§Composition", Optional("source-languages"), |c| {
             let src = b"def invoke(i): return compose(\"noexist:verb\", i)";
             let h = [("content-type", "text/x-python")];
-            let dep = c.send("POST", "/v1/modules?verb=pyx-nc:go&kind=action&lang=text/x-python", &h, Some(src))?;
+            let dep = c.send("POST", "/v1/modules?verb=pyx-nc:go&kind=action&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
             status(&dep, 201)?;
             let inv = c.send("POST", "/v1/pyx-nc:go", &[], Some(b"x"))?;
             status(&inv, 403).and_then(|_| contains(&inv.body, "not-declared"))
@@ -912,7 +914,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("OPT/PY-OBJECT-DENY", "§Object data", Optional("source-languages"), |c| {
             let src = b"def invoke(i):\n    obj.set(\"k\", \"v\")\n    return \"ok\"";
             let h = [("content-type", "text/x-python")];
-            let dep = c.send("POST", "/v1/modules?verb=pyx-no:go&kind=action&object=deny&lang=text/x-python", &h, Some(src))?;
+            let dep = c.send("POST", "/v1/modules?verb=pyx-no:go&kind=action&object=deny&lang=text/x-python&wall_ms=30000", &h, Some(src))?;
             status(&dep, 201)?;
             let inv = c.send("POST", "/v1/pyx-no:go", &[], Some(b"x"))?;
             status(&inv, 403).and_then(|_| contains(&inv.body, "forbidden"))
@@ -965,7 +967,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 let js = br#"function invoke(i){ obj.set("a","1"); obj.setAt("constore/2","b","2"); if(String(i)==="boom") throw new Error("x"); return "ok"; }"#;
                 let h = [("content-type", "text/javascript")];
                 status(
-                    &c.send("POST", "/v1/modules?verb=constore:tx&kind=action&lang=text/javascript", &h, Some(js))?,
+                    &c.send("POST", "/v1/modules?verb=constore:tx&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?,
                     201,
                 )?;
                 // A trap discards BOTH writes: neither object may exist after.
@@ -1138,9 +1140,9 @@ fn checks(r: &mut Runner, disc: &Resp) {
         r.run("REG/SCHEDULE-CRUD", "§Server-initiated invocation", Level::Optional("schedules"), |c| {
             let js = br#"function invoke(i){ return "tick"; }"#;
             let h = [("content-type", "text/javascript")];
-            status(&c.send("POST", "/v1/modules?verb=conftick:run&kind=action&lang=text/javascript", &h, Some(js))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=conftick:run&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?, 201)?;
             let f = br#"function invoke(i){ return "f"; }"#;
-            status(&c.send("POST", "/v1/modules?verb=conftick:ro&kind=function&lang=text/javascript", &h, Some(f))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=conftick:ro&kind=function&lang=text/javascript&wall_ms=30000", &h, Some(f))?, 201)?;
             let hj = [("content-type", "application/json")];
             // Validation: unresolvable + function targets are refused.
             status(&c.send("POST", "/v1/schedules", &hj, Some(br#"{"target":"no:such","intervalSeconds":3600}"#))?, 400)?;
@@ -1166,7 +1168,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
                 let js = br#"function invoke(i){ obj.set("fired", "yes"); return "ok"; }"#;
                 let h = [("content-type", "text/javascript")];
                 status(
-                    &c.send("POST", "/v1/modules?verb=confsub:onev&kind=action&lang=text/javascript", &h, Some(js))?,
+                    &c.send("POST", "/v1/modules?verb=confsub:onev&kind=action&lang=text/javascript&wall_ms=30000", &h, Some(js))?,
                     201,
                 )?;
                 let hj = [("content-type", "application/json")];
@@ -1769,7 +1771,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             rdput(c, "confrdc/ws", &ah, r#"["owner"]"#)?;
             let callee = br#"function invoke(i){ return "inner"; }"#;
             let caller = br#"function invoke(i){ return compose("rdchain:inner", i); }"#;
-            status(&c.send("POST", "/v1/modules?verb=rdchain:inner&kind=action&lang=text/javascript", &ha, Some(callee))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=rdchain:inner&kind=action&lang=text/javascript&wall_ms=30000", &ha, Some(callee))?, 201)?;
             status(
                 &c.send(
                     "PUT",
@@ -1779,7 +1781,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
                 )?,
                 204,
             )?;
-            status(&c.send("POST", "/v1/modules?verb=rdchain:outer&kind=action&exec=public&calls=rdchain:inner&lang=text/javascript", &ha, Some(caller))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=rdchain:outer&kind=action&exec=public&calls=rdchain:inner&lang=text/javascript&wall_ms=30000", &ha, Some(caller))?, 201)?;
             status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 403)?;
             rdput(c, "confrdc/ws", &ah, r#"["owner","sub:bob"]"#)?;
             status(&c.send("POST", "/v1/rdchain:outer", &b, Some(b"x"))?, 200)?;
@@ -1911,7 +1913,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(
             &c.send(
                 "POST",
-                "/v1/modules?verb=cnarv/%7Bid%7D:setter&kind=action&exec=public&lang=text/javascript",
+                "/v1/modules?verb=cnarv/%7Bid%7D:setter&kind=action&exec=public&lang=text/javascript&wall_ms=30000",
                 &h_js_a,
                 Some(br#"function invoke(i){ obj.set("pub","y"); return "ok"; }"#),
             )?,
@@ -1934,7 +1936,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(
             &c.send(
                 "POST",
-                "/v1/modules?verb=cnarvtool:setat&kind=action&exec=public&lang=text/javascript",
+                "/v1/modules?verb=cnarvtool:setat&kind=action&exec=public&lang=text/javascript&wall_ms=30000",
                 &h_js_b,
                 Some(br#"function invoke(i){ obj.setAt("cnarv/1","pub","z"); return "ok"; }"#),
             )?,
@@ -1987,7 +1989,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let js = br#"function invoke(i){ return "secret"; }"#;
         let h = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
         let dep =
-            c.send("POST", "/v1/modules?verb=jsconf:secret&kind=action&exec=owner&lang=text/javascript", &h, Some(js))?;
+            c.send("POST", "/v1/modules?verb=jsconf:secret&kind=action&exec=owner&lang=text/javascript&wall_ms=30000", &h, Some(js))?;
         status(&dep, 201)?;
         // Owner can invoke it; an authenticated non-owner is refused (403).
         status(&c.send("POST", "/v1/jsconf:secret", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
@@ -2003,8 +2005,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         let ha = [("authorization", ah.as_str()), ("content-type", "text/javascript")];
         // Inner: owned by alice, owner-only. Outer: exec=public (born private otherwise,
         // and bob would be refused at the OUTER hop), declares the call.
-        status(&c.send("POST", "/v1/modules?verb=jschain:inner&kind=action&exec=owner&lang=text/javascript", &ha, Some(callee))?, 201)?;
-        status(&c.send("POST", "/v1/modules?verb=jschain:outer&kind=action&exec=public&calls=jschain:inner&lang=text/javascript", &ha, Some(caller))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=jschain:inner&kind=action&exec=owner&lang=text/javascript&wall_ms=30000", &ha, Some(callee))?, 201)?;
+        status(&c.send("POST", "/v1/modules?verb=jschain:outer&kind=action&exec=public&calls=jschain:inner&lang=text/javascript&wall_ms=30000", &ha, Some(caller))?, 201)?;
         status(&c.send("POST", "/v1/jschain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
         status(&c.send("POST", "/v1/jschain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
     });
@@ -2015,7 +2017,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             let py = b"def invoke(i): return \"secret\"";
             let h = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
             let dep =
-                c.send("POST", "/v1/modules?verb=pyconf:secret&kind=action&exec=owner&lang=text/x-python", &h, Some(py))?;
+                c.send("POST", "/v1/modules?verb=pyconf:secret&kind=action&exec=owner&lang=text/x-python&wall_ms=30000", &h, Some(py))?;
             status(&dep, 201)?;
             status(&c.send("POST", "/v1/pyconf:secret", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
             status(&c.send("POST", "/v1/pyconf:secret", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
@@ -2024,8 +2026,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             let callee = b"def invoke(i): return \"inner\"";
             let caller = b"def invoke(i): return compose(\"pychain:inner\", i)";
             let ha = [("authorization", ah.as_str()), ("content-type", "text/x-python")];
-            status(&c.send("POST", "/v1/modules?verb=pychain:inner&kind=action&exec=owner&lang=text/x-python", &ha, Some(callee))?, 201)?;
-            status(&c.send("POST", "/v1/modules?verb=pychain:outer&kind=action&exec=public&calls=pychain:inner&lang=text/x-python", &ha, Some(caller))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=pychain:inner&kind=action&exec=owner&lang=text/x-python&wall_ms=30000", &ha, Some(callee))?, 201)?;
+            status(&c.send("POST", "/v1/modules?verb=pychain:outer&kind=action&exec=public&calls=pychain:inner&lang=text/x-python&wall_ms=30000", &ha, Some(caller))?, 201)?;
             status(&c.send("POST", "/v1/pychain:outer", &[("authorization", ah.as_str())], Some(b"x"))?, 200)?;
             status(&c.send("POST", "/v1/pychain:outer", &[("authorization", bh.as_str())], Some(b"x"))?, 403)
         });
@@ -2084,7 +2086,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=dest:accept&exec=public&kind=action&runs_as=owner&lang=text/javascript",
+                    "/v1/modules?verb=dest:accept&exec=public&kind=action&runs_as=owner&lang=text/javascript&wall_ms=30000",
                     &ha,
                     Some(accept),
                 )?,
@@ -2095,7 +2097,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=hall:go&exec=public&kind=action&calls=*:accept&lang=text/javascript",
+                    "/v1/modules?verb=hall:go&exec=public&kind=action&calls=*:accept&lang=text/javascript&wall_ms=30000",
                     &ha,
                     Some(go),
                 )?,
@@ -2109,7 +2111,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=hall:peek&kind=function&calls=*:accept&lang=text/javascript",
+                    "/v1/modules?verb=hall:peek&kind=function&calls=*:accept&lang=text/javascript&wall_ms=30000",
                     &ha,
                     Some(f),
                 )?,
@@ -2122,7 +2124,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=rao:who&exec=public&kind=action&runs_as=owner&lang=text/javascript",
+                    "/v1/modules?verb=rao:who&exec=public&kind=action&runs_as=owner&lang=text/javascript&wall_ms=30000",
                     &ha,
                     Some(probe),
                 )?,
@@ -2155,7 +2157,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=bobw:act&exec=public&kind=action&runs_as=owner&lang=text/javascript",
+                    "/v1/modules?verb=bobw:act&exec=public&kind=action&runs_as=owner&lang=text/javascript&wall_ms=30000",
                     &hb,
                     Some(probe),
                 )?,
@@ -2235,8 +2237,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
                     let a_only = [("authorization", ah.as_str())];
                     let probe = br#"function invoke(i){ return caller.subject()||"anon"; }"#;
                     let hook = br#"function invoke(i){ try { obj.setAt("confrw2hits/h", "ran", "1"); } catch (e) {} return "ok"; }"#;
-                    status(&c.send("POST", "/v1/modules?verb=confrw2:who&exec=public&kind=action&runs_as=owner&lang=text/javascript", &hb, Some(probe))?, 201)?;
-                    status(&c.send("POST", "/v1/modules?verb=confrw2/%7Bid%7D:onCreate&kind=action&object=allow&lang=text/javascript", &hb, Some(hook))?, 201)?;
+                    status(&c.send("POST", "/v1/modules?verb=confrw2:who&exec=public&kind=action&runs_as=owner&lang=text/javascript&wall_ms=30000", &hb, Some(probe))?, 201)?;
+                    status(&c.send("POST", "/v1/modules?verb=confrw2/%7Bid%7D:onCreate&kind=action&object=allow&lang=text/javascript&wall_ms=30000", &hb, Some(hook))?, 201)?;
                     // Precondition: the elevated verb is advertised as such before the move.
                     let before = c.send("GET", "/v1/confrw2:who/meta", &[("authorization", bh.as_str())], None)?;
                     status(&before, 200)?;
@@ -2256,7 +2258,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
                     status(&c.send("PUT", "/v1/confrw2/c1", &a_json, Some(br#"{"k":"v"}"#))?, 204)?;
                     status(&c.send("GET", "/v1/confrw2hits/h", &a_only, None)?, 404)?;
                     // Alice redeploying the hook's code resumes it.
-                    status(&c.send("POST", "/v1/modules?verb=confrw2/%7Bid%7D:onCreate&kind=action&object=allow&lang=text/javascript", &ha, Some(hook))?, 201)?;
+                    status(&c.send("POST", "/v1/modules?verb=confrw2/%7Bid%7D:onCreate&kind=action&object=allow&lang=text/javascript&wall_ms=30000", &ha, Some(hook))?, 201)?;
                     let hk = c.send("GET", "/v1/confrw2/%7Bid%7D:onCreate/meta", &a_only, None)?;
                     status(&hk, 200)?;
                     if hk.body.contains("paused") {
@@ -2287,7 +2289,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
                 status(
                     &c.send(
                         "POST",
-                        "/v1/modules?verb=gid:groups&exec=public&kind=action&lang=text/javascript",
+                        "/v1/modules?verb=gid:groups&exec=public&kind=action&lang=text/javascript&wall_ms=30000",
                         &h,
                         Some(js),
                     )?,
@@ -2319,7 +2321,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=inv:who&exec=public&kind=action&runs_as=owner&invoker=1&lang=text/javascript",
+                    "/v1/modules?verb=inv:who&exec=public&kind=action&runs_as=owner&invoker=1&lang=text/javascript&wall_ms=30000",
                     &ha,
                     Some(probe),
                 )?,
@@ -2349,7 +2351,7 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
             status(
                 &c.send(
                     "POST",
-                    "/v1/modules?verb=inv:whoUngranted&exec=public&kind=action&runs_as=owner&lang=text/javascript",
+                    "/v1/modules?verb=inv:whoUngranted&exec=public&kind=action&runs_as=owner&lang=text/javascript&wall_ms=30000",
                     &ha,
                     Some(probe),
                 )?,
@@ -2390,7 +2392,7 @@ const SUB_GATE_COUNTER_SRC: &[u8] = br#"function invoke(i){ var n = Number(obj.g
 fn deploy_js_as(c: &Client, auth: &str, verb: &str, src: &[u8]) -> Result<(), String> {
     let h = [("authorization", auth), ("content-type", "text/javascript")];
     status(
-        &c.send("POST", &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript"), &h, Some(src))?,
+        &c.send("POST", &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"), &h, Some(src))?,
         201,
     )
 }
@@ -2477,7 +2479,7 @@ fn sub_read_gate_checks(r: &mut Runner, ah: &str, bh: &str, has_js: bool) {
         status(
             &c.send(
                 "POST",
-                "/v1/modules?verb=confrga:fwd&kind=action&runs_as=owner&exec=public&lang=text/javascript",
+                "/v1/modules?verb=confrga:fwd&kind=action&runs_as=owner&exec=public&lang=text/javascript&wall_ms=30000",
                 &h,
                 Some(SUB_GATE_COUNTER_SRC),
             )?,
@@ -3359,7 +3361,7 @@ fn deleg_edge_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
             let h = [("authorization", auth), ("content-type", "text/javascript")];
             c.anonymous().send(
                 "POST",
-                &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript{q}"),
+                &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000{q}"),
                 &h,
                 Some(src),
             )
@@ -3641,7 +3643,7 @@ const COUNT_SRC: &[u8] = br#"function invoke(i){ var n=Number(obj.get("n")||"0")
 
 fn deploy_kind(c: &Client, auth: &str, verb: &str, kind: &str, q: &str, src: &[u8]) -> Result<Resp, String> {
     let h = [("authorization", auth), ("content-type", "text/javascript")];
-    c.anonymous().send("POST", &format!("/v1/modules?verb={verb}&kind={kind}&lang=text/javascript{q}"), &h, Some(src))
+    c.anonymous().send("POST", &format!("/v1/modules?verb={verb}&kind={kind}&lang=text/javascript&wall_ms=30000{q}"), &h, Some(src))
 }
 
 /// The numeric member `n` of object `path` as `auth` (0 when the object is absent, 404). Any other
@@ -3870,7 +3872,7 @@ fn deleg_more_checks(r: &mut Runner, ah: &str, bh: &str, latency_secs: u64, has_
                 is_delegation_bound(&any(c).send("PUT", "/v1/dgro:act/policy", &hj, Some(br#"{"execute":["public"]}"#))?)?;
                 is_delegation_bound(&any(c).send(
                     "POST",
-                    "/v1/modules?verb=dgro:new&kind=action&lang=text/javascript",
+                    "/v1/modules?verb=dgro:new&kind=action&lang=text/javascript&wall_ms=30000",
                     &hjs,
                     Some(PLAIN_SRC_RO),
                 )?)?;

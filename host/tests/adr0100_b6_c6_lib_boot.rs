@@ -1311,7 +1311,9 @@ impl PipedHostProc {
             .set("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
-            .query("lang", "text/javascript");
+            .query("lang", "text/javascript")
+            // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+            .query("wall_ms", "30000");
         status_of(req.send_string(src))
     }
 
