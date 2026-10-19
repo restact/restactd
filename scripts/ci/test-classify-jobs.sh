@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Self-test for classify-jobs.sh and classify-event.sh's gate outputs (restact#439): path lists ->
+# expected otel / postgres / plugins_e2e / mcp. Run by `make ci-classify-test` and CI's `static` job.
+# classify-jobs.sh checks HEAD content from the repo root, so the content-triggered cases name real
+# repo files (the comments say which text they rely on); renaming one breaks this test loudly.
+set -u
+cd "$(dirname "$0")/../.." || exit 2
+fail=0
+KEYS="otel postgres plugins_e2e mcp"
+# want: four true/false in KEYS order, then the paths (none = empty stdin)
+check() {
+  local want="$1"; shift
+  local got
+  if [ "$#" -eq 0 ]; then got="$(printf '' | scripts/ci/classify-jobs.sh 2>/dev/null)"; else got="$(printf '%s\n' "$@" | scripts/ci/classify-jobs.sh 2>/dev/null)"; fi
+  local exp="" k i=0; read -r -a w <<<"$want"; set -- "${w[@]}"
+  for k in $KEYS; do i=$((i+1)); exp="$exp$k=${!i} "; done
+  local line="" v
+  for k in $KEYS; do v="$(printf '%s\n' "$got" | sed -n "s/^$k=//p")"; line="$line$k=$v "; done
+  if [ "$line" = "$exp" ]; then echo "ok   $exp<- $PATHS"; else echo "FAIL want '$exp' got '$line' <- $PATHS"; fail=1; fi
+}
+t() { PATHS="${*:2}"; check "$@"; }
+F="false false false false"; T="true true true true"
+[ -x scripts/ci/classify-jobs.sh ] || { echo "FAIL scripts/ci/classify-jobs.sh missing or not executable"; fail=1; }
+
+# Nothing gated: docs, and host code with no feature text.
+t "$F" docs/design/restact-brand-board.html README.md
+t "$F" host/src/http_util.rs                      # no cfg(feature) text
+t "$F" host/tests/common/mod.rs conformance/src/main.rs
+# otel: HEAD content `feature = "otel"` (host/src/telemetry.rs), and the named paths.
+t "true false false false" host/src/telemetry.rs
+t "true false false false" host/src/telemetry/anything.rs
+t "true false false false" host/tests/adr0100_c8_sampler.rs
+t "true false false false" spec/decisions/0100-observability-tracing-otlp.md
+# postgres: HEAD content `feature = "postgres"` (host/src/events.rs, host/src/quota.rs) and the named paths.
+t "false true false false" host/src/events.rs
+t "false true false false" host/src/quota.rs
+t "false true false false" host/src/pg/x.rs
+t "false true false false" host/src/pg/migrations/0007_x.sql
+t "false true false false" host/src/store.rs
+t "false true false false" host/src/grants.rs host/src/grants_exchange_tests.rs
+t "false true false false" host/src/delegation.rs host/src/delegation_edge_tests.rs
+t "false true false false" host/src/delegation_provenance_tests.rs   # prov_ filter
+t "false true false false" host/src/delegation_actor_tests.rs        # idactor_ filter
+t "false true true true" host/src/provenance.rs                      # code under the prov_ tests; also read by the bridge/plugins (review I2)
+t "false true false false" scripts/postgres-test.sh
+# both: host/src/process_exec.rs and host/src/telemetry/facade.rs carry both feature texts.
+t "true true false false" host/src/process_exec.rs
+t "true true false false" host/src/telemetry/facade.rs
+# js-runner feeds postgres, plugins-e2e and mcp.
+t "false true true true" examples/js-runner/src/lib.rs
+# plugins-e2e and mcp.
+t "false false true false" plugins/restact-client/skills/x/SKILL.md
+t "false false true false" .claude-plugin/marketplace.json
+t "false false true false" verbsmith-pins.env scripts/plugins-e2e.sh
+t "false false true false" plugins/restact-client/mcp/verbsmith-bootstrap.sh
+t "false false true true"  mcp/src/x.rs
+t "false false true true"  mcp/scripts/m1.sh
+# Added triggers (review I2).
+for p in host/tests/support/otlp_stub.rs host/tests/support/c7a_host.rs host/tests/support/c8_support.rs host/tests/support/c9_d5.rs host/tests/support/c9_host.rs; do t "true false false false" "$p"; done
+t "false true false false" host/src/shared_state.rs
+for p in host/src/openapi_doc.rs host/src/discovery.rs; do t "false false true true" "$p"; done
+t "false true true true" host/src/provenance.rs host/src/registrations.rs
+# Common set: everything runs.
+for p in .github/workflows/ci.yml scripts/ci/classify-jobs.sh scripts/lib/test-host.sh Makefile Cargo.toml Cargo.lock \
+         host/Cargo.toml rust-toolchain.toml mise.toml wit/world.wit wit/object.wit; do t "$T" "$p"; done
+t "$T" docs/x/a.md Cargo.lock                     # one trigger among skippable paths
+t "$T" '"docs/design/caf\303\251.md"'             # git-quoted path: conservative
+t "$T" host/src/http_util.rs '"a\"b.rs"'
+t "$T"                                            # empty stdin
+t "$T" ''                                         # a blank line
+# A deleted file has no HEAD content, so it counts by path only.
+t "$F" host/src/does_not_exist_anywhere.rs
+t "false true false false" host/src/pg/does_not_exist_anywhere.rs
+
+# A file named `-` must not make grep read the path list (review C1): run in a scratch dir where it exists.
+D0="$(mktemp -d)"; echo x >"$D0/-"
+got="$(cd "$D0" && printf '%s\n' - Cargo.lock | "$OLDPWD/scripts/ci/classify-jobs.sh" 2>/dev/null | tr '\n' ' ')"
+if [ "$got" = "otel=true postgres=true plugins_e2e=true mcp=true " ]; then echo "ok   file named '-' then Cargo.lock"; else echo "FAIL file named '-': got '$got'"; fail=1; fi
+rm -rf "$D0"
+
+# classify-event.sh against a scratch repo: event / SHA / diff-failure / draft handling.
+T0="$(mktemp -d)"; trap 'rm -rf "$T0"' EXIT
+here="$PWD"
+( cd "$T0" && git init -q . && git config user.email t@t && git config user.name t \
+  && mkdir -p docs/x host/src/pg && echo a >docs/x/a.md && echo r >host/src/lib.rs && echo l >Cargo.lock \
+  && git add -A && git commit -qm base ) >/dev/null
+base="$(git -C "$T0" rev-parse HEAD)"
+( cd "$T0" && echo b >>docs/x/a.md && git commit -qam docs ) >/dev/null; docs="$(git -C "$T0" rev-parse HEAD)"
+( cd "$T0" && echo b >>host/src/lib.rs && git commit -qam code ) >/dev/null; code="$(git -C "$T0" rev-parse HEAD)"
+( cd "$T0" && echo b >>Cargo.lock && git commit -qam lock ) >/dev/null; lock="$(git -C "$T0" rev-parse HEAD)"
+( cd "$T0" && echo b >host/src/pg/x.rs && git add -A && git commit -qm pg ) >/dev/null; pg="$(git -C "$T0" rev-parse HEAD)"
+ev() { # "heavy otel postgres plugins_e2e mcp" then classify-event args
+  local want="$1"; shift
+  local got; got="$(cd "$T0" && "$here/scripts/ci/classify-event.sh" "$@" 2>/dev/null)"
+  local line="" k v; for k in heavy $KEYS; do v="$(printf '%s\n' "$got" | sed -n "s/^$k=//p")"; line="$line$k=$v "; done
+  local a; read -r -a a <<<"$want"; local exp="" i=0; for k in heavy $KEYS; do exp="$exp$k=${a[$i]} "; i=$((i+1)); done
+  if [ "$line" = "$exp" ]; then echo "ok   event $exp<- $*"; else echo "FAIL event want '$exp' got '$line' <- $*"; fail=1; fi
+}
+HT="true true true true true"; HF="false false false false false"
+ev "$HT" push "$base" "$docs"
+ev "$HT" workflow_dispatch "" ""
+ev "$HT" pull_request "" ""
+ev "$HT" pull_request deadbeefdeadbeef "$docs"          # failed diff
+ev "$HF" pull_request "$base" "$docs"                   # docs-only: everything false
+ev "true false false false false" pull_request "$base" "$code"   # lib.rs: no feature text in scratch repo
+ev "true true true true true"  pull_request "$base" "$lock"      # Cargo.lock: common set
+# $pg is the pg/x.rs commit, diffed against $lock so only that path changed.
+ev "true false true false false" pull_request "$lock" "$pg"
+# Change 3: the PR draft flag (4th argument).
+ev "$HF" pull_request "$base" "$lock" true              # draft: all false whatever the paths
+ev "$HF" pull_request "$base" "$code" true
+ev "$HF" pull_request "" "" true                        # draft wins even over a missing SHA
+ev "true true true true true"  pull_request "$base" "$lock" false
+ev "true true true true true"  pull_request "$base" "$lock" ""
+ev "true true true true true"  pull_request "$base" "$lock" bogus   # unexpected value is NOT draft
+ev "true false false false false" pull_request "$base" "$code" false
+ev "true false false false false" pull_request "$base" "$code" ""
+ev "$HF" pull_request "$base" "$docs" false
+ev "$HT" push "$base" "$lock" true                      # nonsense: push ignores draft
+ev "$HT" workflow_dispatch "$base" "$lock" true
+exit "$fail"
