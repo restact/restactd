@@ -35,6 +35,18 @@ fatal: cannot open RESTACT_DATA_DIR=/data: Permission denied (os error 13)
 
 The directory is not writable by the server's user, or its `deployments.json`, `registrations.json` or `format.json` is corrupt. The host will not fall back to memory. In the Docker image the user is uid 10001: use a named volume, or `chown 10001 ./data` for a bind mount.
 
+### Refuses to start over an authentication setting
+
+A set-but-unusable authentication setting stops the host before it serves, and the message names the variable. The cases:
+
+- Only some of `RESTACT_OIDC_ISSUER`, `RESTACT_OIDC_JWKS_URL` and `RESTACT_OIDC_AUDIENCE` are set, or any `RESTACT_OIDC_*` variable is set while one of the three is missing or blank. OIDC errors start with `fatal: OIDC configuration:`.
+- `RESTACT_OIDC_JWKS_URL` is a remote `http://` URL or does not parse, or `RESTACT_OIDC_JWKS_TTL_SECS` is not a whole number.
+- `RESTACT_JWT_SECRET` or `RESTACT_TRUSTED_IDENTITY_HEADER` is set but empty or blank.
+- `RESTACT_TRUSTED_ROLES_HEADER`, `RESTACT_TRUSTED_SCOPES_HEADER` or `RESTACT_TRUSTED_GROUPS_HEADER` is set without `RESTACT_TRUSTED_IDENTITY_HEADER`.
+- Any of these variables holds a value that is not valid UTF-8.
+
+Set the missing value, or unset the variable you did not mean to set. The boolean switches `RESTACT_PG_ALLOW_PLAINTEXT` and `RESTACT_EGRESS_ALLOW_LOOPBACK` refuse boot too when they hold anything other than `1`, `true`, `on`, `yes`, `0`, `false`, `off` or `no`.
+
 ### PostgreSQL refuses `sslmode=disable`
 
 `RESTACT_DATABASE_URL` connections use TLS by default, and the modes `disable`, `allow` and `prefer` are refused at startup:

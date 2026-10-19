@@ -30,6 +30,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-atomic.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
@@ -74,7 +75,7 @@ CAS_SWAP='function invoke(i){ var p=JSON.parse(i); obj.setAtIf("cas/slot","v",St
 matrix() {
   local p="$1"
   code "[$p] deploy bank:trade" 201 -X POST -H 'Content-Type: text/javascript' \
-    --data-binary "$TRADE" "$B/v1/modules?verb=bank:trade&kind=action&lang=text/javascript"
+    --data-binary "$TRADE" "$B/v1/modules?verb=bank:trade&kind=action&lang=text/javascript&$WALL"
   # Trap → the whole write set is discarded: neither object exists.
   local c; c="$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary 'boom' "$B/v1/bank:trade")"
   [ "$c" != "200" ] && ok "[$p] trapping invocation surfaces an error (HTTP $c)" || bad "[$p] trap must not return 200"
@@ -89,7 +90,7 @@ matrix() {
   # ── ADR-0046's amendment: set-at-if is refused inside an atomic frame ──────
   say "[$p] set-at-if refused inside the atomic frame (no compare, no write)"
   code "[$p] deploy cas:refused" 201 -X POST -H 'Content-Type: text/javascript' \
-    --data-binary "$CAS_REFUSED" "$B/v1/modules?verb=cas:refused&kind=action&lang=text/javascript"
+    --data-binary "$CAS_REFUSED" "$B/v1/modules?verb=cas:refused&kind=action&lang=text/javascript&$WALL"
   code "[$p] the invocation itself does not trap (200)" 200 -X POST --data-binary 'go' "$B/v1/cas:refused"
   body "[$p] the guest sees unsupported-consistency" "unsupported-consistency" -X POST --data-binary 'go' "$B/v1/cas:refused"
   code "[$p] set-at-if wrote nothing (404)" 404 "$B/v1/cas/refused"
@@ -105,7 +106,7 @@ body "discovery advertises conditional" '"consistency":"conditional"' "$B/.well-
 # (7) default env: object-cas still advertised, obj.setAtIf still byte-identical.
 body "default host still advertises object-cas" '"object-cas"' "$B/.well-known/restact"
 code "[default] deploy cas:swap" 201 -X POST -H 'Content-Type: text/javascript' \
-  --data-binary "$CAS_SWAP" "$B/v1/modules?verb=cas:swap&kind=action&lang=text/javascript"
+  --data-binary "$CAS_SWAP" "$B/v1/modules?verb=cas:swap&kind=action&lang=text/javascript&$WALL"
 body "[default] CAS create-if-absent"    "ok"  -X POST --data '{"exp":null,"val":"A"}' "$B/v1/cas:swap"
 body "[default] cas/slot is A"           '"v":"A"' "$B/v1/cas/slot"
 body "[default] CAS matching-value swap" "ok"  -X POST --data '{"exp":"A","val":"B"}' "$B/v1/cas:swap"

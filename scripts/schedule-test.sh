@@ -32,6 +32,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-schedule.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
@@ -71,9 +72,9 @@ PEEK='function invoke(i){ return "f"; }'
 deploy_targets() {
   local p="$1"
   code "[$p] deploy npc:tick (action)" 201 -X POST -H 'Content-Type: text/javascript' \
-    --data-binary "$TICK" "$B/v1/modules?verb=npc:tick&kind=action&lang=text/javascript"
+    --data-binary "$TICK" "$B/v1/modules?verb=npc:tick&kind=action&lang=text/javascript&$WALL"
   code "[$p] deploy npc:peek (function)" 201 -X POST -H 'Content-Type: text/javascript' \
-    --data-binary "$PEEK" "$B/v1/modules?verb=npc:peek&kind=function&lang=text/javascript"
+    --data-binary "$PEEK" "$B/v1/modules?verb=npc:peek&kind=function&lang=text/javascript&$WALL"
 }
 
 # The current firing count on `npc` (0 when the object doesn't exist yet).
@@ -200,7 +201,7 @@ if command -v openssl >/dev/null 2>&1; then
   start_host RESTACT_JWT_SECRET="$SECRET" || exit 1
   code "deploy npc:tick (alice)" 201 -X POST -H 'Content-Type: text/javascript' \
     -H "Authorization: Bearer $ALICE" --data-binary "$TICK" \
-    "$B/v1/modules?verb=npc:tick&kind=action&lang=text/javascript"
+    "$B/v1/modules?verb=npc:tick&kind=action&lang=text/javascript&$WALL"
   code "anonymous registration under auth -> 401" 401 -X POST -H "$JA" \
     -d '{"target":"npc:tick","intervalSeconds":1}' "$B/v1/schedules"
   AREG="$(curl -gs -X POST -H "$JA" -H "Authorization: Bearer $ALICE" \
@@ -218,7 +219,7 @@ if command -v openssl >/dev/null 2>&1; then
   bcount() { curl -gs -H "$BH" "$B/v1/bnpc" | sed -n 's/.*"count":"\([0-9]*\)".*/\1/p'; }
   bcount0() { local c; c="$(bcount)"; echo "${c:-0}"; }
   code "deploy bnpc:tick (bob)" 201 -X POST -H 'Content-Type: text/javascript' -H "$BH" \
-    --data-binary "$TICK" "$B/v1/modules?verb=bnpc:tick&kind=action&lang=text/javascript"
+    --data-binary "$TICK" "$B/v1/modules?verb=bnpc:tick&kind=action&lang=text/javascript&$WALL"
   code "alice PUT secret/1 (read: owner only)" 204 -X PUT -H "$JA" -H "$AH" \
     -d '{"s":"v","$policy":{"read":["owner"]}}' "$B/v1/secret/1"
   code "bob registering on alice's unreadable object -> 404" 404 -X POST -H "$JA" -H "$BH" \

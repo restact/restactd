@@ -37,6 +37,7 @@ start_host() {
 stop_host() { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; HOST=; }
 
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 
 say "Building host + demo"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
@@ -44,7 +45,7 @@ cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
 
 say "First host — upload persist:echo (data dir = $DATA)"
 start_host || { echo "host did not start; see $LOG"; exit 2; }
-code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=persist:echo")
+code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=persist:echo&$WALL")
 [ "$code" = "201" ] && ok "uploaded persist:echo (201)" || bad "upload failed (HTTP $code)"
 got=$(curl -gs -X POST --data-binary 'echo durable' "$B/v1/persist:echo")
 [ "$got" = "durable" ] && ok "invoke before restart -> '$got'" || bad "invoke before restart -> '$got'"

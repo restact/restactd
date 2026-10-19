@@ -183,7 +183,7 @@ run_forge_loop_demo() {
 
   # -- deploy_verb: forge library:totalPages, an object-reads-only JS function --------
   mcp_req tools/call "$(jq -nc --arg src "$TOTAL_PAGES_JS" \
-    '{name:"deploy_verb", arguments:{object:"library", verb:"totalPages", kind:"function", source:$src}}')"
+    '{name:"deploy_verb", arguments:{object:"library", verb:"totalPages", kind:"function", source:$src, wall_ms:30000}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1 \
       && printf '%s' "$BODY" | grep -q "library:totalPages" && printf '%s' "$BODY" | grep -q "library__totalPages"; then
     ok "deploy_verb library:totalPages: success, result names the route and the new tool library__totalPages"

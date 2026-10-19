@@ -81,7 +81,7 @@ stop_host2() {
 # /v1/modules call parameterized on an explicit base URL, needed to seed host B in round 4.
 deploy_js_at() {
   local base="$1" route="$2" kind="$3" calls="$4" bearer="$5" src="$6"
-  local url="$base/v1/modules?verb=$route&kind=$kind&lang=text/javascript"
+  local url="$base/v1/modules?verb=$route&kind=$kind&lang=text/javascript&wall_ms=30000"
   [ -n "$calls" ] && url="$url&calls=$calls"
   local args=(-gs -w $'\n%{http_code}' -X POST -H 'content-type: text/javascript' --data-binary "$src" "$url")
   [ -n "$bearer" ] && args+=(-H "authorization: Bearer $bearer")
@@ -517,7 +517,7 @@ run_multihost_anonymous_round() {
 
   # -- assert 11: deploy_verb's optional host arg lands the verb on THAT host, not the default one --
   mcp_req tools/call "$(jq -nc --arg src 'function invoke() { return { landed: "beta" }; }' \
-    '{name:"deploy_verb", arguments:{object:"forge", verb:"stamp", kind:"function", source:$src, host:"beta"}}')"
+    '{name:"deploy_verb", arguments:{object:"forge", verb:"stamp", kind:"function", source:$src, wall_ms:30000, host:"beta"}}')"
   if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '.result.isError != true' >/dev/null 2>&1; then
     ok "deploy_verb forge:stamp with host:beta: success"
   else

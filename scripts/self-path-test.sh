@@ -39,6 +39,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-self-path.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
@@ -92,10 +93,10 @@ matrix() {
   local p="$1"
 
   say "[$p] deploy the self-path verbs (functions — a pure read is not a side effect)"
-  code "[$p] deploy sp/{id}:where"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/v1/modules?verb=sp/%7Bid%7D:where&kind=function&lang=text/javascript"
-  code "[$p] deploy ws/{id}/pages/{id}:deep" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/v1/modules?verb=ws/%7Bid%7D/pages/%7Bid%7D:deep&kind=function&lang=text/javascript"
-  code "[$p] deploy :rootless (unbound)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/v1/modules?verb=:rootless&kind=function&lang=text/javascript"
-  code "[$p] deploy sp/{id}:nogrant (object=deny)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/v1/modules?verb=sp/%7Bid%7D:nogrant&kind=function&lang=text/javascript&object=deny"
+  code "[$p] deploy sp/{id}:where"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/v1/modules?verb=sp/%7Bid%7D:where&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy ws/{id}/pages/{id}:deep" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/v1/modules?verb=ws/%7Bid%7D/pages/%7Bid%7D:deep&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy :rootless (unbound)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/v1/modules?verb=:rootless&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy sp/{id}:nogrant (object=deny)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/v1/modules?verb=sp/%7Bid%7D:nogrant&kind=function&lang=text/javascript&object=deny&$WALL"
 
   say "[$p] the value is the CONCRETE invoked object, not the deployed route pattern"
   exact "[$p] sp/a1 reads sp/a1" '{"p":"sp/a1"}' "$B/v1/sp/a1:where"
@@ -116,27 +117,27 @@ matrix() {
   code "[$p] seed note/n1"          204 -X PUT -H 'Content-Type: application/json' --data '{"title":"hello"}' "$B/v1/note/n1"
   code "[$p] seed note/n1/blocks/b1" 204 -X PUT -H 'Content-Type: application/json' --data '{"text":"one"}' "$B/v1/note/n1/blocks/b1"
   code "[$p] seed note/n1/blocks/b2" 204 -X PUT -H 'Content-Type: application/json' --data '{"text":"two"}' "$B/v1/note/n1/blocks/b2"
-  code "[$p] deploy note/{id}:addr" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$ADDR" "$B/v1/modules?verb=note/%7Bid%7D:addr&kind=function&lang=text/javascript"
+  code "[$p] deploy note/{id}:addr" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$ADDR" "$B/v1/modules?verb=note/%7Bid%7D:addr&kind=function&lang=text/javascript&$WALL"
   body "[$p] getAt(self) reads the bound object's own property" '"title":"hello"' "$B/v1/note/n1:addr"
   body "[$p] query(self + \"/\") scopes the subtree" '"note/n1/blocks/b1"' "$B/v1/note/n1:addr"
   body "[$p] …both children"                        '"note/n1/blocks/b2"' "$B/v1/note/n1:addr"
   # An ACTION writes its own address to a foreign object — the stored-self-reference
   # replacement, proven durable through the data plane rather than the verb's return.
-  code "[$p] deploy sp/{id}:stamp (action)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$STAMP" "$B/v1/modules?verb=sp/%7Bid%7D:stamp&kind=action&lang=text/javascript"
+  code "[$p] deploy sp/{id}:stamp (action)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$STAMP" "$B/v1/modules?verb=sp/%7Bid%7D:stamp&kind=action&lang=text/javascript&$WALL"
   code "[$p] invoke sp/c3:stamp" 200 -X POST -H 'Content-Type: text/plain' --data 'w1' "$B/v1/sp/c3:stamp"
   body "[$p] the action wrote its own concrete path" '"saw":"sp/c3"' "$B/v1/witness/w1"
 
   say "[$p] per-FRAME under composition — a composed-into verb sees its OWN object"
-  code "[$p] deploy inner/{id}:report" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$INNER" "$B/v1/modules?verb=inner/%7Bid%7D:report&kind=function&lang=text/javascript"
-  code "[$p] deploy outer/{id}:both"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$OUTER" "$B/v1/modules?verb=outer/%7Bid%7D:both&kind=function&lang=text/javascript&calls=inner/i9:report"
+  code "[$p] deploy inner/{id}:report" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$INNER" "$B/v1/modules?verb=inner/%7Bid%7D:report&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy outer/{id}:both"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$OUTER" "$B/v1/modules?verb=outer/%7Bid%7D:both&kind=function&lang=text/javascript&calls=inner/i9:report&$WALL"
   exact "[$p] each frame reports its own bound object" '{"outer":"outer/o7","inner":"inner/i9"}' "$B/v1/outer/o7:both"
 
   say "[$p] accessor dispatch resolves to the concrete object"
-  code "[$p] deploy acc/{id}:get" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/v1/modules?verb=acc/%7Bid%7D:get&kind=function&lang=text/javascript"
+  code "[$p] deploy acc/{id}:get" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$WHERE" "$B/v1/modules?verb=acc/%7Bid%7D:get&kind=function&lang=text/javascript&$WALL"
   exact "[$p] GET /v1/acc/x1 dispatches and reads acc/x1" '{"p":"acc/x1"}' "$B/v1/acc/x1"
 
   say "[$p] a lifecycle hook reads the MUTATED object, not its registration pattern"
-  code "[$p] deploy hk/{id}:onCreate" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$HOOK" "$B/v1/modules?verb=hk/%7Bid%7D:onCreate&kind=action&lang=text/javascript"
+  code "[$p] deploy hk/{id}:onCreate" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$HOOK" "$B/v1/modules?verb=hk/%7Bid%7D:onCreate&kind=action&lang=text/javascript&$WALL"
   code "[$p] PUT hk/z1 (fires onCreate)" 204 -X PUT -H 'Content-Type: application/json' --data '{"v":"1"}' "$B/v1/hk/z1"
   body "[$p] the hook saw hk/z1" '"saw":"hk/z1"' "$B/v1/hookwitness"
 }
@@ -165,7 +166,7 @@ else
   A=(-H "Authorization: Bearer $(mint alice)")
   BOB=(-H "Authorization: Bearer $(mint bob)")
   RAO='function invoke(i){ return JSON.stringify({p: obj.path(), as: caller.subject()}); }'
-  code "alice deploys rao/{id}:where runs_as=owner" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/v1/modules?verb=rao/%7Bid%7D:where&kind=function&lang=text/javascript&runs_as=owner&exec=public"
+  code "alice deploys rao/{id}:where runs_as=owner" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$RAO" "$B/v1/modules?verb=rao/%7Bid%7D:where&kind=function&lang=text/javascript&runs_as=owner&exec=public&$WALL"
   # bob invokes: the principal becomes alice (setuid), the bound object stays bob's URL.
   exact "bob's invoke runs as alice but reads rao/x1" '{"p":"rao/x1","as":"alice"}' "${BOB[@]}" "$B/v1/rao/x1:where"
   exact "alice's own invoke reads rao/x2"             '{"p":"rao/x2","as":"alice"}' "${A[@]}"  "$B/v1/rao/x2:where"

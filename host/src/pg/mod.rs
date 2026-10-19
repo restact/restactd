@@ -472,6 +472,12 @@ async fn connect_pool_with_retry(
     Err(last)
 }
 
+/// Parse `RESTACT_PG_ALLOW_PLAINTEXT` (restact#416): `1`/`true`/`on`/`yes` allow;
+/// unset or `0`/`false`/`off`/`no` refuse; anything else is an error.
+fn plaintext_optout() -> io::Result<bool> {
+    crate::env_switch("RESTACT_PG_ALLOW_PLAINTEXT").map_err(io::Error::other)
+}
+
 /// Parse the DSN and apply the host connection policy (ADR-0050): fail-safe TLS — no
 /// SILENT plaintext downgrade — plus a server-side `statement_timeout`.
 ///
@@ -479,7 +485,7 @@ async fn connect_pool_with_retry(
 /// idempotency results) crosses this link, so we never transmit it in plaintext by
 /// accident. If the DSN names no `sslmode`, default to `require` (encrypt; refuse a
 /// plaintext-only server). The plaintext-permitting modes (`disable`/`allow`/`prefer`)
-/// are refused unless `RESTACT_PG_ALLOW_PLAINTEXT` is set — the local-loopback / dev /
+/// are refused unless `RESTACT_PG_ALLOW_PLAINTEXT` is true (`1`/`true`/`on`/`yes`) — the local-loopback / dev /
 /// CI case (a throwaway `postgres:16` offers no TLS), where we then default to `prefer`
 /// so the connection still succeeds. `require` encrypts but does NOT verify the server
 /// certificate; `verify-full` (with a CA) is recommended for MITM protection.
@@ -488,7 +494,7 @@ async fn connect_pool_with_retry(
 /// write OR an advisory-lock acquire waiting too long on a contended key — so a wedged
 /// operation can't pin a connection or stall a hot key cluster-wide forever.
 fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
-    let allow_plaintext = std::env::var("RESTACT_PG_ALLOW_PLAINTEXT").is_ok();
+    let allow_plaintext = plaintext_optout()?;
     let mut opts = PgConnectOptions::from_str(url).map_err(to_io)?;
     if !url.contains("sslmode=") {
         opts = opts.ssl_mode(if allow_plaintext { PgSslMode::Prefer } else { PgSslMode::Require });
@@ -554,6 +560,36 @@ mod tests {
         std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
         let o = connect_options("postgres://u:p@h/db").expect("opt-out permits");
         assert!(matches!(o.get_ssl_mode(), PgSslMode::Prefer));
+        std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
+    }
+
+    /// restact#416: `RESTACT_PG_ALLOW_PLAINTEXT` is parsed, not merely present.
+    /// `1`/`true`/`on`/`yes` (trimmed, case-insensitive) allow; `0`/`false`/`off`/`no`
+    /// refuse like unset; any other value refuses with an error naming the variable.
+    #[test]
+    fn plaintext_optout_is_parsed_not_just_present() {
+        let _g = ENV_LOCK.lock().expect("env lock");
+        let url = "postgres://u:p@h/db?sslmode=disable";
+        for v in ["1", "true", "on", "yes", " TRUE ", "On", "YES"] {
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", v);
+            assert!(connect_options(url).is_ok(), "{v:?} must allow plaintext");
+        }
+        for v in ["0", "false", "off", "no", " 0 ", "FALSE", "Off"] {
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", v);
+            assert!(connect_options(url).is_err(), "{v:?} must refuse plaintext");
+            let o = connect_options("postgres://u:p@h/db").expect("no sslmode defaults to require");
+            assert!(matches!(o.get_ssl_mode(), PgSslMode::Require), "{v:?} must default to require");
+        }
+        for v in ["", "  ", "2", "enabled", "maybe", "tru"] {
+            std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", v);
+            for u in [url, "postgres://u:p@h/db", "postgres://u:p@h/db?sslmode=verify-full"] {
+                let e = connect_options(u).expect_err(&format!("{v:?} must refuse ({u})"));
+                assert!(
+                    e.to_string().contains("RESTACT_PG_ALLOW_PLAINTEXT"),
+                    "{v:?}: the error names the variable: {e}"
+                );
+            }
+        }
         std::env::remove_var("RESTACT_PG_ALLOW_PLAINTEXT");
     }
 

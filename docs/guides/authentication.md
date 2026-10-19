@@ -171,7 +171,7 @@ Every verb runs as the caller who invoked it. The host checks the verb's `execut
 
 ## Verify tokens from an identity provider
 
-For production, have restactd verify RS256 or ES256 tokens against your provider's published keys. Set all three of the following. OIDC needs all three variables, and the JWKS URL must be `https://` (plain `http://` only to a loopback address). Confirm the boot line `auth: OIDC/JWKS verification enabled …`.
+For production, have restactd verify RS256 or ES256 tokens against your provider's published keys. Set all three of the following. All three variables are required: setting only some of them (or any to an empty value) refuses boot and names what is missing. The JWKS URL must be `https://` (plain `http://` only to a loopback address). Confirm the boot line `auth: OIDC/JWKS verification enabled …`.
 
 | Variable | Meaning |
 |---|---|

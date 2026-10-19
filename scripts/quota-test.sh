@@ -31,6 +31,7 @@ code() { # code <desc> <want> <curl-args...>
 }
 
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 
 say "Build + start host (RESTACT_QUOTA_CALLS=3)"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
@@ -55,7 +56,7 @@ case "$body4" in *'"restact_code":"quota"'*) ok "over-quota body carries restact
 code "data-plane PUT over quota -> 429" 429 -X PUT -H 'content-type: application/json' -d '{"a":"b"}' "$B/v1/qobj/1"
 # MOD-D1: a wasm DEPLOY is metered too — an over-quota tenant can't keep deploying
 # verbs (denial-of-wallet / disk exhaustion), just like data-plane writes.
-code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=qd:op"
+code "wasm deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=qd:op&$WALL"
 
 # Windowed quota (ADR-0057): with RESTACT_QUOTA_WINDOW_SECS set, a tripped tenant
 # recovers once the window elapses (lazy reset — no restart / admin reset needed),
