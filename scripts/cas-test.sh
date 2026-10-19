@@ -39,6 +39,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-cas.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
@@ -126,8 +127,8 @@ matrix() {
   esac
 
   say "[$p] verb-tier CAS via obj.setAtIf"
-  code "[$p] deploy cas:swap"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_SWAP"   "$B/v1/modules?verb=cas:swap&kind=action&lang=text/javascript"
-  code "[$p] deploy cas:append" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_APPEND" "$B/v1/modules?verb=cas:append&kind=action&lang=text/javascript"
+  code "[$p] deploy cas:swap"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_SWAP"   "$B/v1/modules?verb=cas:swap&kind=action&lang=text/javascript&$WALL"
+  code "[$p] deploy cas:append" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_APPEND" "$B/v1/modules?verb=cas:append&kind=action&lang=text/javascript&$WALL"
   # create-if-absent (exp=null), then a matching swap, then a stale swap → 412.
   body "[$p] CAS create-if-absent"        "ok"  -X POST --data '{"exp":null,"val":"A"}' "$B/v1/cas:swap"
   body "[$p] cas/slot is A"               '"v":"A"' "$B/v1/cas/slot"
@@ -155,7 +156,7 @@ matrix() {
   # therefore void. One cell of the matrix was uncovered — verb-tier CAS,
   # concurrent, under isolation — and it is where the guarantee is false.
   say "[$p] verb-tier CAS under CONCURRENCY (obj.setAtIf runs where the VERB runs)"
-  code "[$p] deploy cas:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_CONC" "$B/v1/modules?verb=cas:conc&kind=action&lang=text/javascript"
+  code "[$p] deploy cas:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$CAS_CONC" "$B/v1/modules?verb=cas:conc&kind=action&lang=text/javascript&$WALL"
   local n=8 codes bad5xx=0 c
   codes="$(concurrent_posts cas:conc "$n" c)"
   for c in $codes; do case "$c" in 5*) bad5xx=$((bad5xx+1));; esac; done
@@ -203,7 +204,7 @@ matrix() {
   say "[$p] a concurrent write storm must not open a \$policy gate"
   code "[$p] PUT pol/conc with delete=sub:nobody" 204 -X PUT -H 'Content-Type: application/json' --data '{"a":"1","$policy":{"delete":["sub:nobody"]}}' "$B/v1/pol/conc"
   code "[$p] DELETE pol/conc denied" 403 -X DELETE "$B/v1/pol/conc"
-  code "[$p] deploy pol:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$POL_CONC" "$B/v1/modules?verb=pol:conc&kind=action&lang=text/javascript"
+  code "[$p] deploy pol:conc" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$POL_CONC" "$B/v1/modules?verb=pol:conc&kind=action&lang=text/javascript&$WALL"
   local pcodes pbad=0
   pcodes="$(concurrent_posts pol:conc "$n" g)"
   for c in $pcodes; do case "$c" in 5*) pbad=$((pbad+1));; esac; done

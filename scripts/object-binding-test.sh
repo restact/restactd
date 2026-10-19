@@ -22,6 +22,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 RENDER=examples/render-html/target/wasm32-wasip1/release/render_html.wasm
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-objbind.log"
 
@@ -73,7 +74,7 @@ gate_checks() {
   body "[$m] discovery advertises object-binding feature" '"object-binding"' -X GET "$B/.well-known/restact"
   case "$m" in
     implicit)
-      code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=zzz:yyy&kind=action"
+      code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=zzz:yyy&kind=action&$WALL"
       code "[$m] GET zzz -> 404 (no auto-create)" 404 -X GET "$B/v1/zzz"
       # Implicit DELETE removes data only — a verb on the object survives.
       code "[$m] PUT zzz data -> 204"             204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/zzz"
@@ -82,7 +83,7 @@ gate_checks() {
       code "[$m] verb zzz:yyy survives delete"    200 -X GET "$B/v1/zzz:yyy/code"
       ;;
     auto-create)
-      code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=aaa:do&kind=action"
+      code "[$m] deploy on missing object -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=aaa:do&kind=action&$WALL"
       code "[$m] GET aaa -> 200 (materialized)"   200 -X GET "$B/v1/aaa"
       body "[$m] aaa is listed in GET /v1"        '"aaa"' -X GET "$B/v1"
       # Coupled DELETE cascades to the bound verb.
@@ -91,13 +92,13 @@ gate_checks() {
       code "[$m] verb aaa:do cascade-deleted"     404 -X GET "$B/v1/aaa:do/code"
       ;;
     strict)
-      code "[$m] deploy on missing object -> 409" 409 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action"
-      body "[$m] 409 carries object-binding code" "object-binding" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action"
+      code "[$m] deploy on missing object -> 409" 409 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action&$WALL"
+      body "[$m] 409 carries object-binding code" "object-binding" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action&$WALL"
       code "[$m] create object first -> 204"      204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/sss"
-      code "[$m] deploy now succeeds -> 201"      201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action"
-      code "[$m] re-deploy still 201"             201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action"
-      code "[$m] second verb on same object 201"  201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:two&kind=action"
-      code "[$m] unbound verb is exempt -> 201"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=:bulk&kind=action"
+      code "[$m] deploy now succeeds -> 201"      201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action&$WALL"
+      code "[$m] re-deploy still 201"             201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:do&kind=action&$WALL"
+      code "[$m] second verb on same object 201"  201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=sss:two&kind=action&$WALL"
+      code "[$m] unbound verb is exempt -> 201"   201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=:bulk&kind=action&$WALL"
       ;;
   esac
 }
@@ -107,7 +108,7 @@ gate_checks() {
 core_smoke() {
   local m="$1"
   code "[$m] create backing object"     204 -X PUT -H "$JA" -d '{"seed":"1"}' "$B/v1/core"
-  code "[$m] deploy core:echo (action)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=core:echo&kind=action"
+  code "[$m] deploy core:echo (action)" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=core:echo&kind=action&$WALL"
   body "[$m] invoke core:echo"          "hi" -X POST --data-binary 'echo hi' "$B/v1/core:echo"
   code "[$m] data-plane PUT -> 204"     204 -X PUT -H "$JA" -d '{"k":"v"}' "$B/v1/cobj"
   body "[$m] data-plane GET"            '"k"' -X GET "$B/v1/cobj"
@@ -139,24 +140,24 @@ fresh_key_gate() {
 
   # --- a concrete route: gated on the object it binds to --------------------
   code "[$L] alice creates+owns hq/one"          204 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/hq/one"
-  code "[$L] bob fresh key on alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one:evil&kind=action"
-  body "[$L] 403 carries forbidden code"         '"restact_code":"forbidden"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one:evil&kind=action"
-  code "[$L] bob squats an absent deeper object -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one/pages/p1:evil&kind=action"
+  code "[$L] bob fresh key on alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one:evil&kind=action&$WALL"
+  body "[$L] 403 carries forbidden code"         '"restact_code":"forbidden"' -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one:evil&kind=action&$WALL"
+  code "[$L] bob squats an absent deeper object -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one/pages/p1:evil&kind=action&$WALL"
   code "[$L] nothing was registered -> 404"      404 -X GET "$B/v1/hq/one:evil/code"
-  code "[$L] alice (owner) may define -> 201"    201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one:ok&kind=action"
+  code "[$L] alice (owner) may define -> 201"    201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=hq/one:ok&kind=action&$WALL"
 
   # --- wildcard-rooted engine verbs: gated on the CONCRETE ancestor ---------
-  code "[$L] wildcard before its root exists -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action"
+  code "[$L] wildcard before its root exists -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action&$WALL"
   code "[$L] alice creates+owns the root ws"     204 -H "$AH" -X PUT -H "$JA" -d '{"kind":"root"}' "$B/v1/ws"
-  code "[$L] root owner deploys ws/{id}:pageView -> 201" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action&exec=public"
-  code "[$L] bob's wildcard on the same root -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:evilView&kind=action"
-  code "[$L] bob's DEEP wildcard, same ancestor -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}/pages/{id}/blocks/{id}:evilCell&kind=action"
-  code "[$L] LEADING wildcard owns nothing -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:evil&kind=action"
+  code "[$L] root owner deploys ws/{id}:pageView -> 201" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action&exec=public&$WALL"
+  code "[$L] bob's wildcard on the same root -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:evilView&kind=action&$WALL"
+  code "[$L] bob's DEEP wildcard, same ancestor -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}/pages/{id}/blocks/{id}:evilCell&kind=action&$WALL"
+  code "[$L] LEADING wildcard owns nothing -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:evil&kind=action&$WALL"
 
   # --- the mechanism stays usable ------------------------------------------
   code "[$L] bob creates his own workspace"      204 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/ws/bobws"
   body "[$L] the engine verb resolves on it"     "hi" -H "$BH" -X POST --data-binary 'echo hi' "$B/v1/ws/bobws:pageView"
-  code "[$L] bob may extend his OWN object -> 201" 201 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/bobws:mine&kind=action"
+  code "[$L] bob may extend his OWN object -> 201" 201 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/bobws:mine&kind=action&$WALL"
   stop_host
 }
 
@@ -182,17 +183,17 @@ if command -v openssl >/dev/null 2>&1; then
   start_host - RESTACT_JWT_SECRET="$SECRET" || true
   AH="Authorization: Bearer $(mint alice)"
   body "[default/auth] discovery advertises objectBinding=strict" '"objectBinding":"strict"' -X GET "$B/.well-known/restact"
-  code "[default/auth] deploy on a missing object -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/none:do&kind=action"
+  code "[default/auth] deploy on a missing object -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/none:do&kind=action&$WALL"
   grep -q 'RESTACT_OBJECT_BINDING' "$LOG" && bad "[default/auth] no binding warning expected" || ok "[default/auth] no binding warning"
   # ADR-0113 §2.4 matrix under the default (two principals): foreign 403, a
   # leading-wildcard route 409 for everyone, DELETE cascade, and bob's declaration refused.
   BH="Authorization: Bearer $(mint bob)"
   code "[default/auth] alice creates+owns dflt/one"          204 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/dflt/one"
-  code "[default/auth] bob deploys onto alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/one:evil&kind=action"
-  code "[default/auth] alice (owner) deploys -> 201"          201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/one:ok&kind=action"
-  code "[default/auth] leading-wildcard route -> 409 even for alice" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:x&kind=action"
+  code "[default/auth] bob deploys onto alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/one:evil&kind=action&$WALL"
+  code "[default/auth] alice (owner) deploys -> 201"          201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/one:ok&kind=action&$WALL"
+  code "[default/auth] leading-wildcard route -> 409 even for alice" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:x&kind=action&$WALL"
   code "[default/auth] alice creates+owns dflt/two"          204 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/dflt/two"
-  code "[default/auth] alice deploys dflt/two:v -> 201"      201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/two:v&kind=action"
+  code "[default/auth] alice deploys dflt/two:v -> 201"      201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/two:v&kind=action&$WALL"
   code "[default/auth] bob's PUT props under alice's tree -> 403" 403 -H "$BH" -X PUT -H "$JA" -d '[{"name":"p"}]' "$B/v1/dflt/two:v/props"
   code "[default/auth] alice DELETEs dflt/one -> 204"        204 -H "$AH" -X DELETE "$B/v1/dflt/one"
   code "[default/auth] DELETE cascaded to dflt/one:ok -> 404" 404 -X GET "$B/v1/dflt/one:ok/code"
@@ -216,13 +217,13 @@ say "auto-create object minting is quota-bounded (SEC-3 / R-1)"
 # (no double-charge for the mint), so objects can't be squatted unbounded even via
 # valid components. QUOTA_CALLS=2 → 2 deploys, then 429.
 start_host auto-create RESTACT_QUOTA_CALLS=2 || true
-code "[quota] mint o1 (1st) -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v&kind=action"
-code "[quota] mint o2 (2nd) -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o2:v&kind=action"
-code "[quota] mint o3 over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o3:v&kind=action"
+code "[quota] mint o1 (1st) -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v&kind=action&$WALL"
+code "[quota] mint o2 (2nd) -> 201" 201 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o2:v&kind=action&$WALL"
+code "[quota] mint o3 over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o3:v&kind=action&$WALL"
 code "[quota] o3 object NOT minted -> 404" 404 -X GET "$B/v1/o3"
 # Over quota, even a re-deploy onto an existing object is refused — MOD-D1 meters every
 # deploy, not just object mints.
-code "[quota] re-deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v2&kind=action"
+code "[quota] re-deploy over quota -> 429" 429 -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=o1:v2&kind=action&$WALL"
 
 say "Parity: the same matrix under process isolation (ADR-0019)"
 for mode in implicit auto-create strict; do

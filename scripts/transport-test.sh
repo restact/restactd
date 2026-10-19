@@ -23,6 +23,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"
 
 PORT=$RESTACT_TEST_PORT
 B=localhost:$PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-transport.log"
 JS_RUNNER=examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm
 
@@ -55,7 +56,7 @@ POKE='function invoke(i){ obj.setAt("witness/"+i, "saw", "1"); return "ok"; }'
 csrf_matrix() {  # $1 label, $2... extra curl args (identity header etc.)
   local p="$1"; shift
   say "[$p] deploy a side-effecting action"
-  code "[$p] deploy tx/{id}:poke" 201 "$@" -X POST -H 'Content-Type: text/javascript' --data-binary "$POKE" "$B/v1/modules?verb=tx/%7Bid%7D:poke&kind=action&lang=text/javascript"
+  code "[$p] deploy tx/{id}:poke" 201 "$@" -X POST -H 'Content-Type: text/javascript' --data-binary "$POKE" "$B/v1/modules?verb=tx/%7Bid%7D:poke&kind=action&lang=text/javascript&$WALL"
   say "[$p] cross-site unsafe request: refused, no side effect"
   code "[$p] cross-site text/plain POST -> 403" 403 "$@" -X POST -H 'Origin: http://evil.example' -H 'Sec-Fetch-Site: cross-site' -H 'Content-Type: text/plain' --data 'bad' "$B/v1/tx/a:poke"
   code "[$p] the refused POST left no witness" 404 "$@" "$B/v1/witness/bad"

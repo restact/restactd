@@ -26,6 +26,7 @@ PORT_A="$RESTACT_TEST_PORT"; PORT_B="${RESTACT_TEST_PORT_B:-$((RESTACT_TEST_PORT
 test_host_preflight "$PORT_A"; test_host_preflight "$PORT_B"
 A=127.0.0.1:$PORT_A
 B=127.0.0.1:$PORT_B
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 SECRET="restact-pg-test-secret"
 PG_CONTAINER=""
 # The throwaway postgres:16 offers no TLS; the host now refuses a plaintext/downgradeable
@@ -386,7 +387,7 @@ start_two || exit 2
 # Deploy a fresh JS verb on node A (a deploy NEITHER node had at startup).
 dep=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" \
   -H 'Content-Type: text/javascript' --data-binary 'function invoke(i){return "xn:"+i;}' \
-  "$A/v1/modules?verb=xnode:echo&kind=function&lang=text/javascript")
+  "$A/v1/modules?verb=xnode:echo&kind=function&lang=text/javascript&$WALL")
 [ "$dep" = "201" ] && ok "deployed xnode:echo on node A (HTTP $dep)" || bad "deploy on A returned $dep"
 
 # Give the NOTIFY → LISTEN → reload a moment, then invoke on node B.
@@ -422,7 +423,7 @@ truncate_all
 start_two RESTACT_CONSISTENCY=atomic-invocation || exit 2
 TRADE='function invoke(i){ obj.set("gold","10"); obj.setAt("vault/1","holder","alice"); if(String(i)==="boom") throw new Error("abort"); return obj.getAt("vault/1","holder")||"none"; }'
 curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
-  --data-binary "$TRADE" "$A/v1/modules?verb=bank:trade&kind=action&lang=text/javascript"
+  --data-binary "$TRADE" "$A/v1/modules?verb=bank:trade&kind=action&lang=text/javascript&$WALL"
 # Trap on A → NEITHER key exists on B (atomic discard of the whole set).
 curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" --data-binary 'boom' "$A/v1/bank:trade"
 bcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/bank")
@@ -455,7 +456,7 @@ truncate_all
 start_two RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 || exit 2
 TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
 curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
-  --data-binary "$TICK" "$A/v1/modules?verb=sch:tick&kind=action&lang=text/javascript"
+  --data-binary "$TICK" "$A/v1/modules?verb=sch:tick&kind=action&lang=text/javascript&$WALL"
 # The target is deployed on BOTH nodes before registering, so both could fire it (the dedup is real).
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/sch:tick/code" \
   || bad "schedule setup: sch:tick did not propagate to B (last HTTP '$POLL_GOT')"
@@ -503,7 +504,7 @@ start_two RESTACT_SUB_MIN_GAP_MS=1 || exit 2
 # A counter-increment action bound to object `subcount` — the subscription target.
 BUMP='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
 curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
-  --data-binary "$BUMP" "$A/v1/modules?verb=subcount:bump&kind=action&lang=text/javascript"
+  --data-binary "$BUMP" "$A/v1/modules?verb=subcount:bump&kind=action&lang=text/javascript&$WALL"
 # ADR-0110: a subscription binds an EXISTING, readable topic object, so `bell/1` is created
 # FIRST and the single event under test is its next write (an onChange).
 curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
@@ -550,7 +551,7 @@ say "Phase H2 (ADR-0110): the read gate skips per node and never consumes the cl
 # unfiltered subscription races it (a delivery that is correct, but not the probe under test).
 BH="Authorization: Bearer $BOB"; AH="Authorization: Bearer $ALICE"
 curl -s -m 10 -o /dev/null -X POST -H "$BH" -H 'Content-Type: text/javascript' \
-  --data-binary "$BUMP" "$A/v1/modules?verb=subbob:bump&kind=action&lang=text/javascript"
+  --data-binary "$BUMP" "$A/v1/modules?verb=subbob:bump&kind=action&lang=text/javascript&$WALL"
 curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/2" -o /dev/null
 bsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
@@ -588,7 +589,7 @@ skiplines=$(cat "$LOGA" "$LOGB" 2>/dev/null | grep -c "delivery skipped by the r
 # A future snapshot-transport fix flips this assertion deliberately.
 DELBUMP='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
 curl -s -m 10 -o /dev/null -X POST -H "$AH" -H 'Content-Type: text/javascript' \
-  --data-binary "$DELBUMP" "$A/v1/modules?verb=subdel:bump&kind=action&lang=text/javascript"
+  --data-binary "$DELBUMP" "$A/v1/modules?verb=subdel:bump&kind=action&lang=text/javascript&$WALL"
 curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' -d '{"k":"v"}' "$A/v1/bell/3" -o /dev/null
 dsub=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$AH" -H 'Content-Type: application/json' \
   -d '{"target":"subdel:bump","topic":"bell/3","event":"onDelete"}' "$A/v1/subscriptions")
@@ -622,7 +623,7 @@ fi
 # DID decide (E, the skipped onChange) must stay final.
 say "Phase H3 (ADR-0110): subscription skip is final across a node restart"
 curl -s -m 10 -o /dev/null -X POST -H "$BH" -H 'Content-Type: text/javascript' \
-  --data-binary "$BUMP" "$A/v1/modules?verb=subbob5:bump&kind=action&lang=text/javascript"
+  --data-binary "$BUMP" "$A/v1/modules?verb=subbob5:bump&kind=action&lang=text/javascript&$WALL"
 curl -sf -m 10 -X PUT -H "$AH" -H 'content-type: application/json' \
   -d '{"v":"0","$policy":{"read":["owner","sub:bob"]}}' "$A/v1/bell/5" -o /dev/null
 h3=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "$BH" -H 'Content-Type: application/json' \
@@ -688,7 +689,7 @@ done
 # idem_release: a keyed action that TRAPS must RELEASE its claim, so a retry with the same
 # key runs again (not a 409 'in progress'). A trapping JS action gives a deterministic error.
 curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
-  --data-binary 'function invoke(i){ throw new Error("nope"); }' "$A/v1/modules?verb=boom:go&kind=action&lang=text/javascript"
+  --data-binary 'function invoke(i){ throw new Error("nope"); }' "$A/v1/modules?verb=boom:go&kind=action&lang=text/javascript&$WALL"
 ir1=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/v1/boom:go")
 ir2=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $ALICE" -H "Idempotency-Key: rel1" "$A/v1/boom:go")
 { [ "$ir2" != "409" ] && [ "$ir2" = "$ir1" ]; } \
@@ -806,7 +807,7 @@ rdput() { curl -s -m 10 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization:
 rdpost() { curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $2" --data-binary 'x' "$1/v1/rdpg:run"; }
 rdput '["owner"]' >/dev/null
 curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
-  --data-binary 'function invoke(i){return "ok";}' "$A/v1/modules?verb=rdpg:run&kind=action&lang=text/javascript"
+  --data-binary 'function invoke(i){return "ok";}' "$A/v1/modules?verb=rdpg:run&kind=action&lang=text/javascript&$WALL"
 curl -s -m 10 -o /dev/null -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
   -d '{"read":["owner"],"execute":["owner","readers:rdpg/ws"],"write":["owner"]}' "$A/v1/rdpg:run/policy"
 # Wait for B to hold the verb's readers: policy (not merely the deploy: alice owns the verb and
