@@ -187,7 +187,14 @@ ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work d
 
 # The static gates, shared by ci-static and ci so the two lists cannot drift. adr-check stays out:
 # both targets run it LAST, so an ADR typo never hides clippy or test results.
-STATIC_GATES := check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-bindings openapi-validate js-test ci-classify-test ci-workdir-test
+STATIC_GATES := check-toolchain-pin check-old-name check-bin-name check-sdk-wit check-bindings openapi-validate js-test ci-classify-test ci-workdir-test quickjs-watch-selftest
+
+.PHONY: quickjs-watch quickjs-watch-selftest
+quickjs-watch: ## Compare the vendored quickjs-ng version with upstream security advisories (needs gh + network; restact#207)
+	./scripts/quickjs-watch.sh
+
+quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture advisories (restact#207)
+	./scripts/quickjs-watch-selftest.sh
 
 .PHONY: ci-static
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker

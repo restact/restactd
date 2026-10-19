@@ -284,7 +284,7 @@ pub(crate) fn merge_openapi_base(
 
 /// Load the operator-supplied OpenAPI base document named by
 /// `RESTACT_OPENAPI_SPEC` (ADR-0055): `.yaml`/`.yml` parses as YAML (via
-/// `serde_yaml_ng`), anything else as JSON. Returns `Err` on a missing file or a
+/// `serde-saphyr`), anything else as JSON. Returns `Err` on a missing file or a
 /// syntax error — the caller (`serve`) treats that as fatal at startup, mirroring
 /// the `RESTACT_DATABASE_URL` convention; this function itself just reports it.
 pub(crate) fn load_openapi_base(path: &str) -> anyhow::Result<serde_json::Value> {
@@ -292,7 +292,12 @@ pub(crate) fn load_openapi_base(path: &str) -> anyhow::Result<serde_json::Value>
         .with_context(|| format!("cannot read RESTACT_OPENAPI_SPEC file '{path}'"))?;
     let is_yaml = path.ends_with(".yaml") || path.ends_with(".yml");
     if is_yaml {
-        serde_yaml_ng::from_str(&text)
+        // Only `true`/`false` are booleans: serde-saphyr defaults to YAML 1.1 forms, which would
+        // turn an unquoted `yes`, `on` or `Y` (a title, a tag) into a boolean. `Options` is
+        // non-exhaustive, so it is built from the default and assigned.
+        let mut options = serde_saphyr::Options::default();
+        options.strict_booleans = true;
+        serde_saphyr::from_str_with_options(&text, options)
             .with_context(|| format!("cannot parse RESTACT_OPENAPI_SPEC file '{path}' as YAML"))
     } else {
         serde_json::from_str(&text)
@@ -627,5 +632,67 @@ mod tests {
         std::fs::write(&path, "openapi: 3.1.0\ninfo: [unterminated\n").unwrap();
         let err = load_openapi_base(path.to_str().unwrap()).unwrap_err();
         assert!(err.to_string().contains(path.to_str().unwrap()));
+    }
+
+    // --- restact#273: the YAML parser swap is pinned end to end ---------------------------
+
+    const GOLDEN_CORPUS: &[(&str, &str)] = &[
+        ("docs.openapi.yaml", "openapi/examples/docs.openapi.yaml"),
+        ("library.openapi.yaml", "openapi/examples/library.openapi.yaml"),
+        ("netizen.openapi.yaml", "openapi/examples/netizen.openapi.yaml"),
+        ("m5-tests.openapi.yaml", "mcp/tests/fixtures/m5.openapi.yaml"),
+        ("m5-scripts.openapi.yaml", "mcp/scripts/fixtures/m5.openapi.yaml"),
+    ];
+
+    /// Every committed YAML document parses, through the real loader, to the JSON snapshot
+    /// recorded with the pre-swap parser. A replacement parser must reproduce it exactly.
+    #[test]
+    fn yaml_corpus_parses_to_the_committed_golden_json() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for (name, rel) in GOLDEN_CORPUS {
+            let got = load_openapi_base(root.join(rel).to_str().unwrap()).unwrap();
+            let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/yaml-golden")
+                .join(format!("{name}.json"));
+            let want: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&golden_path).unwrap()).unwrap();
+            assert_eq!(got, want, "{rel} no longer parses to {}", golden_path.display());
+        }
+    }
+
+    fn yaml_value(body: &str) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sem.yaml");
+        std::fs::write(&path, body).unwrap();
+        load_openapi_base(path.to_str().unwrap()).unwrap()
+    }
+
+    /// `<<` merge keys expand, and a duplicate key is a startup error rather than last-wins.
+    #[test]
+    fn yaml_merge_keys_merge_and_duplicate_keys_error() {
+        let v = yaml_value("base: &b {x: 1, y: 2}\nderived:\n  <<: *b\n  y: 3\n");
+        assert_eq!(v["derived"], serde_json::json!({"x": 1, "y": 3}));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dup.yaml");
+        std::fs::write(&path, "a: 1\na: 2\n").unwrap();
+        assert!(load_openapi_base(path.to_str().unwrap()).is_err());
+    }
+
+    /// yes/no/on/off are plain strings, not booleans.
+    #[test]
+    fn yaml_12_yes_no_on_off_stay_strings() {
+        let v = yaml_value("e: [yes, no, on, off, y, n]\n");
+        assert_eq!(v["e"], serde_json::json!(["yes", "no", "on", "off", "y", "n"]));
+    }
+
+    /// YAML 1.2: `0o17` is octal 15; a leading-zero `017` is decimal 17 (not octal 15).
+    #[test]
+    fn yaml_12_octal_and_leading_zero_integers() {
+        let v = yaml_value("a: 0o17\nb: 017\n");
+        assert_eq!(v["a"], serde_json::json!(15));
+        // serde-saphyr 1.3 reads a leading-zero decimal through the YAML 1.2 float rule, so it
+        // arrives as 17.0. The value is what is pinned, not the int/float type.
+        assert!(v["b"].is_number());
+        assert_eq!(v["b"].as_f64(), Some(17.0));
     }
 }

@@ -1,0 +1,25 @@
+# Weekly check of the vendored QuickJS C source against upstream's security advisories
+# (restact#207). RustSec does not cover it. Fails the run when an advisory is patched in a
+# quickjs-ng version newer than the one rquickjs-sys vendors.
+name: quickjs-watch
+
+on:
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    name: vendored quickjs-ng vs upstream advisories
+    runs-on: arc-light
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-toolchain
+      - name: compare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make quickjs-watch

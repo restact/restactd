@@ -82,10 +82,10 @@ futures-util = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Parses an operator-supplied `RESTACT_OPENAPI_SPEC` base document when it is
-# `.yaml`/`.yml` (ADR-0055). NOT `serde_yaml` (unmaintained; see `mcp/Cargo.toml`'s
-# WHY comment) — `serde_yaml_ng` is the maintained fork with the same API, already
-# in this workspace's dependency tree via `mcp/`.
-serde_yaml_ng = "0.10"
+# `.yaml`/`.yml` (ADR-0055). NOT `serde_yaml` / `serde_yaml_ng` (both sit on the unmaintained
+# C-port `unsafe-libyaml`, RUSTSEC-2024-0449; see `mcp/Cargo.toml`'s WHY comment) —
+# `serde-saphyr` is pure Rust, close to the YAML 1.2 core schema, and shared with `mcp/`. Pinned to 1.3.x.
+serde-saphyr = { version = "~1.3", default-features = false, features = ["deserialize"] }
 
 # ADR-0100 D1: the instrumentation API, UNCONDITIONAL (unlike `otel`, stage
 # C's exporter feature, which stays off `default`). `tracing-subscriber`'s

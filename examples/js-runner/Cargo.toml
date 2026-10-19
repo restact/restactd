@@ -12,7 +12,7 @@ wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
 # its build script; for the wasm32-wasip2 target it fetches a WASI SDK to
 # cross-compile. (The engine is always bundled — there is no opt-in feature.)
 #
-# Pinned exactly (=0.13.0) and feature-trimmed: this is the untrusted-JS TCB, so
+# Pinned exactly (=0.14.0; vendors quickjs-ng 0.16.2, watched weekly by scripts/quickjs-watch.sh, restact#207) and feature-trimmed: this is the untrusted-JS TCB, so
 # the dep tree must be reproducible (the runner's content hash is its identity —
 # see the committed Cargo.lock) and its surface minimal. `default = ["std"]` is
 # all we want. DO NOT enable `rust-alloc`/`allocator`: they move QuickJS onto the

@@ -1,0 +1,699 @@
+{
+  "components": {
+    "parameters": {
+      "DocId": {
+        "in": "path",
+        "name": "id",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "responses": {
+      "Problem": {
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        },
+        "description": "An RFC 9457 Problem Details error with REST:ACT members."
+      }
+    },
+    "schemas": {
+      "Problem": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string"
+          },
+          "restact_code": {
+            "description": "timeout | cpu-budget | quota | memory-limit | composition-cycle | disallowed-import | not-declared | unsupported-feature | conflict | invalid-input | (registered extensions)",
+            "type": "string"
+          },
+          "restact_grpc_code": {
+            "type": "string"
+          },
+          "restact_verb": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "format": "uri-reference",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "RestactAsyncAccepted": {
+        "properties": {
+          "callId": {
+            "type": "string"
+          },
+          "estimatedDurationSeconds": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "statusUrl": {
+            "format": "uri-reference",
+            "type": "string"
+          }
+        },
+        "required": [
+          "callId",
+          "statusUrl"
+        ],
+        "type": "object"
+      },
+      "RestactObjectPolicy": {
+        "description": "An object's effective object-level policy (ADR-0031), returned by GET /v1/<obj>?meta=policy. Each dimension is a list of canonical subject tokens (public / owner / sub: / role: / scope: / claim:); defaults are filled for any dimension $policy left unset.",
+        "properties": {
+          "delete": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "owner": {
+            "description": "The recorded $owner the `owner` matcher resolves against.",
+            "type": "string"
+          },
+          "read": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "write": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "owner",
+          "read",
+          "write",
+          "delete"
+        ],
+        "type": "object"
+      },
+      "RestactOperation": {
+        "not": {
+          "required": [
+            "result",
+            "error"
+          ]
+        },
+        "properties": {
+          "done": {
+            "type": "boolean"
+          },
+          "error": {
+            "$ref": "#/components/schemas/Problem"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "result": true
+        },
+        "required": [
+          "name",
+          "done"
+        ],
+        "type": "object"
+      }
+    },
+    "x-restact-verbs": {
+      "archive": {
+        "binding": "entity",
+        "capabilities": {
+          "interfaces": [
+            "rest-act:plugin/host"
+          ],
+          "maxDurationSeconds": 5,
+          "networkAccess": "none",
+          "sideEffects": [
+            "storage-tier-change"
+          ],
+          "world": "plugin"
+        },
+        "consistency": "conditional",
+        "description": "Move the document to cold storage.",
+        "idempotent": true,
+        "kind": "action",
+        "name": "archive",
+        "properties": [
+          "code",
+          "policy",
+          "meta"
+        ],
+        "sourceMediaType": "application/wasm"
+      }
+    }
+  },
+  "info": {
+    "summary": "A document store whose objects expose uploaded ACT verbs.",
+    "title": "Docs Service (REST:ACT)",
+    "version": "1.0.0",
+    "x-restact": {
+      "asyncStatusPath": "/operations",
+      "consistency": "conditional",
+      "defaultCapabilities": {
+        "interfaces": [
+          "rest-act:plugin/host"
+        ],
+        "maxComputeUnits": 200000000,
+        "maxDurationSeconds": 2,
+        "maxInputBytes": 1048576,
+        "maxMemoryBytes": 33554432,
+        "maxOutputBytes": 1048576,
+        "networkAccess": "none",
+        "world": "plugin"
+      },
+      "discovery": "/.well-known/restact",
+      "features": [
+        "data-plane",
+        "object-listing",
+        "object-binding",
+        "object-policy",
+        "object-policy-read",
+        "code-management",
+        "composition",
+        "async-operations",
+        "conditional-requests",
+        "collections",
+        "openapi-document"
+      ],
+      "objectBinding": "implicit",
+      "openapi": "/openapi.json",
+      "version": "0.1.0"
+    }
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/:bulkImport": {
+      "post": {
+        "operationId": "bulkImport",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestactAsyncAccepted"
+                }
+              }
+            },
+            "description": "Accepted.",
+            "headers": {
+              "Location": {
+                "schema": {
+                  "format": "uri-reference",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Bulk-import many documents in one call.",
+        "x-restact-verb": {
+          "async": "required",
+          "binding": "unbound",
+          "capabilities": {
+            "interfaces": [
+              "rest-act:plugin/host"
+            ],
+            "maxDurationSeconds": 300,
+            "networkAccess": "none",
+            "sideEffects": [
+              "bulk-write"
+            ],
+            "world": "plugin"
+          },
+          "consistency": "atomic-invocation",
+          "kind": "action",
+          "name": "bulkImport",
+          "requiresFeatures": [
+            "async-operations"
+          ]
+        }
+      }
+    },
+    "/operations/{operationId}": {
+      "delete": {
+        "operationId": "cancelOperation",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestactOperation"
+                }
+              }
+            },
+            "description": "Cancellation requested."
+          }
+        },
+        "summary": "Request cancellation of an asynchronous operation."
+      },
+      "get": {
+        "operationId": "getOperation",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestactOperation"
+                }
+              }
+            },
+            "description": "Operation status."
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Poll an asynchronous operation."
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "operationId",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "/v1": {
+      "get": {
+        "operationId": "listObjects",
+        "parameters": [
+          {
+            "description": "Maximum entries to return (server caps to its own maximum, e.g. 1000).",
+            "in": "query",
+            "name": "pageSize",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Continuation token from a prior response's nextPageToken; resumes after it.",
+            "in": "query",
+            "name": "pageToken",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "nextPageToken": {
+                      "description": "Present only when more readable objects remain; pass it as pageToken to fetch the next page. Absent on the final page (never a silent truncation).",
+                      "type": "string"
+                    },
+                    "objects": {
+                      "items": {
+                        "properties": {
+                          "path": {
+                            "description": "The object's client-addressable path.",
+                            "type": "string"
+                          },
+                          "properties": {
+                            "description": "Count of caller-readable properties on the object. Always at least one — an object with no caller-readable members is omitted from the listing.",
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "path",
+                          "properties"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "objects"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The readable object collection (a page of it)."
+          }
+        },
+        "summary": "List the objects that have stored data and are readable by the caller."
+      }
+    },
+    "/v1/docs/{id}": {
+      "delete": {
+        "operationId": "deleteDoc",
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Delete the object's stored data."
+      },
+      "get": {
+        "operationId": "getDoc",
+        "parameters": [
+          {
+            "description": "Read an out-of-representation metadata facet instead of the object body. `policy` returns the object's effective $policy as subject tokens, gated on manage authority (the object's write policy) — anyone else, or an absent object, gets 404 (no oracle). Omit to read the normal representation.",
+            "in": "query",
+            "name": "meta",
+            "required": false,
+            "schema": {
+              "enum": [
+                "policy"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/RestactObjectPolicy"
+                    },
+                    {
+                      "description": "User-defined members only; $-prefixed system fields are never returned.",
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Discriminated by the `meta` query parameter, NOT by `Accept`: with no `meta`, the object representation (user-defined members only; no $-prefixed system fields); with `?meta=policy`, the object-level policy (RestactObjectPolicy). The reference host returns both as `application/json`. (The draft reserves `application/restact+json` as the native representation media type; the reference host currently emits `application/json`.)"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Read a document's stored representation — or its $policy via ?meta=policy."
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/DocId"
+        }
+      ],
+      "put": {
+        "operationId": "putDoc",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Stored."
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Merge string-valued members (the owner may also set the reserved $policy)."
+      }
+    },
+    "/v1/docs/{id}:archive": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/DocId"
+        }
+      ],
+      "post": {
+        "operationId": "archive",
+        "responses": {
+          "200": {
+            "content": {
+              "application/restact+json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Archived."
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Archive a document.",
+        "x-restact-verb": {
+          "$ref": "#/components/x-restact-verbs/archive"
+        }
+      }
+    },
+    "/v1/docs/{id}:summarize": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/DocId"
+        }
+      ],
+      "post": {
+        "operationId": "summarize",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Send `respond-async` to request a 202 + operation resource.",
+            "in": "header",
+            "name": "Prefer",
+            "required": false,
+            "schema": {
+              "enum": [
+                "respond-async"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "maxSentences": {
+                    "default": 3,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/restact+json": {
+                "schema": {
+                  "properties": {
+                    "summary": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Synchronous summary."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RestactAsyncAccepted"
+                }
+              }
+            },
+            "description": "Accepted for asynchronous execution.",
+            "headers": {
+              "Location": {
+                "description": "URL of the operation resource (mirrors statusUrl).",
+                "schema": {
+                  "format": "uri-reference",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "408": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Summarize a document (may call an LLM; can run asynchronously).",
+        "x-restact-verb": {
+          "async": "optional",
+          "binding": "entity",
+          "callGraph": [
+            {
+              "kind": "function",
+              "verb": "docs:wordCount"
+            }
+          ],
+          "capabilities": {
+            "interfaces": [
+              "rest-act:plugin/host",
+              "rest-act:plugin/compose"
+            ],
+            "maxComputeUnits": 2000000000,
+            "maxDurationSeconds": 30,
+            "networkAccess": "outbound",
+            "sideEffects": [
+              "llm-call"
+            ],
+            "world": "plugin-compose"
+          },
+          "consistency": "conditional",
+          "idempotent": true,
+          "kind": "action",
+          "name": "summarize",
+          "properties": [
+            "code",
+            "policy",
+            "meta"
+          ],
+          "requiresFeatures": [
+            "composition",
+            "async-operations"
+          ],
+          "sourceMediaType": "text/javascript"
+        }
+      }
+    },
+    "/v1/docs/{id}:wordCount": {
+      "get": {
+        "operationId": "wordCount",
+        "responses": {
+          "200": {
+            "content": {
+              "application/restact+json": {
+                "schema": {
+                  "properties": {
+                    "count": {
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The computed count.",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "summary": "Count the words in a document.",
+        "x-restact-verb": {
+          "binding": "entity",
+          "capabilities": {
+            "interfaces": [
+              "rest-act:plugin/host"
+            ],
+            "maxDurationSeconds": 1,
+            "networkAccess": "none",
+            "sideEffects": [],
+            "world": "plugin"
+          },
+          "description": "Deterministic count of whitespace-delimited tokens.",
+          "kind": "function",
+          "name": "wordCount",
+          "properties": [
+            "code",
+            "policy",
+            "meta"
+          ],
+          "sourceMediaType": "application/wasm"
+        }
+      },
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/DocId"
+        }
+      ]
+    }
+  },
+  "servers": [
+    {
+      "url": "https://docs.example.com"
+    }
+  ]
+}

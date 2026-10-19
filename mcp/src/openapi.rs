@@ -387,7 +387,7 @@ fn collect_refs(
 }
 
 /// Sniff the first non-whitespace byte: `{` => JSON, anything else => YAML (see
-/// Cargo.toml's `serde_yaml_ng` WHY comment).
+/// Cargo.toml's `serde-saphyr` WHY comment).
 fn sniff_format(text: &str) -> DocFormat {
     match text.chars().find(|c| !c.is_whitespace()) {
         Some('{') => DocFormat::Json,
@@ -396,12 +396,17 @@ fn sniff_format(text: &str) -> DocFormat {
 }
 
 /// Parse `text` per `sniff_format`. Both parse into the same `serde_json::Value` —
-/// `serde_yaml_ng::from_str` works against any `Deserialize` target, not just its own
+/// `serde_saphyr::from_str` works against any `Deserialize` target, not just its own
 /// `Value` type, so this needs no intermediate conversion.
 fn parse_document(text: &str) -> anyhow::Result<Value> {
     match sniff_format(text) {
         DocFormat::Json => Ok(serde_json::from_str(text)?),
-        DocFormat::Yaml => Ok(serde_yaml_ng::from_str(text)?),
+        DocFormat::Yaml => {
+            // Only `true`/`false` are booleans: yes/no/on/off stay strings (serde-saphyr defaults to YAML 1.1 booleans).
+            let mut o = serde_saphyr::Options::default();
+            o.strict_booleans = true;
+            Ok(serde_saphyr::from_str_with_options(text, o)?)
+        },
     }
 }
 
@@ -1337,5 +1342,53 @@ mod tests {
         let host = HostClient::new(&url, None).unwrap();
         let result = resolve("test-host", None, &host).await.unwrap();
         assert!(result.is_none());
+    }
+
+    // --- restact#273: the YAML parser swap is pinned end to end ---------------------------
+
+    const GOLDEN_CORPUS: &[(&str, &str)] = &[
+        ("docs.openapi.yaml", "openapi/examples/docs.openapi.yaml"),
+        ("library.openapi.yaml", "openapi/examples/library.openapi.yaml"),
+        ("netizen.openapi.yaml", "openapi/examples/netizen.openapi.yaml"),
+        ("m5-tests.openapi.yaml", "mcp/tests/fixtures/m5.openapi.yaml"),
+        ("m5-scripts.openapi.yaml", "mcp/scripts/fixtures/m5.openapi.yaml"),
+    ];
+
+    /// Every committed YAML document parses, through the real loader, to the JSON snapshot
+    /// recorded with the pre-swap parser. A replacement parser must reproduce it exactly.
+    #[test]
+    fn yaml_corpus_parses_to_the_committed_golden_json() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for (name, rel) in GOLDEN_CORPUS {
+            let got = parse_document(&std::fs::read_to_string(root.join(rel)).unwrap()).unwrap();
+            let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/yaml-golden")
+                .join(format!("{name}.json"));
+            let want: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&golden_path).unwrap()).unwrap();
+            assert_eq!(got, want, "{rel} no longer parses to {}", golden_path.display());
+        }
+    }
+
+    fn yaml_value(body: &str) -> serde_json::Value {
+        parse_document(body).unwrap()
+    }
+
+    /// yes/no/on/off are plain strings, not booleans.
+    #[test]
+    fn yaml_12_yes_no_on_off_stay_strings() {
+        let v = yaml_value("e: [yes, no, on, off, y, n]\n");
+        assert_eq!(v["e"], serde_json::json!(["yes", "no", "on", "off", "y", "n"]));
+    }
+
+    /// YAML 1.2: `0o17` is octal 15; a leading-zero `017` is decimal 17 (not octal 15).
+    #[test]
+    fn yaml_12_octal_and_leading_zero_integers() {
+        let v = yaml_value("a: 0o17\nb: 017\n");
+        assert_eq!(v["a"], serde_json::json!(15));
+        // serde-saphyr 1.3 reads a leading-zero decimal through the YAML 1.2 float rule, so it
+        // arrives as 17.0. The value is what is pinned, not the int/float type.
+        assert!(v["b"].is_number());
+        assert_eq!(v["b"].as_f64(), Some(17.0));
     }
 }
