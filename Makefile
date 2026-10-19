@@ -103,17 +103,17 @@ coverage-functional: ## FUNCTIONAL (black-box) line coverage — instruments the
 clippy: ## Clippy across the workspace (warnings are errors) — the enforced style gate
 	cargo clippy --workspace --all-targets -- -D warnings
 
-# ADR-0100 C.7a: the `otel` feature (OTLP export) has its own lint + test
-# surface — the default `clippy`/`test` above never compile it. `test-otel`'s
-# process-level pins spawn the host against an in-repo stub collector and
-# deploy JS verbs, so it wants the JS runner (`make build-js-runner`) and
-# RESTACT_REQUIRE_JS=1 to make a missing runner a failure, not a skip.
 .PHONY: clippy-openbao clippy-postgres
 clippy-openbao: ## Clippy on the host with the `openbao` feature on (warnings are errors)
 	cargo clippy -p restactd --features openbao --all-targets -- -D warnings
 clippy-postgres: ## Clippy on the host with the `postgres` feature on (warnings are errors)
 	cargo clippy -p restactd --features postgres --all-targets -- -D warnings
 
+# ADR-0100 C.7a: the `otel` feature (OTLP export) has its own lint + test
+# surface — the default `clippy`/`test` above never compile it. `test-otel`'s
+# process-level pins spawn the host against an in-repo stub collector and
+# deploy JS verbs, so it wants the JS runner (`make build-js-runner`) and
+# RESTACT_REQUIRE_JS=1 to make a missing runner a failure, not a skip.
 .PHONY: clippy-otel
 clippy-otel: ## Clippy on the host with the ADR-0100 `otel` feature on (warnings are errors)
 	cargo clippy -p restactd --features otel --all-targets -- -D warnings
