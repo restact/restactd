@@ -49,9 +49,9 @@ grouped, self-documenting list. The raw commands below still work; the targets a
 | `make build-all` | host + the example verbs + both scripting-tier runners |
 | `make run` | `cargo run -p restactd` (`make kill` stops a running instance) |
 | `make test` / `make clippy` | workspace unit tests / the clippy lint gate |
-| `make ci` | the full CI gate set locally: the static guards, clippy (default features plus `openbao`, `otel` and `postgres`), unit and host tests, cargo-deny, the secrets scan and the plugin checks |
+| `make ci` | most of the CI gate set locally: the static guards, the unsafe-code guard, clippy (default features plus `openbao`, `otel` and `postgres`), unit and host tests, cargo-deny, the secrets scan and the plugin checks. The black-box suites are `make suites` |
 | `make smoke` / `make conformance` | the headline black-box suites |
-| `make suites` | the CI `suites` job: builds the runners, then smoke + conformance with the JS/Python tiers **required** |
+| `make suites` | the CI `suites` job: builds the runners, then every black-box suite (smoke and conformance included) and the MCP bridge suites, with the JS/Python tiers **required** |
 | `make docker-build` / `make docker-run` | build and run the container image (see [Docker](#docker)) |
 
 Variables are overridable, e.g. `make docker-run PORT=127.0.0.1:9090`.
@@ -164,14 +164,23 @@ curl localhost:8080/healthz          # -> ok
 ## Pull requests
 
 Open a pull request as a draft (`gh pr create --draft`). A draft runs only the light CI jobs: the
-static guards, the plugin lint and the supply-chain scans. Work against the local targets
-(`make ci` and the suites your change touches), then run `gh pr ready` once, when the change is
-final. That starts the heavy jobs, clippy with the unit tests and then smoke plus conformance. A
-pull request that changes only documentation the host does not serve skips them.
+static guards, the plugin lint and the supply-chain scans. The docs-site build
+([`docs-site.yml`](../.github/workflows/docs-site.yml)) also runs when the change touches its inputs.
+Test locally with `make ci` and the suites that cover your change, then mark the pull request ready
+with `gh pr ready` when the change is final. That starts the heavy jobs: clippy and the unit tests
+first, then restactd's own tests and every black-box suite. Each later push runs them again.
 
-On a ready pull request, the otel, PostgreSQL, plugin end-to-end and MCP jobs run only when the
-change touches files they cover; [`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh)
-lists the paths. A push to `main` runs every job.
+A ready pull request skips the heavy jobs when every file it changes is on the skip-list in
+[`scripts/ci/classify-changes.sh`](../scripts/ci/classify-changes.sh): files under a `docs/`
+subdirectory or `docs-site/`, most design records in `spec/decisions/`, and top-level Markdown and
+licence files. The top-level `docs/*.md` pages are not on the list, because the host's tests and the
+smoke suite read them, and neither is Markdown elsewhere in the tree.
+
+The otel, PostgreSQL and plugin end-to-end jobs, and the MCP bridge suites inside the `suites` job,
+run only when the change touches what they test.
+[`scripts/ci/classify-jobs.sh`](../scripts/ci/classify-jobs.sh) decides this from the changed paths
+and, for otel and PostgreSQL, from whether a changed file contains `feature = "otel"` or
+`feature = "postgres"`. A push to `main` runs every CI job.
 
 ## Conventions & constraints
 
