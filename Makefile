@@ -42,7 +42,7 @@ build-release: ## Build the host binary (release)
 	cargo build -p restactd --release
 
 .PHONY: build-examples
-build-examples: ## Build the Rust example verbs (render-html/pdf, obj-probe, word-count, summarize)
+build-examples: ## Build the Rust example verbs (render-html/pdf, obj-probe, word-count, summarize, netizen)
 	./scripts/build-examples.sh
 
 .PHONY: build-js-runner
@@ -77,6 +77,14 @@ kill: ## Stop the restactd listening on RESTACT_BIND's port (default 8080) — p
 test: ## Unit tests (workspace)
 	cargo test --workspace
 
+.PHONY: test-members
+test-members: ## Unit tests for the workspace members other than restactd (CI's lint-test); restactd's own suite is `make host-tests`
+	umask 022 && cargo test --workspace --exclude restactd
+
+.PHONY: host-tests
+host-tests: build-runners build-examples ## restactd's whole suite once, every artifact required (CI's host-tests job; ~10 min warm, scripts/ci/host-tests.sh)
+	scripts/ci/host-tests.sh
+
 .PHONY: test-runners
 test-runners: ## Unit tests for the workspace-excluded JS + Python runners
 	cargo test --manifest-path $(JS_MANIFEST)
@@ -110,7 +118,7 @@ test-otel: ## Host tests with the ADR-0100 `otel` feature on (build the JS runne
 
 .PHONY: ci-otel
 ci-otel: clippy-otel build-js-runner ## The `otel` legs as CI's `otel` job runs them: JS runner built, RESTACT_REQUIRE_JS=1, umask 022
-	umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel
+	umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
 
 .PHONY: openapi-validate
 openapi-validate: ## Validate the x-restact OpenAPI schema + examples (needs: pip install pyyaml jsonschema)
@@ -181,7 +189,7 @@ quickjs-watch-selftest: ## Self-test of scripts/quickjs-watch.sh against fixture
 ci-static: $(STATIC_GATES) adr-check ## CI's `static` job (arc-light, always runs): the guards that compile no crate and need no Docker
 
 .PHONY: ci
-ci: $(STATIC_GATES) check-unsafe clippy clippy-otel test test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
+ci: $(STATIC_GATES) check-unsafe clippy clippy-otel test-members host-tests test-runners deny secrets-scan plugins-check adr-check ## Run the full CI gate set (static + lint-test + suites' host-tests step + supply-chain + plugins) locally; `make ci-otel` adds the otel test leg
 
 ##@ Black-box suites (each starts its own host; exit non-zero on failure)
 .PHONY: smoke
@@ -277,8 +285,8 @@ bench: ## Informational invocation micro-benchmark (ApacheBench; not pass/fail)
 	./scripts/bench-invoke.sh
 
 .PHONY: suites
-suites: build-runners ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
-	RESTACT_REQUIRE_JS=1 cargo test -p restactd --lib -- llm message_cap description js_runner_verb_globals
+suites: build-runners build-examples ## CI 'suites' job: smoke + conformance + auth/oidc/binding/accessor/policy-inheritance/governed-creation/native/binary/lifecycle/schedule/atomic/cas/query/self-path/persistence/quota/isolation/egress + mcp black-box suites
+	scripts/ci/host-tests.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/spike-smoke.sh
 	RESTACT_REQUIRE_JS=1 RESTACT_REQUIRE_PY=1 ./scripts/conformance-test.sh
 	./scripts/auth-test.sh
