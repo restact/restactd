@@ -33,4 +33,20 @@ run t false ""
 run t false "7; echo pwned"
 run t false abc
 if [ ! -e "$D/t.args" ]; then echo "ok   no API call without a valid PR number"; else echo "FAIL API called for a bad PR number"; fail=1; fi
+# A failed lookup warns on stderr (the job log must show why heavy CI ran); a clean false does not.
+stub werr 'echo boom >&2; exit 1'
+w="$(PR_DRAFT_CMD="$D/werr" "$S" 7 2>&1 >/dev/null)"
+case "$w" in *"::warning::live draft lookup for PR #7 failed (rc=1); treating as not draft"*) echo "ok   warning on API error";; *) echo "FAIL no warning on API error: '$w'"; fail=1;; esac
+stub wgarb 'echo oops'
+w="$(PR_DRAFT_CMD="$D/wgarb" "$S" 7 2>&1 >/dev/null)"
+case "$w" in *"::warning::"*) echo "ok   warning on garbage output";; *) echo "FAIL no warning on garbage: '$w'"; fail=1;; esac
+w="$(PR_DRAFT_CMD="$D/f" "$S" 7 2>&1 >/dev/null)"
+if [ -z "$w" ]; then echo "ok   no warning on a clean false"; else echo "FAIL warning on clean false: '$w'"; fail=1; fi
+# Wiring guard: ci.yml's classify step must call pr-draft.sh and never feed the payload's draft flag
+# to classify-event.sh (CI_YML overrides the file, for proving the guard fails).
+Y="${CI_YML:-.github/workflows/ci.yml}"
+# shellcheck disable=SC2016  # the greps match literal $( text
+if grep -q 'DRAFT="$(scripts/ci/pr-draft.sh ' "$Y"; then echo "ok   ci.yml calls pr-draft.sh"; else echo "FAIL ci.yml does not call pr-draft.sh"; fail=1; fi
+# shellcheck disable=SC2016  # the greps match literal ${{ }} text
+if grep -q 'DRAFT: *\${{ *github.event.pull_request.draft' "$Y" || grep -q 'classify-event.sh.*pull_request.draft' "$Y"; then echo "FAIL ci.yml feeds the payload draft flag to classify"; fail=1; else echo "ok   ci.yml ignores the payload draft flag"; fi
 exit "$fail"
