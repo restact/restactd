@@ -531,6 +531,15 @@ impl ProcessExecutor {
         // them under process isolation (ADR-0030); the parent assigns the real seq.
         let bus = self.inner.event_bus();
         for (topic, name, data) in &resp.events {
+            // ADR-0120 D2: a worker is not trusted to have validated the name.
+            if !crate::events::event_name_is_valid(name) {
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_EVENTS,
+                    "warning: dropping a worker event with an invalid name (topic {})",
+                    crate::egress::escape_field(topic)
+                );
+                continue;
+            }
             bus.publish(topic, name, data);
         }
         if resp.ok {
@@ -1784,7 +1793,8 @@ mod tests {
     fn js_llm_opts() -> DeployOptions {
         DeployOptions {
             kind: VerbKind::Action,
-            limits: Limits::default(),
+            // restact#342: not a timing test; the 2 s default budget 408s on a loaded runner.
+            limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
             allowed_calls: HashSet::new(),
             source_media_type: "text/javascript".to_string(),
             policy: Policy::default_for("anonymous"),
@@ -2530,7 +2540,8 @@ mod tests {
     fn js_opts_with_policy(policy: Policy) -> DeployOptions {
         DeployOptions {
             kind: VerbKind::Action,
-            limits: Limits::default(),
+            // restact#342: not a timing test; the 2 s default budget 408s on a loaded runner.
+            limits: Limits { wall_clock_ms: 30_000, ..Limits::default() },
             allowed_calls: HashSet::new(),
             source_media_type: "text/javascript".to_string(),
             policy,

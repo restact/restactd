@@ -21,13 +21,13 @@ same set.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_JWT_SECRET` | *(unset)* | Enable HS256 bearer auth. **Absent → anonymous-only (open).** The subject `anonymous` is reserved: a credential carrying it is 401 on every path. |
+| `RESTACT_JWT_SECRET` | *(unset)* | Enable HS256 bearer auth. **Absent → anonymous-only (open); set but empty or non-Unicode refuses boot.** The subject `anonymous` is reserved: a credential carrying it is 401 on every path. |
 | `RESTACT_TRUSTED_IDENTITY_HEADER` | *(unset)* | Enable trusted forwarded-identity (no signature). Header → `Principal.subject`. **Only safe when restact is reachable solely via a proxy that sets it and strips client copies.** |
-| `RESTACT_TRUSTED_ROLES_HEADER` / `_SCOPES_HEADER` / `_GROUPS_HEADER` | *(unset)* | Optional: forwarded roles / scopes / groups. |
-| `RESTACT_OIDC_ISSUER` / `_JWKS_URL` / `_AUDIENCE` | *(unset)* | Enable OIDC/JWKS RS256/ES256 verification — **all three required together**. JWKS must be HTTPS (plaintext `http://` only to loopback) and must be the **final address** — redirects are never followed and any non-200 fails closed; audience mandatory; alg pinned from the JWK; iss/aud/exp/nbf/iat fail-closed. Falls through to HS256 on failure. |
+| `RESTACT_TRUSTED_ROLES_HEADER` / `_SCOPES_HEADER` / `_GROUPS_HEADER` | *(unset)* | Optional: forwarded roles / scopes / groups. Need `RESTACT_TRUSTED_IDENTITY_HEADER`; set without it, boot is refused. |
+| `RESTACT_OIDC_ISSUER` / `_JWKS_URL` / `_AUDIENCE` | *(unset)* | Enable OIDC/JWKS RS256/ES256 verification — **all three required together** (any `RESTACT_OIDC_*` set, even empty, without all three non-blank refuses boot). JWKS must be HTTPS (plaintext `http://` only to loopback; otherwise boot is refused) and must be the **final address** — redirects are never followed and any non-200 fails closed; audience mandatory; alg pinned from the JWK; iss/aud/exp/nbf/iat fail-closed. Falls through to HS256 on failure. |
 | `RESTACT_OIDC_JWT_HEADER` | `Authorization` | Header carrying the JWT (`Bearer ` stripped). |
 | `RESTACT_OIDC_SUBJECT_CLAIM` | `sub` | Claim → `Principal.subject`. |
-| `RESTACT_OIDC_JWKS_TTL_SECS` | `3600` | JWKS cache TTL. Keep below the issuer's key-rotation cadence. |
+| `RESTACT_OIDC_JWKS_TTL_SECS` | `3600` | JWKS cache TTL; a non-numeric value refuses boot. Keep below the issuer's key-rotation cadence. |
 
 **M3 posture:** once ANY auth is configured, an anonymous caller may not MUTATE (deploy,
 management writes, data-plane PUT/PATCH/DELETE → `401`); reads + public action invocation stay open.
@@ -136,7 +136,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
 
 | Variable | Default | Effect |
 |---|---|---|
-| `RESTACT_PG_ALLOW_PLAINTEXT` | *(unset)* | Permit a plaintext/downgradeable DB link (`sslmode=disable`/`allow`/`prefer`). **Loopback/dev only.** |
+| `RESTACT_PG_ALLOW_PLAINTEXT` | *(unset)* | Boolean (`1`/`true`/`on`/`yes` allow; `0`/`false`/`off`/`no` or unset refuse; anything else refuses boot). Permits a plaintext/downgradeable DB link (`sslmode=disable`/`allow`/`prefer`). **Loopback/dev only.** |
 | `RESTACT_PG_POOL_SIZE` | `16` | Query pool size per node. |
 | `RESTACT_PG_LOCK_POOL_SIZE` | `16` | Advisory-lock holders = per-node concurrent-object-write ceiling. |
 | `RESTACT_PG_RUNTIME_THREADS` | `4` | Backend Tokio runtime threads. |

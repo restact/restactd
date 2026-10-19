@@ -24,6 +24,7 @@ TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (r
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
 B=localhost:8085
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 JS='Content-Type: text/javascript'
 PASS=0; FAIL=0; HOST=; DATA=; LOG="${TMPDIR:-/tmp}/restact-reset.log"
@@ -68,7 +69,7 @@ wipe_matrix() {
   local label="$1"
   body "[$label] discovery advertises admin-reset" 'admin-reset' "$B/.well-known/restact"
   code "[$label] deploy a JS counter" 201 -X POST -H "$JS" --data-binary "$COUNTER" \
-    "$B/v1/modules?verb=ctr/1:bump&kind=action&lang=text/javascript"
+    "$B/v1/modules?verb=ctr/1:bump&kind=action&lang=text/javascript&$WALL"
   body "[$label] counter increments" '1' -X POST "$B/v1/ctr/1:bump"
   body "[$label] object data exists" '"n"' "$B/v1/ctr/1"
   body "[$label] object listed" 'ctr/1' "$B/v1"

@@ -83,6 +83,7 @@ impl NativeCtx {
 
     /// Publish an event on a topic (`event.publish`); refused for a `function`.
     pub fn publish(&mut self, topic: &str, name: &str, data: &str) -> Result<(), InvocationError> {
+        // ADR-0120 D2 (also enforced inside `_EventHost::publish`).
         _EventHost::publish(
             &mut self.inner,
             topic.to_string(),

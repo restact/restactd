@@ -131,6 +131,7 @@ body() {
 }
 
 B=localhost:$RESTACT_TEST_PORT
+WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 
 say "Build host + example verbs"
 cargo build -p restactd >/dev/null 2>&1 || { echo "host build failed"; exit 2; }
@@ -147,7 +148,7 @@ AH=(-H "Authorization: Bearer $VALID")
 BOBH=(-H "Authorization: Bearer $VALID_BOB")
 
 say "Valid OIDC token establishes the principal (subject/roles/scopes)"
-code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public"
+code "upload who:me (alice, public exec)" 201 "${AH[@]}" -X POST --data-binary @"$IDENT" "$B/v1/modules?verb=who:me&exec=public&$WALL"
 body "alice sees her subject"   "alice@corp.example" "${AH[@]}" -X POST --data-binary 'whoami' "$B/v1/who:me"
 body "alice is not anonymous"   "false"  "${AH[@]}" -X POST --data-binary 'anon'   "$B/v1/who:me"
 body "alice sees her roles"     "editor" "${AH[@]}" -X POST --data-binary 'roles'  "$B/v1/who:me"
@@ -156,7 +157,7 @@ body "alice sees a scalar claim" "eng"   "${AH[@]}" -X POST --data-binary 'claim
 body "anonymous sees 'anonymous'" "anonymous" -X POST --data-binary 'whoami' "$B/v1/who:me"
 
 say "MOO ownership: the verified subject owns its uploads"
-code "upload secret:op owner=alice"   201 "${AH[@]}"   -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=secret:op&exec=owner"
+code "upload secret:op owner=alice"   201 "${AH[@]}"   -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=secret:op&exec=owner&$WALL"
 code "alice (owner) -> 200"           200 "${AH[@]}"   -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "bob (verified, not owner) -> 403" 403 "${BOBH[@]}" -X POST --data-binary 'echo hi' "$B/v1/secret:op"
 code "anonymous (no token) -> 401"    401 -X POST --data-binary 'echo hi' "$B/v1/secret:op"

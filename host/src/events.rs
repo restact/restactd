@@ -26,6 +26,12 @@ use tokio::sync::broadcast;
 use crate::store::Store;
 use crate::sync::LockExt;
 
+/// ADR-0120 D2: an event name is 1-128 bytes with no ASCII control characters (U+0000-U+001F, U+007F), so it can
+/// always be framed as an SSE `event:` field. Checked at every publish entry point.
+pub fn event_name_is_valid(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 && !name.chars().any(|c| c.is_ascii_control())
+}
+
 /// One published event. `seq` is a process-global monotonic id used as the SSE
 /// event id and the replay cursor.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
