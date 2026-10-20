@@ -46,6 +46,12 @@ ignore = [
     # once the `rsa` crate ships a fixed release (track RustCrypto/RSA#626); see the
     # `rsa`/Marvin note in CLAUDE.md.
     "RUSTSEC-2023-0071",
+    # webpki-roots < 1.0.10. The matched version is 0.26.11, the semver-trick shim that
+    # our direct `ureq` 2.12.1 dependency (host, conformance) pulls in. That shim only
+    # re-exports the 1.x crate, which Cargo.lock holds at the patched 1.0.10, and no
+    # 0.26.x release will be patched. DROP THIS ENTRY with the ureq 3 migration,
+    # which uses 1.x directly (restact#502).
+    "RUSTSEC-2026-0381",
 ]
 
 [licenses]
