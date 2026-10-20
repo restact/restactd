@@ -1290,7 +1290,12 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
             if pg_active { ", postgresql-backed (ADR-0050)" } else { "" }
         );
         telemetry::facade::set_isolation_posture("process");
-        Arc::new(process_exec::ProcessExecutor::new(wexec, data_dir.clone())?)
+        // `None` is how the parent says "I run the PostgreSQL backend" (restact#255): the
+        // worker then inherits `RESTACT_DATABASE_URL`; with a directory it is stripped.
+        Arc::new(process_exec::ProcessExecutor::new(
+            wexec,
+            if pg_active { None } else { data_dir.clone() },
+        )?)
     } else {
         if isolate {
             tracing::warn!(

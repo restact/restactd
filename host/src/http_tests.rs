@@ -3182,6 +3182,10 @@ macro_rules! hook_pg_case {
         #[tokio::test(flavor = "multi_thread")]
         async fn $name() {
             let Some(st) = pg_auth_state() else {
+                assert!(
+                    std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                    "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+                );
                 eprintln!("SKIP {}: RESTACT_DATABASE_URL unset", stringify!($name));
                 return;
             };

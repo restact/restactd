@@ -611,10 +611,11 @@ jobs:
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
         # ADR-0109 U2 (review M1): the multi-node delegation tests are filtered BY NAME, not by
-        # `deleg`: restact#255 makes the process-isolation variants fail under
-        # RESTACT_DATABASE_URL. They need no JS runner; a missing URL is a failure here
+        # `deleg`. They need no JS runner; a missing URL is a failure here
         # (RESTACT_TEST_REQUIRE_PG, via backends_exclusive).
-        run: umask 022 && cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_
+        # `http_tests::hook_` is the 12 hook cases (restact#440): the hook_*_pg ones skip without the
+        # URL and fail under REQUIRE_PG.
+        run: umask 022 && cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ http_tests::hook_
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component
@@ -624,15 +625,15 @@ jobs:
       - name: Build JS runner (TCB)
         run: bash scripts/build-js-runner.sh
       # ADR-0109 U3 Task 7: the `prov_` tests loop `backends()`, which adds the PostgreSQL leg when
-      # the URL is named; REQUIRE_PG turns a missing database into a failure. The database URL is
-      # scoped to this step (restact#255: a process-isolation worker would inherit it and open the
-      # empty database), so the one process-isolation test is skipped here; the suites job runs it.
+      # the URL is named; REQUIRE_PG turns a missing database into a failure. The process-isolation
+      # tests run here too: their parent uses a data dir, so its worker ignores the URL. They are the
+      # behavioural CI check for restact#255.
       - name: ADR-0109 U3 provenance + frame actor against PostgreSQL (JS required)
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_ --skip prov_frames_under_process_isolation --skip idactor_frames_under_process_isolation
+        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove
