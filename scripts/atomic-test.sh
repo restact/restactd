@@ -155,8 +155,16 @@ inherit_leg() {
 
   nbody "[$m] bob: bound get sec on the pending child hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST "$B/v1/ih/7:rd"
   body  "[$m] the writing invocation committed (alice sees touched)" 'touched' "${A[@]}" "$B/v1/ih/7"
-  code  "[$m] bob: ihx:go succeeds (vacuity for the next assertion)" 200 "${BOB[@]}" -X POST --data 'ih/9' "$B/v1/ihx:go"
-  nbody "[$m] bob: foreign get-at on a child he just created hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST --data 'ih/9' "$B/v1/ihx:go"
+  # One call, so the status and the body come from the invocation that creates ih/9: a second
+  # call would read an object bob already owns, not the pending create.
+  local out st
+  out="$(curl -gs -w '\n%{http_code}' "${BOB[@]}" -X POST "$B/v1/ihx:go")"
+  st="${out##*$'\n'}"; out="${out%$'\n'*}"
+  if [ "$st" = 200 ] && [[ "$out" != *S3CRET* ]]; then
+    ok "[$m] bob: foreign get-at on a child he is creating hides the holder's value"
+  else
+    bad "[$m] bob: foreign get-at on a child he is creating hides the holder's value (HTTP $st): $out"
+  fi
 }
 
 SECRET="atomic-inherit-secret-$$"
