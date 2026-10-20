@@ -522,14 +522,14 @@ fn connect_options(url: &str) -> io::Result<PgConnectOptions> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{connect_options, run_blocking};
     use sqlx::postgres::PgSslMode;
     use std::io;
     use std::time::Duration;
 
     // `connect_options` reads a process-global env var; serialize the tests that mutate it.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// SEC-H1 regression guard: without the opt-out, the downgradeable TLS modes are
     /// REFUSED (the actual security control — the integration test only ever exercises the

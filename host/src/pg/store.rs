@@ -1324,6 +1324,9 @@ mod tests {
             ("\u{10FFFF}", None),
             ("a\u{D7FF}", Some("a\u{E000}")),
             ("é", Some("ê")),
+            ("a\u{10FFFF}\u{10FFFF}\u{10FFFF}", Some("b")),
+            ("ab\u{10FFFF}\u{10FFFF}", Some("ac")),
+            ("\u{10FFFF}\u{10FFFF}", None),
         ];
         for (input, want) in cases {
             assert_eq!(
@@ -1393,6 +1396,31 @@ mod tests {
                 highest_placeholder(sql),
                 "{label}: a placeholder per bind: {sql}"
             );
+            // The prefix range itself: the lower bound is the prefix, the upper bound is
+            // `prefix_upper_bound(prefix)`, each bound by placeholder.
+            let bind_text = |n: usize| match &built.binds[n - 1] {
+                BindValue::Text(t) => t.clone(),
+                other => panic!("{label}: ${n} is not text: {other:?}"),
+            };
+            let after = |op: &str| -> usize {
+                let at = sql.find(op).unwrap_or_else(|| panic!("{label}: no {op}: {sql}"));
+                let rest = sql[at + op.len()..].trim_start();
+                let digits: String = rest
+                    .strip_prefix('$')
+                    .unwrap()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                digits.parse().unwrap()
+            };
+            let lo = after("object_path ~>=~");
+            assert_eq!(bind_text(lo), q.prefix, "{label}: lower bound is the prefix: {sql}");
+            let hi = after("object_path ~<~");
+            assert_eq!(
+                Some(bind_text(hi)),
+                prefix_upper_bound(&q.prefix),
+                "{label}: upper bound is prefix_upper_bound(prefix): {sql}"
+            );
             assert!(
                 matches!(built.binds.last(), Some(BindValue::Int(51))),
                 "{label}: LIMIT is the last bind, never inlined: {:?} / {sql}",
@@ -1404,6 +1432,14 @@ mod tests {
         assert!(!none.sql.to_uppercase().contains("LIKE"), "{}", none.sql);
         assert!(!none.sql.contains("~>=~"), "{}", none.sql);
         assert_eq!(none.binds.len(), highest_placeholder(&none.sql), "{}", none.sql);
+    }
+
+    /// Connect with the plaintext opt-out set under the same lock `pg::tests` holds, so the
+    /// process-global env var never races its `connect_options` tests.
+    fn lp_connect(url: &str) -> crate::pg::PgBackends {
+        let _g = crate::pg::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        crate::pg::connect(url).expect("connect postgres")
     }
 
     /// Every node of a `FORMAT JSON` plan tree, depth first.
@@ -1490,9 +1526,8 @@ mod tests {
             );
             return;
         };
-        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
         // Run the migrations once (creates the table and its indexes).
-        let _pg = crate::pg::connect(&url).expect("connect postgres");
+        let _pg = lp_connect(&url);
         let tag = format!(
             "lp{}x{}",
             std::process::id(),
@@ -1575,5 +1610,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// restact#378 / ADR-0028 L7: DESCENDING property order, paged by keyset across several
+    /// pages, yields every row exactly once in `(value desc, path desc)` order, ties on the
+    /// property value broken by path, and nothing outside the prefix.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_lp_desc_property_order_pages_exactly_once() {
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())
+        else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!(
+                "SKIP pg_lp_desc_property_order_pages_exactly_once: RESTACT_DATABASE_URL unset"
+            );
+            return;
+        };
+        use std::collections::BTreeMap;
+        let pg = lp_connect(&url);
+        let tag = format!(
+            "lpd{}x{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let attrs = |k: &str| BTreeMap::from([("k".to_string(), k.to_string())]);
+        // (path suffix, k): two rows share k = "d", two share "a".
+        let rows = [
+            ("r1", "b"),
+            ("r2", "d"),
+            ("r3", "a"),
+            ("r4", "c"),
+            ("r5", "d"),
+            ("r6", "e"),
+            ("r7", "a"),
+        ];
+        let mut written: Vec<String> = Vec::new();
+        let outside = format!("{tag}x/r0"); // just past the prefix range, highest value
+        let result = (|| -> std::io::Result<Vec<String>> {
+            for (name, k) in rows {
+                let path = format!("{tag}/{name}");
+                pg.store.put_attrs(&path, &attrs(k))?;
+                written.push(path);
+            }
+            pg.store.put_attrs(&outside, &attrs("z"))?;
+            written.push(outside.clone());
+            let mut got = Vec::new();
+            let mut cursor = None;
+            for _ in 0..20 {
+                let (page, next) = pg.store.query(&Query {
+                    prefix: format!("{tag}/"),
+                    order_by: Some("k".to_string()),
+                    descending: true,
+                    limit: 2,
+                    cursor: cursor.take(),
+                    ..Default::default()
+                })?;
+                assert!(page.len() <= 2, "page over the limit: {}", page.len());
+                got.extend(page.into_iter().map(|r| r.path));
+                match next {
+                    Some(c) => cursor = Some(c),
+                    None => return Ok(got),
+                }
+            }
+            panic!("keyset paging did not terminate");
+        })();
+        // The CI database is shared: always delete what this test wrote.
+        for p in &written {
+            let _ = pg.store.delete_attrs(p);
+        }
+        let got = result.expect("paged query");
+        let mut want: Vec<(&str, &str)> = rows.to_vec();
+        want.sort_by(|a, b| b.1.cmp(a.1).then(b.0.cmp(a.0)));
+        let want: Vec<String> = want.iter().map(|(n, _)| format!("{tag}/{n}")).collect();
+        assert_eq!(got, want, "every row exactly once, value desc then path desc");
     }
 }

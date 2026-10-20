@@ -139,6 +139,18 @@ run_data_tools_round() {
     bad "list_objects prefix=library/book/ pageSize=1 ($BODY)"
   fi
 
+  # A prefix the host refuses surfaces as a tool error that does not echo the prefix.
+  for refused in "/x/" "a//"; do
+    mcp_req tools/call "$(jq -nc --arg p "$refused" '{name:"list_objects", arguments:{prefix:$p}}')"
+    if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg p "$refused" '
+        .result.isError == true and ((.result | tojson | contains($p)) | not)
+      ' >/dev/null 2>&1; then
+      ok "list_objects prefix=$refused: refused as a tool error, prefix not echoed"
+    else
+      bad "list_objects prefix=$refused refusal ($BODY)"
+    fi
+  done
+
   # -- (d) delete_object removes it ----------------------------------------------------------------
 
   mcp_req tools/call "$(jq -nc '{name:"delete_object", arguments:{path:"library/book/1"}}')"

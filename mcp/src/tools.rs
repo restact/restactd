@@ -1563,6 +1563,16 @@ mod tests {
         }
     }
 
+    /// ADR-0028 L10: a prefix splits at its LAST `/`; no head for "" and an all-head "/".
+    #[test]
+    fn split_prefix_edge_cases() {
+        assert_eq!(split_prefix(""), ("", ""));
+        assert_eq!(split_prefix("/"), ("/", ""));
+        assert_eq!(split_prefix("a/b"), ("a/", "b"));
+        assert_eq!(split_prefix("a/b/"), ("a/b/", ""));
+        assert_eq!(split_prefix("ab"), ("", "ab"));
+    }
+
     #[test]
     fn encoding_table() {
         assert_eq!(tool_name_for_route("docs:summarize"), "docs__summarize");
