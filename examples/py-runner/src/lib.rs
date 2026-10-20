@@ -711,7 +711,11 @@ mod tests {
         let body = body.split("\n}\n").next().expect("dispatch body");
         // Every string-literal pattern of every arm: `"a" if ..`, `"a" | "b" if ..` and unguarded
         // `"a" => ..` alike. An arm starts with a quote at the start of its line and its pattern
-        // ends at `=>`.
+        // ends at `=>`. A pattern that rustfmt splits across lines would hide its first names, so
+        // every line that starts like a pattern must also end its pattern.
+        for l in body.lines().map(str::trim_start).filter(|l| l.starts_with('"') || l.starts_with('|')) {
+            assert!(l.contains("=>"), "split dispatch arm pattern, keep it on one line: {l}");
+        }
         let mut names: Vec<String> = body
             .lines()
             .filter(|l| l.trim_start().starts_with('"'))
