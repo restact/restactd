@@ -213,6 +213,8 @@ fn an_unknown_verb_policy_member_is_refused_and_the_policy_is_unchanged() {
             let bad: &[(&str, &str)] = &[
                 ("deny list", r#"{"execute":"owner","deny":["sub:mallory"]}"#),
                 ("typo", r#"{"exceute":"owner"}"#),
+                ("array body", r#"["owner"]"#),
+                ("string body", r#""owner""#),
                 ("rules form", r#"{"rules":[{"effect":"allow","subject":"owner","action":"execute"}]}"#),
                 ("hostile member name", "{\"execute\":\"owner\",\"x\\n<script>\\u0000\":1}"),
             ];

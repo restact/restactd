@@ -2042,13 +2042,14 @@ fn parse_policy_body(body: &[u8], current: &Policy) -> Result<Policy, PolicyBody
         .map_err(|e| PolicyBodyError::Invalid(format!("invalid policy JSON: {e}")))?;
     // restact#221: an unknown top-level member is refused, never silently
     // dropped (a `deny` list or a typo would otherwise be stored as nothing).
-    if let Some(obj) = v.as_object() {
-        if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "owner" | "read" | "execute" | "write")) {
-            let esc: String = k.chars().flat_map(char::escape_default).take(64).collect();
-            return Err(PolicyBodyError::Invalid(format!(
-                "unknown policy member '{esc}'; the members are owner, read, execute and write"
-            )));
-        }
+    let Some(obj) = v.as_object() else {
+        return Err(PolicyBodyError::Invalid("a policy body must be a JSON object".into()));
+    };
+    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "owner" | "read" | "execute" | "write")) {
+        let esc: String = k.chars().flat_map(char::escape_default).take(64).collect();
+        return Err(PolicyBodyError::Invalid(format!(
+            "unknown policy member '{esc}'; the members are owner, read, execute and write"
+        )));
     }
     match v.get("owner") {
         None => {}

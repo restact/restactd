@@ -2601,14 +2601,14 @@ pub(crate) fn env_switch(key: &str) -> Result<bool, String> {
     env_set(key)?.map_or(Ok(false), |v| parse_switch(key, &v))
 }
 
+/// restact#433: the minimum HS256 secret length in bytes (RFC 7518 section 3.2).
+const HS256_MIN_SECRET_BYTES: usize = 32;
+
 /// restact#415: the shared-secret and trusted-header auth variables, checked as
 /// one unit before any is used. A value that is set but unusable (non-Unicode, or
 /// an empty/blank secret or identity header name) refuses boot, and so does a
 /// roles/scopes/groups header without the identity header that gives it meaning.
 /// Returns the HS256 secret.
-/// restact#433: the minimum HS256 secret length in bytes (RFC 7518 section 3.2).
-const HS256_MIN_SECRET_BYTES: usize = 32;
-
 fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
     const SIBLINGS: [&str; 3] = [
         "RESTACT_TRUSTED_ROLES_HEADER",
@@ -2622,7 +2622,7 @@ fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
     if let Some(s) = secret.as_deref() {
         if s.len() < HS256_MIN_SECRET_BYTES {
             return Err(format!(
-                "RESTACT_JWT_SECRET is too short: an HS256 secret must be at least {HS256_MIN_SECRET_BYTES} bytes (the hash output size); generate one with `openssl rand -hex 32`"
+                "RESTACT_JWT_SECRET is too short: an HS256 secret must be at least {HS256_MIN_SECRET_BYTES} bytes (the hash output size); generate one with `openssl rand -base64 32`"
             ));
         }
     }
