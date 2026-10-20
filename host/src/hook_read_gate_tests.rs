@@ -448,6 +448,34 @@ async fn gate_covers_the_atomic_commit_of_a_bound_set() {
     write_path_is_gated(true, true).await;
 }
 
+// 18 (accessor-mediated)
+/// An accessor-mediated write is gated too: a `PATCH` dispatched to a `{id}:update` accessor verb
+/// writes through `object.set`, so the hook fires for an object bob can read and is skipped for
+/// one he cannot.
+#[tokio::test]
+async fn gate_covers_an_accessor_mediated_write() {
+    each_backend!(gx, Opts::default(), {
+        let route = format!("{}/{{id}}:onChange", gx.root());
+        gx.hook(&route, "chg").await;
+        let open = format!("{}/0", gx.root());
+        let closed = format!("{}/1", gx.root());
+        assert_eq!(gx.put(&gx.alice, &open, r#"{"k":"v0"}"#).await, StatusCode::NO_CONTENT);
+        assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
+        // Deployed after seeding: from here a write to the object dispatches to the accessor.
+        let acc = format!("{}/{{id}}:update", gx.root());
+        let r = gx
+            .deploy_as(&gx.alice, &acc, r#"function invoke(i){ obj.set("k", "viaacc"); return "ok"; }"#, "&exec=public")
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "deploy {acc}: {}", r.text);
+        let r = raw(&gx.st, "PATCH", &format!("/v1/{open}"), &gx.alice, None, "x").await;
+        assert!(r.status.is_success(), "accessor dispatch on the open object: {} {}", r.status, r.text);
+        assert!(gx.fired("chg", &open).await, "control: the accessor write fires the hook: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+        let r = raw(&gx.st, "PATCH", &format!("/v1/{closed}"), &gx.alice, None, "x").await;
+        assert!(r.status.is_success(), "accessor dispatch on the closed object: {} {}", r.status, r.text);
+        assert!(!gx.fired("chg", &closed).await, "the hook is skipped: {}", gx.hits_of(&gx.bob, &gx.tag).await);
+    });
+}
+
 // 19
 /// A skip debits no quota. With a per-principal fuel cap of 1, one FIRED hook run exhausts
 /// bob's quota (control); a skipped one must leave it untouched.
@@ -459,6 +487,10 @@ async fn a_skipped_hook_debits_no_quota() {
         let gx = Gx::on(b.store.clone(), &runner, Opts { fuel_cap: Some(1), ..Default::default() });
         let route = format!("{}/{{id}}:onChange", gx.root());
         gx.hook(&route, "chg").await;
+        // Deploying the JS hook runs its compile-time validation, which debits bob's fuel
+        // and already trips a cap of one; start the measurement from a clean ledger.
+        gx.exec.ctx().quotas().reset();
+        assert!(!gx.exec.ctx().quotas().is_exceeded("bob"), "fixture: the ledger starts clean");
         let closed = format!("{}/1", gx.root());
         assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);
         assert_eq!(gx.put(&gx.alice, &closed, &Gx::body(json!(["sub:alice"]))).await, StatusCode::NO_CONTENT);

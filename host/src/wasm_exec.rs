@@ -467,11 +467,14 @@ fn fire_hook(
     // hook still runs under its registrant's authority, never the writer's, but
     // its frame carries the actor (and so do hook-to-write-to-hook chains).
     actor: Option<String>,
+    // ADR-0120 D8: for `onDelete`, the object's attrs the instant before removal (the
+    // read gate cannot read an object that is already gone); `None` for the others.
+    pre_delete_attrs: Option<&std::collections::BTreeMap<String, String>>,
 ) {
     if !ctx.hooks_enabled {
         return;
     }
-    let (dv, _def) = match ctx.registry.resolve_def(object_path, hook) {
+    let (dv, def) = match ctx.registry.resolve_def(object_path, hook) {
         Some(x) => x,
         None => return,
     };
@@ -501,6 +504,26 @@ fn fire_hook(
             return;
         }
         actor = Some(stamp.actor.clone());
+    }
+    // ADR-0120 D8 / restact#307: a hook whose REGISTRANT cannot read the object is skipped
+    // (not invoked, no ancestry fallthrough, no quota debit, no depth increment). The
+    // principal is the registrant's subject-only principal, never the writer or `runs_as`.
+    {
+        let registrant = registrant_principal(&dv.policy.owner);
+        let readable = match pre_delete_attrs {
+            Some(attrs) => !attrs.is_empty() && ctx.effective_object_policy(object_path, attrs).allows_read(&registrant),
+            None => ctx.object_directly_readable(object_path, &registrant),
+        };
+        if !readable {
+            let def_route = format!("{def}:{hook}");
+            let def_route = crate::egress::escape_field(&def_route);
+            let owner = crate::egress::escape_field(&dv.policy.owner);
+            tracing::warn!(
+                target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                "[hook {def_route}] not fired: registrant '{owner}' cannot read the object, reason=not-readable"
+            );
+            return;
+        }
     }
     // ADR-0100 ruling 9 (2026-09-24, P-1): `object_path` is the CALLER's
     // written path -- a raw newline/space in it would otherwise start a
@@ -631,7 +654,7 @@ fn on_object_write(ctx: &ExecCtx, object_path: &str, created: bool, subject: Opt
     // A hook runs under the registrant's authority, not as this request, but its
     // frame carries the writer's actor (D6 a): handed over by value, never read
     // back from the thread by the hook's own writes.
-    fire_hook(ctx, object_path, kind, payload, crate::delegation::request_actor());
+    fire_hook(ctx, object_path, kind, payload, crate::delegation::request_actor(), None);
 }
 
 /// React to a successful object DELETE (ADR-0035/0039): auto-publish `onDelete` to
@@ -661,10 +684,10 @@ fn on_object_delete(
             object_path,
             "onDelete",
             &payload.to_string(),
-            pre_delete_attrs,
+            pre_delete_attrs.clone(),
         );
     }
-    fire_hook(ctx, object_path, "onDelete", payload, crate::delegation::request_actor());
+    fire_hook(ctx, object_path, "onDelete", payload, crate::delegation::request_actor(), Some(&*pre_delete_attrs));
 }
 
 /// ADR-0109 D9: add the optional `actor` member when the write is a delegated
