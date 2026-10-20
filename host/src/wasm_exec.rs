@@ -30,6 +30,7 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 use crate::auth::Principal;
 use crate::coordinator::Coordinator;
 use crate::policy::{parse_verb_subjects, render_subjects, Action, Policy, PropScope, PropertyDef};
+use crate::page_token::{PageTokenError, PageTokenKey, QueryIdentity, TokenPlane};
 use crate::quota::Quotas;
 use crate::registry::{DeployedVerb, Registry, VerbInfo};
 use crate::store::{now_unix, sha256_hex, DeploymentRecord, PropertyDefRecord, Store as VerbStore};
@@ -104,6 +105,9 @@ use props::{is_reserved_property, prop_read, prop_write_check, Deny};
 wasmtime::component::bindgen!({
     world: "plugin-object-compose-event-llm",
     path: "../wit",
+    // ADR-0071 A5: `object.query` has no error variant, so a refused cursor traps the guest
+    // through a typed host error. This import, and only it, is trappable.
+    imports: { "rest-act:plugin/object.query": trappable },
 });
 
 // `InvocationError` is brought into module scope by `bindgen!` (the world
@@ -134,6 +138,9 @@ pub(crate) struct ExecCtx {
     engine: Engine,
     /// ADR-0119: the host-owned verified compile cache; `None` compiles every component.
     compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
+    /// ADR-0071 A4: the page-token AEAD key, loaded by the caller (the server creates it at
+    /// boot, a worker loads it); the constructor does no key I/O.
+    page_token_key: PageTokenKey,
     linker: Arc<Linker<HostState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
     registry: Arc<Registry>,
@@ -2064,13 +2071,21 @@ impl rest_act::plugin::object::Host for HostState {
         predicate: Option<(String, String)>,
         limit: u32,
         cursor: Option<rest_act::plugin::object::QueryCursor>,
-    ) -> rest_act::plugin::object::QueryPage {
+    ) -> wasmtime::Result<rest_act::plugin::object::QueryPage> {
         // ADR-0071, feature `verb-object-query`. Deny-by-default on the `object` grant,
         // exactly as `shape`/`shape-at` do (an empty page, not an error — a read-denied
         // result is indistinguishable from an empty one throughout this interface).
         if !self.effective.data {
-            return empty_query_page();
+            return Ok(empty_query_page());
         }
+        // ADR-0071 A2/A5: the cursor is a SEALED token carried in `order-value`; `path` is
+        // always empty on the wire. A cursor with a path, or one this host did not issue for
+        // this exact query and caller, is refused (the guest traps, mapped to `invalid-input`).
+        let token = match &cursor {
+            Some(c) if !c.path.is_empty() => return Err(wasmtime::Error::new(PageTokenError::Refused)),
+            Some(c) => Some(c.order_value.as_str()),
+            None => None,
+        };
         // Runs AS the caller: `ExecCtx::verb_query` applies the SAME whole-object
         // `$policy` + per-property ACL gate as `get-at`, so the binding is a batching
         // accelerator over reads the caller could already have made one at a time —
@@ -2089,10 +2104,11 @@ impl rest_act::plugin::object::Host for HostState {
             descending,
             predicate.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
             limit,
-            cursor.map(|c| crate::store::Cursor::new(c.order_value, c.path)),
+            token,
             &self.principal,
-        );
-        rest_act::plugin::object::QueryPage {
+        )
+        .map_err(wasmtime::Error::new)?;
+        Ok(rest_act::plugin::object::QueryPage {
             objects: rows
                 .into_iter()
                 .map(|o| rest_act::plugin::object::QueryObject {
@@ -2103,11 +2119,11 @@ impl rest_act::plugin::object::Host for HostState {
                     order_value: o.order_value,
                 })
                 .collect(),
-            cursor: next.map(|c| rest_act::plugin::object::QueryCursor {
-                order_value: c.order_value,
-                path: c.path,
+            cursor: next.map(|t| rest_act::plugin::object::QueryCursor {
+                order_value: t,
+                path: String::new(),
             }),
-        }
+        })
     }
 }
 
@@ -2475,6 +2491,15 @@ fn invoke_error_to_ie(e: InvokeError) -> InvocationError {
 fn classify_trap_inner(oom: bool, err: wasmtime::Error) -> InvokeError {
     if oom {
         return InvokeError::OutOfMemory;
+    }
+    if let Some(e) = err.downcast_ref::<PageTokenError>() {
+        return match e {
+            PageTokenError::Refused => InvokeError::Refused {
+                code: "invalid-input".into(),
+                detail: "query cursor is not one this host issued for this query and caller".into(),
+            },
+            _ => InvokeError::Trap(e.to_string()),
+        };
     }
     if let Some(trap) = err.downcast_ref::<wasmtime::Trap>() {
         return match trap {

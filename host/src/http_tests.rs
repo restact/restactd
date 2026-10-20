@@ -5618,7 +5618,7 @@ fn native_verb_dispatches_and_queries_as_caller() {
     let handler: crate::wasm_exec::NativeHandler =
         std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
             let subject = ctx.subject().unwrap_or_else(|| "anonymous".to_string());
-            let (rows, _next) = ctx.query("feed/", Some("ts"), false, None, 10, None);
+            let (rows, _next) = ctx.query("feed/", Some("ts"), false, None, 10, None)?;
             let paths: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
             let out = serde_json::json!({ "subject": subject, "paths": paths });
             Ok(serde_json::to_vec(&out).unwrap_or_default())
@@ -5727,7 +5727,7 @@ fn native_query_excludes_objects_the_caller_cannot_read() {
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     let handler: crate::wasm_exec::NativeHandler =
         std::sync::Arc::new(|ctx: &mut crate::wasm_exec::NativeCtx| {
-            let (rows, _) = ctx.query("", None, false, None, 100, None);
+            let (rows, _) = ctx.query("", None, false, None, 100, None)?;
             let paths: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
             Ok(serde_json::to_vec(&paths).unwrap_or_default())
         });
@@ -6033,7 +6033,7 @@ async fn read_set_exact_list_under_the_verb_object_query_fast_path() {
     }
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     let query_probe: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx| {
-        let (rows, _) = ctx.query("t/", None, false, None, 100, None);
+        let (rows, _) = ctx.query("t/", None, false, None, 100, None)?;
         Ok(serde_json::to_vec(&rows.len()).unwrap_or_default())
     });
     register_probe(
@@ -6065,7 +6065,7 @@ async fn read_set_overflow_coarsens_to_the_deepest_common_ancestor() {
     }
     let exec = WasmtimeExecutor::new(store).expect("build executor");
     let query_probe: crate::wasm_exec::NativeHandler = std::sync::Arc::new(|ctx| {
-        let (rows, _) = ctx.query("bulk/", None, false, None, 100, None);
+        let (rows, _) = ctx.query("bulk/", None, false, None, 100, None)?;
         Ok(serde_json::to_vec(&rows.len()).unwrap_or_default())
     });
     register_probe(
@@ -19483,6 +19483,8 @@ impl crate::store::Store for R5FailPut {
     fn grants(&self) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants() }
     fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.inner.delete_grant(id) }
     fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
 }
 
@@ -19526,6 +19528,8 @@ impl crate::store::Store for R5FailDel {
     fn grants(&self) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants() }
     fn delete_grant(&self, id: &str) -> std::io::Result<()> { self.inner.delete_grant(id) }
     fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
 }
 
@@ -20643,7 +20647,7 @@ async fn issue_205_listing_omits_rows_under_a_faulted_anchor() {
     let (st, fs, _alice) = faulted_anchor().await;
     let al = crate::auth::Principal { subject: Some("alice".into()), ..Default::default() };
     let rows = |st: &Arc<AppState>| {
-        st.exec.query_objects("ws/", None, false, None, 50, None, &al).0.len()
+        st.exec.query_objects("ws/", None, false, None, 50, None, &al).expect("untokened").0.len()
     };
     fs.heal();
     assert_eq!(rows(&st), 1, "control: the owner lists ws/p1");

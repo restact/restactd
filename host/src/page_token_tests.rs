@@ -126,7 +126,7 @@ fn a4_length_is_bucketed_in_64_byte_steps() {
     let len = |ov: &str, path: &str| {
         k.seal(TokenPlane::Listing, &id, &pos(ov, path)).unwrap().len()
     };
-    let one = len("", &"a".repeat(1));
+    let one = len("", "a");
     let forty = len("", &"a".repeat(40));
     assert_eq!(one, forty, "1 and 40 byte paths share the first 64-byte bucket");
     assert_eq!(one, 124, "the smallest token is 124 characters (93 bytes, base64url)");

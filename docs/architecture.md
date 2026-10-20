@@ -142,6 +142,9 @@ without it the host uses the ephemeral `MemStore`.
 - **`blobs/`** — content-addressed component/module bytes and original source (dedup by hash).
 - **`deployments.json`** — the verb registry (route id → binding, kind, code hash, policy, call
   graph).
+- **`page-token.key`** — the 32-byte key (mode 0600) that seals listing page tokens and verb query
+  cursors (ADR-0071). The server creates it at first boot; checkpoints do not copy it. On
+  PostgreSQL it is the `host_keys` row `page-token`.
 - **`state/`** — per-object attribute state written by verbs through the data-property ABI;
   `@shared/<def-path>` keys hold `shared`-scoped properties. An `objects.json` path index backs
   the ordered listing.

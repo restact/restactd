@@ -297,9 +297,9 @@ pub trait Executor: Send + Sync {
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>);
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError>;
 
     /// Store binary `bytes` (with `content_type`) as object `path`'s representation —
     /// the bytes go to the content-addressed blob store, the attrs hold a `$blob`

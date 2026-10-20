@@ -34,7 +34,8 @@ pub use auth::Principal;
 pub use egress::{EgressError, EgressMetering, MediatedRequest, MediatedResponse};
 pub use executors::Executor;
 pub use policy::{Policy, PropertyDef};
-pub use store::{Cursor, QueryObject};
+pub use page_token::PageTokenError;
+pub use store::QueryObject;
 pub use wasm_exec::{InvocationError, Limits, NativeCtx, NativeHandler, NativeVerbSpec, VerbKind};
 
 mod admin;
@@ -58,6 +59,7 @@ mod discovery;
 // surface, connector-record validation, and the D8 boot interlock/config.
 mod egress;
 mod events;
+mod keyfile;
 mod executors;
 // ADR-0109 D1/D2: delegation grants API (`/v1/tokens/grants`).
 mod grants;
@@ -76,6 +78,7 @@ mod management;
 mod mcp_facet;
 mod object_list;
 mod origin_guard;
+mod page_token;
 #[cfg(test)]
 mod page_token_tests;
 mod oidc;
@@ -474,11 +477,11 @@ impl RouteExecutor {
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         self.inner
-            .query_objects(prefix, order_by, descending, predicate, limit, cursor, principal)
+            .query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
     /// Invoke a verb (function/action) by route, AS `principal`; returns its output bytes.
     pub fn invoke(
@@ -761,7 +764,7 @@ fn configure_host() -> HostBuilder {
     let demo = env_bool("RESTACT_DEMO_NATIVE");
     if demo {
         let handler: wasm_exec::NativeHandler = Arc::new(|ctx: &mut wasm_exec::NativeCtx| {
-            let (rows, _next) = ctx.query("", None, false, None, 1000, None);
+            let (rows, _next) = ctx.query("", None, false, None, 1000, None)?;
             let objects: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
             // Phase 4: negotiate the response representation on the request `Accept`.
             if ctx.accept().unwrap_or("").contains("application/activity+json") {
@@ -796,8 +799,9 @@ fn configure_host() -> HostBuilder {
                 key: Option<String>,
                 val: Option<String>,
                 limit: usize,
-                cursor_order: Option<String>,
-                cursor_path: Option<String>,
+                // The opaque, sealed token a previous call returned as `next` (ADR-0071
+                // amendment); a cursor this host did not issue is `invalid-input`.
+                cursor: Option<String>,
             }
             // A demo is also an exemplar an embedder copies: surface malformed input as a
             // structured error rather than silently coercing it to "return everything"
@@ -822,19 +826,19 @@ fn configure_host() -> HostBuilder {
                 (Some(k), Some(v)) => Some((k, v)),
                 _ => None,
             };
-            let cursor = match (s.cursor_order.clone(), s.cursor_path.clone()) {
-                (Some(o), Some(p)) => Some(crate::store::Cursor { order_value: o, path: p }),
-                _ => None,
-            };
-            let (rows, next) =
-                ctx.query(&s.prefix, s.order_by.as_deref(), s.descending, predicate, s.limit, cursor);
+            let (rows, next) = ctx.query(
+                &s.prefix,
+                s.order_by.as_deref(),
+                s.descending,
+                predicate,
+                s.limit,
+                s.cursor.as_deref(),
+            )?;
             let out: Vec<_> = rows
                 .iter()
                 .map(|r| serde_json::json!({ "path": r.path, "order": r.order_value }))
                 .collect();
-            let next_json =
-                next.map(|c| serde_json::json!({ "order": c.order_value, "path": c.path }));
-            let body = serde_json::json!({ "rows": out, "next": next_json });
+            let body = serde_json::json!({ "rows": out, "next": next });
             Ok(serde_json::to_vec(&body).unwrap_or_default())
         });
         let mut qspec = wasm_exec::NativeVerbSpec::new(
@@ -892,8 +896,10 @@ fn configure_host() -> HostBuilder {
             if resource.is_empty() {
                 return Err(RouteError::new(400, "webfinger requires a ?resource= parameter"));
             }
-            let (rows, _next) =
-                rc.exec.query_objects("", None, false, None, 1000, None, &Principal::anonymous());
+            let (rows, _next) = rc
+                .exec
+                .query_objects("", None, false, None, 1000, None, &Principal::anonymous())
+                .map_err(|e| RouteError::new(500, e.to_string()))?;
             let body = serde_json::json!({
                 "subject": resource,
                 "objectCount": rows.len(),
@@ -1207,7 +1213,16 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
-    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache)?;
+    // ADR-0071 A4: the page-token key is created (insert-if-absent) HERE, once, at server boot,
+    // before the executor is built; a bad key file is a fatal refusal, like a bad cache key.
+    let page_token_key = match page_token::server_key(store.as_ref()) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut wexec = WasmtimeExecutor::with_backends_and_cache(store.clone(), coordinator.clone(), quotas, wasm_exec::StoreRole::Server, compile_cache, page_token_key)?;
     wexec.sweep_compile_cache();
     wexec.set_delegation_enabled(delegation_enabled);
     // ADR-0087 D3/D4: wire the boot-verified backend into the engine so the
@@ -2708,7 +2723,9 @@ fn build_worker_executor(
     {
         let pg::PgWorkerBackends { store, coordinator } = pg::connect_worker(&url)?;
         let quotas = Arc::new(Quotas::from_env());
-        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache);
+        // ADR-0071 A4: a worker only LOADS the server's page-token key; it never creates one.
+        let key = page_token::worker_key(store.as_ref())?;
+        return WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key);
     }
     let dir = std::env::var("RESTACT_DATA_DIR").map_err(|_| {
         anyhow::anyhow!("worker requires RESTACT_DATA_DIR or RESTACT_DATABASE_URL")
@@ -2716,7 +2733,8 @@ fn build_worker_executor(
     let store: Arc<dyn Store> = Arc::new(FsStore::open(&dir)?);
     let coordinator = select_fs_coordinator(Some(dir.as_str()), store.clone());
     let quotas = Arc::new(Quotas::from_env());
-    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache)
+    let key = page_token::worker_key(store.as_ref())?;
+    WasmtimeExecutor::with_backends_and_cache(store, coordinator, quotas, wasm_exec::StoreRole::Worker, compile_cache, key)
 }
 
 /// Worker process (ADR-0019): read one request from stdin, run it in this

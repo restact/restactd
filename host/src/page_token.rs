@@ -1,0 +1,209 @@
+//! Sealed continuation tokens (ADR-0071 amendment, restact#291 and #380).
+//!
+//! The listing's `nextPageToken` and `object.query`'s cursor are an AEAD seal of the scan
+//! position, so a token discloses nothing about the row it resumes after and a client cannot
+//! forge one. ChaCha20-Poly1305 (RFC 8439) from `ring`; the 32-byte key lives in the store
+//! (`Store::page_token_key`), created only by the server at boot (`server_key`) and only loaded
+//! by an isolation worker (`worker_key`).
+//!
+//! Token = base64url-no-pad of `0x01 || nonce(12) || ciphertext || tag(16)`. Plaintext is
+//! `u32be(len(order_value)) || order_value || u32be(len(path)) || path`, zero-padded to a
+//! multiple of 64. Under path order the order value IS the path, so that field is left empty.
+//! The AAD binds the plane, the prefix, the effective ordering, the predicate and the subject.
+//! A token a caller cannot present for exactly that binding is `PageTokenError::Refused`.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+
+use crate::store::{Cursor, Store};
+
+const VERSION: u8 = 0x01;
+const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+const BUCKET: usize = 64;
+
+/// Which consumer a token belongs to; a token is valid on one plane only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TokenPlane {
+    /// `GET /v1`, the MCP facet, `Executor::query_objects`.
+    Listing,
+    /// `object.query`, `NativeCtx::query`.
+    Query,
+}
+
+impl TokenPlane {
+    fn byte(self) -> u8 {
+        match self {
+            TokenPlane::Listing => 0x01,
+            TokenPlane::Query => 0x02,
+        }
+    }
+}
+
+/// What a token is bound to besides its plane (ADR-0071 A3). Page size and read mask are not.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueryIdentity<'a> {
+    pub prefix: &'a str,
+    /// The EFFECTIVE ordering (after the restact#261 fallback to path order).
+    pub order_by: Option<&'a str>,
+    pub descending: bool,
+    pub predicate: Option<(&'a str, &'a str)>,
+    /// `Principal.subject`; anonymous is `None`.
+    pub subject: Option<&'a str>,
+}
+
+/// Why a token operation failed. One fixed message per variant, nothing about which check failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PageTokenError {
+    /// The token is not one this server issued for this query and caller.
+    Refused,
+    /// The random source failed while sealing.
+    SealFailed,
+}
+
+impl std::fmt::Display for PageTokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PageTokenError::Refused => f.write_str("page token is not one this server issued for this query and caller"),
+            PageTokenError::SealFailed => f.write_str("page token could not be sealed"),
+        }
+    }
+}
+
+impl std::error::Error for PageTokenError {}
+
+/// The loaded AEAD key. Never printed.
+#[derive(Clone)]
+pub(crate) struct PageTokenKey {
+    /// `None` only if `ring` rejected a 32-byte key, which it does not; then every call fails closed.
+    key: Option<LessSafeKey>,
+}
+
+impl std::fmt::Debug for PageTokenKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PageTokenKey(..)")
+    }
+}
+
+fn lp(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    out.extend_from_slice(b);
+}
+
+fn aad(plane: TokenPlane, id: &QueryIdentity<'_>) -> Vec<u8> {
+    let mut a = Vec::with_capacity(64 + id.prefix.len());
+    a.extend_from_slice(b"restact-page-token");
+    a.push(VERSION);
+    a.push(plane.byte());
+    lp(&mut a, id.prefix.as_bytes());
+    match id.order_by {
+        None => a.push(0x00),
+        Some(o) => {
+            a.push(0x01);
+            lp(&mut a, o.as_bytes());
+        }
+    }
+    a.push(u8::from(id.descending));
+    match id.predicate {
+        None => a.push(0x00),
+        Some((k, v)) => {
+            a.push(0x01);
+            lp(&mut a, k.as_bytes());
+            lp(&mut a, v.as_bytes());
+        }
+    }
+    match id.subject {
+        None => a.push(0x00),
+        Some(s) => {
+            a.push(0x01);
+            lp(&mut a, s.as_bytes());
+        }
+    }
+    a
+}
+
+fn padded_len(n: usize) -> usize {
+    n.div_ceil(BUCKET).max(1) * BUCKET
+}
+
+impl PageTokenKey {
+    pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Self {
+        Self { key: UnboundKey::new(&CHACHA20_POLY1305, bytes).ok().map(LessSafeKey::new) }
+    }
+
+    /// Seal `pos` for `plane` and `id`. Under path order the order value is not carried.
+    pub(crate) fn seal(&self, plane: TokenPlane, id: &QueryIdentity<'_>, pos: &Cursor) -> Result<String, PageTokenError> {
+        let key = self.key.as_ref().ok_or(PageTokenError::SealFailed)?;
+        let ov: &[u8] = if id.order_by.is_some() { pos.order_value.as_bytes() } else { b"" };
+        let mut plain = Vec::with_capacity(padded_len(8 + ov.len() + pos.path.len()) + TAG_LEN);
+        lp(&mut plain, ov);
+        lp(&mut plain, pos.path.as_bytes());
+        plain.resize(padded_len(plain.len()), 0);
+        let mut nonce = [0u8; NONCE_LEN];
+        getrandom::fill(&mut nonce).map_err(|_| PageTokenError::SealFailed)?;
+        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad(plane, id)), &mut plain)
+            .map_err(|_| PageTokenError::SealFailed)?;
+        let mut raw = Vec::with_capacity(1 + NONCE_LEN + plain.len());
+        raw.push(VERSION);
+        raw.extend_from_slice(&nonce);
+        raw.extend_from_slice(&plain);
+        Ok(URL_SAFE_NO_PAD.encode(raw))
+    }
+
+    /// Open a token presented for `plane` and `id`; any failure is `Refused`.
+    pub(crate) fn open(&self, plane: TokenPlane, id: &QueryIdentity<'_>, token: &str) -> Result<Cursor, PageTokenError> {
+        let key = self.key.as_ref().ok_or(PageTokenError::Refused)?;
+        let raw = URL_SAFE_NO_PAD.decode(token).map_err(|_| PageTokenError::Refused)?;
+        if raw.len() < 1 + NONCE_LEN + TAG_LEN || raw[0] != VERSION {
+            return Err(PageTokenError::Refused);
+        }
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&raw[1..1 + NONCE_LEN]);
+        let mut buf = raw[1 + NONCE_LEN..].to_vec();
+        let plain = key
+            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad(plane, id)), &mut buf)
+            .map_err(|_| PageTokenError::Refused)?;
+        parse(plain, id.order_by.is_some()).ok_or(PageTokenError::Refused)
+    }
+}
+
+/// Strictly parse an authenticated plaintext: lengths in range, padding exact and all zero.
+fn parse(p: &[u8], has_order: bool) -> Option<Cursor> {
+    let take = |at: usize| -> Option<(&[u8], usize)> {
+        let n = u32::from_be_bytes(p.get(at..at + 4)?.try_into().ok()?) as usize;
+        let end = (at + 4).checked_add(n)?;
+        Some((p.get(at + 4..end)?, end))
+    };
+    let (ov, at) = take(0)?;
+    let (path, end) = take(at)?;
+    if p.len() != padded_len(end) || p[end..].iter().any(|b| *b != 0) {
+        return None;
+    }
+    let path = std::str::from_utf8(path).ok()?.to_string();
+    if has_order {
+        Some(Cursor::new(std::str::from_utf8(ov).ok()?, path))
+    } else if ov.is_empty() {
+        Some(Cursor::new(path.clone(), path))
+    } else {
+        None
+    }
+}
+
+/// The server's key: draw 32 random bytes and insert-if-absent into the store, returning the
+/// stored one. Called once at boot (ADR-0071 A4), never on a request path.
+pub(crate) fn server_key(store: &dyn Store) -> anyhow::Result<PageTokenKey> {
+    let mut fresh = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut fresh[..]).map_err(|e| anyhow::anyhow!("page-token key: random source: {e}"))?;
+    let k = store.page_token_key(&fresh).map_err(|e| anyhow::anyhow!("page-token key: {e}"))?;
+    Ok(PageTokenKey::from_bytes(&k))
+}
+
+/// The isolation worker's key: load only, never create. Absent is an error.
+pub(crate) fn worker_key(store: &dyn Store) -> anyhow::Result<PageTokenKey> {
+    match store.load_page_token_key().map_err(|e| anyhow::anyhow!("page-token key: {e}"))? {
+        Some(k) => Ok(PageTokenKey::from_bytes(&k)),
+        None => Err(anyhow::anyhow!("page-token key absent; the server creates it at boot")),
+    }
+}

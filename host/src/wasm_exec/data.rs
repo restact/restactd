@@ -68,7 +68,8 @@ impl WasmtimeExecutor {
 
     /// Ordered, prefix-scoped, ACL-filtered object query (the Collections query
     /// conventions; backs `GET /v1` and the native `query` capability). Delegates to
-    /// the [`ExecCtx::query_objects`] core.
+    /// the [`ExecCtx::query_objects`] core on the listing plane; the token is sealed
+    /// (ADR-0071 amendment A1).
     #[allow(clippy::too_many_arguments)]
     pub fn query_objects(
         &self,
@@ -77,11 +78,11 @@ impl WasmtimeExecutor {
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         self.ctx
-            .query_objects(prefix, order_by, descending, predicate, limit, cursor, principal)
+            .query_objects(TokenPlane::Listing, prefix, order_by, descending, predicate, limit, token, principal)
     }
 
     /// Test-only: `query_objects` with an explicit candidate-scan cap, to exercise the
@@ -95,12 +96,12 @@ impl WasmtimeExecutor {
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
         max_scan: usize,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         self.ctx.query_objects_capped(
-            prefix, order_by, descending, predicate, limit, cursor, principal, max_scan,
+            TokenPlane::Listing, prefix, order_by, descending, predicate, limit, token, principal, max_scan,
         )
     }
 
@@ -838,6 +839,12 @@ impl crate::policy::ReadersResolver for ExecCtx {
 type AnchorRecord = (String, BTreeMap<String, String>);
 
 impl ExecCtx {
+    /// The page-token key (ADR-0071 A4), read by tests that open an issued token.
+    #[cfg(test)]
+    pub(crate) fn page_token_key(&self) -> &PageTokenKey {
+        &self.page_token_key
+    }
+
     /// Ordered, prefix-scoped, ACL-filtered object query — the security layer over
     /// [`Store::query`](crate::store::Store::query). Fetch candidate rows in order,
     /// drop the unaddressable / unreadable, apply the optional equality predicate on
@@ -847,24 +854,29 @@ impl ExecCtx {
     /// FULL readable map (callers project `read_mask`) + the next cursor (`None` when
     /// exhausted). Backs both `GET /v1` (`object_list.rs`) and the native `query`
     /// capability (ADR-0052).
+    ///
+    /// The continuation is a SEALED token (ADR-0071 amendment A1): `token` in, token out, bound
+    /// to `plane`, the query and the caller; a token not issued for exactly this is
+    /// `Err(Refused)` before any store read.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn query_objects(
         &self,
+        plane: TokenPlane,
         prefix: &str,
         order_by: Option<&str>,
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         // The per-request candidate-scan cap (review Perf-C1) — `MAX_QUERY_SCAN` >> any
         // sane page, so a well-permissioned query is unaffected. It is a PARAMETER on the
         // inner method below so a test can drive the short-page-with-cursor path without
         // seeding 10k objects.
         const MAX_QUERY_SCAN: usize = 10_000;
         self.query_objects_capped(
-            prefix, order_by, descending, predicate, limit, cursor, principal, MAX_QUERY_SCAN,
+            plane, prefix, order_by, descending, predicate, limit, token, principal, MAX_QUERY_SCAN,
         )
     }
 
@@ -889,15 +901,15 @@ impl ExecCtx {
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: u32,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         let limit = if limit == 0 {
             MAX_VERB_QUERY_LIMIT
         } else {
             (limit as usize).min(MAX_VERB_QUERY_LIMIT)
         };
-        self.query_objects(prefix, order_by, descending, predicate, limit, cursor, principal)
+        self.query_objects(TokenPlane::Query, prefix, order_by, descending, predicate, limit, token, principal)
     }
 
     /// [`query_objects`](Self::query_objects) with an explicit candidate-scan cap: ACL
@@ -909,15 +921,16 @@ impl ExecCtx {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn query_objects_capped(
         &self,
+        plane: TokenPlane,
         prefix: &str,
         order_by: Option<&str>,
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
         max_scan: usize,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         // Collect up to `limit + 1` READABLE objects: the extra one tells us whether a
         // further page exists, so a continuation cursor is emitted ONLY when a further
         // readable object really remains (matching `GET /v1`'s no-silent-token rule).
@@ -928,7 +941,7 @@ impl ExecCtx {
         // (a hidden, or row-dependent `owner`/`prop:` ACL) is ordered as ABSENT: the
         // scan falls back to path order, and `orderValue` is the path, never the value.
         if order_by.is_some_and(is_reserved_property) {
-            return (Vec::new(), None);
+            return Ok((Vec::new(), None));
         }
         let order_by = order_by.filter(|col| {
             self.registry
@@ -936,6 +949,19 @@ impl ExecCtx {
                 .iter()
                 .all(|d| acl_statically_admits_read(&d.acl, principal))
         });
+        // ADR-0071 A3/A5: the token is bound to the EFFECTIVE ordering and this caller. A token
+        // not issued for exactly this query is refused before any store read.
+        let identity = QueryIdentity {
+            prefix,
+            order_by,
+            descending,
+            predicate,
+            subject: principal.subject.as_deref(),
+        };
+        let cursor = match token {
+            Some(t) => Some(self.page_token_key.open(plane, &identity, t)?),
+            None => None,
+        };
         let want = if limit == 0 { usize::MAX } else { limit + 1 };
         let batch = if limit == 0 { 0 } else { want.saturating_mul(2).max(64) };
         let mut out: Vec<crate::store::QueryObject> = Vec::new();
@@ -1047,11 +1073,14 @@ impl ExecCtx {
             out.truncate(limit);
             // After `truncate(limit)` with `limit > 0`, `out` is non-empty, so `.last()`
             // is `Some` — `.map` yields exactly the `Option<Cursor>` we want (no panic).
-            let next_cur = out.last().map(|last| crate::store::Cursor {
-                order_value: last.order_value.clone(),
-                path: last.path.clone(),
-            });
-            (out, next_cur)
+            let next_cur = out
+                .last()
+                .map(|last| {
+                    let pos = crate::store::Cursor::new(last.order_value.clone(), last.path.clone());
+                    self.page_token_key.seal(plane, &identity, &pos)
+                })
+                .transpose()?;
+            Ok((out, next_cur))
         } else if capped {
             // Short page because the scan cap was hit, not because the data is exhausted:
             // emit a cursor at the last examined row so the caller continues the scan.
@@ -1064,13 +1093,16 @@ impl ExecCtx {
                 crate::telemetry::facade::LOG_QUERY,
                 out.len()
             );
-            let next_cur = last_seen.map(|(order_value, path)| crate::store::Cursor {
-                order_value,
-                path,
-            });
-            (out, next_cur)
+            // Sealed (ADR-0071 A1/A6): the position is still the last row EXAMINED, readable
+            // or not, so a long unreadable run keeps advancing, but the token hides it.
+            let next_cur = last_seen
+                .map(|(order_value, path)| {
+                    self.page_token_key.seal(plane, &identity, &crate::store::Cursor::new(order_value, path))
+                })
+                .transpose()?;
+            Ok((out, next_cur))
         } else {
-            (out, None)
+            Ok((out, None))
         }
     }
 

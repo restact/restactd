@@ -161,8 +161,10 @@ impl NativeCtx {
 
     /// Ordered, prefix-scoped, ACL-filtered object query, run AS the caller. The
     /// platform's queryable surface for composing verbs (e.g. a native `feed:candidates`
-    /// an uploaded `timeline:list` composes). Returns each readable object + a keyset
-    /// cursor when more remain.
+    /// an uploaded `timeline:list` composes). Returns each readable object + an opaque,
+    /// SEALED continuation token when more remain (ADR-0071 amendment); pass it back as
+    /// `cursor` unchanged. A cursor this host did not issue for this exact query and caller
+    /// is `InvocationError { code: "invalid-input" }`.
     #[allow(clippy::too_many_arguments)]
     pub fn query(
         &self,
@@ -171,17 +173,27 @@ impl NativeCtx {
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
-        self.inner.ctx.query_objects(
-            prefix,
-            order_by,
-            descending,
-            predicate,
-            limit,
-            cursor,
-            &self.inner.principal,
-        )
+        cursor: Option<&str>,
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), InvocationError> {
+        self.inner
+            .ctx
+            .query_objects(
+                crate::page_token::TokenPlane::Query,
+                prefix,
+                order_by,
+                descending,
+                predicate,
+                limit,
+                cursor,
+                &self.inner.principal,
+            )
+            .map_err(|e| match e {
+                crate::PageTokenError::Refused => InvocationError {
+                    code: "invalid-input".into(),
+                    message: e.to_string(),
+                },
+                _ => InvocationError { code: "host-error".into(), message: e.to_string() },
+            })
     }
 
     // ---- binary object values (ADR-0053) -------------------------------

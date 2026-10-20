@@ -512,7 +512,8 @@ pub enum InvokeError {
     /// configured backend at runtime → `503`, never a fallback to storing the
     /// value. Carries the operation + secret NAME only — never material.
     Unavailable(String),
-    /// A HOST-side rule refused the write, naming its own reserved
+    /// A HOST-side rule refused the operation (a write, or since ADR-0071 A5 a read: an unissued
+    /// query cursor), naming its own reserved
     /// `restact_code` (ADR-0094's creating-write rule is the first: an object
     /// born under the declared connector prefix without its own owner-only
     /// `$policy`). Distinct from [`Self::Guest`], which carries a code the GUEST

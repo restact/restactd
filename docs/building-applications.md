@@ -208,10 +208,11 @@ let (rows, next) = ctx.query(
     true,                 // descending
     None,                 // optional (key, value) equality predicate
     20,                   // limit
-    None,                 // keyset cursor from a previous page's `next`
-);
+    None,                 // cursor: the sealed token from a previous page's `next`
+)?;
 // rows: Vec<QueryObject{ path, readable (its readable props), order_value }>;
-// next: Option<Cursor> when more remain.
+// next: Option<String>, an opaque sealed token, when more remain. A cursor this host did not
+// issue for this query and caller is InvocationError { code: "invalid-input" }.
 ```
 
 ACL filtering happens above the store (`Executor::query_objects`): the listing is always ⊆ what

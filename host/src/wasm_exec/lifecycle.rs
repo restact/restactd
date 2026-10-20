@@ -60,7 +60,8 @@ impl WasmtimeExecutor {
     pub fn new(store: Arc<dyn VerbStore>) -> Result<Self> {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache())
+        let key = crate::page_token::server_key(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, test_shared_cache(), key)
     }
 
     /// Tests only: like [`new`](Self::new) with an explicit ADR-0119 disk cache (`None` = off).
@@ -71,7 +72,8 @@ impl WasmtimeExecutor {
     ) -> Result<Self> {
         let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new(store.clone()));
         let quotas = Arc::new(Quotas::from_env());
-        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache)
+        let key = crate::page_token::server_key(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, StoreRole::Worker, cache, key)
     }
 
     /// Build the executor over `store`, using `coordinator` for write-lock + schedule
@@ -86,7 +88,8 @@ impl WasmtimeExecutor {
         quotas: Arc<Quotas>,
         role: StoreRole,
     ) -> Result<Self> {
-        Self::with_backends_and_cache(store, coordinator, quotas, role, None)
+        let key = crate::page_token::server_key(store.as_ref())?;
+        Self::with_backends_and_cache(store, coordinator, quotas, role, None, key)
     }
 
     /// `with_backends` (the test-only constructor) plus the ADR-0119 disk cache, which must exist
@@ -97,6 +100,7 @@ impl WasmtimeExecutor {
         quotas: Arc<Quotas>,
         role: StoreRole,
         compile_cache: Option<crate::compile_cache::CompileCacheConfig>,
+        page_token_key: PageTokenKey,
     ) -> Result<Self> {
         let mut config = Config::new();
         config.wasm_component_model(true);
@@ -172,6 +176,7 @@ impl WasmtimeExecutor {
         let ctx = ExecCtx {
             engine,
             compile_cache,
+            page_token_key,
             linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),

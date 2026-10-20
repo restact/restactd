@@ -1037,6 +1037,8 @@ impl Store for FailStore {
     fn exchanged_grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
     fn grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants_for_actor(a) }
     fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
 }
 
@@ -1309,6 +1311,8 @@ impl Store for ProbeStore {
     fn exchanged_grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.exchanged_grants_for_actor(a) }
     fn grants_for_actor(&self, a: &str) -> std::io::Result<Vec<crate::store::GrantRecord>> { self.inner.grants_for_actor(a) }
     fn wipe_all(&self) -> std::io::Result<()> { self.inner.wipe_all() }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> std::io::Result<zeroize::Zeroizing<[u8; 32]>> { self.inner.page_token_key(fresh) }
+    fn load_page_token_key(&self) -> std::io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> { self.inner.load_page_token_key() }
     fn checkpoint(&self, dest: &std::path::Path) -> std::io::Result<()> { self.inner.checkpoint(dest) }
 }
 
@@ -1411,9 +1415,9 @@ impl Executor for ConflictExec {
     fn object_put(&self, p: &str, who: &crate::auth::Principal, incoming: std::collections::BTreeMap<String, String>, if_match: Option<&str>) -> Result<bool, InvokeError> {
         self.inner.object_put(p, who, incoming, if_match)
     }
-    fn query_objects(&self, prefix: &str, order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, limit: usize, cursor: Option<crate::store::Cursor>, who: &crate::auth::Principal)
-        -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
-        self.inner.query_objects(prefix, order_by, descending, predicate, limit, cursor, who)
+    fn query_objects(&self, prefix: &str, order_by: Option<&str>, descending: bool, predicate: Option<(&str, &str)>, limit: usize, token: Option<&str>, who: &crate::auth::Principal)
+        -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
+        self.inner.query_objects(prefix, order_by, descending, predicate, limit, token, who)
     }
     fn object_put_blob(&self, p: &str, who: &crate::auth::Principal, ct: &str, bytes: Vec<u8>) -> Result<bool, InvokeError> { self.inner.object_put_blob(p, who, ct, bytes) }
     fn object_provenance(&self, p: &str, who: &crate::auth::Principal) -> Option<serde_json::Value> { self.inner.object_provenance(p, who) }

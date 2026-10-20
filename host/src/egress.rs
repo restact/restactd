@@ -6097,7 +6097,8 @@ mod tests {
                 subject: Some("alice".into()),
                 ..Default::default()
             },
-        );
+        )
+        .expect("an untokened listing is never refused");
         rows.iter()
             .map(|r| format!("{r:?}"))
             .collect::<Vec<_>>()

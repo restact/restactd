@@ -92,6 +92,16 @@ pub struct PgStore {
     backend: Arc<PgBackend>,
 }
 
+/// A `host_keys.key` value as 32 bytes (the table's CHECK already guarantees the length).
+fn host_key_32(v: &[u8]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
+    if v.len() != 32 {
+        return Err(io::Error::other("page-token key: stored key is not 32 bytes"));
+    }
+    out.copy_from_slice(v);
+    Ok(out)
+}
+
 impl PgStore {
     /// Build over an already-connected backend, so the store + coordinator share one
     /// runtime + pool (the `pg::connect` path).
@@ -874,6 +884,8 @@ impl Store for PgStore {
     fn wipe_all(&self) -> io::Result<()> {
         let pool = self.backend.pool();
         self.backend.block(async move {
+            // `host_keys` is deliberately absent: a reset wipes data, not the host's page-token
+            // key, which every node shares (ADR-0071 A4).
             // TRUNCATE every table. NOT `RESTART IDENTITY`: the event_log bigserial
             // (the SSE cursor seq) must SURVIVE a reset (ADR-0047 "seq survives"), so
             // sequences keep advancing across a wipe.
@@ -885,6 +897,38 @@ impl Store for PgStore {
             .await
             .map_err(to_io)?;
             Ok(())
+        })
+    }
+
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        let pool = self.backend.pool();
+        let fresh = zeroize::Zeroizing::new(fresh.to_vec());
+        self.backend.block(async move {
+            sqlx::query("INSERT INTO host_keys (name, key) VALUES ('page-token', $1) ON CONFLICT (name) DO NOTHING")
+                .bind(&fresh[..])
+                .execute(&pool)
+                .await
+                .map_err(to_io)?;
+            let got: Option<Vec<u8>> = sqlx::query_scalar("SELECT key FROM host_keys WHERE name = 'page-token'")
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?;
+            let got = zeroize::Zeroizing::new(got.unwrap_or_default());
+            host_key_32(&got)
+        })
+    }
+
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        let pool = self.backend.pool();
+        self.backend.block(async move {
+            let got: Option<Vec<u8>> = sqlx::query_scalar("SELECT key FROM host_keys WHERE name = 'page-token'")
+                .fetch_optional(&pool)
+                .await
+                .map_err(to_io)?;
+            match got {
+                None => Ok(None),
+                Some(v) => host_key_32(&zeroize::Zeroizing::new(v)).map(Some),
+            }
         })
     }
 

@@ -2723,6 +2723,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.13.5",
  "restact-cwasm",
+ "ring",
  "rmcp",
  "rustix",
  "rustls",

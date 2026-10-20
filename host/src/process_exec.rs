@@ -785,13 +785,13 @@ impl Executor for ProcessExecutor {
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         // The data plane runs in the PARENT (shared store), so delegate directly to
         // the in-process executor — no worker round-trip (ADR-0050 Phase 8).
         self.inner
-            .query_objects(prefix, order_by, descending, predicate, limit, cursor, principal)
+            .query_objects(prefix, order_by, descending, predicate, limit, token, principal)
     }
     fn object_put_blob(
         &self,

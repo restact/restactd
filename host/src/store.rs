@@ -1206,6 +1206,15 @@ pub trait Store: Send + Sync {
     /// indexes built over it (registry, caches) and for re-running bootstrap.
     fn wipe_all(&self) -> io::Result<()>;
 
+    /// The page-token AEAD key (ADR-0071 A4), insert-if-absent: the store adopts `fresh` only
+    /// when it holds no key, and ALWAYS returns the stored one, so every node and worker over
+    /// this store agree. Called only by the server at boot; it is outside the object namespace.
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>>;
+
+    /// Load-only twin of [`page_token_key`](Self::page_token_key) (ADR-0071 A4) for the
+    /// isolation worker: `Ok(None)` when no key exists, creating nothing.
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>>;
+
     /// Copy the durable state to `dest` (created). Best-effort point-in-time:
     /// each source file is internally atomic (`write_atomic`), but there is no
     /// global lock — a write racing the copy lands in the snapshot or not, i.e.
@@ -1519,6 +1528,8 @@ pub struct MemStore {
     /// reading `attrs` directly and stays documented UNORDERED — this index is
     /// consulted only by `query`.
     index: Mutex<BTreeSet<String>>,
+    /// The page-token key (ADR-0071 A4); `wipe_all` leaves it, as every store does.
+    page_token_key: std::sync::OnceLock<[u8; 32]>,
     /// Per-call `get_attrs` count (test-only instrumentation, ADR-0077): a cost test
     /// proves a resumed page doesn't re-read attrs for rows at-or-before the cursor
     /// by observing this counter's delta across two calls, rather than by timing
@@ -1705,6 +1716,12 @@ impl Store for MemStore {
         self.grants.lock_safe().clear();
         self.index.lock_safe().clear();
         Ok(())
+    }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        Ok(zeroize::Zeroizing::new(*self.page_token_key.get_or_init(|| *fresh)))
+    }
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        Ok(self.page_token_key.get().map(|k| zeroize::Zeroizing::new(*k)))
     }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
         // A single-file JSON dump (testability; restore is an FsStore story —
@@ -2512,6 +2529,8 @@ impl Store for FsStore {
                     }
                 }
             }
+            // `page-token.key` is deliberately not removed: a wipe resets data, not the host's
+            // key, and a running server holds it in memory (ADR-0071 A4).
             for f in [&self.manifest_path, &self.regs_path, &self.grants_path, &self.objects_path] {
                 match fs::remove_file(f) {
                     Ok(()) => {}
@@ -2544,8 +2563,15 @@ impl Store for FsStore {
         self.install_index(generation, BTreeSet::new());
         Ok(())
     }
+    fn page_token_key(&self, fresh: &[u8; 32]) -> io::Result<zeroize::Zeroizing<[u8; 32]>> {
+        crate::keyfile::get_or_create(self.root_dir(), PAGE_TOKEN_KEY_FILE, fresh).map_err(io::Error::other)
+    }
+    fn load_page_token_key(&self) -> io::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        crate::keyfile::read_if_present(self.root_dir(), PAGE_TOKEN_KEY_FILE).map_err(io::Error::other)
+    }
     fn checkpoint(&self, dest: &Path) -> io::Result<()> {
-        // Enumerate ONLY the known artifacts — never a directory walk of the
+        // Enumerate ONLY the known artifacts (`page-token.key` is not one: a restore
+        // regenerates the key, ADR-0071 A4) — never a directory walk of the
         // root, which may contain the snapshots dir itself (a checkpoint must
         // not recurse into prior checkpoints). The result is layout-compatible:
         // a snapshot directory is itself a valid store root.
@@ -2581,6 +2607,15 @@ impl Store for FsStore {
             }
         }
         Ok(())
+    }
+}
+
+/// The page-token key file in an `FsStore` root (ADR-0071 A4).
+const PAGE_TOKEN_KEY_FILE: &str = "page-token.key";
+
+impl FsStore {
+    fn root_dir(&self) -> &Path {
+        self.manifest_path.parent().unwrap_or_else(|| Path::new("."))
     }
 }
 
