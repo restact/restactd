@@ -2443,10 +2443,10 @@ impl ExecCtx {
     /// errs: a `503`-class store fault with fixed text (no path or record content),
     /// plus one content-free `warn` carrying the escaped path.
     fn anchor_walk_refusal(&self, object_path: &str, e: &str) -> InvokeError {
-        tracing::warn!(
-            "policy anchor walk failed closed for '{}': {e}",
-            crate::egress::escape_field(object_path)
-        );
+        emit_fault_record((
+            format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
+            e.to_string(),
+        ));
         InvokeError::Unavailable("the governing policy could not be resolved".to_string())
     }
 
@@ -2484,10 +2484,10 @@ impl ExecCtx {
                 // restact#205: an unreadable or malformed ancestor record is
                 // "cannot tell who governs", which denies; it never resolves to the
                 // public default.
-                tracing::warn!(
-                    "policy anchor walk failed closed for '{}': {e}",
-                    crate::egress::escape_field(object_path)
-                );
+                emit_fault_record((
+                    format!("policy anchor walk failed closed for '{}': {e}", crate::egress::escape_field(object_path)),
+                    e.to_string(),
+                ));
                 EffectivePolicy::unresolvable(own_attrs)
             }
         }
