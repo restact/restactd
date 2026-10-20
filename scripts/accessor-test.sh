@@ -36,6 +36,12 @@ code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - "$@")"; case "$h" in *"$w"*) ok "$d";; *) bad "$d — wanted header *$w*";; esac; }
+# Exact membership in an obj-probe `props=[a,b] children=[..] verbs=[..]` line (a substring
+# match would confuse `sec` with `secret`). Both refuse a response with no `props=[` at all,
+# so a failed call can never pass vacuously.
+prop_list() { printf '%s' "$1" | sed -n 's/.*props=\[\([^]]*\)\].*/\1/p'; }
+has_prop()   { local d="$1" w="$2"; shift 2; local g l; g="$(curl -gs "$@")"; case "$g" in *"props=["*) ;; *) bad "$d — no shape in '$g'"; return;; esac; l="$(prop_list "$g")"; case ",$l," in *",$w,"*) ok "$d";; *) bad "$d — '$w' not in props [$l]";; esac; }
+lacks_prop() { local d="$1" w="$2"; shift 2; local g l; g="$(curl -gs "$@")"; case "$g" in *"props=["*) ;; *) bad "$d — no shape in '$g'"; return;; esac; l="$(prop_list "$g")"; case ",$l," in *",$w,"*) bad "$d — '$w' unexpectedly in props [$l]";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
@@ -179,6 +185,68 @@ start_host && suite "in-process"
 
 say "Backend: process isolation (ADR-0019)"
 start_host RESTACT_ISOLATION=process && suite "process"
+
+
+# suite_inherit_auth <label> — restact#407 (ADR-0112 amendment): an inherited value is gated
+# at the HOLDING ancestor, never at the child, under HS256 auth. RESTACT_OBJECT_BINDING=implicit
+# is deliberate (as conformance-test.sh): it lets bob define a verb on his own child.
+SECRET="accessor-inherit-secret-$$"
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"; }
+
+suite_inherit_auth() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local BOB=(-H "Authorization: Bearer $(mint bob)")
+  local PROPS='[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}},{"name":"pv","inherit":true,"acl":{"read":["prop:reader"],"write":["owner"]}}]'
+
+  say "[$m] Inherited values are gated at the holder (restact#407)"
+  code "[$m] alice PUT ih (the holder)"            204 "${A[@]}" -X PUT -H "$JA" -d '{"note":"root"}' "$B/v1/ih"
+  code "[$m] alice deploys ih:decl"                201 "${A[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=ih:decl&kind=action&exec=public&$WALL"
+  code "[$m] alice declares the three members"     204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/v1/ih:decl/props"
+  code "[$m] alice stores the holder values"       204 "${A[@]}" -X PUT -H "$JA" -d '{"sec":"S3CRET","pub":"OPEN","reader":"alice","pv":"PVSECRET"}' "$B/v1/ih"
+  code "[$m] alice deploys ih/{id}:probe"          201 "${A[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=ih/{id}:probe&kind=action&exec=public&$WALL"
+  code "[$m] alice declares the probe's members"   204 "${A[@]}" -X PUT -H "$JA" -d "$PROPS" "$B/v1/ih/{id}:probe/props"
+
+  # A bound get on an absent child: bob is only its pending creator.
+  nbody "[$m] bob: bound get sec on ih/7 hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/7:probe"
+  body  "[$m] bob: bound get pub on ih/7 (vacuity)"      'OPEN'   "${BOB[@]}" -X POST --data 'get pub' "$B/v1/ih/7:probe"
+  body  "[$m] alice: bound get sec on ih/7"              'S3CRET' "${A[@]}"   -X POST --data 'get sec' "$B/v1/ih/7:probe"
+
+  # A child bob owns: the data plane and get-at/shape-at must not unlock the holder either.
+  code  "[$m] bob PUT ih/8 (his own child)"              204 "${BOB[@]}" -X PUT -H "$JA" -d '{"x":"1","reader":"bob"}' "$B/v1/ih/8"
+  nbody "[$m] bob GET ih/8 hides sec"                    'S3CRET'   "${BOB[@]}" "$B/v1/ih/8"
+  nbody "[$m] bob GET ih/8 hides pv (prop:reader names alice on ih)" 'PVSECRET' "${BOB[@]}" "$B/v1/ih/8"
+  body  "[$m] bob GET ih/8 shows pub (vacuity)"          'OPEN'     "${BOB[@]}" "$B/v1/ih/8"
+  body  "[$m] alice GET ih/8 shows sec (bounded by her read of ih)" 'S3CRET' "${A[@]}" "$B/v1/ih/8"
+  nbody "[$m] bob: getat ih/8 sec"                       'S3CRET' "${BOB[@]}" -X POST --data 'getat ih/8 sec' "$B/v1/ih/7:probe"
+  lacks_prop "[$m] bob: shapeat ih/8 omits sec"          sec "${BOB[@]}" -X POST --data 'shapeat ih/8' "$B/v1/ih/7:probe"
+  has_prop   "[$m] bob: shapeat ih/8 lists pub (vacuity)" pub "${BOB[@]}" -X POST --data 'shapeat ih/8' "$B/v1/ih/7:probe"
+
+  # An attacker-chosen declaration on bob's own child.
+  code  "[$m] bob deploys ih/8:steal"                   201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=ih/8:steal&kind=action&exec=public&$WALL"
+  code  "[$m] bob declares sec read:[public] on ih/8"   204 "${BOB[@]}" -X PUT -H "$JA" -d '[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]' "$B/v1/ih/8:steal/props"
+  code  "[$m] bob: steal verb call succeeds (vacuity)"  200 "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/8:steal"
+  nbody "[$m] bob: steal verb's bound get sec"           'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/8:steal"
+  nbody "[$m] bob GET ih/8 still hides sec"              'S3CRET' "${BOB[@]}" "$B/v1/ih/8"
+
+  # Write-then-read: a member the verb writes is the child's own.
+  body  "[$m] bob: set sec on ih/9"                      'ok'   "${BOB[@]}" -X POST --data 'set sec mine' "$B/v1/ih/9:probe"
+  body  "[$m] bob: get sec on ih/9 reads his own value"  'mine' "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/9:probe"
+}
+
+if command -v openssl >/dev/null 2>&1; then
+  say "Inherited values gated at the holder, in-process (HS256)"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && suite_inherit_auth "in-process+auth"
+  say "Inherited values gated at the holder, process isolation (HS256)"
+  start_host RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process && suite_inherit_auth "process+auth"
+else
+  echo "skip: inherit-gate legs need openssl to mint JWTs"
+fi
 
 # Accessor dispatch can be disabled, falling back to stored data on the same routes.
 say "RESTACT_ACCESSOR_DISPATCH=off — CRUD always serves stored data"

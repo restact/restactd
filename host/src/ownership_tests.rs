@@ -1206,3 +1206,52 @@ async fn s375_governed_creation_refuses_an_ownerless_write_with_no_anchor() {
         }
     }
 }
+
+// ---- restact#407: an inherited value is gated at the holding ancestor, on every store ----
+
+/// RED on 758ce3b on every store and in both consistency modes: bob reads alice's
+/// `read:[owner]` value through a child he creates or owns. Section B's HTTP tests run
+/// the same flow on MemStore only; this one runs it on each backend.
+#[tokio::test]
+async fn s407_inherited_value_gated_at_the_holder_on_every_store() {
+    if !have_runner() {
+        return;
+    }
+    let props = json!([
+        {"name": "sec", "inherit": true, "acl": {"read": ["owner"], "write": ["owner"]}},
+        {"name": "pub", "inherit": true, "acl": {"read": ["public"], "write": ["owner"]}},
+    ]);
+    for atomic in [false, true] {
+        for be in backends() {
+            let tag = format!("{} atomic={atomic}", be.name);
+            let st = js_state_atomic(be.store.clone(), atomic);
+            let (alice, bob) = (token("alice"), token("bob"));
+            deploy_js(&st, "verb=ih:decl&kind=action&exec=public", &alice, NOOP_JS).await;
+            let r = call(&st, "PUT", "/v1/ih:decl/props", Some(&alice), Some(props.clone())).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{tag}] props: {}", r.text);
+            let r = call(&st, "PUT", "/v1/ih", Some(&alice), Some(json!({"sec": "S3CRET", "pub": "OPEN"}))).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{tag}] holder: {}", r.text);
+            deploy_js(
+                &st,
+                "verb=ih/%7Bid%7D:rd&kind=action&exec=public",
+                &alice,
+                r#"function invoke(i){ return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
+            )
+            .await;
+            let r = call(&st, "PUT", "/v1/ih/%7Bid%7D:rd/props", Some(&alice), Some(props.clone())).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{tag}] probe props: {}", r.text);
+
+            let (s, b) = invoke_as(&st, "ih/7:rd", &bob).await;
+            assert_eq!(s, StatusCode::OK, "[{tag}] {b}");
+            assert!(b.contains("OPEN"), "[{tag}] vacuity: {b}");
+            assert!(!b.contains("S3CRET"), "[{tag}] bob read the holder's owner-only value: {b}");
+
+            let r = call(&st, "PUT", "/v1/ih/8", Some(&bob), Some(json!({"x": "1"}))).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "[{tag}] child: {}", r.text);
+            let r = call(&st, "GET", "/v1/ih/8", Some(&bob), None).await;
+            assert_eq!(r.status, StatusCode::OK, "[{tag}] {}", r.text);
+            assert!(r.text.contains("OPEN"), "[{tag}] vacuity: {}", r.text);
+            assert!(!r.text.contains("S3CRET"), "[{tag}] owning the child unlocked the holder: {}", r.text);
+        }
+    }
+}
