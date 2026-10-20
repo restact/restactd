@@ -55,7 +55,7 @@ start_host_same() {
 [ -x target/debug/restactd ] || { echo "build first: cargo build -p restactd" >&2; exit 1; }
 
 # JWT minting (HS256), as in reset-test.sh.
-SECRET=ckpt-test-secret
+SECRET="test-secret-padding-to-32-bytes-or-more"
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 mint() {  # mint <sub> <roles-json-or-empty>
   local sub="$1" roles="${2:-}" exp h p sig

@@ -126,7 +126,7 @@ say "Boot cells"
 boot_fail "non-loopback bind without RESTACT_ALLOWED_HOSTS" RESTACT_ALLOWED_HOSTS RESTACT_BIND=0.0.0.0:$PORT
 boot_fail "port in an allowlist entry" 'a.example:443' RESTACT_BIND=127.0.0.1:$PORT RESTACT_ALLOWED_HOSTS='a.example:443'
 
-start_host RESTACT_BIND=0.0.0.0:$PORT RESTACT_ALLOWED_HOSTS=localhost RESTACT_JWT_SECRET=transport-test-secret && {
+start_host RESTACT_BIND=0.0.0.0:$PORT RESTACT_ALLOWED_HOSTS=localhost RESTACT_JWT_SECRET=transport-test-secret-padding-to-32-bytes && {
   code "non-loopback bind with a list boots; localhost -> 200" 200 "$B/v1"
   code "...and another Host -> 403" 403 -H 'Host: other.example' "$B/v1"
 }

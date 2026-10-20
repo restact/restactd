@@ -187,7 +187,7 @@ nbody "events off: discovery omits verb-subscriptions-read-gate" '"verb-subscrip
 # ---------------------------------------------------------------------------
 say "Auth (M3 + owner scoping)"
 if command -v openssl >/dev/null 2>&1; then
-  SECRET="schedule-test-secret"
+  SECRET="test-secret-padding-to-32-bytes-or-more"
   b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
   mint() {
     local sub="$1" exp h p sig

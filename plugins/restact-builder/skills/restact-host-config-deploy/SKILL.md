@@ -30,8 +30,9 @@ cargo run -p restactd
 
 **2. Durable + authenticated** (still localhost) — survives restart; auth on.
 ```sh
-RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=dev-secret cargo run -p restactd
+RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes cargo run -p restactd
 ```
+The secret must be at least 32 bytes (`openssl rand -base64 32`); shorter is refused at boot.
 
 **3. Hardened, exposed** — bind public, isolate per request, cap denial-of-wallet.
 ```sh

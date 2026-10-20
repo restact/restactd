@@ -9,8 +9,10 @@ You need a running restactd with the JavaScript runner (see [Install](install.md
 A shared app needs to know who is calling. Start the host with a signing secret for HS256 bearer tokens and a data directory, from the repository root:
 
 ```bash
-RESTACT_JWT_SECRET=dev-secret RESTACT_DATA_DIR=./shelf-data cargo run -p restactd
+RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes RESTACT_DATA_DIR=./shelf-data cargo run -p restactd
 ```
+
+That secret is a placeholder. For anything beyond this walkthrough, generate one with `openssl rand -base64 32`; the host refuses to start with a secret shorter than 32 bytes.
 
 Two things change when authentication is on. Anonymous callers can read but cannot deploy verbs or write data, and the host defaults to strict object binding, which means you must create an object before you deploy a verb on it. The tutorial uses both.
 
@@ -29,7 +31,7 @@ cat > token.sh <<'EOF'
 #!/usr/bin/env bash
 # usage: ./token.sh <subject>   prints an HS256 bearer token valid for one hour
 set -euo pipefail
-SECRET="${RESTACT_JWT_SECRET:-dev-secret}"
+SECRET="${RESTACT_JWT_SECRET:-replace-with-at-least-32-random-bytes}"
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
 p=$(printf '{"sub":"%s","exp":%s}' "$1" "$(( $(date +%s) + 3600 ))" | b64url)

@@ -38,7 +38,7 @@ const WAIT: Duration = Duration::from_secs(30);
 mod bound_port;
 use bound_port::wait_for_bound_port;
 
-const SECRET: &str = "adr0111-reown-log-secret";
+const SECRET: &str = "adr0111-reown-log-secret-padding-to-32-bytes";
 
 /// The marker every forged payload carries (one word, no `:`).
 const MARK: &str = "c7sforged";

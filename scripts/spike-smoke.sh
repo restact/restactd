@@ -857,7 +857,7 @@ if ! command -v openssl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1;
 else
   DPORT="${RESTACT_SPIKE_DELEG_PORT:-8087}"
   DB="http://127.0.0.1:$DPORT"
-  DSECRET="spike-deleg-secret-$$"
+  DSECRET="spike-deleg-secret-$$-padding-to-32-bytes"
   d_b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
   d_mint() {
     local exp h p sig

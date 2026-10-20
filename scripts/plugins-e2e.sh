@@ -23,7 +23,7 @@ cd "$ROOT" || exit 1
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above)
 test_host_preflight
 B="${RESTACT_BASE:-http://127.0.0.1:$RESTACT_TEST_PORT}"
-SECRET="plugins-e2e-secret"
+SECRET="plugins-e2e-secret-padding-to-32-bytes"
 CLIENT="$ROOT/plugins/restact-client/skills"
 BUILDER="$ROOT/plugins/restact-builder/skills"
 JS_RUNNER="${RESTACT_JS_RUNNER_WASM:-$ROOT/examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm}"

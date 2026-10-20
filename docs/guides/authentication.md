@@ -27,9 +27,11 @@ A request with a bearer token that fails verification is rejected with `401`.
 ## 1. Start restactd with HS256
 
 ```sh
-export RESTACT_JWT_SECRET=dev-secret-change-me
+export RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes
 cargo run -p restactd
 ```
+
+The value above is a placeholder. Generate a real secret with `openssl rand -base64 32`; the host refuses to start with an HS256 secret shorter than 32 bytes.
 
 The log confirms the mode:
 

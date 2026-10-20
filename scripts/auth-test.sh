@@ -21,7 +21,7 @@ command -v openssl >/dev/null 2>&1 || { echo "this test needs openssl to mint JW
 
 DEMO=examples/demo/target/wasm32-wasip1/release/demo.wasm
 IDENT=examples/identity-probe/target/wasm32-wasip1/release/identity_probe.wasm
-SECRET="test-secret-$$"
+SECRET="test-secret-$$-padding-to-32-bytes"
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-auth.XXXXXX")"
 LOG="${TMPDIR:-/tmp}/restact-auth.log"
 PASS=0; FAIL=0; HOST=

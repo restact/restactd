@@ -155,7 +155,7 @@ say "runs_as=owner switches the principal, not the object (HS256 auth)"
 if ! command -v openssl >/dev/null 2>&1; then
   echo "skip: runs-as-owner leg needs openssl to mint JWTs"
 else
-  SECRET="self-path-test-secret-$$"
+  SECRET="self-path-test-secret-$$-padding-to-32-bytes"
   b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
   mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
     h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)

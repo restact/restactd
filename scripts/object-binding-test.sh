@@ -35,7 +35,7 @@ hdr()  { local d="$1" w="$2"; shift 2; local h; h="$(curl -gs -o /dev/null -D - 
 
 # HS256 minting for the two-principal section (ADR-0079). Skipped wholesale if
 # openssl is unavailable — every other section here is single-principal.
-SECRET="objbind-secret-$$"
+SECRET="objbind-secret-$$-padding-to-32-bytes"
 b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 mint() { # mint <subject> -> HS256 JWT signed with $SECRET
   local sub="$1" exp h p sig

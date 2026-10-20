@@ -25,7 +25,7 @@ RESTACT_TEST_PORT="${RESTACT_CONFORMANCE_PORT:-${RESTACT_TEST_PORT:-8080}}"   # 
 test_host_preflight
 PORT="$RESTACT_TEST_PORT"
 HOST=
-SECRET="conf-secret-$$"
+SECRET="conf-secret-$$-padding-to-32-bytes"
 
 cleanup() { [ -n "$HOST" ] && kill "$HOST" 2>/dev/null; if [ "${RC:-0}" -eq 0 ]; then rm -f "$LOG"; fi; }
 trap cleanup EXIT
