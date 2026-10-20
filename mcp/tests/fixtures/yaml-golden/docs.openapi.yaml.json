@@ -604,7 +604,8 @@
           "capabilities": {
             "interfaces": [
               "rest-act:plugin/host",
-              "rest-act:plugin/compose"
+              "rest-act:plugin/compose",
+              "rest-act:plugin/llm"
             ],
             "maxComputeUnits": 2000000000,
             "maxDurationSeconds": 30,
@@ -625,7 +626,8 @@
           ],
           "requiresFeatures": [
             "composition",
-            "async-operations"
+            "async-operations",
+            "llm-connector"
           ],
           "sourceMediaType": "text/javascript"
         }
