@@ -153,6 +153,19 @@ if ! curl -sf localhost:$RESTACT_TEST_PORT/healthz >/dev/null 2>&1; then
 fi
 
 B=localhost:$RESTACT_TEST_PORT
+
+# restact#478: --version prints one build line and exits 0 without booting; the host prints the
+# identical line first in its boot log.
+VER_RC=0; VER_LINE=$(./target/debug/restactd --version 2>/dev/null) || VER_RC=$?
+case "$VER_LINE" in
+  "restactd "*) [ "$VER_RC" = 0 ] && ok "restactd --version exits 0 with a build line ($VER_LINE)" || bad "restactd --version exit $VER_RC" ;;
+  *) bad "restactd --version printed no 'restactd ' build line (rc=$VER_RC, got '$VER_LINE')" ;;
+esac
+if [ -n "$VER_LINE" ] && [ "$(head -n 1 "$LOG")" = "$VER_LINE" ]; then
+  ok "the host's first boot-log line is the --version line"
+else
+  bad "the host's first boot-log line should equal the --version line '$VER_LINE', got '$(head -n 1 "$LOG")'"
+fi
 WALL=wall_ms=30000   # incidental deploys; slow:op keeps its own 500 ms and the js/py loop probes the 2 s default, which they assert (restact#342)
 # MOD-T8: the JSON content-type header used across the data-plane/object sections.
 # Set unconditionally (under `set -u`) — it was previously assigned ONLY inside the

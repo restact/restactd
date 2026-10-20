@@ -133,6 +133,7 @@ use std::path::{Path, PathBuf};
 type Entry = (&'static str, &'static str, &'static str);
 
 const STDERR_ALLOWLIST: &[Entry] = &[
+    ("src/cli.rs", r#"eprint!("{}", e.render())"#, "clap usage error, before any subscriber exists"),
     (
         "src/lib.rs",
         r#"eprintln!("fatal: telemetry initialization failed: {e}")"#,
@@ -293,6 +294,8 @@ const STDOUT_RESIDUAL_D3: &[Entry] = &[
     ("src/lib.rs", r#"println!("schedules: on (ADR-0045; RESTACT_DISABLE_SCHEDULES=1 to disable)")"#, "D3 residual: schedules posture (on)"),
     ("src/lib.rs", r#"println!("schedules: off (RESTACT_DISABLE_SCHEDULES)")"#, "D3 residual: schedules posture (off)"),
     ("src/lib.rs", r#"println!("REST:ACT host on http://{bound_addr}")"#, "D3 residual: the bind banner"),
+    ("src/lib.rs", r#"println!("{}", crate::cli::VERSION_LINE)"#, "D3 residual: the build line, first stdout line of a serving host"),
+    ("src/cli.rs", r#"print!("{}", e.render())"#, "clap help and version output"),
     ("src/lib.rs", r#"println!("shutdown complete")"#, "D3 residual: the shutdown banner"),
     ("src/lib.rs", "let mut out = std::io::stdout();", "rule 6: run_worker's response writer -- the ONLY stdout the RESTACT_WORKER path may ever write"),
 ];
@@ -855,7 +858,7 @@ fn b6c7b_every_stdout_residual_entry_matches_exactly_one_site() {
     let (sites, _) = production_print_sites();
     let (_, bad) = check_family(&sites, Family::Stdout, STDOUT_RESIDUAL_D3);
     assert!(bad.is_empty(), "stale or ambiguous STDOUT_RESIDUAL_D3 entries:\n{}", bad.join("\n"));
-    assert_eq!(STDOUT_RESIDUAL_D3.len(), 33, "the D3 residual is 32 println! sites + the worker response writer");
+    assert_eq!(STDOUT_RESIDUAL_D3.len(), 35, "the D3 residual is 32 println! sites + the build line + clap output + the worker response writer");
 }
 
 // ── Scanner self-checks against the REAL tree ─────────────────────────────
@@ -1090,4 +1093,18 @@ fn b6c7b_stdout_allowlist_matches_the_whole_call_so_a_new_argument_is_not_silent
     };
     let (offenders2, _) = check_family(&[leaked], Family::Stdout, allow);
     assert_eq!(offenders2.len(), 1, "a call with a new argument must be an offender, not silently matched: {offenders2:?}");
+}
+
+/// restact#478: clap must never print by itself (its `.exit()`, `.print()`, `parse()` and
+/// `get_matches` write from inside clap, where this scanner cannot see them). `cli.rs` renders
+/// explicitly. Fails while `host/src/cli.rs` does not exist.
+#[test]
+fn cli_478_cli_rs_never_lets_clap_print_or_exit() {
+    let path = host_dir().join("src").join("cli.rs");
+    let src = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("host/src/cli.rs must exist (restact#478): {e}"));
+    let code = blank_comments_and_literals(&src);
+    for banned in [".exit()", ".print()", "::parse()", "get_matches("] {
+        assert!(!code.contains(banned), "host/src/cli.rs must not contain {banned}");
+    }
 }
