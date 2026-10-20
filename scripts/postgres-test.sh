@@ -434,17 +434,21 @@ say "Phase E: atomic-invocation over PG — whole write set commits/discards ato
 truncate_all
 start_two RESTACT_CONSISTENCY=atomic-invocation || exit 2
 TRADE='function invoke(i){ obj.set("gold","10"); obj.setAt("vault/1","holder","alice"); if(String(i)==="boom") throw new Error("abort"); return obj.getAt("vault/1","holder")||"none"; }'
-curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$TRADE" "$A/v1/modules?verb=bank:trade&kind=action&lang=text/javascript&$WALL"
-# Trap on A → NEITHER key exists on B (atomic discard of the whole set).
-curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" --data-binary 'boom' "$A/v1/bank:trade"
+setup_ok "Phase E setup: deploy bank:trade" || exit 2
+# Trap on A → NEITHER key exists on B (atomic discard of the whole set). The trap invoke is
+# EXPECTED to fail (the verb throws), so assert it did not succeed rather than that it is 2xx.
+hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'boom' "$A/v1/bank:trade"
+case "$HCODE" in 2??) bad "Phase E setup: trap invoke succeeded (HTTP $HCODE body='$HBODY'); the verb must abort";; esac
 bcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/bank")
 vcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/vault/1")
 { [ "$bcode" = "404" ] && [ "$vcode" = "404" ]; } \
   && ok "atomic discard on trap: B sees neither key (bank=$bcode vault=$vcode)" \
   || bad "atomic discard: bank=$bcode vault=$vcode (want 404/404)"
 # Success on A → BOTH keys visible TOGETHER on B (one transaction, no torn subset).
-curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" --data-binary 'ok' "$A/v1/bank:trade"
+hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'ok' "$A/v1/bank:trade"
+setup_ok "Phase E setup: invoke bank:trade" || exit 2
 bankb=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/bank")
 vaultb=$(curl -sf -m 10 -H "Authorization: Bearer $ALICE" "$B/v1/vault/1")
 if printf '%s' "$bankb" | grep -q '"gold":"10"' && printf '%s' "$vaultb" | grep -q '"holder":"alice"'; then
@@ -467,13 +471,16 @@ say "Phase G: schedule fires once cluster-wide (TEST-H3)"
 truncate_all
 start_two RESTACT_SCHEDULE_MIN_INTERVAL_SECS=1 || exit 2
 TICK='function invoke(i){ var n = Number(obj.get("count")||"0")+1; obj.set("count", String(n)); return String(n); }'
-curl -s -m 10 -o /dev/null -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: text/javascript' \
   --data-binary "$TICK" "$A/v1/modules?verb=sch:tick&kind=action&lang=text/javascript&$WALL"
+setup_ok "Phase G setup: deploy sch:tick" || exit 2
 # The target is deployed on BOTH nodes before registering, so both could fire it (the dedup is real).
 poll_eq 200 code_of -H "Authorization: Bearer $ALICE" "$B/v1/sch:tick/code" \
   || bad "schedule setup: sch:tick did not propagate to B (last HTTP '$POLL_GOT')"
-sreg=$(curl -s -m 10 -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
-  -d '{"target":"sch:tick","intervalSeconds":1}' "$A/v1/schedules")
+hreq -X POST -H "Authorization: Bearer $ALICE" -H 'Content-Type: application/json' \
+  -d '{"target":"sch:tick","intervalSeconds":1}' "$A/v1/schedules"
+setup_ok "Phase G setup: register schedule" || exit 2
+sreg=$HBODY
 sid=$(printf '%s' "$sreg" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))" 2>/dev/null)
 # Tightened (review E): an 8s window at interval=1 fires ~8× single cluster-wide; per-node
 # double-firing would be ~16×. The bound [4,12] = below 1.5× the window, so it cleanly

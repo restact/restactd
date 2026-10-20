@@ -614,7 +614,8 @@ jobs:
         # `deleg`: restact#255 makes the process-isolation variants fail under
         # RESTACT_DATABASE_URL. They need no JS runner; a missing URL is a failure here
         # (RESTACT_TEST_REQUIRE_PG, via backends_exclusive).
-        run: umask 022 && cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_
+        # The six hook_*_pg names are the http_tests cases (restact#440) that skip without the URL; named, not `hook_`, which also matches the process-isolation delegation-stamp test (restact#255).
+        run: umask 022 && cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ hook_put_code_owner_only_pg hook_instance_path_owner_only_pg hook_rollback_owner_only_pg hook_redeploy_owner_only_pg hook_owner_replace_and_rollback_pg hook_control_plain_verb_unchanged_pg
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component
