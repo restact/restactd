@@ -79,6 +79,7 @@
         "object-policy",
         "object-policy-read",
         "object-policy-inheritance",
+        "policy-deny-rules",
         "property-inheritance",
         "caller-identity",
         "caller-groups",
