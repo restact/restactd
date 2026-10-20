@@ -379,55 +379,13 @@ fn read_operator_key(path: &Path) -> Result<CacheKey, String> {
 }
 
 /// The default key `<root>/key` (D3): read and checked if present, else created through a
-/// temporary file hard-linked into place so concurrent hosts agree on one.
+/// temporary file hard-linked into place so concurrent hosts agree on one. The file handling is
+/// `crate::keyfile`, which the page-token key reuses (ADR-0071 A4).
 fn default_key(root: &Path) -> Result<CacheKey, String> {
-    let path = root.join("key");
-    for _ in 0..3 {
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => return read_default_key(&path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
-        }
-        let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).map_err(|e| format!("random source: {e}"))?;
-        let tmp = root.join(format!(".key.{}.{}.tmp", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
-        let written = (|| -> std::io::Result<()> {
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            f.write_all(&raw)?;
-            f.sync_all()
-        })();
-        let linked = written.and_then(|()| std::fs::hard_link(&tmp, &path));
-        let _ = std::fs::remove_file(&tmp);
-        match linked {
-            // Won: read it back through the same checks the loser applies.
-            Ok(()) => return read_default_key(&path),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("cannot create the key: {e}")),
-        }
-    }
-    Err("cannot create the key".to_string())
-}
-
-fn read_default_key(path: &Path) -> Result<CacheKey, String> {
-    // One open decides everything: no link followed, no blocking on a FIFO, then fstat the handle.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let md = file.metadata().map_err(|e| e.to_string())?;
-    if !md.is_file() || md.uid() != euid() {
-        return Err("not a regular file owned by the server's user".to_string());
-    }
-    if md.mode() & 0o177 != 0 {
-        return Err(format!("mode {:o} is looser than 0600", md.mode() & 0o777));
-    }
-    if md.len() != 32 {
-        return Err(format!("{} bytes; the default key is exactly 32", md.len()));
-    }
-    let mut buf = Vec::with_capacity(32);
-    file.take(33).read_to_end(&mut buf).map_err(|e| e.to_string())?;
-    CacheKey::from_bytes(&buf).map_err(|e| e.to_string())
+    let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut raw[..]).map_err(|e| format!("random source: {e}"))?;
+    let got = crate::keyfile::get_or_create(root, "key", &raw)?;
+    CacheKey::from_bytes(&got[..]).map_err(|e| e.to_string())
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);

@@ -134,11 +134,13 @@ RESTACT_CHECKPOINT_KEEP=24 \
 
 `POST /admin/checkpoint` (callable only by the subjects you list) copies the store to `<data dir>/snapshots/checkpoint-<unix-time>-<seq>`. `RESTACT_CHECKPOINT_INTERVAL_SECS` runs the same copy on a timer (minimum interval 30 seconds), and `RESTACT_CHECKPOINT_KEEP` keeps the newest N snapshots (default 8). `RESTACT_CHECKPOINT_DIR` moves the snapshot directory. A snapshot is a best-effort point-in-time copy that is consistent after a crash-stop.
 
+A snapshot does not include `page-token.key`, the key that seals page tokens and query cursors. A restore generates a new one, which invalidates outstanding `pageToken`s and any query cursor a verb stored (nothing else). To rotate the key on purpose, stop every node and delete the file. Never delete it while a node runs: that node's isolation workers fail every invocation until it restarts. The key file is hard-linked into place, so the data directory must be on a filesystem that supports hard links, or the host refuses to boot.
+
 Snapshots live on the same disk as the store unless you point `RESTACT_CHECKPOINT_DIR` elsewhere, so copy them off the machine on a schedule. To restore, stop the host, set `RESTACT_DATA_DIR` to a snapshot directory (or copy its contents over an emptied data directory) and start it. Details are in [HTTP API](../http-api.md#durable-checkpoint-post-admincheckpoint).
 
 ### PostgreSQL
 
-The checkpoint endpoint is not available on PostgreSQL. Use the database's own tools: `pg_dump`, WAL archiving or managed snapshots. Back up the whole database; restactd keeps nothing important outside it.
+The checkpoint endpoint is not available on PostgreSQL. Use the database's own tools: `pg_dump`, WAL archiving or managed snapshots. Back up the whole database; restactd keeps nothing important outside it. The page-token key is the `host_keys` row named `page-token`; it travels with the dump. To rotate it, stop every node and delete the row.
 
 ### Test the restore
 

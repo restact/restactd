@@ -3,8 +3,8 @@ status: accepted
 summary: >-
   Verbs get object.query (feature verb-object-query): an ACL-filtered, cursor-paginated page of
   objects under a prefix with order-by, one equality predicate and a host-clamped per-call limit
-  (1000), exposing the same Executor::query_objects primitive GET /v1 uses. Pure read, committed
-  state only.
+  (1000), the primitive GET /v1 uses. Pure read, committed state only. Its cursor and the GET /v1
+  pageToken are AEAD-sealed under a store-held key, bound to query and subject (restact#291).
 ---
 # ADR-0071 — A verb-tier object query (`object.query`, feature `verb-object-query`)
 
@@ -122,8 +122,8 @@ runtime toggle because the per-verb `object` grant already gates the capability.
 
   A page crosses as `{ objects: [{ path, properties: {...}, orderValue }], cursor: {orderValue,
   path} | null }`, with `cursor` explicitly `null` at exhaustion so a page round-trips through
-  `JSON.stringify`. The cursor is opaque; a verb threads back the object it was handed. A forged
-  cursor only relocates the caller's own scan start, and every row is still ACL-filtered.
+  `JSON.stringify`. The cursor is opaque and sealed (see the amendment below): a verb threads back
+  the object it was handed, and one the host did not issue fails the invocation with `invalid-input`.
 - **Rust guest SDK** `restact_sdk::object::query(...)` plus `QueryPage`/`QueryObject`/`QueryCursor`.
 - **Python (monty) runner**: no `query` bridge (as with `get_bytes` and `set_at_if`).
 
@@ -177,9 +177,209 @@ primitive. Not the Python tier.
 
 ## Residual risk
 
-None beyond ACL parity with `get-at`: the binding reads only what the caller could already read.
+For rows, none beyond ACL parity with `get-at`: the binding reads only what the caller could
+already read. For the continuation cursor, see the amendment's residual risk.
+
+## Amendment (2026-10-19, restact#291): sealed continuation tokens
+
+### Context
+
+The query core (`ExecCtx::query_objects_capped`) emits a continuation position in two cases. After
+a full page it is the last row returned. When the per-request candidate-scan cap
+(`MAX_QUERY_SCAN`, 10 000) stops the scan, it is the last row *examined*, recorded before the ACL
+check, so it can be a row the caller cannot read. Both planes handed that position back verbatim:
+`object.query` as `query-cursor { order-value, path }`, `GET /v1` as a bare-path `nextPageToken`
+(restact#380). Paging a prefix full of unreadable objects disclosed one denied path, and its order
+value, per 10 000 rows scanned. The cursor also accepted any position a caller made up, which the
+draft already forbids clients to rely on (§Collections: a client MUST NOT construct or mutate a
+`pageToken`).
+
+Ruling (Chris, 2026-10-18): seal both with authenticated encryption under a key the host generates
+at first boot and keeps in the shared store; refuse a token the server did not issue with
+`invalid-input`; keep `query-cursor` as declared, so the only `wit/` change is its doc comment; no
+draft change.
+
+### Decisions
+
+**A1. One sealing layer, in the executor core.** Every consumer of the shared query takes and
+returns sealed tokens only: `GET /v1` and the host MCP facet's `list_objects` (both through
+`list_objects_op`), `object.query`, `NativeCtx::query`, and the embedding API's
+`Executor::query_objects`. The raw `(order_value, path)` position (`store::Cursor`) stays below the
+executor, where the stores need it, and leaves the crate-root re-export. The ACL loop is untouched.
+
+**A2. Primitive and format.** ChaCha20-Poly1305 (RFC 8439) from `ring` 0.17, taken as a direct
+dependency; `ring` is already compiled into every host build through `ureq` and `rustls`, so the
+dependency tree does not grow. A token is base64url without padding (URL-safe as issued) of
+`version 0x01 ‖ nonce(12) ‖ ciphertext ‖ tag(16)`, with a fresh random 96-bit nonce per token. The
+plaintext is `u32be(len(order_value)) ‖ order_value ‖ u32be(len(path)) ‖ path`, zero-padded to a
+multiple of 64 bytes. Under path order (effective `order_by` none) the order value is the path, so
+that field is left empty and opening restores it from the path; a non-empty one there is refused.
+The stored 32 bytes are the AEAD key, with no derivation step.
+
+**A3. What a token is bound to.** The AEAD's associated data is
+`"restact-page-token" ‖ version ‖ plane ‖ lp(prefix) ‖ opt(order_by) ‖ u8(descending) ‖
+opt(lp(key) ‖ lp(value)) ‖ opt(subject)`, where `lp` is a u32be length prefix and `opt` is `0x00`
+for none or `0x01` then the `lp` value.
+
+- `plane` is `0x01` for the listing (`GET /v1`, the MCP facet, `Executor::query_objects`) and
+  `0x02` for the verb query (`object.query`, `NativeCtx::query`).
+- `order_by` is the *effective* ordering, after restact#261's fallback to path order, so a cursor
+  minted under property order is never resumed under path order. The listing's is always none.
+- The predicate is the listing's `filter=` or the query's `predicate`.
+- `subject` is the `Principal.subject` the query runs as (anonymous: none). Under `runs_as=owner`
+  (ADR-0044) that is the owner, so such a verb's cursor works only when threaded back into a frame
+  running as the same owner.
+- Not bound: page size (`pageSize`/`limit` may change between pages, AIP-158), `read_mask`, scopes,
+  roles, groups, and time. There is no expiry. A token grants nothing: it positions a scan whose
+  rows are each re-checked against the presenting caller's current authority. The draft permits
+  expiry without requiring it, and a resumable job may keep a cursor in object data between runs.
+
+**A4. The key lives in the store.** A new `Store` method with no default body, insert-if-absent
+then read back: the store adopts the caller's fresh random key only when none exists and always
+returns the stored one. It is outside the object namespace, so no data-plane path, listing, query,
+discovery field or OpenAPI document can reach it, and it is never logged.
+
+- **Mem:** a once-cell in the `MemStore`, as ephemeral as everything else there.
+- **Fs:** `<RESTACT_DATA_DIR>/page-token.key`, created and checked as ADR-0119 D3's default cache
+  key is: written 0600 to a `create_new` temp file and hard-linked into place, so concurrent
+  processes agree on whichever link lands first; read with `O_NOFOLLOW|O_NONBLOCK` and checked on
+  the open handle (regular file, owned by the server's user, no group or other bits, exactly 32
+  bytes). A file failing a check refuses boot, as a corrupt manifest does. `checkpoint` does not
+  copy it and `wipe_all` does not remove it.
+- **PostgreSQL:** migration `0007_host_keys.sql` adds `host_keys (name text primary key, key bytea
+  not null check (octet_length(key) = 32))`. `INSERT … ON CONFLICT (name) DO NOTHING`, then
+  `SELECT`: two nodes booting together both read back the row that won. `wipe_all` leaves the
+  table alone.
+- Only the server creates the key, at boot, before it builds its executor: it draws 32 random
+  bytes and calls the insert-if-absent method, and a failure is a fatal boot refusal, as a bad
+  compile-cache key file is. The executor constructor takes the loaded key and does no key I/O.
+- A process-isolation worker builds its executor per invocation and uses a second, load-only
+  method, `load_page_token_key`: it reopens the same data directory or database and reads the
+  server's key, so the data plane (run in the server) and the verb query (run in the worker)
+  agree. An absent or unreadable key fails that invocation and creates nothing. The key is
+  therefore written only at server boot, never on a request path, and C2 (function purity) holds.
+- No configuration and no rotation mechanism. Deleting the key with every node stopped invalidates
+  outstanding tokens and is the whole procedure. Deleting it while nodes run is unsupported: a
+  running server keeps its in-memory key, its isolation workers fail every invocation until it
+  restarts, and a node restarted first creates a key the others do not share.
+
+**A5. Refusal.** Any failure to open a token (not base64url, wrong version, too short, failed
+authentication: tampered, truncated, sealed under another key, or bound to another query, plane or
+subject) is one outcome with one message, so the response says nothing about which check failed.
+
+- **Data plane** (`GET /v1`, the MCP facet): `400` problem `invalid-input`, the status the draft
+  gives a stale token. An empty `pageToken` still means the first page (AIP-158). A malformed
+  `filter` is checked first and stays `400 invalid-filter`.
+- **Verb plane:** `object.query` has no error variant and its declaration stays as is, so a refused
+  cursor traps the guest. The host bindgen makes `object.query`, and only it, a trappable import;
+  the host returns a typed error that trap classification maps to `InvokeError::Refused { code:
+  "invalid-input" }`. The invocation answers `422 invalid-input` (the code's existing status; the
+  draft gives `invalid-input` 400 or 422), a composing parent receives `invocation-error { code:
+  "invalid-input" }`, and the isolation worker reports the same. A cursor with a non-empty `path`
+  or an empty `order-value` is refused the same way; the first page is `none`. Deny-by-default
+  comes first: without the `object` grant the page is empty whatever cursor is passed.
+- **Native verbs:** `NativeCtx::query` returns the refusal as `InvocationError { code:
+  "invalid-input" }`.
+- Order in the core: the reserved-column check (an empty page, as today), then the effective
+  ordering, then opening the token, then the scan.
+- A sealing failure (the random source failed) is a host error, `500` on either plane, never a raw
+  position.
+
+**A6. Progress.** The sealed position is still the last row examined, readable or not, so a capped
+scan over a long unreadable run keeps advancing: N unreadable rows cost ceil(N / 10 000) empty
+pages, each with a token. Sealing changes what a token discloses, not where the scan resumes.
+
+**A7. No transition.** A plaintext position is refused like any other unissued token.
+
+**A8. No feature token, no switch.** This corrects `object-listing` and `verb-object-query`, whose
+tokens the draft already calls opaque; a host that does not seal stays conformant. An off switch
+would only re-open the disclosure.
+
+### Alternatives considered
+
+- **Seal at the HTTP and WIT edges only.** Native verbs and embedders would keep receiving raw
+  positions; the demo `sys:query` returned them as JSON. Rejected for A1.
+- **Resume from the last returned row only** (restact#380's other option). A capped page with no
+  readable row has no returned row, so the scan could not get past an unreadable run without
+  disclosing its position.
+- **An HMAC over a plaintext position.** Stops forgery and hides nothing.
+- **Deterministic sealing** (a nonce derived from the plaintext). A function verb that returns a
+  cursor would keep a stable `ETag`, but equal tokens mean equal positions, so re-running one capped
+  scan would show whether an unreadable object was written or removed inside its window.
+- **RustCrypto `chacha20poly1305`** (about six new crates to review) or **AES-256-GCM** (equal in
+  `ring`; ChaCha20 is constant-time without AES instructions). XChaCha20 and AES-GCM-SIV are not in
+  `ring`.
+- **The worker receives the key on stdin**, as ADR-0119 D3 passes the cache key. The worker already
+  opens the store; a second channel adds a wire field and a second source of truth for one 32-byte
+  read per spawn.
+- **Every executor inserts the key if absent.** The worker builds its executor per invocation, so a
+  key deleted under a running server would be recreated on a request path, one the server lacks.
+- **A per-process, per-boot or configured key.** The first two break tokens across PostgreSQL
+  nodes, the worker and restarts; the third is an operator step with nothing to decide.
+- **An empty page, or a restart from page one, for a refused verb cursor.** The first makes a stale
+  cursor look like the end of the data, the second silently repeats rows. Recording the refusal and
+  failing the invocation at return would let writes made on the false premise commit first under
+  the default consistency level.
+
+### Consequences
+
+- Clients that already treated the token as opaque are unaffected: verbsmith, the JS and Rust SDK
+  round trips, the plugins. A client that built a `pageToken` now gets `400`. stackumi's sidecar
+  does: it seeks `GET /v1` by setting `pageToken` to a path prefix, because the listing has no
+  `prefix` parameter. stackumi pins restactd by revision, so nothing breaks before it bumps; the
+  replacement is undecided and tracked in stackumi#690.
+- A refused verb cursor is a trap the verb cannot catch (a composing parent can). A verb that keeps
+  a cursor across invocations fails until the cursor is cleared if the key is regenerated (a
+  restored Fs checkpoint, a deleted key) or its effective ordering flips (a policy change on the
+  order column). Such a verb needs a way to reset its stored cursor.
+- A function verb that returns a cursor in its output gets a new `ETag` on every call, so
+  revalidating it never answers `304`.
+- Tokens are longer: a position whose plaintext fits 64 bytes (a path of up to 56 bytes under path
+  order) seals to 124 characters, and each further 64 bytes adds about 86. No new size bound: the
+  URI limit and guest memory already bound what arrives, and opening is linear.
+- Embedding API: `Executor::query_objects`, `WasmtimeExecutor::query_objects` and
+  `NativeCtx::query` take and return `String` tokens and can return a refusal; `Cursor` is no longer
+  exported.
+- `http_tests::object_listing_paginates` stops pinning `nextPageToken == "a/2"` (that pinned the
+  disclosure); the demo `sys:query` takes and returns a `cursor` string and `postgres-test.sh`
+  follows.
+- Out of scope: `GET /v1/tokens/grants` pages only the caller's own grants, so its cursor has no
+  ACL boundary to hide.
+- Both executor backends and all three stores share one sealing path; the stores differ only in
+  where the 32 bytes live.
+
+### Channel reach
+
+HTTP API: `GET /v1` (token format, `400`) and verb invocations (`422 invalid-input`). Host MCP
+facet: inherited through `list_objects_op`. verbsmith bridge: forwards the token opaquely,
+unchanged. Plugins: the data-plane cheat-sheet says the token is server-issued and refused when
+built; `restact-embed-host`'s `hostbuilder.md` documents the new signatures. JS tier and Rust SDK:
+unchanged round trip. Python tier: no query bridge.
+
+### Residual risk
+
+- Count: a capped empty page still says "at least 10 000 candidates here that you cannot read".
+- Length: a token discloses, to within 64 bytes, the length of its position's path (path order)
+  or of its order value plus path (property order).
+- Nonces: with random 96-bit nonces the chance of any collision after 2^32 tokens under one key is
+  about 2^-33, and every caller sets its own issue rate (each page issues one). A collision gives
+  the XOR of the two plaintexts and allows forgery under that nonce; with one of the two positions
+  known (the last row of a page its holder read), the other is revealed. A forged position only
+  moves the forger's own ACL-filtered scan.
+- Subjectless principals: an authenticated principal with no `sub` binds as anonymous, so its
+  tokens and anonymous ones are interchangeable; rows are filtered for whoever presents them.
+- Hard links: the Fs key file is hard-linked into place, so a data directory on a filesystem
+  without hard links refuses boot (the compile cache, an optimization, turns itself off instead).
+- Empty tokens: an empty `pageToken` is the first page (AIP-158), but an empty verb `order-value`
+  is refused, since the verb plane's first page is `none`.
+- The key: whoever can read `page-token.key` or the `host_keys` row can open old tokens and mint
+  positions. That reader already holds the store, and `pg_dump` output carries the row with the data
+  it protects.
+- Sessions of one subject share tokens regardless of scopes; rows are filtered for the session that
+  presents the token.
 
 ## References
 
-ADR-0023, ADR-0033, ADR-0038, ADR-0050, ADR-0052, ADR-0053, ADR-0061, ADR-0062, ADR-0070,
-ADR-0077; draft §Object Data Access.
+ADR-0023, ADR-0033, ADR-0038, ADR-0044, ADR-0050, ADR-0052, ADR-0053, ADR-0061, ADR-0062,
+ADR-0070, ADR-0077, ADR-0119; draft §Object Data Access, §Collections; restact#261, restact#291,
+restact#380, stackumi#690; RFC 8439.

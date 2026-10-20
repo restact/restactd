@@ -290,10 +290,10 @@ fn query_opts(opts: Opt<Object<'_>>) -> rquickjs::Result<QueryArgs> {
         Some(p) => Some((p.get::<_, String>("key")?, p.get::<_, String>("value")?)),
         None => None,
     };
-    // The cursor is OPAQUE by contract: a verb threads back the object it was handed.
-    // We still read it field-wise (there is no other way across the boundary), which is
-    // safe — a forged cursor only relocates the caller's OWN scan start, and every row
-    // is still ACL-filtered against the runs-as-caller.
+    // The cursor is OPAQUE by contract: a verb threads back the object it was handed. Since
+    // ADR-0071's amendment (restact#291) the host seals it: `orderValue` carries a host-sealed
+    // token and `path` is empty. A cursor the host did not issue for this exact query and
+    // caller fails the invocation with `invalid-input`; this runner just forwards the fields.
     let cursor = match o.get::<_, Option<Object>>("cursor")? {
         Some(c) => Some(object::QueryCursor {
             order_value: c.get::<_, String>("orderValue")?,

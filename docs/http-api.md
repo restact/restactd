@@ -180,6 +180,12 @@ GET /v1?filter=kind=note                 # only objects whose readable `kind` pr
 GET /v1?read_mask=title,kind             # add a "values" map of just these readable properties to each entry
 ```
 
+`nextPageToken` is an opaque, sealed token the server issued for this listing and caller (ADR-0071
+amendment). It is bound to the filter and the caller, so pass it back unchanged on the same
+request shape. A `pageToken` the server did not issue for that listing and caller (built by hand,
+altered, from another filter or another subject) answers `400 invalid-input`. An empty `pageToken`
+means the first page. `pageSize` may change between pages.
+
 The `filter=`/`read_mask=` refinement is the **`object-query`** feature; `GET /v1` itself
 orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,
 descending, keyset cursor) is reached from verbs through the `object` capability's `query` (feature

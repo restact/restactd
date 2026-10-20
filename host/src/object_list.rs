@@ -54,9 +54,11 @@ impl EqFilter {
 /// review: listing ⊆ readable). With `filter` (ADR-0038) an object is included
 /// only when its readable value for the filter key equals the filter value; with
 /// `read_mask` each entry carries a `values` map projecting the requested keys
-/// that are readable. `page_token` resumes strictly *after* the path it names;
-/// `nextPageToken` is the last path on a full page and is present **only** when at
-/// least one further matching readable object exists (never a silent truncation).
+/// that are readable. `page_token` is an opaque, SEALED token this server issued for this
+/// listing and caller (ADR-0071 amendment, restact#380); an empty one is the first page, any
+/// other that was not issued for exactly this listing is `400 invalid-input`. `nextPageToken`
+/// is present **only** when at least one further matching readable object exists (never a
+/// silent truncation).
 pub(crate) fn list_objects_op(
     state: &Arc<AppState>,
     principal: &Principal,
@@ -92,17 +94,25 @@ pub(crate) fn list_objects_op(
             .collect()
     });
 
-    // `GET /v1` orders by PATH (`order_by = None`), so the keyset cursor's
-    // `order_value` equals the path — keep the legacy bare-path `pageToken` (fully
-    // backward compatible). The ordered/prefix/filtered work is the shared
-    // `query_objects` primitive (ADR-0028 listing ⊆ readable preserved there).
-    let cursor = page_token.map(|t| crate::store::Cursor {
-        order_value: t.to_string(),
-        path: t.to_string(),
-    });
+    // `GET /v1` orders by PATH (`order_by = None`). The ordered/prefix/filtered work is the
+    // shared `query_objects` primitive (ADR-0028 listing ⊆ readable preserved there). An empty
+    // `pageToken` is the first page (AIP-158).
+    let token = page_token.filter(|t| !t.is_empty());
     let predicate = eq.as_ref().map(|f| (f.key.as_str(), f.value.as_str()));
-    let (rows, next) =
-        state.exec.query_objects("", None, false, predicate, limit, cursor, principal);
+    let (rows, next) = match state.exec.query_objects("", None, false, predicate, limit, token, principal) {
+        Ok(r) => r,
+        Err(crate::PageTokenError::Refused) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "pageToken is not a token this server issued for this listing and caller".into(),
+                "",
+            );
+        }
+        Err(e) => {
+            return problem(StatusCode::INTERNAL_SERVER_ERROR, "host-error", e.to_string(), "");
+        }
+    };
 
     let objects: Vec<serde_json::Value> = rows
         .iter()
@@ -124,9 +134,8 @@ pub(crate) fn list_objects_op(
         .collect();
 
     let mut body = serde_json::json!({ "objects": objects });
-    if let Some(c) = next {
-        // `order_by = None` → the token is the path (back-compat with the prior listing).
-        body["nextPageToken"] = serde_json::Value::String(c.path);
+    if let Some(t) = next {
+        body["nextPageToken"] = serde_json::Value::String(t);
     }
     json_response(StatusCode::OK, body)
 }

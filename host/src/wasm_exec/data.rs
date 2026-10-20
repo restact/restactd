@@ -69,7 +69,8 @@ impl WasmtimeExecutor {
 
     /// Ordered, prefix-scoped, ACL-filtered object query (the Collections query
     /// conventions; backs `GET /v1` and the native `query` capability). Delegates to
-    /// the [`ExecCtx::query_objects`] core.
+    /// the [`ExecCtx::query_objects`] core on the listing plane; the token is sealed
+    /// (ADR-0071 amendment A1).
     #[allow(clippy::too_many_arguments)]
     pub fn query_objects(
         &self,
@@ -78,11 +79,11 @@ impl WasmtimeExecutor {
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         self.ctx
-            .query_objects(prefix, order_by, descending, predicate, limit, cursor, principal)
+            .query_objects(TokenPlane::Listing, prefix, order_by, descending, predicate, limit, token, principal)
     }
 
     /// Test-only: `query_objects` with an explicit candidate-scan cap, to exercise the
@@ -96,12 +97,12 @@ impl WasmtimeExecutor {
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
         max_scan: usize,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         self.ctx.query_objects_capped(
-            prefix, order_by, descending, predicate, limit, cursor, principal, max_scan,
+            TokenPlane::Listing, prefix, order_by, descending, predicate, limit, token, principal, max_scan,
         )
     }
 
@@ -839,6 +840,12 @@ impl crate::policy::ReadersResolver for ExecCtx {
 type AnchorRecord = (String, BTreeMap<String, String>);
 
 impl ExecCtx {
+    /// The page-token key (ADR-0071 A4), read by tests that open an issued token.
+    #[cfg(test)]
+    pub(crate) fn page_token_key(&self) -> &PageTokenKey {
+        &self.page_token_key
+    }
+
     /// Ordered, prefix-scoped, ACL-filtered object query — the security layer over
     /// [`Store::query`](crate::store::Store::query). Fetch candidate rows in order,
     /// drop the unaddressable / unreadable, apply the optional equality predicate on
@@ -848,24 +855,29 @@ impl ExecCtx {
     /// FULL readable map (callers project `read_mask`) + the next cursor (`None` when
     /// exhausted). Backs both `GET /v1` (`object_list.rs`) and the native `query`
     /// capability (ADR-0052).
+    ///
+    /// The continuation is a SEALED token (ADR-0071 amendment A1): `token` in, token out, bound
+    /// to `plane`, the query and the caller; a token not issued for exactly this is
+    /// `Err(Refused)` before any store read.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn query_objects(
         &self,
+        plane: TokenPlane,
         prefix: &str,
         order_by: Option<&str>,
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         // The per-request candidate-scan cap (review Perf-C1) — `MAX_QUERY_SCAN` >> any
         // sane page, so a well-permissioned query is unaffected. It is a PARAMETER on the
         // inner method below so a test can drive the short-page-with-cursor path without
         // seeding 10k objects.
         const MAX_QUERY_SCAN: usize = 10_000;
         self.query_objects_capped(
-            prefix, order_by, descending, predicate, limit, cursor, principal, MAX_QUERY_SCAN,
+            plane, prefix, order_by, descending, predicate, limit, token, principal, MAX_QUERY_SCAN,
         )
     }
 
@@ -890,15 +902,15 @@ impl ExecCtx {
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: u32,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         let limit = if limit == 0 {
             MAX_VERB_QUERY_LIMIT
         } else {
             (limit as usize).min(MAX_VERB_QUERY_LIMIT)
         };
-        self.query_objects(prefix, order_by, descending, predicate, limit, cursor, principal)
+        self.query_objects(TokenPlane::Query, prefix, order_by, descending, predicate, limit, token, principal)
     }
 
     /// [`query_objects`](Self::query_objects) with an explicit candidate-scan cap: ACL
@@ -910,15 +922,16 @@ impl ExecCtx {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn query_objects_capped(
         &self,
+        plane: TokenPlane,
         prefix: &str,
         order_by: Option<&str>,
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
         max_scan: usize,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
         // Collect up to `limit + 1` READABLE objects: the extra one tells us whether a
         // further page exists, so a continuation cursor is emitted ONLY when a further
         // readable object really remains (matching `GET /v1`'s no-silent-token rule).
@@ -929,7 +942,7 @@ impl ExecCtx {
         // (a hidden, or row-dependent `owner`/`prop:` ACL) is ordered as ABSENT: the
         // scan falls back to path order, and `orderValue` is the path, never the value.
         if order_by.is_some_and(is_reserved_property) {
-            return (Vec::new(), None);
+            return Ok((Vec::new(), None));
         }
         let order_by = order_by.filter(|col| {
             self.registry
@@ -937,6 +950,19 @@ impl ExecCtx {
                 .iter()
                 .all(|d| acl_statically_admits_read(&d.acl, principal))
         });
+        // ADR-0071 A3/A5: the token is bound to the EFFECTIVE ordering and this caller. A token
+        // not issued for exactly this query is refused before any store read.
+        let identity = QueryIdentity {
+            prefix,
+            order_by,
+            descending,
+            predicate,
+            subject: principal.subject.as_deref(),
+        };
+        let cursor = match token {
+            Some(t) => Some(self.page_token_key.open(plane, &identity, t)?),
+            None => None,
+        };
         let want = if limit == 0 { usize::MAX } else { limit + 1 };
         let batch = if limit == 0 { 0 } else { want.saturating_mul(2).max(64) };
         let mut out: Vec<crate::store::QueryObject> = Vec::new();
@@ -1048,11 +1074,14 @@ impl ExecCtx {
             out.truncate(limit);
             // After `truncate(limit)` with `limit > 0`, `out` is non-empty, so `.last()`
             // is `Some` — `.map` yields exactly the `Option<Cursor>` we want (no panic).
-            let next_cur = out.last().map(|last| crate::store::Cursor {
-                order_value: last.order_value.clone(),
-                path: last.path.clone(),
-            });
-            (out, next_cur)
+            let next_cur = out
+                .last()
+                .map(|last| {
+                    let pos = crate::store::Cursor::new(last.order_value.clone(), last.path.clone());
+                    self.page_token_key.seal(plane, &identity, &pos)
+                })
+                .transpose()?;
+            Ok((out, next_cur))
         } else if capped {
             // Short page because the scan cap was hit, not because the data is exhausted:
             // emit a cursor at the last examined row so the caller continues the scan.
@@ -1065,13 +1094,16 @@ impl ExecCtx {
                 crate::telemetry::facade::LOG_QUERY,
                 out.len()
             );
-            let next_cur = last_seen.map(|(order_value, path)| crate::store::Cursor {
-                order_value,
-                path,
-            });
-            (out, next_cur)
+            // Sealed (ADR-0071 A1/A6): the position is still the last row EXAMINED, readable
+            // or not, so a long unreadable run keeps advancing, but the token hides it.
+            let next_cur = last_seen
+                .map(|(order_value, path)| {
+                    self.page_token_key.seal(plane, &identity, &crate::store::Cursor::new(order_value, path))
+                })
+                .transpose()?;
+            Ok((out, next_cur))
         } else {
-            (out, None)
+            Ok((out, None))
         }
     }
 
@@ -3267,6 +3299,7 @@ pub(crate) fn ancestor_paths(object_path: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page_token::{QueryIdentity, TokenPlane};
     use crate::policy::{PropAcl, Subject};
     use crate::store::MemStore;
 
@@ -4256,7 +4289,8 @@ mod tests {
         seed_rows(&exec, "rows/", n, &["A"]);
 
         // `0` is NOT "unbounded" at the verb tier — it means the cap.
-        let (page, cursor) = exec.ctx.verb_query("rows/", None, false, None, 0, None, &anon);
+        let (page, cursor) =
+            exec.ctx.verb_query("rows/", None, false, None, 0, None, &anon).expect("first page");
         assert_eq!(
             page.len(),
             MAX_VERB_QUERY_LIMIT,
@@ -4269,8 +4303,10 @@ mod tests {
 
         // An over-large limit clamps to the cap (silently, with a cursor — pagination
         // still progresses rather than the call failing).
-        let (page, cursor) =
-            exec.ctx.verb_query("rows/", None, false, None, 100_000, None, &anon);
+        let (page, cursor) = exec
+            .ctx
+            .verb_query("rows/", None, false, None, 100_000, None, &anon)
+            .expect("first page");
         assert_eq!(
             page.len(),
             MAX_VERB_QUERY_LIMIT,
@@ -4279,7 +4315,8 @@ mod tests {
         assert!(cursor.is_some());
 
         // A modest limit is honored exactly.
-        let (page, _) = exec.ctx.verb_query("rows/", None, false, None, 7, None, &anon);
+        let (page, _) =
+            exec.ctx.verb_query("rows/", None, false, None, 7, None, &anon).expect("first page");
         assert_eq!(page.len(), 7, "a within-cap limit is honored exactly");
     }
 
@@ -4295,10 +4332,16 @@ mod tests {
         put_protected(&exec, "vault/2", "alice", r#"{"read":["owner"]}"#, &[("body", "s2")]);
         put_protected(&exec, "vault/3", "alice", r#"{"read":["public"]}"#, &[("body", "open")]);
 
-        let (mine, _) = exec.ctx.verb_query("vault/", None, false, None, 50, None, &alice());
+        let (mine, _) = exec
+            .ctx
+            .verb_query("vault/", None, false, None, 50, None, &alice())
+            .expect("first page");
         assert_eq!(mine.len(), 3, "the owner sees the whole tree");
 
-        let (theirs, _) = exec.ctx.verb_query("vault/", None, false, None, 50, None, &bob());
+        let (theirs, _) = exec
+            .ctx
+            .verb_query("vault/", None, false, None, 50, None, &bob())
+            .expect("first page");
         let paths: Vec<&str> = theirs.iter().map(|o| o.path.as_str()).collect();
         assert_eq!(paths, vec!["vault/3"], "a non-owner sees only the public object");
         assert_eq!(
@@ -4311,13 +4354,15 @@ mod tests {
 
         // A predicate on a value the caller may not read is no information-leak
         // oracle: it matches nothing rather than confirming the hidden value.
-        let (probe, _) =
-            exec.ctx
-                .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &bob());
+        let (probe, _) = exec
+            .ctx
+            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &bob())
+            .expect("first page");
         assert!(probe.is_empty(), "a denied property never matches the predicate");
-        let (owner_probe, _) =
-            exec.ctx
-                .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &alice());
+        let (owner_probe, _) = exec
+            .ctx
+            .verb_query("vault/", None, false, Some(("body", "s1")), 50, None, &alice())
+            .expect("first page");
         assert_eq!(owner_probe.len(), 1, "the owner's identical predicate does match");
     }
 
@@ -4332,24 +4377,27 @@ mod tests {
         seed_rows(&exec, "t/rows/", 12, &["A", "B", "C"]);
 
         let mut seen: Vec<String> = Vec::new();
-        let mut cursor = None;
+        let mut token: Option<String> = None;
         for _ in 0..10 {
-            let (page, next) = exec.ctx.verb_query(
-                "t/rows/",
-                Some("ord"),
-                false,
-                Some(("slot", "A")),
-                2,
-                cursor.clone(),
-                &anon,
-            );
+            let (page, next) = exec
+                .ctx
+                .verb_query(
+                    "t/rows/",
+                    Some("ord"),
+                    false,
+                    Some(("slot", "A")),
+                    2,
+                    token.as_deref(),
+                    &anon,
+                )
+                .expect("a token this executor issued is accepted");
             seen.extend(page.iter().map(|o| o.path.clone()));
-            cursor = next;
-            if cursor.is_none() {
+            token = next;
+            if token.is_none() {
                 break;
             }
         }
-        assert!(cursor.is_none(), "pagination terminates with an exhausted cursor");
+        assert!(token.is_none(), "pagination terminates with an exhausted cursor");
         assert_eq!(
             seen,
             vec!["t/rows/0000", "t/rows/0003", "t/rows/0006", "t/rows/0009"],
@@ -4357,15 +4405,18 @@ mod tests {
         );
 
         // Descending reverses the same survivor set.
-        let (desc, _) = exec.ctx.verb_query(
-            "t/rows/",
-            Some("ord"),
-            true,
-            Some(("slot", "A")),
-            50,
-            None,
-            &anon,
-        );
+        let (desc, _) = exec
+            .ctx
+            .verb_query(
+                "t/rows/",
+                Some("ord"),
+                true,
+                Some(("slot", "A")),
+                50,
+                None,
+                &anon,
+            )
+            .expect("first page");
         let desc_paths: Vec<&str> = desc.iter().map(|o| o.path.as_str()).collect();
         assert_eq!(
             desc_paths,
@@ -4397,8 +4448,20 @@ mod tests {
         seed_rows(&exec, "many/", 500, &["A"]);
 
         let before_page1 = concrete.read_calls();
-        let (page1, cursor) =
-            exec.ctx.query_objects_capped("many/", None, false, None, 10, None, &anon, 10_000);
+        let (page1, cursor) = exec
+            .ctx
+            .query_objects_capped(
+                TokenPlane::Listing,
+                "many/",
+                None,
+                false,
+                None,
+                10,
+                None,
+                &anon,
+                10_000,
+            )
+            .expect("first page");
         let page1_reads = concrete.read_calls() - before_page1;
         assert_eq!(page1.len(), 10);
         assert!(page1_reads < 500, "page 1 already read {page1_reads} attrs out of 500 rows");
@@ -4406,7 +4469,18 @@ mod tests {
         let before_page2 = concrete.read_calls();
         let (page2, _) = exec
             .ctx
-            .query_objects_capped("many/", None, false, None, 10, cursor, &anon, 10_000);
+            .query_objects_capped(
+                TokenPlane::Listing,
+                "many/",
+                None,
+                false,
+                None,
+                10,
+                cursor.as_deref(),
+                &anon,
+                10_000,
+            )
+            .expect("page 1's own token is accepted");
         let page2_reads = concrete.read_calls() - before_page2;
         assert_eq!(page2.len(), 10);
         assert_eq!(page2[0].path, "many/0010", "page 2 resumes right after page 1's last row");
@@ -4420,6 +4494,256 @@ mod tests {
             page2_reads <= 80,
             "page 2 (resumed) read attrs {page2_reads} times — expected O(window) \
              (~1 batch, <= 80), not O(collection) (500 rows); the ACL loop is re-scanning"
+        );
+    }
+
+    // ---- restact#291 / ADR-0071 amendment: sealed cursors ---------------------------
+
+    fn token_chars_ok(t: &str) -> bool {
+        !t.is_empty() && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    }
+
+    fn token_bytes(t: &str) -> Vec<u8> {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(t)
+            .expect("an issued token is base64url, no padding")
+    }
+
+    fn has_sub(hay: &[u8], needle: &str) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+    }
+
+    const DENIED_PATH: &str = "q/2-denied-7f3a";
+    const DENIED_ORDER: &str = "secret-order-value-9c1e";
+
+    /// `q/1` (m=a, public), `q/2-denied-7f3a` (m=secret-..., alice-only), `q/3` (m=z, public).
+    /// `m` is declared on no verb, so it is public-read and `order_by = "m"` stays effective.
+    fn disclosure_fixture() -> WasmtimeExecutor {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        put_protected(&exec, "q/1", "alice", r#"{"read":["public"]}"#, &[("m", "a")]);
+        put_protected(&exec, DENIED_PATH, "alice", r#"{"read":["owner"]}"#, &[("m", DENIED_ORDER)]);
+        put_protected(&exec, "q/3", "alice", r#"{"read":["public"]}"#, &[("m", "z")]);
+        exec
+    }
+
+    /// The #291 / #380 probe. A capped scan resumes at the last row it EXAMINED, which
+    /// here is the row bob may not read. The position must ride in the sealed token only:
+    /// not in its text, not in its bytes, and never returned as a row. Run for both
+    /// planes, path order and `m` order, both directions.
+    #[test]
+    fn capped_scan_token_does_not_disclose_the_read_denied_row() {
+        for plane_is_query in [false, true] {
+            for order in [None, Some("m")] {
+                for descending in [false, true] {
+                    let what = format!("query={plane_is_query} order={order:?} desc={descending}");
+                    let exec = disclosure_fixture();
+                    let bob = bob();
+                    let run = |token: Option<&str>| -> Result<_, crate::PageTokenError> {
+                        if plane_is_query {
+                            exec.ctx.query_objects_capped(
+                                TokenPlane::Query,
+                                "q/",
+                                order,
+                                descending,
+                                None,
+                                10,
+                                token,
+                                &bob,
+                                2,
+                            )
+                        } else {
+                            exec.query_objects_capped(
+                                "q/", order, descending, None, 10, token, &bob, 2,
+                            )
+                        }
+                    };
+                    let (outer_first, outer_second) =
+                        if descending { ("q/3", "q/1") } else { ("q/1", "q/3") };
+
+                    let (rows, tok) = run(None).expect("first page");
+                    let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+                    assert_eq!(paths, vec![outer_first], "{what}: only the readable outer row");
+                    let tok = tok.unwrap_or_else(|| panic!("{what}: a capped scan returns a token"));
+
+                    // Opaque: neither the text nor the decoded bytes carry the denied row.
+                    assert!(token_chars_ok(&tok), "{what}: base64url token: {tok}");
+                    let raw = token_bytes(&tok);
+                    for needle in [DENIED_PATH, DENIED_ORDER] {
+                        assert!(!tok.contains(needle), "{what}: token text contains {needle}");
+                        assert!(!has_sub(&raw, needle), "{what}: token bytes contain {needle}");
+                    }
+
+                    // The capped position really IS the denied row (the test keeps proving
+                    // the precondition: this is exactly what the old plain cursor leaked).
+                    let id = QueryIdentity {
+                        prefix: "q/",
+                        order_by: order,
+                        descending,
+                        predicate: None,
+                        subject: Some("bob"),
+                    };
+                    let plane = if plane_is_query { TokenPlane::Query } else { TokenPlane::Listing };
+                    let at = exec
+                        .ctx
+                        .page_token_key()
+                        .open(plane, &id, &tok)
+                        .expect("the issued token opens under its own binding");
+                    let want = match order {
+                        Some(_) => crate::store::Cursor::new(DENIED_ORDER, DENIED_PATH),
+                        None => crate::store::Cursor::new(DENIED_PATH, DENIED_PATH),
+                    };
+                    assert_eq!(at, want, "{what}: the sealed position is the denied row");
+
+                    let (rows, _) = run(Some(&tok)).expect("the issued token is accepted");
+                    let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+                    assert_eq!(paths, vec![outer_second], "{what}: the other outer row, never the denied one");
+                }
+            }
+        }
+    }
+
+    /// A listing token is not a query cursor and vice versa, even with identical
+    /// prefix, ordering, predicate and caller.
+    #[test]
+    fn listing_and_query_tokens_are_not_interchangeable() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let anon = Principal::anonymous();
+        seed_rows(&exec, "r/", 6, &["A"]);
+
+        let (_, listing_tok) = exec
+            .query_objects("", None, false, None, 2, None, &anon)
+            .expect("first listing page");
+        let listing_tok = listing_tok.expect("a listing token");
+        assert!(
+            matches!(
+                exec.ctx.verb_query("", None, false, None, 2, Some(&listing_tok), &anon),
+                Err(crate::PageTokenError::Refused)
+            ),
+            "a listing token must not resume a verb query"
+        );
+
+        let (_, query_tok) = exec
+            .ctx
+            .verb_query("", None, false, None, 2, None, &anon)
+            .expect("first query page");
+        let query_tok = query_tok.expect("a query token");
+        assert!(
+            matches!(
+                exec.query_objects("", None, false, None, 2, Some(&query_tok), &anon),
+                Err(crate::PageTokenError::Refused)
+            ),
+            "a query cursor must not resume a listing"
+        );
+        // Controls: each is accepted on its own plane.
+        assert!(exec.query_objects("", None, false, None, 2, Some(&listing_tok), &anon).is_ok());
+        assert!(exec.ctx.verb_query("", None, false, None, 2, Some(&query_tok), &anon).is_ok());
+    }
+
+    /// restact#261 x #291: the token binds the EFFECTIVE ordering. Minted while `m` is
+    /// statically readable (order by `m`); presented after `m` gains an owner-only ACL,
+    /// so the effective order falls back to path: refused, not silently re-ordered.
+    #[test]
+    fn token_is_bound_to_the_effective_ordering() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        for (p, m) in [("ord/1", "c"), ("ord/2", "b"), ("ord/3", "a")] {
+            put_protected(&exec, p, "alice", r#"{"read":["public"]}"#, &[("m", m)]);
+        }
+        let bob = bob();
+        let (_, tok) = exec
+            .ctx
+            .verb_query("ord/", Some("m"), false, None, 1, None, &bob)
+            .expect("first page");
+        let tok = tok.expect("a token");
+        assert!(
+            exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob).is_ok(),
+            "control: the token resumes while `m` is statically readable"
+        );
+
+        exec.ctx.registry.insert(
+            "ord",
+            "decl",
+            verb_owned_by(
+                "alice",
+                acl_pdef("m", PropScope::Instance, Subject::Owner, Subject::Owner),
+            ),
+        );
+        assert!(
+            matches!(
+                exec.ctx.verb_query("ord/", Some("m"), false, None, 1, Some(&tok), &bob),
+                Err(crate::PageTokenError::Refused)
+            ),
+            "after `m` became owner-only the effective order is path: the m-order token is stale"
+        );
+    }
+
+    /// A reserved `$` ordering column is an empty page BEFORE the token is looked at
+    /// (restact#261 check order), not an error.
+    #[test]
+    fn reserved_order_column_is_an_empty_page_even_with_a_garbage_token() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        seed_rows(&exec, "rows/", 3, &["A"]);
+        let anon = Principal::anonymous();
+        let (rows, next) = exec
+            .ctx
+            .verb_query("rows/", Some("$owner"), false, None, 10, Some("garbage"), &anon)
+            .expect("an empty page, not a refusal");
+        assert!(rows.is_empty() && next.is_none());
+        let (rows, next) = exec
+            .query_objects("rows/", Some("$owner"), false, None, 10, Some("garbage"), &anon)
+            .expect("the listing plane agrees");
+        assert!(rows.is_empty() && next.is_none());
+    }
+
+    /// The key lives in the store: two executors over one data dir (the parent and an
+    /// isolation worker) accept each other's tokens, and so does a later restart. Two
+    /// separate stores mint separate keys and refuse each other's.
+    #[test]
+    fn executors_over_one_store_agree_on_the_key_and_separate_stores_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || -> WasmtimeExecutor {
+            let store: Arc<dyn VerbStore> =
+                Arc::new(crate::store::FsStore::open(dir.path()).unwrap());
+            WasmtimeExecutor::new(store).expect("executor")
+        };
+        let anon = Principal::anonymous();
+        let first = open();
+        seed_rows(&first, "rows/", 6, &["A"]);
+        let second = open();
+        let (_, tok1) = first.query_objects("rows/", None, false, None, 2, None, &anon).unwrap();
+        let tok1 = tok1.expect("token from the first executor");
+        let (rows, _) = second
+            .query_objects("rows/", None, false, None, 2, Some(&tok1), &anon)
+            .expect("the second executor over the same dir accepts it");
+        assert_eq!(rows.len(), 2);
+        let (_, tok2) = second.query_objects("rows/", None, false, None, 2, None, &anon).unwrap();
+        assert!(first
+            .query_objects("rows/", None, false, None, 2, Some(&tok2.unwrap()), &anon)
+            .is_ok());
+
+        drop(first);
+        drop(second);
+        let third = open();
+        assert!(
+            third.query_objects("rows/", None, false, None, 2, Some(&tok1), &anon).is_ok(),
+            "a token issued before a restart is accepted after it"
+        );
+
+        let a = WasmtimeExecutor::new(Arc::new(MemStore::new()) as Arc<dyn VerbStore>).unwrap();
+        let b = WasmtimeExecutor::new(Arc::new(MemStore::new()) as Arc<dyn VerbStore>).unwrap();
+        seed_rows(&a, "rows/", 6, &["A"]);
+        seed_rows(&b, "rows/", 6, &["A"]);
+        let (_, ta) = a.query_objects("rows/", None, false, None, 2, None, &anon).unwrap();
+        assert!(
+            matches!(
+                b.query_objects("rows/", None, false, None, 2, Some(&ta.unwrap()), &anon),
+                Err(crate::PageTokenError::Refused)
+            ),
+            "a token from another store's key is refused"
         );
     }
 
@@ -7052,17 +7376,17 @@ mod tests {
         let aprops = exec.ctx.object_shape("h/c", &alice()).properties;
         assert!(aprops.iter().any(|p| p == "sec"), "alice's shape includes sec: {aprops:?}");
 
-        let (rows, _) = exec.query_objects_capped("h/", None, false, None, 10, None, &bob(), 10_000);
+        let (rows, _) = exec.query_objects_capped("h/", None, false, None, 10, None, &bob(), 10_000).expect("query");
         let row = rows.iter().find(|r| r.path == "h/c").expect("h/c is listed");
         assert!(!row.readable.contains_key("sec") && !row.readable.contains_key("pv"), "{:?}", row.readable);
         assert!(row.readable.contains_key("pub"), "vacuity");
         let (hit, _) = exec.query_objects_capped(
             "h/", None, false, Some(("sec", "S3CRET")), 10, None, &bob(), 10_000,
-        );
+        ).expect("query");
         assert!(hit.is_empty(), "a predicate on a holder-gated member must not match for bob: {hit:?}");
         let (hit, _) = exec.query_objects_capped(
             "h/", None, false, Some(("sec", "S3CRET")), 10, None, &alice(), 10_000,
-        );
+        ).expect("query");
         assert!(hit.iter().any(|r| r.path == "h/c"), "alice's predicate matches through h/c");
     }
 

@@ -25,7 +25,26 @@
 #       nothing, the owner's identical query returns the rows, and a predicate on a
 #       read-denied property is no information-leak oracle;
 #   (7) the same matrix under process isolation (the capability runs in the worker,
-#       which re-opens the same store).
+#       which re-opens the same store);
+#   (8) the cursor is SEALED (restact#291, ADR-0071 amendment): `cursor.orderValue` is an
+#       opaque base64url token and `cursor.path` is always "", so a page cursor never
+#       names a row the caller may not read. A cursor the host did not issue for this
+#       exact query and caller (forged, a path set, empty, from another query or
+#       direction) fails the invocation 422 `invalid-input`; threading a real cursor
+#       across two invocations continues the walk (under isolation these are two worker
+#       processes, so this proves the workers agree on the key); a parent composing a
+#       child that sends a forged cursor may catch `invalid-input`; a verb without the
+#       `object` grant still gets an empty page, never 422;
+#   (9) the cursor is bound to the CALLER: alice's cursor is refused for bob, a
+#       `runs_as=owner` verb seals under the owner and accepts it back only from the
+#       same runs-as principal;
+#  (10) the isolation worker only LOADS the page-token key: with the key file removed
+#       under a running host a worker invocation fails (5xx) and creates nothing, the
+#       server (which holds the key in memory) still serves `GET /v1` pages, and a
+#       restart over the same data dir re-creates the file (32 bytes, mode 600);
+#  (11) the `GET /v1` `nextPageToken` is sealed the same way: URL-safe, not an object
+#       path, a client-built `pageToken` is `400 invalid-input`, and alice's token is
+#       refused for bob (restact#380).
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -54,8 +73,10 @@ trap cleanup EXIT
 
 start_host() {
   stop_host
-  [ -n "$DATA" ] && rm -rf "$DATA"
-  DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-query.XXXXXX")"
+  if [ -z "${KEEP_DATA:-}" ]; then
+    [ -n "$DATA" ] && rm -rf "$DATA"
+    DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-query.XXXXXX")"
+  fi
   # ADR-0113: an authenticated host defaults to strict; this script's fixtures deploy onto absent objects, so pin implicit (measured: 409 on every deploy otherwise)
   env RESTACT_OBJECT_BINDING=implicit RESTACT_DATA_DIR="$DATA" RESTACT_JS_RUNNER_WASM="$JS_RUNNER" "$@" ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
@@ -84,6 +105,31 @@ Q_WALK='function invoke(i){ var o=JSON.parse(i); var cur=null, all=[], guard=0;
 q() { local verb="$1" input="$2"; shift 2; curl -gs -G --data-urlencode "input=$input" "$@" "$B/v1/$verb"; }
 qbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
 qnbody() { local d="$1" w="$2" verb="$3" input="$4"; shift 4; local g; g="$(q "$verb" "$input" "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
+
+# Just the cursor of a page (JSON `{"orderValue":..,"path":..}`, or `null`).
+Q_CUR='function invoke(i){ var p=obj.query(i ? JSON.parse(i) : {}); return JSON.stringify(p.cursor); }'
+# A child that sends a FORGED cursor, and a parent that composes it and reports whether
+# the child's refusal arrives as a catchable `invalid-input` (the JS runner encodes a
+# compose error as \u0001restact-host-error\u0001<code>\u0001<message>).
+Q_CHILD='function invoke(i){ return JSON.stringify(obj.query({prefix:"t/rows/", limit:5, cursor:{orderValue:"0004", path:"t/rows/0004"}})); }'
+Q_PARENT='function invoke(i){ try { compose("q:child", i); return "no-error"; } catch (e) { return String(e && e.message).indexOf("\u0001invalid-input\u0001") >= 0 ? "caught:invalid-input" : "other:" + String(e && e.message); } }'
+
+# The verb must answer 422 with `invalid-input`: a cursor the host did not issue for this
+# query and caller. $1 description, $2 verb, $3 input, then curl args.
+qrefused() {
+  local d="$1" verb="$2" input="$3"; shift 3
+  local out c
+  out="$(curl -gs -w '\n%{http_code}' -G --data-urlencode "input=$input" "$@" "$B/v1/$verb")"
+  c="${out##*$'\n'}"
+  case "$out" in
+    *invalid-input*) [ "$c" = 422 ] && ok "$d (422 invalid-input)" || bad "$d — wanted 422, got HTTP $c: '$out'";;
+    *) bad "$d — wanted 422 invalid-input, got HTTP $c: '$out'";;
+  esac
+}
+orderval_of() { sed -n 's/.*"orderValue":"\([^"]*\)".*/\1/p'; }
+pagetok_of()  { sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p'; }
+# Fail unless $2 is URL-safe base64 with no padding and no slash (so not an object path).
+urlsafe() { case "$2" in ''|*[!A-Za-z0-9_-]*) bad "$1 — not a url-safe token: '$2'";; *) ok "$1";; esac; }
 
 matrix() {
   local p="$1"
@@ -136,6 +182,56 @@ matrix() {
         q:walk '{"prefix":"t/rows/","limit":5}'
   qbody "[$p] paginated predicate too"   '{"n":4,"uniq":4,"pages":4,' \
         q:walk '{"prefix":"t/rows/","orderBy":"ord","predicate":{"key":"slot","value":"A"},"limit":1}'
+
+  sealed_cursor_leg "$p"
+}
+
+# restact#291: the cursor is sealed, bound and refused when not issued.
+sealed_cursor_leg() {
+  local p="$1" cur ov
+  say "[$p] sealed cursor: shape, forgery, binding, cross-invocation"
+  code "[$p] deploy q:cur"     201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CUR"    "$B/v1/modules?verb=q:cur&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy q:child"   201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CHILD"  "$B/v1/modules?verb=q:child&kind=function&lang=text/javascript&$WALL"
+  code "[$p] deploy q:parent"  201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_PARENT" "$B/v1/modules?verb=q:parent&kind=function&lang=text/javascript&calls=q:child&$WALL"
+  code "[$p] deploy q:nogrant (object=deny)" 201 -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:nogrant&kind=function&lang=text/javascript&object=deny&$WALL"
+
+  # Cursor shape: path is "" and the order value names no row.
+  cur="$(q q:cur '{"prefix":"t/rows/","limit":5}')"
+  case "$cur" in *'"path":""'*) ok "[$p] cursor.path is empty";; *) bad "[$p] cursor.path must be \"\", got '$cur'";; esac
+  case "$cur" in *t/rows/*) bad "[$p] cursor.orderValue leaks a row path: '$cur'";; *) ok "[$p] cursor.orderValue names no row";; esac
+
+  # Forgeries and mismatches all fail the invocation, identically in both backends.
+  qrefused "[$p] a forged cursor (the old plain shape)" q:one \
+    '{"prefix":"t/rows/","limit":5,"cursor":{"orderValue":"0004","path":"t/rows/0004"}}'
+  ov="$(printf '%s' "$cur" | orderval_of)"
+  qrefused "[$p] a real order value with a path set" q:one \
+    "{\"prefix\":\"t/rows/\",\"limit\":5,\"cursor\":{\"orderValue\":\"$ov\",\"path\":\"x\"}}"
+  qrefused "[$p] an empty cursor" q:one '{"prefix":"t/rows/","limit":5,"cursor":{"orderValue":"","path":""}}'
+  cur="$(q q:cur '{"prefix":"t/rows/","orderBy":"ord","limit":5}')"
+  qrefused "[$p] an ascending cursor passed to the descending query" q:one \
+    "{\"prefix\":\"t/rows/\",\"orderBy\":\"ord\",\"descending\":true,\"limit\":5,\"cursor\":$cur}"
+  qrefused "[$p] a cursor from another prefix" q:one "{\"prefix\":\"other/\",\"orderBy\":\"ord\",\"limit\":5,\"cursor\":$cur}"
+
+  # A real cursor, threaded into a SECOND invocation, continues the walk. Under
+  # isolation these are two worker processes: this proves the workers share the key.
+  qbody  "[$p] invocation 2 continues at row 5"        't/rows/0005' q:one "{\"prefix\":\"t/rows/\",\"orderBy\":\"ord\",\"limit\":5,\"cursor\":$cur}"
+  qbody  "[$p] and reaches row 9"                      't/rows/0009' q:one "{\"prefix\":\"t/rows/\",\"orderBy\":\"ord\",\"limit\":5,\"cursor\":$cur}"
+  qnbody "[$p] without repeating row 4"                't/rows/0004' q:one "{\"prefix\":\"t/rows/\",\"orderBy\":\"ord\",\"limit\":5,\"cursor\":$cur}"
+
+  # Composition: the child's refusal reaches the parent as a catchable invalid-input.
+  body "[$p] parent catches the child's refusal" 'caught:invalid-input' -G --data-urlencode 'input={}' "$B/v1/q:parent"
+
+  # No `object` grant: deny-by-default answers first, an empty page whatever is passed.
+  qbody  "[$p] no grant: an empty page"  '"objects":[]' q:nogrant '{"prefix":"t/rows/","cursor":{"orderValue":"garbage","path":"x"}}'
+  qbody  "[$p] no grant: and no cursor"  '"cursor":null' q:nogrant '{"prefix":"t/rows/","cursor":{"orderValue":"garbage","path":"x"}}'
+
+  say "[$p] the GET /v1 listing token is sealed (restact#380)"
+  local tok
+  tok="$(curl -gs "$B/v1?pageSize=2" | pagetok_of)"
+  urlsafe "[$p] listing nextPageToken is url-safe and not a path" "$tok"
+  code "[$p] an issued listing token is accepted" 200 "$B/v1?pageSize=2&pageToken=$tok"
+  code "[$p] a client-built pageToken is refused"   400 "$B/v1?pageSize=2&pageToken=t/rows/0003"
+  body "[$p] and named invalid-input"               'invalid-input' "$B/v1?pageSize=2&pageToken=t/rows/0003"
 }
 
 cap_leg() { # the per-call limit cap — seeded once, in the in-process leg only
@@ -204,11 +300,55 @@ if command -v openssl >/dev/null 2>&1; then
   qbody "owner's identical predicate hits" '"path":"vault/1"' q:one '{"prefix":"vault/","predicate":{"key":"body","value":"s1"},"limit":50}' "${A[@]}"
   # Anonymous is a principal too — deny-by-default reaches it identically.
   qnbody "anonymous query hides s1"      '"body":"s1"'   q:one '{"prefix":"vault/","limit":50}'
+
+  say "Sealed cursors are bound to the caller (restact#291)"
+  code "deploy q:cur as alice"  201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CUR" "$B/v1/modules?verb=q:cur&exec=public&kind=function&lang=text/javascript&$WALL"
+  ACUR="$(q q:cur '{"prefix":"vault/","limit":1}' "${A[@]}")"
+  case "$ACUR" in *orderValue*) ok "alice's page returns a cursor";; *) bad "alice's page must return a cursor, got '$ACUR'";; esac
+  qbody "alice resumes her own cursor"  'vault/2' q:one "{\"prefix\":\"vault/\",\"limit\":1,\"cursor\":$ACUR}" "${A[@]}"
+  qrefused "bob threading alice's cursor" q:one "{\"prefix\":\"vault/\",\"limit\":1,\"cursor\":$ACUR}" "${BOB[@]}"
+  qrefused "anonymous threading alice's cursor" q:one "{\"prefix\":\"vault/\",\"limit\":1,\"cursor\":$ACUR}"
+
+  # runs_as=owner: the verb queries as alice (its owner), so the cursor it hands bob is
+  # sealed under alice. It is accepted back by the same runs-as principal only.
+  code "alice deploys q:own (runs_as=owner)"  201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_ONE" "$B/v1/modules?verb=q:own&runs_as=owner&exec=public&kind=function&lang=text/javascript&$WALL"
+  code "alice deploys q:ownc (runs_as=owner)" 201 "${A[@]}" -X POST -H 'Content-Type: text/javascript' --data-binary "$Q_CUR" "$B/v1/modules?verb=q:ownc&runs_as=owner&exec=public&kind=function&lang=text/javascript&$WALL"
+  BCUR="$(q q:ownc '{"prefix":"vault/","limit":1}' "${BOB[@]}")"
+  case "$BCUR" in *orderValue*) ok "bob gets a cursor from the runs_as=owner verb";; *) bad "bob must get a cursor from q:ownc, got '$BCUR'";; esac
+  qbody "bob threads it back into q:own, the next row follows" 'vault/2' q:own "{\"prefix\":\"vault/\",\"limit\":1,\"cursor\":$BCUR}" "${BOB[@]}"
+  qrefused "bob threads it into q:one (runs as bob)" q:one "{\"prefix\":\"vault/\",\"limit\":1,\"cursor\":$BCUR}" "${BOB[@]}"
+  qbody "alice threads it into q:one (runs as alice)" 'vault/2' q:one "{\"prefix\":\"vault/\",\"limit\":1,\"cursor\":$BCUR}" "${A[@]}"
+
+  # The listing token, same binding.
+  LTOK="$(curl -gs "${A[@]}" "$B/v1?pageSize=1" | pagetok_of)"
+  urlsafe "alice's listing token is url-safe" "$LTOK"
+  code "alice resumes her listing token" 200 "${A[@]}" "$B/v1?pageSize=1&pageToken=$LTOK"
+  code "bob presenting alice's listing token" 400 "${BOB[@]}" "$B/v1?pageSize=1&pageToken=$LTOK"
+  body "and it names invalid-input" 'invalid-input' "${BOB[@]}" "$B/v1?pageSize=1&pageToken=$LTOK"
 fi
 
 say "Under process isolation (the capability runs in the worker over the same store)"
 start_host RESTACT_ISOLATION=process || exit 1
 matrix "isolation"
+
+say "The isolation worker only LOADS the page-token key (never creates it)"
+KEYFILE="$DATA/page-token.key"
+ITOK="$(curl -gs "$B/v1?pageSize=1" | pagetok_of)"
+urlsafe "[worker] a listing token to carry across the key removal" "$ITOK"
+rm -f "$KEYFILE"   # -f: the file does not exist before the fix
+c="$(curl -gs -o /dev/null -w '%{http_code}' -G --data-urlencode 'input={"prefix":"t/rows/","limit":2}' "$B/v1/q:one")"
+case "$c" in 5??) ok "[worker] with the key removed a worker invocation fails (HTTP $c)";; *) bad "[worker] a worker invocation without the key must fail 5xx, got HTTP $c";; esac
+[ ! -e "$KEYFILE" ] && ok "[worker] the worker created no key" || bad "[worker] $KEYFILE was re-created by a request path"
+code "[worker] the server still lists (it holds the key in memory)" 200 "$B/v1?pageSize=1"
+code "[worker] and still accepts its own earlier token"             200 "$B/v1?pageSize=1&pageToken=$ITOK"
+KEEP_DATA=1 start_host RESTACT_ISOLATION=process || exit 1
+if [ -f "$KEYFILE" ]; then
+  [ "$(stat -c %s "$KEYFILE")" = 32 ] && ok "[worker] a restart re-creates a 32-byte key" || bad "[worker] key file is not 32 bytes"
+  [ "$(stat -c %a "$KEYFILE")" = 600 ] && ok "[worker] with mode 600" || bad "[worker] key file mode is $(stat -c %a "$KEYFILE"), want 600"
+else
+  bad "[worker] a restart must re-create $KEYFILE"
+fi
+qbody "[worker] after the restart q:one answers again" '"objects"' q:one '{"prefix":"t/rows/","limit":2}'
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

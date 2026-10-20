@@ -9,6 +9,9 @@ curl -gsS "$BASE/v1?filter=kind=note"                  # feature object-query
 curl -gsS "$BASE/v1?filter=kind=note&read_mask=title,kind"
 ```
 
+- `nextPageToken` is opaque and issued by the server, bound to the filter and the
+  caller. Pass it back unchanged; never build one. A token the server did not issue
+  for that listing answers `400 invalid-input`. An empty `pageToken` is the first page.
 - Returns `{"objects":[{"path":…,"properties":N}, …], "nextPageToken":…}` —
   only objects **with stored data** that the caller may read (listing ⊆
   readable), ordered by path.

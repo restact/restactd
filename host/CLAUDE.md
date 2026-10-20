@@ -136,5 +136,9 @@ Guidance for working under `host/` (the reference host crate). See the root
   `quota.rs` = per-tenant quotas.
   `executors.rs` = the `Executor` trait seam. `process_exec.rs` = the process-isolation backend
   (worker subprocess; carries the full principal).
+  `page_token.rs` = the sealed listing `pageToken` / verb query cursor (ADR-0071 amendment:
+  ChaCha20-Poly1305 via `ring`, bound to plane, query and subject; `server_key` creates the key at
+  boot, `worker_key` only loads it). `keyfile.rs` = the 32-byte key-file helper shared by the
+  compile cache's default key and the Fs page-token key (`page-token.key`).
   `compile_cache.rs` = the verified on-disk compile cache (ADR-0119): the only place a component is
   compiled, with the sealed entry format in the `host/cwasm` crate.

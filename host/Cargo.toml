@@ -210,6 +210,9 @@ base64 = "0.23"
 getrandom = "0.4"
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
 ureq = { version = "2", features = ["tls"] }
+# ADR-0071 A2: ChaCha20-Poly1305 for the sealed page tokens. Already compiled into every build
+# through ureq/rustls (same locked 0.17.x), so it adds zero crates; safe APIs only.
+ring = "0.17"
 # ADR-0100 ruling 9 (2026-09-24, security round, B-1(a)): already in the
 # dependency tree transitively (ureq's own TLS/URL handling, and
 # wasmtime-wasi), pinned at the SAME locked version and added here directly

@@ -310,6 +310,10 @@ fn a_worker_process_never_sweeps() {
     let data = tempfile::tempdir().unwrap();
     let mut key = [0u8; 32];
     std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut key).unwrap();
+    // A worker only LOADS the server's page-token key (ADR-0071 A4); stand in for the server's boot.
+    let pt = data.path().join("page-token.key");
+    std::fs::write(&pt, key).unwrap();
+    std::fs::set_permissions(&pt, std::fs::Permissions::from_mode(0o600)).unwrap();
     let req = serde_json::json!({
         "root": "nosuch:verb", "input_b64": "", "principal": null, "required": null,
         "scopes": [], "roles": [], "groups": [], "claims": {},

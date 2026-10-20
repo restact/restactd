@@ -192,11 +192,11 @@ impl Executor for WasmtimeExecutor {
         descending: bool,
         predicate: Option<(&str, &str)>,
         limit: usize,
-        cursor: Option<crate::store::Cursor>,
+        token: Option<&str>,
         principal: &Principal,
-    ) -> (Vec<crate::store::QueryObject>, Option<crate::store::Cursor>) {
+    ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), crate::PageTokenError> {
         WasmtimeExecutor::query_objects(
-            self, prefix, order_by, descending, predicate, limit, cursor, principal,
+            self, prefix, order_by, descending, predicate, limit, token, principal,
         )
     }
     fn object_put_blob(

@@ -118,7 +118,7 @@ curl 'localhost:8080/v1?pageSize=2&filter=kind=note&read_mask=title,kind'
 ```
 
 - `pageSize` sets the page length.
-- `pageToken` takes the `nextPageToken` from the previous response and returns the following page. Treat the token as opaque and pass it back unchanged. When a response has no `nextPageToken`, you have the last page.
+- `pageToken` takes the `nextPageToken` from the previous response and returns the following page. The token is opaque and sealed by the server: pass it back unchanged, on the same `filter` and as the same caller. A token the server did not issue for that listing answers `400 invalid-input`; an empty `pageToken` is the first page. When a response has no `nextPageToken`, you have the last page.
 - `filter=name=value` keeps objects whose readable property `name` equals `value`.
 - `read_mask=a,b` adds a `values` map with just those properties to each entry. Without it, an entry carries only its `path` and a `properties` count.
 
@@ -205,7 +205,7 @@ curl -g 'localhost:8080/v1/proj/p1:openTasks'
 {"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":{…}}
 ```
 
-Pass `next` back unchanged as `cursor`; treat it as opaque. A `null` `next` means there are no more rows:
+Pass `next` back unchanged as `cursor`; it is an opaque value sealed by the host. A `null` `next` means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
 
 ```sh
 NEXT=$(curl -sg 'localhost:8080/v1/proj/p1:openTasks' | jq -c .next)
