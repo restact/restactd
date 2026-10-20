@@ -372,6 +372,14 @@ pub(crate) fn data_plane_op(
                 // authority to set it is enforced as the object's write policy in
                 // `object_put`.
                 if k == "$policy" {
+                    if let Some(m) = store::policy_unknown_member(v) {
+                        return problem(
+                            StatusCode::BAD_REQUEST,
+                            "invalid-input",
+                            format!("'$policy' has an unknown member '{m}'; the members are read, write, delete and inherit"),
+                            object_path,
+                        );
+                    }
                     let rec: store::ObjectPolicyRecord = match serde_json::from_value(v.clone()) {
                         Ok(r) => r,
                         Err(e) => {

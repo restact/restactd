@@ -227,7 +227,7 @@ fn an_unknown_verb_policy_member_is_refused_and_the_policy_is_unchanged() {
                 assert_eq!(after, before, "[{b}] {what}: a refused body must change nothing (including its known members)");
             }
             // Known members still apply.
-            let (s, resp) = http(port, "PUT", "/v1/polv:op/policy", r#"{"execute":"owner"}"#);
+            let (s, resp) = http(port, "PUT", "/v1/polv:op/policy", r#"{"execute":"public"}"#);
             assert_eq!(s, 204, "[{b}] known member: {resp}");
             let (_, after) = http(port, "GET", "/v1/polv:op/policy", "");
             assert_ne!(after, before, "[{b}] the known-member write must apply");
