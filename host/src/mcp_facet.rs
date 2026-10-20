@@ -1140,6 +1140,90 @@ mod tests {
         assert_eq!(objs[0]["path"], "m/2", "{body}");
     }
 
+    // ---- restact#456 (L9): the facet splits `prefix` after its last '/' ----
+
+    async fn facet_listing_state(paths: &[&str]) -> Arc<AppState> {
+        use crate::store::Store;
+        let store = Arc::new(MemStore::new());
+        for p in paths {
+            let mut a = std::collections::BTreeMap::new();
+            a.insert("k".to_string(), "v".to_string());
+            store.put_attrs(p, &a).unwrap();
+        }
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()))
+    }
+
+    fn facet_paths(body: &Value) -> Vec<String> {
+        body["result"]["structuredContent"]["objects"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no objects: {body}"))
+            .iter()
+            .map(|o| o["path"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A prefix ending in '/' is a server-side listing prefix: pages are full and
+    /// the token continues under the same prefix.
+    #[tokio::test]
+    async fn list_objects_prefix_is_server_side() {
+        let state = facet_listing_state(&["a/1", "b/1", "b/2"]).await;
+        let (_, body) = mcp_call(
+            &state,
+            None,
+            tools_call_body(1, "list_objects", json!({"prefix": "b/", "pageSize": 1})),
+        )
+        .await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert_eq!(facet_paths(&body), ["b/1"], "{body}");
+        let tok = body["result"]["structuredContent"]["nextPageToken"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a token on a partial page: {body}"))
+            .to_string();
+        let (_, body) = mcp_call(
+            &state,
+            None,
+            tools_call_body(
+                2,
+                "list_objects",
+                json!({"prefix": "b/", "pageSize": 1, "pageToken": tok}),
+            ),
+        )
+        .await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert_eq!(facet_paths(&body), ["b/2"], "{body}");
+    }
+
+    /// The string-prefix contract: the tail after the last '/' is matched locally.
+    #[tokio::test]
+    async fn list_objects_tail_is_matched_locally() {
+        let state = facet_listing_state(&["b/1", "b/2", "b/10"]).await;
+        let (_, body) =
+            mcp_call(&state, None, tools_call_body(1, "list_objects", json!({"prefix": "b/1"}))).await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert_eq!(facet_paths(&body), ["b/1", "b/10"], "{body}");
+    }
+
+    /// A prefix with no '/' is not forwarded (the host would refuse it): still a string prefix.
+    #[tokio::test]
+    async fn list_objects_prefix_without_slash_still_works() {
+        let state = facet_listing_state(&["a/1", "b/1", "bc/1"]).await;
+        let (_, body) =
+            mcp_call(&state, None, tools_call_body(1, "list_objects", json!({"prefix": "b"}))).await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert_eq!(facet_paths(&body), ["b/1", "bc/1"], "{body}");
+    }
+
+    /// A head the host refuses is a tool error naming `invalid-input`, not a silent empty page.
+    #[tokio::test]
+    async fn list_objects_bad_prefix_head_is_a_tool_error() {
+        let state = facet_listing_state(&["b/1"]).await;
+        let (_, body) =
+            mcp_call(&state, None, tools_call_body(1, "list_objects", json!({"prefix": "/b/"}))).await;
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        assert!(body.to_string().contains("invalid-input"), "{body}");
+    }
+
     // ---- ADR-0117 (D1, D3, D4): Host and Origin checks on /mcp ----------------------------------
 
     /// Like `mcp_call`, but with explicit extra headers and a `Host` the caller picks (`None`

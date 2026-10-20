@@ -646,6 +646,7 @@ async fn discovery_advertises_features_and_default_caps() {
         "code-management",
         "object-data-access",
         "object-listing",
+        "object-listing-prefix",
         "caller-identity",
     ] {
         assert!(feats.iter().any(|f| f == want), "missing feature {want}");
@@ -5493,6 +5494,267 @@ async fn listing_token_is_bound_to_the_caller_subject() {
     assert_invalid_input(s, &b, "alice presenting an anonymous token");
 }
 
+
+// =========================================================================
+// restact#456 / ADR-0028 amendment (L1-L11): the `prefix` parameter on `GET /v1`
+// =========================================================================
+
+const PFX_TOKEN_DETAIL: &str = "not a token this server issued";
+
+/// Seed `a`, `a/1..a/3`, `a/x/1`, `ab/1`, `b/1` (all `k=v`). Byte order is
+/// `a, a/1, a/2, a/3, a/x/1, ab/1, b/1`.
+async fn prefix_fixture() -> Arc<AppState> {
+    let st = fresh_state();
+    for p in ["a", "a/1", "a/2", "a/3", "a/x/1", "ab/1", "b/1"] {
+        let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "seed {p}");
+    }
+    st
+}
+
+fn listing_paths(body: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    v["objects"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no objects array: {body}"))
+        .iter()
+        .map(|o| o["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn problem_detail(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    v["detail"].as_str().unwrap_or_default().to_string()
+}
+
+async fn prefix_paths(st: &Arc<AppState>, query: &str) -> Vec<String> {
+    let (s, b) = get(st, &format!("/v1?{query}")).await;
+    assert_eq!(s, StatusCode::OK, "{query}: {b}");
+    listing_paths(&b)
+}
+
+#[tokio::test]
+async fn listing_prefix_narrows_to_the_subtree() {
+    let st = prefix_fixture().await;
+    assert_eq!(prefix_paths(&st, "prefix=a/").await, ["a/1", "a/2", "a/3", "a/x/1"]);
+    assert_eq!(prefix_paths(&st, "prefix=a/x/").await, ["a/x/1"]);
+    assert_eq!(prefix_paths(&st, "prefix=ab/").await, ["ab/1"]);
+    let (s, b) = get(&st, "/v1?prefix=c/").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(listing_paths(&b).is_empty(), "{b}");
+    assert!(!b.contains("nextPageToken"), "{b}");
+    assert!(prefix_paths(&st, "prefix=A/").await.is_empty(), "case-sensitive");
+}
+
+#[tokio::test]
+async fn listing_prefix_empty_is_the_whole_listing() {
+    let st = prefix_fixture().await;
+    let all = prefix_paths(&st, "").await;
+    assert_eq!(all.len(), 7, "{all:?}");
+    assert_eq!(prefix_paths(&st, "prefix=").await, all, "prefix= is no prefix");
+
+    let (s, b) = get(&st, "/v1?prefix=&pageSize=2").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let t = listing_token(&b);
+    let (s, b) = get(&st, &format!("/v1?pageSize=2&pageToken={t}")).await;
+    assert_eq!(s, StatusCode::OK, "token from prefix= accepted with no prefix: {b}");
+    let (s, b) = get(&st, "/v1?pageSize=2").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let t = listing_token(&b);
+    let (s, b) = get(&st, &format!("/v1?prefix=&pageSize=2&pageToken={t}")).await;
+    assert_eq!(s, StatusCode::OK, "token from no prefix accepted with prefix=: {b}");
+}
+
+#[tokio::test]
+async fn listing_prefix_requires_a_trailing_slash() {
+    let st = prefix_fixture().await;
+    for p in ["a", "ab", "a/x", "zq9"] {
+        let (s, b) = get(&st, &format!("/v1?prefix={p}")).await;
+        assert_invalid_input(s, &b, p);
+    }
+    let (_, b) = get(&st, "/v1?prefix=zq9").await;
+    assert!(!b.contains("zq9"), "the value is never echoed: {b}");
+    let (_, other) = get(&st, "/v1?prefix=/a/").await;
+    assert_ne!(
+        problem_detail(&b),
+        problem_detail(&other),
+        "missing trailing slash and unbeginnable prefix are distinct refusals"
+    );
+}
+
+#[tokio::test]
+async fn listing_prefix_refuses_paths_no_object_can_begin() {
+    let st = prefix_fixture().await;
+    for p in ["/a/", "/", "a//", "a//b/", "@x/", "a/@/", "a/@x/", "a%00/"] {
+        let (s, b) = get(&st, &format!("/v1?prefix={p}")).await;
+        assert_invalid_input(s, &b, p);
+    }
+    for p in ["a//b/", "@x/"] {
+        let (_, b) = get(&st, &format!("/v1?prefix={p}")).await;
+        assert!(!b.contains(p), "the value is never echoed ({p}): {b}");
+    }
+}
+
+#[tokio::test]
+async fn listing_prefix_accepts_other_characters() {
+    let st = prefix_fixture().await;
+    let long = format!("{}/", "x".repeat(4095));
+    for p in ["a@/", "a%20b/", "a:b/", "a%01b/", long.as_str()] {
+        let (s, b) = get(&st, &format!("/v1?prefix={p}")).await;
+        assert_eq!(s, StatusCode::OK, "{}: {b}", &p[..p.len().min(20)]);
+    }
+}
+
+#[tokio::test]
+async fn listing_prefix_value_is_form_decoded() {
+    let st = fresh_state();
+    for p in ["p+q/1", "p%20q/1"] {
+        let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "seed {p}");
+    }
+    let (s, b) = get(&st, "/v1/p+q/1").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (s, b) = get(&st, "/v1/p%20q/1").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(prefix_paths(&st, "prefix=p%2Bq/").await, ["p+q/1"]);
+    assert_eq!(prefix_paths(&st, "prefix=p+q/").await, ["p q/1"]);
+    assert_eq!(prefix_paths(&st, "prefix=p%20q/").await, ["p q/1"]);
+}
+
+#[tokio::test]
+async fn listing_prefix_is_not_normalised() {
+    let st = fresh_state();
+    for p in ["%C3%A9/1", "e%CC%81/1"] {
+        let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "seed {p}");
+    }
+    assert_eq!(prefix_paths(&st, "prefix=%C3%A9/").await, ["\u{e9}/1"]);
+    assert_eq!(prefix_paths(&st, "prefix=e%CC%81/").await, ["e\u{301}/1"]);
+}
+
+#[tokio::test]
+async fn listing_prefix_filter_is_checked_first() {
+    let st = prefix_fixture().await;
+    let (s, b) = get(&st, "/v1?filter=oops&prefix=/a/").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("\"restact_code\":\"invalid-filter\""), "filter first: {b}");
+}
+
+#[tokio::test]
+async fn listing_prefix_is_checked_before_the_token() {
+    let st = prefix_fixture().await;
+    let (s, b) = get(&st, "/v1?prefix=/a/&pageToken=garbage").await;
+    assert_invalid_input(s, &b, "bad prefix");
+    assert!(
+        !problem_detail(&b).contains(PFX_TOKEN_DETAIL),
+        "the prefix check must fire, not the token's: {b}"
+    );
+}
+
+#[tokio::test]
+async fn listing_prefix_binds_the_token() {
+    let st = prefix_fixture().await;
+    let (s, b) = get(&st, "/v1?prefix=a/&pageSize=1").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(listing_paths(&b), ["a/1"]);
+    let t = listing_token(&b);
+    let (s, b) = get(&st, &format!("/v1?prefix=a/&pageSize=1&pageToken={t}")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(listing_paths(&b), ["a/2"]);
+    for q in ["prefix=b/&", "prefix=a/x/&", ""] {
+        let (s, b) = get(&st, &format!("/v1?{q}pageSize=1&pageToken={t}")).await;
+        assert_invalid_input(s, &b, q);
+        assert!(problem_detail(&b).contains(PFX_TOKEN_DETAIL), "token refusal for {q}: {b}");
+    }
+}
+
+#[tokio::test]
+async fn listing_prefix_pages_every_row_once() {
+    let st = prefix_fixture().await;
+    let mut got = Vec::new();
+    let mut token: Option<String> = None;
+    for page in 0..10 {
+        let size = if page < 2 { 1 } else { 2 };
+        let uri = match &token {
+            Some(t) => format!("/v1?prefix=a/&pageSize={size}&pageToken={t}"),
+            None => format!("/v1?prefix=a/&pageSize={size}"),
+        };
+        let (s, b) = get(&st, &uri).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        got.extend(listing_paths(&b));
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        token = v["nextPageToken"].as_str().map(str::to_string);
+        if token.is_none() {
+            break;
+        }
+    }
+    assert!(token.is_none(), "walk must end without a token");
+    assert_eq!(got, ["a/1", "a/2", "a/3", "a/x/1"]);
+}
+
+#[tokio::test]
+async fn listing_prefix_composes_with_filter_and_read_mask() {
+    let st = prefix_fixture().await;
+    let (s, _, _) = send(&st, put_json("/v1/a/4", br#"{"k":"w","t":"x"}"#)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, b) = get(&st, "/v1?prefix=a/&filter=k=v&read_mask=k").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(listing_paths(&b), ["a/1", "a/2", "a/3", "a/x/1"], "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    for o in v["objects"].as_array().unwrap() {
+        assert_eq!(o["values"]["k"], "v", "{b}");
+    }
+}
+
+#[tokio::test]
+async fn listing_prefix_never_widens_under_auth() {
+    let st = auth_state();
+    let alice = tok("alice");
+    let bob = tok("bob");
+    assert_eq!(
+        put_json_as(&st, "/v1/vault/1", &alice,
+            br#"{"sec":"s","$policy":{"read":["owner"],"write":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        put_json_as(&st, "/v1/vault/2", &alice,
+            br#"{"sec":"s","$policy":{"read":["public"],"write":["owner"]}}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let (s, b) = get_as(&st, "/v1?prefix=vault/", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(listing_paths(&b), ["vault/2"], "bob: {b}");
+    let (s, b) = get(&st, "/v1?prefix=vault/").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(listing_paths(&b), ["vault/2"], "anonymous: {b}");
+    let (s, b) = get_as(&st, "/v1?prefix=vault/", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(listing_paths(&b), ["vault/1", "vault/2"], "alice: {b}");
+
+    let (s, b) = get_as(&st, "/v1?prefix=vault/&pageSize=1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let t = listing_token(&b);
+    let (s, b) = get_as(&st, &format!("/v1?prefix=vault/&pageSize=1&pageToken={t}"), &alice).await;
+    assert_eq!(s, StatusCode::OK, "control: alice resumes: {b}");
+    let (s, b) = get_as(&st, &format!("/v1?prefix=vault/&pageSize=1&pageToken={t}"), &bob).await;
+    assert_invalid_input(s, &b, "bob presenting alice's token under the same prefix");
+}
+
+#[tokio::test]
+async fn listing_prefix_sub_token_still_refused() {
+    let st = auth_state();
+    let alice = tok("alice");
+    assert_eq!(
+        put_json_as(&st, "/v1/ws/1", &alice, br#"{"name":"one"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    let v = mint_sub_token_as(&st, &alice, &serde_json::json!({"prefix": "ws/1"})).await;
+    let sub = v["token"].as_str().unwrap();
+    let (s, b) = get_as(&st, "/v1?prefix=ws/1/", sub).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let (s, b) = get_as(&st, "/v1", sub).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+}
 /// restact#291: the page-token key is host-private. Walk the whole `GET /v1` listing
 /// (following every token) on a MemStore- and an FsStore-backed host: no entry names the
 /// key file, no body carries the key (hex or either base64 alphabet), the data plane has

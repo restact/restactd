@@ -605,6 +605,57 @@ fn checks(r: &mut Runner, disc: &Resp) {
         // A malformed filter (no `=`) is a client error, not an empty result.
         status(&c.send("GET", "/v1?filter=oops", &[], None)?, 400)
     });
+    // Listing by prefix (ADR-0028 amendment, restact#456): `prefix=P` (empty or ending in
+    // '/') lists only objects whose path begins with P. A prefix that does not end in '/'
+    // or that no object path can begin with is `400 invalid-input`. A page token is bound
+    // to the prefix it was issued under. Gated on the object-listing-prefix feature.
+    r.run("OPT/OBJLIST-PREFIX-01", "§Object collection listing", Optional("object-listing-prefix"), |c| {
+        let h = [("content-type", "application/json")];
+        for p in ["confpfx/a/1", "confpfx/a/2", "confpfx/ab/1", "confpfx/b/1"] {
+            status(&c.send("PUT", &format!("/v1/{p}"), &h, Some(br#"{"k":"v"}"#))?, 204)?;
+        }
+        // Collect every page under the prefix: pagination is optional, so follow the
+        // token with the same prefix until it ends.
+        let mut paths: Vec<String> = Vec::new();
+        let mut uri = "/v1?prefix=confpfx/a/".to_string();
+        for _ in 0..10 {
+            let got = c.send("GET", &uri, &[], None)?;
+            status(&got, 200)?;
+            let v: serde_json::Value = serde_json::from_str(&got.body).map_err(|e| e.to_string())?;
+            for o in v["objects"].as_array().ok_or("`objects` must be an array")? {
+                paths.push(o["path"].as_str().unwrap_or_default().to_string());
+            }
+            match v["nextPageToken"].as_str() {
+                Some(t) => uri = format!("/v1?prefix=confpfx/a/&pageToken={t}"),
+                None => break,
+            }
+        }
+        paths.sort();
+        if paths != ["confpfx/a/1", "confpfx/a/2"] {
+            return Err(format!("prefix=confpfx/a/ must list exactly the two confpfx/a/* paths: {paths:?}"));
+        }
+        for bad in ["confpfx/a", "/confpfx/", "confpfx//a/", "confpfx/@x/"] {
+            let got = c.send("GET", &format!("/v1?prefix={bad}"), &[], None)?;
+            status(&got, 400)?;
+            contains(&got.body, "invalid-input")?;
+        }
+        // Token sub-checks only when the host paginated.
+        let first = c.send("GET", "/v1?prefix=confpfx/a/&pageSize=1", &[], None)?;
+        status(&first, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&first.body).map_err(|e| e.to_string())?;
+        if let Some(tok) = v["nextPageToken"].as_str() {
+            let same = c.send("GET", &format!("/v1?prefix=confpfx/a/&pageSize=1&pageToken={tok}"), &[], None)?;
+            status(&same, 200)?;
+            contains(&same.body, "confpfx/a/2")?;
+            let other = c.send("GET", &format!("/v1?prefix=confpfx/&pageSize=1&pageToken={tok}"), &[], None)?;
+            status(&other, 400)?;
+            contains(&other.body, "invalid-input")?;
+            let none = c.send("GET", &format!("/v1?pageSize=1&pageToken={tok}"), &[], None)?;
+            status(&none, 400)?;
+            contains(&none.body, "invalid-input")?;
+        }
+        Ok(())
+    });
     // A declared output media type (`produces`; ADR-0023) round-trips as the
     // response Content-Type, and an HTML response carries the hardening headers.
     r.run("OPT/PRODUCES-01", "§Object data", Optional("object-data-access"), |c| {
@@ -2006,6 +2057,33 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         status(&lb, 200)?;
         if lb.body.contains("confvault/1") {
             return Err("bob's listing must omit the alice-only object confvault/1".to_string());
+        }
+        Ok(())
+    });
+    // The prefix only narrows: an object readable only by alice stays out of bob's
+    // `GET /v1?prefix=` listing (listing is a subset of readable). Same shape as
+    // AUTHZ/OBJLIST-FILTER. Gated on object-listing-prefix (restact#456).
+    r.run("AUTHZ/OBJLIST-PREFIX", "§Object collection listing", Level::Optional("object-listing-prefix"), |c| {
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=confpvault/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
+        let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        status(
+            &c.send(
+                "PUT",
+                "/v1/confpvault/%7Bid%7D:op/props",
+                &h_json,
+                Some(br#"[{"name":"sec","acl":{"read":["sub:alice"],"write":["public"]}}]"#),
+            )?,
+            204,
+        )?;
+        status(&c.send("PUT", "/v1/confpvault/1", &h_json, Some(br#"{"sec":"s"}"#))?, 204)?;
+        let la = c.send("GET", "/v1?prefix=confpvault/", &[("authorization", ah.as_str())], None)?;
+        status(&la, 200).and_then(|_| contains(&la.body, "confpvault/1"))?;
+        let lb = c.send("GET", "/v1?prefix=confpvault/", &[("authorization", bh.as_str())], None)?;
+        status(&lb, 200)?;
+        if lb.body.contains("confpvault/1") {
+            return Err("bob's prefixed listing must omit the alice-only object confpvault/1".to_string());
         }
         Ok(())
     });

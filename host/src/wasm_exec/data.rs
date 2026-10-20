@@ -7068,6 +7068,47 @@ mod tests {
         String::from_utf8(bytes).unwrap()
     }
 
+    // ---- restact#456 (L8): the query loop's log lines never carry the prefix ----
+
+    const PFX_MARKER: &str = "zq-marker-7f3a/";
+
+    #[test]
+    fn query_log_store_error_never_carries_the_prefix() {
+        let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        fs.fail_query();
+        let anon = Principal::anonymous();
+        for plane in [TokenPlane::Listing, TokenPlane::Query] {
+            let before = fs.injected();
+            let text = logged(|| {
+                let _ = exec.ctx.query_objects_capped(
+                    plane, PFX_MARKER, None, false, None, 10, None, &anon, 10_000,
+                );
+            });
+            assert!(text.contains("store_error"), "the fault must reach the log line: {text}");
+            assert!(fs.injected() > before, "the injected query fault must have fired");
+            assert!(!text.contains("zq-marker-7f3a"), "the prefix leaked into the log: {text}");
+        }
+    }
+
+    #[test]
+    fn query_log_scan_cap_hit_never_carries_the_prefix() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        seed_rows(&exec, PFX_MARKER, 5, &["A"]);
+        let anon = Principal::anonymous();
+        for plane in [TokenPlane::Listing, TokenPlane::Query] {
+            let text = logged(|| {
+                let _ = exec.ctx.query_objects_capped(
+                    plane, PFX_MARKER, None, false, None, 100, None, &anon, 2,
+                );
+            });
+            assert!(text.contains("scan_cap_hit"), "the cap must fire and log: {text}");
+            assert!(!text.contains("zq-marker-7f3a"), "the prefix leaked into the log: {text}");
+        }
+    }
+
     fn io_err(msg: &str) -> std::io::Error {
         std::io::Error::other(msg.to_string())
     }
