@@ -863,6 +863,16 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     fresh.insert(name.clone(), v.clone());
                 }
             }
+            // restact#450: the per-object size caps on the merged result, as the
+            // bound arm does; over them the write drops (best-effort).
+            if let Err(e) = data::check_object_size(&fresh) {
+                let key_esc = crate::egress::escape_field(key);
+                tracing::warn!(
+                    target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                    "warning: dropped object.set write to '{key_esc}' (it exceeds the per-object size limits: {e})"
+                );
+                return Ok(());
+            }
             // ADR-0100 D4: `restact.store.op` (`op="put"`) around the
             // buffered `object.set`/foreign `set-at` best-effort commit (the
             // non-atomic-invocation default path).
@@ -1344,6 +1354,17 @@ fn persist_atomic(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
             } else {
                 for (n, v) in incoming {
                     merged.insert(n, v);
+                }
+                // restact#450: the component-private `@shared/<def>` state is
+                // size-capped like every other object.
+                if let Err(e) = data::check_object_size(&merged) {
+                    let key_esc = crate::egress::escape_field(&p.key);
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: atomic-invocation commit DISCARDED ('{}' over the size caps: {e})",
+                        key_esc
+                    );
+                    return Err(InvokeError::Trap("atomic-invocation over size caps".into()));
                 }
             }
             staged.push((merged, created));
@@ -1900,6 +1921,10 @@ impl rest_act::plugin::object::Host for HostState {
         };
         match decision {
             Ok(true) => {
+                // restact#450: the per-object size caps apply to the shared scope too.
+                if let Err(e) = data::check_object_size_with(&d.shared_attrs, Some((&name, &value))) {
+                    return Err(invoke_error_to_ie(e));
+                }
                 d.shared_attrs.insert(name.clone(), value);
                 d.wrote_shared.insert(name);
                 Ok(())

@@ -159,6 +159,7 @@ pub(crate) fn mk_state_bound(
         // request holds a second `Arc` reference.
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        sub_tokens_enabled: true,
         // ADR-0093: off by default; `mcp_facet`'s own tests override via
         // `with_mcp_enabled` before building any router.
         mcp_enabled: false,
@@ -599,6 +600,7 @@ fn fresh_state_no_hooks() -> Arc<AppState> {
         checkpoint_seq: AtomicU64::new(0),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
         secrets_backend: None,
@@ -10619,6 +10621,7 @@ fn oidc_state() -> Arc<AppState> {
         checkpoint_seq: AtomicU64::new(0),
         openapi_base: None,
         sub_token_mint_rate: crate::sub_tokens::MintRateLimiter::new(),
+        sub_tokens_enabled: true,
         mcp_enabled: false,
         egress: None,
         secrets_backend: None,
@@ -20545,7 +20548,8 @@ fn s450_seed_shared(store: &Arc<MemStore>, keys: usize, bytes: usize) {
     use crate::store::Store as _;
     let mut attrs = std::collections::BTreeMap::new();
     let mut used = 0usize;
-    for i in 0..keys.saturating_sub(1) {
+    // No `$owner` in shared state, so `keys` members means `keys` loop iterations.
+    for i in 0..keys {
         let k = format!("k{i:04}");
         used += k.len();
         attrs.insert(k, String::new());
