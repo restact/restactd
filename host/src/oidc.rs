@@ -305,6 +305,14 @@ impl JwksProvider for HttpJwksProvider {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam (restact#202): how many times THIS thread has built a `DecodingKey` from a JWK.
+    /// Whatever code builds the key must bump it, so a test can assert that a repeat verification
+    /// with the same `kid` builds no new key. Thread-local so parallel tests do not see each other.
+    pub(crate) static DECODING_KEY_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// A cryptographic OIDC verifier: config + a key source.
 pub(crate) struct OidcVerifier {
     issuer: String,
@@ -370,6 +378,8 @@ impl OidcVerifier {
 
         // Pin the algorithm from the KEY, never the token header.
         let alg = pin_algorithm(&jwk)?;
+        #[cfg(test)]
+        DECODING_KEY_BUILDS.with(|c| c.set(c.get() + 1));
         let key = DecodingKey::from_jwk(&jwk).map_err(|e| OidcError::UnsupportedKey(e.to_string()))?;
 
         let mut validation = Validation::new(alg);
@@ -1010,6 +1020,71 @@ mod tests {
             result.is_err(),
             "a non-200 status (here 302, even with a body that parses as a valid, if empty, key \
              set) must be refused, never silently accepted as success: {result:?}"
+        );
+    }
+
+    // ---- restact#202: the parsed DecodingKey is cached per JWKS key ------------
+
+    fn key_builds() -> u32 {
+        DECODING_KEY_BUILDS.with(|c| c.get())
+    }
+
+    /// A second verification with the same `kid` must not parse the JWK again. RED today:
+    /// `verify` calls `DecodingKey::from_jwk` on every call.
+    #[test]
+    fn a_repeat_verification_with_the_same_kid_builds_no_new_key() {
+        let v = verifier();
+        let before = key_builds();
+        v.verify(RS256_TOKEN, NOW).expect("first verification");
+        let first = key_builds() - before;
+        assert_eq!(first, 1, "the first verification of a kid builds its key once");
+        v.verify(RS256_TOKEN, NOW).expect("second verification");
+        v.verify(RS256_TOKEN, NOW).expect("third verification");
+        assert_eq!(key_builds() - before, first, "repeat verifications of the same kid must reuse the key");
+        // A different kid is a different key: it builds once, then is reused too.
+        v.verify(ES256_TOKEN, NOW).expect("another kid");
+        v.verify(ES256_TOKEN, NOW).expect("another kid again");
+        assert_eq!(key_builds() - before, first + 1, "one build per distinct kid");
+    }
+
+    /// Caching the key must not cache the verdict: with a warm cache a tampered signature is
+    /// still refused, and an expired token is still refused (the time check runs per call).
+    #[test]
+    fn a_warm_key_cache_still_refuses_tampered_and_expired_tokens() {
+        let v = verifier();
+        v.verify(RS256_TOKEN, NOW).expect("warm the cache");
+        let mut t = RS256_TOKEN.to_string();
+        let last = t.pop().unwrap();
+        t.push(if last == 'a' { 'b' } else { 'a' });
+        assert!(matches!(v.verify(&t, NOW), Err(OidcError::Verify(_))), "tampered signature");
+        assert!(v.verify(RS256_TOKEN, 2_000_000_001).is_err(), "expired");
+        assert!(v.verify(RS256_TOKEN, NOW).is_ok(), "and the genuine token still verifies");
+    }
+
+    /// A key the provider REPLACES under the same `kid` (rotation, or a hostile JWKS change) must
+    /// take effect on the very next verification: a cached parse of the old key may not outlive
+    /// it. The replacement here is an EC key under the RSA token's kid, so the genuine RS256
+    /// token must now be refused.
+    #[test]
+    fn a_key_replaced_under_the_same_kid_is_not_served_stale() {
+        struct Swappable(Mutex<Jwk>);
+        impl JwksProvider for Swappable {
+            fn jwk_for_kid(&self, kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
+                Ok((kid == "test-rsa-1").then(|| self.0.lock().unwrap().clone()))
+            }
+        }
+        let set: JwkSet = serde_json::from_str(JWKS).unwrap();
+        let rsa = set.keys.iter().find(|k| k.common.key_id.as_deref() == Some("test-rsa-1")).unwrap().clone();
+        let mut ec = set.keys.iter().find(|k| k.common.key_id.as_deref() == Some("test-ec-1")).unwrap().clone();
+        ec.common.key_id = Some("test-rsa-1".into());
+        let provider = Arc::new(Swappable(Mutex::new(rsa)));
+        let v = OidcVerifier::new(&cfg(), provider.clone());
+        v.verify(RS256_TOKEN, NOW).expect("the original key verifies");
+        v.verify(RS256_TOKEN, NOW).expect("and again, from cache");
+        *provider.0.lock().unwrap() = ec;
+        assert!(
+            v.verify(RS256_TOKEN, NOW).is_err(),
+            "after the provider replaced the key, the old RSA key must not be used"
         );
     }
 
