@@ -3498,7 +3498,8 @@ async fn strict_binding_refuses_a_fresh_key_under_a_foreign_object() {
 #[tokio::test]
 async fn strict_binding_gates_wildcard_routes_on_their_concrete_ancestor() {
     let demo = require!(read_artifact(DEMO), "demo.wasm");
-    let st = auth_state_bound(crate::policy::ObjectBinding::Strict);
+    // `seed` is the host operator: a root-scope verb is operator-only on an auth host.
+    let st = with_reset_policy(auth_state_bound(crate::policy::ObjectBinding::Strict), &["sub:seed"]);
     let seed = mint(r#"{"sub":"seed","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
 
@@ -3542,13 +3543,13 @@ async fn strict_binding_gates_wildcard_routes_on_their_concrete_ancestor() {
         let (s, body) = upload_as(&st, route, &bob, &demo).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{route}: {body}");
     }
-    // A LEADING wildcard owns no object at all -> refused outright (SEC-1), for
-    // the seed (root owner) as much as for bob.
-    for who in [&seed, &bob] {
-        let (s, body) = upload_as(&st, "verb=%7Bid%7D:evil&kind=action", who, &demo).await;
-        assert_eq!(s, StatusCode::CONFLICT, "{body}");
-        assert!(body.contains("\"restact_code\":\"object-binding\""), "{body}");
-    }
+    // A LEADING wildcard owns no object at all -> refused outright (SEC-1) even for
+    // the operator; a non-operator is refused earlier, by the root-scope rule.
+    let (s, body) = upload_as(&st, "verb=%7Bid%7D:evil&kind=action", &seed, &demo).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("\"restact_code\":\"object-binding\""), "{body}");
+    let (s, body) = upload_as(&st, "verb=%7Bid%7D:evil&kind=action", &bob, &demo).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
 
     // The mechanism is USABLE, not just restrictive: bob creates his own
     // workspace and the seed's wildcard engine verb resolves + runs on it.
@@ -11405,7 +11406,7 @@ async fn invoker_does_not_re_anchor_on_a_nested_switch() {
     let outer = r#"function invoke(i){ return compose("nest/x9:inner", i); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=:outer&kind=function&lang=text/javascript&runs_as=owner&calls=nest/x9:inner&exec=public",
+        "verb=nestout:outer&kind=function&lang=text/javascript&runs_as=owner&calls=nest/x9:inner&exec=public",
         &alice,
         "text/javascript",
         outer,
@@ -11416,7 +11417,7 @@ async fn invoker_does_not_re_anchor_on_a_nested_switch() {
     // the INNER frame (switches AGAIN, to charlie). The inner frame's own
     // subject is charlie (its own switch); its invoker is STILL bob — the
     // very first, outermost caller — never re-anchored to alice.
-    let (s, b) = get_as(&st, "/v1/:outer", &bob).await;
+    let (s, b) = get_as(&st, "/v1/nestout:outer", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(
         b, r#"{"subj":"charlie","inv":"bob"}"#,
@@ -11484,14 +11485,14 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     let ungranted_caller = r#"function invoke(i){ return compose("frm/x1:granted", i); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=:ungrantedCaller&kind=function&lang=text/javascript&calls=frm/x1:granted&exec=public",
+        "verb=frmu:ungrantedCaller&kind=function&lang=text/javascript&calls=frm/x1:granted&exec=public",
         &alice,
         "text/javascript",
         ungranted_caller,
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let (s, b) = get_as(&st, "/v1/:ungrantedCaller", &bob).await;
+    let (s, b) = get_as(&st, "/v1/frmu:ungrantedCaller", &bob).await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(
         b, r#"{"subj":"dave","inv":"bob"}"#,
@@ -11512,14 +11513,14 @@ async fn invoker_grant_is_evaluated_per_frame_not_inherited() {
     let granted_caller = r#"function invoke(i){ return compose("frm/x2:ungranted", i); }"#;
     let (s, b) = upload_src_as(
         &st,
-        "verb=:grantedCaller&kind=function&lang=text/javascript&runs_as=owner&invoker=1&calls=frm/x2:ungranted&exec=public",
+        "verb=frmg:grantedCaller&kind=function&lang=text/javascript&runs_as=owner&invoker=1&calls=frm/x2:ungranted&exec=public",
         &alice,
         "text/javascript",
         granted_caller,
     )
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let (_, b) = get_as(&st, "/v1/:grantedCaller", &bob).await;
+    let (_, b) = get_as(&st, "/v1/frmg:grantedCaller", &bob).await;
     assert_eq!(
         b, r#"{"subj":"dave","inv":null}"#,
         "an ungranted callee reads none even under a granted caller"
@@ -12252,9 +12253,10 @@ async fn object_binding_coupled_deploy_requires_object_ownership() {
     // Alice can add another verb to her own object.
     let (s, b) = upload_as(&st, "verb=proj:c&kind=action", &alice, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    // An unbound (service-root) verb has no owning object → not gated by ownership.
+    // An unbound (service-root) verb has no owning object, so ownership does not gate
+    // it; on an auth host it is operator-only instead.
     let (s, b) = upload_as(&st, "verb=:bulk&kind=action", &bob, &demo).await;
-    assert_eq!(s, StatusCode::CREATED, "unbound verb is exempt: {b}");
+    assert_eq!(s, StatusCode::FORBIDDEN, "a root verb is operator-only: {b}");
 
     // The UPDATE paths are gated the same way — Bob cannot modify a verb on Alice's
     // object via the verb-property plane (the gate runs before the verb's own write
@@ -18196,16 +18198,18 @@ async fn reserved_accessor_bound_to_an_owned_object_still_works() {
     }
 }
 
-/// Pin: an UNRESERVED verb name at the service root is unaffected (still exempt
-/// from the ownership gate, any principal may deploy it), and a lifecycle-hook
-/// name is not an accessor name.
+/// Pin: an UNRESERVED verb name at the service root is operator-only on an auth
+/// host too; a lifecycle-hook name is not an accessor name.
 #[tokio::test]
-async fn unreserved_root_verb_deploy_is_unaffected() {
+async fn unreserved_root_verb_deploy_is_operator_only() {
     for backend in [RootBackend::Mem, RootBackend::Fs] {
         let Some((st, _g)) = root_accessor_state(backend, Some("ops")) else { return };
-        let carol = tok("carol");
+        let (carol, ops) = (tok("carol"), tok("ops"));
         let (s, _, b) = deploy_root_js(&st, &carol, "rootping", "function").await;
-        assert_eq!(s, StatusCode::CREATED, "{backend:?}: unreserved root verb: {b}");
+        assert_eq!(s, StatusCode::FORBIDDEN, "{backend:?}: non-operator root verb: {b}");
+        assert!(!root_verb_registered(&st, &carol, "rootping").await, "{backend:?}");
+        let (s, _, b) = deploy_root_js(&st, &ops, "rootping", "function").await;
+        assert_eq!(s, StatusCode::CREATED, "{backend:?}: operator root verb: {b}");
         assert!(root_verb_registered(&st, &carol, "rootping").await, "{backend:?}");
     }
 }
@@ -18981,8 +18985,7 @@ async fn n1_put_props(st: &Arc<AppState>, token: &str, route_uri: &str, body: &s
     (s, String::from_utf8_lossy(&b).chars().take(80).collect())
 }
 
-/// (c) carol (non-operator, auth on) deploys an unreserved root verb (still
-/// allowed) and tries to declare a data property at root: 403. Bob's write of
+/// (c) the operator deploys an unreserved root verb and carol (non-operator, auth on) tries to declare a data property at root: 403. Bob's write of
 /// that property on alice's owner-only object (explicit `$policy`, and under a
 /// governed `inherit:true` anchor) stays 403 and the value is unchanged.
 #[tokio::test]
@@ -19011,8 +19014,9 @@ async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
             let before = put_json_as(&st, "/v1/alicepriv", &bob, br#"{"secret":"bob-wrote"}"#).await;
             assert_eq!(before, StatusCode::FORBIDDEN, "{ctx}: precondition: bob is refused before any declaration");
 
-            let (ds, db) = c1_deploy(&st, &carol, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
-            assert_eq!(ds, StatusCode::CREATED, "{ctx}: an unreserved root verb stays deployable: {db}");
+            let ops = tok("ops");
+            let (ds, db) = c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
+            assert_eq!(ds, StatusCode::CREATED, "{ctx}: the operator deploys the root verb: {db}");
             let (ps, pb) = n1_put_props(&st, &carol, ":rootprops", N1_WIDEN_PROPS).await;
             if ps != StatusCode::FORBIDDEN {
                 fails.push(format!("{ctx}: non-operator PUT :rootprops/props at root: got {ps}, want 403 ({pb})"));
@@ -19038,8 +19042,8 @@ async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
 async fn leading_wildcard_property_declaration_is_refused_for_a_non_operator_under_implicit() {
     for backend in [RootBackend::Mem, RootBackend::Fs] {
         let Some((st, _g)) = ext_state(backend, Some("ops"), crate::policy::ObjectBinding::Implicit) else { return };
-        let carol = tok("carol");
-        let (ds, db) = c1_deploy(&st, &carol, "{id}:wildprops", "function", r#"function invoke(i){ return "x"; }"#).await;
+        let (carol, ops) = (tok("carol"), tok("ops"));
+        let (ds, db) = c1_deploy(&st, &ops, "{id}:wildprops", "function", r#"function invoke(i){ return "x"; }"#).await;
         assert_eq!(ds, StatusCode::CREATED, "{backend:?}: {db}");
         let (ps, pb) = n1_put_props(&st, &carol, "%7Bid%7D:wildprops", N1_WIDEN_PROPS).await;
         assert_eq!(ps, StatusCode::FORBIDDEN, "{backend:?}: non-operator PUT {{id}}:wildprops/props: {pb}");
