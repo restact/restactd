@@ -29,6 +29,7 @@ B=127.0.0.1:$PORT_B
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 SECRET="restact-pg-test-secret"
 PG_CONTAINER=""
+PHASE_C_DATA=""
 # The throwaway postgres:16 offers no TLS; the host now refuses a plaintext/downgradeable
 # DB connection unless this loopback/dev opt-out is set (review SEC-H1). Inherited by every
 # host the start_* helpers spawn.
@@ -135,6 +136,7 @@ stop_hosts() {
 
 cleanup() {
   stop_hosts
+  [ -n "$PHASE_C_DATA" ] && rm -rf "$PHASE_C_DATA"
   [ -n "$PG_CONTAINER" ] && docker rm -f "$PG_CONTAINER" >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -345,7 +347,8 @@ POLL_CAP=5 poll_eq 200 code_of -H "Authorization: Bearer $DORA" "$B/v1/whoami:me
 say "Phase C: process isolation on the PG backend (single node, a data dir set; ADR-0050 Phase 8)"
 truncate_all
 # The image sets RESTACT_DATA_DIR=/data: a data dir must NOT make the worker leave PG (restact#255).
-start_one RESTACT_ISOLATION=process RESTACT_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-c.XXXXXX")" || exit 2
+PHASE_C_DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-c.XXXXXX")"
+start_one RESTACT_ISOLATION=process RESTACT_DATA_DIR="$PHASE_C_DATA" || exit 2
 
 # The startup line must announce the PG-backed worker path (not the old "not supported").
 if grep -q "postgresql-backed (ADR-0050)" "$LOGA"; then

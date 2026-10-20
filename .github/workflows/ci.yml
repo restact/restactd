@@ -614,8 +614,7 @@ jobs:
         # `deleg`. They need no JS runner; a missing URL is a failure here
         # (RESTACT_TEST_REQUIRE_PG, via backends_exclusive).
         # `http_tests::hook_` is the 12 hook cases (restact#440): the hook_*_pg ones skip without the
-        # URL and fail under REQUIRE_PG; the process-isolation ones now run with the URL set, so they
-        # are the behavioural check that a filesystem parent's worker does not open the PG store (restact#255).
+        # URL and fail under REQUIRE_PG.
         run: umask 022 && cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ http_tests::hook_
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
@@ -627,7 +626,8 @@ jobs:
         run: bash scripts/build-js-runner.sh
       # ADR-0109 U3 Task 7: the `prov_` tests loop `backends()`, which adds the PostgreSQL leg when
       # the URL is named; REQUIRE_PG turns a missing database into a failure. The process-isolation
-      # tests run here too: their parent uses a data dir, so its worker ignores the URL (restact#255).
+      # tests run here too: their parent uses a data dir, so its worker ignores the URL. They are the
+      # behavioural CI check for restact#255.
       - name: ADR-0109 U3 provenance + frame actor against PostgreSQL (JS required)
         env:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
