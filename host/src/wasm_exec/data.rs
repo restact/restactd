@@ -1023,9 +1023,9 @@ impl ExecCtx {
                 break 'fetch;
             }
             for row in &rows {
-                if !is_addressable_object_path(&row.path) {
-                    continue;
-                }
+                // restact#458: every row the store hands back spends the scan cap and
+                // advances the resume point, addressable or not (a prefix scan over
+                // host-reserved rows must not walk them for free).
                 if scanned >= max_scan {
                     capped = true;
                     break 'fetch;
@@ -1038,6 +1038,9 @@ impl ExecCtx {
                     None => row.path.clone(),
                 };
                 last_seen = Some((order_value.clone(), row.path.clone()));
+                if !is_addressable_object_path(&row.path) {
+                    continue;
+                }
                 let Some(readable) = self.read_object_from_attrs(&row.path, &row.attrs, principal)
                 else {
                     continue;
