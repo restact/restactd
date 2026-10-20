@@ -691,7 +691,7 @@ mod tests {
         "None", "NotADirectoryError", "NotImplemented", "NotImplementedError", "OSError", "OverflowError",
         "PermissionError", "RecursionError", "RuntimeError", "StopIteration", "SyntaxError", "SystemExit",
         "TimeoutError", "True", "TypeError", "UnboundLocalError", "UnicodeDecodeError",
-        "UnicodeEncodeError", "ValueError", "ZeroDivisionError", "__debug__", "__doc__", "__name__",
+        "UnicodeEncodeError", "ValueError", "ZeroDivisionError", "__debug__", "__doc__", "__file__", "__name__",
         "__package__", "__spec__", "abs", "all", "any", "bin", "bool", "bytes", "chr", "complex", "dict",
         "divmod", "enumerate", "eval", "exec", "filter", "float", "format", "frozenset", "getattr",
         "hasattr", "hash", "hex", "id", "int", "isinstance", "iter", "len", "list", "locals", "map", "max",
