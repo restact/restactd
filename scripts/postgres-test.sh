@@ -337,14 +337,15 @@ POLL_CAP=5 poll_eq 200 code_of -H "Authorization: Bearer $DORA" "$B/v1/whoami:me
 
 # ============================================================================
 # Phase C: process isolation (ADR-0019) ON the PostgreSQL backend (ADR-0050 Phase 8).
-# A SINGLE node with RESTACT_ISOLATION=process and NO data dir: every invocation runs
+# A SINGLE node with RESTACT_ISOLATION=process and a (decoy) data dir: every invocation runs
 # in a worker subprocess that reaches the verbs through the SHARED database (inheriting
 # RESTACT_DATABASE_URL), so a worker's object-capability write commits to PG (advisory-
 # lock serialized) and is visible to the parent — the FsStore worker's per-process locks
 # are replaced by the cluster-wide ones for free.
-say "Phase C: process isolation on the PG backend (single node, no data dir; ADR-0050 Phase 8)"
+say "Phase C: process isolation on the PG backend (single node, a data dir set; ADR-0050 Phase 8)"
 truncate_all
-start_one RESTACT_ISOLATION=process || exit 2
+# The image sets RESTACT_DATA_DIR=/data: a data dir must NOT make the worker leave PG (restact#255).
+start_one RESTACT_ISOLATION=process RESTACT_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/restact-pg-c.XXXXXX")" || exit 2
 
 # The startup line must announce the PG-backed worker path (not the old "not supported").
 if grep -q "postgresql-backed (ADR-0050)" "$LOGA"; then
@@ -440,7 +441,10 @@ setup_ok "Phase E setup: deploy bank:trade" || exit 2
 # Trap on A → NEITHER key exists on B (atomic discard of the whole set). The trap invoke is
 # EXPECTED to fail (the verb throws), so assert it did not succeed rather than that it is 2xx.
 hreq -X POST -H "Authorization: Bearer $ALICE" --data-binary 'boom' "$A/v1/bank:trade"
-case "$HCODE" in 2??) bad "Phase E setup: trap invoke succeeded (HTTP $HCODE body='$HBODY'); the verb must abort";; esac
+# Require that the verb RAN and threw (script-error), not merely a non-2xx (000, 401, 429 ...).
+if [ "$HRC" != 0 ] || ! printf '%s' "$HBODY" | grep -q 'script-error'; then
+  bad "Phase E setup: trap invoke did not reach the verb: curl=$HRC HTTP $HCODE body='$(printf '%s' "$HBODY" | tr '\n\r' '  ' | cut -c1-300)'"; exit 2
+fi
 bcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/bank")
 vcode=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1/vault/1")
 { [ "$bcode" = "404" ] && [ "$vcode" = "404" ]; } \

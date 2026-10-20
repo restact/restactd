@@ -27,6 +27,7 @@ RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8085}"   # own default so a dev host on 
 . ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above); RESTACT_TEST_PORT, port-scoped cleanup (restact#300)
 test_host_preflight
 B=127.0.0.1:$RESTACT_TEST_PORT
+curl -sf "$B/healthz" >/dev/null 2>&1 && { echo "error: a host already answers on :$RESTACT_TEST_PORT; pick a free RESTACT_TEST_PORT" >&2; exit 2; }
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 JS='Content-Type: text/javascript'
