@@ -71,18 +71,93 @@ fn map_stored_row_err(e: serde_json::Error, kind: &str) -> io::Error {
     }
 }
 
-/// Escape LIKE metacharacters (`\`, `%`, `_`) in a path prefix and append `%`, so a
-/// `Query.prefix` is matched as a literal prefix (Postgres' default `\` escape).
-fn like_prefix(prefix: &str) -> String {
-    let mut s = String::with_capacity(prefix.len() + 2);
-    for c in prefix.chars() {
-        if c == '\\' || c == '%' || c == '_' {
-            s.push('\\');
-        }
-        s.push(c);
+/// One positional bind of a built query: the SQL text names it `$n` for `binds[n - 1]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BindValue {
+    Text(String),
+    Int(i64),
+}
+
+/// The SQL and binds of one [`Query`], in placeholder order (`binds[i]` is `$(i+1)`).
+#[derive(Debug)]
+pub(super) struct BuiltQuery {
+    pub sql: String,
+    pub binds: Vec<BindValue>,
+}
+
+/// The exclusive upper end of the byte range holding every string that starts with `prefix`
+/// (ADR-0028 amendment L7): drop trailing U+10FFFF characters, then replace the last
+/// remaining char with the next Unicode scalar value (skipping the surrogate gap). `None`
+/// when the prefix is empty or nothing is left, meaning the range has no upper end.
+pub(super) fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while chars.last() == Some(&'\u{10FFFF}') {
+        chars.pop();
     }
-    s.push('%');
-    s
+    let last = chars.pop()?;
+    let next = match last as u32 {
+        0xD7FF => '\u{E000}',
+        n => char::from_u32(n + 1)?,
+    };
+    chars.push(next);
+    Some(chars.into_iter().collect())
+}
+
+/// Build the SQL for [`PgStore::query`]. Every comparison and ordering is BYTEWISE
+/// (`text_pattern_ops` operators, `~<~` and friends), so the order is the same byte order
+/// the in-memory and filesystem stores produce and the prefix range is served by
+/// `object_attrs_path_pattern` even under a generic plan (restact#378).
+pub(super) fn build_query(q: &Query) -> BuiltQuery {
+    let mut binds: Vec<BindValue> = Vec::new();
+    let ph = |binds: &mut Vec<BindValue>, v: BindValue| -> String {
+        binds.push(v);
+        format!("${}", binds.len())
+    };
+    // The operator tokens are constants chosen by `q.descending`.
+    let (lt, gt) = if q.descending { ("~>~", "~<~") } else { ("~<~", "~>~") };
+    let mut sql = String::from("SELECT object_path, attrs FROM object_attrs WHERE true");
+    if !q.prefix.is_empty() {
+        let lo = ph(&mut binds, BindValue::Text(q.prefix.clone()));
+        sql.push_str(&format!(" AND object_path ~>=~ {lo}"));
+        if let Some(hi) = prefix_upper_bound(&q.prefix) {
+            let hi = ph(&mut binds, BindValue::Text(hi));
+            sql.push_str(&format!(" AND object_path ~<~ {hi}"));
+        }
+    }
+    let order_expr = match &q.order_by {
+        Some(col) => {
+            let k = ph(&mut binds, BindValue::Text(col.clone()));
+            format!("coalesce(attrs->>{k}, '')")
+        }
+        None => "object_path".to_string(),
+    };
+    if let Some((k, v)) = &q.predicate {
+        let kp = ph(&mut binds, BindValue::Text(k.clone()));
+        let vp = ph(&mut binds, BindValue::Text(v.clone()));
+        sql.push_str(&format!(" AND attrs->>{kp} = {vp}"));
+    }
+    if let Some(cur) = &q.cursor {
+        if q.order_by.is_some() {
+            let cv = ph(&mut binds, BindValue::Text(cur.order_value.clone()));
+            let cp = ph(&mut binds, BindValue::Text(cur.path.clone()));
+            sql.push_str(&format!(
+                " AND ({order_expr} {gt} {cv} OR ({order_expr} = {cv} AND object_path {gt} {cp}))"
+            ));
+        } else {
+            let cp = ph(&mut binds, BindValue::Text(cur.path.clone()));
+            sql.push_str(&format!(" AND object_path {gt} {cp}"));
+        }
+    }
+    if q.order_by.is_some() {
+        sql.push_str(&format!(" ORDER BY {order_expr} USING {lt}, object_path USING {lt}"));
+    } else {
+        sql.push_str(&format!(" ORDER BY object_path USING {lt}"));
+    }
+    if q.limit > 0 {
+        let l = ph(&mut binds, BindValue::Int(q.limit as i64));
+        sql.push_str(&format!(" LIMIT {l}"));
+    }
+    BuiltQuery { sql, binds }
 }
 
 /// Durable, shareable storage backed by PostgreSQL. Implements the same `Store`
@@ -333,9 +408,11 @@ impl Store for PgStore {
     fn list_objects(&self) -> io::Result<Vec<String>> {
         let pool = self.backend.pool();
         self.backend.block(async move {
-            // The path IS the key, so no separate index table is needed; sorted.
+            // The path IS the key, so no separate index table is needed; sorted bytewise.
             let rows: Vec<String> =
-                sqlx::query_scalar("SELECT object_path FROM object_attrs ORDER BY object_path")
+                sqlx::query_scalar(
+                    "SELECT object_path FROM object_attrs ORDER BY object_path USING ~<~",
+                )
                     .fetch_all(&pool)
                     .await
                     .map_err(to_io)?;
@@ -343,83 +420,42 @@ impl Store for PgStore {
         })
     }
 
-    /// Indexed SQL query (the Collections query primitive): the prefix scope, equality
-    /// predicate, ordering, and keyset cursor all push down to Postgres; we fetch one
-    /// row beyond `limit` to detect a further page, then `page_from_sorted` trims +
-    /// emits the cursor — identical semantics to the in-memory `finish_query`. (For an
-    /// empty `order_by` the order value IS the path, so the keyset reduces to
-    /// `object_path </> $cursor`.)
+    /// Indexed SQL query (the Collections query primitive): the prefix range, equality
+    /// predicate, ordering, and keyset cursor all push down to Postgres, all BYTEWISE
+    /// (`build_query`); we fetch one row beyond `limit` to detect a further page, then
+    /// `page_from_sorted` trims + emits the cursor -- identical semantics and order to the
+    /// in-memory `finish_query`. (For an empty `order_by` the order value IS the path, so the
+    /// keyset reduces to `object_path ~</~>~ $cursor`.)
     fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
         let pool = self.backend.pool();
         let q = q.clone();
         self.backend.block(async move {
-            // Build the SQL with positional binds (string binds first, the i64 LIMIT
-            // last). `idx` tracks the next placeholder number, kept in lock-step with
-            // the `binds` push order.
-            let mut binds: Vec<String> = vec![like_prefix(&q.prefix)]; // $1
-            let mut idx = 1usize;
-            let order_expr = match &q.order_by {
-                Some(col) => {
-                    idx += 1;
-                    binds.push(col.clone());
-                    format!("coalesce(attrs->>${idx}, '')")
-                }
-                None => "object_path".to_string(),
-            };
-            let mut sql =
-                String::from("SELECT object_path, attrs FROM object_attrs WHERE object_path LIKE $1");
-            if let Some((k, v)) = &q.predicate {
-                idx += 1;
-                binds.push(k.clone());
-                let kp = format!("${idx}");
-                idx += 1;
-                binds.push(v.clone());
-                let vp = format!("${idx}");
-                sql.push_str(&format!(" AND attrs->>{kp} = {vp}"));
+            // Fetch one row beyond the page so a continuation cursor is emitted iff more
+            // remain; `build_query` binds the limit it is given as-is.
+            let mut fetch = q.clone();
+            if fetch.limit > 0 {
+                fetch.limit = fetch.limit.saturating_add(1);
             }
-            let cmp = if q.descending { "<" } else { ">" };
-            if let Some(cur) = &q.cursor {
-                if q.order_by.is_some() {
-                    idx += 1;
-                    binds.push(cur.order_value.clone());
-                    let cv = format!("${idx}");
-                    idx += 1;
-                    binds.push(cur.path.clone());
-                    let cp = format!("${idx}");
-                    sql.push_str(&format!(" AND ({order_expr}, object_path) {cmp} ({cv}, {cp})"));
-                } else {
-                    idx += 1;
-                    binds.push(cur.path.clone());
-                    let cp = format!("${idx}");
-                    sql.push_str(&format!(" AND object_path {cmp} {cp}"));
-                }
-            }
-            let dir = if q.descending { "DESC" } else { "ASC" };
-            sql.push_str(&format!(" ORDER BY {order_expr} {dir}, object_path {dir}"));
-            if q.limit > 0 {
-                idx += 1;
-                sql.push_str(&format!(" LIMIT ${idx}"));
-            }
-
+            let built = build_query(&fetch);
             // sqlx 0.9 requires literal SQL unless the caller asserts it audited the
-            // string (`SqlSafeStr`). Audit, for the whole builder above: the only
-            // pieces ever concatenated into `sql` are (a) `$n` placeholder names
-            // built from the `idx` COUNTER, never from input, (b) the constant
-            // tokens `ASC`/`DESC` and `<`/`>` chosen by the boolean `q.descending`,
-            // and (c) `order_expr`, which is either the literal `object_path` or
-            // `coalesce(attrs->>$n, '')` — again a counter-built placeholder. EVERY
-            // caller-supplied value (the path prefix, the predicate key AND value,
-            // both cursor components, the limit) reaches Postgres through
-            // `query.bind(..)`, never through the string. No caller-controlled byte
-            // is interpolated, so there is nothing here to escape.
-            let mut query =
-                sqlx::query_as::<_, (String, serde_json::Value)>(sqlx::AssertSqlSafe(sql));
-            for b in &binds {
-                query = query.bind(b.clone());
-            }
-            if q.limit > 0 {
-                // Fetch one beyond the page so a continuation cursor is emitted iff more remain.
-                query = query.bind((q.limit as i64) + 1);
+            // string (`SqlSafeStr`). Audit, for `build_query`: the only pieces ever
+            // concatenated into `sql` are (a) `$n` placeholder names built from the
+            // length of the `binds` vector, never from input, (b) the constant operator
+            // tokens (`~<~`/`~>~`, `~>=~`) chosen by the boolean `q.descending`, and (c)
+            // `order_expr`, which is either the literal `object_path` or
+            // `coalesce(attrs->>$n, '')` -- again a counter-built placeholder. EVERY
+            // caller-supplied value (the prefix and its upper bound, the predicate key
+            // AND value, both cursor components, the limit) reaches Postgres through
+            // `query.bind(..)`, never through the string. No caller-controlled byte is
+            // interpolated, so there is nothing here to escape.
+            let mut query = sqlx::query_as::<_, (String, serde_json::Value)>(
+                sqlx::AssertSqlSafe(built.sql),
+            );
+            for b in built.binds {
+                query = match b {
+                    BindValue::Text(t) => query.bind(t),
+                    BindValue::Int(n) => query.bind(n),
+                };
             }
             let raw: Vec<(String, serde_json::Value)> =
                 query.fetch_all(&pool).await.map_err(to_io)?;
