@@ -157,13 +157,16 @@ gate_checks() {
   done
   # The hooklog keeps only the LAST event, so each step checks it straight after the write: a
   # readable object's step must land in it (control), an unreadable one's must not.
-  local HL="${B_URL}/v1/hooklog"
+  local HL="${B_URL}/v1/hooklog" mark=0
   if [ "$via" = verb ]; then
     code "[$p] alice deploys the writer verb" 201 -X POST -H "$A" --data-binary @"$PROBE" "${B_URL}/v1/modules?verb=poke:probe&kind=action&exec=public&object=allow&$WALL"
     code "[$p] alice creates widget/open" 204 -X PUT -H "$A" -H "$JA" -d '{"color":"red"}' "${B_URL}/v1/widget/open"
     code "[$p] alice creates widget/closed (owner-only read)" 204 -X PUT -H "$A" -H "$JA" -d "{\"color\":\"red\",\"\$policy\":$pol}" "${B_URL}/v1/widget/closed"
     code "[$p] verb set-at widget/open -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/open color blue' "${B_URL}/v1/poke:probe"
     body "[$p] control: the verb's write to the open object reached bob's hooklog" '"event\":\"onChange\",\"object\":\"widget/open' -H "$B" "$HL"
+    # In the verb leg only the capability write (made inside the worker) may satisfy the stderr
+    # checks below: the parent's own data-plane PUT of widget/closed above also logs a skip.
+    mark=$(wc -l < "$LOG")
     code "[$p] verb set-at widget/closed -> 200" 200 -X POST -H "$A" --data-binary 'setat widget/closed color blue' "${B_URL}/v1/poke:probe"
     nbody "[$p] the verb's write to the closed object did not reach bob's hooklog" "widget/closed" -H "$B" "$HL"
   else
@@ -181,9 +184,9 @@ gate_checks() {
     body "[$p] control: onDelete of the open object reached bob's hooklog" "onDelete" -H "$B" "$HL"
   fi
   # The host's stderr carries the operator line for the skip, and never the object's path.
-  grep -q 'not fired: registrant .bob. cannot read the object, reason=not-readable' "$LOG" \
+  tail -n +$((mark + 1)) "$LOG" | grep -q 'not fired: registrant .bob. cannot read the object, reason=not-readable' \
     && ok "[$p] stderr has the not-readable line" || bad "[$p] stderr lacks the not-readable line (see $LOG)"
-  if grep 'not-readable' "$LOG" | grep -q 'widget/closed'; then bad "[$p] the not-readable line names the object path"; else ok "[$p] the not-readable line does not name the object"; fi
+  if tail -n +$((mark + 1)) "$LOG" | grep 'not-readable' | grep -q 'widget/closed'; then bad "[$p] the not-readable line names the object path"; else ok "[$p] the not-readable line does not name the object"; fi
 }
 
 say "Hook read gate: a registrant that cannot read the object is skipped (HS256, in-process)"

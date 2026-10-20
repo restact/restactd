@@ -424,6 +424,12 @@ thread_local! {
     static HOOK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Test seam: the current hook nesting depth on this thread.
+#[cfg(test)]
+pub(crate) fn hook_depth() -> u32 {
+    HOOK_DEPTH.with(|d| d.get())
+}
+
 /// RAII guard that restores `HOOK_DEPTH` to its saved value on drop (MIN-3). The
 /// hook fire bumps the thread-local depth before running the hook tree; if that run
 /// PANICS (a Rust unwind, not a wasm trap — which is a `Result`), a manual decrement
@@ -454,11 +460,11 @@ impl Drop for HookDepthGuard {
 /// Synchronous and fire-and-observe: a hook trap / quota / authorization failure
 /// is logged (stderr; worker-stdout is sacred) and swallowed, so it never fails
 /// the triggering write — conditional on `RESTACT_LOG`, which can silence these
-/// lines via an explicit `error` or `restact.guest=off`: all four hook lines
-/// (the depth skip, the paused skip, the quota skip, the hook-`{e}` line) ride
+/// lines via an explicit `error` or `restact.guest=off`: all five hook lines
+/// (the depth, paused, read-gate and quota skips, and the hook-`{e}` line) ride
 /// `TARGET_GUEST_WASM`, and `restact.guest.wasm=warn` keeps them.
 /// Bounded by [`MAX_HOOK_DEPTH`].
-fn fire_hook(
+pub(crate) fn fire_hook(
     ctx: &ExecCtx,
     object_path: &str,
     hook: &str,
