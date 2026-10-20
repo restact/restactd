@@ -311,6 +311,9 @@ impl ProcessExecutor {
         // (deliberately not removed above), reaching the verbs through the shared DB.
         if let Some(dir) = &self.data_dir {
             cmd.env("RESTACT_DATA_DIR", dir);
+            // restact#255: the worker's store is the parent's decision. A filesystem parent
+            // must not leak the URL, or `build_worker_executor` opens PostgreSQL instead.
+            cmd.env_remove("RESTACT_DATABASE_URL");
         }
         // ADR-0100 C.8 (D9): the graft-aware `TRACEPARENT` carrier — the
         // inbound trace id this request was adopted onto (R2), or this
