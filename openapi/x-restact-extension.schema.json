@@ -116,9 +116,9 @@
       ]
     },
     "world": {
-      "description": "The WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import (the composition declaration); `plugin-identity` adds the ambient read-only caller `identity` import (ADR-0027); `plugin-object` adds the gated `object` data-access import (ADR-0023); `plugin-object-compose` adds compose + object (and, like every non-minimal world, the ambient `identity`). `plugin-object-event` / `plugin-object-compose-event` additionally add the gated `event` publish import (ADR-0039). `identity` is ambient like `host` and so is not itself part of the world taxonomy beyond the standalone `plugin-identity`.",
+      "description": "The WIT world the verb's component targets. `plugin` is minimal (host/log only); `plugin-compose` adds the gated `compose` import (the composition declaration); `plugin-identity` adds the ambient read-only caller `identity` import (ADR-0027); `plugin-object` adds the gated `object` data-access import (ADR-0023); `plugin-object-compose` adds compose + object (and, like every non-minimal world, the ambient `identity`). `plugin-object-event` / `plugin-object-compose-event` additionally add the gated `event` publish import (ADR-0039). `plugin-llm` / `plugin-object-llm` / `plugin-object-compose-event-llm` add the gated `llm` model-completion import (feature `llm-connector`) to `plugin`, `plugin-object` and `plugin-object-compose-event` respectively. A server MAY instead report a verb that imports `llm` under the world it would target without `llm`, naming `rest-act:plugin/llm` in `interfaces`; the reference host does. `identity` is ambient like `host` and so is not itself part of the world taxonomy beyond the standalone `plugin-identity`.",
       "type": "string",
-      "enum": ["plugin", "plugin-compose", "plugin-identity", "plugin-object", "plugin-object-compose", "plugin-object-event", "plugin-object-compose-event"]
+      "enum": ["plugin", "plugin-compose", "plugin-identity", "plugin-object", "plugin-object-compose", "plugin-object-event", "plugin-object-compose-event", "plugin-llm", "plugin-object-llm", "plugin-object-compose-event-llm"]
     },
     "verbProperty": {
       "description": "A verb-property name from the REST:ACT Verb Property Names registry (e.g. code, policy, meta).",
@@ -187,7 +187,7 @@
           "uniqueItems": true
         },
         "networkAccess": {
-          "description": "Egress posture. `none` = no sockets (default); `outbound` = allow-listed outbound HTTP only; `full` = unrestricted (rarely granted to untrusted verbs).",
+          "description": "Egress posture. `none` = no network reach (default); `outbound` = mediated, typed, allow-listed outbound calls that the server makes through connector objects only (a verb holding the `llm` capability reports it), never a socket the verb holds; `full` = unrestricted (rarely granted to untrusted verbs).",
           "type": "string",
           "enum": ["none", "outbound", "full"],
           "default": "none"

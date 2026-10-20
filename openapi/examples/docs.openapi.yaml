@@ -117,14 +117,15 @@ paths:
           interfaces:
             - rest-act:plugin/host
             - rest-act:plugin/compose
-          networkAccess: outbound   # allow-listed egress to the model endpoint
+            - rest-act:plugin/llm
+          networkAccess: outbound   # model calls the server makes through an llm connector
           sideEffects: [llm-call]
           maxDurationSeconds: 30
           maxComputeUnits: 2000000000
         callGraph:
           - { verb: "docs:wordCount", kind: function }   # declared composition edge
         consistency: conditional
-        requiresFeatures: [composition, async-operations]
+        requiresFeatures: [composition, async-operations, llm-connector]
         properties: [code, policy, meta]
         sourceMediaType: text/javascript
       requestBody:
