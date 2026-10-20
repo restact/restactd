@@ -1169,6 +1169,14 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
+    // restact#186: the sub-token mint switch; unset is on, a bad value refuses boot.
+    let sub_tokens_enabled = match env_set("RESTACT_SUB_TOKENS").and_then(|v| v.map_or(Ok(true), |v| parse_switch("RESTACT_SUB_TOKENS", &v))) {
+        Ok(on) => on,
+        Err(e) => {
+            tracing::error!(target: telemetry::facade::TARGET_BOOT, "fatal: {e}");
+            std::process::exit(1);
+        }
+    };
     let delegation_switch_on = match grants::boot_delegation_switch_from_env(store.as_ref()) {
         Ok(on) => {
             if !on {
@@ -1593,6 +1601,7 @@ async fn serve(mut builder: HostBuilder) -> anyhow::Result<()> {
         // `deployments.json`), bounds from env.
         regs: Arc::new(registrations::RegState::from_env(store.clone())),
         sub_token_mint_rate: sub_tokens::MintRateLimiter::new(),
+        sub_tokens_enabled,
         mcp_enabled,
         // ADR-0087 D3 / ADR-0094 D4: the SAME boot-verified backend handle the
         // engine got above, so the splice resolves through one backend and one
@@ -1859,6 +1868,18 @@ pub(crate) fn build_router_assembled(
     if builtin_site {
         router = router.merge(site::site_routes());
     }
+    // Path-scoped sub-token mint (ADR-0092 D2): a strictly-attenuated,
+    // read-only, single-prefix-confined, short-lived credential minted from an
+    // authenticated caller's own authority. A static route, like `/v1/modules`
+    // (it shadows an object literally named `tokens`), mounted unless the
+    // operator set `RESTACT_SUB_TOKENS` off (restact#186). The switch gates
+    // minting only; an issued sub-token still verifies.
+    if state.sub_tokens_enabled {
+        router = router.route(
+            "/v1/tokens/sub",
+            post(sub_tokens::mint_sub_token).options(sub_tokens::options_mint_sub_token),
+        );
+    }
     router = router
         .route("/.well-known/restact", get(discovery))
         // The generated OpenAPI 3.1 document for the live surface (ADR-0054),
@@ -1873,14 +1894,6 @@ pub(crate) fn build_router_assembled(
             get(list_objects_handler).options(options_object_collection),
         )
         .route("/v1/modules", post(upload_module))
-        // Path-scoped sub-token mint (ADR-0092 D2): a strictly-attenuated,
-        // read-only, single-prefix-confined, short-lived credential minted
-        // from an authenticated caller's own authority. Static route, like
-        // `/v1/modules` — shadows an object literally named `tokens`.
-        .route(
-            "/v1/tokens/sub",
-            post(sub_tokens::mint_sub_token).options(sub_tokens::options_mint_sub_token),
-        )
         // Catch-all for `/v1/<obj>:<verb>` (invocation: GET function / POST
         // action) and `/v1/<obj>:<verb>/<property>` (the code/policy/meta
         // management plane: GET/PUT/DELETE). One dispatcher, by method + shape.

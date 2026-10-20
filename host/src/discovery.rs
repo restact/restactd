@@ -293,7 +293,7 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
     // and the mint endpoint itself read, so the advert cannot drift from the
     // behavior (the house pattern every other conditional token above
     // follows).
-    let sub_tokens_available = state.jwt_secret.is_some();
+    let sub_tokens_available = state.jwt_secret.is_some() && state.sub_tokens_enabled;
     if sub_tokens_available {
         features.push("path-scoped-tokens");
     }
