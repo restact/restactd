@@ -140,7 +140,7 @@ pub(crate) struct ExecCtx {
     compile_cache: Option<Arc<crate::compile_cache::CompileCache>>,
     /// ADR-0071 A4: the page-token AEAD key, loaded by the caller (the server creates it at
     /// boot, a worker loads it); the constructor does no key I/O.
-    page_token_key: PageTokenKey,
+    page_token_key: Arc<PageTokenKey>,
     linker: Arc<Linker<HostState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
     registry: Arc<Registry>,

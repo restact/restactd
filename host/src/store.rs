@@ -690,8 +690,8 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    /// Build a keyset cursor from a persisted `(order_value, path)` (e.g. an embedder
-    /// decoding a page token); the `query` API otherwise threads the returned `next`.
+    /// Build a keyset cursor from a persisted `(order_value, path)` (tests and
+    /// store backends); page tokens are sealed, so callers thread the returned `next`.
     pub fn new(order_value: impl Into<String>, path: impl Into<String>) -> Self {
         Self { order_value: order_value.into(), path: path.into() }
     }

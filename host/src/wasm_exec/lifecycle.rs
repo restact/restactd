@@ -176,7 +176,7 @@ impl WasmtimeExecutor {
         let ctx = ExecCtx {
             engine,
             compile_cache,
-            page_token_key,
+            page_token_key: Arc::new(page_token_key),
             linker,
             pre_cache: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Registry::new()),

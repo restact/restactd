@@ -349,7 +349,7 @@ fn a_clean_boot_creates_the_page_token_key_and_never_logs_it() {
     use base64::Engine;
     use std::os::unix::fs::MetadataExt;
     let data = tempfile::tempdir().expect("data dir");
-    let mut child = spawn(data.path(), &[("RUST_LOG", "trace")]);
+    let mut child = spawn(data.path(), &[("RESTACT_LOG", "trace")]);
     let (stdout, r1) = drain(child.stdout.take().expect("stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("stderr"));
     let _port = wait_for_bound_port(&mut child, &stdout, &stderr, Duration::from_secs(30));

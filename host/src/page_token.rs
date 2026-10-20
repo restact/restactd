@@ -75,7 +75,6 @@ impl std::fmt::Display for PageTokenError {
 impl std::error::Error for PageTokenError {}
 
 /// The loaded AEAD key. Never printed.
-#[derive(Clone)]
 pub(crate) struct PageTokenKey {
     /// `None` only if `ring` rejected a 32-byte key, which it does not; then every call fails closed.
     key: Option<LessSafeKey>,

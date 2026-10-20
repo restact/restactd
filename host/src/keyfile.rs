@@ -76,13 +76,13 @@ pub(crate) fn read_checked(path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
         return Err(format!("mode {:o} is looser than 0600", md.mode() & 0o777));
     }
     if md.len() != 32 {
-        return Err(format!("{} bytes; the default key is exactly 32", md.len()));
+        return Err(format!("{} bytes; the key is exactly 32", md.len()));
     }
     let mut buf = Zeroizing::new(Vec::with_capacity(32));
     file.take(33).read_to_end(&mut buf).map_err(|e| e.to_string())?;
     let mut out = Zeroizing::new([0u8; 32]);
     if buf.len() != 32 {
-        return Err(format!("{} bytes; the default key is exactly 32", buf.len()));
+        return Err(format!("{} bytes; the key is exactly 32", buf.len()));
     }
     out.copy_from_slice(&buf);
     Ok(out)
