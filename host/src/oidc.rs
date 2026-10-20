@@ -315,8 +315,6 @@ thread_local! {
 
 /// A cryptographic OIDC verifier: config + a key source.
 pub(crate) struct OidcVerifier {
-    issuer: String,
-    audience: String,
     subject_claim: String,
     header: String,
     provider: Arc<dyn JwksProvider>,
@@ -324,17 +322,29 @@ pub(crate) struct OidcVerifier {
     /// reused only while the provider still returns an identical JWK, so a rotated or replaced
     /// key is never served stale and a removed one is never reached (the provider is asked first).
     keys: Mutex<std::collections::HashMap<String, (Jwk, Arc<DecodingKey>)>>,
+    /// One prebuilt `Validation` per supported pinned algorithm (RS256, ES256).
+    rs256: Validation,
+    es256: Validation,
 }
 
 impl OidcVerifier {
     pub(crate) fn new(cfg: &OidcConfig, provider: Arc<dyn JwksProvider>) -> Self {
         Self {
-            issuer: cfg.issuer.clone(),
-            audience: cfg.audience.clone(),
             subject_claim: cfg.subject_claim.clone(),
             header: cfg.header.to_ascii_lowercase(),
             provider,
             keys: Mutex::new(std::collections::HashMap::new()),
+            rs256: build_validation(Algorithm::RS256, &cfg.issuer, &cfg.audience),
+            es256: build_validation(Algorithm::ES256, &cfg.issuer, &cfg.audience),
+        }
+    }
+
+    /// The prebuilt validation for a pinned algorithm; `pin_algorithm` yields only these two.
+    fn validation_for(&self, alg: Algorithm) -> &Validation {
+        if alg == Algorithm::ES256 {
+            &self.es256
+        } else {
+            &self.rs256
         }
     }
 
@@ -398,24 +408,19 @@ impl OidcVerifier {
             .provider
             .jwk_for_kid(&kid, now)
             .map_err(|e| OidcError::Jwks(e.0))?
-            .ok_or(OidcError::UnknownKid)?;
+            .ok_or_else(|| {
+                // The JWKS no longer carries this kid: drop its parsed key rather than hold it.
+                if let Ok(mut g) = self.keys.lock() {
+                    g.remove(&kid);
+                }
+                OidcError::UnknownKid
+            })?;
 
         // Pin the algorithm from the KEY, never the token header.
         let alg = pin_algorithm(&jwk)?;
         let key = self.decoding_key(&kid, &jwk)?;
 
-        let mut validation = Validation::new(alg);
-        validation.algorithms = vec![alg]; // header.alg must equal the pinned alg
-        validation.set_issuer(&[self.issuer.as_str()]);
-        validation.set_audience(&[self.audience.as_str()]);
-        // We validate exp/nbf ourselves (deterministic `now` + SEC-M3); require
-        // they/iss/aud are *present* so a token omitting them is rejected.
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        validation.required_spec_claims =
-            ["exp", "iss", "aud"].iter().map(|s| s.to_string()).collect::<HashSet<String>>();
-
-        let data = decode::<serde_json::Value>(token, &key, &validation)
+        let data = decode::<serde_json::Value>(token, &key, self.validation_for(alg))
             .map_err(|e| OidcError::Verify(e.to_string()))?;
         let claims = data.claims;
 
@@ -456,6 +461,19 @@ impl OidcVerifier {
         // credential type is HS256-only, ADR-0092 D2).
         Ok(Principal { subject: Some(subject), scopes, roles, groups, claims: extra, sub_scope: None })
     }
+}
+
+/// The fixed validation for one pinned algorithm. We validate exp/nbf ourselves (deterministic
+/// `now` + SEC-M3) and require exp/iss/aud to be *present*, so a token omitting them is rejected.
+fn build_validation(alg: Algorithm, issuer: &str, audience: &str) -> Validation {
+    let mut validation = Validation::new(alg);
+    validation.algorithms = vec![alg]; // header.alg must equal the pinned alg
+    validation.set_issuer(&[issuer]);
+    validation.set_audience(&[audience]);
+    validation.validate_exp = false;
+    validation.validate_nbf = false;
+    validation.required_spec_claims = ["exp", "iss", "aud"].iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+    validation
 }
 
 /// Pin the verification algorithm from the JWK's key material (and cross-check an
@@ -1085,8 +1103,9 @@ mod tests {
 
     /// A key the provider REPLACES under the same `kid` (rotation, or a hostile JWKS change) must
     /// take effect on the very next verification: a cached parse of the old key may not outlive
-    /// it. The replacement here is an EC key under the RSA token's kid, so the genuine RS256
-    /// token must now be refused.
+    /// it. The replacement is a DIFFERENT RSA key (same algorithm, so the pinned algorithm alone
+    /// cannot refuse it): the token signed by the old key must now be refused, and the new JWK
+    /// must have been parsed once.
     #[test]
     fn a_key_replaced_under_the_same_kid_is_not_served_stale() {
         struct Swappable(Mutex<Jwk>);
@@ -1097,17 +1116,48 @@ mod tests {
         }
         let set: JwkSet = serde_json::from_str(JWKS).unwrap();
         let rsa = set.keys.iter().find(|k| k.common.key_id.as_deref() == Some("test-rsa-1")).unwrap().clone();
-        let mut ec = set.keys.iter().find(|k| k.common.key_id.as_deref() == Some("test-ec-1")).unwrap().clone();
-        ec.common.key_id = Some("test-rsa-1".into());
+        let mut other = rsa.clone();
+        match &mut other.algorithm {
+            AlgorithmParameters::RSA(r) => r.n = r.n.replacen('o', "p", 1),
+            _ => unreachable!("the fixture key is RSA"),
+        }
+        assert_ne!(other, rsa);
         let provider = Arc::new(Swappable(Mutex::new(rsa)));
         let v = OidcVerifier::new(&cfg(), provider.clone());
         v.verify(RS256_TOKEN, NOW).expect("the original key verifies");
         v.verify(RS256_TOKEN, NOW).expect("and again, from cache");
-        *provider.0.lock().unwrap() = ec;
+        let before = key_builds();
+        *provider.0.lock().unwrap() = other;
         assert!(
-            v.verify(RS256_TOKEN, NOW).is_err(),
-            "after the provider replaced the key, the old RSA key must not be used"
+            matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::Verify(_))),
+            "after the provider replaced the key, a token signed by the old key must be refused"
         );
+        assert_eq!(key_builds() - before, 1, "the replacement JWK is parsed once");
+    }
+
+    /// A kid the JWKS dropped is forgotten: the next verification reports it unknown and the
+    /// cached parse is gone (restoring the key parses it again).
+    #[test]
+    fn a_kid_the_jwks_dropped_is_evicted_from_the_key_cache() {
+        struct Dropping(Mutex<Option<Jwk>>);
+        impl JwksProvider for Dropping {
+            fn jwk_for_kid(&self, _kid: &str, _now: u64) -> Result<Option<Jwk>, JwksError> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+        }
+        let set: JwkSet = serde_json::from_str(JWKS).unwrap();
+        let rsa = set.keys.iter().find(|k| k.common.key_id.as_deref() == Some("test-rsa-1")).unwrap().clone();
+        let provider = Arc::new(Dropping(Mutex::new(Some(rsa.clone()))));
+        let v = OidcVerifier::new(&cfg(), provider.clone());
+        v.verify(RS256_TOKEN, NOW).expect("verifies");
+        assert_eq!(v.keys.lock().unwrap().len(), 1);
+        *provider.0.lock().unwrap() = None;
+        assert!(matches!(v.verify(RS256_TOKEN, NOW), Err(OidcError::UnknownKid)));
+        assert!(v.keys.lock().unwrap().is_empty(), "the dropped kid's parsed key must be evicted");
+        *provider.0.lock().unwrap() = Some(rsa);
+        let before = key_builds();
+        v.verify(RS256_TOKEN, NOW).expect("restored key verifies");
+        assert_eq!(key_builds() - before, 1);
     }
 
     #[test]
