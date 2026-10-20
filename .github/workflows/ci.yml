@@ -1,7 +1,9 @@
 # CI for the REST:ACT reference implementation (review 4B-F1/F2/F3, 4B-F7; restructured in
 # restact#365).
 #
-# Job graph (`make ci-static` mirrors `static`; `make ci` covers every gate here):
+# Job graph (`make ci-static` mirrors `static`; `make ci` runs static + lint-test + the suites' host-tests
+# step + supply-chain + plugins-static, while `make suites`, `make ci-otel`, `make postgres-test` and
+# `make plugins-e2e` cover the rest; the SDK world builds are lint-test-only):
 #   classify       arc-light   decides `heavy`: pushes and manual runs are always heavy, a DRAFT PR is never
 #                              heavy (heavy CI starts at ready_for_review), and a ready PR is heavy
 #                              unless EVERY changed path is on scripts/ci/classify-changes.sh's skip-list
@@ -88,6 +90,11 @@ jobs:
     name: classify changes (docs-only PRs skip the heavy jobs)
     runs-on: arc-light
     timeout-minutes: 10
+    # pull-requests: read for the live draft lookup (scripts/ci/pr-draft.sh); the job-level grant
+    # replaces the workflow default, so contents stays listed.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       heavy: ${{ steps.c.outputs.heavy }}
       otel: ${{ steps.c.outputs.otel }}
@@ -104,11 +111,18 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          DRAFT: ${{ github.event.pull_request.draft }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         # The decision (push / manual / failed diff => heavy; draft PR => nothing heavy) lives in the
         # script, which scripts/ci/test-classify-changes.sh and test-classify-jobs.sh cover; a failure
         # here leaves the outputs unset and the heavy jobs treat anything but an explicit 'false' as heavy.
-        run: scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" | tee -a "$GITHUB_OUTPUT"
+        # The draft flag is the PR's LIVE state (pr-draft.sh), never the payload's: a stale synchronize
+        # run after `gh pr ready` would otherwise skip every heavy job (restact#445). Non-PR events skip it.
+        run: |
+          DRAFT=false
+          if [ "$EVENT" = pull_request ]; then DRAFT="$(scripts/ci/pr-draft.sh "$PR_NUMBER")"; fi
+          scripts/ci/classify-event.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" "$DRAFT" | tee -a "$GITHUB_OUTPUT"
 
   # Static gates (restact#365): nothing here compiles a crate, boots a host or needs Docker, so
   # they run on the light set and ALWAYS, docs-only PRs included. `make ci-static` is the local mirror.
