@@ -70,6 +70,7 @@
         "object-data-access",
         "object-listing",
         "object-query",
+        "object-listing-prefix",
         "verb-object-query",
         "object-self-path",
         "binary-values",
