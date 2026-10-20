@@ -4338,11 +4338,15 @@ mod tests {
         assert!(!object_policy_marked_inherit(r#"{"inherit":false}"#));
         assert!(!object_policy_marked_inherit("{not json"));
 
-        // Mixed-version round-trip: an OLDER host lacks the field, so it ignores an
-        // unknown member on deserialize (no `deny_unknown_fields`) — governance stays
-        // per-object and the value survives because `$policy` is stored verbatim.
+        // restact#221: an unknown top-level member is refused, never silently
+        // dropped (a `deny` list, a typo or the `rules` form would otherwise fail
+        // open on what the author meant). Known members still parse.
+        assert!(!object_policy_parseable(r#"{"inherit":true,"read":["owner"],"extra":"ignored"}"#));
+        assert!(!object_policy_parseable(r#"{"read":["public"],"deny":["sub:mallory"]}"#));
+        assert!(!object_policy_parseable(r#"{"rules":[{"effect":"allow","subject":"owner","action":"read"}]}"#));
+        assert!(object_policy_parseable(r#"{"inherit":true,"read":["owner"],"write":[],"delete":["owner"]}"#));
         let rec: ObjectPolicyRecord =
-            serde_json::from_str(r#"{"inherit":true,"read":["owner"],"extra":"ignored"}"#).unwrap();
+            serde_json::from_str(r#"{"inherit":true,"read":["owner"]}"#).unwrap();
         assert!(rec.inherit);
         assert_eq!(rec.read, vec!["owner".to_string()]);
 

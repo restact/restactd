@@ -1956,6 +1956,9 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     r.run("OPT/DATAPROP-NARROW-01", "§Declared Data Properties", Level::Optional("data-properties"), |c| {
         let demo = fixture("RESTACT_FIX_DEMO");
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        // Binding-aware: create the holder `cnar` BEFORE deploying on `cnar/{id}`,
+        // so a strict (or foreign-owner auto-create) server passes too.
+        status(&c.send("PUT", "/v1/cnar", &[("authorization", ah.as_str()), ("content-type", "application/json")], Some(br#"{"seed":"0"}"#))?, 204)?;
         status(&c.send("POST", "/v1/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?, 201)?;
         let h_json = [("authorization", ah.as_str()), ("content-type", "application/json")];
         status(
@@ -1987,6 +1990,8 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
         // Depends on the fixture NARROW-01 declared; self-contained re-declare if absent.
         let demo = fixture("RESTACT_FIX_DEMO");
         let h_wasm = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        // Binding-aware, as in NARROW-01: the holder exists before the deploy.
+        status(&c.send("PUT", "/v1/cnar", &h_json, Some(br#"{"seed":"0"}"#))?, 204)?;
         let _ = c.send("POST", "/v1/modules?verb=cnar/%7Bid%7D:op&kind=action", &h_wasm, Some(&demo))?;
         status(
             &c.send(
