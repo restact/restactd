@@ -18,8 +18,7 @@
 //!   [request input bytes]
 //!
 //! The user writes `def invoke(input): ...`. Unlike the JS runner there is NO
-//! injected Python preamble (monty has no `class`/closure-object support yet):
-//! the host capabilities are exposed as monty *external functions* the VM yields
+//! injected Python preamble: the host capabilities are exposed as monty *external functions* the VM yields
 //! to the host for, resolved by name in `run`'s dispatch loop:
 //!   * `log(msg)`               → host.log
 //!   * `compose(verb, input)`   → compose.invoke   (str in / str out)
@@ -285,11 +284,58 @@ impl Serialize for Json<'_> {
             }
             MontyNode::Path(p) => tagged(s, "$path", p),
             MontyNode::Ellipsis => tagged(s, "$ellipsis", &"..."),
-            // Everything else (dates, exceptions, types, functions, ...) has no
-            // natural JSON form; its repr keeps the output total and readable.
+            // Dates and timezones are structured objects (their serde derive).
+            MontyNode::Date(d) => d.serialize(s),
+            MontyNode::DateTime(d) => d.serialize(s),
+            MontyNode::TimeDelta(d) => d.serialize(s),
+            MontyNode::TimeZone(d) => d.serialize(s),
+            MontyNode::Time(d) => d.serialize(s),
+            MontyNode::NamedTuple { type_name, field_names, .. } => {
+                let values = v.items().unwrap_or_default();
+                let fields: Vec<(&str, ObjectRef)> =
+                    field_names.iter().map(String::as_str).zip(values).collect();
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_entry("$namedtuple", &Fields(fields, depth))?;
+                m.serialize_entry("name", type_name)?;
+                m.end()
+            }
+            MontyNode::Exception { exc_type, arg } => {
+                let type_str: &'static str = (*exc_type).into();
+                tagged(s, "$exception", &ExceptionBody { exc_type: type_str, arg: arg.as_deref() })
+            }
+            MontyNode::FileHandle(f) => tagged(
+                s,
+                "$file",
+                &FileHandleBody { path: &f.path, mode: f.mode.as_str(), position: f.position },
+            ),
+            MontyNode::Type(t) => tagged(s, "$type", &t.to_string()),
+            MontyNode::BuiltinFunction(f) => tagged(s, "$builtin", &f.to_string()),
+            MontyNode::Function { name, .. } => tagged(s, "$function", name),
+            // `Repr` already carries the value's repr text; do not repr it again.
+            MontyNode::Repr(text) => tagged(s, "$repr", text),
+            MontyNode::Cycle(placeholder) => tagged(s, "$cycle", placeholder),
+            // Values with no former shape (complex, NotImplemented, a class
+            // object, ...) fall back to their repr.
             _ => tagged(s, "$repr", &v.py_repr()),
         }
     }
+}
+
+/// Body of an `$exception` tag; `arg` is omitted when absent.
+#[derive(Serialize)]
+struct ExceptionBody<'a> {
+    #[serde(rename = "type")]
+    exc_type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arg: Option<&'a str>,
+}
+
+/// Body of a `$file` tag.
+#[derive(Serialize)]
+struct FileHandleBody<'a> {
+    path: &'a str,
+    mode: &'a str,
+    position: u64,
 }
 
 /// Render a value as natural-form JSON text, bounded in size and depth.
@@ -319,9 +365,12 @@ fn opt_string_to_obj(v: Option<String>) -> MontyObject {
     v.map(MontyObject::string).unwrap_or_else(MontyObject::none)
 }
 
-/// Fixed ids of the two host classes and their single instances. A call on an
-/// instance arrives as a `FunctionCall` whose `object_id` is the receiver's id
-/// (the receiver is not among the args), so the id selects `obj` vs `caller`.
+/// Fixed ids of the host classes and their single instances. A call on an
+/// instance arrives as a `FunctionCall` with `object_id` set (the receiver is not
+/// among the args). `dispatch` routes on the method NAME alone and does not look at
+/// the id, so `caller.get(..)` runs the same code as `obj.get(..)`. That grants
+/// nothing extra: every method is a gated host import called with the verb's own
+/// authority.
 const OBJ_CLASS: u128 = 1;
 const CALLER_CLASS: u128 = 2;
 const SHAPE_CLASS: u128 = 3;
@@ -374,7 +423,8 @@ const EXTERNALS: &[&str] = &["log", "compose", "publish"];
 
 /// Resolve one external/method call to its `ExtFunctionResult`.
 fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunctionResult {
-    // A method call's receiver is not among the args (it arrives as `object_id`).
+    // A method call's receiver is not among the args; the receiver's `object_id` is
+    // only used to tell a method call from a bare function call, not to pick a class.
     let a = |i: usize| args.arg(i);
     match function_name {
         // log(message) → host.log
@@ -518,7 +568,7 @@ bindings::export!(Component with_types_in bindings);
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_frame, run, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
+    use super::{parse_frame, run, validate, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
 
     /// Build a frame exactly as the host's `frame()` does, for round-trip tests.
     fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
@@ -601,29 +651,105 @@ mod tests {
         assert_eq!(run(b"def invoke(i):\n    return 'ok'\n", b"").unwrap(), b"ok");
     }
 
-    /// The memory limit reads monty-alloc's live-byte count; if the allocator were not
-    /// installed the cap would be silently off and this allocation would succeed.
+    /// The memory limit reads monty-alloc's live-byte count (the `#[global_allocator]`
+    /// above). The one-shot case is also caught by monty's own pre-allocation size check,
+    /// so it passes without the allocator; the gradual case below only trips when the
+    /// allocator feeds the live-byte count.
     #[test]
     fn memory_limit_is_enforced() {
         let e = run(b"def invoke(i):\n    x = [0] * 50000000\n    return str(len(x))\n", b"")
             .expect_err("a 50M-element list is over the 24 MiB heap cap");
         assert_eq!(e.code, "script-error", "{e:?}");
         assert!(e.message.contains("MemoryError"), "{e:?}");
+
+        let e = run(
+            b"def invoke(i):\n    xs = []\n    for n in range(40000):\n        xs.append('x' * 1024 + str(n))\n    return str(len(xs))\n",
+            b"",
+        )
+        .expect_err("40,000 1 KB strings are over the 24 MiB heap cap");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert!(e.message.contains("MemoryError"), "{e:?}");
     }
 
-    /// The natural-form JSON rendering of a returned value (the former
-    /// `JsonMontyObject` shapes).
+    /// The natural-form JSON rendering of a returned value: every shape the former
+    /// `JsonMontyObject` mapping produced.
     #[test]
     fn return_values_render_as_natural_json() {
-        let j = |body: &str| {
-            let script = format!("def invoke(i):\n    return {body}\n");
+        let j = |pre: &str, body: &str| {
+            let script = format!("{pre}\ndef invoke(i):\n    return {body}\n");
             String::from_utf8(run(script.as_bytes(), b"").unwrap()).unwrap()
         };
-        assert_eq!(j("{'b': [1, 2.5, True, None], 'a': 'x'}"), r#"{"b":[1,2.5,true,null],"a":"x"}"#);
-        assert_eq!(j("(1, 2)"), r#"{"$tuple":[1,2]}"#);
-        assert_eq!(j("{1: 'a'}"), r#"{"$dict":[[1,"a"]]}"#);
-        assert_eq!(j("float('nan')"), r#"{"$float":"nan"}"#);
-        assert_eq!(j("b'hi'"), "hi");
-        assert_eq!(j("2 ** 70"), "1180591620717411303424");
+        let p = |body: &str| j("", body);
+        let dt = "import datetime";
+        assert_eq!(p("{'b': [1, 2.5, True, None], 'a': 'x'}"), r#"{"b":[1,2.5,true,null],"a":"x"}"#);
+        assert_eq!(p("(1, 2)"), r#"{"$tuple":[1,2]}"#);
+        assert_eq!(p("{1: 'a'}"), r#"{"$dict":[[1,"a"]]}"#);
+        assert_eq!(p("{1, 2}"), r#"{"$set":[1,2]}"#);
+        assert_eq!(p("frozenset([1])"), r#"{"$frozenset":[1]}"#);
+        assert_eq!(p("float('nan')"), r#"{"$float":"nan"}"#);
+        assert_eq!(p("float('-inf')"), r#"{"$float":"-inf"}"#);
+        assert_eq!(p("b'hi'"), "hi");
+        assert_eq!(p("[b'hi']"), r#"[{"$bytes":[104,105]}]"#);
+        assert_eq!(p("2 ** 70"), "1180591620717411303424");
+        assert_eq!(p("...") , r#"{"$ellipsis":"..."}"#);
+        assert_eq!(j(dt, "datetime.date(2024, 1, 2)"), r#"{"year":2024,"month":1,"day":2}"#);
+        assert_eq!(
+            j(dt, "{'d': datetime.date(2024, 1, 2)}"),
+            r#"{"d":{"year":2024,"month":1,"day":2}}"#
+        );
+        assert_eq!(
+            j(dt, "datetime.datetime(2024, 1, 2, 3, 4, 5, 6)"),
+            r#"{"year":2024,"month":1,"day":2,"hour":3,"minute":4,"second":5,"microsecond":6,"offset_seconds":null,"timezone_name":null}"#
+        );
+        assert_eq!(
+            j(dt, "datetime.timedelta(days=1, seconds=2, microseconds=3)"),
+            r#"{"days":1,"seconds":2,"microseconds":3}"#
+        );
+        assert_eq!(
+            j(dt, "datetime.timezone(datetime.timedelta(hours=1))"),
+            r#"{"offset_seconds":3600,"name":null}"#
+        );
+        assert_eq!(p("ValueError('bad')"), r#"{"$exception":{"type":"ValueError","arg":"bad"}}"#);
+        assert_eq!(p("int"), r#"{"$type":"int"}"#);
+        assert_eq!(p("len"), r#"{"$builtin":"len"}"#);
+        assert_eq!(p("log"), r#"{"$function":"log"}"#);
+        assert_eq!(
+            j("from collections import namedtuple\nPt = namedtuple('Pt', ['x', 'y'])", "Pt(1, 2)"),
+            r#"{"$namedtuple":{"x":1,"y":2},"name":"Pt"}"#
+        );
+        assert_eq!(j("a = []\na.append(a)", "a"), r#"[{"$cycle":"[...]"}]"#);
+        // `$repr` is the plain repr text, not a wrapped one (docs/guides/python.md).
+        let out = run(b"async def invoke(i):\n    return 1\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"{"$repr":"<coroutine object invoke>"}"#);
+    }
+
+    /// A clock, sleep or unseeded random read inside `exec` with a dict namespace is refused
+    /// by the OS policy (a real refusal, not a NameError), while an explicit seed works.
+    #[test]
+    fn exec_clock_and_unseeded_random_are_refused() {
+        for snippet in [
+            "import time\\nr = str(time.time())",
+            "import time\\ntime.sleep(0)",
+            "import datetime\\nr = str(datetime.datetime.now())",
+            "import random\\nr = str(random.random())",
+        ] {
+            let script = format!("def invoke(i):\n    d = {{}}\n    exec('{snippet}', d)\n    return str(d.get('r'))\n");
+            let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {snippet}"));
+            assert_eq!(e.code, "script-error", "{snippet}: {e:?}");
+            assert_eq!(e.message, "unsupported operation (os/filesystem)", "{snippet}");
+        }
+        let seeded = b"def invoke(i):\n    d = {}\n    exec('import random\\nrandom.seed(1)\\nr = str(random.random())', d)\n    return d['r']\n";
+        assert_eq!(run(seeded, b"").unwrap(), b"0.13436424411240122");
+    }
+
+    /// Generators and `match` are still refused at upload; classes now compile.
+    #[test]
+    fn validate_refuses_yield_and_match_but_not_class() {
+        let ok = |src: &str| validate(src.as_bytes());
+        assert!(ok("class A:\n    pass\ndef invoke(i):\n    return 1\n").is_ok());
+        let y = ok("def invoke(i):\n    yield 1\n").expect_err("yield");
+        assert_eq!(y.code, "syntax-error");
+        let m = ok("def invoke(i):\n    match 1:\n        case 1:\n            return 2\n").expect_err("match");
+        assert_eq!(m.code, "syntax-error");
     }
 }

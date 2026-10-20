@@ -74,8 +74,7 @@ accepted, with the mitigations in that sub-decision.
    through; dict/list is JSON-serialized; `None` is an empty body). A host capability error surfaces as
    a catchable Python exception, an uncaught one as a structured invocation error — identical
    semantics to ADR-0024, gated by the **same** per-verb `allowed_calls` + declared-property ACLs +
-   capability grants + verb policy. There is **no injected Python preamble** (monty has no `class`
-   support): `log`/`compose`/`publish` are bare external functions (coercion done host-side), `obj` and `caller` are host-provided
+   capability grants + verb policy. There is **no injected Python preamble**: `log`/`compose`/`publish` are bare external functions (coercion done host-side), `obj` and `caller` are host-provided
    dataclasses whose method calls dispatch back to the WIT imports, and `def invoke(input)` is driven
    by appending a trailing `invoke(__restact_input)` expression so monty's implicit module return
    carries the result. Deep recursion surfaces as a catchable `RecursionError`.
@@ -108,13 +107,14 @@ accepted, with the mitigations in that sub-decision.
    runs-as-caller intersection). The future additive `script` WIT import noted in ADR-0024 would, when
    it lands, serve both runners identically.
 
-6. **monty joins the untrusted-code TCB; pin it and watch it.** `monty` is pre-1.0 and **git-only** — the crates.io `monty` is a placeholder stub, so the dependency is a
-   pinned git commit (superseded: see the 2026-10-19 amendment below). Like the vendored QuickJS C behind `rquickjs`,
+6. **monty joins the untrusted-code TCB; pin it and watch it.** `monty` is a fast-moving
+   interpreter, so the dependency is pinned to an exact version (originally a git commit; see the
+   2026-10-19 amendment below). Like the vendored QuickJS C behind `rquickjs`,
    the embedded interpreter is the trusted computing base for untrusted Python, and the wasmtime
    sandbox + limits contain a VM bug to the guest. Two practical costs follow: API churn across
    monty bumps (the runner glue may break and must be re-pinned), and a new advisory-watch obligation
    analogous to the QuickJS one. **This maturity risk is accepted** with those mitigations (the exact
-   `rev` pin lives in `examples/py-runner/Cargo.toml` + committed `Cargo.lock`; CI builds the runner
+   version pin lives in `examples/py-runner/Cargo.toml` + committed `Cargo.lock`; CI builds the runner
    and runs the Python suites under `RESTACT_REQUIRE_PY=1`; a standing advisory watch on monty, as for QuickJS).
 
 ## Rationale
@@ -173,6 +173,21 @@ parse-only validation is the contract, consistent with ADR-0024.
   allocator and records a baseline at run start (the soft limit is unchanged at 24 MiB).
   monty no longer ships a JSON renderer for returned values; the runner renders the same
   natural form itself, with a size and depth cap.
+  - Render caps: an integer over 14,000 bits is refused when rendered (the decimal
+    conversion is quadratic), so `return 2**14100` is a `script-error`; a value nested more
+    than 200 deep is refused, so a list nested 250 deep returned from `invoke` is a
+    `script-error`. The rendered document is capped at 16 MiB.
+  - Calls on `obj` and `caller` are routed by method name alone, not by receiver, so
+    `caller.get()` runs the same import as `obj.get()`. This adds no authority: each is the
+    same gated host import under the verb's own grants.
+  - Chris ruled on 2026-10-19: `eval()` and `exec()` stay available and are documented. They
+    run inside the same VM, under the same limits and name resolution, so they add no reach
+    beyond the script itself; the docs warn against passing caller input to them, since that
+    hands the caller code execution under the verb's authority, including `runs_as=owner`.
+  - Chris ruled on 2026-10-19: the `BlueOak-1.0.0` license (minicbor, via monty-types) is
+    accepted in `deny.toml`, and the wider language monty 1.1.0 implements (classes, `%` and
+    `str.format`, `collections`, `itertools`, `functools`, `time`, seeded `random`) is
+    accepted. The runner stays on `=1.1.0`; restact#453 tracks 1.2.x.
 
 [ADR-0003]: 0003-untrusted-upload-trust-model.md
 [ADR-0009]: 0009-layered-capability-interfaces.md

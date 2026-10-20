@@ -25,12 +25,12 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # here only with a written justification when a fix is genuinely unavailable.
 ignore = [
     # UNMAINTAINED (not a vulnerability), pulled in only by the Python runner's
-    # TCB tree: monty 0.0.18 → postcard → heapless 0.7 → atomic-polyfill. We do
-    # not control monty's transitive deps; this clears when monty (pre-1.0) bumps
+    # TCB tree: monty 1.1.0 → postcard → heapless 0.7 → atomic-polyfill. We do
+    # not control monty's transitive deps; this clears when monty bumps
     # heapless to ≥0.8 (which drops atomic-polyfill for portable-atomic). The
     # wasmtime sandbox contains any runner defect to the guest. Tracked with the
     # monty advisory watch, restact#208 (ADR-0025). Revisit on each monty
-    # `rev` bump — drop this once the dependency is gone. NOTE: because this
+    # version bump (restact#453 tracks 1.2.x) — drop this once the dependency is gone. NOTE: because this
     # config is shared across scopes, the WORKSPACE run reports this entry as
     # `advisory-not-detected` — that warning is expected and does NOT mean the
     # entry is stale; it is matched by the py-runner scope
