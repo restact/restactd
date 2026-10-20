@@ -384,6 +384,14 @@ fn a_good_tag_over_an_artifact_wasmtime_refuses_is_rejected_not_fatal() {
         v.extend_from_slice(garbage);
         v
     };
+    // Prove the forgery is what the test claims: the tag verifies and only the artifact is refused.
+    assert!(
+        matches!(
+            restact_cwasm::open(comp.engine(), cfg.key(), &fpr, &sha_raw(&wasm), &sealed),
+            Err(restact_cwasm::Error::Artifact(_))
+        ),
+        "the hand-forged entry must pass the tag check and fail in wasmtime"
+    );
     let path = entry_path(cfg.root(), &wasm);
     std::fs::write(&path, sealed).unwrap();
 

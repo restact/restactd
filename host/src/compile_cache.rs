@@ -130,7 +130,7 @@ impl CompileCacheConfig {
     /// No disk work and no checks; `None` when the parent had no cache or the key is unusable.
     pub fn from_parent(root: &str, key_b64: &str) -> Option<Self> {
         use base64::Engine as _;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(key_b64).ok()?;
+        let bytes = zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(key_b64).ok()?);
         let key = CacheKey::from_bytes(&bytes).ok()?;
         Some(Self { root: PathBuf::from(root), key: Arc::new(key), max_bytes: DEFAULT_MAX_BYTES, max_entry_bytes: MAX_ENTRY_BYTES })
     }
@@ -361,7 +361,7 @@ fn read_operator_key(path: &Path) -> Result<CacheKey, String> {
     if !md.is_file() {
         return Err(format!("{name} {}: not a regular file", path.display()));
     }
-    let mut buf = Vec::new();
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
     file.take(CacheKey::MAX_LEN as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("{name} {}: {e}", path.display()))?;

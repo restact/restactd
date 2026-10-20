@@ -63,6 +63,20 @@ pub struct CacheKey {
 
 impl ZeroizeOnDrop for CacheKey {}
 
+// The `ZeroizeOnDrop` claim above is only true while its parts are. Pin them at compile time so
+// a reverted field type or a dropped sha2 `zeroize` feature fails the build, not just a review.
+const _: fn() = || {
+    fn wiped<T: ZeroizeOnDrop>() {}
+    wiped::<Zeroizing<Vec<u8>>>();
+    // sha2's hash core is where the keyed ipad/opad HMAC state lives; it implements the marker
+    // only with sha2's `zeroize` feature.
+    wiped::<sha2::block_api::Sha256VarCore>();
+    fn bytes_are_zeroizing(k: &CacheKey) -> &Zeroizing<Vec<u8>> {
+        &k.bytes
+    }
+    let _ = bytes_are_zeroizing;
+};
+
 impl CacheKey {
     pub const MIN_LEN: usize = 32;
     pub const MAX_LEN: usize = 4096;
@@ -178,8 +192,8 @@ fn deserialize_verified(engine: &Engine, artifact: &[u8]) -> Result<Component, E
     // `verify_slice` succeeded: the artifact carries a valid HMAC under the host's key, bound to
     // this engine's fingerprint and to the digest of the component it was compiled from. The
     // only function here that computes such a tag is `seal`, and it takes a `Component` and
-    // calls `Component::serialize` itself, so no safe caller can seal other bytes. A process
-    // holding the key who writes an entry by hand is inside the trust boundary (ADR-0119
+    // calls `Component::serialize` itself, so no caller can seal other bytes through this crate. A
+    // holder of the raw key can forge a tag by hand and is inside the trust boundary (ADR-0119
     // Residual risk), and wasmtime's own header check still runs inside `deserialize`.
     unsafe { Component::deserialize(engine, artifact) }.map_err(|e| Error::Artifact(e.to_string()))
 }

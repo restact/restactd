@@ -356,10 +356,30 @@ impl ProcessExecutor {
             compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
         };
-        let req_json = match serde_json::to_vec(&req) {
-            Ok(j) => j,
-            Err(e) => {
-                return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed, None)
+        // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
+        // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
+        // unwiped copy of the key behind in a freed buffer.
+        let req_json = {
+            struct Count(usize);
+            impl std::io::Write for Count {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    self.0 += b.len();
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut n = Count(0);
+            let sized = serde_json::to_writer(&mut n, &req).map(|_| {
+                let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(n.0));
+                (serde_json::to_writer(&mut *buf, &req), buf)
+            });
+            match sized {
+                Ok((Ok(()), buf)) => buf,
+                Ok((Err(e), _)) | Err(e) => {
+                    return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed, None)
+                }
             }
         };
         let mut cmd = self.worker_command();
@@ -1154,7 +1174,7 @@ mod tests {
     //
     // Compile-red until HE-2 lands. API named here (fixed for HE-2):
     //   * `WireRequest` gains `compile_cache_root: Option<String>` and
-    //     `compile_cache_key_b64: Option<String>` (both `#[serde(default)]`, so a payload without
+    //     `compile_cache_key_b64: Option<Zeroizing<String>>` (both `#[serde(default)]`, so a payload without
     //     them is "no cache"); the parent fills them from its resolved config, the worker builds
     //     its engine from the same `Config` and reads/writes the same root with that key.
     //   * `ProcessExecutor::worker_command(&self) -> std::process::Command` (`#[cfg(test)]` is
