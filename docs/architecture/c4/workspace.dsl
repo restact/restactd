@@ -56,11 +56,13 @@ workspace "restactd" "Architecture of the restactd reference server." {
                     events = component "events" "In-memory event bus for server-initiated events." "Rust module" "Component"
                     grants = component "grants" "Delegation grants API: /v1/tokens/grants." "Rust module" "Component"
                     guest_log = component "guest_log" "The guest-log limiter: bounds and escapes what verbs write to the log." "Rust module" "Component"
+                    keyfile = component "keyfile" "A 32-byte secret in a file beside the data, created race-free and read back through strict checks" "Rust module" "Component"
                     llm = component "llm" "The dispatch for the llm typed connector." "Rust module" "Component"
                     main = component "main" "Thin binary entry point for the stock restactd server." "Rust module" "Component"
                     mcp_facet = component "mcp_facet" "The optional remote MCP facet." "Rust module" "Component"
                     oidc = component "oidc" "Generic OIDC / JWKS bearer-JWT verification." "Rust module" "Component"
                     origin_guard = component "origin_guard" "The Host allowlist (DNS-rebinding defence) and the cross-origin request check (CSRF defence)." "Rust module" "Component"
+                    page_token = component "page_token" "Sealed continuation tokens." "Rust module" "Component"
                     provenance = component "provenance" "The provenance record of an object (?meta=provenance, object-provenance)." "Rust module" "Component"
                     quota = component "quota" "Per-tenant quotas." "Rust module" "Component"
                     request = component "request" "Per-request representation-negotiation context." "Rust module" "Component"
@@ -184,6 +186,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_origin_guard_app_state = restactd.host.origin_guard -> restactd.host.app_state "uses" "" "Minor"
         r_origin_guard_http_util = restactd.host.origin_guard -> restactd.host.http_util "uses" "" "Minor"
         r_origin_guard_sync = restactd.host.origin_guard -> restactd.host.sync "uses" "" "Minor"
+        r_page_token_store = restactd.host.page_token -> restactd.host.store "uses" "" "Minor"
         r_pg_coordinator = restactd.host.pg -> restactd.host.coordinator "uses" "" "Minor"
         r_pg_events = restactd.host.pg -> restactd.host.events "uses" "" "Minor"
         r_pg_invoke = restactd.host.pg -> restactd.host.invoke "uses" "" "Minor"
@@ -231,6 +234,7 @@ workspace "restactd" "Architecture of the restactd reference server." {
         r_wasm_exec_coordinator = restactd.host.wasm_exec -> restactd.host.coordinator "uses" "" "Minor"
         r_wasm_exec_egress = restactd.host.wasm_exec -> restactd.host.egress "uses"
         r_wasm_exec_executors = restactd.host.wasm_exec -> restactd.host.executors "uses" "" "Minor"
+        r_wasm_exec_page_token = restactd.host.wasm_exec -> restactd.host.page_token "uses" "" "Minor"
         r_wasm_exec_policy = restactd.host.wasm_exec -> restactd.host.policy "uses"
         r_wasm_exec_quota = restactd.host.wasm_exec -> restactd.host.quota "uses"
         r_wasm_exec_registry = restactd.host.wasm_exec -> restactd.host.registry "uses"
@@ -421,24 +425,31 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.compile_cache
             include restactd.host.data_plane
             include restactd.host.delegation
-            include restactd.host.egress
             include restactd.host.events
             include restactd.host.grants
-            include restactd.host.guest_log
-            include restactd.host.llm
-            include restactd.host.main
             include restactd.host.wasm_exec
             exclude r_bootstrap_wasm_exec
-            exclude r_budget_egress
             autoLayout tb
         }
         component restactd.host "HostSupport2" {
-            include restactd.host.management
+            include restactd.host.egress
+            include restactd.host.guest_log
+            include restactd.host.keyfile
+            include restactd.host.llm
+            include restactd.host.main
             include restactd.host.mcp_facet
             include restactd.host.oidc
             include restactd.host.origin_guard
-            include restactd.host.process_exec
+            include restactd.host.page_token
             include restactd.host.provenance
+            include restactd.host.wasm_exec
+            exclude r_mcp_facet_wasm_exec
+            exclude r_wasm_exec_page_token
+            autoLayout tb
+        }
+        component restactd.host "HostSupport3" {
+            include restactd.host.management
+            include restactd.host.process_exec
             include restactd.host.quota
             include restactd.host.request
             include restactd.host.secrets
@@ -448,7 +459,6 @@ workspace "restactd" "Architecture of the restactd reference server." {
             include restactd.host.sync
             include restactd.host.telemetry
             include restactd.host.wasm_exec
-            exclude r_mcp_facet_wasm_exec
             exclude r_telemetry_wasm_exec
             exclude r_wasm_exec_sync
             autoLayout tb
