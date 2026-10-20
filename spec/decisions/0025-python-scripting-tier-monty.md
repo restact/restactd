@@ -48,7 +48,7 @@ trusted shared runner component — `examples/py-runner/`, a `wasm32-wasip2` com
 **no new host mechanism** beyond registering a second runtime and lifting the hard-coded
 `"text/javascript"` media-type strings to per-language constants.
 
-The maturity risk of a pre-1.0, git-only dependency in the untrusted-code TCB (sub-decision 6) is
+The maturity risk of a young, single-maintainer dependency (crates.io `monty =1.1.0`) in the untrusted-code TCB (sub-decision 6) is
 accepted, with the mitigations in that sub-decision.
 
 ### Sub-decisions
@@ -143,7 +143,7 @@ accepted, with the mitigations in that sub-decision.
 
 - New `examples/py-runner/` component (frame parse → `MontyRun` start/resume dispatch loop bridging the
   WIT imports → `MontyObject` ⇄ bytes coercion → a `ResourceTracker` impl → a validate mode), built by
-  `scripts/build-py-runner.sh` (pure-Rust `cargo component build`; pins the monty commit). It is
+  `scripts/build-py-runner.sh` (pure-Rust `cargo component build`; monty pinned `=1.1.0` from crates.io). It is
   **excluded from the Cargo workspace** like the other guests and `js-runner`.
 - New env vars **`RESTACT_PY_RUNNER_WASM`** (default
   `examples/py-runner/target/wasm32-wasip2/release/py_runner.wasm`) and optional **`RESTACT_PY_RUNNER_SHA`**
