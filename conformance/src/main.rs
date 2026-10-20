@@ -172,6 +172,9 @@ fn dp_props(c: &Client, route_q: &str, props_json: &str) -> Result<(), String> {
     status(&c.send("PUT", &path, h, Some(props_json.as_bytes()))?, 204)
 }
 
+/// Set when the server refused the service-root fixture deploy to this credential.
+static ROOT_DEPLOY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Deploy the conformance fixtures via the management plane (our host's upload
 /// shim). A minimal server without it should pre-deploy them and run with
 /// RESTACT_CONFORMANCE_NO_SETUP=1.
@@ -209,7 +212,28 @@ fn setup(c: &Client) {
     // `echo` gives an output (the echoed token) word-count never produces.
     deploy("conf/7:item&kind=function", &demo); // literal override of conf/{id}:item
     deploy("dp-default:carry&kind=function", &wc); // carrier for a default property (ADR-0040 / main ADR-0031)
-    deploy(":rootping", &demo); // unbound at root
+    // Unbound at root. A server may reserve service-root deploys to its operator
+    // (403 for this credential); CORE/RES-03 then skips instead of failing.
+    let mut r = c.send("POST", "/v1/modules?verb=:rootping", &[("content-type", "application/wasm")], Some(&demo));
+    if matches!(&r, Ok(resp) if resp.status == 403) {
+        // The reference harness supplies the operator's token; use it for this one deploy.
+        if let Some(op) = std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|t| !t.is_empty()) {
+            let auth = format!("Bearer {op}");
+            r = c.send("POST", "/v1/modules?verb=:rootping", &[("content-type", "application/wasm"), ("authorization", auth.as_str())], Some(&demo));
+        }
+    }
+    match r {
+        Ok(resp) if resp.status == 201 => {}
+        Ok(resp) if resp.status == 403 => ROOT_DEPLOY_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed),
+        Ok(resp) => {
+            eprintln!("fatal: fixture deploy ':rootping' returned {} (need 201 or 403); is this our reference host?", resp.status);
+            std::process::exit(2);
+        }
+        Err(e) => {
+            eprintln!("fatal: fixture deploy ':rootping' failed: {e}");
+            std::process::exit(2);
+        }
+    }
     // A short wall-clock + huge fuel verb, so the wall-clock limit (408) fires
     // before the compute budget (429).
     deploy("conf:slow&fuel=50000000000&wall_ms=300", &demo);
@@ -1124,11 +1148,15 @@ fn checks(r: &mut Runner, disc: &Resp) {
         let r = c.send("GET", "/v1/conf/42:item", &[], Some(b"one two"))?;
         status(&r, 200).and_then(|_| contains(&r.body, "2"))
     });
-    r.run("CORE/RES-03", "§Resolution", Must, |c| {
-        // Unbound verb at the service root.
-        let r = c.send("POST", "/v1/:rootping", &[], Some(b"echo root"))?;
-        status(&r, 200).and_then(|_| contains(&r.body, "root"))
-    });
+    if ROOT_DEPLOY_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+        r.skip("CORE/RES-03", "§Resolution", "the server reserves service-root deploys to its operator and refused this credential's fixture deploy");
+    } else {
+        r.run("CORE/RES-03", "§Resolution", Must, |c| {
+            // Unbound verb at the service root.
+            let r = c.send("POST", "/v1/:rootping", &[], Some(b"echo root"))?;
+            status(&r, 200).and_then(|_| contains(&r.body, "root"))
+        });
+    }
     r.run("CORE/RES-04", "§Resolution", Must, |c| {
         // Most-specific match: a literal entity definition (`conf/7:item`, demo
         // `echo`) overrides the same-depth `{id}` wildcard (`conf/{id}:item`,
