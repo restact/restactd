@@ -22,15 +22,13 @@ ARG WITH_JS=true
 ARG WITH_PY=true
 
 # clang/llvm + curl/xz: the JS runner's rquickjs `bundled` build downloads a
-# WASI SDK and compiles QuickJS from C. git: the Python runner fetches the
-# pinned `monty` git dependency at build time.
+# WASI SDK and compiles QuickJS from C.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         clang \
         llvm \
         curl \
         xz-utils \
         pkg-config \
-        git \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -84,7 +82,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
          /out/examples/js-runner/target/wasm32-wasip2/release/ ; \
     fi
 
-# 4) Python runner (pure Rust; fetches the pinned monty git dep). ADR-0025.
+# 4) Python runner (pure Rust; fetches the pinned monty crate from crates.io). ADR-0025.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     if [ "$WITH_PY" = "true" ]; then \
       bash scripts/build-py-runner.sh && \

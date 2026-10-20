@@ -800,6 +800,10 @@ struct ObjData {
     /// writer is the PENDING CREATOR and resolves as the object's ACL `owner` for
     /// every buffered check of this invocation (ADR-0112 D5), not just the first write.
     pending_create: bool,
+    /// Holder-admitted inherited values for this frame's principal (ADR-0112
+    /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
+    /// size, never `final`-present: only `get` reads it.
+    inherited: BTreeMap<String, String>,
 }
 
 /// One foreign object's buffered state (ADR-0046).
@@ -981,7 +985,14 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             return Ok(());
                         }
                     }
-                    for name in &d.wrote_instance {
+                    // M7 (restact#295): phase 1 decides every written name against the
+                    // UNMODIFIED fresh reload, in sorted order, so the outcome does not
+                    // depend on hash iteration order or on an earlier write's effect on a
+                    // later `prop:` ACL. Phase 2 folds the admitted pairs in.
+                    let mut written: Vec<&String> = d.wrote_instance.iter().collect();
+                    written.sort();
+                    let mut admitted: Vec<(String, String)> = Vec::new();
+                    for name in written {
                     if let Some(v) = d.instance_attrs.get(name) {
                         let prop = ctx.registry.resolve_property(&d.object_path, name);
                         // MOD-A3: re-check `final` (write-once) UNDER THE LOCK. The
@@ -1056,8 +1067,11 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                             }
                             continue;
                         }
-                        fresh.insert(name.clone(), v.clone());
+                        admitted.push((name.clone(), v.clone()));
                     }
+                }
+                for (n, v) in admitted {
+                    fresh.insert(n, v);
                 }
                 // ADR-0111 D1 / restact#254 F1: a bound `set` that CREATES the object
                 // records the frame's principal as owner, exactly as a foreign
@@ -1066,6 +1080,19 @@ fn persist_object_data(ctx: &ExecCtx, d: &ObjData, principal: &Principal) {
                     fresh
                         .entry("$owner".to_string())
                         .or_insert_with(|| principal.label().to_string());
+                }
+                // M1c (restact#295): the per-object size caps, on the merged result
+                // (including the stamped `$owner`), checked before anything is
+                // written; over the caps the whole commit drops, like the other
+                // best-effort refusals (no hook fires).
+                if let Err(e) = data::check_object_size(&fresh) {
+                    let object_path_esc = crate::egress::escape_field(&d.object_path);
+                    tracing::warn!(
+                        target: crate::telemetry::facade::TARGET_GUEST_WASM,
+                        "warning: dropped bound object.set write to '{}' (it exceeds the per-object size limits: {e})",
+                        object_path_esc
+                    );
+                    return Ok(());
                 }
                 // ADR-0100 D4: `restact.store.op` (`op="put"`) around the
                 // bound instance's buffered `object.set` best-effort commit — a
@@ -1760,6 +1787,10 @@ impl HostState {
         // Size caps against the candidate post-merge view.
         let mut candidate = buf.attrs.clone();
         candidate.insert(name.clone(), value.clone());
+        // M1b: a create also stamps `$owner` at commit; count it now.
+        if buf.pending_create && !candidate.contains_key("$owner") {
+            candidate.insert("$owner".to_string(), self.principal.label().to_string());
+        }
         if let Err(e) = data::check_object_size(&candidate) {
             return Err(invoke_error_to_ie(e));
         }
@@ -1820,6 +1851,7 @@ impl rest_act::plugin::object::Host for HostState {
             &d.object_path,
             &d.instance_attrs,
             &d.shared_attrs,
+            &d.inherited,
             &d.def_path,
             &self.principal,
             &name,
@@ -1876,8 +1908,16 @@ impl rest_act::plugin::object::Host for HostState {
                 // restact#262: the per-object size caps apply to a bound `set` at
                 // EVERY consistency level, at the call (same refusal as a foreign
                 // `set-at` and the data-plane PUT), so the guest sees the error.
-                if let Err(e) = data::check_object_size_with(&d.instance_attrs, Some((&name, &value)))
-                {
+                // M1b (restact#295): a create also stamps `$owner` at commit, so the
+                // call-time check counts it (the commit's check would otherwise drop
+                // a write the guest saw succeed).
+                let stamp = d.pending_create.then(|| self.principal.label().to_string());
+                let sized = data::check_object_size_stamped(
+                    &d.instance_attrs,
+                    Some((&name, &value)),
+                    stamp.as_deref(),
+                );
+                if let Err(e) = sized {
                     return Err(invoke_error_to_ie(e));
                 }
                 d.instance_attrs.insert(name.clone(), value);
@@ -2944,25 +2984,29 @@ fn load_object_snapshot(
     keys.sort();
     let locks: Vec<_> = keys.iter().map(|k| ctx.lock_for(k)).collect();
     let guards: Vec<_> = locks.iter().map(|l| l.lock_safe()).collect();
-    let mut instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
-    // C1: taken BEFORE inheritance seeding, which makes the map non-empty.
+    let instance_attrs = ctx.store.get_attrs(&instance_key).unwrap_or_default();
+    // C1: the stored attrs only; inherited values are kept apart in `inherited`.
     let pending_create = instance_attrs.is_empty();
     let shared_attrs = if needs_shared {
         ctx.store.get_attrs(&shared_key).unwrap_or_default()
     } else {
         BTreeMap::new()
     };
-    // Value inheritance (ADR-0031): seed each `inherit` property the verb declares
-    // that this concrete object lacks locally from the nearest ancestor's value (then
-    // the declared default). Ancestor reads touch DIFFERENT keys; no lock is held
-    // across the guest run — the snapshot-phase load preserves deadlock-safety.
+    // Value inheritance (ADR-0031, ADR-0112 Amendment): for each property the verb
+    // declares that this concrete object lacks locally, and whose declaration in
+    // effect at the object is `inherit`, keep the nearest ancestor value the caller
+    // could read on that ancestor. Defaults are never seeded. Ancestor reads touch
+    // DIFFERENT keys; no lock is held across the guest run.
+    let mut inherited = BTreeMap::new();
     for p in &dv.data_properties {
-        if p.inherit && p.scope != PropScope::Shared && !instance_attrs.contains_key(&p.name) {
-            // F10 (ruling 130): the holding ancestor must be readable by the
-            // runs-as principal.
-            if let Some(v) = ctx.inherited_value_for(&instance_key, &p.name, &p.default, principal)
-            {
-                instance_attrs.insert(p.name.clone(), v);
+        if p.scope == PropScope::Shared || instance_attrs.contains_key(&p.name) {
+            continue;
+        }
+        if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
+            if resolved.inherit && resolved.scope != PropScope::Shared {
+                if let Some(v) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
+                    inherited.insert(p.name.clone(), v);
+                }
             }
         }
     }
@@ -2976,6 +3020,7 @@ fn load_object_snapshot(
         wrote_shared: HashSet::new(),
         foreign: BTreeMap::new(),
         pending_create,
+        inherited,
     }
 }
 

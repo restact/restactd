@@ -92,6 +92,13 @@ held), and the verb path **seeds them into the snapshot** in `invoke_core` — d
 phase, before the guest runs — so `object.get`/`get-at` return the same values without making the pure
 `prop_read` decision logic store-aware. This preserves ADR-0023's deadlock-safety rule.
 
+*Note (2026-10-19, ADR-0112 Amendment, restact#407): `inherited_value_for` is replaced by a walk
+that evaluates the member ACL at the ancestor holding the value. The verb snapshot no longer seeds
+inherited values or defaults into the object's attributes. It keeps holder-admitted values in a
+separate map, and the bound `get` falls back to the gated default as before. Where this ADR names
+`inherited_value_for` or snapshot seeding (here, Rationale, Consequences), it describes the code
+before that amendment.*
+
 **Existence is "has its own stored data"; inheritance only *enriches* an existing object.** An object
 exists on the data plane iff it has its own stored attributes (the same notion as `GET /v1`).
 Inheritance fills unset declared properties on objects that already exist; it must **never** make a

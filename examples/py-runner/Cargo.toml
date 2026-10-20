@@ -12,15 +12,21 @@ wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
 # interpreter — no CPython, no C — so unlike the JS runner's QuickStarts there is
 # no WASI-SDK / C cross-compile step.
 #
-# monty is NOT published on crates.io (the crates.io `monty` is a placeholder
-# stub), so it is pinned to an exact git commit. This is the untrusted-Python
-# TCB: the dep tree must be reproducible (the runner's content hash is its
-# identity — see the committed Cargo.lock) and the commit is SHA-pinnable by the
-# host via RESTACT_PY_RUNNER_SHA. Bumping the rev is a deliberate TCB change.
-monty = { git = "https://github.com/pydantic/monty", rev = "03532a234198256bcd59ddfe7fa1017026d12f61" }
-# Renders a returned dict/list/number to JSON via monty's `JsonMontyObject`
-# serialize wrapper (monty has no built-in json.dumps over `MontyObject`).
-serde_json = { version = "1", default-features = false, features = ["alloc"] }
+# monty comes from crates.io, pinned to an exact version with `=`. This is the
+# untrusted-Python TCB: the dep tree must be reproducible (the runner's content
+# hash is its identity — see the committed Cargo.lock) and the runner is
+# SHA-pinnable by the host via RESTACT_PY_RUNNER_SHA. Bumping the version is a
+# deliberate TCB change.
+monty = "=1.1.0"
+# monty's value, limit and exception types live in monty-types; monty-alloc is
+# the counting global allocator its `max_memory` limit reads. All three are
+# pinned to the same exact version.
+monty-types = "=1.1.0"
+monty-alloc = "=1.1.0"
+serde = { version = "1", default-features = false }
+# Renders a returned value to JSON through the runner's own `Json` serializer over
+# monty's value graph (monty 1.1.0 ships no JSON renderer for returned values).
+serde_json = { version = "1", default-features = false, features = ["std", "arbitrary_precision"] }
 
 [lib]
 crate-type = ["cdylib"]

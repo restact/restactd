@@ -21263,3 +21263,377 @@ fn native_publish_of_a_malformed_name_leaves_nothing_on_the_bus() {
     let names: Vec<&str> = ring.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, vec!["ok-name"], "only the well-formed event is retained");
 }
+
+// ======================================================================
+// restact#407 (= #295 M10) + #295 M1/M3/M7/M9 over HTTP, JS verbs, both consistency
+// modes: an inherited value is gated at the HOLDING ancestor (ADR-0112 amendment),
+// never at the inheriting child. RED tests say so in their doc comment.
+// ======================================================================
+
+const HB407_PROPS: &str = r#"[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+const HB407_NOOP: &str = r#"function invoke(i){ return "decl"; }"#;
+
+/// Alice owns holder `ih` (`sec` owner-only, `pub` public) and the probe `ih/{id}:rd`.
+async fn hb_407_setup(st: &Arc<AppState>, alice: &str) {
+    hb_c1_deploy(st, alice, "ih:decl", HB407_NOOP, HB407_PROPS).await;
+    assert_eq!(
+        put_json_as(st, "/v1/ih", alice, br#"{"sec":"S3CRET","pub":"OPEN"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    hb_c1_deploy(
+        st,
+        alice,
+        "ih/{id}:rd",
+        r#"function invoke(i){ return String(obj.get("sec"))+"|"+String(obj.get("pub")); }"#,
+        HB407_PROPS,
+    )
+    .await;
+}
+
+/// RED on 758ce3b, both modes: bob is only the pending creator of `ih/7`, yet the
+/// snapshot seeds alice's `read:[owner]` `sec` where he counts as the owner.
+async fn hb_407_bound_get_absent_child(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    hb_407_setup(&st, &alice).await;
+    let (s, b) = post_as(&st, "/v1/ih/7:rd", &bob, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("OPEN"), "vacuity: the public inherited value reads: {b}");
+    assert!(!b.contains("S3CRET"), "bob must not read alice's owner-only value: {b}");
+    let (s, b) = post_as(&st, "/v1/ih/7:rd", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("S3CRET"), "alice reads her own value: {b}");
+}
+
+#[tokio::test]
+async fn hb_407_bound_get_absent_child_conditional() {
+    hb_407_bound_get_absent_child(false).await;
+}
+
+#[tokio::test]
+async fn hb_407_bound_get_absent_child_atomic_invocation() {
+    hb_407_bound_get_absent_child(true).await;
+}
+
+/// RED on 758ce3b: bob owns the child `ih/8`, so `read:[owner]` evaluated against it
+/// admits him to the holder's value.
+#[tokio::test]
+async fn s407_js_data_plane_child_owned() {
+    let Some(st) = hb_c1_state(false) else { return };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    hb_407_setup(&st, &alice).await;
+    assert_eq!(put_json_as(&st, "/v1/ih/8", &bob, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    let (s, b) = get_as(&st, "/v1/ih/8", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("OPEN"), "vacuity: {b}");
+    assert!(!b.contains("S3CRET"), "owning the child must not unlock the holder's value: {b}");
+    let (_, b) = get_as(&st, "/v1/ih/8", &alice).await;
+    assert!(b.contains("S3CRET"), "alice reads it through bob's child (never more than her read of ih): {b}");
+}
+
+/// RED on 758ce3b in BOTH modes: `set-at` creates `ih/9` as bob, then `get-at` evaluates
+/// the ACL against that new child. (Conditional: the set-at commits first. Atomic: the
+/// foreign buffer is `pending_create`.)
+async fn hb_407_foreign_get_at_new_child(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    hb_407_setup(&st, &alice).await;
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "ihx:go",
+        r#"function invoke(i){ obj.setAt("ih/9","x","1"); return String(obj.getAt("ih/9","sec")); }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/ihx:go", &bob, b"ih/9").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(!b.contains("S3CRET"), "a child bob just created must not unlock the holder: {b}");
+}
+
+#[tokio::test]
+async fn hb_407_foreign_get_at_new_child_conditional() {
+    hb_407_foreign_get_at_new_child(false).await;
+}
+
+#[tokio::test]
+async fn hb_407_foreign_get_at_new_child_atomic_invocation() {
+    hb_407_foreign_get_at_new_child(true).await;
+}
+
+/// RED on 758ce3b (#407 on the `set-at-if` compare path, NOT #295 M3c): bob owns
+/// `ih/8`, and the compare sees the holder's `sec`, so a guess matches. Conditional
+/// only: the atomic level refuses `setAtIf`.
+#[tokio::test]
+async fn s407_js_set_at_if_is_no_oracle() {
+    let Some(st) = hb_c1_state(false) else { return };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    hb_407_setup(&st, &alice).await;
+    assert_eq!(put_json_as(&st, "/v1/ih/8", &bob, br#"{"x":"1"}"#).await, StatusCode::NO_CONTENT);
+    hb_c1_deploy(
+        &st,
+        &bob,
+        "ih/8:guess",
+        r#"function invoke(i){ try { obj.setAtIf("ih/8","sec","v","S3CRET"); return "matched"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/ih/8:guess", &bob, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("refused:"), "the intercept must fire, with a refusal: {b}");
+    assert!(!b.contains("matched"), "the compare observed the holder's value: {b}");
+    hb_c1_deploy(
+        &st,
+        &bob,
+        "ih/8:absent",
+        r#"function invoke(i){ try { obj.setAtIf("ih/8","sec","v",undefined); return "matched"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/ih/8:absent", &bob, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("matched"), "expecting absent matches what bob sees: {b}");
+}
+
+/// RED on 758ce3b (#295 M1a): the seeded 700 KB holder value counts toward the child's
+/// size cap, so a 400 KB own write is refused. Each value alone is under 1 MiB; the sum
+/// is over.
+async fn hb_407_m1a(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    let blob = r#"{"name":"blob","inherit":true,"acl":{"read":["public"],"write":["owner"]}}"#;
+    hb_c1_deploy(&st, &alice, "big:decl", HB407_NOOP, &format!("[{blob}]")).await;
+    let body = format!(r#"{{"blob":"{}"}}"#, "z".repeat(700_000));
+    assert_eq!(put_json_as(&st, "/v1/big", &alice, body.as_bytes()).await, StatusCode::NO_CONTENT);
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "big/{id}:fill",
+        r#"function invoke(i){ obj.set("mine","y".repeat(400000)); return "ok"; }"#,
+        &format!(r#"[{blob},{{"name":"mine"}}]"#),
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/big/1:fill", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "an inherited value is not the child's state: {}", &b[..b.len().min(300)]);
+    assert!(b.contains("ok"), "{}", &b[..b.len().min(300)]);
+}
+
+#[tokio::test]
+async fn hb_407_m1a_inherited_values_do_not_count_toward_the_size_cap_conditional() {
+    hb_407_m1a(false).await;
+}
+
+#[tokio::test]
+async fn hb_407_m1a_inherited_values_do_not_count_toward_the_size_cap_atomic_invocation() {
+    hb_407_m1a(true).await;
+}
+
+/// RED on 758ce3b (#295 M1b): the call-time cap ignores the `$owner` the creating write
+/// stamps, so the 1024th key is admitted and the commit then overshoots.
+async fn hb_407_m1b(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "cap/{id}:fill",
+        r#"function invoke(i){ var n=0; try { for(;n<1024;n++){ obj.set("k"+n,"v"); } } catch(e){ return "failed at "+n; } return "all"; }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/cap/1:fill", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("failed at 1023"), "the stamped $owner takes the 1024th key: {b}");
+    let (s, d) = get_as(&st, "/v1/cap/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    let v: serde_json::Value = serde_json::from_str(&d).expect("json");
+    assert_eq!(v.as_object().map(|m| m.len()), Some(1023), "{}", &d[..d.len().min(200)]);
+}
+
+#[tokio::test]
+async fn hb_407_m1b_call_time_cap_counts_the_stamped_owner_conditional() {
+    hb_407_m1b(false).await;
+}
+
+#[tokio::test]
+async fn hb_407_m1b_call_time_cap_counts_the_stamped_owner_atomic_invocation() {
+    hb_407_m1b(true).await;
+}
+
+/// PIN (#295 M1b, foreign path): a FOREIGN `set-at` that creates the object also
+/// stamps `$owner` at commit, so the call-time cap must count it. Without the count the
+/// 1024th key succeeds at the call and the whole write set is then discarded at commit.
+/// Mutation check: removing the `$owner` count in `buffer_foreign_set` turns the atomic
+/// leg RED.
+async fn hb_407_m1b_foreign(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "fcap/{id}:fill",
+        r#"function invoke(i){ var n=0; try { for(;n<1024;n++){ obj.setAt("fcapt/1","k"+n,"v"); } } catch(e){ return "failed at "+n; } return "all"; }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/fcap/1:fill", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("failed at 1023"), "the stamped $owner takes the 1024th key at the call: {b}");
+    let (s, d) = get_as(&st, "/v1/fcapt/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "the 1023 admitted writes commit: {d}");
+    let v: serde_json::Value = serde_json::from_str(&d).expect("json");
+    assert_eq!(v.as_object().map(|m| m.len()), Some(1023), "{}", &d[..d.len().min(200)]);
+}
+
+#[tokio::test]
+async fn hb_407_m1b_foreign_create_cap_counts_the_stamped_owner_conditional() {
+    hb_407_m1b_foreign(false).await;
+}
+
+#[tokio::test]
+async fn hb_407_m1b_foreign_create_cap_counts_the_stamped_owner_atomic_invocation() {
+    hb_407_m1b_foreign(true).await;
+}
+
+/// PIN (#295 M3b, F1): a bound `get` reads as the OBJECT's owner, not the declaring
+/// verb's. Carol declares `pub` (`read:[owner]`, `write:[public]`) but alice owns `f1b/1`.
+async fn hb_407_m3b(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let (alice, carol) = (tok("alice"), tok("carol"));
+    hb_c1_deploy(
+        &st,
+        &carol,
+        "f1b/{id}:rd",
+        r#"function invoke(i){ return String(obj.get("pub")); }"#,
+        r#"[{"name":"pub","acl":{"read":["owner"],"write":["public"]}}]"#,
+    )
+    .await;
+    assert_eq!(put_json_as(&st, "/v1/f1b/1", &alice, br#"{"pub":"hidden"}"#).await, StatusCode::NO_CONTENT);
+    let (s, b) = post_as(&st, "/v1/f1b/1:rd", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("hidden"), "the object's owner reads it: {b}");
+    let (s, b) = post_as(&st, "/v1/f1b/1:rd", &carol, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(!b.contains("hidden"), "the declaring verb's owner is not the object's owner: {b}");
+}
+
+#[tokio::test]
+async fn hb_407_m3b_f1_bound_get_reads_as_the_objects_owner_conditional() {
+    hb_407_m3b(false).await;
+}
+
+#[tokio::test]
+async fn hb_407_m3b_f1_bound_get_reads_as_the_objects_owner_atomic_invocation() {
+    hb_407_m3b(true).await;
+}
+
+/// PIN (#295 M9): the atomic foreign buffer reads a pending create back through
+/// `get-at` for an `owner`-read declared member.
+#[tokio::test]
+async fn c1_atomic_foreign_get_at_reads_back_a_pending_create() {
+    let Some(st) = hb_c1_state(true) else { return };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "pg/{id}:decl",
+        HB407_NOOP,
+        r#"[{"name":"s","acl":{"read":["owner"],"write":["owner"]}}]"#,
+    )
+    .await;
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "pgo:go",
+        r#"function invoke(i){ obj.setAt("pg/1","s","mine"); return String(obj.getAt("pg/1","s")); }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/pgo:go", &bob, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("mine"), "{b}");
+}
+
+/// RED on 758ce3b, both modes (HTTP twin of unit A14 (a)+(b)): `prop:blocked` in bob's
+/// own declaration at `po/c` must not match against the child's `blocked=bob`, nor
+/// against a holder member bob cannot read. Each plane's body is byte-identical across
+/// the `blocked=bob` and `blocked=carol` runs and never shows `OPEN`.
+async fn hb_407_prop_oracle_run(atomic: bool, blocked: &str) -> (String, String) {
+    let Some(st) = hb_c1_state(atomic) else { return (String::new(), String::new()) };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "po:decl",
+        HB407_NOOP,
+        r#"[{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}},{"name":"blocked","acl":{"read":["owner"],"write":["owner"]}}]"#,
+    )
+    .await;
+    let body = format!(r#"{{"pub":"OPEN","blocked":"{blocked}"}}"#);
+    assert_eq!(put_json_as(&st, "/v1/po", &alice, body.as_bytes()).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        put_json_as(&st, "/v1/po/c", &bob, br#"{"x":"1","blocked":"bob"}"#).await,
+        StatusCode::NO_CONTENT
+    );
+    hb_c1_deploy(
+        &st,
+        &bob,
+        "po/c:steal",
+        r#"function invoke(i){ return String(obj.get("pub")); }"#,
+        r#"[{"name":"pub","inherit":true,"acl":{"read":["prop:blocked"],"write":["owner"]}}]"#,
+    )
+    .await;
+    let (s, data) = get_as(&st, "/v1/po/c", &bob).await;
+    assert_eq!(s, StatusCode::OK, "{data}");
+    assert!(data.contains(r#""x":"1""#), "vacuity: the child reads: {data}");
+    let (s, verb) = post_as(&st, "/v1/po/c:steal", &bob, b"").await;
+    assert_eq!(s, StatusCode::OK, "{verb}");
+    (data, verb)
+}
+
+async fn hb_407_prop_oracle(atomic: bool) {
+    if hb_c1_state(atomic).is_none() {
+        return;
+    }
+    let (d1, v1) = hb_407_prop_oracle_run(atomic, "bob").await;
+    let (d2, v2) = hb_407_prop_oracle_run(atomic, "carol").await;
+    assert!(!d1.contains("OPEN") && !d2.contains("OPEN"), "data plane showed pub: {d1} / {d2}");
+    assert!(!v1.contains("OPEN") && !v2.contains("OPEN"), "verb plane showed pub: {v1} / {v2}");
+    assert_eq!(d1, d2, "data plane differs with a member bob cannot read");
+    assert_eq!(v1, v2, "verb plane differs with a member bob cannot read");
+}
+
+#[tokio::test]
+async fn hb_407_prop_oracle_is_closed_on_both_planes_conditional() {
+    hb_407_prop_oracle(false).await;
+}
+
+#[tokio::test]
+async fn hb_407_prop_oracle_is_closed_on_both_planes_atomic_invocation() {
+    hb_407_prop_oracle(true).await;
+}
+
+/// PIN (#295 M3c): a declared `write:[public]` does not widen the object's own write
+/// policy through `set-at-if`. The expected value is what bob reads, so the CAS passes
+/// and the write gate decides. Conditional only: the atomic level refuses `setAtIf`.
+/// Mutation check: skip `check_object_write` for a `Cas` precondition and see it RED.
+#[tokio::test]
+async fn hb_m295_m3c_js_set_at_if_does_not_widen() {
+    let Some(st) = hb_c1_state(false) else { return };
+    let (alice, bob) = (tok("alice"), tok("bob"));
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "nw/{id}:cas",
+        r#"function invoke(i){ try { obj.setAtIf("nw/1","pub","x",obj.getAt("nw/1","pub")); return "wrote"; } catch(e){ return "refused:"+String(e&&e.message); } }"#,
+        r#"[{"name":"pub","acl":{"read":["public"],"write":["public"]}}]"#,
+    )
+    .await;
+    assert_eq!(put_json_as(&st, "/v1/nw/1", &alice, br#"{"pub":"orig"}"#).await, StatusCode::NO_CONTENT);
+    let (s, b) = post_as(&st, "/v1/nw/1:cas", &bob, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("refused:"), "bob is refused: {b}");
+    assert!(b.to_lowercase().contains("forbidden"), "with the forbidden code: {b}");
+    let (_, d) = get_as(&st, "/v1/nw/1", &alice).await;
+    assert!(d.contains("orig") && !d.contains("\"x\""), "the value is untouched: {d}");
+}

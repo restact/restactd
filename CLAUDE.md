@@ -68,9 +68,9 @@ one.
   text/javascript` → 415).
 - **The Python tier** (ADR-0025) is the same shape: the trusted **monty** runner component
   (`examples/py-runner/`) is built once with `scripts/build-py-runner.sh` (needs `cargo-component`;
-  pure Rust — no WASI SDK / C — but fetches the pinned `monty` git dep). monty is **git-only** (pinned
-  by exact `rev` in `examples/py-runner/Cargo.toml` + committed `Cargo.lock`; the crates.io `monty` is
-  a stub). A fresh checkout that skips it just starts without the Python tier (`PUT text/x-python` →
+  pure Rust — no WASI SDK / C — but fetches the pinned `monty` crate). monty comes from crates.io, pinned
+  to an exact version (`=1.1.0` in `examples/py-runner/Cargo.toml`, with `monty-types` and
+  `monty-alloc` at the same version, + committed `Cargo.lock`). A fresh checkout that skips it just starts without the Python tier (`PUT text/x-python` →
   415). The runner has no Python preamble — `log`/`compose` are monty external functions and `obj`
   (the `object` capability) and `caller` (the ambient `identity` capability, ADR-0027:
   `caller.subject()`/`is_anonymous()`/`roles()`/`scopes()`/`groups()`/`claim()`) are host dataclasses whose
@@ -110,7 +110,7 @@ python3 openapi/scripts/validate.py                      # x-restact schema + ex
 ./scripts/plugins-e2e.sh        # agent-plugin helper scripts driven end-to-end against a local host (auth + strict binding; needs the JS runner) — `make plugins-e2e`
 ./scripts/build-examples.sh     # build the Rust example verbs (render-html, obj-probe, …) via cargo-component, + the restact-sdk examples (word-count-sdk/summarize-sdk) via plain `cargo build --target wasm32-wasip2` (ADR-0036)
 ./scripts/build-js-runner.sh    # build the trusted QuickJS runner component for the JS tier (cargo-component; fetches a WASI SDK)
-./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty git dep)
+./scripts/build-py-runner.sh    # build the trusted monty runner component for the Python tier (cargo-component; pure Rust, fetches the pinned monty crate)
 ./scripts/seed-docs.sh          # over REST: PUT docs/*.md as object data + deploy docs:renderHTML
 make mcp-black-box              # verbsmith MCP bridge's thirteen milestone black-box suites (mcp/scripts/m0..m10); needs the JS runner
 ```

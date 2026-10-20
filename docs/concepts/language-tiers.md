@@ -30,9 +30,10 @@ A Python verb defines `def invoke(input)`. It is interpreted by monty, a Python 
 What runs, checked against the pinned runner:
 
 - Works: functions, lambdas, default arguments, `*args` and `**kwargs` parameters, decorators, `global` and `nonlocal`, comprehensions (list, dict, set) and generator expressions, f-strings with format specs and `!r`, `try`/`except`/`else`/`finally`, `raise ... from`, `assert`, the walrus operator, type annotations, slicing, big integers, and `async def` with `await`, `asyncio.run` and `asyncio.gather`.
-- Rejected at upload with `422 invalid-source`: `class` definitions, `yield` (generator functions) and `match` statements.
-- Missing: `str.format` and `%` formatting with a tuple raise `script-error`. Use f-strings.
-- Imports: `json`, `re`, `math`, `sys`, `typing`, `asyncio` and `datetime.date` work. `os`, `pathlib` and `datetime.datetime.now` import, but anything that touches the operating system fails with `script-error: unsupported operation (os/filesystem)`, and so does `open`. Other modules, for example `time`, `socket`, `subprocess`, `collections`, `itertools`, `functools`, `random` and `hashlib`, fail with `ModuleNotFoundError`. There are no third-party packages.
+- Also works: `class` definitions, `%` formatting and `str.format`.
+- Rejected at upload with `422 invalid-source`: `yield` (generator functions) and `match` statements.
+- Imports: `json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime` values and `random` after an explicit `random.seed(n)` work. The clock and sleep (`time.time`, `time.sleep`, `datetime.datetime.now`), unseeded `random` and `open` fail with `script-error: unsupported operation (os/filesystem)`. Other modules, for example `socket`, `subprocess` and `hashlib`, fail with `ModuleNotFoundError`. There are no third-party packages.
+- `eval()` and `exec()` run inside the same sandbox, with the script's own names and limits. Never pass caller input to them: the code would run with the verb's authority, including `runs_as=owner`.
 - Exceptions: you can catch builtin exceptions, including `RecursionError`. An uncaught one returns `422 script-error` with the traceback.
 - Limits: recursion is capped at 1000 frames and the heap at 24 MiB. Exceeding the heap raises `MemoryError`.
 
