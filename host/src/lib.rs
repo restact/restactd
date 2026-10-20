@@ -2587,6 +2587,9 @@ pub(crate) fn env_switch(key: &str) -> Result<bool, String> {
 /// an empty/blank secret or identity header name) refuses boot, and so does a
 /// roles/scopes/groups header without the identity header that gives it meaning.
 /// Returns the HS256 secret.
+/// restact#433: the minimum HS256 secret length in bytes (RFC 7518 section 3.2).
+const HS256_MIN_SECRET_BYTES: usize = 32;
+
 fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
     const SIBLINGS: [&str; 3] = [
         "RESTACT_TRUSTED_ROLES_HEADER",
@@ -2596,6 +2599,13 @@ fn check_auth_env() -> Result<Option<Vec<u8>>, String> {
     let secret = env_set("RESTACT_JWT_SECRET")?;
     if secret.as_deref().is_some_and(|s| s.trim().is_empty()) {
         return Err("RESTACT_JWT_SECRET is set but empty; unset it or give it a value".into());
+    }
+    if let Some(s) = secret.as_deref() {
+        if s.len() < HS256_MIN_SECRET_BYTES {
+            return Err(format!(
+                "RESTACT_JWT_SECRET is too short: an HS256 secret must be at least {HS256_MIN_SECRET_BYTES} bytes (the hash output size); generate one with `openssl rand -hex 32`"
+            ));
+        }
     }
     let identity = env_set("RESTACT_TRUSTED_IDENTITY_HEADER")?;
     if identity.as_deref().is_some_and(|s| s.trim().is_empty()) {
