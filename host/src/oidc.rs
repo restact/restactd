@@ -415,7 +415,7 @@ impl OidcVerifier {
         validation.required_spec_claims =
             ["exp", "iss", "aud"].iter().map(|s| s.to_string()).collect::<HashSet<String>>();
 
-        let data = decode::<serde_json::Value>(token, &*key, &validation)
+        let data = decode::<serde_json::Value>(token, &key, &validation)
             .map_err(|e| OidcError::Verify(e.to_string()))?;
         let claims = data.claims;
 
