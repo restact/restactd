@@ -728,8 +728,8 @@ jobs:
       # (the TCB) separately against the same config.
       - name: deny — js-runner TCB
         run: cargo deny --manifest-path examples/js-runner/Cargo.toml check --config deny.toml
-      # Likewise the py-runner (monty TCB). Its deny config allows the pinned monty
-      # git source (ADR-0025); see deny.toml [sources.allow-git].
+      # Likewise the py-runner (monty TCB, from crates.io since restact#208): its
+      # advisories, licenses and sources are checked against the same deny.toml.
       - name: deny — py-runner TCB
         run: cargo deny --manifest-path examples/py-runner/Cargo.toml check --config deny.toml
       # The restact-sdk (ADR-0036) is workspace-excluded too; audit its wit-bindgen

@@ -25,12 +25,12 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # here only with a written justification when a fix is genuinely unavailable.
 ignore = [
     # UNMAINTAINED (not a vulnerability), pulled in only by the Python runner's
-    # TCB tree: monty 0.0.18 → postcard → heapless 0.7 → atomic-polyfill. We do
-    # not control monty's transitive deps; this clears when monty (pre-1.0) bumps
+    # TCB tree: monty 1.1.0 → postcard → heapless 0.7 → atomic-polyfill. We do
+    # not control monty's transitive deps; this clears when monty bumps
     # heapless to ≥0.8 (which drops atomic-polyfill for portable-atomic). The
     # wasmtime sandbox contains any runner defect to the guest. Tracked with the
     # monty advisory watch, restact#208 (ADR-0025). Revisit on each monty
-    # `rev` bump — drop this once the dependency is gone. NOTE: because this
+    # version bump (restact#453 tracks 1.2.x) — drop this once the dependency is gone. NOTE: because this
     # config is shared across scopes, the WORKSPACE run reports this entry as
     # `advisory-not-detected` — that warning is expected and does NOT mean the
     # entry is stale; it is matched by the py-runner scope
@@ -62,10 +62,14 @@ allow = [
     "Zlib",
     "BSL-1.0",
     "Unicode-3.0",
-    # Used only by the py-runner TCB scope (unicode_names2, via monty's pinned
-    # ruff parser) — the workspace run reports it `license-not-encountered`;
+    # Used only by the py-runner TCB scope (unicode_names2, via monty's ruff
+    # parser) — the workspace run reports it `license-not-encountered`;
     # that warning is expected, not staleness.
     "Unicode-DFS-2016",
+    # minicbor / minicbor-serde, which monty-types 1.1.0 uses for its wire format
+    # (py-runner TCB scope only). Blue Oak Model License 1.0.0 is a permissive
+    # license (SPDX-listed), reviewed for restact#208.
+    "BlueOak-1.0.0",
     "Unlicense",
     # The Mozilla CA root bundle shipped by `webpki-roots` (pulled in by `ureq`'s
     # rustls TLS for the OIDC/JWKS HTTPS fetch, ADR-0026 Phase 2). CDLA-Permissive
@@ -90,13 +94,3 @@ wildcards = "warn"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# The Python runner's TCB (ADR-0025) depends on pydantic/monty, which is not yet
-# published to crates.io (the crates.io `monty` is a placeholder stub), and monty
-# in turn pins the Ruff parser via a git fork. Both are pinned by exact `rev` in
-# examples/py-runner/Cargo.lock — allow ONLY these two git sources, so any other
-# git dependency still trips `unknown-git = "deny"`. Used by the `deny — py-runner
-# TCB` CI step (the workspace tree has no git sources).
-allow-git = [
-    "https://github.com/pydantic/monty",
-    "https://github.com/samuelcolvin/ruff",
-]
