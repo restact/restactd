@@ -775,21 +775,26 @@ check_body "discovery advertises prop-matchers" "prop-matchers" "$B/.well-known/
 check_body "discovery advertises compose-patterns" "compose-patterns" "$B/.well-known/restact"
 check_body "discovery advertises runs-as-owner" "runs-as-owner" "$B/.well-known/restact"
 
-say "Live docs render (object capability + data plane + produces; bootstrap_docs)"
-if curl -gsf "$B/v1/docs/architecture" >/dev/null 2>&1; then
-  check_header "rendered docs are text/html" "text/html" -X GET "$B/v1/docs/architecture:renderHTML"
-  check_body   "rendered docs contain h1"    "<h1"        -X GET "$B/v1/docs/architecture:renderHTML"
+say "Docs render (object capability + data plane + produces; bootstrap_docs deploys docs:renderHTML/renderPDF)"
+# Renders a committed fixture of fixed size, never a live docs/*.md page, so a prose edit
+# can neither change this verdict nor push the render past the verb deadline (restact#372).
+RENDER_FIXTURE=scripts/fixtures/render-sample.md
+RENDER_DOC=$(python3 -c "import json,sys; print(json.dumps({'document': open(sys.argv[1]).read()}))" "$RENDER_FIXTURE" 2>/dev/null)
+if [ -n "$RENDER_DOC" ] && curl -gsf -o /dev/null -X PUT -H "$JA" -d "$RENDER_DOC" "$B/v1/docs/render-sample" \
+   && curl -gsf "$B/v1/docs/render-sample:renderHTML" >/dev/null 2>&1; then
+  check_header "rendered docs are text/html" "text/html" -X GET "$B/v1/docs/render-sample:renderHTML"
+  check_body   "rendered docs contain h1"    "<h1"        -X GET "$B/v1/docs/render-sample:renderHTML"
   # Review H-sec2: hardening headers + URL-scheme sanitization on rendered HTML.
-  check_header "render has nosniff"            "nosniff"  -X GET "$B/v1/docs/architecture:renderHTML"
-  check_header "render has CSP"                "content-security-policy" -X GET "$B/v1/docs/architecture:renderHTML"
+  check_header "render has nosniff"            "nosniff"  -X GET "$B/v1/docs/render-sample:renderHTML"
+  check_header "render has CSP"                "content-security-policy" -X GET "$B/v1/docs/render-sample:renderHTML"
   check_code "seed XSS doc -> 204"             204 -X PUT -H "$JA" -d '{"document":"[a](javascript:alert(1)) ![b](data:text/html,evil) [c](vbscript:x)"}' "$B/v1/docs/xss"
   check_body "dangerous URL schemes neutralized to #" 'href="#"' -X GET "$B/v1/docs/xss:renderHTML"
   check_body "no live javascript: scheme in output" 'src="#"' -X GET "$B/v1/docs/xss:renderHTML"
   # renderPDF: a second accessor on `docs` producing a different media type.
-  check_header "rendered PDF is application/pdf" "application/pdf" -X GET "$B/v1/docs/architecture:renderPDF"
-  check_body   "PDF output is a valid PDF"        "%PDF-1." -X GET "$B/v1/docs/architecture:renderPDF"
+  check_header "rendered PDF is application/pdf" "application/pdf" -X GET "$B/v1/docs/render-sample:renderPDF"
+  check_body   "PDF output is a valid PDF"        "%PDF-1." -X GET "$B/v1/docs/render-sample:renderPDF"
 else
-  echo "  (skip) docs not seeded — render-html wasm or docs/ unavailable"
+  echo "  (skip) docs renderer unavailable — render-html wasm not built or python3 missing"
 fi
 
 say "Discovery & OPTIONS"
