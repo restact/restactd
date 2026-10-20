@@ -5,7 +5,7 @@
 ```sh
 curl -gsS "$BASE/v1"                                   # first page
 curl -gsS "$BASE/v1?pageSize=50&pageToken=$NEXT"       # keyset pagination
-curl -gsS "$BASE/v1?prefix=library/book/"             # feature object-listing-prefix
+curl -gsS "$BASE/v1?prefix=library/book/"              # feature object-listing-prefix
 curl -gsS "$BASE/v1?filter=kind=note"                  # feature object-query
 curl -gsS "$BASE/v1?filter=kind=note&read_mask=title,kind"
 ```

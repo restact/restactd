@@ -1650,15 +1650,21 @@ mod tests {
             ("r7", "a"),
         ];
         let mut written: Vec<String> = Vec::new();
-        let outside = format!("{tag}x/r0"); // just past the prefix range, highest value
-        let result = (|| -> std::io::Result<Vec<String>> {
+        // Outside the prefix and highest-valued: a sibling after the range, and a row
+        // at exactly the exclusive upper bound (must be excluded).
+        let outside = format!("{tag}x/r0");
+        let bound = prefix_upper_bound(&format!("{tag}/")).expect("bound");
+        let result = (|| -> Result<Vec<String>, String> {
+            let io = |e: std::io::Error| e.to_string();
             for (name, k) in rows {
                 let path = format!("{tag}/{name}");
-                pg.store.put_attrs(&path, &attrs(k))?;
+                pg.store.put_attrs(&path, &attrs(k)).map_err(io)?;
                 written.push(path);
             }
-            pg.store.put_attrs(&outside, &attrs("z"))?;
-            written.push(outside.clone());
+            for extra in [&outside, &bound] {
+                pg.store.put_attrs(extra, &attrs("z")).map_err(io)?;
+                written.push(extra.clone());
+            }
             let mut got = Vec::new();
             let mut cursor = None;
             for _ in 0..20 {
@@ -1669,21 +1675,24 @@ mod tests {
                     limit: 2,
                     cursor: cursor.take(),
                     ..Default::default()
-                })?;
-                assert!(page.len() <= 2, "page over the limit: {}", page.len());
+                }).map_err(io)?;
+                if page.len() > 2 {
+                    return Err(format!("page over the limit: {}", page.len()));
+                }
                 got.extend(page.into_iter().map(|r| r.path));
                 match next {
                     Some(c) => cursor = Some(c),
                     None => return Ok(got),
                 }
             }
-            panic!("keyset paging did not terminate");
+            Err("keyset paging did not terminate".to_string())
         })();
         // The CI database is shared: always delete what this test wrote.
         for p in &written {
             let _ = pg.store.delete_attrs(p);
         }
         let got = result.expect("paged query");
+        assert!(!got.contains(&bound) && !got.contains(&outside), "rows past the bound leaked: {got:?}");
         let mut want: Vec<(&str, &str)> = rows.to_vec();
         want.sort_by(|a, b| b.1.cmp(a.1).then(b.0.cmp(a.0)));
         let want: Vec<String> = want.iter().map(|(n, _)| format!("{tag}/{n}")).collect();

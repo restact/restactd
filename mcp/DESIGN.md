@@ -1208,7 +1208,7 @@ bridge: PUT /v1/library/book/1 (JSON body) -> 204 -> success result naming the p
 ### Recorded residuals
 
 - **A prefix tail is still matched bridge-side (D16).** Past the last `/` the bridge filters one host
-  page at a time, so a narrow `pageSize` can return a short or empty page; end the prefix with `/` for full pages.
+  page at a time, so a narrow `pageSize` can return a short or empty page that still carries a `nextPageToken` (keep paging); end the prefix with `/` for full pages.
 - **No feature-gating on `data-plane`/`object-listing`.** Unlike `list_resources_impl` (M1), the
   four data-plane tools don't check `doc.service.has_feature(...)` before calling — they're always
   in the catalog (subject only to the write gate) and simply let the host's own response (including

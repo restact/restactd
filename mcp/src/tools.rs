@@ -1074,7 +1074,7 @@ fn list_objects_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         "pageToken".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "An opaque continuation token from a previous call's nextPageToken, to fetch the next page. Repeat the same prefix on every page; a different prefix, or none, is refused."
+            "description": "An opaque continuation token from a previous call's nextPageToken, to fetch the next page. Repeat the same prefix on every page. The host refuses a token if the prefix up to its last `/` changed; a page can be short or empty and still carry a nextPageToken, so keep paging."
         }),
     );
     properties.insert(

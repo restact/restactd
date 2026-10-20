@@ -261,7 +261,7 @@ fn list_objects_tool() -> Tool {
         "pageToken".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "An opaque continuation token from a previous call's nextPageToken, to fetch the next page. Repeat the same prefix on every page; a different prefix, or none, is refused."
+            "description": "An opaque continuation token from a previous call's nextPageToken, to fetch the next page. Repeat the same prefix on every page; a token issued for a different prefix, or for none, is refused."
         }),
     );
     Tool::new(

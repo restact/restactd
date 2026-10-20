@@ -176,7 +176,7 @@ Listing is always ⊆ what the caller could read (ACL-filtered), ordered by path
 ```sh
 GET /v1                                  # -> {"objects":[{"path":"docs/architecture","properties":2}, …], "nextPageToken":"…"}
 GET /v1?pageSize=50&pageToken=<token>    # next page (honest keyset cursor — never silently truncated)
-GET /v1?prefix=library/book/            # only objects whose path begins with "library/book/"
+GET /v1?prefix=library/book/             # only objects whose path begins with "library/book/"
 GET /v1?filter=kind=note                 # only objects whose readable `kind` property == "note"
 GET /v1?read_mask=title,kind             # add a "values" map of just these readable properties to each entry
 ```
