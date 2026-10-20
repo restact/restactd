@@ -133,6 +133,9 @@ mod grants_exchange_tests;
 /// restact#254 Task C1 (ADR-0111 D4): the `paused` lifecycle-hook tests.
 #[cfg(test)]
 mod paused_hook_tests;
+/// restact#307 (ADR-0120 D8): the hook read-gate tests.
+#[cfg(test)]
+mod hook_read_gate_tests;
 #[cfg(test)]
 mod admin_reown_tests;
 #[cfg(test)]
