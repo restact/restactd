@@ -48,7 +48,7 @@ The server offers four tools:
 |---|---|
 | `list_verbs` | Returns every deployed verb's route, kind and descriptor, the same inventory as `GET /.well-known/restact`. |
 | `invoke_verb` | Invokes a verb by its concrete route, for example `me:whoami`. A function runs as `GET` and an action as `POST`. Takes an optional `input` object. |
-| `list_objects` | Lists readable objects, like `GET /v1`. |
+| `list_objects` | Lists readable objects, like `GET /v1`. A `prefix` is narrowed on the server where the host supports it; end it with `/`. |
 | `get_object` | Reads one object by `path`. |
 
 Call a verb the way an agent would:

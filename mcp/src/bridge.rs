@@ -5452,7 +5452,7 @@ mod m9_verb_admin_tests {
         }
     }
 
-    /// `list_objects`'s `prefix` is narrowed bridge-side, but it is the same kind of path
+    /// `list_objects`'s `prefix` is split into a host-side head and a bridge-matched tail, but it is the same kind of path
     /// text: a facet or unsafe character is refused exactly as on `get_object`'s `path`.
     #[tokio::test]
     async fn list_objects_prefix_gets_the_same_facet_and_unsafe_character_refusal() {

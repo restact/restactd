@@ -57,6 +57,7 @@ owner-only, `403` for others).
 | `data-properties` | declared per-property ACL/scope/final profiles (`:verb/props`) |
 | `object-data-access` | verbs reading/writing object data (the `object` capability) |
 | `object-listing` / `object-query` | `GET /v1` collection / `?filter=`+`read_mask=` |
+| `object-listing-prefix` | `GET /v1?prefix=<path>/` narrows the listing |
 | `binary-values` / `object-binary` | binary object values / verb `get-bytes` |
 | `object-binding` | coupled verb↔object modes (see `objectBinding`) |
 | `object-policy` (+`object-policy-read`) | `$policy` on objects (+ `?meta=policy` read-back) |

@@ -98,7 +98,7 @@ An object holds either a binary value or JSON properties; a JSON content type (`
 
 ## List objects and page through them
 
-`GET /v1` lists the objects with stored data that the caller may read, ordered by path. Seed five notes, then list the first two that are notes:
+`GET /v1` lists the objects with stored data that the caller may read, ordered by path in byte order. Seed five notes, then list the first two that are notes:
 
 ```sh
 for i in 1 2 3 4 5; do
@@ -117,6 +117,7 @@ curl 'localhost:8080/v1?pageSize=2&filter=kind=note&read_mask=title,kind'
 - `pageToken` takes the `nextPageToken` from the previous response and returns the following page. The token is opaque and sealed by the server: pass it back unchanged, on the same `filter` and as the same caller. A token the server did not issue for that listing answers `400 invalid-input`; an empty `pageToken` is the first page. When a response has no `nextPageToken`, you have the last page.
 - `filter=name=value` keeps objects whose readable property `name` equals `value`.
 - `read_mask=a,b` adds a `values` map with just those properties to each entry. Without it, an entry carries only its `path` and a `properties` count.
+- `prefix=lib/` keeps only objects whose path begins with `lib/`. It must be empty or end in `/`, and it never lists `lib` itself. A prefix that does not end in `/`, or that no path can start with (a leading `/`, `a//`, a segment starting with `@`), answers `400 invalid-input`. Encode a literal `+` as `%2B`. Pass the same `prefix` with every `pageToken`: the token is bound to it. Send `prefix` only when discovery lists `object-listing-prefix`; an older host may ignore it.
 
 ```sh
 curl 'localhost:8080/v1?pageSize=2&filter=kind=note&pageToken=<nextPageToken>'

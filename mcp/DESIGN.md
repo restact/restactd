@@ -1163,7 +1163,7 @@ want agents mutating seeded data directly), so the two knobs don't imply each ot
 `GET /v1` originally had no `prefix` parameter, so `list_objects` applied its `prefix` argument
 bridge-side over the page the host returned: a pure narrowing of an already-ACL-filtered result, with
 no client-side ACL logic, but a small `pageSize` could return an empty page while matches remained.
-The host now takes `prefix` (feature `object-listing-prefix`, which must be empty or end in `/`;
+The host now takes `prefix` (feature `object-listing-prefix`; the prefix must be empty or end in `/`;
 ADR-0028 amendment, L10). When the host advertises the token, the bridge splits the prefix at its last
 `/` (`tools::split_prefix`), sends the head as `prefix`, and matches only the tail bridge-side
 (`tools::filter_objects_by_prefix`). With no token, or no `/` in the prefix, the whole prefix is
@@ -1208,7 +1208,7 @@ bridge: PUT /v1/library/book/1 (JSON body) -> 204 -> success result naming the p
 ### Recorded residuals
 
 - **A prefix tail is still matched bridge-side (D16).** Past the last `/` the bridge filters one host
-  page at a time, so a narrow `pageSize` can return a short page; end the prefix with `/` for full pages.
+  page at a time, so a narrow `pageSize` can return a short or empty page; end the prefix with `/` for full pages.
 - **No feature-gating on `data-plane`/`object-listing`.** Unlike `list_resources_impl` (M1), the
   four data-plane tools don't check `doc.service.has_feature(...)` before calling — they're always
   in the catalog (subject only to the write gate) and simply let the host's own response (including

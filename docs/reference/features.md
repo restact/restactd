@@ -45,6 +45,7 @@ Related discovery fields that are not feature tokens: `consistency`, `objectBind
 | `object-data-access` | A verb can read and write the data of the object it is bound to through the `object` capability. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-listing` | `GET /v1` lists the objects you can read, ordered by path, with pagination. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-query` | The listing accepts `filter=` and `read_mask=`. | **default** | [Store and query object data](../guides/object-data.md) |
+| `object-listing-prefix` | The listing accepts `prefix=`, a path prefix that ends in `/`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `verb-object-query` | A verb can read a whole ordered, filtered, cursor-paginated page of objects with `query`. | **default** | [Store and query object data](../guides/object-data.md) |
 | `object-cas` | A verb can write a property only if its current value matches, with `set-at-if`. | **default**; withdrawn when `RESTACT_CONSISTENCY=atomic-invocation` | [Store and query object data](../guides/object-data.md) |
 | `object-self-path` | A verb can read the concrete path of the object it was invoked on with `path`. | **default** | [Store and query object data](../guides/object-data.md) |

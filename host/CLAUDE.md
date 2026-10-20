@@ -20,8 +20,8 @@ Guidance for working under `host/` (the reference host crate). See the root
   engine's `on_object_write`/`on_object_delete` → `fire_hook` (`wasm_exec.rs`) fire the bound object's
   `onCreate`/`onChange`/`onDelete` hook under registrant authority, ADR-0039), and
   **`object_list.rs`** (the **object collection** `GET /v1` — lists the caller's readable objects,
-  ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`; feature
-  `object-listing`, ADR-0028), and **`registrations.rs`** (ADR-0045: schedules + topic subscriptions
+  ACL-filtered via `object_get` so listing ⊆ readable, paginated via `pageSize`/`pageToken`, optional `prefix`; features
+  `object-listing`, `object-listing-prefix`, ADR-0028), and **`registrations.rs`** (ADR-0045: schedules + topic subscriptions
   as owner-scoped registered resources — `RegState` (live registry + `registrations.json`
   persistence + env bounds), the `/v1/schedules` + `/v1/subscriptions` handlers, and the firing
   loops: a ~1s schedule sweep (`fire_due_schedules`) and the event-bus-tap delivery loop

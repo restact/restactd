@@ -12,6 +12,10 @@
 //! object's selected **readable** values into a `values` map. Both reuse the same
 //! `object_get` per-property read ACL the data plane enforces, so projection can
 //! never surface a value `GET /v1/<obj>` would withhold (ADR-0038).
+//!
+//! `prefix=<P>` (feature `object-listing-prefix`, ADR-0028 amendment) narrows the
+//! listing to paths that begin with P. P is empty or ends in `/`; anything else, or a P
+//! no listable path can begin with, is `400 invalid-input`. The page token is bound to P.
 
 use super::*;
 

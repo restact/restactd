@@ -171,11 +171,12 @@ curl localhost:8080/v1/users/alice/avatar            # -> the PNG bytes (image/p
 
 `GET /v1` lists the **client-addressable objects with stored data** the caller may read — the object
 collection (feature `object-listing`).
-Listing is always ⊆ what the caller could read (ACL-filtered), ordered by path, and paginated:
+Listing is always ⊆ what the caller could read (ACL-filtered), ordered by path in byte (code-point) order, and paginated:
 
 ```sh
 GET /v1                                  # -> {"objects":[{"path":"docs/architecture","properties":2}, …], "nextPageToken":"…"}
 GET /v1?pageSize=50&pageToken=<token>    # next page (honest keyset cursor — never silently truncated)
+GET /v1?prefix=library/book/            # only objects whose path begins with "library/book/"
 GET /v1?filter=kind=note                 # only objects whose readable `kind` property == "note"
 GET /v1?read_mask=title,kind             # add a "values" map of just these readable properties to each entry
 ```
@@ -185,6 +186,17 @@ amendment). It is bound to the filter and the caller, so pass it back unchanged 
 request shape. A `pageToken` the server did not issue for that listing and caller (built by hand,
 altered, from another filter or another subject) answers `400 invalid-input`. An empty `pageToken`
 means the first page. `pageSize` may change between pages.
+
+`prefix` (feature `object-listing-prefix`) keeps only the objects whose path starts with the given
+string. It is empty or ends in `/`, so `ws/7/` lists everything below `ws/7` at any depth and not
+`ws/7` itself, which you read with `GET /v1/ws/7`. The value is form-decoded, so send a literal `+`
+as `%2B`. Two cases answer `400 invalid-input`: a prefix that does not end in `/` (`ws/7`), and one
+no listable path can begin with (a leading `/`, an empty segment such as `a//`, a segment that starts
+with `@`, or a NUL). The `nextPageToken` is bound to its prefix, so repeat the same `prefix` on every
+page; a different prefix, or none, is the same `400`. Send `prefix` only when discovery advertises
+`object-listing-prefix`: a host without the token may ignore it and return the whole listing. On
+PostgreSQL the prefix is a byte range over the `object_attrs_path_pattern` (`text_pattern_ops`)
+index, and path order is byte order, the same as on the in-memory and file stores.
 
 The `filter=`/`read_mask=` refinement is the **`object-query`** feature; `GET /v1` itself
 orders **by path**. The richer **ordered query** primitive (order by an *arbitrary property*,

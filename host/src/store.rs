@@ -643,8 +643,8 @@ pub struct Query {
     /// Path-prefix scope (e.g. `"users/alice/timeline/"`). `""` = the whole store.
     pub prefix: String,
     /// Property name to order by; `None` orders by object path. Ordering is
-    /// lexicographic over the (string) value — callers store zero-padded / ISO-8601
-    /// values so lexicographic == chronological/numeric.
+    /// bytewise over the (string) value — callers store zero-padded / ISO-8601
+    /// values so bytewise == chronological/numeric.
     pub order_by: Option<String>,
     /// Descending instead of ascending.
     pub descending: bool,

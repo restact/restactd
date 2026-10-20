@@ -3211,7 +3211,8 @@ fn deny_anonymous_mutation(
 
 /// `GET /v1`: list the caller's readable objects (the noun collection; ADR-0028),
 /// paginated via `?pageSize`/`?pageToken` (AIP-158) and optionally refined with
-/// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0038.
+/// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0038 — and
+/// `?prefix=<P/>` (empty or ending in `/`; feature `object-listing-prefix`, ADR-0028).
 /// Mirrors the data-plane arm of `handle_v1` — authenticate, then run the listing
 /// (which does synchronous FsStore I/O) off the async runtime thread.
 ///

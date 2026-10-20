@@ -124,8 +124,8 @@ Both MCP `list_objects` tools fake it today (verbsmith's `filter_objects_by_pref
 facet's `filter_by_prefix`): they drop non-matching entries from the page the host returned, so a
 caller gets sparse or empty pages and still walks the whole store (`mcp/SPEC-GAPS.md` (j)).
 
-The cost shows on PostgreSQL. `PgStore::query` matches the prefix with `object_path LIKE $1` and
-orders by `object_path` in the database collation. restact#378, from research memo A
+The cost showed on PostgreSQL. `PgStore::query` matched the prefix with `object_path LIKE $1` and
+ordered by `object_path` in the database collation. restact#378, from research memo A
 (`spec/decisions/board/research-memo-A.md`), measured that `LIKE $1` loses the
 `object_attrs_path_pattern` index under generic plans, which sqlx's cached statements reach after
 five executions, and that in `en_US` and ICU databases even custom plans walk the primary key: about
