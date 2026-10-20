@@ -1904,13 +1904,12 @@ impl rest_act::plugin::object::Host for HostState {
                 // M1b (restact#295): a create also stamps `$owner` at commit, so the
                 // call-time check counts it (the commit's check would otherwise drop
                 // a write the guest saw succeed).
-                let sized = if d.pending_create && !d.instance_attrs.contains_key("$owner") {
-                    let mut with_owner = d.instance_attrs.clone();
-                    with_owner.insert("$owner".to_string(), self.principal.label().to_string());
-                    data::check_object_size_with(&with_owner, Some((&name, &value)))
-                } else {
-                    data::check_object_size_with(&d.instance_attrs, Some((&name, &value)))
-                };
+                let stamp = d.pending_create.then(|| self.principal.label().to_string());
+                let sized = data::check_object_size_stamped(
+                    &d.instance_attrs,
+                    Some((&name, &value)),
+                    stamp.as_deref(),
+                );
                 if let Err(e) = sized {
                     return Err(invoke_error_to_ie(e));
                 }

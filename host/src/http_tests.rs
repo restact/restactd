@@ -20849,6 +20849,41 @@ async fn hb_407_m1b_call_time_cap_counts_the_stamped_owner_atomic_invocation() {
     hb_407_m1b(true).await;
 }
 
+/// PIN (#295 M1b, foreign path): a FOREIGN `set-at` that creates the object also
+/// stamps `$owner` at commit, so the call-time cap must count it. Without the count the
+/// 1024th key succeeds at the call and the whole write set is then discarded at commit.
+/// Mutation check: removing the `$owner` count in `buffer_foreign_set` turns the atomic
+/// leg RED.
+async fn hb_407_m1b_foreign(atomic: bool) {
+    let Some(st) = hb_c1_state(atomic) else { return };
+    let alice = tok("alice");
+    hb_c1_deploy(
+        &st,
+        &alice,
+        "fcap/{id}:fill",
+        r#"function invoke(i){ var n=0; try { for(;n<1024;n++){ obj.setAt("fcapt/1","k"+n,"v"); } } catch(e){ return "failed at "+n; } return "all"; }"#,
+        "[]",
+    )
+    .await;
+    let (s, b) = post_as(&st, "/v1/fcap/1:fill", &alice, b"").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("failed at 1023"), "the stamped $owner takes the 1024th key at the call: {b}");
+    let (s, d) = get_as(&st, "/v1/fcapt/1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "the 1023 admitted writes commit: {d}");
+    let v: serde_json::Value = serde_json::from_str(&d).expect("json");
+    assert_eq!(v.as_object().map(|m| m.len()), Some(1023), "{}", &d[..d.len().min(200)]);
+}
+
+#[tokio::test]
+async fn hb_407_m1b_foreign_create_cap_counts_the_stamped_owner_conditional() {
+    hb_407_m1b_foreign(false).await;
+}
+
+#[tokio::test]
+async fn hb_407_m1b_foreign_create_cap_counts_the_stamped_owner_atomic_invocation() {
+    hb_407_m1b_foreign(true).await;
+}
+
 /// PIN (#295 M3b, F1): a bound `get` reads as the OBJECT's owner, not the declaring
 /// verb's. Carol declares `pub` (`read:[owner]`, `write:[public]`) but alice owns `f1b/1`.
 async fn hb_407_m3b(atomic: bool) {

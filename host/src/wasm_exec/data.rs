@@ -3201,6 +3201,16 @@ pub(crate) fn check_object_size_with(
     base: &BTreeMap<String, String>,
     extra: Option<(&str, &str)>,
 ) -> std::result::Result<(), InvokeError> {
+    check_object_size_stamped(base, extra, None)
+}
+
+/// [`check_object_size_with`] that also counts the `$owner` a create stamps at
+/// commit (`owner_stamp` = the label), when `base` does not hold one yet.
+pub(crate) fn check_object_size_stamped(
+    base: &BTreeMap<String, String>,
+    extra: Option<(&str, &str)>,
+    owner_stamp: Option<&str>,
+) -> std::result::Result<(), InvokeError> {
     let host_owned = |k: &str| k == crate::provenance::ATTR;
     let replaced = |k: &str| extra.is_some_and(|(n, _)| n == k);
     let mut keys = base.keys().filter(|k| !host_owned(k) && !replaced(k)).count();
@@ -3213,6 +3223,12 @@ pub(crate) fn check_object_size_with(
         if !host_owned(n) {
             keys += 1;
             bytes += n.len() + v.len();
+        }
+    }
+    if let Some(label) = owner_stamp {
+        if !base.contains_key("$owner") {
+            keys += 1;
+            bytes += "$owner".len() + label.len();
         }
     }
     if keys > MAX_OBJECT_KEYS {
@@ -7173,29 +7189,33 @@ mod tests {
     /// makes the RED a certainty.
     #[test]
     fn m295_m7_conditional_commit_is_order_independent() {
-        for i in 0..64 {
-            let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
-            let exec = WasmtimeExecutor::new(store).expect("executor");
-            let mk = || {
-                verb_with(
-                    "carol",
-                    vec![acl_pdef("doc", PropScope::Instance, Subject::Public, Subject::Prop("editor".into()))],
-                )
-            };
-            exec.ctx.registry.insert("d7/1", "edit", mk());
-            put_protected(&exec, "d7/1", "alice", r#"{"write":["public"]}"#, &[]);
-            let mut d = super::load_object_snapshot(&exec.ctx, "d7/1", "d7/1", &mk(), &bob());
-            for (k, v) in [("editor", "bob"), ("doc", "x")] {
-                d.instance_attrs.insert(k.into(), v.into());
-                d.wrote_instance.insert(k.into());
+        // `editor` sorts AFTER `doc`; `aeditor` sorts BEFORE it. Sorting alone
+        // passes the first; only decide-then-fold (A4) passes the second.
+        for src in ["editor", "aeditor"] {
+            for i in 0..64 {
+                let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+                let exec = WasmtimeExecutor::new(store).expect("executor");
+                let mk = || {
+                    verb_with(
+                        "carol",
+                        vec![acl_pdef("doc", PropScope::Instance, Subject::Public, Subject::Prop(src.into()))],
+                    )
+                };
+                exec.ctx.registry.insert("d7/1", "edit", mk());
+                put_protected(&exec, "d7/1", "alice", r#"{"write":["public"]}"#, &[]);
+                let mut d = super::load_object_snapshot(&exec.ctx, "d7/1", "d7/1", &mk(), &bob());
+                for (k, v) in [(src, "bob"), ("doc", "x")] {
+                    d.instance_attrs.insert(k.into(), v.into());
+                    d.wrote_instance.insert(k.into());
+                }
+                super::persist_object_data(&exec.ctx, &d, &bob());
+                let after = exec.ctx.store.get_attrs("d7/1").expect("attrs");
+                assert_eq!(after.get(src).map(String::as_str), Some("bob"), "{src} iteration {i}: {after:?}");
+                assert!(
+                    !after.contains_key("doc"),
+                    "{src} iteration {i}: doc was admitted by a member written in the SAME commit: {after:?}"
+                );
             }
-            super::persist_object_data(&exec.ctx, &d, &bob());
-            let after = exec.ctx.store.get_attrs("d7/1").expect("attrs");
-            assert_eq!(after.get("editor").map(String::as_str), Some("bob"), "iteration {i}: {after:?}");
-            assert!(
-                !after.contains_key("doc"),
-                "iteration {i}: doc was admitted by an editor written in the SAME commit: {after:?}"
-            );
         }
     }
 

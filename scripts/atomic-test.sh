@@ -155,6 +155,7 @@ inherit_leg() {
 
   nbody "[$m] bob: bound get sec on the pending child hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST "$B/v1/ih/7:rd"
   body  "[$m] the writing invocation committed (alice sees touched)" 'touched' "${A[@]}" "$B/v1/ih/7"
+  code  "[$m] bob: ihx:go succeeds (vacuity for the next assertion)" 200 "${BOB[@]}" -X POST --data 'ih/9' "$B/v1/ihx:go"
   nbody "[$m] bob: foreign get-at on a child he just created hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST --data 'ih/9' "$B/v1/ihx:go"
 }
 

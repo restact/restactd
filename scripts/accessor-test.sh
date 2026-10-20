@@ -230,6 +230,7 @@ suite_inherit_auth() {
   # An attacker-chosen declaration on bob's own child.
   code  "[$m] bob deploys ih/8:steal"                   201 "${BOB[@]}" -X POST --data-binary @"$OP" "$B/v1/modules?verb=ih/8:steal&kind=action&exec=public&$WALL"
   code  "[$m] bob declares sec read:[public] on ih/8"   204 "${BOB[@]}" -X PUT -H "$JA" -d '[{"name":"sec","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]' "$B/v1/ih/8:steal/props"
+  code  "[$m] bob: steal verb call succeeds (vacuity)"  200 "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/8:steal"
   nbody "[$m] bob: steal verb's bound get sec"           'S3CRET' "${BOB[@]}" -X POST --data 'get sec' "$B/v1/ih/8:steal"
   nbody "[$m] bob GET ih/8 still hides sec"              'S3CRET' "${BOB[@]}" "$B/v1/ih/8"
 
