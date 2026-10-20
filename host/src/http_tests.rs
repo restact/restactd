@@ -5337,7 +5337,14 @@ async fn object_listing_paginates() {
     let tok = v["nextPageToken"]
         .as_str()
         .expect("a full page carries nextPageToken");
-    assert_eq!(tok, "a/2", "{b}");
+    // restact#291/#380: the token is sealed. The old pin (`tok == "a/2"`) was the
+    // disclosure: a bare last-examined path, readable and forgeable by anyone.
+    assert!(
+        !tok.is_empty()
+            && tok.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+        "the token is base64url without padding: {tok}"
+    );
+    assert!(!tok.contains("a/2"), "the token must not carry the position in the clear: {tok}");
 
     let (s, b) = get(&st, &format!("/v1?pageSize=2&pageToken={tok}")).await;
     assert_eq!(s, StatusCode::OK);
@@ -5353,6 +5360,207 @@ async fn object_listing_paginates() {
         v.get("nextPageToken").is_none(),
         "no token on the last page: {b}"
     );
+
+    // Page size is NOT bound into the token: 2 then 1 still resumes correctly.
+    let (s, b) = get(&st, "/v1?pageSize=2").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let tok = v["nextPageToken"].as_str().expect("token").to_string();
+    let (s, b) = get(&st, &format!("/v1?pageSize=1&pageToken={tok}")).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let paths: Vec<&str> = v["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, vec!["a/3"], "changing pageSize between pages keeps working: {b}");
+}
+
+/// Seed `a/1..a/3` (all `k=v`) and return the state.
+async fn sealed_listing_fixture() -> Arc<AppState> {
+    let st = fresh_state();
+    for p in ["a/1", "a/2", "a/3"] {
+        let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+    st
+}
+
+fn listing_token(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    v["nextPageToken"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected a nextPageToken in {body}"))
+        .to_string()
+}
+
+fn assert_invalid_input(s: StatusCode, b: &str, what: &str) {
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{what}: {b}");
+    assert!(b.contains("\"restact_code\":\"invalid-input\""), "{what}: {b}");
+}
+
+#[tokio::test]
+async fn listing_refuses_a_client_built_page_token() {
+    // restact#291/#380: `?pageToken=a/2` used to work: the token was the bare path.
+    let st = sealed_listing_fixture().await;
+    let (s, b) = get(&st, "/v1?pageSize=2&pageToken=a/2").await;
+    assert_invalid_input(s, &b, "a plain path is not a token");
+}
+
+#[tokio::test]
+async fn listing_refuses_a_tampered_page_token() {
+    let st = sealed_listing_fixture().await;
+    let (s, b) = get(&st, "/v1?pageSize=1").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let tok = listing_token(&b);
+    let (s, b) = get(&st, &format!("/v1?pageSize=1&pageToken={tok}")).await;
+    assert_eq!(s, StatusCode::OK, "control: the issued token is accepted: {b}");
+    let mut chars: Vec<char> = tok.chars().collect();
+    let mid = chars.len() / 2;
+    chars[mid] = if chars[mid] == 'A' { 'B' } else { 'A' };
+    let bad: String = chars.into_iter().collect();
+    let (s, b) = get(&st, &format!("/v1?pageSize=1&pageToken={bad}")).await;
+    assert_invalid_input(s, &b, "one changed character");
+}
+
+#[tokio::test]
+async fn listing_token_is_bound_to_its_filter() {
+    let st = sealed_listing_fixture().await;
+    let (s, b) = get(&st, "/v1?pageSize=1&filter=k=v").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let tok = listing_token(&b);
+    let (s, b) = get(&st, &format!("/v1?pageSize=1&filter=k=v&pageToken={tok}")).await;
+    assert_eq!(s, StatusCode::OK, "same filter is accepted: {b}");
+    let (s, b) = get(&st, &format!("/v1?pageSize=1&pageToken={tok}")).await;
+    assert_invalid_input(s, &b, "token presented without the filter");
+    let (s, b) = get(&st, &format!("/v1?pageSize=1&filter=k=w&pageToken={tok}")).await;
+    assert_invalid_input(s, &b, "token presented with another filter");
+}
+
+#[tokio::test]
+async fn listing_empty_page_token_is_the_first_page() {
+    let st = sealed_listing_fixture().await;
+    let (s, b) = get(&st, "/v1?pageSize=2&pageToken=").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let paths: Vec<&str> =
+        v["objects"].as_array().unwrap().iter().map(|o| o["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, vec!["a/1", "a/2"], "an empty pageToken is the first page: {b}");
+}
+
+#[tokio::test]
+async fn listing_malformed_filter_is_checked_before_the_token() {
+    let st = sealed_listing_fixture().await;
+    let (s, b) = get(&st, "/v1?filter=oops&pageToken=garbage").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert!(b.contains("\"restact_code\":\"invalid-filter\""), "filter first: {b}");
+}
+
+#[tokio::test]
+async fn listing_token_is_bound_to_the_caller_subject() {
+    let st = auth_state();
+    let alice = tok("alice");
+    for p in ["pub/1", "pub/2", "pub/3"] {
+        let s = put_json_as(
+            &st,
+            &format!("/v1/{p}"),
+            &alice,
+            br#"{"k":"v","$policy":{"read":["public"],"write":["owner"]}}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "seed {p}");
+    }
+    let (s, b) = get_as(&st, "/v1?pageSize=1", &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let alice_tok = listing_token(&b);
+    let (s, b) = get_as(&st, &format!("/v1?pageSize=1&pageToken={alice_tok}"), &alice).await;
+    assert_eq!(s, StatusCode::OK, "alice resumes her own token: {b}");
+    let (s, b) =
+        get_as(&st, &format!("/v1?pageSize=1&pageToken={alice_tok}"), &tok("bob")).await;
+    assert_invalid_input(s, &b, "bob presenting alice's token");
+    let (s, b) = get(&st, &format!("/v1?pageSize=1&pageToken={alice_tok}")).await;
+    assert_invalid_input(s, &b, "anonymous presenting alice's token");
+
+    // Anonymous is its own subject: its token works for another anonymous request.
+    let (s, b) = get(&st, "/v1?pageSize=1").await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let anon_tok = listing_token(&b);
+    let (s, b) = get(&st, &format!("/v1?pageSize=1&pageToken={anon_tok}")).await;
+    assert_eq!(s, StatusCode::OK, "an anonymous token works for anonymous: {b}");
+    let (s, b) = get_as(&st, &format!("/v1?pageSize=1&pageToken={anon_tok}"), &alice).await;
+    assert_invalid_input(s, &b, "alice presenting an anonymous token");
+}
+
+/// restact#291: the page-token key is host-private. Walk the whole `GET /v1` listing
+/// (following every token) on a MemStore- and an FsStore-backed host: no entry names the
+/// key file, no body carries the key (hex or either base64 alphabet), the data plane has
+/// no `page-token.key` noun, and neither discovery nor `/openapi.json` mentions the key.
+async fn assert_page_token_key_unreachable(store: Arc<dyn crate::store::Store>) {
+    use base64::Engine;
+    let exec = WasmtimeExecutor::new(store.clone()).expect("build executor");
+    let st = mk_state(Arc::new(exec), None, Default::default());
+    for p in ["w/1", "w/2", "w/3", "w/4"] {
+        let (s, _, _) = send(&st, put_json(&format!("/v1/{p}"), br#"{"k":"v"}"#)).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+    // The stored key (insert-if-absent returns the existing one, not this argument).
+    let key = store.page_token_key(&[0u8; 32]).expect("the host created its key at build");
+    assert_ne!(*key, [0u8; 32], "precondition: the stored key is the host's, not our probe");
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let b64s = base64::engine::general_purpose::STANDARD.encode(*key);
+    let b64u = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(*key);
+    let needles = [hex, b64s, b64u];
+
+    let mut bodies = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..20 {
+        let uri = match &token {
+            Some(t) => format!("/v1?pageSize=1&pageToken={t}"),
+            None => "/v1?pageSize=1".to_string(),
+        };
+        let (s, b) = get(&st, &uri).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        for o in v["objects"].as_array().unwrap() {
+            let path = o["path"].as_str().unwrap();
+            assert!(!path.contains("page-token"), "listing names the key: {path}");
+        }
+        bodies.push(b);
+        match v["nextPageToken"].as_str() {
+            Some(t) => token = Some(t.to_string()),
+            None => break,
+        }
+    }
+    assert!(bodies.len() >= 4, "the walk visited every page: {}", bodies.len());
+    let (s, _) = get(&st, "/v1/page-token.key").await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "no data-plane noun for the key file");
+    let (_, disc) = get(&st, "/.well-known/restact").await;
+    let (_, openapi) = get(&st, "/openapi.json").await;
+    for b in bodies.iter().chain([&disc, &openapi]) {
+        for n in &needles {
+            assert!(!b.contains(n.as_str()), "a response carries the page-token key");
+        }
+    }
+    for (what, b) in [("discovery", &disc), ("openapi", &openapi)] {
+        assert!(!b.contains("page-token"), "{what} mentions page-token");
+        assert!(!b.contains("host_keys"), "{what} mentions host_keys");
+    }
+}
+
+#[tokio::test]
+async fn page_token_key_is_unreachable_on_a_mem_host() {
+    let store = Arc::new(MemStore::new());
+    assert_page_token_key_unreachable(store.clone()).await;
+}
+
+#[tokio::test]
+async fn page_token_key_is_unreachable_on_an_fs_host() {
+    let data = tempfile::tempdir().unwrap();
+    let store = Arc::new(crate::store::FsStore::open(data.path()).unwrap());
+    assert_page_token_key_unreachable(store.clone()).await;
+    assert!(data.path().join("page-token.key").exists(), "the Fs host persisted its key");
 }
 
 #[test]
@@ -5892,19 +6100,20 @@ fn query_scan_cap_returns_short_pages_with_continuation_cursor() {
     let anon = crate::auth::Principal::anonymous();
 
     let mut seen = Vec::new();
-    let mut cursor = None;
+    let mut token: Option<String> = None;
     let mut pages = 0;
     loop {
         // limit=100 (> the 5 objects), cap=2 candidates examined per call.
-        let (rows, next) =
-            exec.query_objects_capped("scan/", None, false, None, 100, cursor.clone(), &anon, 2);
+        let (rows, next) = exec
+            .query_objects_capped("scan/", None, false, None, 100, token.as_deref(), &anon, 2)
+            .expect("a token this executor issued is accepted");
         pages += 1;
         assert!(rows.len() <= 2, "the scan cap should bound each page to <= max_scan");
         for r in &rows {
             seen.push(r.path.clone());
         }
         match next {
-            Some(c) => cursor = Some(c),
+            Some(t) => token = Some(t),
             None => break,
         }
         assert!(pages < 20, "pagination should terminate");
@@ -5914,6 +6123,56 @@ fn query_scan_cap_returns_short_pages_with_continuation_cursor() {
     assert_eq!(seen.len(), 5, "every object returned exactly once across capped pages");
     assert_eq!(seen[0], "scan/0");
     assert!(pages >= 3, "a cap of 2 over 5 objects forces multiple short pages");
+}
+
+#[test]
+fn query_scan_cap_progresses_over_unreadable_rows_with_sealed_tokens() {
+    // restact#291 item 4: the scan still resumes after the last row it EXAMINED, so a
+    // capped scan over rows the caller cannot read keeps progressing, though the
+    // position is no longer visible. 25 alice-only rows, then one public row, read by
+    // bob with a cap of 10: empty pages that each carry a token until the public row
+    // appears exactly once.
+    use crate::store::Store;
+    let store: Arc<dyn Store> = Arc::new(MemStore::new());
+    for i in 0..25 {
+        let mut a = std::collections::BTreeMap::new();
+        a.insert("$owner".to_string(), "alice".to_string());
+        a.insert("$policy".to_string(), r#"{"read":["owner"]}"#.to_string());
+        a.insert("n".to_string(), "x".to_string());
+        store.put_attrs(&format!("prog/{i:02}"), &a).unwrap();
+    }
+    let mut a = std::collections::BTreeMap::new();
+    a.insert("$owner".to_string(), "alice".to_string());
+    a.insert("$policy".to_string(), r#"{"read":["public"]}"#.to_string());
+    a.insert("n".to_string(), "pub".to_string());
+    store.put_attrs("prog/99-public", &a).unwrap();
+    let exec = WasmtimeExecutor::new(store).expect("build");
+    let bob = crate::auth::Principal {
+        subject: Some("bob".into()),
+        ..Default::default()
+    };
+
+    let mut found = Vec::new();
+    let mut token: Option<String> = None;
+    let mut calls = 0;
+    loop {
+        let (rows, next) = exec
+            .query_objects_capped("prog/", None, false, None, 50, token.as_deref(), &bob, 10)
+            .expect("an issued token is accepted");
+        calls += 1;
+        found.extend(rows.iter().map(|r| r.path.clone()));
+        match next {
+            Some(t) => {
+                if rows.is_empty() {
+                    assert!(!t.is_empty(), "an empty capped page still carries a token");
+                }
+                token = Some(t);
+            }
+            None => break,
+        }
+        assert!(calls <= 4, "the walk must end in at most 4 calls, still going at {calls}");
+    }
+    assert_eq!(found, vec!["prog/99-public".to_string()], "the public row exactly once");
 }
 
 #[tokio::test]

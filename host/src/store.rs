@@ -4951,4 +4951,164 @@ mod tests {
             "the live object index disagrees with the disk after a failed wipe"
         );
     }
+
+    // ---- restact#291 / ADR-0071 A4: the page-token key slot --------------------------
+
+    const KEY_FILE: &str = "page-token.key";
+
+    fn key_a() -> [u8; 32] {
+        [0xA1; 32]
+    }
+    fn key_b() -> [u8; 32] {
+        [0xB2; 32]
+    }
+
+    #[test]
+    fn page_token_key_mem_is_insert_if_absent_and_survives_wipe() {
+        let store = MemStore::new();
+        assert_eq!(*store.page_token_key(&key_a()).unwrap(), key_a());
+        assert_eq!(
+            *store.page_token_key(&key_b()).unwrap(),
+            key_a(),
+            "a later fresh key is ignored: the stored one wins"
+        );
+        store.wipe_all().unwrap();
+        assert_eq!(*store.page_token_key(&key_b()).unwrap(), key_a(), "wipe_all keeps the key");
+    }
+
+    #[test]
+    fn page_token_key_fs_is_insert_if_absent_persistent_and_0600() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        assert_eq!(*store.page_token_key(&key_a()).unwrap(), key_a());
+        assert_eq!(*store.page_token_key(&key_b()).unwrap(), key_a(), "stored key wins");
+        let reopened = FsStore::open(dir.path()).unwrap();
+        assert_eq!(
+            *reopened.page_token_key(&key_b()).unwrap(),
+            key_a(),
+            "the key survives a reopen of the data dir"
+        );
+        let path = dir.path().join(KEY_FILE);
+        let md = std::fs::metadata(&path).expect("page-token.key exists");
+        assert_eq!(md.len(), 32);
+        assert_eq!(md.mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), key_a().to_vec());
+    }
+
+    #[test]
+    fn page_token_key_fs_concurrent_first_boots_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8u8)
+            .map(|i| {
+                let root = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let store = FsStore::open(&root).unwrap();
+                    let fresh = [i + 1; 32];
+                    barrier.wait();
+                    *store.page_token_key(&fresh).unwrap()
+                })
+            })
+            .collect();
+        let keys: Vec<[u8; 32]> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let on_disk = std::fs::read(root.join(KEY_FILE)).unwrap();
+        for k in &keys {
+            assert_eq!(k.to_vec(), on_disk, "every racer returns the single stored key");
+        }
+    }
+
+    #[test]
+    fn page_token_key_fs_refuses_a_bad_key_file() {
+        use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+        let write = |path: &std::path::Path, len: usize, mode: u32| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(path)
+                .unwrap();
+            std::io::Write::write_all(&mut f, &vec![0x5Au8; len]).unwrap();
+            // create_new honours the umask; force the mode under test.
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        type Setup = Box<dyn Fn(&std::path::Path)>;
+        let cases: Vec<(&str, Setup)> = vec![
+            ("mode 0644", Box::new(move |d: &std::path::Path| write(&d.join(KEY_FILE), 32, 0o644))),
+            ("31 bytes", Box::new(move |d: &std::path::Path| write(&d.join(KEY_FILE), 31, 0o600))),
+            (
+                "a symlink to a valid key",
+                Box::new(move |d: &std::path::Path| {
+                    write(&d.join("real.key"), 32, 0o600);
+                    symlink(d.join("real.key"), d.join(KEY_FILE)).unwrap();
+                }),
+            ),
+            ("a directory", Box::new(|d: &std::path::Path| std::fs::create_dir(d.join(KEY_FILE)).unwrap())),
+        ];
+        for (what, setup) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsStore::open(dir.path()).unwrap();
+            setup(dir.path());
+            assert!(store.page_token_key(&key_a()).is_err(), "{what} must be refused");
+            assert!(store.load_page_token_key().is_err(), "{what} must be refused on load too");
+        }
+    }
+
+    #[test]
+    fn page_token_key_is_not_checkpointed_and_not_wiped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        store.page_token_key(&key_a()).unwrap();
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("k".to_string(), "v".to_string());
+        store.put_attrs("things/1", &attrs).unwrap();
+
+        let dest_root = tempfile::tempdir().unwrap();
+        let dest = dest_root.path().join("snap");
+        store.checkpoint(&dest).unwrap();
+        assert!(dest.exists(), "precondition: the checkpoint was written");
+        assert!(
+            !dest.join(KEY_FILE).exists(),
+            "a checkpoint must not carry the page-token key (a restore regenerates it)"
+        );
+
+        store.wipe_all().unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join(KEY_FILE)).unwrap(),
+            key_a().to_vec(),
+            "wipe_all leaves the key file and its bytes unchanged"
+        );
+    }
+
+    #[test]
+    fn load_page_token_key_is_load_only() {
+        let mem = MemStore::new();
+        assert!(mem.load_page_token_key().unwrap().is_none());
+        mem.page_token_key(&key_a()).unwrap();
+        assert_eq!(*mem.load_page_token_key().unwrap().expect("present"), key_a());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        assert!(store.load_page_token_key().unwrap().is_none(), "absent is Ok(None)");
+        let strays: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("page-token"))
+            .collect();
+        assert!(strays.is_empty(), "a load must create nothing, found {strays:?}");
+        store.page_token_key(&key_a()).unwrap();
+        assert_eq!(*store.load_page_token_key().unwrap().expect("present"), key_a());
+
+        for (what, len, mode) in [("mode 0644", 32usize, 0o644u32), ("31 bytes", 31, 0o600)] {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsStore::open(dir.path()).unwrap();
+            let p = dir.path().join(KEY_FILE);
+            std::fs::write(&p, vec![0x5Au8; len]).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(store.load_page_token_key().is_err(), "{what} must be refused");
+        }
+    }
 }

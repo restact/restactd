@@ -76,6 +76,8 @@ mod management;
 mod mcp_facet;
 mod object_list;
 mod origin_guard;
+#[cfg(test)]
+mod page_token_tests;
 mod oidc;
 mod openapi_doc;
 #[cfg(feature = "postgres")]

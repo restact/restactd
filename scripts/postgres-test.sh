@@ -833,11 +833,49 @@ pred=$(qB '{"prefix":"qfeed/","orderBy":"ts","key":"kind","val":"note"}')
 # 'b' (the PG `(order,path) > (cursor)` keyset, not OFFSET).
 p1=$(curl -gsf -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qfeed/","orderBy":"ts","limit":1}' "$B/v1/sys:query")
 p1path=$(echo "$p1" | python3 -c "import sys,json;print(json.load(sys.stdin)['rows'][0]['path'].split('/')[-1])" 2>/dev/null)
-cord=$(echo "$p1" | python3 -c "import sys,json;print(json.load(sys.stdin)['next']['order'])" 2>/dev/null)
-cpath=$(echo "$p1" | python3 -c "import sys,json;print(json.load(sys.stdin)['next']['path'])" 2>/dev/null)
-{ [ "$p1path" = "a" ] && [ -n "$cord" ]; } && ok "PG query page 1 (limit 1) → 'a' + keyset cursor" || bad "PG keyset page1 wrong (path=$p1path cursor=$cord)"
-p2path=$(qB "{\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursorOrder\":\"$cord\",\"cursorPath\":\"$cpath\"}")
+# restact#291: the continuation is ONE sealed token string (`next`), threaded back as `cursor`.
+cord=$(echo "$p1" | python3 -c "import sys,json;n=json.load(sys.stdin)['next'];print(n if isinstance(n,str) else '')" 2>/dev/null)
+{ [ "$p1path" = "a" ] && [ -n "$cord" ]; } && ok "PG query page 1 (limit 1) → 'a' + sealed keyset token" || bad "PG keyset page1 wrong (path=$p1path next='$cord': want a string token)"
+p2path=$(qB "{\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursor\":\"$cord\"}")
 [ "$p2path" = "b" ] && ok "PG query keyset cursor advances to 'b' (not OFFSET)" || bad "PG keyset page2 wrong ($p2path)"
+
+# ============================================================================
+# Phase L2 (restact#291, ADR-0071 A4): the page-token key is ONE row in `host_keys`, created by
+# whichever node boots first and loaded by every other, so a listing token or a `sys:query`
+# cursor issued by node A is accepted by node B, a forged one is refused, and the key survives a
+# restart of every node. Reuses Phase L's `qfeed/*` objects and its two native-verb nodes.
+say "Phase L2: sealed page tokens across nodes (host_keys; restact#291)"
+LT=$(curl -gs -m 10 -H "Authorization: Bearer $ALICE" "$A/v1?pageSize=1" | sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p')
+[ -n "$LT" ] && ok "node A issues a listing nextPageToken" || bad "node A issued no nextPageToken"
+c=$(code_of -H "Authorization: Bearer $ALICE" "$B/v1?pageSize=1&pageToken=$LT")
+[ "$c" = 200 ] && ok "a listing token issued by A is accepted by B ($c)" || bad "listing token from A refused by B (HTTP $c)"
+c=$(code_of -H "Authorization: Bearer $ALICE" "$B/v1?pageSize=1&pageToken=qfeed/a")
+[ "$c" = 400 ] && ok "a forged listing token on B is refused ($c)" || bad "forged listing token on B got HTTP $c (want 400)"
+QN=$(curl -gs -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qfeed/","orderBy":"ts","limit":1}' "$A/v1/sys:query" \
+  | python3 -c "import sys,json;n=json.load(sys.stdin)['next'];print(n if isinstance(n,str) else '')" 2>/dev/null)
+[ -n "$QN" ] && ok "node A issues a sys:query token" || bad "node A issued no sys:query token string"
+q2=$(curl -gs -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode "input={\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursor\":\"$QN\"}" "$B/v1/sys:query" \
+  | python3 -c "import sys,json;print(','.join(r['path'].split('/')[-1] for r in json.load(sys.stdin)['rows']))" 2>/dev/null)
+[ "$q2" = "b" ] && ok "a sys:query token issued by A continues on B (-> 'b')" || bad "sys:query token from A on B returned '$q2' (want b)"
+c=$(code_of -g -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qfeed/","orderBy":"ts","limit":1,"cursor":"garbage"}' "$B/v1/sys:query")
+[ "$c" = 422 ] && ok "a forged sys:query cursor on B is refused ($c)" || bad "forged sys:query cursor on B got HTTP $c (want 422)"
+hk() { # $1 = SQL -> scalar from the shared database (container psql, else a local psql, else empty)
+  if [ -n "$PG_CONTAINER" ]; then docker exec "$PG_CONTAINER" psql -U postgres -d restact -tAc "$1" 2>/dev/null
+  elif command -v psql >/dev/null 2>&1; then psql "$RESTACT_DATABASE_URL" -tAc "$1" 2>/dev/null
+  else echo SKIP; fi
+}
+n=$(hk "SELECT count(*) FROM host_keys")
+if [ "$n" = SKIP ]; then echo "  (skip) no psql available to inspect host_keys"
+else
+  [ "$n" = 1 ] && ok "host_keys holds exactly one row after two nodes booted" || bad "host_keys has '$n' rows (want exactly 1)"
+  n=$(hk "SELECT count(*) FROM host_keys WHERE name = 'page-token' AND octet_length(key) = 32")
+  [ "$n" = 1 ] && ok "the row is 'page-token' with a 32-byte key" || bad "no 32-byte 'page-token' row (count '$n')"
+fi
+start_two RESTACT_DEMO_NATIVE=1 || exit 2   # restart BOTH nodes, no truncate
+for node in "$A" "$B"; do
+  c=$(code_of -H "Authorization: Bearer $ALICE" "$node/v1?pageSize=1&pageToken=$LT")
+  [ "$c" = 200 ] && ok "the pre-restart listing token is accepted by $node after a full restart ($c)" || bad "pre-restart token refused by $node (HTTP $c)"
+done
 
 # ============================================================================
 # Phase M: ADR-0108 D7 (Task 10) — `readers:<path>` is evaluated LIVE against the SHARED

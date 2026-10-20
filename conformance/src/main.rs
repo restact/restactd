@@ -549,6 +549,33 @@ fn checks(r: &mut Runner, disc: &Resp) {
             _ => Err(format!("conf-list/1 `properties` must be an integer >= 1: {}", got.body)),
         }
     });
+    // restact#291: a `nextPageToken` is opaque and server-issued. An issued token is
+    // accepted; a client-built one (the bare path the old host used) must never be a
+    // 5xx. A host may refuse it (`400 invalid-input`) or accept it: the draft forbids
+    // clients to build tokens but does not require the refusal. Green on any compliant
+    // host, so it is a pin, not a gap.
+    r.run("OPT/OBJLIST-TOKEN-01", "§Collections", Optional("object-listing"), |c| {
+        let h = [("content-type", "application/json")];
+        for i in 1..=3 {
+            status(&c.send("PUT", &format!("/v1/conf-tok/{i}"), &h, Some(br#"{"k":"v"}"#))?, 204)?;
+        }
+        let first = c.send("GET", "/v1?pageSize=1", &[], None)?;
+        status(&first, 200)?;
+        let v: serde_json::Value = serde_json::from_str(&first.body).map_err(|e| e.to_string())?;
+        if let Some(tok) = v["nextPageToken"].as_str() {
+            let second = c.send("GET", &format!("/v1?pageSize=1&pageToken={tok}"), &[], None)?;
+            status(&second, 200)?;
+        }
+        let built = c.send("GET", "/v1?pageToken=conf-tok/1", &[], None)?;
+        if built.status >= 500 {
+            return Err(format!("a client-built pageToken must not be a 5xx, got {}", built.status));
+        }
+        if (400..500).contains(&built.status) {
+            status(&built, 400)?;
+            contains(&built.body, "invalid-input")?;
+        }
+        Ok(())
+    });
     // Object collection query (ADR-0029): `filter=key=value` keeps only objects
     // whose readable property matches, and `read_mask=a,b` projects those values.
     // Gated on the object-query feature. Draft §Object collection listing.

@@ -1091,6 +1091,55 @@ mod tests {
         );
     }
 
+    /// restact#291 / #380: the facet's `list_objects` shares `list_objects_op`, so a
+    /// client-built `pageToken` is a tool error naming `invalid-input`, and an issued
+    /// token returns the next page.
+    #[tokio::test]
+    async fn list_objects_page_token_is_sealed() {
+        use crate::store::Store;
+        let store = Arc::new(MemStore::new());
+        for p in ["m/1", "m/2", "m/3"] {
+            let mut a = std::collections::BTreeMap::new();
+            a.insert("k".to_string(), "v".to_string());
+            store.put_attrs(p, &a).unwrap();
+        }
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let state = with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()));
+
+        let (status, body) = mcp_call(
+            &state,
+            None,
+            tools_call_body(1, "list_objects", json!({"pageToken": "garbage"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        assert!(body.to_string().contains("invalid-input"), "{body}");
+
+        let (_, body) = mcp_call(
+            &state,
+            None,
+            tools_call_body(2, "list_objects", json!({"pageSize": 1})),
+        )
+        .await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        let tok = body["result"]["structuredContent"]["nextPageToken"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a token on a partial page: {body}"))
+            .to_string();
+        assert_ne!(tok, "m/1", "the token is not the bare path");
+        let (_, body) = mcp_call(
+            &state,
+            None,
+            tools_call_body(3, "list_objects", json!({"pageSize": 1, "pageToken": tok})),
+        )
+        .await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        let objs = body["result"]["structuredContent"]["objects"].as_array().unwrap();
+        assert_eq!(objs.len(), 1, "{body}");
+        assert_eq!(objs[0]["path"], "m/2", "{body}");
+    }
+
     // ---- ADR-0117 (D1, D3, D4): Host and Origin checks on /mcp ----------------------------------
 
     /// Like `mcp_call`, but with explicit extra headers and a `Host` the caller picks (`None`

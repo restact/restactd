@@ -3435,6 +3435,31 @@ fn run_tree(
 
 // The `Executor` trait impl for `WasmtimeExecutor` lives in `executor_impl`.
 
+/// restact#291: `object.query` traps with a [`crate::PageTokenError`] when its cursor is
+/// not one this host issued for this query and caller. The refusal must classify as a
+/// host-side rule (`invalid-input`, answered 422), while a seal failure is a host fault.
+#[cfg(test)]
+mod page_token_trap_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_cursor_classifies_as_invalid_input() {
+        match classify_trap_inner(false, wasmtime::Error::new(crate::PageTokenError::Refused)) {
+            InvokeError::Refused { code, .. } => assert_eq!(code, "invalid-input"),
+            other => panic!("expected Refused {{ invalid-input }}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_seal_failure_is_a_host_fault_not_a_refusal() {
+        let got = classify_trap_inner(false, wasmtime::Error::new(crate::PageTokenError::SealFailed));
+        assert!(
+            !matches!(got, InvokeError::Refused { .. }),
+            "SealFailed is a host failure (500), not the caller's fault: {got:?}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod llm_seam_tests {
     use super::*;

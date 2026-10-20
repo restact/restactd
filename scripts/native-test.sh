@@ -100,6 +100,22 @@ run_matrix() {  # run_matrix <label> [extra env...]
   # here we confirm the verb is registered and returns ordered rows).
   body "[$label] native sys:query returns ordered rows" '"path":"rooms/' \
        -X GET -G --data-urlencode 'input={"prefix":"rooms/","orderBy":"name"}' "$B/v1/sys:query"
+  # restact#291 (ADR-0071 amendment): the native query cursor is a sealed token string, the
+  # same as the verb tier's. `next` is a string; threading it back as `cursor` continues the
+  # walk; a cursor the host did not issue fails the invocation 422 `invalid-input`.
+  local nq out c nxt
+  out="$(curl -gs -w '\n%{http_code}' -G --data-urlencode 'input={"prefix":"rooms/","cursor":"garbage"}' "$B/v1/sys:query")"
+  c="${out##*$'\n'}"
+  case "$out" in
+    *invalid-input*) [ "$c" = 422 ] && ok "[$label] native sys:query refuses a cursor it did not issue (422 invalid-input)" \
+                       || bad "[$label] sys:query garbage cursor: wanted 422, got HTTP $c: $out";;
+    *) bad "[$label] sys:query garbage cursor: wanted 422 invalid-input, got HTTP $c: $out";;
+  esac
+  nq="$(curl -gs -G --data-urlencode 'input={"prefix":"rooms/","limit":1}' "$B/v1/sys:query")"
+  nxt="$(printf '%s' "$nq" | sed -n 's/.*"next":"\([^"]*\)".*/\1/p')"
+  if [ -n "$nxt" ]; then ok "[$label] a limit:1 page returns a string next token"; else bad "[$label] sys:query next must be a string token, got: $nq"; fi
+  body "[$label] threading next as cursor returns the second row" '"path":"rooms/2"' \
+       -X GET -G --data-urlencode "input={\"prefix\":\"rooms/\",\"limit\":1,\"cursor\":\"$nxt\"}" "$B/v1/sys:query"
   # ADR-0052 Phase 2: a CUSTOM ROUTE (non-/v1) mounted via HostBuilder::register_route —
   # a WebFinger-style federation surface that reaches the Executor's data plane. Mounted
   # only in the parent's router, so it answers identically under both backends.

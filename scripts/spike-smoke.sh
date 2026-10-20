@@ -581,6 +581,10 @@ say "Object collection listing (the noun collection; ADR-0028, feature object-li
 check_body "discovery advertises object-listing" "object-listing" -X GET "$B/.well-known/restact"
 check_body "GET /v1 lists the object we wrote" '"things/1"' -X GET "$B/v1"
 check_body "GET /v1 carries a property count"   '"properties"' -X GET "$B/v1"
+# restact#291/#380: a pageToken is sealed and server-issued. The old bare-path token
+# (the last-examined object path) is no longer a token, and a client may not build one.
+check_code "GET /v1?pageToken=things/1 (client-built) -> 400" 400 -X GET "$B/v1?pageToken=things/1"
+check_body "and it is invalid-input"             "invalid-input" -X GET "$B/v1?pageToken=things/1"
 
 say "Object-data capability (component object interface; ADR-0023)"
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm

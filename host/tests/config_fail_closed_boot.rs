@@ -300,3 +300,74 @@ fn a_falsy_egress_loopback_switch_does_not_acknowledge() {
         "RESTACT_EGRESS_ALLOW_LOOPBACK",
     );
 }
+
+// ---- restact#291 / ADR-0071 A4: the page-token key file ---------------------------
+
+/// A `page-token.key` the server would not have created (mode 0644: readable by
+/// others) refuses boot, exits 1 with a `fatal:` line naming the page-token key, and
+/// never serves.
+#[test]
+fn a_loose_page_token_key_file_refuses_boot() {
+    use std::os::unix::fs::PermissionsExt;
+    let data = tempfile::tempdir().expect("data dir");
+    let key = data.path().join("page-token.key");
+    std::fs::write(&key, [0x42u8; 32]).expect("write key");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+    let mut child = spawn(data.path(), &[] as &[(&str, &str)]);
+    let (_stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
+    let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut status = None;
+    while Instant::now() < deadline {
+        if let Ok(Some(st)) = child.try_wait() {
+            status = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let _ = r1.join();
+    let _ = r2.join();
+    let err = text(&stderr);
+    let status = status.unwrap_or_else(|| panic!("a bad page-token key must refuse boot, not serve; stderr:\n{err}"));
+    assert_eq!(status.code(), Some(1), "exit code 1; stderr:\n{err}");
+    let fatal = err
+        .lines()
+        .find(|l| l.contains("fatal:") && l.contains("page-token"))
+        .unwrap_or_else(|| panic!("a `fatal:` line naming the page-token key; stderr:\n{err}"));
+    assert!(!fatal.contains("4242424242"), "the fatal line must not carry key bytes: {fatal}");
+}
+
+/// A clean data dir boots, creates a 0600 32-byte key, and neither stream carries the
+/// key (hex or base64) at any log level the boot uses.
+#[test]
+fn a_clean_boot_creates_the_page_token_key_and_never_logs_it() {
+    use base64::Engine;
+    use std::os::unix::fs::MetadataExt;
+    let data = tempfile::tempdir().expect("data dir");
+    let mut child = spawn(data.path(), &[("RUST_LOG", "trace")]);
+    let (stdout, r1) = drain(child.stdout.take().expect("stdout"));
+    let (stderr, r2) = drain(child.stderr.take().expect("stderr"));
+    let _port = wait_for_bound_port(&mut child, &stdout, &stderr, Duration::from_secs(30));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = r1.join();
+    let _ = r2.join();
+
+    let path = data.path().join("page-token.key");
+    let md = std::fs::metadata(&path).expect("the server creates page-token.key at first boot");
+    assert_eq!(md.len(), 32, "exactly 32 bytes");
+    assert_eq!(md.mode() & 0o777, 0o600, "mode 0600");
+    let key = std::fs::read(&path).unwrap();
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let b64s = base64::engine::general_purpose::STANDARD.encode(&key);
+    let b64u = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key);
+    let all = format!("{}\n{}", text(&stdout), text(&stderr));
+    for n in [&hex, &b64s, &b64u] {
+        assert!(!all.contains(n.as_str()), "boot output carries the page-token key ({n})");
+    }
+}

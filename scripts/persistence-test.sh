@@ -49,7 +49,25 @@ code=$(curl -gs -o /dev/null -w '%{http_code}' -X POST --data-binary @"$DEMO" "$
 [ "$code" = "201" ] && ok "uploaded persist:echo (201)" || bad "upload failed (HTTP $code)"
 got=$(curl -gs -X POST --data-binary 'echo durable' "$B/v1/persist:echo")
 [ "$got" = "durable" ] && ok "invoke before restart -> '$got'" || bad "invoke before restart -> '$got'"
+# restact#291: the page-token key lives in the data dir, so a listing token issued now
+# is still good after the restart below.
+for o in pg/1 pg/2; do
+  curl -gs -o /dev/null -X PUT -H 'Content-Type: application/json' --data '{"k":"v"}' "$B/v1/$o"
+done
+PAGE1=$(curl -gs "$B/v1?pageSize=1")
+TOK=$(printf '%s' "$PAGE1" | sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p')
+P1=$(printf '%s' "$PAGE1" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
+[ -n "$TOK" ] && ok "first page carries a nextPageToken" || bad "first page has no nextPageToken: $PAGE1"
 stop_host
+
+say "Page-token key file (ADR-0071 A4)"
+KEYFILE="$DATA/page-token.key"
+if [ -f "$KEYFILE" ]; then
+  [ "$(stat -c %s "$KEYFILE")" = 32 ] && ok "page-token.key is 32 bytes" || bad "page-token.key is $(stat -c %s "$KEYFILE") bytes, want 32"
+  [ "$(stat -c %a "$KEYFILE")" = 600 ] && ok "page-token.key is mode 600" || bad "page-token.key is mode $(stat -c %a "$KEYFILE"), want 600"
+else
+  bad "no $KEYFILE: the server must create its page-token key at first boot"
+fi
 
 say "On-disk content-addressed store"
 ls "$DATA"/blobs/*.wasm >/dev/null 2>&1 && ok "blob written under $DATA/blobs" || bad "no blob on disk"
@@ -60,6 +78,11 @@ start_host || { echo "host did not restart; see $LOG"; exit 2; }
 got=$(curl -gs -X POST --data-binary 'echo survived' "$B/v1/persist:echo")
 [ "$got" = "survived" ] && ok "invoke after restart -> '$got' (restored from store)" || bad "invoke after restart -> '$got'"
 curl -gs "$B/.well-known/restact" | grep -q 'persist:echo' && ok "discovery lists restored verb" || bad "discovery missing restored verb"
+# The pre-restart listing token still resumes the listing (same key, same data dir).
+PAGE2=$(curl -gs -w '\n%{http_code}' "$B/v1?pageSize=1&pageToken=$TOK")
+c2="${PAGE2##*$'\n'}"
+[ "$c2" = 200 ] && ok "a pre-restart listing token is accepted after the restart" || bad "pre-restart token refused after restart (HTTP $c2): $PAGE2"
+case "$PAGE2" in *"\"path\":\"$P1\""*) bad "the resumed page repeats $P1";; *'"path"'*) ok "and returns the next page, not the first";; *) bad "resumed page has no object: $PAGE2";; esac
 stop_host
 
 say "Backward-compat: a pre-PERF-C2 manifest (no \"imports\") recovers by compiling"
