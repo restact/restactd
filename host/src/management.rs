@@ -223,26 +223,27 @@ fn root_scope_decision(
     route: &str,
 ) -> Option<GateDecision> {
     let (_object_path, verb) = crate::wasm_exec::split_route(route);
-    if !auth_configured
-        || !is_root_scope(route)
-        || !(crate::wasm_exec::accessor_required_kind(verb).is_some()
-            || crate::wasm_exec::is_lifecycle_hook(verb))
-    {
+    if !auth_configured || !is_root_scope(route) {
         return None;
     }
     if is_operator(operator, principal, delegated) {
         return None;
     }
-    Some(GateDecision::Reject {
-        status: StatusCode::FORBIDDEN,
-        code: "forbidden",
-        detail: format!(
+    let reserved = crate::wasm_exec::accessor_required_kind(verb).is_some() || crate::wasm_exec::is_lifecycle_hook(verb);
+    let detail = if reserved {
+        format!(
             "'{verb}' is a reserved accessor or lifecycle hook bound at root scope (the service \
              root or a leading wildcard): it would answer every request on this host that has \
              no more specific accessor, or observe every creation's path and creator; only the \
              host operator may bind it there (bind it to an object you own instead)"
-        ),
-    })
+        )
+    } else {
+        "a verb bound at root scope (the service root or a leading wildcard) is available on every \
+         object of this host; only the host operator may deploy one there (bind it to an object \
+         you own instead)"
+            .to_string()
+    };
+    Some(GateDecision::Reject { status: StatusCode::FORBIDDEN, code: "forbidden", detail })
 }
 
 /// restact#279 review N1 (root vector): a declared data property's ACL is
@@ -277,7 +278,8 @@ fn root_props_decision(state: &AppState, principal: &Principal, delegated: bool,
 /// bypassed through a verb-property update.
 ///
 /// A TRULY unbound (service-root) verb (`:verb`, empty object path) binds to root,
-/// not a user object, and is exempt. A WILDCARD-ROOTED verb (`{id}:verb`,
+/// not a user object, and is exempt here; on an auth host `root_scope_decision`
+/// makes it operator-only before this gate runs. A WILDCARD-ROOTED verb (`{id}:verb`,
 /// `{id}/x:verb`) binds to *every* entity and owns none — it MUST be refused, or it
 /// would inject behavior onto other principals' objects (SEC-1). `implicit` mode is
 /// exempt entirely. Existence + ownership come from a single `object_owner` read
@@ -1233,6 +1235,17 @@ fn property_op_locked(
     if non_canonical_object_path(route) {
         return non_canonical_problem(route);
     }
+    // Creating or REPLACING code at the root (`PUT :verb/code`, a rollback) is a
+    // root deploy: operator-only on an auth host. Decided before the existence
+    // lookup so a not-yet-deployed root verb is refused, not 404. DELETE and
+    // policy/props writes are not code introduction and stay as they were.
+    if matches!((prop, method), ("code", &Method::PUT) | ("rollback", &Method::POST)) {
+        if let Some(GateDecision::Reject { status, code, detail }) =
+            root_scope_gate(state, principal, deleg.is_some(), route)
+        {
+            return problem(status, code, detail, route);
+        }
+    }
     // The verb must exist; its policy governs property access.
     let policy = match state.exec.verb_policy(route) {
         Some(p) => p,
@@ -1281,16 +1294,6 @@ fn property_op_locked(
             | ("props", &Method::PUT)
             | ("rollback", &Method::POST)
     );
-    // restact#279: creating or REPLACING code at the root (`PUT :get/code`, a
-    // rollback onto a root accessor) is the same hazard as a root deploy. DELETE
-    // and policy/props writes are not code introduction and stay as they were.
-    if matches!((prop, method), ("code", &Method::PUT) | ("rollback", &Method::POST)) {
-        if let Some(GateDecision::Reject { status, code, detail }) =
-            root_scope_gate(state, principal, deleg.is_some(), route)
-        {
-            return problem(status, code, detail, route);
-        }
-    }
     // restact#279 review N1 (root vector): declaring data properties at root scope.
     if matches!((prop, method), ("props", &Method::PUT)) {
         if let Some(GateDecision::Reject { status, code, detail }) =
