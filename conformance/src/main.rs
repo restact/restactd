@@ -220,6 +220,20 @@ fn setup(c: &Client) {
         if let Some(op) = std::env::var("RESTACT_TOKEN_OPERATOR").ok().filter(|t| !t.is_empty()) {
             let auth = format!("Bearer {op}");
             r = c.send("POST", "/v1/modules?verb=:rootping", &[("content-type", "application/wasm"), ("authorization", auth.as_str())], Some(&demo));
+            // The operator owns it now, and a new verb may be private to its owner: open
+            // execution so this suite's own credential can resolve it.
+            if matches!(&r, Ok(resp) if resp.status == 201) {
+                let opened = c.send(
+                    "PUT",
+                    "/v1/:rootping/policy",
+                    &[("content-type", "application/json"), ("authorization", auth.as_str())],
+                    Some(br#"{"execute":"public"}"#),
+                );
+                if !matches!(&opened, Ok(resp) if resp.status == 204) {
+                    eprintln!("fatal: could not open ':rootping' to execution as the operator");
+                    std::process::exit(2);
+                }
+            }
         }
     }
     match r {

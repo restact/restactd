@@ -57,7 +57,8 @@ if command -v openssl >/dev/null 2>&1; then
   GINA="$(mint_with gina '"groups":["builders"]')"
   # An ordinary bearer whose subject begins `client:` (ADR-0109 D8's reservation: AUTHZ/DELEG-CLIENT-SUBJECT).
   CLIENT="$(mint client:conformance)"
-  # restact#254 (ADR-0111 D3/D9): the operator named by RESTACT_ADMIN_REOWN below.
+  # restact#254 (ADR-0111 D3/D9): the operator named by RESTACT_ADMIN_REOWN below; RESTACT_ADMIN_RESET
+  # names the same subject, so it may deploy the service-root fixture (restact#469).
   OPERATOR="$(mint conf-operator)"
   # restact#368: owners of their own for the two long delegation cases, so their grant writes
   # land in a fresh per-subject rate bucket (ADR-0109 D2) instead of sleeping out alice's.
@@ -139,13 +140,13 @@ run_against() {
 # restact#282: the suite deploys onto absent objects, so it pins the pre-ruling-125 mode explicitly (the boot warning in its log is expected).
 # Backend 1: in-process (default in-memory store), HS256 auth enabled.
 run_against "in-process executor" \
-  env RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  env RESTACT_OBJECT_BINDING=implicit ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 
 # Backend 2: per-request worker process isolation (needs a durable data dir).
 DATA="$(mktemp -d "${TMPDIR:-/tmp}/restact-conf-iso.XXXXXX")"
 run_against "process-isolation worker (ADR-0019)" \
   env RESTACT_OBJECT_BINDING=implicit RESTACT_ISOLATION=process RESTACT_DATA_DIR="$DATA" ${JWT_SECRET_VAL:+RESTACT_JWT_SECRET=$JWT_SECRET_VAL} \
-  RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
+  RESTACT_ADMIN_REOWN=sub:conf-operator RESTACT_ADMIN_RESET=sub:conf-operator RESTACT_DEMO_WASM="$DEMO" ./target/debug/restactd
 rm -rf "$DATA"
 
 [ "$RC" -eq 0 ] && say "conformance passed on all backends" || say "conformance FAILED on a backend (host log kept: $LOG)"
