@@ -1261,6 +1261,49 @@ mod tests {
         assert!(kf.is_none_or(|(_, v)| v.is_none()), "RESTACT_COMPILE_CACHE_KEY_FILE must not be set for the worker");
     }
 
+    // ---- restact#255: the worker's store is the PARENT's decision ----------------------
+    //
+    // A parent on the filesystem/in-memory store hands its worker `RESTACT_DATA_DIR`. If the
+    // environment also names `RESTACT_DATABASE_URL`, the worker would inherit it and open the
+    // PostgreSQL store instead, so it sees a different (empty) store than the parent. The
+    // worker `Command` must therefore explicitly remove the variable unless the parent itself
+    // is the PostgreSQL backend (`data_dir == None`, ADR-0050 Phase 8), where inheriting it is
+    // the whole point. `Command::get_envs()` reports an `env_remove` as `(key, None)`.
+
+    fn database_url_in(cmd: &Command) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == "RESTACT_DATABASE_URL")
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn a_filesystem_parents_worker_does_not_inherit_the_database_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        let pe = ProcessExecutor::new(inner, Some(dir.path().to_str().unwrap().to_string())).unwrap();
+        assert_eq!(
+            database_url_in(&pe.worker_command()),
+            Some(None),
+            "a worker of a non-PostgreSQL parent must have RESTACT_DATABASE_URL env_remove'd, \
+             else it opens the PG store instead of the parent's"
+        );
+    }
+
+    #[test]
+    fn a_postgres_parents_worker_keeps_the_database_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FsStore::open(dir.path()).unwrap());
+        let inner = WasmtimeExecutor::new(store).unwrap();
+        // `data_dir: None` is how the parent says "I run the PostgreSQL backend".
+        let pe = ProcessExecutor::new(inner, None).unwrap();
+        assert!(
+            !matches!(database_url_in(&pe.worker_command()), Some(None)),
+            "a PostgreSQL parent's worker reaches the verbs through the shared database: \
+             RESTACT_DATABASE_URL must NOT be removed"
+        );
+    }
+
     #[test]
     fn a_worker_reuses_the_parents_entry_and_recompiles_a_tampered_one() {
         let Some(demo) = demo_bytes() else {
