@@ -98,6 +98,11 @@ done
 # pins; here 0.15.0 fixes quickjs-ng 0.16.2 but not rquickjs 0.14.0.
 check "unnamed package patched 0.15.0 is judged against the rquickjs pin too" "[{\"package\":{\"name\":\"\"},\"patched_versions\":\"0.15.0\"}]" fail
 check "unnamed package patched 0.14.0 clears both pins" "[{\"package\":{\"name\":\"\"},\"patched_versions\":\"0.14.0\"}]" pass
+# An unnamed row that hits only the rquickjs pin must say rquickjs, not quickjs-ng.
+printf '[{"ghsa_id":"GHSA-test-test-test","summary":"x","vulnerabilities":[{"package":{"name":""},"patched_versions":"0.15.0"}]}]' > "$tmp/unnamed.json"
+run "$tmp/unnamed.json"
+if [ $rc -eq 1 ] && echo "$out" | grep -q 'rquickjs 0.14.0 is affected' && ! echo "$out" | grep -q 'quickjs-ng 0.16.2 is affected'; then ok "an unnamed row names the pin it hit"
+else bad "unnamed row label: rc=$rc out=$out"; fi
 # restact#431: every unknown package is listed in one run, not just the first.
 printf '[{"ghsa_id":"GHSA-aaaa-test-one","summary":"x","vulnerabilities":[{"package":{"name":"mystery-one"},"patched_versions":"0.1.0"}]},{"ghsa_id":"GHSA-bbbb-test-two","summary":"y","vulnerabilities":[{"package":{"name":"mystery-two"},"patched_versions":"0.1.0"}]}]' > "$tmp/unk2.json"
 run "$tmp/unk2.json"

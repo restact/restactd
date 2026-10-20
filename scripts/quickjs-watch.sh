@@ -105,14 +105,14 @@ def affected(row, x):
 v = ver(vendored)
 if v is None:
     die(f"unparseable vendored version {vendored!r}")
-pinned = {"quickjs-ng": [v]}
+pinned = {"quickjs-ng": [("quickjs-ng", v)]}
 rqv = ver(rq)
 if rqv is None:
     die(f"unparseable rquickjs version {rq!r}")
-pinned.update({"rquickjs": [rqv], "rquickjs-sys": [rqv]})
+pinned.update({"rquickjs": [("rquickjs", rqv)], "rquickjs-sys": [("rquickjs-sys", rqv)]})
 # An unnamed package is how GitHub names the quickjs-ng repo itself, but the row cannot say which of
 # our two pins it is about, so it is judged against both.
-pinned[""] = [v, rqv]
+pinned[""] = [("quickjs-ng", v), ("rquickjs", rqv)]
 
 def canon(name):
     n = (name or "").strip().lower().replace("_", "-")
@@ -143,9 +143,9 @@ for a in data:
             # still affect quickjs-ng, so a human decides rather than the watch skipping it.
             unknown.append(f"{a['ghsa_id']}: unrecognised package {name!r}; decide by hand whether it affects quickjs-ng or rquickjs")
             continue
-        hit = next((h for h in pinned[name] if affected(x, h)), None)
+        hit = next(((lbl, h) for lbl, h in pinned[name] if affected(x, h)), None)
         if hit is not None:
-            bad.append((a["ghsa_id"], a.get("summary", ""), name or "quickjs-ng", hit, x))
+            bad.append((a["ghsa_id"], a.get("summary", ""), hit[0], hit[1], x))
             break
 
 lv = ver(latest)
