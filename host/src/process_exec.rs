@@ -1220,6 +1220,24 @@ mod tests {
         assert!(v.get("compile_cache_key_b64").is_none_or(|x| x.is_null()));
     }
 
+    /// restact#386: the base64 key the parent builds for each worker request is a secret copy of
+    /// the cache key, so it is held in `Zeroizing` and wiped when the request drops. Pinned on
+    /// the type: this stops compiling if the field goes back to a plain `String`.
+    #[test]
+    fn the_worker_wire_key_is_held_in_a_zeroizing_string() {
+        fn takes_zeroizing(_: &Option<zeroize::Zeroizing<String>>) {}
+        let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
+            "scopes":[],"roles":[],"claims":{},
+            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz"}"#;
+        let req: WireRequest = serde_json::from_str(json).unwrap();
+        takes_zeroizing(&req.compile_cache_key_b64);
+        assert_eq!(req.compile_cache_key_b64.as_ref().map(|k| k.as_str()), Some("a2V5LWJ5dGVz"));
+        // The parent-side producer hands the same wiped type over, not a bare String.
+        fn producer_is_zeroizing(_: Option<(String, zeroize::Zeroizing<String>)>) {}
+        let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).unwrap();
+        producer_is_zeroizing(exec.compile_cache_for_worker());
+    }
+
     #[test]
     fn the_spawned_worker_environment_carries_no_key_material() {
         use base64::Engine as _;
@@ -1338,7 +1356,7 @@ mod tests {
             use sha2::{Digest, Sha256};
             Sha256::digest(&demo).into()
         };
-        let planted = restact_cwasm::seal(&attacker, &fpr, &digest, &comp.serialize().unwrap());
+        let planted = restact_cwasm::seal(&attacker, &fpr, &digest, &comp).unwrap();
         std::fs::write(&path, &planted).unwrap();
         let out = pe
             .invoke("ccw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())

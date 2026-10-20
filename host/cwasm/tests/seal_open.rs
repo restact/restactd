@@ -57,6 +57,8 @@ struct Fixture {
     engine: Engine,
     fp: Fingerprint,
     key: CacheKey,
+    comp: Component,
+    /// `comp.serialize()`, for size comparisons only: it is never sealed directly.
     artifact: Vec<u8>,
     entry: Vec<u8>,
 }
@@ -65,9 +67,10 @@ fn fixture() -> Fixture {
     let engine = engine(true);
     let fp = Fingerprint::of(&engine);
     let key = key(7);
-    let artifact = component(&engine, "alpha").serialize().expect("serialize");
-    let entry = seal(&key, &fp, &DIGEST_A, &artifact);
-    Fixture { engine, fp, key, artifact, entry }
+    let comp = component(&engine, "alpha");
+    let artifact = comp.serialize().expect("serialize");
+    let entry = seal(&key, &fp, &DIGEST_A, &comp).expect("seal");
+    Fixture { engine, fp, key, comp, artifact, entry }
 }
 
 #[test]
@@ -80,7 +83,7 @@ fn a_sealed_entry_opens_to_the_component_that_was_sealed() {
 #[test]
 fn sealing_is_deterministic_and_the_entry_is_larger_than_the_artifact() {
     let f = fixture();
-    assert_eq!(f.entry, seal(&f.key, &f.fp, &DIGEST_A, &f.artifact));
+    assert_eq!(f.entry, seal(&f.key, &f.fp, &DIGEST_A, &f.comp).expect("seal"));
     // header + 32-byte tag + artifact (D4)
     assert!(f.entry.len() >= f.artifact.len() + 32, "entry carries a 32-byte tag plus a header");
 }
@@ -128,8 +131,8 @@ fn an_entry_sealed_by_a_different_key_for_a_different_component_is_not_loaded() 
     // Opening it with the host's key must fail; a skipped tag check would load B.
     let f = fixture();
     let attacker = key(99);
-    let b_artifact = component(&f.engine, "beta").serialize().expect("serialize");
-    let planted = seal(&attacker, &f.fp, &DIGEST_A, &b_artifact);
+    let beta = component(&f.engine, "beta");
+    let planted = seal(&attacker, &f.fp, &DIGEST_A, &beta).expect("seal");
     assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &planted).is_err());
 }
 
@@ -139,8 +142,8 @@ fn the_wrong_component_digest_is_refused() {
     let f = fixture();
     assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_B, &f.entry).is_err());
     // And the substitution direction: B's artifact sealed (correctly) for B, offered for A.
-    let b_artifact = component(&f.engine, "beta").serialize().expect("serialize");
-    let for_b = seal(&f.key, &f.fp, &DIGEST_B, &b_artifact);
+    let beta = component(&f.engine, "beta");
+    let for_b = seal(&f.key, &f.fp, &DIGEST_B, &beta).expect("seal");
     assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &for_b).is_err());
     let c = open(&f.engine, &f.key, &f.fp, &DIGEST_B, &for_b).expect("B opens as B");
     assert_eq!(export_names(&c, &f.engine), vec!["beta".to_string()]);
@@ -152,7 +155,7 @@ fn the_wrong_fingerprint_is_refused() {
     let f = fixture();
     let other_engine = engine(false);
     let other_fp = Fingerprint::of(&other_engine);
-    let planted = seal(&f.key, &other_fp, &DIGEST_A, &f.artifact);
+    let planted = seal(&f.key, &other_fp, &DIGEST_A, &f.comp).expect("seal");
     assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &planted).is_err());
     // The fingerprint distinguishes engine settings at all.
     assert!(open(&f.engine, &f.key, &other_fp, &DIGEST_A, &f.entry).is_err());
@@ -165,16 +168,19 @@ fn a_correctly_sealed_artifact_built_under_other_settings_is_still_refused() {
     // verifies, so wasmtime's own deserialize check must refuse it -- as an Err, not a panic.
     let f = fixture();
     let no_fuel = engine(false);
-    let artifact = component(&no_fuel, "alpha").serialize().expect("serialize");
-    let lying = seal(&f.key, &f.fp, &DIGEST_A, &artifact);
+    let foreign = component(&no_fuel, "alpha");
+    let lying = seal(&f.key, &f.fp, &DIGEST_A, &foreign).expect("seal");
     assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &lying).is_err());
 }
 
+/// restact#385. `seal` takes the `Component` and serializes it itself, so the only bytes that can
+/// ever carry a valid tag are wasmtime's own `Component::serialize` output. The old shape took
+/// raw bytes, which let safe code holding a key seal garbage and reach the one `unsafe`
+/// `Component::deserialize` through the safe `open`. Coercing to a function pointer pins the
+/// exact signature: a `&[u8]` parameter fails to compile here.
 #[test]
-fn a_correctly_sealed_garbage_artifact_is_an_error_not_a_panic() {
-    let f = fixture();
-    let garbage = seal(&f.key, &f.fp, &DIGEST_A, b"definitely not a serialized component");
-    assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &garbage).is_err());
+fn seal_takes_a_component_not_raw_bytes() {
+    let _seal: fn(&CacheKey, &Fingerprint, &[u8; 32], &Component) -> Result<Vec<u8>, restact_cwasm::Error> = seal;
 }
 
 #[test]
@@ -190,7 +196,7 @@ fn key_length_is_32_to_4096_bytes() {
 fn a_longer_operator_key_works_and_differs_from_a_shorter_one() {
     let f = fixture();
     let long = CacheKey::from_bytes(&key_bytes(7, 64)).expect("64-byte key");
-    let entry = seal(&long, &f.fp, &DIGEST_A, &f.artifact);
+    let entry = seal(&long, &f.fp, &DIGEST_A, &f.comp).expect("seal");
     assert!(open(&f.engine, &long, &f.fp, &DIGEST_A, &entry).is_ok());
     assert!(open(&f.engine, &f.key, &f.fp, &DIGEST_A, &entry).is_err());
 }

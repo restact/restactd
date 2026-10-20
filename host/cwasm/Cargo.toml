@@ -34,3 +34,5 @@ sha2 = "0.11"
 
 [dev-dependencies]
 wat = "1"
+# restact#386: the zeroize-on-drop assertions in tests/zeroize_key.rs.
+zeroize = "1"
