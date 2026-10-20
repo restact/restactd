@@ -591,11 +591,9 @@ jobs:
       # spans_tests::export_filter_admits_the_cluster_2_store_pg_target and
       # the two database_url_bogus tests in host/tests/adr0100_b6_c6_lib_boot.rs.
       - name: DB-free unit tests that exist only under --features postgres
-        # umask 022, for the SAME reason the lint-test job's workspace unit tests set it:
-        # the self-hosted runner image's ambient umask is 002, a tempdir lands at 0775,
-        # and secrets.rs::check_secure_permissions (correctly) refuses it. Needed here as
-        # of 2026-09-14, when this job moved off GitHub-hosted ubuntu (whose umask is
-        # already 022, making this a no-op there).
+        # umask 022: the self-hosted runner image's ambient umask is 002, and the
+        # adr0100_b6_c6_lib_boot integration binary (and others) build secrets dirs with a
+        # bare tempdir() that lands at 0775, which secrets.rs refuses (restact#500).
         run: 'umask 022 && cargo test -p restactd --features postgres --lib --test adr0100_b6_c6_lib_boot -- pg:: publish_local_fans_out export_filter_admits_the_cluster_2_store_pg_target database_url_bogus'
       # ADR-0109 U1: the grants tests (host/src/grants_tests.rs) add a PostgreSQL leg when the
       # feature is on AND a database is named; without the URL that leg prints SKIP and passes,
@@ -685,8 +683,8 @@ jobs:
       - name: Build JS runner (TCB) — required
         run: bash scripts/build-js-runner.sh
       - name: host tests (--features otel, JS required)
-        # umask 022 for the same reason as lint-test's unit tests (the runner
-        # image's ambient umask is 002; secrets.rs refuses a 0775 tempdir).
+        # umask 022: the runner image's ambient umask is 002 and the integration binaries
+        # build secrets dirs with a bare tempdir() (0775, refused by secrets.rs); restact#500.
         run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
       - name: cpu throttling probe (end)
         if: always()
