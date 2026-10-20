@@ -15,7 +15,8 @@
 //! comment already documents its identity-line-vs-stolen-port precautions
 //! as more machinery than a single-purpose harness needs (no retry-on-race
 //! loop here, matching `adr0100_logbridge_credential_leak.rs`'s own
-//! simpler local copy).
+//! simpler local copy). The bind is `127.0.0.1:0` and the port comes off the
+//! boot line via `support/bound_port.rs` (restact#465), not a reserved-and-dropped port.
 //!
 //! **GREEN, pinning D2's implementation.** `configure_host()` reads
 //! `RESTACT_BUILTIN_SITE` and passes the result to `HostBuilder`'s
@@ -29,10 +30,28 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Read;
-use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[path = "support/bound_port.rs"]
+mod bound_port;
+use bound_port::wait_for_bound_port;
+
+fn drain(mut stream: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log2 = log.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
+            }
+        }
+    });
+    log
+}
 
 struct HostProc {
     child: Child,
@@ -48,36 +67,25 @@ impl HostProc {
     /// "unset" case).
     fn start(cwd: &std::path::Path, extra_env: &[(&str, &str)]) -> Self {
         let data = tempfile::tempdir().expect("data tempdir");
-        let port = {
-            let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port to reserve one");
-            l.local_addr().expect("local_addr").port()
-        };
         let bin = env!("CARGO_BIN_EXE_restactd");
         let mut cmd = Command::new(bin);
         cmd.current_dir(cwd)
-            .env("RESTACT_BIND", format!("127.0.0.1:{port}"))
+            .env("RESTACT_BIND", "127.0.0.1:0")
             .env("RESTACT_DATA_DIR", data.path())
             .env_remove("RESTACT_BUILTIN_SITE")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
         let mut child = cmd.spawn().expect("spawn restactd");
-        let stderr = child.stderr.take().expect("piped stderr");
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let log2 = log.clone();
-        std::thread::spawn(move || {
-            let mut stderr = stderr;
-            let mut buf = [0u8; 8192];
-            loop {
-                match stderr.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => log2.lock().expect("log mutex").extend_from_slice(&buf[..n]),
-                }
-            }
-        });
+        let out = drain(child.stdout.take().expect("piped stdout"));
+        let log = drain(child.stderr.take().expect("piped stderr"));
+        // The port is the one the OS bound, read off the boot line, never one this
+        // harness reserved and dropped (restact#465): a reserved-then-dropped port
+        // can be taken by a parallel test's host before this child binds it.
+        let port = wait_for_bound_port(&mut child, &out, &log, Duration::from_secs(45));
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
@@ -104,11 +112,10 @@ impl HostProc {
                 (status, resp.into_string().unwrap_or_default())
             }
             Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
-            Err(e) => panic!("GET {path} failed to even get a status: {e}"),
+            Err(e) => panic!("GET {path} failed to even get a status: {e}; host stderr:\n{}", self.stderr_text()),
         }
     }
 
-    #[allow(dead_code)]
     fn stderr_text(&self) -> String {
         String::from_utf8_lossy(&self.log.lock().expect("log mutex")).into_owned()
     }

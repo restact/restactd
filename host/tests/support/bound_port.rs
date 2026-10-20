@@ -52,19 +52,11 @@
 //! `adr0100_b6_c7a_secrets_bootstrap.rs:434` and
 //! `adr0100_b6_sec_log_hygiene.rs:428`).
 //!
-//! **One reserve-and-drop harness remains, out of this program's scope:**
-//! `adr0106_builtin_site_env.rs:52`'s `HostProc::start` still binds `:0`,
-//! reads the port back, drops the listener, then hands that number to the
-//! child — it belongs to ADR-0106 (the built-in site's test plan step 9),
-//! not ADR-0100, and this program leaves it for that program's own owner to
-//! migrate. `free_port()` itself stays — every remaining caller across this
-//! suite uses it for a port that must be GUARANTEED closed (a
-//! misconfigured-endpoint target) or for a `RESTACT_WORKER` child's
-//! `RESTACT_BIND`, which a worker never binds —
-//! never to reserve a port for a process this harness itself binds and
-//! dials. One reserve-and-drop harness remains in this suite — see the
-//! ADR-0106 note above; every ADR-0100 harness this file's own history can
-//! see is now migrated or was never in the reserve-and-drop shape.
+//! `adr0106_builtin_site_env.rs`'s `HostProc::start` was the last
+//! reserve-and-drop harness; it now binds `127.0.0.1:0` and reads the port
+//! off the boot line through THIS file (restact#465). `free_port()` stays for
+//! a port that must be GUARANTEED closed (a misconfigured-endpoint target) or
+//! for a `RESTACT_WORKER` child's `RESTACT_BIND`, which a worker never binds.
 #![allow(dead_code)]
 
 use std::io::Read;
