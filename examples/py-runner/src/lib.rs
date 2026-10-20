@@ -617,6 +617,114 @@ mod tests {
         assert_eq!(EXTERNALS, &["log", "compose", "publish"]);
     }
 
+    /// restact#382: the names a Python verb can resolve, as a whole. `EXTERNALS` above is checked
+    /// against itself; this probes the real set from the outside. monty's builtins module is
+    /// private, so each CPython builtin name (and a few likely extras) is run through the runner
+    /// and the ones that resolve without a `NameError` are pinned exactly. A monty bump that adds
+    /// or drops a name fails here, and the reviewer then decides whether the new name is safe
+    /// (an I/O or reflection builtin would widen what an untrusted verb can reach).
+    #[test]
+    fn verb_visible_names_are_exactly_the_pinned_set() {
+        const PROBED: &[&str] = &[
+            "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "BaseExceptionGroup",
+            "BlockingIOError", "BrokenPipeError", "BufferError", "BytesWarning", "ChildProcessError",
+            "ConnectionAbortedError", "ConnectionError", "ConnectionRefusedError", "ConnectionResetError",
+            "DeprecationWarning", "EOFError", "Ellipsis", "EncodingWarning", "EnvironmentError", "Exception",
+            "ExceptionGroup", "False", "FileExistsError", "FileNotFoundError", "FloatingPointError",
+            "FutureWarning", "GeneratorExit", "IOError", "ImportError", "ImportWarning", "IndentationError",
+            "IndexError", "InterruptedError", "IsADirectoryError", "KeyError", "KeyboardInterrupt",
+            "LookupError", "MemoryError", "ModuleNotFoundError", "NameError", "None", "NotADirectoryError",
+            "NotImplemented", "NotImplementedError", "OSError", "OverflowError", "PendingDeprecationWarning",
+            "PermissionError", "ProcessLookupError", "PythonFinalizationError", "RecursionError",
+            "ReferenceError", "ResourceWarning", "RuntimeError", "RuntimeWarning", "StopAsyncIteration",
+            "StopIteration", "SyntaxError", "SyntaxWarning", "SystemError", "SystemExit", "TabError",
+            "TimeoutError", "True", "TypeError", "UnboundLocalError", "UnicodeDecodeError",
+            "UnicodeEncodeError", "UnicodeError", "UnicodeTranslateError", "UnicodeWarning", "UserWarning",
+            "ValueError", "Warning", "ZeroDivisionError", "_IncompleteInputError", "__build_class__",
+            "__debug__", "__doc__", "__import__", "__loader__", "__name__", "__package__", "__spec__", "abs",
+            "aiter", "all", "anext", "any", "ascii", "bin", "bool", "breakpoint", "bytearray", "bytes",
+            "callable", "chr", "classmethod", "compile", "complex", "copyright", "credits", "delattr", "dict",
+            "dir", "divmod", "enumerate", "eval", "exec", "exit", "filter", "float", "format", "frozenset",
+            "getattr", "globals", "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance",
+            "issubclass", "iter", "len", "license", "list", "locals", "map", "max", "memoryview", "min",
+            "next", "object", "oct", "open", "ord", "pow", "print", "property", "quit", "range", "repr",
+            "reversed", "round", "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super",
+            "tuple", "type", "vars", "zip", "llm", "compose", "publish", "log", "obj", "caller",
+            "__builtins__", "__file__", "os", "sys", "json", "re", "math", "time", "datetime", "typing",
+        ];
+        let mut resolved: Vec<&str> = PROBED
+            .iter()
+            .copied()
+            .filter(|n| {
+                let src = format!("def invoke(i):\n    x = {n}\n    return 'ok'\n");
+                match run(src.as_bytes(), b"") {
+                    Ok(_) => true,
+                    Err(e) => {
+                        assert!(e.message.contains("NameError"), "{n}: unexpected failure {e:?}");
+                        false
+                    }
+                }
+            })
+            .collect();
+        resolved.sort_unstable();
+        let mut want: Vec<&str> = PINNED_NAMES.to_vec();
+        want.sort_unstable();
+        let extra: Vec<&&str> = resolved.iter().filter(|n| !want.contains(n)).collect();
+        let missing: Vec<&&str> = want.iter().filter(|n| !resolved.contains(n)).collect();
+        assert!(
+            extra.is_empty() && missing.is_empty(),
+            "verb-visible names drifted. unexpected: {extra:?}; missing: {missing:?}"
+        );
+        // The runner's own names are a subset of the pin, and `llm` is not among them.
+        for n in EXTERNALS.iter().chain(["obj", "caller"].iter()) {
+            assert!(PINNED_NAMES.contains(n), "{n} must be pinned");
+        }
+        assert!(!PINNED_NAMES.contains(&"llm"), "the py-runner binds no llm global");
+    }
+
+    /// monty 1.1.0 builtins and exception types that resolve for a verb, plus the runner's
+    /// `log`/`compose`/`publish` and the `obj`/`caller` host dataclasses.
+    const PINNED_NAMES: &[&str] = &[
+        "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "Ellipsis", "Exception",
+        "False", "FileExistsError", "FileNotFoundError", "ImportError", "IndexError", "IsADirectoryError",
+        "KeyError", "KeyboardInterrupt", "LookupError", "MemoryError", "ModuleNotFoundError", "NameError",
+        "None", "NotADirectoryError", "NotImplemented", "NotImplementedError", "OSError", "OverflowError",
+        "PermissionError", "RecursionError", "RuntimeError", "StopIteration", "SyntaxError", "SystemExit",
+        "TimeoutError", "True", "TypeError", "UnboundLocalError", "UnicodeDecodeError",
+        "UnicodeEncodeError", "ValueError", "ZeroDivisionError", "__debug__", "__doc__", "__name__",
+        "__package__", "__spec__", "abs", "all", "any", "bin", "bool", "bytes", "chr", "complex", "dict",
+        "divmod", "enumerate", "eval", "exec", "filter", "float", "format", "frozenset", "getattr",
+        "hasattr", "hash", "hex", "id", "int", "isinstance", "iter", "len", "list", "locals", "map", "max",
+        "min", "next", "object", "oct", "open", "ord", "pow", "print", "property", "range", "repr",
+        "reversed", "round", "set", "setattr", "slice", "sorted", "str", "sum", "tuple", "type", "zip",
+        "obj", "caller", "log", "compose", "publish",
+    ];
+
+    /// restact#382: the methods `obj` and `caller` expose. `dispatch` is the one place a method
+    /// call reaches a host import, and it cannot be driven natively (the imports are wasm-only),
+    /// so the pin reads its method arms from the source: adding a method means editing this list
+    /// in the same change. `obj` and `caller` share `dispatch`; the pin is their union.
+    #[test]
+    fn dataclass_method_names_are_exactly_the_pinned_set() {
+        const SRC: &str = include_str!("lib.rs");
+        let body = SRC.split("fn dispatch(").nth(1).expect("dispatch");
+        let body = body.split("\n}\n").next().expect("dispatch body");
+        let mut methods: Vec<String> = body
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim_start();
+                let (name, rest) = l.strip_prefix('"')?.split_once('"')?;
+                rest.trim_start().starts_with("if method_call").then(|| name.to_string())
+            })
+            .collect();
+        methods.sort();
+        assert_eq!(
+            methods,
+            ["claim", "get", "get_at", "groups", "is_anonymous", "roles", "scopes", "set", "set_at", "shape", "shape_at", "subject"],
+            "the obj/caller method set changed: review the new method's authority, then update this pin"
+        );
+    }
+
     /// restact#198: ambient-authority builtins and imports are refused (never reach the host).
     #[test]
     fn ambient_authority_names_and_imports_are_refused() {
