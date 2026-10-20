@@ -14894,7 +14894,7 @@ async fn an_unauthorized_creating_write_under_the_prefix_is_403_not_422() {
 async fn a_mediated_call_splices_a_real_backend_secret_and_never_returns_it() {
     const PLANTED: &str = "sk_live_HTTP_FIXTURE_SENTINEL";
     let dir = std::env::temp_dir().join(format!("restact-egress-t21-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    crate::secrets::test_dirs::create_private_dir(&dir);
     let file = dir.join("secrets.json");
     let _ = std::fs::remove_file(&file);
     let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");

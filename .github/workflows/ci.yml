@@ -250,9 +250,7 @@ jobs:
       # restactd's own suite runs in `suites` (scripts/ci/host-tests.sh), once, with every artifact built; here it would
       # run with none (the JS/py/demo/SDK-gated tests skip), so only the other members run.
       - name: unit tests (workspace except restactd)
-        # umask 022: the self-hosted runner image's ambient umask is 002, so a tempdir lands
-        # at 0775 and secrets.rs::check_secure_permissions (correctly) refuses it.
-        run: umask 022 && cargo test --workspace --exclude restactd
+        run: cargo test --workspace --exclude restactd
       # The js-runner is workspace-excluded and wasm-only, but its pure logic
       # (parse_frame / the frame contract) has host-native unit tests.
       - name: unit tests (js-runner / frame contract)
@@ -615,7 +613,7 @@ jobs:
         # (RESTACT_TEST_REQUIRE_PG, via backends_exclusive).
         # `http_tests::hook_` is the 12 hook cases (restact#440): the hook_*_pg ones skip without the
         # URL and fail under REQUIRE_PG.
-        run: umask 022 && cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ http_tests::hook_
+        run: cargo test -p restactd --features postgres --lib -- grants pg_a_ pg_an_ control_pg_ pg_lp_ http_tests::hook_
       # The two-node test deploys the JS counter/whoami verbs, so the JS runner TCB
       # must be built first (cargo-component, like the suites job).
       - name: Install cargo-component
@@ -633,7 +631,7 @@ jobs:
           RESTACT_DATABASE_URL: postgres://postgres:restact@127.0.0.1:5432/restact
           RESTACT_PG_ALLOW_PLAINTEXT: "1"
           RESTACT_TEST_REQUIRE_PG: "1"
-        run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_
+        run: RESTACT_REQUIRE_JS=1 cargo test -p restactd --features postgres --lib -- prov_ idactor_
       # Two host instances against the service-container Postgres prove the cross-node
       # guarantees (shared state, no lost update, idempotency replay, async-op
       # visibility, SSE, cluster-wide quota, and control-plane deploy/remove

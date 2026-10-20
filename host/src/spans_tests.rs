@@ -2139,7 +2139,7 @@ async fn battery_secret_value_never_leaks_through_a_real_backend_splice() {
     let (layer, _guard) = install_capture();
 
     let dir = std::env::temp_dir().join(format!("restact-spans-battery-secret-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    crate::secrets::test_dirs::create_private_dir(&dir);
     let file = dir.join("secrets.json");
     let _ = std::fs::remove_file(&file);
     let backend = crate::secrets::FileSecretsBackend::open(&file).expect("open backend");
