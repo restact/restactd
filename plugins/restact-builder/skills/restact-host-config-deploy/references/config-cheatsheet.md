@@ -165,6 +165,7 @@ Proxy vars (`HTTP(S)_PROXY`/`ALL_PROXY`/`NO_PROXY`) are honoured on the export c
       verbs — do not override it with `implicit`, which does not gate verb definition on object ownership. With it set,
       every **collection root** a `{id}` route binds to (`ws` for `ws/{id}:…`) is created,
       credentialed, *before* users can reach the host — roots are first-writer-owns.
+- [ ] A verb at the service root (`:name`, or a leading wildcard `{id}:name`) is deployable only by the operator (`RESTACT_ADMIN_RESET`) when auth is on; everyone else binds verbs to objects they own.
 - [ ] `RESTACT_DATA_DIR` set (durable; required for isolation).
 - [ ] `RESTACT_ISOLATION=process`.
 - [ ] `RESTACT_QUOTA_FUEL` / `RESTACT_QUOTA_CALLS` set, plus `RESTACT_QUOTA_WINDOW_SECS` on a

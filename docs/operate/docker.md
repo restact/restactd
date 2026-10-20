@@ -114,7 +114,7 @@ restact.example.com {
 Create the secret and start the stack:
 
 ```sh
-echo "RESTACT_JWT_SECRET=$(openssl rand -hex 32)" > .env
+echo "RESTACT_JWT_SECRET=$(openssl rand -base64 32)" > .env
 chmod 600 .env
 docker compose up -d --build
 ```

@@ -185,7 +185,7 @@ anonymous fallback. The first source that yields a non-anonymous principal wins.
 | `RESTACT_SSE_MAX_SECS` | `3600` | Max lifetime of one SSE stream before it ends and the client reconnects with `Last-Event-ID`. |
 | `RESTACT_LIFECYCLE_HOOKS` | *(on)* | Set `off`/`0`/`false` to make a deployed `onCreate`/`onChange`/`onDelete` hook inert (suppresses server-initiated invocation). `PUT` fires `onCreate` (new object) or `onChange` (existing), `DELETE` fires `onDelete`; hooks fire on a data-plane write and on an in-verb `object.set`/`set-at`. Reserved hook names must be **actions**, resolved up the ancestry/`{id}` chain, and run under **registrant authority**: as the hook's OWNER, charged to the owner's quota, with the owner's identity and `object` capabilities rather than the triggering caller's (the triggering subject rides in the payload as information only). Invocation goes through the normal path (limits, owner quota, execute policy), is synchronous and best-effort (a hook error is logged and the mutation kept), and a hook→write→hook chain is bounded at depth 4 (`MAX_HOOK_DEPTH`). Advertised as `service.lifecycleHooks` and the `lifecycle-hooks` feature. |
 | `RESTACT_OBJECT_BINDING` | `strict` when authentication is configured (`RESTACT_JWT_SECRET`, the `RESTACT_OIDC_*` set or `RESTACT_TRUSTED_IDENTITY_HEADER`), otherwise `implicit` | Object↔verb coupling: `implicit` (independent planes), `auto-create` (deploying on a missing object creates it, caller-owned), or `strict` (`409`). **The coupled modes are also what authorizes *defining* a verb on a multi-tenant host** — see [Who may define a verb where](#who-may-define-a-verb-where); under `implicit` any authenticated caller may define a verb at any not-yet-registered route, including under another principal's object paths. An authenticated host that sets `implicit` explicitly boots with a `warning:` naming this; an unrecognized value on an authenticated host falls back to `strict`. In the coupled modes, deploying a verb on an *existing* object requires owning it (verb owner ⊆ object owner; anonymous-open is transparent), and `DELETE /v1/<obj>` cascades to the object's bound verbs and shared state. Advertised in discovery as `service.objectBinding`. |
-| `RESTACT_SUB_TOKENS` | *(on)* | Operator switch for minting path-scoped sub-tokens. Unset, `on`, `1` or `true` mounts `POST /v1/tokens/sub` (when `RESTACT_JWT_SECRET` is set) and advertises `path-scoped-tokens`; `off`, `0` or `false` leaves the route unmounted (`404`) and withholds the feature token. The switch gates minting only: a sub-token issued earlier still verifies and stays confined to its prefix until it expires. Any other value refuses boot, naming the variable. |
+| `RESTACT_SUB_TOKENS` | *(on)* | Operator switch for minting path-scoped sub-tokens. Unset, `on`, `1` or `true` mounts `POST /v1/tokens/sub` (when `RESTACT_JWT_SECRET` is set) and advertises `path-scoped-tokens`; `off`, `0` or `false` leaves the route unmounted (every method on `/v1/tokens/sub` answers `404`) and withholds the feature token. The switch gates minting only: a sub-token issued earlier still verifies and stays confined to its prefix until it expires. Any other value refuses boot, naming the variable. |
 | `RESTACT_DELEGATION` | *(on)* | Delegated tokens. Unset or `on` (trimmed, case-insensitive) leaves delegated tokens enabled; `off` disables them AND revokes every stored grant before the first request (booting `on` again revives none). Any other value (`0`, `false`, `no`, ...) **refuses boot** naming the variable. With the switch on and `RESTACT_JWT_SECRET` set, the host advertises `delegated-tokens` and `delegated-client-actors` (with `serviceConfig.delegation`), mounts the grants API, `POST /v1/tokens/exchange` and `POST /v1/tokens/grants/redeem`, and recognises delegated tokens; with the switch `off`, or with no signing secret, all of these are off together (the routes answer 404 and a delegated token is a 401). While `delegated-client-actors` is advertised, an ordinary credential (bearer, sub-token, trusted identity header, OIDC token) whose subject begins `client:` is refused 401, so a principal cannot pose as a client actor. The exchange and redeem rate limits key on the TCP peer: a router served without connect info (in-crate construction only; the stock host always supplies it) rate-limits every caller as one source. On a multi-node deployment a node running `off` also treats every grant as not live, even one another node created after it booted: mixed settings fail closed. A node with no signing secret is paused, not revoked: with the switch unset it advertises and mounts nothing, and it also treats every grant as not live, so stamped actions, hooks and registration firings stop running on it (`403 delegation-bound` for a stamped request); grants are left untouched and run again when the node boots with a secret. One computed value (switch not `off` AND a signing secret) feeds all of these, and a `RESTACT_ISOLATION=process` worker is told it explicitly (the parent sets `RESTACT_DELEGATION=on|off` on the spawn, since the worker never sees the secret). |
 | `RESTACT_MAX_BLOB_BYTES` | `8388608` (8 MiB) | Per-blob size ceiling for **binary object values**: a non-JSON `PUT /v1/<obj>` stores the body as a content-addressed blob (a `$blob` reference in the object's attrs); a `GET` serves the bytes with the stored Content-Type + a content-hash ETag. An upload over the cap is `413`. The bytes live in the blob store, independent of the per-object attribute-map cap; advertised as the `binary-values` feature. |
 | `RESTACT_ACCESSOR_DISPATCH` | *(on)* | Set `off`/`0`/`false` so a bare-object CRUD request always serves stored data instead of dispatching to a defined accessor verb. Candidates are tried in preference order and the first deployed one wins: `GET`→`:get` then `:list` (collection enumeration), `PUT`→`:update`, `PATCH`→`:set` (partial write) then `:update`, `POST`→`:create`, `DELETE`→`:delete`. When on but no accessor resolves, CRUD serves stored data unchanged. Advertised as `service.accessorDispatch` and the `active-properties`, `bare-path-accessor-dispatch` and `set-list-accessors` features. Also an owner-settable object `$policy` (`{read,write,delete}`, canonical matchers; default public-read, owner-write, owner-delete; feature `object-policy`) gates CRUD, and a per-property `inherit` flag opts a property into value inheritance up the object ancestry (feature `property-inheritance`). |
@@ -618,20 +618,20 @@ deployment ends up with a hole:
 ancestor** — the literal prefix up to the first wildcard — so `ws/{id}:pageView` and
 `ws/{id}/pages/{id}/blocks/{id}:cellView` both require ownership of `ws`. A route with a *leading*
 wildcard (`{id}:v`) owns no object at all and is refused (`409`) in the coupled modes; a truly
-unbound service-root verb (`:bulkPing`) binds to root and is exempt.
+unbound service-root verb (`:bulkPing`) binds to root, so the ownership gate does not apply to it.
+Root scope has its own rule, below.
 
-**Reserved accessors and lifecycle hooks at root scope are operator-only.** Root scope
-is the unbound service root (`:get`) or a leading-wildcard route (`{id}:get`). A reserved
-representation accessor (`get`, `list`, `create`, `update`, `set`, `delete`) bound there answers every bare data-plane request that has no more specific accessor, and
-runs with the *caller's* authority — so any principal able to plant one could read, or rewrite as
-another user, every object on the host. Whenever auth is configured, in **every** binding mode
-(`implicit` included), `POST /v1/modules`, `PUT :verb/code` and `POST :verb/rollback` on such a root-scope
-route answer `403` unless the caller matches `RESTACT_ADMIN_RESET` (the operator; a path-scoped
-sub-token never qualifies). The same rule covers the lifecycle hooks (`onCreate`, `onChange`,
-`onDelete`) at root scope: a root hook sees every creation's path and creator. With no operator
-configured nobody may bind one. A reserved accessor or hook
-bound to an object the caller owns, and any other service-root verb name, are unaffected, as is an
-anonymous-open host (no auth).
+**Every verb deployed at root scope is operator-only.** Root scope is the unbound service root (`:bulkPing`, `:get`) or a leading-wildcard route
+(`{id}:get`). A verb bound there is reachable from every object on the host. A reserved
+representation accessor (`get`, `list`, `create`, `update`, `set`, `delete`) bound there answers every
+bare data-plane request that has no more specific accessor, and runs with the *caller's* authority,
+so any principal able to plant one could read, or rewrite as another user, every object on the host.
+Whenever auth is configured, in **every** binding mode (`implicit` included), `POST /v1/modules`,
+`PUT :verb/code` and `POST :verb/rollback` on a root-scope route answer `403` unless the caller
+matches `RESTACT_ADMIN_RESET` (the operator; a path-scoped sub-token never qualifies). The rule
+covers any verb name, the lifecycle hooks (`onCreate`, `onChange`, `onDelete`) included: a root hook
+sees every creation's path and creator. With no operator configured nobody may deploy one. A verb
+bound to an object the caller owns is unaffected, as is an anonymous-open host (no auth).
 
 Three companion rules close the same hole. (1) **Root scope is the registry's own parse**: an object
 path must be canonical on `POST /v1/modules` and on every `:verb/<prop>` route, so a path with an
@@ -733,7 +733,7 @@ Before exposing a host beyond localhost:
 cargo run -p restactd
 
 # Durable + authenticated, still localhost.
-RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=dev-secret cargo run -p restactd
+RESTACT_DATA_DIR=./data RESTACT_JWT_SECRET=replace-with-at-least-32-random-bytes cargo run -p restactd
 
 # Hardened, exposed.
 RESTACT_BIND=0.0.0.0:8080 \
