@@ -180,7 +180,8 @@ fn a_correctly_sealed_artifact_built_under_other_settings_is_still_refused() {
 /// exact signature: a `&[u8]` parameter fails to compile here.
 #[test]
 fn seal_takes_a_component_not_raw_bytes() {
-    let _seal: fn(&CacheKey, &Fingerprint, &[u8; 32], &Component) -> Result<Vec<u8>, restact_cwasm::Error> = seal;
+    type SealFn = fn(&CacheKey, &Fingerprint, &[u8; 32], &Component) -> Result<Vec<u8>, restact_cwasm::Error>;
+    let _seal: SealFn = seal;
 }
 
 #[test]
