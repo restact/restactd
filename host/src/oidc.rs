@@ -320,6 +320,10 @@ pub(crate) struct OidcVerifier {
     subject_claim: String,
     header: String,
     provider: Arc<dyn JwksProvider>,
+    /// Parsed keys by `kid`, each stored with the exact JWK it was built from. A cached key is
+    /// reused only while the provider still returns an identical JWK, so a rotated or replaced
+    /// key is never served stale and a removed one is never reached (the provider is asked first).
+    keys: Mutex<std::collections::HashMap<String, (Jwk, Arc<DecodingKey>)>>,
 }
 
 impl OidcVerifier {
@@ -330,7 +334,27 @@ impl OidcVerifier {
             subject_claim: cfg.subject_claim.clone(),
             header: cfg.header.to_ascii_lowercase(),
             provider,
+            keys: Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// The parsed key for `jwk` under `kid`: the cached one when the JWK is unchanged, else a
+    /// fresh parse that replaces the entry.
+    fn decoding_key(&self, kid: &str, jwk: &Jwk) -> Result<Arc<DecodingKey>, OidcError> {
+        if let Ok(g) = self.keys.lock() {
+            if let Some((cached, key)) = g.get(kid) {
+                if cached == jwk {
+                    return Ok(key.clone());
+                }
+            }
+        }
+        #[cfg(test)]
+        DECODING_KEY_BUILDS.with(|c| c.set(c.get() + 1));
+        let key = Arc::new(DecodingKey::from_jwk(jwk).map_err(|e| OidcError::UnsupportedKey(e.to_string()))?);
+        if let Ok(mut g) = self.keys.lock() {
+            g.insert(kid.to_string(), (jwk.clone(), key.clone()));
+        }
+        Ok(key)
     }
 
     /// Build the live (HTTPS-backed) verifier from config.
@@ -378,9 +402,7 @@ impl OidcVerifier {
 
         // Pin the algorithm from the KEY, never the token header.
         let alg = pin_algorithm(&jwk)?;
-        #[cfg(test)]
-        DECODING_KEY_BUILDS.with(|c| c.set(c.get() + 1));
-        let key = DecodingKey::from_jwk(&jwk).map_err(|e| OidcError::UnsupportedKey(e.to_string()))?;
+        let key = self.decoding_key(&kid, &jwk)?;
 
         let mut validation = Validation::new(alg);
         validation.algorithms = vec![alg]; // header.alg must equal the pinned alg
@@ -393,7 +415,7 @@ impl OidcVerifier {
         validation.required_spec_claims =
             ["exp", "iss", "aud"].iter().map(|s| s.to_string()).collect::<HashSet<String>>();
 
-        let data = decode::<serde_json::Value>(token, &key, &validation)
+        let data = decode::<serde_json::Value>(token, &*key, &validation)
             .map_err(|e| OidcError::Verify(e.to_string()))?;
         let claims = data.claims;
 
