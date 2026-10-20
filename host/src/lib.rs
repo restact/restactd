@@ -3252,6 +3252,7 @@ async fn list_objects_handler_inner(
     }
     let page_size = params.get("pageSize").and_then(|s| s.parse::<usize>().ok());
     let page_token = params.get("pageToken").cloned();
+    let prefix = params.get("prefix").cloned();
     // AIP-160 `filter=` and AIP-161 `read_mask=` query refinement (ADR-0038).
     let filter = params.get("filter").cloned();
     let read_mask = params
@@ -3277,6 +3278,7 @@ async fn list_objects_handler_inner(
                 page_token.as_deref(),
                 filter.as_deref(),
                 read_mask.as_deref(),
+                prefix.as_deref(),
             )
         })
     })

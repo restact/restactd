@@ -491,8 +491,8 @@ impl WasmtimeExecutor {
                             // guest-code output), same category as this file's
                             // sibling `query_objects_capped` `store_error`
                             // diagnostic just below — `{route:?}` (Debug)
-                            // quotes/escapes it the same way `{prefix:?}` does
-                            // there.
+                            // quotes/escapes it. (That diagnostic logs only the
+                            // plane, never the attacker-chosen prefix.)
                             tracing::error!(
                                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
                                 "object-delete cascade: store refused to remove verb {route:?}: {e}"
@@ -1005,8 +1005,9 @@ impl ExecCtx {
                         // (conditional on `RESTACT_LOG`), never stdout.
                         tracing::error!(
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "{} store_error prefix={prefix:?} err={e}",
-                            crate::telemetry::facade::LOG_QUERY
+                            "{} store_error plane={} err={e}",
+                            crate::telemetry::facade::LOG_QUERY,
+                            match plane { TokenPlane::Listing => "listing", TokenPlane::Query => "query" }
                         );
                         break 'fetch;
                     }
@@ -1089,8 +1090,9 @@ impl ExecCtx {
             // hitting the cap is observable rather than a silent latency floor.
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "{} scan_cap_hit prefix={prefix:?} scanned={scanned} returned={}",
+                "{} scan_cap_hit plane={} scanned={scanned} returned={}",
                 crate::telemetry::facade::LOG_QUERY,
+                match plane { TokenPlane::Listing => "listing", TokenPlane::Query => "query" },
                 out.len()
             );
             // Sealed (ADR-0071 A1/A6): the position is still the last row EXAMINED, readable

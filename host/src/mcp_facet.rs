@@ -245,9 +245,9 @@ fn list_objects_tool() -> Tool {
         serde_json::json!({
             "type": "string",
             "description": "Only return objects whose path starts with this prefix, e.g. \
-                \"library/book\". Applied over the page this host's own object listing \
-                returns (GET /v1 has no server-side prefix filter of its own), so a small \
-                pageSize may need several pageToken-driven calls to find every match."
+                \"library/book\". The host narrows server-side through the last \
+                '/'; any text after it is filtered over each page, so end the prefix with \
+                '/' for full pages."
         }),
     );
     properties.insert(
@@ -539,6 +539,12 @@ impl RestactMcpServer {
             .get("pageToken")
             .and_then(Value::as_str)
             .map(str::to_string);
+        // The host narrows server-side through the last '/'; only the tail after it (if any)
+        // is filtered over the returned page.
+        let (head, tail) = match prefix.rfind('/') {
+            Some(i) => prefix.split_at(i + 1),
+            None => ("", prefix.as_str()),
+        };
         let resp = list_objects_op(
             &self.state,
             principal,
@@ -546,9 +552,10 @@ impl RestactMcpServer {
             page_token.as_deref(),
             None,
             None,
+            (!head.is_empty()).then_some(head),
         );
         let result = response_to_tool_result(resp).await;
-        if prefix.is_empty() {
+        if tail.is_empty() {
             result
         } else {
             filter_by_prefix(result, &prefix)
@@ -579,12 +586,10 @@ impl RestactMcpServer {
     }
 }
 
-/// Bridge-side prefix filtering over `list_objects_op`'s own page (the SAME
-/// caveat the verbsmith bridge's `list_objects` tool documents: `GET /v1` has no
-/// server-side prefix filter of its own, so this narrows the page it already
-/// returned rather than asking the host for something it can't do) — a no-op
-/// when `structured_content` isn't the expected `{"objects": [...]}` shape
-/// (e.g. an error result), never a panic.
+/// Bridge-side filtering of the text AFTER the prefix's last '/': the host already narrowed
+/// server-side through that '/' (`list_objects_op`'s `prefix`), so this matches only the
+/// tail, and is applied only when a tail remains. A no-op when `structured_content` isn't
+/// the expected `{"objects": [...]}` shape (e.g. an error result), never a panic.
 fn filter_by_prefix(mut result: CallToolResult, prefix: &str) -> CallToolResult {
     let Some(objects) = result
         .structured_content

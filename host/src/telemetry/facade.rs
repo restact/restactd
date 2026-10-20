@@ -1600,10 +1600,9 @@ pub(crate) const TARGET_WASM: &str = "restact.wasm";
 /// route (`registry reload of '{route}' failed to read store: {e}`, `skip
 /// '{route}': {e:?}`, `blob {sha256} missing for '{route}'`, `blob read
 /// failed for '{route}': {e}`), and `wasm_exec/data.rs`'s two
-/// `query_objects_capped` diagnostics, whose `prefix` is either `""` (the
-/// plain `GET /v1` listing), a GUEST-chosen prefix from `obj.query`, or an
-/// embedder native verb's own prefix (`NativeCtx::query`, the public
-/// `query_objects`) (`store_error`, ERROR — the store read itself failed,
+/// `query_objects_capped` diagnostics, which log the token plane (`listing` or
+/// `query`) and never the prefix, since the prefix is caller- or
+/// guest-chosen text (`store_error`, ERROR — the store read itself failed,
 /// fail-closed; `scan_cap_hit`, WARN — a degraded short page, not a
 /// failure).
 pub(crate) const TARGET_GUEST_WASM: &str = "restact.guest.wasm";
