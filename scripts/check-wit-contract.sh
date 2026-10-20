@@ -15,6 +15,12 @@ digest() { # one "<sha256>  <name>" line per wit file
   done
 }
 
+# A block comment would defeat the `//` strip (declarations could hide inside one), so refuse it.
+if grep -n '/\*' "$dir"/*.wit; then
+  echo "ERROR: block comments (/* */) are not allowed in wit/*.wit; use // comments"
+  exit 1
+fi
+
 if [ "${1:-}" = "--update" ]; then
   digest > "$base"
   echo "blessed $(wc -l < "$base" | tr -d ' ') wit file(s) into $base"

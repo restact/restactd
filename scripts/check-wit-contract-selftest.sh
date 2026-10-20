@@ -37,6 +37,12 @@ run;           [ $rc -ne 0 ] && ok "a new wit file fails until re-blessed" || ba
 rm "$tmp/wit/extra.wit"; rm "$tmp/wit/event.wit"
 run;           [ $rc -ne 0 ] && ok "a removed wit file fails" || bad "a removed file must fail"
 
+cp "$root/wit/world.wit" "$tmp/wit/world.wit"; printf '/* block */\n' >> "$tmp/wit/world.wit"
+run --update; run
+[ $rc -ne 0 ] && ok "a block comment is refused even when blessed" || bad "a /* block comment must fail the gate"
+cp "$root/wit/world.wit" "$tmp/wit/world.wit"; cp "$root"/wit/event.wit "$tmp/wit/"
+run --update
+
 run_missing() { out="$(WIT_DIR="$tmp/wit" WIT_BASELINE="$tmp/none" "$chk" 2>&1)"; rc=$?; }
 run_missing;   [ $rc -ne 0 ] && ok "a missing baseline fails closed" || bad "missing baseline must fail"
 
