@@ -3,7 +3,7 @@
 # its post-bootstrap state — equivalent to a restart over a fresh data dir,
 # without restarting the process.
 #
-# Starts its own host (port 8085, so a dev host on 8080 is undisturbed) over a
+# Starts its own host (RESTACT_TEST_PORT, default 8085, so a dev host on 8080 is undisturbed) over a
 # durable store and asserts:
 #   (1) OFF by default: the route 404s (OPTIONS too) and discovery omits the token;
 #   (2) configured `public` on an open host: discovery advertises `admin-reset`,
@@ -23,7 +23,11 @@ cd "$ROOT"
 TC="$(rustup which cargo 2>/dev/null)"; TC="${TC%/*}"  # the pinned toolchain (rust-toolchain.toml), any host triple
 [ -d "$TC" ] && export PATH="$TC:$HOME/.cargo/bin:$PATH"
 
-B=localhost:8085
+RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8085}"   # own default so a dev host on 8080 is undisturbed
+. ./scripts/lib/test-host.sh   # cwd is the repo root here (cd above); RESTACT_TEST_PORT, port-scoped cleanup (restact#300)
+test_host_preflight
+B=127.0.0.1:$RESTACT_TEST_PORT
+curl -sf "$B/healthz" >/dev/null 2>&1 && { echo "error: a host already answers on :$RESTACT_TEST_PORT; pick a free RESTACT_TEST_PORT" >&2; exit 2; }
 WALL=wall_ms=30000   # incidental: lift the 2 s default verb wall so CPU contention cannot 408 a deploy-and-call (restact#342)
 JA='Content-Type: application/json'
 JS='Content-Type: text/javascript'
@@ -51,7 +55,7 @@ start_host() {
 # start_host_same [env...] — restart over the CURRENT data dir (persistence).
 start_host_same() {
   stop_host
-  env RESTACT_DATA_DIR="$DATA" RESTACT_BIND=127.0.0.1:8085 "$@" \
+  env RESTACT_DATA_DIR="$DATA" RESTACT_BIND="$B" "$@" \
       ./target/debug/restactd >"$LOG" 2>&1 &
   HOST=$!
   for _ in $(seq 1 3000); do curl -sf "$B/healthz" >/dev/null 2>&1 && return 0; sleep 0.1; done
