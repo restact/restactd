@@ -20,13 +20,13 @@ run() { # advisories-file -> sets rc, out
 }
 
 cat > "$tmp/clean.json" <<'J'
-[{"ghsa_id":"GHSA-aaaa-bbbb-cccc","summary":"old","vulnerabilities":[{"patched_versions":"0.16.0"}]},
- {"ghsa_id":"GHSA-dddd-eeee-ffff","summary":"older","vulnerabilities":[{"patched_versions":"0.15.1"}]},
- {"ghsa_id":"GHSA-gggg-hhhh-iiii","summary":"exact","vulnerabilities":[{"patched_versions":"0.16.2"}]}]
+[{"ghsa_id":"GHSA-aaaa-bbbb-cccc","summary":"old","vulnerabilities":[{"package":{"name":"quickjs-ng"},"patched_versions":"0.16.0"}]},
+ {"ghsa_id":"GHSA-dddd-eeee-ffff","summary":"older","vulnerabilities":[{"package":{"name":"quickjs-ng"},"patched_versions":"0.15.1"}]},
+ {"ghsa_id":"GHSA-gggg-hhhh-iiii","summary":"exact","vulnerabilities":[{"package":{"name":"quickjs-ng"},"patched_versions":"0.16.2"}]}]
 J
 cat > "$tmp/newer.json" <<'J'
-[{"ghsa_id":"GHSA-aaaa-bbbb-cccc","summary":"old","vulnerabilities":[{"patched_versions":"0.16.0"}]},
- {"ghsa_id":"GHSA-zzzz-yyyy-xxxx","summary":"fresh","vulnerabilities":[{"patched_versions":"0.17.0"}]}]
+[{"ghsa_id":"GHSA-aaaa-bbbb-cccc","summary":"old","vulnerabilities":[{"package":{"name":"quickjs-ng"},"patched_versions":"0.16.0"}]},
+ {"ghsa_id":"GHSA-zzzz-yyyy-xxxx","summary":"fresh","vulnerabilities":[{"package":{"name":"quickjs-ng"},"patched_versions":"0.17.0"}]}]
 J
 printf '{"not": "a list"' > "$tmp/malformed.json"
 printf '{"ghsa_id":"x"}' > "$tmp/notlist.json"
@@ -94,6 +94,15 @@ for n in bellard/quickjs quickjs mystery-engine; do
   if [ $rc -eq 2 ] && echo "$out" | grep -q "$n" && echo "$out" | grep -q 'GHSA-test-test-test'; then ok "unknown package $n exits 2 naming it"
   else bad "unknown package $n: rc=$rc out=$out"; fi
 done
+# restact#431: an unnamed package (how GitHub names the quickjs-ng repo itself) is judged against BOTH
+# pins; here 0.15.0 fixes quickjs-ng 0.16.2 but not rquickjs 0.14.0.
+check "unnamed package patched 0.15.0 is judged against the rquickjs pin too" "[{\"package\":{\"name\":\"\"},\"patched_versions\":\"0.15.0\"}]" fail
+check "unnamed package patched 0.14.0 clears both pins" "[{\"package\":{\"name\":\"\"},\"patched_versions\":\"0.14.0\"}]" pass
+# restact#431: every unknown package is listed in one run, not just the first.
+printf '[{"ghsa_id":"GHSA-aaaa-test-one","summary":"x","vulnerabilities":[{"package":{"name":"mystery-one"},"patched_versions":"0.1.0"}]},{"ghsa_id":"GHSA-bbbb-test-two","summary":"y","vulnerabilities":[{"package":{"name":"mystery-two"},"patched_versions":"0.1.0"}]}]' > "$tmp/unk2.json"
+run "$tmp/unk2.json"
+if [ $rc -eq 2 ] && echo "$out" | grep -q 'mystery-one' && echo "$out" | grep -q 'mystery-two'; then ok "all unknown packages are collected before exit 2"
+else bad "collected unknowns: rc=$rc out=$out"; fi
 printf '["not a dict"]' > "$tmp/nondict.json"
 run "$tmp/nondict.json"
 [ $rc -ne 0 ] && ok "non-dict advisory row fails closed" || bad "non-dict advisory row exited 0"

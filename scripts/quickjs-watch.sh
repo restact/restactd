@@ -105,11 +105,14 @@ def affected(row, x):
 v = ver(vendored)
 if v is None:
     die(f"unparseable vendored version {vendored!r}")
-pinned = {"quickjs-ng": v, "": v}  # "" is how GitHub names the quickjs-ng repo itself
+pinned = {"quickjs-ng": [v]}
 rqv = ver(rq)
 if rqv is None:
     die(f"unparseable rquickjs version {rq!r}")
-pinned.update({"rquickjs": rqv, "rquickjs-sys": rqv})
+pinned.update({"rquickjs": [rqv], "rquickjs-sys": [rqv]})
+# An unnamed package is how GitHub names the quickjs-ng repo itself, but the row cannot say which of
+# our two pins it is about, so it is judged against both.
+pinned[""] = [v, rqv]
 
 def canon(name):
     n = (name or "").strip().lower().replace("_", "-")
@@ -123,6 +126,7 @@ if not isinstance(data, list):
     die("advisories JSON is not a list")
 
 bad = []
+unknown = []
 for a in data:
     if not isinstance(a, dict) or "ghsa_id" not in a:
         die("advisory entry without ghsa_id")
@@ -137,19 +141,25 @@ for a in data:
         if name not in pinned:
             # Not a package we can judge (bellard/quickjs, bare quickjs, anything new). It may
             # still affect quickjs-ng, so a human decides rather than the watch skipping it.
-            die(f"{a['ghsa_id']}: unrecognised package {name!r}; decide by hand whether it affects quickjs-ng or rquickjs")
-        have = pinned[name]
-        if affected(x, have):
-            bad.append((a["ghsa_id"], a.get("summary", ""), name or "quickjs-ng", have, x))
+            unknown.append(f"{a['ghsa_id']}: unrecognised package {name!r}; decide by hand whether it affects quickjs-ng or rquickjs")
+            continue
+        hit = next((h for h in pinned[name] if affected(x, h)), None)
+        if hit is not None:
+            bad.append((a["ghsa_id"], a.get("summary", ""), name or "quickjs-ng", hit, x))
             break
 
 lv = ver(latest)
 if lv and lv > v:
     print(f"quickjs-watch: note: upstream release {fmt(lv)} is newer than the vendored {vendored}")
+if unknown:
+    for u in unknown:
+        print(f"quickjs-watch: {u}", file=sys.stderr)
 if bad:
     for g, s, name, have, x in bad:
         fix = x.get("patched_versions") or "no patched version"
         print(f"quickjs-watch: {g}: {name} {fmt(have)} is affected ({fix}; range {x.get('vulnerable_version_range') or 'none'}): {s}", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(2 if unknown else 1)
+if unknown:
+    sys.exit(2)
 print(f"quickjs-watch: quickjs-ng {vendored}, rquickjs {rq}; {len(data)} advisories, none affect them")
 PY
