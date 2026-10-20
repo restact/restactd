@@ -709,19 +709,27 @@ mod tests {
         const SRC: &str = include_str!("lib.rs");
         let body = SRC.split("fn dispatch(").nth(1).expect("dispatch");
         let body = body.split("\n}\n").next().expect("dispatch body");
-        let mut methods: Vec<String> = body
+        // Every string-literal pattern of every arm: `"a" if ..`, `"a" | "b" if ..` and unguarded
+        // `"a" => ..` alike. An arm starts with a quote at the start of its line and its pattern
+        // ends at `=>`.
+        let mut names: Vec<String> = body
             .lines()
-            .filter_map(|l| {
-                let l = l.trim_start();
-                let (name, rest) = l.strip_prefix('"')?.split_once('"')?;
-                rest.trim_start().starts_with("if method_call").then(|| name.to_string())
+            .filter(|l| l.trim_start().starts_with('"'))
+            .filter_map(|l| l.split_once("=>").map(|(pat, _)| pat))
+            .flat_map(|pat| {
+                pat.split('"').enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, t)| t.to_string()).collect::<Vec<_>>()
             })
             .collect();
-        methods.sort();
+        names.sort();
+        let mut expected: Vec<String> = ["claim", "get", "get_at", "groups", "is_anonymous", "roles", "scopes", "set", "set_at", "shape", "shape_at", "subject"]
+            .iter()
+            .chain(EXTERNALS.iter())
+            .map(|s| s.to_string())
+            .collect();
+        expected.sort();
         assert_eq!(
-            methods,
-            ["claim", "get", "get_at", "groups", "is_anonymous", "roles", "scopes", "set", "set_at", "shape", "shape_at", "subject"],
-            "the obj/caller method set changed: review the new method's authority, then update this pin"
+            names, expected,
+            "the dispatch arm set changed: review the new name's authority, then update this pin"
         );
     }
 
