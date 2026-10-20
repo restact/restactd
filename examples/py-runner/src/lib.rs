@@ -18,8 +18,7 @@
 //!   [request input bytes]
 //!
 //! The user writes `def invoke(input): ...`. Unlike the JS runner there is NO
-//! injected Python preamble (monty has no `class`/closure-object support yet):
-//! the host capabilities are exposed as monty *external functions* the VM yields
+//! injected Python preamble: the host capabilities are exposed as monty *external functions* the VM yields
 //! to the host for, resolved by name in `run`'s dispatch loop:
 //!   * `log(msg)`               → host.log
 //!   * `compose(verb, input)`   → compose.invoke   (str in / str out)
@@ -40,10 +39,21 @@ use bindings::rest_act::plugin::host::{log, LogLevel};
 use bindings::rest_act::plugin::{compose, event, identity, object};
 use bindings::{Guest, InvocationError, Payload};
 
-use monty::{
-    DictPairs, ExcType, ExtFunctionResult, JsonMontyObject, LimitedTracker, MontyException,
-    MontyObject, MontyRun, NameLookupResult, PrintWriter, ResourceLimits, RunProgress,
+use monty::{MontyRun, RunProgress};
+use monty_types::{
+    unstable::{self, MontyNode}, CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, MontyException,
+    MontyObject, MontyUuid, NameLookupResult, ObjectRef, OsPolicy, PrintWriter, RandomStart,
+    ResourceLimits, ResourceTracker, SleepMode, BASELINE_MEMORY, LIVE_MEMORY,
 };
+use serde::ser::{Error as _, SerializeMap, SerializeSeq};
+use serde::{Serialize, Serializer};
+use std::sync::atomic::Ordering;
+
+/// monty's memory limit reads the allocator's live-byte count, so the runner
+/// installs monty's counting allocator. Without it `max_memory` is silently not
+/// enforced.
+#[global_allocator]
+static ALLOC: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
 
 struct Component;
 
@@ -67,10 +77,26 @@ fn err(code: &str, message: impl Into<String>) -> InvocationError {
     InvocationError { code: code.to_string(), message: message.into() }
 }
 
-fn limits() -> LimitedTracker {
-    LimitedTracker::new(
-        ResourceLimits::new().max_memory(MAX_HEAP_BYTES).max_recursion_depth(Some(MAX_RECURSION)),
+fn limits() -> ResourceTracker {
+    // The soft limit is measured against a baseline: the allocator bytes live
+    // when the run starts (the runner and its parsed script are not charged).
+    BASELINE_MEMORY.store(LIVE_MEMORY.load(Ordering::Relaxed), Ordering::Relaxed);
+    ResourceTracker::new(
+        ResourceLimits::default().max_memory(MAX_HEAP_BYTES).max_recursion_depth(MAX_RECURSION),
     )
+}
+
+/// monty's default policy reads the system clock, OS entropy and sleeps inline.
+/// A verb gets none of that: every clock, sleep and random-seed read suspends to
+/// the host as an `OsCall`, which `run` refuses (wall-clock is owned by the host's
+/// epoch deadline; the runner stays free of ambient authority, restact#198).
+fn os_policy() -> OsPolicy {
+    OsPolicy {
+        datetime: DateTimeSource::CallHost,
+        sleep: SleepMode::CallHost,
+        random_start: RandomStart::CallHost,
+        ..OsPolicy::default()
+    }
 }
 
 /// Split a host-supplied frame into `(mode, script, input)`. Fails closed: a
@@ -120,134 +146,340 @@ fn exc_to_err(e: &MontyException) -> InvocationError {
     err("script-error", e.to_string())
 }
 
+/// Largest JSON document the runner will render from a returned value. monty
+/// hands values over as a shared-node graph, so a small heap can expand to a very
+/// large tree; the cap keeps that expansion inside the memory budget.
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Deepest nesting the JSON renderer follows.
+const MAX_JSON_DEPTH: usize = 200;
+
+/// Writer that fails once the rendered document passes `MAX_JSON_BYTES`.
+struct CappedWriter(Vec<u8>);
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + buf.len() > MAX_JSON_BYTES {
+            return Err(std::io::Error::other("rendered value is too large"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Natural-form JSON for a monty value: JSON-native values serialize bare and
+/// the rest as a single `$`-tagged key (`{"$tuple":[..]}`, `{"$bytes":[..]}`,
+/// `{"$dataclass":{..},"name":".."}`), dicts with only string keys as objects,
+/// and non-finite floats as `{"$float":"nan"|"inf"|"-inf"}`. Output-only.
+struct Json<'a>(ObjectRef<'a>, usize);
+
+fn tagged<S: Serializer>(s: S, tag: &str, body: &impl Serialize) -> Result<S::Ok, S::Error> {
+    let mut m = s.serialize_map(Some(1))?;
+    m.serialize_entry(tag, body)?;
+    m.end()
+}
+
+struct Seq<'a>(Vec<ObjectRef<'a>>, usize);
+
+impl Serialize for Seq<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut q = s.serialize_seq(Some(self.0.len()))?;
+        for v in &self.0 {
+            q.serialize_element(&Json(*v, self.1))?;
+        }
+        q.end()
+    }
+}
+
+/// `(name, value)` entries as one JSON object.
+struct Fields<'a>(Vec<(&'a str, ObjectRef<'a>)>, usize);
+
+impl Serialize for Fields<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            m.serialize_entry(k, &Json(*v, self.1))?;
+        }
+        m.end()
+    }
+}
+
+/// `[[k, v], ...]` for a dict with a non-string key.
+struct Pairs<'a>(Vec<(ObjectRef<'a>, ObjectRef<'a>)>, usize);
+
+impl Serialize for Pairs<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut q = s.serialize_seq(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            q.serialize_element(&[Json(*k, self.1), Json(*v, self.1)])?;
+        }
+        q.end()
+    }
+}
+
+impl Serialize for Json<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let depth = self.1 + 1;
+        if depth > MAX_JSON_DEPTH {
+            return Err(S::Error::custom("value is nested too deeply"));
+        }
+        let v = self.0;
+        match unstable::node(v) {
+            MontyNode::None => s.serialize_unit(),
+            MontyNode::Bool(b) => s.serialize_bool(*b),
+            MontyNode::Int(i) => s.serialize_i64(*i),
+            MontyNode::BigInt(bi) => {
+                // Bound the decimal conversion (quadratic in the digit count).
+                if bi.bits() > 14_000 {
+                    return Err(S::Error::custom("integer is too large to render"));
+                }
+                let n: serde_json::Number = bi
+                    .to_string()
+                    .parse()
+                    .map_err(|e| S::Error::custom(format!("failed to encode bigint: {e}")))?;
+                n.serialize(s)
+            }
+            MontyNode::Float(f) if f.is_finite() => s.serialize_f64(*f),
+            MontyNode::Float(f) => {
+                let w = if f.is_nan() { "nan" } else if *f > 0.0 { "inf" } else { "-inf" };
+                tagged(s, "$float", &w)
+            }
+            MontyNode::String(t) => s.serialize_str(t),
+            MontyNode::List(_) => Seq(v.items().unwrap_or_default(), depth).serialize(s),
+            MontyNode::Tuple(_) => tagged(s, "$tuple", &Seq(v.items().unwrap_or_default(), depth)),
+            MontyNode::Set(_) => tagged(s, "$set", &Seq(v.items().unwrap_or_default(), depth)),
+            MontyNode::FrozenSet(_) => {
+                tagged(s, "$frozenset", &Seq(v.items().unwrap_or_default(), depth))
+            }
+            MontyNode::Bytes(b) => tagged(s, "$bytes", b),
+            MontyNode::Dict(_) => {
+                let pairs = v.pairs().unwrap_or_default();
+                if pairs.iter().all(|(k, _)| k.as_str().is_some()) {
+                    let mut m = s.serialize_map(Some(pairs.len()))?;
+                    for (k, val) in &pairs {
+                        m.serialize_entry(k.as_str().unwrap_or_default(), &Json(*val, depth))?;
+                    }
+                    m.end()
+                } else {
+                    tagged(s, "$dict", &Pairs(pairs, depth))
+                }
+            }
+            MontyNode::ClassInstance { class_type, .. } => {
+                let name = match unstable::node(unstable::child(v, *class_type)) {
+                    MontyNode::ClassType(c) => c.name.as_str(),
+                    _ => "",
+                };
+                let fields: Vec<(&str, ObjectRef)> = v
+                    .pairs()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|(k, val)| k.as_str().map(|k| (k, val)))
+                    .collect();
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_entry("$dataclass", &Fields(fields, depth))?;
+                m.serialize_entry("name", name)?;
+                m.end()
+            }
+            MontyNode::Path(p) => tagged(s, "$path", p),
+            MontyNode::Ellipsis => tagged(s, "$ellipsis", &"..."),
+            // Dates and timezones are structured objects (their serde derive).
+            MontyNode::Date(d) => d.serialize(s),
+            MontyNode::DateTime(d) => d.serialize(s),
+            MontyNode::TimeDelta(d) => d.serialize(s),
+            MontyNode::TimeZone(d) => d.serialize(s),
+            MontyNode::Time(d) => d.serialize(s),
+            MontyNode::NamedTuple { type_name, field_names, .. } => {
+                let values = v.items().unwrap_or_default();
+                let fields: Vec<(&str, ObjectRef)> =
+                    field_names.iter().map(String::as_str).zip(values).collect();
+                let mut m = s.serialize_map(Some(2))?;
+                m.serialize_entry("$namedtuple", &Fields(fields, depth))?;
+                m.serialize_entry("name", type_name)?;
+                m.end()
+            }
+            MontyNode::Exception { exc_type, arg } => {
+                let type_str: &'static str = (*exc_type).into();
+                tagged(s, "$exception", &ExceptionBody { exc_type: type_str, arg: arg.as_deref() })
+            }
+            MontyNode::FileHandle(f) => tagged(
+                s,
+                "$file",
+                &FileHandleBody { path: &f.path, mode: f.mode.as_str(), position: f.position },
+            ),
+            MontyNode::Type(t) => tagged(s, "$type", &t.to_string()),
+            MontyNode::BuiltinFunction(f) => tagged(s, "$builtin", &f.to_string()),
+            MontyNode::Function { name, .. } => tagged(s, "$function", name),
+            // `Repr` already carries the value's repr text; do not repr it again.
+            MontyNode::Repr(text) => tagged(s, "$repr", text),
+            MontyNode::Cycle(placeholder) => tagged(s, "$cycle", placeholder),
+            // Values with no former shape (complex, NotImplemented, a class
+            // object, ...) fall back to their repr.
+            _ => tagged(s, "$repr", &v.py_repr()),
+        }
+    }
+}
+
+/// Body of an `$exception` tag; `arg` is omitted when absent.
+#[derive(Serialize)]
+struct ExceptionBody<'a> {
+    #[serde(rename = "type")]
+    exc_type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arg: Option<&'a str>,
+}
+
+/// Body of a `$file` tag.
+#[derive(Serialize)]
+struct FileHandleBody<'a> {
+    path: &'a str,
+    mode: &'a str,
+    position: u64,
+}
+
+/// Render a value as natural-form JSON text, bounded in size and depth.
+fn to_json(v: &MontyObject) -> Result<String, String> {
+    let mut w = CappedWriter(Vec::new());
+    serde_json::to_writer(&mut w, &Json(v.as_ref(), 0)).map_err(|e| e.to_string())?;
+    String::from_utf8(w.0).map_err(|e| e.to_string())
+}
+
 /// Best-effort text view of an argument (for `log`): a string passes through;
 /// anything else is rendered like `str()` would approximate via its JSON form.
-fn as_text(v: Option<&MontyObject>) -> String {
+fn as_text(v: Option<ObjectRef<'_>>) -> String {
     match v {
-        Some(MontyObject::String(s)) => s.clone(),
-        Some(other) => serde_json::to_string(&JsonMontyObject(other)).unwrap_or_default(),
+        Some(r) => match r.as_str() {
+            Some(t) => t.to_string(),
+            None => to_json(&r.to_owned()).unwrap_or_default(),
+        },
         None => String::new(),
     }
 }
 
-fn as_str(v: Option<&MontyObject>) -> String {
-    match v {
-        Some(MontyObject::String(s)) => s.clone(),
-        _ => String::new(),
-    }
+fn as_str(v: Option<ObjectRef<'_>>) -> String {
+    v.and_then(|r| r.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 fn opt_string_to_obj(v: Option<String>) -> MontyObject {
-    v.map(MontyObject::String).unwrap_or(MontyObject::None)
+    v.map(MontyObject::string).unwrap_or_else(MontyObject::none)
 }
 
-/// `obj` resolves (on `NameLookup`) to this host dataclass; calls like
-/// `obj.get("k")` then arrive as method-call `FunctionCall`s (args[0] is `self`).
+/// Fixed ids of the host classes and their single instances. A call on an
+/// instance arrives as a `FunctionCall` with `object_id` set (the receiver is not
+/// among the args). `dispatch` routes on the method NAME alone and does not look at
+/// the id, so `caller.get(..)` runs the same code as `obj.get(..)`. That grants
+/// nothing extra: every method is a gated host import called with the verb's own
+/// authority.
+const OBJ_CLASS: u128 = 1;
+const CALLER_CLASS: u128 = 2;
+const SHAPE_CLASS: u128 = 3;
+const OBJ_INSTANCE: u128 = 0x11;
+const CALLER_INSTANCE: u128 = 0x12;
+const SHAPE_INSTANCE: u128 = 0x13;
+
+fn host_class(name: &str, id: u128) -> MontyObject {
+    MontyObject::class_type(name, MontyUuid::from_u128(id), true, true, [])
+}
+
+/// `obj` resolves (on `NameLookup`) to this host class instance; calls like
+/// `obj.get("k")` then arrive as method-call `FunctionCall`s.
 fn obj_dataclass() -> MontyObject {
-    MontyObject::Dataclass {
-        name: "Obj".to_string(),
-        type_id: 1,
-        field_names: Vec::new(),
-        attrs: DictPairs::from(Vec::new()),
-        frozen: true,
-    }
+    MontyObject::class_instance(host_class("Obj", OBJ_CLASS), MontyUuid::from_u128(OBJ_INSTANCE), [])
 }
 
-/// `caller` resolves to this host dataclass; `caller.subject()` etc. then arrive
-/// as method-call `FunctionCall`s (ADR-0027), dispatched alongside `obj`'s.
+/// `caller` resolves to this host class instance; `caller.subject()` etc. then
+/// arrive as method-call `FunctionCall`s (ADR-0027), dispatched alongside `obj`'s.
 fn caller_dataclass() -> MontyObject {
-    MontyObject::Dataclass {
-        name: "Caller".to_string(),
-        type_id: 2,
-        field_names: Vec::new(),
-        attrs: DictPairs::from(Vec::new()),
-        frozen: true,
-    }
+    MontyObject::class_instance(
+        host_class("Caller", CALLER_CLASS),
+        MontyUuid::from_u128(CALLER_INSTANCE),
+        [],
+    )
 }
 
 /// A Python list of strings (for `caller.roles()` / `caller.scopes()`).
 fn string_list(items: Vec<String>) -> MontyObject {
-    MontyObject::List(items.into_iter().map(MontyObject::String).collect())
+    MontyObject::list(items.into_iter().map(MontyObject::string))
 }
 
 /// An object-shape (ADR-0033) as a frozen dataclass with `.properties`,
 /// `.children`, `.verbs` (each a list of strings) — so a Python verb can read
 /// `obj.shape().properties` and a bare `return obj.shape()` JSON-serializes.
 fn shape_to_monty(s: object::ObjectShape) -> MontyObject {
-    MontyObject::Dataclass {
-        name: "ObjShape".to_string(),
-        type_id: 3,
-        field_names: vec!["properties".to_string(), "children".to_string(), "verbs".to_string()],
-        attrs: DictPairs::from(vec![
-            (MontyObject::String("properties".to_string()), string_list(s.properties)),
-            (MontyObject::String("children".to_string()), string_list(s.children)),
-            (MontyObject::String("verbs".to_string()), string_list(s.verbs)),
-        ]),
-        frozen: true,
-    }
+    MontyObject::class_instance(
+        host_class("ObjShape", SHAPE_CLASS),
+        MontyUuid::from_u128(SHAPE_INSTANCE),
+        [
+            (MontyObject::string("properties"), string_list(s.properties)),
+            (MontyObject::string("children"), string_list(s.children)),
+            (MontyObject::string("verbs"), string_list(s.verbs)),
+        ],
+    )
 }
 
 /// Top-level external function names the host resolves as callables.
 const EXTERNALS: &[&str] = &["log", "compose", "publish"];
 
 /// Resolve one external/method call to its `ExtFunctionResult`.
-fn dispatch(function_name: &str, args: &[MontyObject], method_call: bool) -> ExtFunctionResult {
-    // For an `obj` method call, args[0] is `self`; the real args follow.
-    let a: &[MontyObject] = if method_call { args.get(1..).unwrap_or(&[]) } else { args };
+fn dispatch(function_name: &str, args: &CallArgs, method_call: bool) -> ExtFunctionResult {
+    // A method call's receiver is not among the args; the receiver's `object_id` is
+    // only used to tell a method call from a bare function call, not to pick a class.
+    let a = |i: usize| args.arg(i);
     match function_name {
         // log(message) → host.log
         "log" if !method_call => {
-            log(LogLevel::Info, &as_text(a.first()));
-            ExtFunctionResult::Return(MontyObject::None)
+            log(LogLevel::Info, &as_text(a(0)));
+            ExtFunctionResult::Return(MontyObject::none())
         }
         // compose(verb, input?) → compose.invoke; str in / str out; throws on error.
         "compose" if !method_call => {
-            let verb = as_str(a.first());
-            let input = as_str(a.get(1));
+            let verb = as_str(a(0));
+            let input = as_str(a(1));
             match compose::invoke(&verb, input.as_bytes()) {
-                Ok(out) => ExtFunctionResult::Return(MontyObject::String(String::from_utf8_lossy(&out).into_owned())),
+                Ok(out) => ExtFunctionResult::Return(MontyObject::string(String::from_utf8_lossy(&out).into_owned())),
                 Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
             }
         }
         // publish(topic, name, data) → event.publish (ADR-0030); gated by the
         // event grant. Throws on a denied/invalid publish.
         "publish" if !method_call => {
-            let topic = as_str(a.first());
-            let name = as_str(a.get(1));
-            let data = as_str(a.get(2));
+            let topic = as_str(a(0));
+            let name = as_str(a(1));
+            let data = as_str(a(2));
             match event::publish(&topic, &name, &data) {
-                Ok(()) => ExtFunctionResult::Return(MontyObject::None),
+                Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
                 Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
             }
         }
         // obj.get(name) / obj.get_at(path, name) / obj.set(name, value)
-        "get" if method_call => ExtFunctionResult::Return(opt_string_to_obj(object::get(&as_str(a.first())))),
+        "get" if method_call => ExtFunctionResult::Return(opt_string_to_obj(object::get(&as_str(a(0))))),
         "get_at" if method_call => {
-            ExtFunctionResult::Return(opt_string_to_obj(object::get_at(&as_str(a.first()), &as_str(a.get(1)))))
+            ExtFunctionResult::Return(opt_string_to_obj(object::get_at(&as_str(a(0)), &as_str(a(1)))))
         }
-        "set" if method_call => match object::set(&as_str(a.first()), &as_str(a.get(1))) {
-            Ok(()) => ExtFunctionResult::Return(MontyObject::None),
+        "set" if method_call => match object::set(&as_str(a(0)), &as_str(a(1))) {
+            Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
             Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
         },
         // ADR-0033: obj.set_at(path, name, value) / obj.shape() / obj.shape_at(path).
         "set_at" if method_call => {
-            match object::set_at(&as_str(a.first()), &as_str(a.get(1)), &as_str(a.get(2))) {
-                Ok(()) => ExtFunctionResult::Return(MontyObject::None),
+            match object::set_at(&as_str(a(0)), &as_str(a(1)), &as_str(a(2))) {
+                Ok(()) => ExtFunctionResult::Return(MontyObject::none()),
                 Err(e) => ExtFunctionResult::Error(host_exc(&e.code, &e.message)),
             }
         }
         "shape" if method_call => ExtFunctionResult::Return(shape_to_monty(object::shape())),
         "shape_at" if method_call => {
-            ExtFunctionResult::Return(shape_to_monty(object::shape_at(&as_str(a.first()))))
+            ExtFunctionResult::Return(shape_to_monty(object::shape_at(&as_str(a(0)))))
         }
         // caller.subject() / .is_anonymous() / .roles() / .scopes() / .groups()
         // / .claim(name) → the ambient caller-identity interface (ADR-0027).
         "subject" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::subject())),
-        "is_anonymous" if method_call => ExtFunctionResult::Return(MontyObject::Bool(identity::is_anonymous())),
+        "is_anonymous" if method_call => ExtFunctionResult::Return(MontyObject::bool(identity::is_anonymous())),
         "roles" if method_call => ExtFunctionResult::Return(string_list(identity::roles())),
         "scopes" if method_call => ExtFunctionResult::Return(string_list(identity::scopes())),
         "groups" if method_call => ExtFunctionResult::Return(string_list(identity::groups())),
-        "claim" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::claim(&as_str(a.first())))),
+        "claim" if method_call => ExtFunctionResult::Return(opt_string_to_obj(identity::claim(&as_str(a(0))))),
         other => ExtFunctionResult::Error(MontyException::new(
             ExcType::NameError,
             Some(format!("name '{other}' is not defined")),
@@ -259,13 +491,11 @@ fn dispatch(function_name: &str, args: &[MontyObject], method_call: bool) -> Ext
 /// pass through; None is an empty body; anything else (dict/list/int/float/bool)
 /// is JSON-serialized. Mirrors the JS runner's `value_to_bytes` rules.
 fn value_to_bytes(v: MontyObject) -> Result<Vec<u8>, InvocationError> {
-    match v {
-        MontyObject::None => Ok(Vec::new()),
-        MontyObject::String(s) => Ok(s.into_bytes()),
-        MontyObject::Bytes(b) => Ok(b),
-        other => serde_json::to_string(&JsonMontyObject(&other))
-            .map(String::into_bytes)
-            .map_err(|e| err("script-error", e.to_string())),
+    match unstable::root_node(&v) {
+        MontyNode::None => Ok(Vec::new()),
+        MontyNode::String(s) => Ok(s.clone().into_bytes()),
+        MontyNode::Bytes(b) => Ok(b.clone()),
+        _ => to_json(&v).map(String::into_bytes).map_err(|e| err("script-error", e)),
     }
 }
 
@@ -278,10 +508,11 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
     let source = format!("{user}\ninvoke(__restact_input)\n");
     let input = String::from_utf8_lossy(input).into_owned();
 
-    let runner = MontyRun::new(source, "verb", vec!["__restact_input".to_string()])
-        .map_err(|e| exc_to_err(&e))?;
+    let runner = MontyRun::new(source, "verb", vec!["__restact_input".to_string()], CompileOptions::default())
+        .map_err(|e| exc_to_err(&e))?
+        .with_os_policy(os_policy());
     let mut progress = runner
-        .start(vec![MontyObject::String(input)], limits(), PrintWriter::Stdout)
+        .start(vec![MontyObject::string(input)], limits(), PrintWriter::Stdout)
         .map_err(|e| exc_to_err(&e))?;
     loop {
         match progress {
@@ -292,14 +523,14 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
                 } else if lookup.name == "caller" {
                     NameLookupResult::Value(caller_dataclass())
                 } else if EXTERNALS.contains(&lookup.name.as_str()) {
-                    NameLookupResult::Value(MontyObject::Function { name: lookup.name.clone(), docstring: None })
+                    NameLookupResult::Value(MontyObject::function(lookup.name.clone(), None))
                 } else {
                     NameLookupResult::Undefined
                 };
                 progress = lookup.resume(result, PrintWriter::Stdout).map_err(|e| exc_to_err(&e))?;
             }
             RunProgress::FunctionCall(call) => {
-                let result = dispatch(&call.function_name, &call.args, call.method_call);
+                let result = dispatch(&call.function_name, &call.args, call.object_id.is_some());
                 progress = call.resume(result, PrintWriter::Stdout).map_err(|e| exc_to_err(&e))?;
             }
             // monty surfaces no OS or async work for a verb (no fs/net/clocks
@@ -316,7 +547,7 @@ fn run(script: &[u8], input: &[u8]) -> Result<Vec<u8>, InvocationError> {
 /// on success, or a `syntax-error` the host maps to 422.
 fn validate(script: &[u8]) -> Result<Vec<u8>, InvocationError> {
     let user = String::from_utf8_lossy(script).into_owned();
-    match MontyRun::new(user, "verb", Vec::new()) {
+    match MontyRun::new(user, "verb", Vec::new(), CompileOptions::default()) {
         Ok(_) => Ok(Vec::new()), // parsed; deliberately not executed
         Err(e) => Err(err("syntax-error", e.to_string())),
     }
@@ -337,7 +568,7 @@ bindings::export!(Component with_types_in bindings);
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_frame, run, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
+    use super::{parse_frame, run, validate, EXTERNALS, FRAME_RUN, FRAME_VALIDATE};
 
     /// Build a frame exactly as the host's `frame()` does, for round-trip tests.
     fn frame(mode: u8, script: &[u8], input: &[u8]) -> Vec<u8> {
@@ -392,9 +623,17 @@ mod tests {
         for body in [
             "return open('/etc/passwd').read()",
             "return __import__('os')",
-            "return exec('1')",
-            "return eval('1')",
+            // monty 1.1.0 implements eval/exec inside the VM (below), but what they
+            // compile gets no more reach than the script itself.
+            "return eval(\"open('/etc/passwd')\")",
+            "exec('import time')\n    return str(time.time())",
+            "exec('import socket')\n    return 'x'",
+            "return eval(\"__import__('os')\")",
             "import time\n    return str(time.time())",
+            "import time\n    return str(time.monotonic())",
+            "import time\n    time.sleep(0)\n    return 'x'",
+            "import datetime\n    return str(datetime.datetime.now())",
+            "import random\n    return str(random.random())",
             "import socket\n    return 'x'",
             "import subprocess\n    return 'x'",
         ] {
@@ -403,7 +642,114 @@ mod tests {
             assert_eq!(e.code, "script-error", "{body}: {e:?}");
             assert!(e.message.contains("Error") || e.message.contains("unsupported"), "{body}: not a refusal: {e:?}");
         }
+        // monty 1.1.0 runs eval()/exec() in the same VM, under the same limits and the
+        // same name resolution: a snippet resolves exactly the names the script can.
+        assert_eq!(run(b"def invoke(i):\n    return str(eval('1+2'))\n", b"").unwrap(), b"3");
+        let e = run(b"def invoke(i):\n    return eval('not_a_name')\n", b"").expect_err("undefined");
+        assert!(e.message.contains("NameError"), "{e:?}");
         // Positive control: the same entry shape works when the script is benign.
         assert_eq!(run(b"def invoke(i):\n    return 'ok'\n", b"").unwrap(), b"ok");
+    }
+
+    /// The memory limit reads monty-alloc's live-byte count (the `#[global_allocator]`
+    /// above). The one-shot case is also caught by monty's own pre-allocation size check,
+    /// so it passes without the allocator; the gradual case below only trips when the
+    /// allocator feeds the live-byte count.
+    #[test]
+    fn memory_limit_is_enforced() {
+        let e = run(b"def invoke(i):\n    x = [0] * 50000000\n    return str(len(x))\n", b"")
+            .expect_err("a 50M-element list is over the 24 MiB heap cap");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert!(e.message.contains("MemoryError"), "{e:?}");
+
+        let e = run(
+            b"def invoke(i):\n    xs = []\n    for n in range(40000):\n        xs.append('x' * 1024 + str(n))\n    return str(len(xs))\n",
+            b"",
+        )
+        .expect_err("40,000 1 KB strings are over the 24 MiB heap cap");
+        assert_eq!(e.code, "script-error", "{e:?}");
+        assert!(e.message.contains("MemoryError"), "{e:?}");
+    }
+
+    /// The natural-form JSON rendering of a returned value: every shape the former
+    /// `JsonMontyObject` mapping produced.
+    #[test]
+    fn return_values_render_as_natural_json() {
+        let j = |pre: &str, body: &str| {
+            let script = format!("{pre}\ndef invoke(i):\n    return {body}\n");
+            String::from_utf8(run(script.as_bytes(), b"").unwrap()).unwrap()
+        };
+        let p = |body: &str| j("", body);
+        let dt = "import datetime";
+        assert_eq!(p("{'b': [1, 2.5, True, None], 'a': 'x'}"), r#"{"b":[1,2.5,true,null],"a":"x"}"#);
+        assert_eq!(p("(1, 2)"), r#"{"$tuple":[1,2]}"#);
+        assert_eq!(p("{1: 'a'}"), r#"{"$dict":[[1,"a"]]}"#);
+        assert_eq!(p("{1, 2}"), r#"{"$set":[1,2]}"#);
+        assert_eq!(p("frozenset([1])"), r#"{"$frozenset":[1]}"#);
+        assert_eq!(p("float('nan')"), r#"{"$float":"nan"}"#);
+        assert_eq!(p("float('-inf')"), r#"{"$float":"-inf"}"#);
+        assert_eq!(p("b'hi'"), "hi");
+        assert_eq!(p("[b'hi']"), r#"[{"$bytes":[104,105]}]"#);
+        assert_eq!(p("2 ** 70"), "1180591620717411303424");
+        assert_eq!(p("...") , r#"{"$ellipsis":"..."}"#);
+        assert_eq!(j(dt, "datetime.date(2024, 1, 2)"), r#"{"year":2024,"month":1,"day":2}"#);
+        assert_eq!(
+            j(dt, "{'d': datetime.date(2024, 1, 2)}"),
+            r#"{"d":{"year":2024,"month":1,"day":2}}"#
+        );
+        assert_eq!(
+            j(dt, "datetime.datetime(2024, 1, 2, 3, 4, 5, 6)"),
+            r#"{"year":2024,"month":1,"day":2,"hour":3,"minute":4,"second":5,"microsecond":6,"offset_seconds":null,"timezone_name":null}"#
+        );
+        assert_eq!(
+            j(dt, "datetime.timedelta(days=1, seconds=2, microseconds=3)"),
+            r#"{"days":1,"seconds":2,"microseconds":3}"#
+        );
+        assert_eq!(
+            j(dt, "datetime.timezone(datetime.timedelta(hours=1))"),
+            r#"{"offset_seconds":3600,"name":null}"#
+        );
+        assert_eq!(p("ValueError('bad')"), r#"{"$exception":{"type":"ValueError","arg":"bad"}}"#);
+        assert_eq!(p("int"), r#"{"$type":"int"}"#);
+        assert_eq!(p("len"), r#"{"$builtin":"len"}"#);
+        assert_eq!(p("log"), r#"{"$function":"log"}"#);
+        assert_eq!(
+            j("from collections import namedtuple\nPt = namedtuple('Pt', ['x', 'y'])", "Pt(1, 2)"),
+            r#"{"$namedtuple":{"x":1,"y":2},"name":"Pt"}"#
+        );
+        assert_eq!(j("a = []\na.append(a)", "a"), r#"[{"$cycle":"[...]"}]"#);
+        // `$repr` is the plain repr text, not a wrapped one (docs/guides/python.md).
+        let out = run(b"async def invoke(i):\n    return 1\n", b"").unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"{"$repr":"<coroutine object invoke>"}"#);
+    }
+
+    /// A clock, sleep or unseeded random read inside `exec` with a dict namespace is refused
+    /// by the OS policy (a real refusal, not a NameError), while an explicit seed works.
+    #[test]
+    fn exec_clock_and_unseeded_random_are_refused() {
+        for snippet in [
+            "import time\\nr = str(time.time())",
+            "import time\\ntime.sleep(0)",
+            "import datetime\\nr = str(datetime.datetime.now())",
+            "import random\\nr = str(random.random())",
+        ] {
+            let script = format!("def invoke(i):\n    d = {{}}\n    exec('{snippet}', d)\n    return str(d.get('r'))\n");
+            let e = run(script.as_bytes(), b"").expect_err(&format!("must be refused: {snippet}"));
+            assert_eq!(e.code, "script-error", "{snippet}: {e:?}");
+            assert_eq!(e.message, "unsupported operation (os/filesystem)", "{snippet}");
+        }
+        let seeded = b"def invoke(i):\n    d = {}\n    exec('import random\\nrandom.seed(1)\\nr = str(random.random())', d)\n    return d['r']\n";
+        assert_eq!(run(seeded, b"").unwrap(), b"0.13436424411240122");
+    }
+
+    /// Generators and `match` are still refused at upload; classes now compile.
+    #[test]
+    fn validate_refuses_yield_and_match_but_not_class() {
+        let ok = |src: &str| validate(src.as_bytes());
+        assert!(ok("class A:\n    pass\ndef invoke(i):\n    return 1\n").is_ok());
+        let y = ok("def invoke(i):\n    yield 1\n").expect_err("yield");
+        assert_eq!(y.code, "syntax-error");
+        let m = ok("def invoke(i):\n    match 1:\n        case 1:\n            return 2\n").expect_err("match");
+        assert_eq!(m.code, "syntax-error");
     }
 }

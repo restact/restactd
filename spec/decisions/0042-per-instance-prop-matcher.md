@@ -7,6 +7,11 @@ summary: >-
 
 Interaction with [ADR-0112](0112-property-acl-only-narrows.md): a property ACL only narrows the object grant, so `prop:` admission is additionally subject to the effective `$policy.read`/`write`.
 
+*Note (2026-10-19, ADR-0112 Amendment A1/A3, restact#407):* for a value inherited from an
+ancestor, the object a `prop:<name>` reads is the ancestor holding the value, and in the
+declaration in effect at the inheriting object it matches only when the caller may read `<name>`
+on that ancestor directly. An inherited value is never a `prop:` source.
+
 ## Context
 
 The canonical matcher vocabulary (`public`/`owner`/`sub:`/`role:`/`group:`/`scope:`/`claim:`,

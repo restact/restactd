@@ -57,13 +57,14 @@ Replace a verb's source with `PUT /v1/py:hello/code` and the same `Content-Type`
 A script that does not parse is refused at upload. Unsupported syntax is caught there too, with the interpreter's own message:
 
 ```sh
-curl -gX POST -H 'Content-Type: text/x-python' --data-binary 'class A:
-    pass
-def invoke(i): return 1' 'localhost:8080/v1/modules?verb=py:bad&kind=function&lang=text/x-python'
+curl -gX POST -H 'Content-Type: text/x-python' --data-binary 'def invoke(i):
+    match i:
+        case "a":
+            return 1' 'localhost:8080/v1/modules?verb=py:bad&kind=function&lang=text/x-python'
 ```
 
 ```json
-{"detail":"Traceback (most recent call last):\n  File \"verb\", line 1, in <module>\nNotImplementedError: The monty syntax parser does not yet support class definitions","restact_code":"invalid-source","restact_verb":":bad","status":422,"title":"Unprocessable Entity","type":"about:blank"}
+{"detail":"Traceback (most recent call last):\n  File \"verb\", line 2, in <module>\n    match i:\n        case \"a\":\n            return 1\nNotImplementedError: The monty syntax parser does not yet support pattern matching (match statements)","restact_code":"invalid-source","restact_verb":":bad","status":422,"title":"Unprocessable Entity","type":"about:blank"}
 ```
 
 ## What the Python subset supports
@@ -75,19 +76,22 @@ These work:
 - `def`, `lambda`, closures, recursion (capped at 1000 frames), default arguments, `*args` and unpacking such as `a, *b = [1, 2, 3]`.
 - `if`, `for`, `while`, `try`/`except`/`raise`, `assert`.
 - List, dict and set comprehensions, slicing (`s[::-1]`), f-strings including format specs (`f"{x:.2f}"`).
+- `class` definitions, `%` string formatting and `str.format`.
+- `eval()` and `exec()`, described below.
 - `str`, `int` (arbitrary size), `float`, `bool`, `list`, `dict`, `set`, `tuple`, `bytes`, and builtins such as `len`, `sorted`, `sum`, `range`, `isinstance` and `type`.
 - `async def` helpers driven from a plain `invoke` with `asyncio.run(...)`, such as `return asyncio.run(double(21))`.
-- `import json`, `import re`, `import math`, `import sys`, `import typing` and `import asyncio`.
+- `import json`, `re`, `math`, `sys`, `typing`, `asyncio`, `collections`, `itertools`, `functools`, `datetime` (values, not the clock) and `random` (after `random.seed(n)`).
 
 These do not work, and fail at upload (`422`), fail when the line runs, or return an unusable value:
 
-- `class` definitions, generators (`yield`), `match` statements: refused at upload.
-- `%` string formatting and `str.format`: use f-strings.
-- `open()`, `import os` calls, `datetime.date.today()` and anything else that touches the operating system fail with `unsupported operation (os/filesystem)`.
-- `import time` and `import collections` raise `ModuleNotFoundError`.
+- Generators (`yield`) and `match` statements: refused at upload.
+- The clock and sleep (`time.time()`, `time.sleep()`, `datetime.datetime.now()`, `datetime.date.today()`), `random` without an explicit `random.seed(...)`, `open()` and other file access fail with `unsupported operation (os/filesystem)`. A verb has no clock or entropy of its own.
+- `hashlib`, `socket`, `subprocess` and other modules not listed above raise `ModuleNotFoundError` or fail the same way.
 - `async def invoke`: the host calls `invoke` directly, so it must be a plain `def`. A coroutine comes back as `{"$repr":"<coroutine object invoke>"}` instead of a result.
 
 `print()` does not reach the response; use `log()`.
+
+`eval(source)` and `exec(source, namespace)` run inside the same sandbox, with the script's own names and the same limits, and add no reach the script does not already have. Never pass caller input to them. The code would run with the verb's authority, including `runs_as=owner`, so a caller who controls the string controls what the verb does.
 
 ## An action that uses object data
 

@@ -39,6 +39,7 @@ ok()  { PASS=$((PASS+1)); printf '  \033[32mPASS\033[0m %s\n' "$*"; }
 bad() { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m %s\n' "$*"; }
 code() { local d="$1" w="$2"; shift 2; local c; c="$(curl -gs -o /dev/null -w '%{http_code}' "$@")"; [ "$c" = "$w" ] && ok "$d (HTTP $c)" || bad "$d — wanted $w, got $c"; }
 body() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) ok "$d";; *) bad "$d — wanted *$w*, got '$g'";; esac; }
+nbody() { local d="$1" w="$2"; shift 2; local g; g="$(curl -gs "$@")"; case "$g" in *"$w"*) bad "$d — '$w' unexpectedly present in '$g'";; *) ok "$d";; esac; }
 
 stop_host() { [ -n "$HOST" ] && { kill "$HOST" 2>/dev/null; wait "$HOST" 2>/dev/null; }; HOST=; }
 cleanup()   { stop_host; [ -n "$DATA" ] && rm -rf "$DATA"; }
@@ -133,6 +134,55 @@ case "$g" in
   *) ok "[isolation] atomic-invocation discovery omits object-cas" ;;
 esac
 matrix "isolation"
+
+
+# restact#407 (ADR-0112 amendment): under atomic-invocation the bound snapshot and the
+# foreign get-at buffer must gate an inherited value at the HOLDER, not at the child bob is
+# only the pending creator of. RESTACT_OBJECT_BINDING=implicit lets bob create the child.
+inherit_leg() {
+  local m="$1"
+  local A=(-H "Authorization: Bearer $(mint alice)")
+  local BOB=(-H "Authorization: Bearer $(mint bob)")
+  local JS=(-X POST -H 'Content-Type: text/javascript')
+  local PROPS='[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]'
+  say "[$m] Inherited values are gated at the holder (restact#407)"
+  code "[$m] alice deploys ih:decl"        201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ return "decl"; }' "$B/v1/modules?verb=ih:decl&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$m] alice declares sec/pub"        204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d "$PROPS" "$B/v1/ih:decl/props"
+  code "[$m] alice stores the holder"       204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d '{"sec":"S3CRET","pub":"OPEN"}' "$B/v1/ih"
+  code "[$m] alice deploys ih/{id}:rd"      201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ var s=obj.get("sec"); obj.set("touched","1"); return String(s); }' "$B/v1/modules?verb=ih/{id}:rd&kind=action&exec=public&lang=text/javascript&$WALL"
+  code "[$m] alice declares the probe's members" 204 "${A[@]}" -X PUT -H 'Content-Type: application/json' -d "$PROPS" "$B/v1/ih/{id}:rd/props"
+  code "[$m] alice deploys ihx:go"          201 "${A[@]}" "${JS[@]}" --data-binary 'function invoke(i){ obj.setAt("ih/9","x","1"); return String(obj.getAt("ih/9","sec")); }' "$B/v1/modules?verb=ihx:go&kind=action&exec=public&lang=text/javascript&$WALL"
+
+  nbody "[$m] bob: bound get sec on the pending child hides the holder's value" 'S3CRET' "${BOB[@]}" -X POST "$B/v1/ih/7:rd"
+  body  "[$m] the writing invocation committed (alice sees touched)" 'touched' "${A[@]}" "$B/v1/ih/7"
+  # One call, so the status and the body come from the invocation that creates ih/9: a second
+  # call would read an object bob already owns, not the pending create.
+  local out st
+  out="$(curl -gs -w '\n%{http_code}' "${BOB[@]}" -X POST "$B/v1/ihx:go")"
+  st="${out##*$'\n'}"; out="${out%$'\n'*}"
+  if [ "$st" = 200 ] && [[ "$out" != *S3CRET* ]]; then
+    ok "[$m] bob: foreign get-at on a child he is creating hides the holder's value"
+  else
+    bad "[$m] bob: foreign get-at on a child he is creating hides the holder's value (HTTP $st): $out"
+  fi
+}
+
+SECRET="atomic-inherit-secret-$$"
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint() { local sub="$1" exp h p sig; exp=$(( $(date +%s) + 3600 ));
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"sub\":\"$sub\",\"exp\":$exp}" | b64url)
+  sig=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$SECRET" -binary | b64url)
+  printf '%s.%s.%s' "$h" "$p" "$sig"; }
+
+if command -v openssl >/dev/null 2>&1; then
+  say "Atomic-invocation + HS256, in-process: inherited values gated at the holder"
+  start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && inherit_leg "inproc+auth"
+  say "Atomic-invocation + HS256, process isolation: inherited values gated at the holder"
+  start_host RESTACT_CONSISTENCY=atomic-invocation RESTACT_ISOLATION=process RESTACT_JWT_SECRET="$SECRET" RESTACT_OBJECT_BINDING=implicit && inherit_leg "isolation+auth"
+else
+  echo "skip: inherit-gate legs need openssl to mint JWTs"
+fi
 
 say "Results: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || exit 1

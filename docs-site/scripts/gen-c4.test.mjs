@@ -110,7 +110,7 @@ test('system description is the first README prose paragraph, at most 160 chars'
 test('containers: host tech carries the Wasmtime version; runners, store, conformance present when sources exist', () => {
   const dsl = gen(FULL);
   const line = /^\s*host = container .*$/m.exec(dsl)[0];
-  assert.match(line, /Rust · Wasmtime 40\.0\.1/);
+  assert.match(line, /Rust · Wasmtime 49\.0\.3/);
   assert.doesNotMatch(line, /1\.2\.3/, 'the crate version is not shown');
   assert.doesNotMatch(line, /restactd \d/);
   for (const id of ['verbs', 'jsRunner', 'pyRunner', 'store']) assert.match(dsl, new RegExp(`^\\s*${id} = container`, 'm'), id);

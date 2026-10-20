@@ -1343,7 +1343,7 @@ fn checks(r: &mut Runner, disc: &Resp) {
     match (alice, bob) {
         (Some(a), Some(b)) => authz_checks(r, &a, &b, has_py, revocation_latency_secs(disc)),
         _ => {
-            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02"] {
+            for id in ["AUTHZ/OWNER-01", "AUTHZ/ANON-401", "AUTHZ/OTHER-403", "AUTHZ/BADTOKEN-401", "AUTHZ/OWNER-FIXED-OBJ", "AUTHZ/OWNER-FIXED-VERB", "AUTHZ/OWNER-CLIENT-SUBJECT", "OPT/PROPDEF-02", "OPT/ADMIN-REOWN-01", "OPT/ADMIN-REOWN-02"] {
                 r.skip(id, "§Authorization", "no auth tokens (set RESTACT_TOKEN_ALICE/BOB)");
             }
         }
@@ -1378,6 +1378,33 @@ fn authz_checks(r: &mut Runner, alice: &str, bob: &str, has_py: bool, latency_se
     });
     r.run("AUTHZ/BADTOKEN-401", "§Authorization", Must, |c| {
         status(&c.send("POST", "/v1/conf:run", &[("authorization", "Bearer not.a.jwt")], Some(b"echo x"))?, 401)
+    });
+    // restact#407 (ADR-0112 amendment): an inherited value is gated at the HOLDING
+    // ancestor. Bob owns the child `cinh/1`, yet must not read alice's owner-only value
+    // through it. The draft's rule (§Declared Data Properties: inheritance "never
+    // reveals more than a direct read") fixes the bob half; alice's read through bob's
+    // child is host-defined, so it is deliberately NOT asserted. Binding-aware: alice
+    // creates the holder BEFORE deploying on it, so a strict server passes too.
+    r.run("OPT/PROPDEF-02", "§Declared Data Properties", Level::Optional("property-inheritance"), |c| {
+        let aj = [("authorization", ah.as_str()), ("content-type", "application/json")];
+        let bj = [("authorization", bh.as_str()), ("content-type", "application/json")];
+        status(&c.send("PUT", "/v1/cinh", &aj, Some(br#"{"seed":"0"}"#))?, 204)?;
+        let demo = fixture("RESTACT_FIX_DEMO");
+        let aw = [("authorization", ah.as_str()), ("content-type", "application/wasm")];
+        status(&c.send("POST", "/v1/modules?verb=cinh:decl&kind=action", &aw, Some(&demo))?, 201)?;
+        let props = br#"[{"name":"sec","inherit":true,"acl":{"read":["owner"],"write":["owner"]}},{"name":"pub","inherit":true,"acl":{"read":["public"],"write":["owner"]}}]"#;
+        status(&c.send("PUT", "/v1/cinh:decl/props", &aj, Some(props))?, 204)?;
+        status(&c.send("PUT", "/v1/cinh", &aj, Some(br#"{"sec":"C-SECRET","pub":"C-OPEN"}"#))?, 204)?;
+        status(&c.send("PUT", "/v1/cinh/1", &bj, Some(br#"{"x":"1"}"#))?, 204)?;
+        let got = c.send("GET", "/v1/cinh/1", &[("authorization", bh.as_str())], None)?;
+        status(&got, 200)?;
+        contains(&got.body, "C-OPEN")?;
+        if got.body.contains("C-SECRET") {
+            return Err(format!("bob read the holder's owner-only value through his own child: {}", truncate(&got.body)));
+        }
+        let held = c.send("GET", "/v1/cinh", &[("authorization", ah.as_str())], None)?;
+        status(&held, 200)?;
+        contains(&held.body, "C-SECRET")
     });
     // ADR-0111 (restact#254): ownership is fixed on both planes. Nobody can give an
     // object or a verb away, restating the current owner is a no-op, and a `client:`
