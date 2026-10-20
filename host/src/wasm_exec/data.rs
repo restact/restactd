@@ -6,6 +6,7 @@
 //! decision logic lives in `super::props`; the I/O lifecycle is owned here.
 
 use super::*;
+use crate::policy::Subject;
 use zeroize::Zeroizing;
 
 /// Record `path` in the current HTTP request's ADR-0083 read-set collector, if this
@@ -1097,24 +1098,72 @@ impl ExecCtx {
         self.read_object_from_attrs(object_path, &attrs, principal)
     }
 
-    /// Value inheritance (ADR-0031) with the F10 read gate (ruling 130): the nearest
-    /// ancestor that holds `name` AND that `principal` may read (an ancestor whose
-    /// own/anchor `$policy.read` denies reads as absent), else the declared default.
-    pub(crate) fn inherited_value_for(
+    /// Would a direct read of the object at `path` (stored attrs `attrs`, ACL owner
+    /// `acl_owner`) return the stored member `name` to `principal`? The one member
+    /// gate: the declaration resolved registry-wide, `shared` state never part of an
+    /// instance representation, the read ACL evaluated against the object's own
+    /// attrs. An undeclared name is public. Does not apply the object-level
+    /// `$policy.read` gate; callers do that.
+    pub(crate) fn member_read_permitted(
+        &self,
+        path: &str,
+        attrs: &BTreeMap<String, String>,
+        acl_owner: &str,
+        name: &str,
+        principal: &Principal,
+    ) -> bool {
+        match self.registry.resolve_property(path, name) {
+            Some((p, _decl_owner, _def)) => {
+                p.scope != PropScope::Shared
+                    && p.acl.allows_read_ctx(principal, acl_owner, Some(attrs))
+            }
+            None => true, // undeclared: instance-scoped, public read
+        }
+    }
+
+    /// Value inheritance (ADR-0031) gated at the HOLDING ancestor (ADR-0112
+    /// Amendment A1, restact#407): the nearest ancestor `H` of `object_path` that
+    /// stores `decl.name` AND whose value `principal` could read by a direct `GET` of
+    /// `H` (condition 1: `H`'s `$policy.read`; condition 3: the member ACL in effect
+    /// at `H`), AND that the declaration in effect at the child admits at `H`
+    /// (condition 2, which can only remove values). A holder that fails any
+    /// condition is skipped and the walk continues. Never returns the default: the
+    /// caller applies it, gated at the child.
+    pub(crate) fn inherited_holder_value(
         &self,
         object_path: &str,
-        name: &str,
-        default: &Option<String>,
+        decl: &PropertyDef,
         principal: &Principal,
     ) -> Option<String> {
         for ancestor in ancestor_paths(object_path) {
             match self.store.get_attrs(&ancestor) {
                 Ok(attrs) => {
-                    if let Some(v) = attrs.get(name) {
-                        if self.object_read_allowed(&ancestor, &attrs, principal) {
-                            return Some(v.clone());
+                    let Some(v) = attrs.get(&decl.name) else { continue };
+                    if !self.object_read_allowed(&ancestor, &attrs, principal) {
+                        continue;
+                    }
+                    let h_owner = acl_owner_of(&attrs, None);
+                    // Condition 2: `prop:x` in the child's declaration resolves only
+                    // against members of `H` that `principal` can read on `H`, so a
+                    // declaration chosen at the child is no oracle on hidden members.
+                    let mut ctx: BTreeMap<String, String> = BTreeMap::new();
+                    for s in &decl.acl.read {
+                        if let Subject::Prop(x) = s {
+                            if let Some(xv) = attrs.get(x) {
+                                if self.member_read_permitted(&ancestor, &attrs, &h_owner, x, principal) {
+                                    ctx.insert(x.clone(), xv.clone());
+                                }
+                            }
                         }
                     }
+                    if !decl.acl.allows_read_ctx(principal, &h_owner, Some(&ctx)) {
+                        continue;
+                    }
+                    // Condition 3: a normal direct read of `H`.
+                    if !self.member_read_permitted(&ancestor, &attrs, &h_owner, &decl.name, principal) {
+                        continue;
+                    }
+                    return Some(v.clone());
                 }
                 // restact#205: an unreadable ancestor contributes no value (it never
                 // discloses one); logged content-free.
@@ -1124,7 +1173,7 @@ impl ExecCtx {
                 ),
             }
         }
-        default.clone()
+        None
     }
 
     /// The read-ACL filter core of [`read_object`](Self::read_object), operating on
@@ -1188,30 +1237,24 @@ impl ExecCtx {
                 }
                 continue;
             }
-            let permitted = match self.registry.resolve_property(object_path, name) {
-                Some((p, _decl_owner, _def)) => {
-                    p.scope != PropScope::Shared
-                        && p.acl.allows_read_ctx(principal, &acl_owner, Some(attrs))
-                }
-                None => true, // undeclared → instance-scoped, public read
-            };
-            if permitted {
+            if self.member_read_permitted(object_path, attrs, &acl_owner, name, principal) {
                 readable.insert(name.clone(), value.clone());
             }
         }
-        // Value inheritance (ADR-0031): a declared `inherit` property this object
-        // does NOT store locally takes the nearest ancestor's value, then the
-        // declared `default`. Gated by the property's own read ACL.
+        // Value inheritance (ADR-0031, ADR-0112 Amendment): a declared `inherit`
+        // property this object does NOT store takes the nearest ancestor value that
+        // `principal` could read on that ancestor (gated at the holder), else the
+        // declared `default`, which is gated by this object's own declaration.
         for (p, _decl_owner, _def) in self.registry.effective_properties(object_path) {
             if !p.inherit || p.scope == PropScope::Shared || attrs.contains_key(&p.name) {
                 continue;
             }
-            if !p.acl.allows_read_ctx(principal, &acl_owner, Some(attrs)) {
-                continue;
-            }
-            if let Some(v) = self.inherited_value_for(object_path, &p.name, &p.default, principal)
-            {
+            if let Some(v) = self.inherited_holder_value(object_path, &p, principal) {
                 readable.insert(p.name.clone(), v);
+            } else if let Some(d) = &p.default {
+                if p.acl.allows_read_ctx(principal, &acl_owner, Some(attrs)) {
+                    readable.insert(p.name.clone(), d.clone());
+                }
             }
         }
         // The object exists (the `attrs.is_empty()` guard above already returned for a
@@ -1815,21 +1858,16 @@ impl ExecCtx {
         observe_read(path);
         match self.registry.resolve_property(path, name) {
             Some((p, decl_owner, def_path)) => {
-                let owner = if p.scope == PropScope::Shared {
-                    decl_owner
-                } else {
-                    acl_owner_of(attrs, pending_create.then(|| principal.label()))
-                };
-                if !p.acl.allows_read_ctx(principal, &owner, Some(attrs)) {
-                    return None;
-                }
                 if p.scope == PropScope::Shared {
                     // `shared` state is single-valued component-private state on the
                     // DEFINITION object, not part of the concrete object's data; it is
-                    // gated by its own per-property ACL (checked above). Ruling 124 / F2:
-                    // a read THROUGH an object path also needs that object's own read
+                    // gated by its own per-property ACL. Ruling 124 / F2: a read
+                    // THROUGH an object path also needs that object's own read
                     // grant — the ACL only narrows, so it cannot be a way around a
                     // read-denied object.
+                    if !p.acl.allows_read_ctx(principal, &decl_owner, Some(attrs)) {
+                        return None;
+                    }
                     if !self.object_read_allowed(path, attrs, principal) {
                         return None;
                     }
@@ -1837,20 +1875,26 @@ impl ExecCtx {
                     return self.store.get_attrs(&key).ok()?.get(name).cloned();
                 }
                 // Instance scope: gate on the object-level `$policy.read` (C1 — the
-                // same whole-object baseline the data plane's `read_object` applies),
-                // so an object protected purely by `$policy.read:[owner]` is not
-                // readable through `get-at` by a non-owner. Then the target's own
-                // value, else — for an `inherit` property on an object that EXISTS —
-                // the nearest ancestor's value / default. `!attrs.is_empty()` is the
-                // existence gate (see doc above).
+                // same whole-object baseline the data plane's `read_object` applies).
                 if !self.object_read_allowed(path, attrs, principal) {
                     return None;
                 }
+                let owner = acl_owner_of(attrs, pending_create.then(|| principal.label()));
                 match attrs.get(name) {
-                    Some(v) => Some(v.clone()),
-                    None if p.inherit && !attrs.is_empty() => {
-                        self.inherited_value_for(path, name, &p.default, principal)
-                    }
+                    // The target's own value, or the declared default: gated by the
+                    // declaration in effect at THIS object.
+                    Some(v) => p.acl.allows_read_ctx(principal, &owner, Some(attrs)).then(|| v.clone()),
+                    // An `inherit` property on an object that EXISTS (`!attrs.is_empty()`
+                    // is the existence gate): the nearest holder value the caller could
+                    // read on the holder (ADR-0112 Amendment), else the default gated
+                    // here. The inherited branch is NOT gated by the child's ACL alone.
+                    None if p.inherit && !attrs.is_empty() => self
+                        .inherited_holder_value(path, &p, principal)
+                        .or_else(|| {
+                            p.default
+                                .clone()
+                                .filter(|_| p.acl.allows_read_ctx(principal, &owner, Some(attrs)))
+                        }),
                     None => None,
                 }
             }
@@ -1880,6 +1924,7 @@ impl ExecCtx {
         object_path: &str,
         instance_attrs: &BTreeMap<String, String>,
         shared_attrs: &BTreeMap<String, String>,
+        inherited: &BTreeMap<String, String>,
         def_path: &str,
         principal: &Principal,
         name: &str,
@@ -1927,6 +1972,13 @@ impl ExecCtx {
                 // scope routing, and declared-default fallback are the same decision
                 // the data plane makes — reuse it, against `decl_owner` (the OBJECT's `$owner` for
                 // instance scope, the declaring owner for `shared`, as resolved above).
+                // An `inherit` property the object does not store: the holder-gated
+                // value already admitted for this principal (ADR-0112 A3), if any.
+                if p.scope != PropScope::Shared && p.inherit && !instance_attrs.contains_key(name) {
+                    if let Some(v) = inherited.get(name) {
+                        return Some(v.clone());
+                    }
+                }
                 let single = std::iter::once((name.to_string(), p)).collect();
                 prop_read(
                     &single,
@@ -3351,8 +3403,8 @@ mod tests {
         }
     }
 
-    /// A verb owned by `owner` declaring one property (so `resolve_property` returns
-    /// `owner` as the declaring owner for the `owner` matcher).
+    /// A verb owned by `owner` declaring one property (a test helper; the `owner`
+    /// matcher resolves against the object's `$owner`, which each test sets).
     fn verb_owned_by(owner: &str, prop: PropertyDef) -> DeployedVerb {
         let mut dv = verb_with_prop(prop);
         dv.policy = Policy::default_for(owner);
@@ -3448,13 +3500,13 @@ mod tests {
         // A foreign verb's bound `get` (def-path "vault/1") cannot read the data.
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("vault/1", &instance, &shared, "vault/1", &anon, "body", false),
+                .buffered_prop_read("vault/1", &instance, &shared, &BTreeMap::new(), "vault/1", &anon, "body", false),
             None,
             "object $policy.read gates the buffered read for a non-owner"
         );
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("vault/1", &instance, &shared, "vault/1", &alice(), "body", false)
+                .buffered_prop_read("vault/1", &instance, &shared, &BTreeMap::new(), "vault/1", &alice(), "body", false)
                 .as_deref(),
             Some("top secret"),
             "the owner reads it through the capability"
@@ -3489,19 +3541,19 @@ mod tests {
         let instance = exec.ctx.store.get_attrs("doc/1").expect("attrs");
         let shared = BTreeMap::new();
         // bob's bound get on doc/1 (some other verb, def-path doc/1) must obey B's
-        // owner-only ACL — bob is not the declaring owner, so None.
+        // owner-only ACL — bob is not the object's `$owner`, so None.
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("doc/1", &instance, &shared, "doc/1", &bob(), "secret", false),
+                .buffered_prop_read("doc/1", &instance, &shared, &BTreeMap::new(), "doc/1", &bob(), "secret", false),
             None,
             "another verb's read:owner ACL is honored registry-wide"
         );
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("doc/1", &instance, &shared, "doc/1", &alice(), "secret", false)
+                .buffered_prop_read("doc/1", &instance, &shared, &BTreeMap::new(), "doc/1", &alice(), "secret", false)
                 .as_deref(),
             Some("classified"),
-            "the declaring owner reads it"
+            "the object's `$owner` reads it"
         );
     }
 
@@ -3640,13 +3692,13 @@ mod tests {
         let shared = BTreeMap::new();
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("mail/1", &instance, &shared, "mail/1", &bob(), "body", false)
+                .buffered_prop_read("mail/1", &instance, &shared, &BTreeMap::new(), "mail/1", &bob(), "body", false)
                 .as_deref(),
             Some("meet at dawn"),
             "the addressee the instance names reads it through the capability"
         );
         assert_eq!(
-            exec.ctx.buffered_prop_read("mail/1", &instance, &shared, "mail/1", &alice(), "body", false),
+            exec.ctx.buffered_prop_read("mail/1", &instance, &shared, &BTreeMap::new(), "mail/1", &alice(), "body", false),
             None,
             "even the declaring owner is not admitted by prop:for alone (no owner matcher in the list)"
         );
@@ -3655,6 +3707,7 @@ mod tests {
                 "mail/1",
                 &instance,
                 &shared,
+                &BTreeMap::new(),
                 "mail/1",
                 &Principal::anonymous(),
                 "body"
@@ -3679,7 +3732,7 @@ mod tests {
         let shared = BTreeMap::new();
         assert_eq!(
             exec.ctx
-                .buffered_prop_read("notes/1", &instance, &shared, "notes/1", &anon, "note", false)
+                .buffered_prop_read("notes/1", &instance, &shared, &BTreeMap::new(), "notes/1", &anon, "note", false)
                 .as_deref(),
             Some("hi"),
         );
@@ -5017,6 +5070,7 @@ mod tests {
             let _ = exec.ctx.object_shape("things/a", &alice());
             let _ = exec.ctx.buffered_prop_read(
                 "things/a",
+                &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 "things/{id}:probe",
@@ -6869,6 +6923,7 @@ mod tests {
             &d.object_path,
             &d.instance_attrs,
             &d.shared_attrs,
+            &d.inherited,
             &d.def_path,
             who,
             name,

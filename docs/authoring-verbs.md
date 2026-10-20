@@ -156,6 +156,8 @@ object::set("views", &format!("{}", n + 1))        // Result<_, error>: write th
 
 - `get(name)` returns the property's value, or `None` if it is absent or the caller may not read
   it. A read-denied property is indistinguishable from an absent one.
+  A declared `inherit` property the object does not store returns the nearest ancestor's value
+  that the caller could read on that ancestor directly, else the declared default.
 - `set(name, value)` writes it, or returns an error on a write-ACL denial (`forbidden`) or when
   a write-once (`final`) property is already set (`property-final`). Writes to the bound object
   are held until the verb returns and dropped if it fails.

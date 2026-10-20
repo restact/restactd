@@ -96,6 +96,10 @@ The body is byte-identical to what you stored. The `ETag` is a hash of the conte
 
 An object holds either a binary value or JSON properties; a JSON content type (`application/json`, `application/*+json`) is the property form. A compiled Rust verb can read the bytes with `restact_sdk::object::get_bytes()`, which suits read-time transforms such as resizing an image. The JavaScript and Python tiers do not read binary values.
 
+## Inherited values
+
+A property declared with `inherit` takes its value from the nearest ancestor object that stores it when the object itself does not. A caller receives the inherited value only if they could read that property on the ancestor directly: the ancestor's `$policy.read` and the property's read ACL there both admit them, and the declaration in effect on the child admits them too. An ancestor that refuses is skipped and the walk continues upward. If no ancestor admits the caller, the declared `default` applies, checked against the child's own declaration. The inherited value is never copied into the child; it exists only in what the caller reads.
+
 ## List objects and page through them
 
 `GET /v1` lists the objects with stored data that the caller may read, ordered by path. Seed five notes, then list the first two that are notes:
