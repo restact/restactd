@@ -177,9 +177,10 @@ check-bindings: ## Guard the committed examples/*/src/bindings.rs against drift 
 	./scripts/check-bindings.sh
 
 .PHONY: ci-classify-test
-ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip, restact#365) and classify-jobs.sh + the draft flag (restact#439)
+ci-classify-test: ## Self-test of scripts/ci/classify-changes.sh (docs-only skip, restact#365) and classify-jobs.sh + the draft flag (restact#439) and pr-draft.sh (restact#445)
 	./scripts/ci/test-classify-changes.sh
 	./scripts/ci/test-classify-jobs.sh
+	./scripts/ci/test-pr-draft.sh
 
 .PHONY: ci-workdir-test
 ci-workdir-test: ## Self-test of scripts/ci/workdir.sh, the persistent PR work directory, plus the ci.yml static guard (restact#367b)

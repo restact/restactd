@@ -41,6 +41,9 @@ ready: `lint-test` (job "clippy + unit tests") is `success`, or `classify` gave 
 after `gh pr ready` the draft run on the same SHA still shows success with `lint-test` skipped, and
 `gh pr checks` can exit 0 on it before the new run registers. Never re-run an old run to pick up a
 CI change: a re-run reuses that commit's `ci.yml`, so push or merge main instead.
+After a push, wait until that push's run appears (`gh run list --commit "$(git rev-parse HEAD)"`)
+before `gh pr ready`, and push nothing between the last commit and ready: if `ready` is processed
+before the push reaches the PR, its run builds the old SHA.
 
 ## The pathfinder port caveat (read before running a black-box suite)
 
