@@ -931,6 +931,11 @@ impl ExecCtx {
         principal: &Principal,
         max_scan: usize,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        // The log lines name the plane, never the (caller- or guest-chosen) prefix.
+        let plane_label = match plane {
+            TokenPlane::Listing => "listing",
+            TokenPlane::Query => "query",
+        };
         // Collect up to `limit + 1` READABLE objects: the extra one tells us whether a
         // further page exists, so a continuation cursor is emitted ONLY when a further
         // readable object really remains (matching `GET /v1`'s no-silent-token rule).
@@ -1007,7 +1012,7 @@ impl ExecCtx {
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
                             "{} store_error plane={} err={e}",
                             crate::telemetry::facade::LOG_QUERY,
-                            match plane { TokenPlane::Listing => "listing", TokenPlane::Query => "query" }
+                            plane_label
                         );
                         break 'fetch;
                     }
@@ -1092,7 +1097,7 @@ impl ExecCtx {
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
                 "{} scan_cap_hit plane={} scanned={scanned} returned={}",
                 crate::telemetry::facade::LOG_QUERY,
-                match plane { TokenPlane::Listing => "listing", TokenPlane::Query => "query" },
+                plane_label,
                 out.len()
             );
             // Sealed (ADR-0071 A1/A6): the position is still the last row EXAMINED, readable

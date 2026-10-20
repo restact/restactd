@@ -2656,7 +2656,7 @@ fn seeded_store(path: &str, content: &[u8]) -> tempfile::TempDir {
     dir
 }
 
-const STORE_ERROR_LISTING: &str = r#"restact.query store_error prefix="" err="#;
+const STORE_ERROR_LISTING: &str = r#"restact.query store_error plane=listing err="#;
 
 /// `data.rs:839` on the `GET /v1` listing: absent from stderr and from the
 /// HTTP body; the `store_error` line itself is the presence control.
@@ -2724,7 +2724,7 @@ fn verb_query_store_error(content: &[u8], sentinel: &str) {
     assert_absent_with_presence(
         &stderr,
         sentinel,
-        r#"restact.query store_error prefix="f2/" err="#,
+        r#"restact.query store_error plane=query err="#,
         false,
     );
 }

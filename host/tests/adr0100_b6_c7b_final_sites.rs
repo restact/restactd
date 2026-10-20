@@ -776,7 +776,7 @@ fn seeded_store(paths: &[String], corrupt: &[&str]) -> tempfile::TempDir {
 }
 
 const PFX_SENTINEL: &str = "C7B-SENTINEL-PFX/";
-const STORE_ERROR_LISTING: &str = r#"restact.query store_error prefix="" err=expected value at line 1 column 1"#;
+const STORE_ERROR_LISTING: &str = r#"restact.query store_error plane=listing err=expected value at line 1 column 1"#;
 
 fn store_error_store() -> tempfile::TempDir {
     let bad = format!("{PFX_SENTINEL}bad");
@@ -808,18 +808,18 @@ fn b6c7b_json_format_query_store_error_is_an_error_event_on_restact_guest_wasm()
 /// line carries guest bytes: byte pin in text mode, then the rule-8
 /// sentinel twin in JSON mode.
 #[test]
-fn b6c7b_query_store_error_carries_the_guest_chosen_prefix_byte_identical() {
+fn b6c7b_query_store_error_on_the_verb_tier_logs_the_plane_not_the_prefix() {
     let Some(runner) = js_runner() else { return };
     let dir = store_error_store();
     let host = HostProc::start_at(dir.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("c7bq:go", &query_verb_src(PFX_SENTINEL)), 201);
     assert_eq!(host.post_route_body("c7bq:go"), (200, "n=0".to_string()), "presence control: the verb ran its query");
-    let expected = format!(r#"restact.query store_error prefix="{PFX_SENTINEL}" err=expected value at line 1 column 1"#);
+    let expected = r#"restact.query store_error plane=query err=expected value at line 1 column 1"#.to_string();
     assert_line_count(&host.wait_for_line(&expected), &expected, 1);
 }
 
 #[test]
-fn b6c7b_json_format_query_store_error_guest_prefix_never_rides_a_host_target() {
+fn b6c7b_json_format_query_store_error_never_carries_the_guest_prefix() {
     let Some(runner) = js_runner() else { return };
     let dir = store_error_store();
     let host = HostProc::start_at(
@@ -828,12 +828,14 @@ fn b6c7b_json_format_query_store_error_guest_prefix_never_rides_a_host_target() 
     );
     assert_eq!(host.deploy_js("c7bq:go", &query_verb_src(PFX_SENTINEL)), 201);
     assert_eq!(host.post_route_body("c7bq:go"), (200, "n=0".to_string()));
-    let stderr = host.stderr_when(|s| s.contains("C7B-SENTINEL-PFX"));
-    assert_sentinel_only_on_guest_targets(&stderr, "C7B-SENTINEL-PFX");
+    let line = r#"restact.query store_error plane=query err=expected value at line 1 column 1"#;
+    let stderr = host.stderr_when(|s| has_json_message(s, line));
+    assert_json_line(&stderr, line, "restact.guest.wasm", "ERROR");
+    assert!(!stderr.contains("C7B-SENTINEL-PFX"), "the guest-chosen prefix leaked into the log:\n{stderr}");
 }
 
 const CAP_SENTINEL: &str = "C7B-SENTINEL-CAP/";
-const SCAN_CAP_LISTING: &str = r#"restact.query scan_cap_hit prefix="" scanned=10000 returned=0"#;
+const SCAN_CAP_LISTING: &str = r#"restact.query scan_cap_hit plane=listing scanned=10000 returned=0"#;
 
 /// 10,001 indexed paths with no state files: every row is examined, none
 /// is readable (an empty object is listed only to its owner), so the
@@ -863,18 +865,18 @@ fn b6c7b_json_format_query_scan_cap_hit_is_a_warn_event_on_restact_guest_wasm() 
 }
 
 #[test]
-fn b6c7b_query_scan_cap_hit_carries_the_guest_chosen_prefix_byte_identical() {
+fn b6c7b_query_scan_cap_hit_on_the_verb_tier_logs_the_plane_not_the_prefix() {
     let Some(runner) = js_runner() else { return };
     let dir = scan_cap_store();
     let host = HostProc::start_at(dir.path(), &[("RESTACT_JS_RUNNER_WASM", runner.to_str().expect("utf8"))]);
     assert_eq!(host.deploy_js("c7bcap:go", &query_verb_src(CAP_SENTINEL)), 201);
     assert_eq!(host.post_route_body("c7bcap:go"), (200, "n=0".to_string()));
-    let expected = format!(r#"restact.query scan_cap_hit prefix="{CAP_SENTINEL}" scanned=10000 returned=0"#);
+    let expected = r#"restact.query scan_cap_hit plane=query scanned=10000 returned=0"#.to_string();
     assert_line_count(&host.wait_for_line(&expected), &expected, 1);
 }
 
 #[test]
-fn b6c7b_json_format_query_scan_cap_hit_guest_prefix_never_rides_a_host_target() {
+fn b6c7b_json_format_query_scan_cap_hit_never_carries_the_guest_prefix() {
     let Some(runner) = js_runner() else { return };
     let dir = scan_cap_store();
     let host = HostProc::start_at(
@@ -883,17 +885,10 @@ fn b6c7b_json_format_query_scan_cap_hit_guest_prefix_never_rides_a_host_target()
     );
     assert_eq!(host.deploy_js("c7bcap:go", &query_verb_src(CAP_SENTINEL)), 201);
     assert_eq!(host.post_route_body("c7bcap:go"), (200, "n=0".to_string()));
-    let verb_tier_hit = |v: &serde_json::Value| {
-        v["message"].as_str().is_some_and(|m| m.contains(r#"scan_cap_hit prefix="C7B-SENTINEL-CAP/""#))
-    };
-    let stderr = host.stderr_when(|s| json_lines(s).iter().any(verb_tier_hit));
-    // Presence of the VERB-tier line specifically (the objects.json paths
-    // themselves never reach stderr, so any sentinel hit is this line).
-    assert!(
-        json_lines(&stderr).iter().any(verb_tier_hit),
-        "presence control: the verb-tier scan-cap line must be a JSON event; full stderr:\n{stderr}"
-    );
-    assert_sentinel_only_on_guest_targets(&stderr, "C7B-SENTINEL-CAP");
+    let line = r#"restact.query scan_cap_hit plane=query scanned=10000 returned=0"#;
+    let stderr = host.stderr_when(|s| has_json_message(s, line));
+    assert_json_line(&stderr, line, "restact.guest.wasm", "WARN");
+    assert!(!stderr.contains("C7B-SENTINEL-CAP"), "the guest-chosen prefix leaked into the log:\n{stderr}");
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -1111,17 +1106,17 @@ const SITE_TABLE: &[site_pin::SitePin] = &[
     // -- wasm_exec/data.rs (2) --
     site_pin::SitePin {
         file: "src/wasm_exec/data.rs",
-        fragment: "{} store_error prefix={prefix:?} err={e}",
+        fragment: "{} store_error plane={} err={e}",
         level: "error",
         target: "TARGET_GUEST_WASM",
-        args: "crate::telemetry::facade::LOG_QUERY",
+        args: "crate::telemetry::facade::LOG_QUERY, plane_label",
     },
     site_pin::SitePin {
         file: "src/wasm_exec/data.rs",
-        fragment: "{} scan_cap_hit prefix={prefix:?} scanned={scanned} returned={}",
+        fragment: "{} scan_cap_hit plane={} scanned={scanned} returned={}",
         level: "warn",
         target: "TARGET_GUEST_WASM",
-        args: "crate::telemetry::facade::LOG_QUERY, out.len()",
+        args: "crate::telemetry::facade::LOG_QUERY, plane_label, out.len()",
     },
     // -- wasm_exec/native.rs (1) --
     site_pin::SitePin {
