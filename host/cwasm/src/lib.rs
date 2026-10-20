@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use wasmtime::component::Component;
 use wasmtime::Engine;
+use zeroize::{Zeroizing, ZeroizeOnDrop};
 
 /// Magic and format version. Any other leading bytes are refused.
 const HEADER: &[u8; 8] = b"RACWCC1\n";
@@ -32,6 +33,8 @@ pub enum Error {
     Tag,
     /// The tag verified but wasmtime refused the artifact.
     Artifact(String),
+    /// Wasmtime could not serialize the component being sealed.
+    Serialize(String),
 }
 
 impl fmt::Display for Error {
@@ -41,19 +44,24 @@ impl fmt::Display for Error {
             Error::Header => f.write_str("entry header is missing or wrong"),
             Error::Tag => f.write_str("entry tag does not verify"),
             Error::Artifact(e) => write!(f, "artifact refused after a good tag: {e}"),
+            Error::Serialize(e) => write!(f, "component could not be serialized: {e}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
-/// The HMAC key. `Debug` never prints the bytes.
+/// The HMAC key. `Debug` never prints the bytes. Wiped on drop: the raw bytes are a
+/// `Zeroizing` buffer, and the keyed MAC state is built from sha2 cores compiled with sha2's
+/// `zeroize` feature (see `Cargo.toml`), which clear their state when dropped.
 #[derive(Clone)]
 pub struct CacheKey {
-    bytes: Vec<u8>,
+    bytes: Zeroizing<Vec<u8>>,
     /// The keyed MAC state, cloned for each seal or open.
     mac: Hmac<Sha256>,
 }
+
+impl ZeroizeOnDrop for CacheKey {}
 
 impl CacheKey {
     pub const MIN_LEN: usize = 32;
@@ -65,7 +73,7 @@ impl CacheKey {
             return Err(Error::KeyLength(bytes.len()));
         }
         let mac = <Hmac<Sha256> as KeyInit>::new_from_slice(bytes).map_err(|_| Error::KeyLength(bytes.len()))?;
-        Ok(Self { bytes: bytes.to_vec(), mac })
+        Ok(Self { bytes: Zeroizing::new(bytes.to_vec()), mac })
     }
 
     /// The raw bytes, for handing the key to a worker over its stdin (ADR-0119 D3).
@@ -130,14 +138,18 @@ fn mac_for(key: &CacheKey, fp: &Fingerprint, digest: &[u8; 32], artifact: &[u8])
     mac
 }
 
-/// Seal `artifact` (a `Component::serialize` output) for the component whose bytes hash to `digest`.
-pub fn seal(key: &CacheKey, fp: &Fingerprint, digest: &[u8; 32], artifact: &[u8]) -> Vec<u8> {
+/// Seal `component` for the component bytes that hash to `digest`. The artifact is produced here
+/// by `Component::serialize`, so the only bytes that can carry a valid tag are wasmtime's own
+/// output; [`open`] never hands the deserializer anything else.
+pub fn seal(key: &CacheKey, fp: &Fingerprint, digest: &[u8; 32], component: &Component) -> Result<Vec<u8>, Error> {
+    let artifact = component.serialize().map_err(|e| Error::Serialize(e.to_string()))?;
+    let artifact = artifact.as_slice();
     let tag = mac_for(key, fp, digest, artifact).finalize().into_bytes();
     let mut out = Vec::with_capacity(HEADER.len() + TAG_LEN + artifact.len());
     out.extend_from_slice(HEADER);
     out.extend_from_slice(&tag);
     out.extend_from_slice(artifact);
-    out
+    Ok(out)
 }
 
 /// Check `entry` and, only if the tag verifies, load it. Every refusal is an `Err`; nothing is
@@ -164,9 +176,10 @@ fn deserialize_verified(engine: &Engine, artifact: &[u8]) -> Result<Component, E
     // SAFETY: `Component::deserialize` requires bytes produced by a compatible
     // `Component::serialize`. The only caller is `open`, which reaches this line only after
     // `verify_slice` succeeded: the artifact carries a valid HMAC under the host's key, bound to
-    // this engine's fingerprint and to the digest of the component it was compiled from, so it
-    // was sealed by a process holding the key after serializing a component. A holder of the
-    // key who seals other bytes is inside the trust boundary (ADR-0119 Residual risk), and
-    // wasmtime's own header check still runs inside `deserialize`.
+    // this engine's fingerprint and to the digest of the component it was compiled from. The
+    // only function here that computes such a tag is `seal`, and it takes a `Component` and
+    // calls `Component::serialize` itself, so no safe caller can seal other bytes. A process
+    // holding the key who writes an entry by hand is inside the trust boundary (ADR-0119
+    // Residual risk), and wasmtime's own header check still runs inside `deserialize`.
     unsafe { Component::deserialize(engine, artifact) }.map_err(|e| Error::Artifact(e.to_string()))
 }

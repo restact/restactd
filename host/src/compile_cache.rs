@@ -136,11 +136,11 @@ impl CompileCacheConfig {
     }
 
     /// The cache root and key for a worker's stdin request.
-    pub fn for_worker(&self) -> (String, String) {
+    pub fn for_worker(&self) -> (String, zeroize::Zeroizing<String>) {
         use base64::Engine as _;
         (
             self.root.to_string_lossy().into_owned(),
-            base64::engine::general_purpose::STANDARD.encode(self.key.as_bytes()),
+            zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(self.key.as_bytes())),
         )
     }
 
@@ -506,9 +506,8 @@ pub fn load_component(cache: Option<&CompileCache>, engine: &Engine, bytes: &[u8
         }
     }
     let component = compile(engine, bytes)?;
-    match component.serialize() {
-        Ok(artifact) => {
-            let sealed = restact_cwasm::seal(&cache.cfg.key, &cache.fp, &digest, &artifact);
+    match restact_cwasm::seal(&cache.cfg.key, &cache.fp, &digest, &component) {
+        Ok(sealed) => {
             if sealed.len() as u64 > cache.cfg.max_entry_bytes {
                 cache.refuse_write(
                     &path,

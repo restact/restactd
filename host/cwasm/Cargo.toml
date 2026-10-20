@@ -30,9 +30,10 @@ panic = "deny"
 # without `cache` when bumping wasmtime.
 wasmtime = { version = "49.0.4", default-features = false, features = ["anyhow", "async", "backtrace", "gc", "gc-copying", "gc-drc", "gc-null", "wat", "profiling", "parallel-compilation", "cranelift", "pooling-allocator", "demangle", "addr2line", "coredump", "debug-builtins", "runtime", "component-model", "component-model-async", "threads", "stack-switching", "std", "debug", "compile-time-builtins", "wit-parser"] }
 hmac = "0.13"
-sha2 = "0.11"
+# restact#386: `zeroize` makes sha2's hash cores wipe their state on drop, which is where the
+# keyed (ipad/opad) HMAC state lives; hmac itself holds nothing else key-derived.
+sha2 = { version = "0.11", features = ["zeroize"] }
+zeroize = "1"
 
 [dev-dependencies]
 wat = "1"
-# restact#386: the zeroize-on-drop assertions in tests/zeroize_key.rs.
-zeroize = "1"

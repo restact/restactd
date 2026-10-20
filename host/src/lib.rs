@@ -2761,7 +2761,7 @@ fn run_worker(builder: &HostBuilder) -> anyhow::Result<()> {
         let _worker_root = telemetry::enter_worker_root();
         // ADR-0119 D3: root and key come from the parent's request, never from the environment.
         let compile_cache = match (&req.compile_cache_root, &req.compile_cache_key_b64) {
-            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key),
+            (Some(root), Some(key)) => compile_cache::CompileCacheConfig::from_parent(root, key.as_str()),
             _ => None,
         };
         let exec = build_worker_executor(compile_cache)?;

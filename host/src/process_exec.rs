@@ -55,7 +55,7 @@ pub struct WireRequest {
     /// ADR-0119 D3: the cache key, base64. It travels on the worker's stdin and never enters
     /// its environment; the worker never reads the key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compile_cache_key_b64: Option<String>,
+    pub compile_cache_key_b64: Option<zeroize::Zeroizing<String>>,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
