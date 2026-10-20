@@ -6081,6 +6081,7 @@ mod tests {
     fn i1_commit_declared(
         snapshot: Option<(&str, Option<&str>)>,
         store_now: (&str, Option<&str>),
+        write: Subject,
         writer: &Principal,
     ) -> BTreeMap<String, String> {
         let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
@@ -6088,7 +6089,7 @@ mod tests {
         let mk = || {
             verb_owned_by(
                 "carol",
-                acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public),
+                acl_pdef("pub", PropScope::Instance, Subject::Public, write.clone()),
             )
         };
         exec.ctx.registry.insert("doc/1", "edit", mk());
@@ -6136,7 +6137,7 @@ mod tests {
     /// were rechecked.
     #[test]
     fn i1_commit_rechecks_declared_member_after_concurrent_create() {
-        let after = i1_commit_declared(None, ("alice", None), &bob());
+        let after = i1_commit_declared(None, ("alice", None), Subject::Public, &bob());
         assert!(
             !after.contains_key("pub"),
             "bob's declared write must be dropped at commit: {after:?}"
@@ -6149,6 +6150,7 @@ mod tests {
         let after = i1_commit_declared(
             Some(("alice", Some(r#"{"write":["public"]}"#))),
             ("alice", Some(r#"{"write":["owner"]}"#)),
+            Subject::Public,
             &bob(),
         );
         assert!(
@@ -6810,5 +6812,546 @@ mod tests {
             let _ = store_fault("after/panic", "write", &io_err("later fault"));
         });
         assert_eq!(records_for(&text, "after/panic"), 1, "log was:\n{text}");
+    }
+
+    // ---- restact#407 (= #295 M10) + #295 M1/M3/M7/M8/M9: ADR-0112 amendment, inherited
+    // values are gated at the holding ancestor, never at the inheriting object. ----
+
+    /// An instance-scoped `inherit` declaration with the given ACL.
+    fn inh_def(name: &str, read: Vec<Subject>, write: Vec<Subject>) -> PropertyDef {
+        PropertyDef {
+            name: name.to_string(),
+            scope: PropScope::Instance,
+            final_: false,
+            ty: None,
+            default: None,
+            inherit: true,
+            acl: PropAcl { read, write },
+        }
+    }
+
+    /// A multi-property [`verb_owned_by`].
+    fn verb_with(owner: &str, props: Vec<PropertyDef>) -> DeployedVerb {
+        let first = props.first().cloned().expect("at least one property");
+        let mut dv = verb_owned_by(owner, first);
+        dv.data_properties = props;
+        dv
+    }
+
+    /// The five holder declarations of [`inh_fixture`].
+    fn inh_props() -> Vec<PropertyDef> {
+        let own = || vec![Subject::Owner];
+        let mut fin = inh_def("fin", vec![Subject::Public], vec![Subject::Public]);
+        fin.final_ = true;
+        let mut dflt = inh_def("dflt", own(), own());
+        dflt.default = Some("DEF".to_string());
+        vec![
+            inh_def("sec", own(), own()),
+            inh_def("pub", vec![Subject::Public], own()),
+            inh_def("pv", vec![Subject::Prop("reader".into())], own()),
+            fin,
+            dflt,
+        ]
+    }
+
+    /// The bound `get` decision on a verb snapshot.
+    ///
+    /// THE ONE ADAPTER the #407 implementer may edit: when `buffered_prop_read` gains
+    /// the `inherited` parameter, change only this body. Every #407 bound-`get`
+    /// assertion goes through it.
+    fn bound_get(
+        exec: &WasmtimeExecutor,
+        d: &ObjData,
+        who: &Principal,
+        name: &str,
+    ) -> Option<String> {
+        exec.ctx.buffered_prop_read(
+            &d.object_path,
+            &d.instance_attrs,
+            &d.shared_attrs,
+            &d.def_path,
+            who,
+            name,
+            d.pending_create,
+        )
+    }
+
+    fn probe_dv() -> DeployedVerb {
+        verb_with("alice", inh_props())
+    }
+
+    /// Holder `h` (alice, public read) stores `sec`, `pub`, `pv`, `fin`; `h/c` is owned
+    /// by bob and stores neither. `h/new` is absent. Declarations at `h` and `h/{id}`.
+    fn inh_fixture() -> WasmtimeExecutor {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.ctx.registry.insert("h", "decl", verb_with("alice", inh_props()));
+        exec.ctx.registry.insert("h/{id}", "probe", probe_dv());
+        put_protected(
+            &exec,
+            "h",
+            "alice",
+            r#"{"read":["public"]}"#,
+            &[
+                ("sec", "S3CRET"),
+                ("pub", "OPEN"),
+                ("reader", "alice"),
+                ("pv", "PVSECRET"),
+                ("fin", "HOLDERFIN"),
+            ],
+        );
+        put_protected(&exec, "h/c", "bob", r#"{"read":["public"]}"#, &[("x", "1"), ("reader", "bob")]);
+        exec
+    }
+
+    /// RED on 758ce3b: `sec` reads `S3CRET` for bob, because the seeded inherited value
+    /// sits in `instance_attrs` where the pending creator (bob) is the ACL `owner`.
+    /// The `pv`/`pub`/`dflt` bob assertions and alice's `sec` already hold (alice's
+    /// `pv` does not: today `prop:reader` is matched against the child, so it is
+    /// RED too, after the first failure).
+    #[test]
+    fn s407_bound_get_on_absent_child_gates_at_the_holder() {
+        let exec = inh_fixture();
+        let dv = probe_dv();
+        let snap = |who: &Principal| super::load_object_snapshot(&exec.ctx, "h/new", "h/{id}", &dv, who);
+        let b = snap(&bob());
+        assert_eq!(
+            bound_get(&exec, &b, &bob(), "sec"),
+            None,
+            "bob is only the pending creator of h/new; alice's read:[owner] value must not reach him"
+        );
+        assert_eq!(bound_get(&exec, &b, &bob(), "pv"), None, "prop:reader names alice on the holder");
+        assert_eq!(
+            bound_get(&exec, &b, &bob(), "pub").as_deref(),
+            Some("OPEN"),
+            "vacuity: a public inherited value still reads"
+        );
+        assert_eq!(
+            bound_get(&exec, &b, &bob(), "dflt").as_deref(),
+            Some("DEF"),
+            "the declared default is gated against the child: bob is its creator"
+        );
+        let a = snap(&alice());
+        assert_eq!(bound_get(&exec, &a, &alice(), "sec").as_deref(), Some("S3CRET"));
+        assert_eq!(bound_get(&exec, &a, &alice(), "pv").as_deref(), Some("PVSECRET"));
+    }
+
+    /// RED on 758ce3b: `h/c` is owned by bob, so `read:[owner]` evaluated against the
+    /// child admits him. Alice's reads through bob's child are A1's documented
+    /// widening (never more than her direct read of `h`); they are RED today too.
+    #[test]
+    fn s407_data_plane_child_owned_by_reader_does_not_unlock_the_holder() {
+        let exec = inh_fixture();
+        let b = exec.object_get("h/c", &bob()).expect("bob reads h/c");
+        assert!(!b.contains_key("sec"), "owning h/c must not unlock h's read:[owner] value: {b:?}");
+        assert!(!b.contains_key("pv"), "reader=bob on the CHILD must not satisfy prop:reader: {b:?}");
+        assert_eq!(b.get("pub").map(String::as_str), Some("OPEN"), "vacuity");
+        assert_eq!(exec.ctx.object_get_at("h/c", "sec", &bob()), None);
+        assert_eq!(exec.ctx.object_get_at("h/c", "pv", &bob()), None);
+        let a = exec.object_get("h/c", &alice()).expect("alice reads h/c");
+        assert_eq!(a.get("sec").map(String::as_str), Some("S3CRET"), "A1 widening, bounded by her read of h");
+        assert_eq!(a.get("pv").map(String::as_str), Some("PVSECRET"));
+    }
+
+    /// RED on 758ce3b (condition 3 of A1): bob owns `h/c` and so may declare there. His
+    /// `sec` declaration (`read:[public]`) is more specific at `h/c`, but the holder's
+    /// own declaration (`read:[owner]`, alice) still decides what a direct read of `h`
+    /// returns.
+    #[test]
+    fn s407_attacker_declaration_on_own_child_does_not_unlock_the_holder() {
+        let exec = inh_fixture();
+        let mk = || verb_with("bob", vec![inh_def("sec", vec![Subject::Public], vec![Subject::Owner])]);
+        let steal = mk();
+        exec.ctx.registry.insert("h/c", "steal", mk());
+        let b = exec.object_get("h/c", &bob()).expect("bob reads h/c");
+        assert!(!b.contains_key("sec"), "an attacker-chosen ACL at the child must not unlock: {b:?}");
+        assert_eq!(exec.ctx.object_get_at("h/c", "sec", &bob()), None);
+        let d = super::load_object_snapshot(&exec.ctx, "h/c", "h/c", &steal, &bob());
+        assert_eq!(bound_get(&exec, &d, &bob(), "sec"), None, "bound get through the steal verb");
+    }
+
+    /// RED on 758ce3b: shape names and query rows/predicates disclose a holder-gated
+    /// member through bob's child (they share the read core with `GET`).
+    #[test]
+    fn s407_shape_and_query_do_not_disclose_holder_gated_members() {
+        let exec = inh_fixture();
+        let props = exec.ctx.object_shape("h/c", &bob()).properties;
+        assert!(!props.iter().any(|p| p == "sec" || p == "pv"), "shape(h/c) as bob: {props:?}");
+        assert!(props.iter().any(|p| p == "pub"), "vacuity: shape names the public member: {props:?}");
+        let aprops = exec.ctx.object_shape("h/c", &alice()).properties;
+        assert!(aprops.iter().any(|p| p == "sec"), "alice's shape includes sec: {aprops:?}");
+
+        let (rows, _) = exec.query_objects_capped("h/", None, false, None, 10, None, &bob(), 10_000);
+        let row = rows.iter().find(|r| r.path == "h/c").expect("h/c is listed");
+        assert!(!row.readable.contains_key("sec") && !row.readable.contains_key("pv"), "{:?}", row.readable);
+        assert!(row.readable.contains_key("pub"), "vacuity");
+        let (hit, _) = exec.query_objects_capped(
+            "h/", None, false, Some(("sec", "S3CRET")), 10, None, &bob(), 10_000,
+        );
+        assert!(hit.is_empty(), "a predicate on a holder-gated member must not match for bob: {hit:?}");
+        let (hit, _) = exec.query_objects_capped(
+            "h/", None, false, Some(("sec", "S3CRET")), 10, None, &alice(), 10_000,
+        );
+        assert!(hit.iter().any(|r| r.path == "h/c"), "alice's predicate matches through h/c");
+    }
+
+    /// PIN (green on 758ce3b): a member the verb writes becomes the child's own and
+    /// reads back under the child's rules; the inherited `pub` is never persisted.
+    #[test]
+    fn s407_write_then_read_returns_the_own_value_and_never_persists_inherited() {
+        let exec = inh_fixture();
+        let dv = probe_dv();
+        let mut d = super::load_object_snapshot(&exec.ctx, "h/new", "h/{id}", &dv, &bob());
+        let r = exec.ctx.buffered_prop_write_check(
+            "h/new", &d.instance_attrs, &d.shared_attrs, &d.def_path, &bob(), "sec", d.pending_create,
+        );
+        assert!(matches!(r, Ok(false)), "the pending creator owns h/new");
+        d.instance_attrs.insert("sec".into(), "mine".into());
+        d.wrote_instance.insert("sec".into());
+        assert_eq!(bound_get(&exec, &d, &bob(), "sec").as_deref(), Some("mine"));
+        super::persist_object_data(&exec.ctx, &d, &bob());
+        let after = exec.ctx.store.get_attrs("h/new").expect("attrs");
+        assert_eq!(after.get("sec").map(String::as_str), Some("mine"));
+        assert_eq!(after.get("$owner").map(String::as_str), Some("bob"));
+        assert!(!after.contains_key("pub"), "an inherited value is never persisted: {after:?}");
+    }
+
+    /// RED on 758ce3b: the seeded holder value counts as `fin` being set, so a verb's
+    /// first write to the child gets `PropertyFinal`; the data plane admits it.
+    #[test]
+    fn s407_final_inherit_member_is_writable_once_on_a_child() {
+        let exec = inh_fixture();
+        let dv = probe_dv();
+        let d = super::load_object_snapshot(&exec.ctx, "h/c", "h/{id}", &dv, &bob());
+        let r = exec.ctx.buffered_prop_write_check(
+            "h/c", &d.instance_attrs, &d.shared_attrs, &d.def_path, &bob(), "fin", d.pending_create,
+        );
+        assert!(matches!(r, Ok(false)), "an inherited value is not the child's own");
+        let mut inc = BTreeMap::new();
+        inc.insert("fin".to_string(), "v".to_string());
+        assert!(exec.object_put("h/c", &bob(), inc, None).is_ok(), "control: the data plane admits it");
+    }
+
+    /// RED on 758ce3b: a refused holder reads as absent and the walk continues. Today
+    /// the walk stops at the first readable holder and the ACL is judged at the child.
+    #[test]
+    fn s407_refused_holder_falls_through_to_the_next_then_the_default() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.ctx.registry.insert(
+            "a",
+            "decl",
+            verb_with("alice", vec![inh_def("sec", vec![Subject::Owner], vec![Subject::Owner])]),
+        );
+        let pubr = r#"{"read":["public"]}"#;
+        put_protected(&exec, "a", "bob", pubr, &[("sec", "OUTER")]);
+        put_protected(&exec, "a/m", "alice", pubr, &[("sec", "INNER")]);
+        put_protected(&exec, "a/m/x", "carol", pubr, &[("y", "1")]);
+        assert_eq!(
+            exec.ctx.object_get_at("a/m/x", "sec", &bob()).as_deref(),
+            Some("OUTER"),
+            "a/m refuses bob (alice owns it); a, which bob owns, supplies OUTER"
+        );
+        assert_eq!(exec.ctx.object_get_at("a/m/x", "sec", &alice()).as_deref(), Some("INNER"));
+        assert_eq!(
+            exec.ctx.object_get_at("a/m/x", "sec", &carol()),
+            None,
+            "owning the child a/m/x must not admit carol to either holder"
+        );
+        let b = exec.object_get("a/m/x", &bob()).expect("bob reads a/m/x");
+        assert_eq!(b.get("sec").map(String::as_str), Some("OUTER"));
+        let c = exec.object_get("a/m/x", &carol()).expect("carol reads a/m/x");
+        assert!(!c.contains_key("sec"), "{c:?}");
+    }
+
+    /// RED on 758ce3b (the inherited half of #295 M7): the seeded `editor=bob` lets the
+    /// call-time check admit `doc` (`write:[prop:editor]`); the commit then drops it
+    /// silently. An inherited value is not a `prop:` source.
+    #[test]
+    fn s407_inherited_value_is_not_a_prop_source() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let props = || {
+            vec![
+                inh_def("editor", vec![Subject::Public], vec![Subject::Public]),
+                acl_pdef("doc", PropScope::Instance, Subject::Public, Subject::Prop("editor".into())),
+            ]
+        };
+        exec.ctx.registry.insert("h2", "decl", verb_with("carol", props()));
+        put_protected(&exec, "h2", "carol", r#"{"read":["public"]}"#, &[("editor", "bob")]);
+        put_protected(&exec, "h2/c", "alice", r#"{"write":["public"]}"#, &[("z", "1")]);
+        let dv = verb_with("carol", props());
+        let d = super::load_object_snapshot(&exec.ctx, "h2/c", "h2", &dv, &bob());
+        let r = exec.ctx.buffered_prop_write_check(
+            "h2/c", &d.instance_attrs, &d.shared_attrs, &d.def_path, &bob(), "doc", d.pending_create,
+        );
+        assert!(
+            matches!(r, Err(Deny::Forbidden(_))),
+            "editor=bob lives on h2, not on h2/c: the call-time check must refuse"
+        );
+        let mut inc = BTreeMap::new();
+        inc.insert("doc".to_string(), "v".to_string());
+        let r = exec.object_put("h2/c", &bob(), inc, None);
+        assert!(matches!(r, Err(InvokeError::Forbidden(_))), "control: the data plane refuses: {r:?}");
+    }
+
+    /// RED on 758ce3b (#407 on the `set-at-if` compare path): the compare observes the
+    /// holder-gated value, so a guess of `sec` succeeds or fails on its truth.
+    #[test]
+    fn s407_set_at_if_compare_does_not_observe_a_holder_gated_value() {
+        let exec = inh_fixture();
+        let r = exec.object_set_at_if("h/c", "sec", "v".into(), Some("S3CRET".into()), &bob());
+        assert!(
+            matches!(r, Err(InvokeError::PreconditionFailed(_))),
+            "bob cannot see sec on h/c, so expecting S3CRET must not match: {r:?}"
+        );
+        let r = exec.object_set_at_if("h/c", "sec", "v".into(), None, &bob());
+        assert!(r.is_ok(), "expecting absent matches what bob sees, and he owns h/c: {r:?}");
+    }
+
+    /// RED on 758ce3b (#295 M7, order dependence): the conditional commit decides each
+    /// member against a reload that already holds the members folded before it, so
+    /// `doc` (`write:[prop:editor]`) lands whenever HashSet order visits `editor`
+    /// first. The data plane decides against the pre-write state: `doc` is dropped.
+    /// Each fresh `HashSet` has its own random seed, so each iteration is an
+    /// independent ~50% coin: 64 of them all falling the safe way is 2^-64, which
+    /// makes the RED a certainty.
+    #[test]
+    fn m295_m7_conditional_commit_is_order_independent() {
+        for i in 0..64 {
+            let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+            let exec = WasmtimeExecutor::new(store).expect("executor");
+            let mk = || {
+                verb_with(
+                    "carol",
+                    vec![acl_pdef("doc", PropScope::Instance, Subject::Public, Subject::Prop("editor".into()))],
+                )
+            };
+            exec.ctx.registry.insert("d7/1", "edit", mk());
+            put_protected(&exec, "d7/1", "alice", r#"{"write":["public"]}"#, &[]);
+            let mut d = super::load_object_snapshot(&exec.ctx, "d7/1", "d7/1", &mk(), &bob());
+            for (k, v) in [("editor", "bob"), ("doc", "x")] {
+                d.instance_attrs.insert(k.into(), v.into());
+                d.wrote_instance.insert(k.into());
+            }
+            super::persist_object_data(&exec.ctx, &d, &bob());
+            let after = exec.ctx.store.get_attrs("d7/1").expect("attrs");
+            assert_eq!(after.get("editor").map(String::as_str), Some("bob"), "iteration {i}: {after:?}");
+            assert!(
+                !after.contains_key("doc"),
+                "iteration {i}: doc was admitted by an editor written in the SAME commit: {after:?}"
+            );
+        }
+    }
+
+    /// RED on 758ce3b (#295 M1c): the conditional commit folds a 600 KB buffered value
+    /// into a reload that a concurrent writer grew by another 600 KB, and never
+    /// rechecks the size cap.
+    #[test]
+    fn m295_m1c_conditional_commit_rechecks_the_size_cap() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        put_protected(&exec, "m1/1", "alice", r#"{"write":["public"]}"#, &[]);
+        let dv = verb_with("carol", vec![acl_pdef("pub", PropScope::Instance, Subject::Public, Subject::Public)]);
+        let mut d = super::load_object_snapshot(&exec.ctx, "m1/1", "m1/1", &dv, &bob());
+        d.instance_attrs.insert("big".into(), "b".repeat(600_000));
+        d.wrote_instance.insert("big".into());
+        let mut cur = exec.ctx.store.get_attrs("m1/1").expect("attrs");
+        cur.insert("other".into(), "o".repeat(600_000));
+        exec.ctx.store.put_attrs("m1/1", &cur).expect("concurrent write");
+        super::persist_object_data(&exec.ctx, &d, &bob());
+        let after = exec.ctx.store.get_attrs("m1/1").expect("attrs");
+        assert!(super::check_object_size(&after).is_ok(), "the commit overshot the per-object cap");
+        assert!(!after.contains_key("big"), "the write that no longer fits must be dropped");
+        assert!(after.contains_key("other"), "the concurrent writer's value is untouched");
+    }
+
+    /// PIN (#295 M8): the commit recheck vetoes on the declared ACL ALONE. The object
+    /// policy is public-write here, so only the `write:[owner]` ACL against the fresh
+    /// `$owner` (alice) can drop bob's buffered write. Mutation check: forcing
+    /// `acl_vetoed` to `false` in `persist_object_data` turns this RED.
+    #[test]
+    fn m295_m8_commit_recheck_vetoes_on_the_declared_acl_alone() {
+        let after = i1_commit_declared(
+            None,
+            ("alice", Some(r#"{"write":["public"]}"#)),
+            Subject::Owner,
+            &bob(),
+        );
+        assert!(!after.contains_key("pub"), "the declared owner-only ACL must veto: {after:?}");
+    }
+
+    /// PIN (#295 M3a): F10 through the bound `get`. Mutation check: dropping the
+    /// `object_read_allowed` clause from the ancestor walk turns this RED.
+    #[test]
+    fn m295_m3a_f10_through_the_bound_get() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        let mut pd = acl_pdef("x", PropScope::Instance, Subject::Public, Subject::Public);
+        pd.inherit = true;
+        exec.ctx.registry.insert("a", "decl", verb_owned_by("alice", pd.clone()));
+        put_protected(&exec, "a", "alice", r#"{"read":["owner"]}"#, &[("x", "ancestor-secret")]);
+        put_protected(&exec, "a/b", "bob", r#"{"read":["public"]}"#, &[("note", "n")]);
+        let dv = verb_owned_by("alice", pd);
+        let c = super::load_object_snapshot(&exec.ctx, "a/b", "a", &dv, &carol());
+        assert_eq!(bound_get(&exec, &c, &carol(), "x"), None, "carol cannot read the ancestor");
+        let a = super::load_object_snapshot(&exec.ctx, "a/b", "a", &dv, &alice());
+        assert_eq!(bound_get(&exec, &a, &alice(), "x").as_deref(), Some("ancestor-secret"));
+    }
+
+    /// Bob's four reads of `o/c`, for [`oracle_fixture`].
+    #[derive(Debug, PartialEq)]
+    struct OracleView {
+        repr: String,
+        repr_pub: Option<String>,
+        get_at: Option<String>,
+        shape: Vec<String>,
+        bound: Option<String>,
+    }
+
+    /// Holder `o` stores `pub=OPEN` and (optionally) `blocked`; bob's child `o/c` may
+    /// store its own `blocked`; bob declares `pub` (inherit, `steal_read`) at `o/c`.
+    /// `blocked` is declared on `o` with `blocked_read`.
+    fn oracle_view(
+        blocked: Option<&str>,
+        blocked_read: Subject,
+        child_blocked: Option<&str>,
+        steal_read: Vec<Subject>,
+    ) -> OracleView {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.ctx.registry.insert(
+            "o",
+            "decl",
+            verb_with(
+                "alice",
+                vec![
+                    inh_def("pub", vec![Subject::Public], vec![Subject::Owner]),
+                    acl_pdef("blocked", PropScope::Instance, blocked_read, Subject::Owner),
+                ],
+            ),
+        );
+        let mk = || verb_with("bob", vec![inh_def("pub", steal_read.clone(), vec![Subject::Owner])]);
+        let steal = mk();
+        exec.ctx.registry.insert("o/c", "steal", mk());
+        let mut o_body = vec![("pub", "OPEN")];
+        if let Some(b) = blocked {
+            o_body.push(("blocked", b));
+        }
+        put_protected(&exec, "o", "alice", r#"{"read":["public"]}"#, &o_body);
+        let mut c_body = vec![("x", "1")];
+        if let Some(b) = child_blocked {
+            c_body.push(("blocked", b));
+        }
+        put_protected(&exec, "o/c", "bob", r#"{"read":["public"]}"#, &c_body);
+        let repr = exec.object_get("o/c", &bob());
+        let d = super::load_object_snapshot(&exec.ctx, "o/c", "o/c", &steal, &bob());
+        OracleView {
+            repr: format!("{repr:?}"),
+            repr_pub: repr.and_then(|m| m.get("pub").cloned()),
+            get_at: exec.ctx.object_get_at("o/c", "pub", &bob()),
+            shape: exec.ctx.object_shape("o/c", &bob()).properties,
+            bound: bound_get(&exec, &d, &bob(), "pub"),
+        }
+    }
+
+    fn assert_pub(v: &OracleView, want: Option<&str>, what: &str) {
+        assert_eq!(v.repr_pub.as_deref(), want, "{what}: GET representation: {}", v.repr);
+        assert_eq!(v.get_at.as_deref(), want, "{what}: get-at");
+        assert_eq!(v.shape.iter().any(|p| p == "pub"), want.is_some(), "{what}: shape: {:?}", v.shape);
+        assert_eq!(v.bound.as_deref(), want, "{what}: bound get");
+    }
+
+    /// Case (a): the oracle. `prop:blocked` names a member bob cannot read on `o`
+    /// (`read:[owner]`), so it must not match, whether or not `blocked` equals bob.
+    /// PIN on 758ce3b: main resolves `prop:` against the child, which stores no
+    /// `blocked`. The case exists to catch an UNFILTERED condition 2 (resolving
+    /// against the holder without the may-read filter); the implementer proves it
+    /// with the mutation in brief-impl step 2.
+    /// Case (b): the child's own `blocked=bob` must play no part. RED on 758ce3b:
+    /// main matches `prop:blocked` against the child's attributes.
+    /// Case (c): the positive control: with `blocked` readable by bob, the match
+    /// follows the HOLDER's value. RED on 758ce3b (main resolves against the child).
+    /// Case (d): hidden versus absent under an OR-list is indistinguishable. PIN on
+    /// 758ce3b: it catches an implementation that refuses the whole ACL whenever a
+    /// named member is hidden, which would drop `pub` in the hidden run only and so
+    /// leak whether `blocked` exists on the holder.
+    #[test]
+    fn s407_condition_2_prop_matcher_is_no_oracle_on_the_holder() {
+        let steal = || vec![Subject::Prop("blocked".into())];
+        // (a)
+        let hit = oracle_view(Some("bob"), Subject::Owner, None, steal());
+        let miss = oracle_view(Some("carol"), Subject::Owner, None, steal());
+        assert_eq!(hit, miss, "(a) bob's views must not depend on a member he cannot read");
+        assert_pub(&hit, None, "(a)");
+        // (b)
+        let hit = oracle_view(Some("bob"), Subject::Owner, Some("bob"), steal());
+        let miss = oracle_view(Some("carol"), Subject::Owner, Some("bob"), steal());
+        assert_pub(&hit, None, "(b) child attributes play no part");
+        assert_eq!(hit.repr, miss.repr, "(b)");
+        assert_pub(&miss, None, "(b) other run");
+        // (c)
+        let hit = oracle_view(Some("bob"), Subject::Public, None, steal());
+        assert_pub(&hit, Some("OPEN"), "(c) blocked=bob on the holder, readable");
+        let miss = oracle_view(Some("carol"), Subject::Public, None, steal());
+        assert_pub(&miss, None, "(c) blocked=carol on the holder");
+        // (d)
+        let or_list = || vec![Subject::Sub("bob".into()), Subject::Prop("blocked".into())];
+        let hidden = oracle_view(Some("carol"), Subject::Owner, None, or_list());
+        let none = oracle_view(None, Subject::Owner, None, or_list());
+        assert_eq!(hidden, none, "(d) hidden and absent must be indistinguishable");
+        assert_pub(&hidden, Some("OPEN"), "(d) sub:bob matches");
+    }
+
+    /// PIN on 758ce3b (main evaluates the child's declaration, which is what narrows).
+    /// A stricter declaration at the child narrows the holder's public member. An
+    /// implementation that checks only conditions 1 and 3 gives bob `OV`. Mutation
+    /// check, for the implementer once condition 2 exists: drop condition 2 from the
+    /// walk, confirm RED, revert.
+    #[test]
+    fn s407_condition_2_narrows_when_the_childs_declaration_is_stricter() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        exec.ctx.registry.insert(
+            "h3",
+            "decl",
+            verb_with("alice", vec![inh_def("open", vec![Subject::Public], vec![Subject::Owner])]),
+        );
+        let mk = || {
+            verb_with(
+                "alice",
+                vec![inh_def("open", vec![Subject::Sub("carol".into())], vec![Subject::Owner])],
+            )
+        };
+        let tight = mk();
+        exec.ctx.registry.insert("h3/{id}", "tight", mk());
+        put_protected(&exec, "h3", "alice", r#"{"read":["public"]}"#, &[("open", "OV")]);
+        put_protected(&exec, "h3/c", "alice", r#"{"read":["public"]}"#, &[("x", "1")]);
+        let b = exec.object_get("h3/c", &bob()).expect("bob reads h3/c");
+        assert!(!b.contains_key("open"), "{b:?}");
+        assert_eq!(exec.ctx.object_get_at("h3/c", "open", &bob()), None);
+        let d = super::load_object_snapshot(&exec.ctx, "h3/c", "h3/{id}", &tight, &bob());
+        assert_eq!(bound_get(&exec, &d, &bob(), "open"), None);
+        let c = exec.object_get("h3/c", &carol()).expect("carol reads h3/c");
+        assert_eq!(c.get("open").map(String::as_str), Some("OV"));
+        assert_eq!(exec.ctx.object_get_at("h3/c", "open", &carol()).as_deref(), Some("OV"));
+        let d = super::load_object_snapshot(&exec.ctx, "h3/c", "h3/{id}", &tight, &carol());
+        assert_eq!(bound_get(&exec, &d, &carol(), "open").as_deref(), Some("OV"));
+    }
+
+    /// PIN (#295 M3c): a declared `write:[public]` must not admit, through `set-at-if`,
+    /// someone `$policy.write` refuses. The compare is passed the value bob observes so
+    /// the CAS passes and the write gate decides. Mutation check: skip the
+    /// `check_object_write` call when the precondition is `Cas` and confirm RED.
+    #[test]
+    fn m295_m3c_set_at_if_declared_public_write_does_not_widen_object_policy() {
+        let exec = narrow_fixture("carol", Subject::Public, Subject::Public, None, &[("pub", "orig")]);
+        let r = exec.object_set_at_if("doc/1", "pub", "x".into(), Some("orig".into()), &bob());
+        assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{r:?}");
+        assert_eq!(exec.ctx.object_get_at("doc/1", "pub", &alice()).as_deref(), Some("orig"));
+        let exec = narrow_fixture("carol", Subject::Public, Subject::Public, None, &[]);
+        let r = exec.object_set_at_if("doc/1", "pub", "x".into(), None, &bob());
+        assert!(matches!(r, Err(InvokeError::Forbidden(_))), "{r:?}");
+        assert!(!exec.ctx.store.get_attrs("doc/1").unwrap().contains_key("pub"));
     }
 }
