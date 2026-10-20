@@ -276,8 +276,8 @@ struct Backends {
 
 /// Select the durable store + the matching coordinator / shared-state / quota ledger
 /// (ADR-0016, ADR-0050): a PostgreSQL URL → the shared, active-active-capable PG
-/// backends over one `PgBackend` (requires the `postgres` feature, else a warning +
-/// fallback); else a data dir → durable filesystem; else in-memory (ephemeral); both
+/// backends over one `PgBackend` (requires the `postgres` feature; a binary built
+/// without it refuses to start, restact#477); else a data dir → durable filesystem; else in-memory (ephemeral); both
 /// with the single-node in-process backends. A bad DB URL is fatal — silently falling
 /// back to a per-node store would split a cluster's state. A data dir that fails to
 /// open (unwritable, or — ADR-0100's F-2 amendment, 2026-09-24 — a corrupt manifest) is
@@ -317,10 +317,11 @@ fn open_backends(pg_url: Option<&str>, data_dir: Option<&str>) -> Backends {
     }
     #[cfg(not(feature = "postgres"))]
     if pg_url.is_some() {
-        tracing::warn!(
+        tracing::error!(
             target: telemetry::facade::TARGET_BOOT,
-            "warning: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; falling back to the filesystem/in-memory store"
+            "fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL"
         );
+        std::process::exit(1);
     }
     // Whether the durable store really IS an `FsStore` over `data_dir`. Only that case
     // can want cross-process locks: a fallback to `MemStore` shares nothing between

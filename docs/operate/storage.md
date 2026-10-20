@@ -36,7 +36,7 @@ cargo build -p restactd --release --features postgres
 make docker-build-pg
 ```
 
-A binary built without the feature that is given `RESTACT_DATABASE_URL` prints a warning and falls back to the filesystem or memory store, so check the boot log.
+A binary built without the feature that is given `RESTACT_DATABASE_URL` refuses to start, so a missing feature never leaves nodes on isolated stores.
 
 ```sh
 RESTACT_DATABASE_URL='postgres://restact:PASSWORD@db.internal:5432/restact?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem' \

@@ -57,13 +57,13 @@ fatal: cannot connect to RESTACT_DATABASE_URL: RESTACT_DATABASE_URL permits a pl
 
 The fix is to use TLS (`sslmode=require`, or `verify-full` with a CA). For a throwaway local database only, set `RESTACT_PG_ALLOW_PLAINTEXT=1`. See [PostgreSQL](storage.md#postgresql).
 
-If instead the boot log says the database URL is set but the binary was built without the `postgres` feature, the host has fallen back to its other store:
+If instead the boot log says the database URL is set but the binary was built without the `postgres` feature, the host refuses to start rather than fall back to another store:
 
 ```text
-warning: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; falling back to the filesystem/in-memory store
+fatal: RESTACT_DATABASE_URL is set but this binary was built without the `postgres` feature; use a PostgreSQL build (`make docker-build-pg` or `--features postgres`) or unset RESTACT_DATABASE_URL
 ```
 
-Rebuild with `--features postgres` (or `make docker-build-pg`).
+Rebuild with `--features postgres` (or `make docker-build-pg`), or unset the variable.
 
 ### Egress boot refusals
 

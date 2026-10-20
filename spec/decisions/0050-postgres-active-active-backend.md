@@ -43,8 +43,7 @@ six concerns into one well-understood service available as a managed offering on
 ## Decision
 
 Add an **optional, feature-gated PostgreSQL backend** (`postgres` Cargo feature; default build gains
-zero dependencies) selected at runtime by `RESTACT_DATABASE_URL`. When unset, or the binary was
-built without the feature, behavior is **byte-identical** to today — this is a *secondary* backend,
+zero dependencies) selected at runtime by `RESTACT_DATABASE_URL`. When unset, behavior is **byte-identical** to today — this is a *secondary* backend,
 not a replacement. The smallest correct set of seams is **two new traits plus a `Store` impl**, each
 with an in-process default that reproduces today's behavior:
 
@@ -221,6 +220,11 @@ connection is held separately from the query pool.
 - The `Coordinator`/`SharedState` seams are reusable injection points: a future Redis/etcd or other
   coordinator could implement them without touching the protocol layer (the `Executor`-seam precedent).
 - `scripts/postgres-test.sh` runs two nodes against one Postgres and asserts the six fixes.
+
+**Amendment (2026-10-20, restact#477).** A binary built without the `postgres` feature that is given
+`RESTACT_DATABASE_URL` refuses to start (`fatal:` on `restact.boot`, exit 1). An operator who set the
+variable asked for the shared store, and a fallback to the filesystem or memory store would run N
+isolated nodes that silently disagree. Unset stays byte-identical to a build without the feature.
 
 [ADR-0013]: 0013-consistency-and-transactions.md
 [ADR-0016]: 0016-persistence-content-addressed-store.md

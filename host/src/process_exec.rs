@@ -1594,7 +1594,7 @@ mod tests {
     /// invocation, relinking it as a non-postgres binary out from under any
     /// `#[cfg(feature = "postgres")]`-gated integration test that spawns it
     /// afterward (observed: a mid-run relink, the binary then printing
-    /// "built without the `postgres` feature" instead of attempting to
+    /// the non-postgres refusal instead of attempting to
     /// connect). Forwarding this crate's OWN currently-active features
     /// closes that gap -- whatever `cargo test` was invoked with here is
     /// what gets rebuilt, so the two invocations agree. `postgres`/`openbao`
