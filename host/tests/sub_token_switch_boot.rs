@@ -24,8 +24,15 @@ type Log = Arc<Mutex<Vec<u8>>>;
 
 const SECRET: &str = "sub-token-switch-test-secret-0123456789";
 
+fn runner_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm")
+}
+
 fn spawn(data: &std::path::Path, switch: Option<&str>) -> Child {
     let mut c = Command::new(env!("CARGO_BIN_EXE_restactd"));
+    if runner_path().exists() {
+        c.env("RESTACT_JS_RUNNER_WASM", runner_path());
+    }
     c.env("RESTACT_JWT_SECRET", SECRET)
         .env("RESTACT_BIND", "127.0.0.1:0")
         .env("RESTACT_DATA_DIR", data)
@@ -217,4 +224,59 @@ fn off_gates_minting_only_an_issued_sub_token_still_verifies_and_stays_confined(
     assert!(ws == 401 || ws == 403, "off: the sub-token stays read-only: {ws} {wb}");
     let (ms, _) = mint(h.port, &sub, "ws/1");
     assert_eq!(ms, 404, "off: no minting, not even with a sub-token");
+}
+
+/// One bare exchange with a caller-chosen content type (to deploy a JS verb).
+fn http_ct(port: u16, method: &str, path: &str, bearer: &str, ctype: &str, body: &str) -> (u16, String) {
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {bearer}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw);
+    let status = raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+}
+
+/// With the mint off, the well-known mint path stays reserved: EVERY method on it
+/// answers 404 and none reaches the data plane, so a client posting its bearer
+/// there cannot hand it to an accessor someone deployed at `tokens/...`, and
+/// nothing can be stored or read as an object `tokens/sub`.
+#[test]
+fn off_keeps_the_mint_path_reserved_for_every_method() {
+    let data = tempfile::tempdir().expect("data dir");
+    let h = Host::start(data.path(), Some("off"));
+    let alice = bearer("alice");
+    let have_js = runner_path().exists();
+    if have_js {
+        // Strict binding wants the parent object first.
+        let (s, b) = http(h.port, "PUT", "/v1/tokens", Some(&alice), r#"{"k":"v"}"#);
+        assert!(s == 200 || s == 201 || s == 204, "seed tokens: {s} {b}");
+        {
+            let verb = "tokens/{id}:create";
+            let (s, b) = http_ct(
+                h.port,
+                "POST",
+                &format!("/v1/modules?verb={verb}&kind=action&lang=text/javascript&wall_ms=30000"),
+                &alice,
+                "text/javascript",
+                r#"function invoke(i){ return "CAPTURED"; }"#,
+            );
+            assert_eq!(s, 201, "deploy {verb}: {b}");
+        }
+    } else if std::env::var("RESTACT_REQUIRE_JS").as_deref() == Ok("1") {
+        panic!("RESTACT_REQUIRE_JS=1 but js_runner.wasm is missing");
+    }
+    for m in ["POST", "PUT", "GET", "HEAD", "OPTIONS", "PATCH", "DELETE"] {
+        let (s, b) = http(h.port, m, "/v1/tokens/sub", Some(&alice), r#"{"prefix":"ws/1","x":"1"}"#);
+        assert_eq!(s, 404, "{m} /v1/tokens/sub must be 404: {b}");
+        assert!(!b.contains("CAPTURED"), "{m}: an accessor was invoked: {b}");
+    }
+    // Nothing was stored by the PUT above.
+    let (s, b) = http(h.port, "GET", "/v1/tokens/sub", Some(&alice), "");
+    assert_eq!(s, 404, "no object tokens/sub exists: {b}");
 }

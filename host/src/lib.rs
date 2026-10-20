@@ -1879,6 +1879,12 @@ pub(crate) fn build_router_assembled(
             "/v1/tokens/sub",
             post(sub_tokens::mint_sub_token).options(sub_tokens::options_mint_sub_token),
         );
+    } else {
+        // Off: the path stays reserved. Every method answers 404 here instead of
+        // falling through to the `/v1/{*path}` data plane, where a deployed
+        // `tokens/...` accessor could capture a client's bearer posted to the
+        // well-known mint path.
+        router = router.route("/v1/tokens/sub", axum::routing::any(site::not_found));
     }
     router = router
         .route("/.well-known/restact", get(discovery))
