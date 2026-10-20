@@ -223,7 +223,7 @@ async fn onchange_hook_is_skipped_when_its_registrant_cannot_read() {
         let lines = hook_lines(&layer);
         assert_eq!(lines.len(), 1, "exactly one hook record for the skipped hook: {lines:?}");
         let (target, level, msg) = &lines[0];
-        assert_eq!(target, "restact.guest.wasm");
+        assert_eq!(target, crate::telemetry::facade::TARGET_GUEST_WASM);
         assert_eq!(level, "WARN");
         assert_eq!(
             msg,
