@@ -216,7 +216,7 @@ use http_util::{
     empty_response, etag_response, invoke_error_parts, invoke_error_to_problem, json_response,
     octet_response, options_response, problem, problem_value,
 };
-use site::{healthz, repo_doc};
+use site::healthz;
 
 // The HTTP handlers now live in the per-concern modules below; `build_router`
 // and the `handle_v1` dispatcher reference them by name.
@@ -277,8 +277,9 @@ struct Backends {
 /// Select the durable store + the matching coordinator / shared-state / quota ledger
 /// (ADR-0016, ADR-0050): a PostgreSQL URL → the shared, active-active-capable PG
 /// backends over one `PgBackend` (requires the `postgres` feature; a binary built
-/// without it refuses to start, restact#477); else a data dir → durable filesystem; else in-memory (ephemeral); both
-/// with the single-node in-process backends. A bad DB URL is fatal — silently falling
+/// without it refuses to start, restact#477); else a data dir → durable filesystem; else
+/// in-memory (ephemeral); both with the single-node in-process backends. A bad DB URL is
+/// fatal — silently falling
 /// back to a per-node store would split a cluster's state. A data dir that fails to
 /// open (unwritable, or — ADR-0100's F-2 amendment, 2026-09-24 — a corrupt manifest) is
 /// ALSO fatal, for the same reason: an operator who configured `RESTACT_DATA_DIR`
@@ -1858,6 +1859,19 @@ pub(crate) fn build_router_assembled(
     builtin_site: bool,
     grants_live: bool,
 ) -> axum::Router {
+    build_router_rooted(state, custom_routes, builtin_site, grants_live, None)
+}
+
+/// [`build_router_assembled`] with the directory the built-in site's `repo_doc`
+/// fallback serves from. `None` (every production caller) is the process working
+/// directory; tests pass a fixture tree.
+pub(crate) fn build_router_rooted(
+    state: Arc<AppState>,
+    custom_routes: Vec<RouteSpec>,
+    builtin_site: bool,
+    grants_live: bool,
+    repo_root: Option<std::path::PathBuf>,
+) -> axum::Router {
     let mut router = axum::Router::new()
         .route("/healthz", get(healthz))
         // Readiness (ADR-0050 / review 4B-H3): liveness `/healthz` answers OK while the
@@ -1989,7 +2003,10 @@ pub(crate) fn build_router_assembled(
     // off" from "no such resource". Both accept any method, like today's
     // `repo_doc`.
     router = if builtin_site {
-        router.fallback(repo_doc)
+        router.fallback(move |uri: axum::http::Uri| {
+            let root = repo_root.clone();
+            async move { site::repo_doc_in(root, uri).await }
+        })
     } else {
         router.fallback(site::not_found)
     };

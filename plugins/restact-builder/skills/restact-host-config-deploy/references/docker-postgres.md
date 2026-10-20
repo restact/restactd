@@ -46,8 +46,8 @@ docker run -d -p 8080:8080 \
 Setting `RESTACT_DATABASE_URL` (on a `postgres`-feature binary) points N equal nodes at one
 Postgres so object writes (advisory-lock-serialized — no lost updates), schedules (fire once
 cluster-wide + fail over), idempotency, async ops, quota, and SSE/events all span the cluster.
-Unset → byte-identical single-node behavior. Set on a binary built without the feature → refuses to start. It is a
-storage/deployment choice, **not advertised in discovery**.
+Unset → byte-identical single-node behavior. Set on a binary built without the feature → refuses
+to start. It is a storage/deployment choice, **not advertised in discovery**.
 
 ### Connection security is fail-safe
 

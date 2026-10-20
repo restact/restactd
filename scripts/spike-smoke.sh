@@ -778,10 +778,10 @@ check_body "discovery advertises runs-as-owner" "runs-as-owner" "$B/.well-known/
 say "Docs render (object capability + data plane + produces; bootstrap_docs deploys docs:renderHTML/renderPDF)"
 # Renders a committed fixture of fixed size, never a live docs/*.md page, so a prose edit
 # can neither change this verdict nor push the render past the verb deadline (restact#372).
-RENDER_FIXTURE=scripts/fixtures/render-sample.md
-RENDER_DOC=$(python3 -c "import json,sys; print(json.dumps({'document': open(sys.argv[1]).read()}))" "$RENDER_FIXTURE" 2>/dev/null)
-if [ -n "$RENDER_DOC" ] && curl -gsf -o /dev/null -X PUT -H "$JA" -d "$RENDER_DOC" "$B/v1/docs/render-sample" \
-   && curl -gsf "$B/v1/docs/render-sample:renderHTML" >/dev/null 2>&1; then
+RENDER_FIXTURE=scripts/fixtures/docs/render-sample.md
+if curl -gs "$B/.well-known/restact" | grep -q 'docs:renderHTML' && [ -f "$RENDER_FIXTURE" ]; then
+  RENDER_DOC=$(python3 -c "import json,sys; print(json.dumps({'document': open(sys.argv[1]).read()}))" "$RENDER_FIXTURE")
+  check_code "seed render fixture -> 204" 204 -X PUT -H "$JA" -d "$RENDER_DOC" "$B/v1/docs/render-sample"
   check_header "rendered docs are text/html" "text/html" -X GET "$B/v1/docs/render-sample:renderHTML"
   check_body   "rendered docs contain h1"    "<h1"        -X GET "$B/v1/docs/render-sample:renderHTML"
   # Review H-sec2: hardening headers + URL-scheme sanitization on rendered HTML.
@@ -794,7 +794,7 @@ if [ -n "$RENDER_DOC" ] && curl -gsf -o /dev/null -X PUT -H "$JA" -d "$RENDER_DO
   check_header "rendered PDF is application/pdf" "application/pdf" -X GET "$B/v1/docs/render-sample:renderPDF"
   check_body   "PDF output is a valid PDF"        "%PDF-1." -X GET "$B/v1/docs/render-sample:renderPDF"
 else
-  echo "  (skip) docs renderer unavailable — render-html wasm not built or python3 missing"
+  echo "  (skip) docs renderer unavailable — docs:renderHTML not advertised (render-html wasm not built)"
 fi
 
 say "Discovery & OPTIONS"

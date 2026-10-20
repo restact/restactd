@@ -7,10 +7,10 @@
 #   classify       arc-light   decides `heavy`: pushes and manual runs are always heavy, a DRAFT PR is never
 #                              heavy (heavy CI starts at ready_for_review), and a ready PR is heavy
 #                              unless EVERY changed path is on scripts/ci/classify-changes.sh's skip-list
-#                              (docs/<subdir>/**, docs-site/**, ADRs no test reads, .claude/**, top-level *.md and
-#                              LICENSE*; top-level docs/*.md and spec/decisions/README.md stay heavy
-#                              because bootstrap/spike-smoke/tests read them). A classify failure
-#                              runs everything heavy. Docs-only PRs skip the heavy jobs.
+#                              (docs/<subdir>/**, docs/*.md, docs-site/**, spec/decisions/ files no
+#                              test reads, .claude/**, top-level *.md and LICENSE*; ADR-0100 stays
+#                              heavy because a test reads it). A
+#                              classify failure runs everything heavy. Docs-only PRs skip the heavy jobs.
 #                              It also emits per-job gates (scripts/ci/classify-jobs.sh, restact#439):
 #                              `otel`, `postgres`, `plugins_e2e` and `mcp`. On a ready PR each job
 #                              runs only when the change touches its trigger paths (the evidence is

@@ -6820,17 +6820,23 @@ async fn adr0106_every_site_path_404s_by_default_site_on_answers_via_handler() {
     }
 }
 
-/// Step 3 — no repo-doc disclosure by default, with a positive control
-/// (using real, already-checked-in `<dir>/README.md` files and a
-/// dynamically-read fingerprint, never a hardcoded body) proving the
-/// fixture CAN disclose.
+/// Step 3 - no repo-doc disclosure by default, with a positive control
+/// (a fixture tree of `<dir>/README.md` files, never the live repo's prose)
+/// proving the fixture CAN disclose.
 #[tokio::test]
 async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
-    adr0106_set_cwd_to_repo_root();
     const SAFE_DIRS: &[&str] = &["spec/decisions", "openapi", "examples", "conformance", "wit", "docs"];
+    let tree = tempfile::tempdir().expect("fixture repo tree");
     for dir in SAFE_DIRS {
-        let real = std::fs::read_to_string(format!("{dir}/README.md"))
-            .unwrap_or_else(|e| panic!("fixture missing: {dir}/README.md: {e}"));
+        std::fs::create_dir_all(tree.path().join(dir)).unwrap();
+        std::fs::write(
+            tree.path().join(dir).join("README.md"),
+            format!("# Fixture {dir} marker\n\nBody text for {dir}.\n"),
+        )
+        .unwrap();
+    }
+    for dir in SAFE_DIRS {
+        let real = std::fs::read_to_string(tree.path().join(dir).join("README.md")).unwrap();
         let fingerprint = real
             .lines()
             .find(|l| !l.trim().is_empty())
@@ -6838,7 +6844,7 @@ async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
             .to_string();
 
         let st = fresh_state();
-        let app = crate::build_router_with(st, Vec::new(), false);
+        let app = crate::build_router_rooted(st, Vec::new(), false, false, Some(tree.path().to_path_buf()));
         let (status, _h, body) = adr0106_send(app, "GET", &format!("/{dir}/README.md")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "/{dir}/README.md must 404 by default");
         assert!(
@@ -6847,7 +6853,7 @@ async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
         );
 
         let st2 = fresh_state();
-        let app2 = crate::build_router_with(st2, Vec::new(), false);
+        let app2 = crate::build_router_rooted(st2, Vec::new(), false, false, Some(tree.path().to_path_buf()));
         let (status2, _h2, body2) = adr0106_send(app2, "GET", &format!("/{dir}")).await;
         assert_eq!(status2, StatusCode::NOT_FOUND, "/{dir} listing must 404 by default");
         assert!(
@@ -6857,7 +6863,7 @@ async fn adr0106_no_repo_doc_disclosure_by_default_site_on_discloses() {
 
         // Positive control: with the site on, the same fixture DOES disclose.
         let st3 = fresh_state();
-        let app3 = crate::build_router_with(st3, Vec::new(), true);
+        let app3 = crate::build_router_rooted(st3, Vec::new(), true, false, Some(tree.path().to_path_buf()));
         let (status3, _h3, body3) = adr0106_send(app3, "GET", &format!("/{dir}/README.md")).await;
         assert_eq!(status3, StatusCode::OK, "/{dir}/README.md must be served with the site on (fixture check)");
         assert!(
@@ -8854,7 +8860,7 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
     // bootstrap_docs seeds docs/*.md as object data and deploys docs:renderHTML.
     let render = artifact("examples/render-html/target/wasm32-wasip1/release/render_html.wasm");
     let pdf = artifact("examples/render-pdf/target/wasm32-wasip1/release/render_pdf.wasm");
-    let docs = artifact("docs");
+    let docs = artifact("scripts/fixtures/docs");
     if render.exists() {
         crate::bootstrap::bootstrap_docs(
             &st,
@@ -8863,26 +8869,25 @@ async fn bootstrap_demo_and_docs_seed_and_render() {
             pdf.to_str().unwrap(),
         );
         // A seeded doc is readable as the noun and renderable through the verb.
-        let (s, b) = get(&st, "/v1/docs/architecture").await;
-        if s == StatusCode::OK {
-            assert!(b.contains("document"), "{b}");
-            let (s, h, body) = send(
-                &st,
-                Request::builder()
-                    .method("GET")
-                    .uri("/v1/docs/architecture:renderHTML")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(s, StatusCode::OK);
-            let ct = h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
-            assert!(ct.starts_with("text/html"), "content-type {ct}");
-            // Hardening headers on attacker-influenced rendered HTML.
-            assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
-            assert!(h.contains_key("content-security-policy"));
-            assert!(String::from_utf8_lossy(&body).contains("<h1"));
-        }
+        let (s, b) = get(&st, "/v1/docs/render-sample").await;
+        assert_eq!(s, StatusCode::OK, "fixture doc must be seeded: {b}");
+        assert!(b.contains("document"), "{b}");
+        let (s, h, body) = send(
+            &st,
+            Request::builder()
+                .method("GET")
+                .uri("/v1/docs/render-sample:renderHTML")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let ct = h.get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+        assert!(ct.starts_with("text/html"), "content-type {ct}");
+        // Hardening headers on attacker-influenced rendered HTML.
+        assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
+        assert!(h.contains_key("content-security-policy"));
+        assert!(String::from_utf8_lossy(&body).contains("<h1"));
     } else {
         crate::require_artifact::missing(crate::require_artifact::Artifact::Demo, "render_html.wasm");
     }

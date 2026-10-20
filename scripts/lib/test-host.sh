@@ -4,6 +4,8 @@
 #     . "$(dirname "${BASH_SOURCE[0]}")/lib/test-host.sh"
 # (mcp/scripts/lib.sh sources it for the MCP suites.)
 #
+# Also exports RESTACT_DOCS_DIR (default: scripts/fixtures/docs) for the hosts the suite starts.
+#
 # RESTACT_TEST_PORT   the loopback port the suite's primary host binds (default 8080, so CI is
 #                     unchanged). Set it to a free port where something else (e.g. a k3d load
 #                     balancer) owns 8080. Exported as RESTACT_BIND=127.0.0.1:$RESTACT_TEST_PORT,
@@ -15,6 +17,11 @@
 RESTACT_TEST_PORT="${RESTACT_TEST_PORT:-8080}"
 export RESTACT_TEST_PORT
 export RESTACT_BIND="127.0.0.1:$RESTACT_TEST_PORT"
+
+# Every suite host seeds the committed fixture docs, never the live docs/ tree, so a prose edit
+# under docs/ cannot change a verdict (restact#372). An explicit RESTACT_DOCS_DIR wins.
+RESTACT_DOCS_DIR="${RESTACT_DOCS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/fixtures/docs}"
+export RESTACT_DOCS_DIR
 
 # test_host_listeners PORT -> PIDs listening on PORT (may be empty even if the port is held, when
 # the holder belongs to another user, e.g. a docker-proxy).
