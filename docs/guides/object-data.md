@@ -198,10 +198,10 @@ curl -g 'localhost:8080/v1/proj/p1:openTasks'
 ```
 
 ```json
-{"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":{"orderValue":"…","path":""}}
+{"tasks":[{"path":"proj/p1/tasks/t5","title":"Task 5","priority":"03"},{"path":"proj/p1/tasks/t7","title":"Task 7","priority":"02"}],"next":{…}}
 ```
 
-Pass `next` back unchanged as `cursor`; it is an opaque, host-sealed value (`orderValue` holds the sealed token and `path` is empty). A `null` `next` means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
+Pass `next` back unchanged as `cursor`; it is an opaque value sealed by the host. A `null` `next` means there are no more rows. A cursor the host did not issue for the same query and caller fails the invocation with `422 invalid-input`:
 
 ```sh
 NEXT=$(curl -sg 'localhost:8080/v1/proj/p1:openTasks' | jq -c .next)
