@@ -1056,10 +1056,11 @@ fn list_objects_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         serde_json::json!({
             "type": "string",
             "description": "Only return objects whose path starts with this prefix, e.g. \
-                \"library/book\". Applied bridge-side over the page the host returns — \
-                the host's GET /v1 has no server-side prefix filter of its own (see \
-                mcp/SPEC-GAPS.md) — so a small pageSize may need several pageToken-driven \
-                calls to find every match."
+                \"library/book/\". On hosts advertising object-listing-prefix the host \
+                narrows server-side through the prefix's last \"/\", so end the prefix \
+                with \"/\" for full pages. On other hosts the bridge filters the page the \
+                host returns, so a small pageSize may need several pageToken-driven calls. \
+                The rows are the same either way."
         }),
     );
     properties.insert(
@@ -1319,22 +1320,38 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     result
 }
 
-/// `list_objects`'s host-call logic: `GET /v1` (pageSize/pageToken forwarded), then a
-/// bridge-side `prefix` narrowing over the returned page (see `list_objects_tool`'s and
-/// `filter_objects_by_prefix`'s doc comments for why this can't be a real query param
-/// yet). A REST:ACT problem becomes a tool error (`into_tool_error`), matching every
-/// other built-in's error posture — no client-side ACL logic anywhere in this path, only
-/// forwarding the caller's own bearer and reshaping what the host already decided.
+/// Split a `list_objects` prefix at its last `/` into the head (through the slash, what a
+/// host advertising `object-listing-prefix` can take as `prefix`) and the tail (the
+/// remainder, matched bridge-side). No `/` means an empty head (ADR-0028 amendment L10).
+pub(crate) fn split_prefix(prefix: &str) -> (&str, &str) {
+    match prefix.rfind('/') {
+        Some(i) => prefix.split_at(i + 1),
+        None => ("", prefix),
+    }
+}
+
+/// `list_objects`'s host-call logic: `GET /v1` (pageSize/pageToken forwarded). With
+/// `server_prefix` (the host advertises `object-listing-prefix`) the head of `prefix`
+/// goes to the host as `prefix` and only a remaining tail is matched bridge-side; without
+/// it the whole prefix is matched bridge-side over the returned page. The rows are the
+/// same either way. A REST:ACT problem becomes a tool error (`into_tool_error`), matching
+/// every other built-in's error posture — no client-side ACL logic anywhere in this path,
+/// only forwarding the caller's own bearer and reshaping what the host already decided.
 pub async fn list_objects_impl(
     host: &HostCall<'_>,
     args: ListObjectsArgs,
+    server_prefix: bool,
 ) -> Result<CallToolResult, McpError> {
+    let whole = args.prefix.as_deref().unwrap_or("");
+    let (head, tail) = split_prefix(whole);
+    let sent = (server_prefix && !head.is_empty()).then_some(head);
     let invocation = match host
         .list_objects_query(
             args.page_size,
             args.page_token.as_deref(),
             args.filter.as_deref(),
             args.read_mask.as_deref(),
+            sent,
         )
         .await
     {
@@ -1343,8 +1360,9 @@ pub async fn list_objects_impl(
     };
     match invocation {
         Invocation::Ok { mut body, .. } => {
-            if let Some(prefix) = args.prefix.as_deref() {
-                filter_objects_by_prefix(&mut body, prefix);
+            let remaining = if sent.is_some() { tail } else { whole };
+            if !remaining.is_empty() {
+                filter_objects_by_prefix(&mut body, whole);
             }
             Ok(json_success_result(body))
         }
@@ -1353,15 +1371,12 @@ pub async fn list_objects_impl(
 }
 
 /// Narrow a `GET /v1` response body's `objects` array to entries whose `path` starts
-/// with `prefix`, in place. `GET /v1` has no server-side path-prefix filter of its own —
-/// only `pageSize`/`pageToken`/`filter`/`read_mask` (see `docs/http-api.md` and
-/// `host/src/object_list.rs`'s `list_objects_op`, which hardcodes the ordered-query
-/// primitive's own `prefix` parameter to `""`) — so `list_objects`'s `prefix` argument is
-/// applied HERE, bridge-side, over the page the host already returned. This NARROWS,
-/// never widens, what the host already decided the caller may read (no ACL logic, purely
-/// a convenience filter over an already-ACL-filtered result) — recorded as a gap in
-/// `mcp/SPEC-GAPS.md`. `nextPageToken`, if present, is left untouched: it resumes the
-/// host's own underlying page sequence and is independent of this bridge-side narrowing.
+/// with `prefix`, in place. Used for the whole prefix on a host without
+/// `object-listing-prefix`, and for the tail check (against the whole prefix, which the
+/// head already satisfies) on one with it. This NARROWS, never widens, what the host
+/// already decided the caller may read (no ACL logic). `nextPageToken`, if present, is
+/// left untouched: it resumes the host's own page sequence, so a narrowed page may be
+/// short or empty while more matches remain.
 fn filter_objects_by_prefix(body: &mut Value, prefix: &str) {
     let Some(objects) = body.get_mut("objects").and_then(Value::as_array_mut) else {
         return;

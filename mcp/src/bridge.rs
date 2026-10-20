@@ -887,20 +887,30 @@ impl VerbsmithServer {
 
         if name == tools::LIST_OBJECTS_TOOL_NAME {
             let args = tools::parse_list_objects_args(arguments)?;
-            if args.filter.is_some() || args.read_mask.is_some() {
+            let (head, _) = tools::split_prefix(args.prefix.as_deref().unwrap_or(""));
+            let mut server_prefix = false;
+            if !head.is_empty() || args.filter.is_some() || args.read_mask.is_some() {
                 let doc = match Self::discover_for_tool(host, bearer).await? {
                     Ok(doc) => doc,
                     Err(timed_out) => return Ok(timed_out),
                 };
-                if let Err(message) = tools::check_list_options(
-                    args.filter.as_deref(),
-                    args.read_mask.as_deref(),
-                    &doc.service.features,
-                ) {
-                    return Ok(tools::option_refusal(&message));
+                if args.filter.is_some() || args.read_mask.is_some() {
+                    if let Err(message) = tools::check_list_options(
+                        args.filter.as_deref(),
+                        args.read_mask.as_deref(),
+                        &doc.service.features,
+                    ) {
+                        return Ok(tools::option_refusal(&message));
+                    }
                 }
+                server_prefix = !head.is_empty()
+                    && doc
+                        .service
+                        .features
+                        .iter()
+                        .any(|f| f == "object-listing-prefix");
             }
-            tools::list_objects_impl(&call, args).await
+            tools::list_objects_impl(&call, args, server_prefix).await
         } else if name == tools::GET_OBJECT_TOOL_NAME {
             let args = tools::parse_object_path_args(arguments, name)?;
             tools::get_object_impl(&call, args).await

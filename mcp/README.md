@@ -30,7 +30,7 @@ service's verbs appear as MCP tools.
 | `create_schedule` / `create_subscription` / `delete_registration` (built-in tools; `VERBSMITH_ALLOW_REGISTRATIONS`; need `schedules` / `verb-subscriptions`) and `list_registrations` / `get_operation` (read tools; need those features / `async-operations`) | `POST /v1/schedules`, `POST /v1/subscriptions`, `DELETE /v1/{schedules\|subscriptions}/<id>` (`kind` required), `GET /v1/schedules` + `/v1/subscriptions`, `GET /operations/<id>` (DESIGN.md D27) |
 | `get_policy` (built-in tool) | `GET /v1/<path>?meta=policy[&raw=1]` (needs `object-policy-read`) |
 | `invoke_verb` (built-in tool) | invoke ANY verb by its raw route (function → `GET /v1/<route>`, action → `POST /v1/<route>`), kind resolved from discovery with a one-shot re-discovery for a route the bridge hasn't seen yet — the always-present escape hatch for MCP clients that cache `tools/list` at connect time and never surface a just-deployed verb's dynamic tool |
-| `list_objects` (built-in tool) | `GET /v1` (ACL-filtered object listing, `prefix`/`pageSize`/`pageToken`) |
+| `list_objects` (built-in tool) | `GET /v1` (ACL-filtered object listing, `prefix`/`pageSize`/`pageToken`; the host narrows through the prefix's last `/` when it advertises `object-listing-prefix`, the bridge matches the rest) |
 | `get_object` (built-in tool) | `GET /v1/<path>` |
 | `put_object` (built-in tool) | `PUT /v1/<path>` (upsert-merge; gated by `VERBSMITH_ALLOW_DATA_WRITES`) |
 | `delete_object` (built-in tool) | `DELETE /v1/<path>` (gated by `VERBSMITH_ALLOW_DATA_WRITES`) |
