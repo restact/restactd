@@ -492,8 +492,8 @@ impl WasmtimeExecutor {
                             // guest-code output), same category as this file's
                             // sibling `query_objects_capped` `store_error`
                             // diagnostic just below — `{route:?}` (Debug)
-                            // quotes/escapes it the same way `{prefix:?}` does
-                            // there.
+                            // quotes/escapes it. (That diagnostic logs only the
+                            // plane, never the attacker-chosen prefix.)
                             tracing::error!(
                                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
                                 "object-delete cascade: store refused to remove verb {route:?}: {e}"
@@ -932,6 +932,11 @@ impl ExecCtx {
         principal: &Principal,
         max_scan: usize,
     ) -> Result<(Vec<crate::store::QueryObject>, Option<String>), PageTokenError> {
+        // The log lines name the plane, never the (caller- or guest-chosen) prefix.
+        let plane_label = match plane {
+            TokenPlane::Listing => "listing",
+            TokenPlane::Query => "query",
+        };
         // Collect up to `limit + 1` READABLE objects: the extra one tells us whether a
         // further page exists, so a continuation cursor is emitted ONLY when a further
         // readable object really remains (matching `GET /v1`'s no-silent-token rule).
@@ -1006,8 +1011,9 @@ impl ExecCtx {
                         // (conditional on `RESTACT_LOG`), never stdout.
                         tracing::error!(
                             target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                            "{} store_error prefix={prefix:?} err={e}",
-                            crate::telemetry::facade::LOG_QUERY
+                            "{} store_error plane={} err={e}",
+                            crate::telemetry::facade::LOG_QUERY,
+                            plane_label
                         );
                         break 'fetch;
                     }
@@ -1090,8 +1096,9 @@ impl ExecCtx {
             // hitting the cap is observable rather than a silent latency floor.
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_GUEST_WASM,
-                "{} scan_cap_hit prefix={prefix:?} scanned={scanned} returned={}",
+                "{} scan_cap_hit plane={} scanned={scanned} returned={}",
                 crate::telemetry::facade::LOG_QUERY,
+                plane_label,
                 out.len()
             );
             // Sealed (ADR-0071 A1/A6): the position is still the last row EXAMINED, readable
@@ -7138,6 +7145,47 @@ mod tests {
         tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), f);
         let bytes = buf.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    // ---- restact#456 (L8): the query loop's log lines never carry the prefix ----
+
+    const PFX_MARKER: &str = "zq-marker-7f3a/";
+
+    #[test]
+    fn query_log_store_error_never_carries_the_prefix() {
+        let fs = crate::fault_store_tests::FaultStore::new(Arc::new(MemStore::new()));
+        let store: Arc<dyn VerbStore> = fs.clone();
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        fs.fail_query();
+        let anon = Principal::anonymous();
+        for plane in [TokenPlane::Listing, TokenPlane::Query] {
+            let before = fs.injected();
+            let text = logged(|| {
+                let _ = exec.ctx.query_objects_capped(
+                    plane, PFX_MARKER, None, false, None, 10, None, &anon, 10_000,
+                );
+            });
+            assert!(text.contains("store_error"), "the fault must reach the log line: {text}");
+            assert!(fs.injected() > before, "the injected query fault must have fired");
+            assert!(!text.contains("zq-marker-7f3a"), "the prefix leaked into the log: {text}");
+        }
+    }
+
+    #[test]
+    fn query_log_scan_cap_hit_never_carries_the_prefix() {
+        let store: Arc<dyn VerbStore> = Arc::new(MemStore::new());
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        seed_rows(&exec, PFX_MARKER, 5, &["A"]);
+        let anon = Principal::anonymous();
+        for plane in [TokenPlane::Listing, TokenPlane::Query] {
+            let text = logged(|| {
+                let _ = exec.ctx.query_objects_capped(
+                    plane, PFX_MARKER, None, false, None, 100, None, &anon, 2,
+                );
+            });
+            assert!(text.contains("scan_cap_hit"), "the cap must fire and log: {text}");
+            assert!(!text.contains("zq-marker-7f3a"), "the prefix leaked into the log: {text}");
+        }
     }
 
     fn io_err(msg: &str) -> std::io::Error {

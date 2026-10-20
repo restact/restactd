@@ -839,6 +839,31 @@ cord=$(echo "$p1" | python3 -c "import sys,json;n=json.load(sys.stdin)['next'];p
 p2path=$(qB "{\"prefix\":\"qfeed/\",\"orderBy\":\"ts\",\"limit\":1,\"cursor\":\"$cord\"}")
 [ "$p2path" = "b" ] && ok "PG query keyset cursor advances to 'b' (not OFFSET)" || bad "PG keyset page2 wrong ($p2path)"
 
+# restact#456: GET /v1 takes a `prefix`; the page token is bound to it across nodes.
+PT=$(curl -gs -m 10 -H "Authorization: Bearer $ALICE" "$A/v1?prefix=qfeed/&pageSize=1" \
+  | sed -n 's/.*"nextPageToken":"\([^"]*\)".*/\1/p')
+[ -n "$PT" ] && ok "node A issues a prefix=qfeed/ nextPageToken" || bad "node A issued no token for prefix=qfeed/&pageSize=1"
+pb=$(curl -gs -m 10 -w '\n%{http_code}' -H "Authorization: Bearer $ALICE" "$B/v1?prefix=qfeed/&pageSize=1&pageToken=$PT")
+pc=${pb##*$'\n'}
+pp=$(printf '%s' "${pb%$'\n'*}" | python3 -c "import sys,json;print(','.join(o['path'] for o in json.load(sys.stdin)['objects']))" 2>/dev/null)
+{ [ "$pc" = 200 ] && [ "$pp" = "qfeed/b" ]; } \
+  && ok "the prefix token continues on B with the same prefix (200, next row qfeed/b)" \
+  || bad "prefix token on B: HTTP $pc rows '$pp' (want 200, qfeed/b)"
+c=$(code_of -H "Authorization: Bearer $ALICE" "$B/v1?prefix=qcol/&pageSize=1&pageToken=$PT")
+[ "$c" = 400 ] && ok "the same token presented with prefix=qcol/ is refused ($c)" || bad "prefix token with another prefix got HTTP $c (want 400)"
+
+# restact#378: PostgreSQL orders by BYTES, not by the database collation. These four leaves
+# sort differently under en_US.utf8 (ws-a, ws/A, ws/a, WS, case- and punctuation-blind).
+for leaf in WS ws-a ws/A ws/a; do
+  curl -sf -m 10 -X PUT -H "Authorization: Bearer $ALICE" -H 'content-type: application/json' \
+    -d '{"ts":"1","kind":"x"}' "$A/v1/qcol/$leaf" -o /dev/null
+done
+bytes=$(curl -gsf -m 10 -G -H "Authorization: Bearer $ALICE" --data-urlencode 'input={"prefix":"qcol/"}' "$B/v1/sys:query" \
+  | python3 -c "import sys,json;print(','.join(r['path'][len('qcol/'):] for r in json.load(sys.stdin)['rows']))" 2>/dev/null)
+[ "$bytes" = "WS,ws-a,ws/A,ws/a" ] \
+  && ok "PG sys:query orders by bytes (WS, ws-a, ws/A, ws/a)" \
+  || bad "PG sys:query byte order wrong ($bytes; want WS,ws-a,ws/A,ws/a)"
+
 # ============================================================================
 # Phase L2 (restact#291, ADR-0071 A4): the page-token key is ONE row in `host_keys`, created by
 # whichever node boots first and loaded by every other, so a listing token or a `sys:query`

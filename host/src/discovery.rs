@@ -65,6 +65,9 @@ pub(crate) fn service_config_json(state: &AppState) -> serde_json::Value {
         "object-listing",
         // Object-collection query: `filter=`/`read_mask=` on `GET /v1` (ADR-0038).
         "object-query",
+        // `prefix=` on `GET /v1` (ADR-0028 amendment, restact#456). Its own token because
+        // `object-query` hosts ignore `prefix`.
+        "object-listing-prefix",
         // Verb-tier object query (ADR-0071): the `object.query` capability method (and
         // its `obj.query` script binding) — an ordered, prefix-scoped, ACL-filtered,
         // CURSOR-PAGINATED read of a whole page of objects' readable property maps in

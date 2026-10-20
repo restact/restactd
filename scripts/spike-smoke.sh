@@ -45,6 +45,16 @@ check_body() {
   esac
 }
 
+# check_nbody <desc> <forbidden-substring> <curl-args...>
+check_nbody() {
+  local desc="$1" nope="$2"; shift 2
+  local got; got="$(curl -gs "$@")"
+  case "$got" in
+    *"$nope"*) bad "$desc — '$nope' unexpectedly present in '$got'" ;;
+    *)         ok "$desc" ;;
+  esac
+}
+
 # check_code <desc> <expected-code> <curl-args...>
 check_code() {
   local desc="$1" want="$2"; shift 2
@@ -585,6 +595,13 @@ check_body "GET /v1 carries a property count"   '"properties"' -X GET "$B/v1"
 # (the last-examined object path) is no longer a token, and a client may not build one.
 check_code "GET /v1?pageToken=things/1 (client-built) -> 400" 400 -X GET "$B/v1?pageToken=things/1"
 check_body "and it is invalid-input"             "invalid-input" -X GET "$B/v1?pageToken=things/1"
+# restact#456 (ADR-0028 amendment): `prefix=P` narrows the listing to the subtree; P is
+# empty or ends in '/', and a prefix no object path can begin with is a 400.
+check_body "discovery advertises object-listing-prefix" "object-listing-prefix" -X GET "$B/.well-known/restact"
+check_body "GET /v1?prefix=things/ lists things/1"    '"things/1"' -X GET "$B/v1?prefix=things/"
+check_nbody "GET /v1?prefix=nothing-here/ omits it"   '"things/1"' -X GET "$B/v1?prefix=nothing-here/"
+check_code "GET /v1?prefix=/things/ (leading slash) -> 400"  400 -X GET "$B/v1?prefix=/things/"
+check_code "GET /v1?prefix=things (no trailing slash) -> 400" 400 -X GET "$B/v1?prefix=things"
 
 say "Object-data capability (component object interface; ADR-0023)"
 OP=examples/obj-probe/target/wasm32-wasip1/release/obj_probe.wasm

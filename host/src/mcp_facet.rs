@@ -245,9 +245,9 @@ fn list_objects_tool() -> Tool {
         serde_json::json!({
             "type": "string",
             "description": "Only return objects whose path starts with this prefix, e.g. \
-                \"library/book\". Applied over the page this host's own object listing \
-                returns (GET /v1 has no server-side prefix filter of its own), so a small \
-                pageSize may need several pageToken-driven calls to find every match."
+                \"library/book\". The host narrows server-side through the last \
+                '/'; any text after it is filtered over each page, so end the prefix with \
+                '/' for full pages."
         }),
     );
     properties.insert(
@@ -261,7 +261,7 @@ fn list_objects_tool() -> Tool {
         "pageToken".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "An opaque continuation token from a previous call's nextPageToken, to fetch the next page."
+            "description": "An opaque continuation token from a previous call's nextPageToken, to fetch the next page. Repeat the same prefix on every page; a token issued for a different prefix, or for none, is refused."
         }),
     );
     Tool::new(
@@ -539,6 +539,12 @@ impl RestactMcpServer {
             .get("pageToken")
             .and_then(Value::as_str)
             .map(str::to_string);
+        // The host narrows server-side through the last '/'; only the tail after it (if any)
+        // is filtered over the returned page.
+        let (head, tail) = match prefix.rfind('/') {
+            Some(i) => prefix.split_at(i + 1),
+            None => ("", prefix.as_str()),
+        };
         let resp = list_objects_op(
             &self.state,
             principal,
@@ -546,9 +552,10 @@ impl RestactMcpServer {
             page_token.as_deref(),
             None,
             None,
+            (!head.is_empty()).then_some(head),
         );
         let result = response_to_tool_result(resp).await;
-        if prefix.is_empty() {
+        if tail.is_empty() {
             result
         } else {
             filter_by_prefix(result, &prefix)
@@ -579,12 +586,10 @@ impl RestactMcpServer {
     }
 }
 
-/// Bridge-side prefix filtering over `list_objects_op`'s own page (the SAME
-/// caveat the verbsmith bridge's `list_objects` tool documents: `GET /v1` has no
-/// server-side prefix filter of its own, so this narrows the page it already
-/// returned rather than asking the host for something it can't do) — a no-op
-/// when `structured_content` isn't the expected `{"objects": [...]}` shape
-/// (e.g. an error result), never a panic.
+/// Bridge-side filtering of the text AFTER the prefix's last '/': the host already narrowed
+/// server-side through that '/' (`list_objects_op`'s `prefix`), so this matches only the
+/// tail, and is applied only when a tail remains. A no-op when `structured_content` isn't
+/// the expected `{"objects": [...]}` shape (e.g. an error result), never a panic.
 fn filter_by_prefix(mut result: CallToolResult, prefix: &str) -> CallToolResult {
     let Some(objects) = result
         .structured_content
@@ -1138,6 +1143,90 @@ mod tests {
         let objs = body["result"]["structuredContent"]["objects"].as_array().unwrap();
         assert_eq!(objs.len(), 1, "{body}");
         assert_eq!(objs[0]["path"], "m/2", "{body}");
+    }
+
+    // ---- restact#456 (L9): the facet splits `prefix` after its last '/' ----
+
+    async fn facet_listing_state(paths: &[&str]) -> Arc<AppState> {
+        use crate::store::Store;
+        let store = Arc::new(MemStore::new());
+        for p in paths {
+            let mut a = std::collections::BTreeMap::new();
+            a.insert("k".to_string(), "v".to_string());
+            store.put_attrs(p, &a).unwrap();
+        }
+        let exec = WasmtimeExecutor::new(store).expect("executor");
+        with_mcp_enabled(mk_state(Arc::new(exec), None, Default::default()))
+    }
+
+    fn facet_paths(body: &Value) -> Vec<String> {
+        body["result"]["structuredContent"]["objects"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no objects: {body}"))
+            .iter()
+            .map(|o| o["path"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A prefix ending in '/' is a server-side listing prefix: pages are full and
+    /// the token continues under the same prefix.
+    #[tokio::test]
+    async fn list_objects_prefix_is_server_side() {
+        let state = facet_listing_state(&["a/1", "b/1", "b/2"]).await;
+        let (_, body) = mcp_call(
+            &state,
+            None,
+            tools_call_body(1, "list_objects", json!({"prefix": "b/", "pageSize": 1})),
+        )
+        .await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert_eq!(facet_paths(&body), ["b/1"], "{body}");
+        let tok = body["result"]["structuredContent"]["nextPageToken"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a token on a partial page: {body}"))
+            .to_string();
+        let (_, body) = mcp_call(
+            &state,
+            None,
+            tools_call_body(
+                2,
+                "list_objects",
+                json!({"prefix": "b/", "pageSize": 1, "pageToken": tok}),
+            ),
+        )
+        .await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert_eq!(facet_paths(&body), ["b/2"], "{body}");
+    }
+
+    /// The string-prefix contract: the tail after the last '/' is matched locally.
+    #[tokio::test]
+    async fn list_objects_tail_is_matched_locally() {
+        let state = facet_listing_state(&["b/1", "b/2", "b/10"]).await;
+        let (_, body) =
+            mcp_call(&state, None, tools_call_body(1, "list_objects", json!({"prefix": "b/1"}))).await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert_eq!(facet_paths(&body), ["b/1", "b/10"], "{body}");
+    }
+
+    /// A prefix with no '/' is not forwarded (the host would refuse it): still a string prefix.
+    #[tokio::test]
+    async fn list_objects_prefix_without_slash_still_works() {
+        let state = facet_listing_state(&["a/1", "b/1", "bc/1"]).await;
+        let (_, body) =
+            mcp_call(&state, None, tools_call_body(1, "list_objects", json!({"prefix": "b"}))).await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert_eq!(facet_paths(&body), ["b/1", "bc/1"], "{body}");
+    }
+
+    /// A head the host refuses is a tool error naming `invalid-input`, not a silent empty page.
+    #[tokio::test]
+    async fn list_objects_bad_prefix_head_is_a_tool_error() {
+        let state = facet_listing_state(&["b/1"]).await;
+        let (_, body) =
+            mcp_call(&state, None, tools_call_body(1, "list_objects", json!({"prefix": "/b/"}))).await;
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        assert!(body.to_string().contains("invalid-input"), "{body}");
     }
 
     // ---- ADR-0117 (D1, D3, D4): Host and Origin checks on /mcp ----------------------------------

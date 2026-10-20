@@ -1158,22 +1158,18 @@ independent of `VERBSMITH_ALLOW_DEPLOY`: an operator running a read-only demo br
 want agents free to write object data (or vice versa — deploy allowed, but the operator doesn't
 want agents mutating seeded data directly), so the two knobs don't imply each other either way.
 
-### D16 — `list_objects`'s `prefix`: a bridge-side filter, not a new host query param (SPEC-GAPS)
+### D16 — `list_objects`'s `prefix`: head server-side, tail bridge-side (SPEC-GAPS j)
 
-The brief's original sketch assumed `GET /v1` accepts a `prefix` query parameter the way the
-store's internal `query_objects` primitive does. It doesn't: `docs/http-api.md`'s "Object
-collection" section and `host/src/object_list.rs`'s `list_objects_op` show the ACTUAL wire surface
-is `pageSize`/`pageToken`/`filter`/`read_mask` only — the ordered-query primitive's own `prefix`
-parameter is hardcoded to `""` by the `GET /v1` handler and is reachable only by composing a native
-query verb, not from the bare collection endpoint. Rather than silently dropping the argument (the
-brief's OWN acceptance suite needs it to narrow a listing) or forwarding a query param the host
-would silently ignore (worse: it would look like it worked while doing nothing), `list_objects`
-applies `prefix` bridge-side, over the page the host already returned (`tools::
-filter_objects_by_prefix`) — a pure narrowing of an already-ACL-filtered result, never a widening,
-so it introduces no client-side ACL logic. The tradeoff is real and recorded: with a small
-`pageSize`, a caller may need several `pageToken`-driven calls to find every prefix match, since the
-filter only ever sees one host page at a time. Recorded as SPEC-GAPS.md (j) — the fix is a real
-`prefix=` (or richer path-scoped) parameter on `GET /v1` itself.
+`GET /v1` originally had no `prefix` parameter, so `list_objects` applied its `prefix` argument
+bridge-side over the page the host returned: a pure narrowing of an already-ACL-filtered result, with
+no client-side ACL logic, but a small `pageSize` could return an empty page while matches remained.
+The host now takes `prefix` (feature `object-listing-prefix`; the prefix must be empty or end in `/`;
+ADR-0028 amendment, L10). When the host advertises the token, the bridge splits the prefix at its last
+`/` (`tools::split_prefix`), sends the head as `prefix`, and matches only the tail bridge-side
+(`tools::filter_objects_by_prefix`). With no token, or no `/` in the prefix, the whole prefix is
+matched bridge-side as before; the rows are the same either way. The bridge fetches discovery for a
+`list_objects` call only when a head, `filter` or `read_mask` is present. The bad-prefix refusal
+(`route::data_path`) runs first and is unchanged.
 
 ### D17 — the spec-first recipe: instructions become a numbered "read this, then that" workflow
 
@@ -1211,10 +1207,8 @@ bridge: PUT /v1/library/book/1 (JSON body) -> 204 -> success result naming the p
 
 ### Recorded residuals
 
-- **`prefix` is a bridge-side convenience, not a real host capability (D16).** Until SPEC-GAPS (j)
-  is resolved upstream, a `list_objects` caller with a narrow `pageSize` may need multiple
-  `pageToken`-driven round-trips to exhaust one prefix's matches, since the filter only sees one
-  host page at a time and never widens a page to compensate.
+- **A prefix tail is still matched bridge-side (D16).** Past the last `/` the bridge filters one host
+  page at a time, so a narrow `pageSize` can return a short or empty page that still carries a `nextPageToken` (keep paging); end the prefix with `/` for full pages.
 - **No feature-gating on `data-plane`/`object-listing`.** Unlike `list_resources_impl` (M1), the
   four data-plane tools don't check `doc.service.has_feature(...)` before calling — they're always
   in the catalog (subject only to the write gate) and simply let the host's own response (including

@@ -75,7 +75,9 @@ Server-capped size (`413`); HTML/SVG downloads instead of rendering
 ## Listing & queries
 
 `GET /v1` lists the caller's readable objects (path-ordered, keyset-paginated);
-`?filter=kind=note&read_mask=title` refines (feature `object-query`). An empty
+`?filter=kind=note&read_mask=title` refines (feature `object-query`);
+`?prefix=library/book/` narrows to a path prefix ending in `/` (feature
+`object-listing-prefix`; repeat it on every page). An empty
 list may just mean *your token* can't read anything. Details + SSE:
 `references/listing-and-sse.md`.
 

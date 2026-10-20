@@ -1056,10 +1056,11 @@ fn list_objects_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         serde_json::json!({
             "type": "string",
             "description": "Only return objects whose path starts with this prefix, e.g. \
-                \"library/book\". Applied bridge-side over the page the host returns — \
-                the host's GET /v1 has no server-side prefix filter of its own (see \
-                mcp/SPEC-GAPS.md) — so a small pageSize may need several pageToken-driven \
-                calls to find every match."
+                \"library/book/\". On hosts advertising object-listing-prefix the host \
+                narrows server-side through the prefix's last \"/\", so end the prefix \
+                with \"/\" for full pages. On other hosts the bridge filters the page the \
+                host returns, so a small pageSize may need several pageToken-driven calls. \
+                The rows are the same either way."
         }),
     );
     properties.insert(
@@ -1073,7 +1074,7 @@ fn list_objects_tool(multi_host: bool, host_names: &[&str]) -> Tool {
         "pageToken".to_string(),
         serde_json::json!({
             "type": "string",
-            "description": "An opaque continuation token from a previous call's nextPageToken, to fetch the next page."
+            "description": "An opaque continuation token from a previous call's nextPageToken, to fetch the next page. Repeat the same prefix on every page. A host that advertises object-listing-prefix refuses the token if the prefix up to its last `/` changed; a page can be short or empty and still carry a nextPageToken, so keep paging."
         }),
     );
     properties.insert(
@@ -1319,22 +1320,38 @@ pub(crate) fn json_success_result(body: Value) -> CallToolResult {
     result
 }
 
-/// `list_objects`'s host-call logic: `GET /v1` (pageSize/pageToken forwarded), then a
-/// bridge-side `prefix` narrowing over the returned page (see `list_objects_tool`'s and
-/// `filter_objects_by_prefix`'s doc comments for why this can't be a real query param
-/// yet). A REST:ACT problem becomes a tool error (`into_tool_error`), matching every
-/// other built-in's error posture — no client-side ACL logic anywhere in this path, only
-/// forwarding the caller's own bearer and reshaping what the host already decided.
+/// Split a `list_objects` prefix at its last `/` into the head (through the slash, what a
+/// host advertising `object-listing-prefix` can take as `prefix`) and the tail (the
+/// remainder, matched bridge-side). No `/` means an empty head (ADR-0028 amendment L10).
+pub(crate) fn split_prefix(prefix: &str) -> (&str, &str) {
+    match prefix.rfind('/') {
+        Some(i) => prefix.split_at(i + 1),
+        None => ("", prefix),
+    }
+}
+
+/// `list_objects`'s host-call logic: `GET /v1` (pageSize/pageToken forwarded). With
+/// `server_prefix` (the host advertises `object-listing-prefix`) the head of `prefix`
+/// goes to the host as `prefix` and only a remaining tail is matched bridge-side; without
+/// it the whole prefix is matched bridge-side over the returned page. The rows are the
+/// same either way. A REST:ACT problem becomes a tool error (`into_tool_error`), matching
+/// every other built-in's error posture — no client-side ACL logic anywhere in this path,
+/// only forwarding the caller's own bearer and reshaping what the host already decided.
 pub async fn list_objects_impl(
     host: &HostCall<'_>,
     args: ListObjectsArgs,
+    server_prefix: bool,
 ) -> Result<CallToolResult, McpError> {
+    let whole = args.prefix.as_deref().unwrap_or("");
+    let (head, tail) = split_prefix(whole);
+    let sent = (server_prefix && !head.is_empty()).then_some(head);
     let invocation = match host
         .list_objects_query(
             args.page_size,
             args.page_token.as_deref(),
             args.filter.as_deref(),
             args.read_mask.as_deref(),
+            sent,
         )
         .await
     {
@@ -1343,8 +1360,9 @@ pub async fn list_objects_impl(
     };
     match invocation {
         Invocation::Ok { mut body, .. } => {
-            if let Some(prefix) = args.prefix.as_deref() {
-                filter_objects_by_prefix(&mut body, prefix);
+            let remaining = if sent.is_some() { tail } else { whole };
+            if !remaining.is_empty() {
+                filter_objects_by_prefix(&mut body, whole);
             }
             Ok(json_success_result(body))
         }
@@ -1353,15 +1371,12 @@ pub async fn list_objects_impl(
 }
 
 /// Narrow a `GET /v1` response body's `objects` array to entries whose `path` starts
-/// with `prefix`, in place. `GET /v1` has no server-side path-prefix filter of its own —
-/// only `pageSize`/`pageToken`/`filter`/`read_mask` (see `docs/http-api.md` and
-/// `host/src/object_list.rs`'s `list_objects_op`, which hardcodes the ordered-query
-/// primitive's own `prefix` parameter to `""`) — so `list_objects`'s `prefix` argument is
-/// applied HERE, bridge-side, over the page the host already returned. This NARROWS,
-/// never widens, what the host already decided the caller may read (no ACL logic, purely
-/// a convenience filter over an already-ACL-filtered result) — recorded as a gap in
-/// `mcp/SPEC-GAPS.md`. `nextPageToken`, if present, is left untouched: it resumes the
-/// host's own underlying page sequence and is independent of this bridge-side narrowing.
+/// with `prefix`, in place. Used for the whole prefix on a host without
+/// `object-listing-prefix`, and for the tail check (against the whole prefix, which the
+/// head already satisfies) on one with it. This NARROWS, never widens, what the host
+/// already decided the caller may read (no ACL logic). `nextPageToken`, if present, is
+/// left untouched: it resumes the host's own page sequence, so a narrowed page may be
+/// short or empty while more matches remain.
 fn filter_objects_by_prefix(body: &mut Value, prefix: &str) {
     let Some(objects) = body.get_mut("objects").and_then(Value::as_array_mut) else {
         return;
@@ -1546,6 +1561,16 @@ mod tests {
             doc,
             schemas: None,
         }
+    }
+
+    /// ADR-0028 L10: a prefix splits at its LAST `/`; no head for "" and an all-head "/".
+    #[test]
+    fn split_prefix_edge_cases() {
+        assert_eq!(split_prefix(""), ("", ""));
+        assert_eq!(split_prefix("/"), ("/", ""));
+        assert_eq!(split_prefix("a/b"), ("a/", "b"));
+        assert_eq!(split_prefix("a/b/"), ("a/b/", ""));
+        assert_eq!(split_prefix("ab"), ("", "ab"));
     }
 
     #[test]
@@ -2665,6 +2690,7 @@ mod tests {
                 page_token: Some("tok".to_string()),
                 ..Default::default()
             },
+            false,
         )
         .await
         .unwrap();
@@ -2695,9 +2721,40 @@ mod tests {
                 page_token: None,
                 ..Default::default()
             },
+            false,
         )
         .await
         .unwrap();
+        let structured = result.structured_content.unwrap();
+        let objects = structured.get("objects").and_then(Value::as_array).unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0]["path"], "library/book/1");
+    }
+
+    #[tokio::test]
+    async fn list_objects_impl_sends_the_head_and_filters_the_tail() {
+        let body: &'static [u8] = br#"{"objects":[
+            {"path":"library/author/1","properties":1},
+            {"path":"library/book/1","properties":1}
+        ]}"#;
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = list_objects_impl(
+            &host.with_bearer(None),
+            ListObjectsArgs {
+                prefix: Some("library/b".to_string()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        let captured = handle.await.unwrap();
+        assert!(
+            captured.path.contains("prefix=library%2F"),
+            "path was {}",
+            captured.path
+        );
         let structured = result.structured_content.unwrap();
         let objects = structured.get("objects").and_then(Value::as_array).unwrap();
         assert_eq!(objects.len(), 1);
@@ -2710,7 +2767,7 @@ mod tests {
         let (url, _handle) =
             mock_once(403, "content-type: application/problem+json\r\n", body).await;
         let host = HostClient::new(&url, None).unwrap();
-        let result = list_objects_impl(&host.with_bearer(None), ListObjectsArgs::default())
+        let result = list_objects_impl(&host.with_bearer(None), ListObjectsArgs::default(), false)
             .await
             .unwrap();
         assert_eq!(result.is_error, Some(true));

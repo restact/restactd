@@ -5,6 +5,7 @@
 ```sh
 curl -gsS "$BASE/v1"                                   # first page
 curl -gsS "$BASE/v1?pageSize=50&pageToken=$NEXT"       # keyset pagination
+curl -gsS "$BASE/v1?prefix=library/book/"              # feature object-listing-prefix
 curl -gsS "$BASE/v1?filter=kind=note"                  # feature object-query
 curl -gsS "$BASE/v1?filter=kind=note&read_mask=title,kind"
 ```
@@ -14,7 +15,13 @@ curl -gsS "$BASE/v1?filter=kind=note&read_mask=title,kind"
   for that listing answers `400 invalid-input`. An empty `pageToken` is the first page.
 - Returns `{"objects":[{"path":…,"properties":N}, …], "nextPageToken":…}` —
   only objects **with stored data** that the caller may read (listing ⊆
-  readable), ordered by path.
+  readable), ordered by path in byte (code-point) order.
+- `prefix=<P>` keeps paths that begin with P. P is empty or ends in `/` (`ws/7/` lists
+  below `ws/7`, not `ws/7` itself). A P without the trailing `/`, or one no path can
+  begin with (leading `/`, `a//`, a segment starting `@`, NUL), is `400 invalid-input`.
+  Encode a literal `+` as `%2B`. The token is bound to its prefix: repeat the same
+  `prefix` on every page. Send it only when discovery advertises
+  `object-listing-prefix`; an older host may ignore it.
 - `filter=<prop>=<value>` matches a readable property; `read_mask=a,b` adds a
   `values` map of just those properties per entry.
 - Different tokens see different lists — an "empty" listing may just mean your

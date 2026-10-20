@@ -248,30 +248,12 @@ the string-coercion trap explicitly too. Both are documentation fixes on verbsmi
 the fence — nothing here changes the bridge's code, since the bridge itself never reads
 shape/shapeAt results (only forged verb source, running host-side, ever does).
 
-## (j) `GET /v1` has no server-side path-prefix filter — OPEN
+## (j) `GET /v1` has no server-side path-prefix filter — SHIPPED (restact#456)
 
-**Wanted:** the M7 `list_objects` built-in tool (bridging `GET /v1`'s object collection, ADR-0028)
-wants to narrow a listing to objects under a given path prefix — the natural refinement for an
-agent that knows it wants "everything under `library/book`", not the whole caller-readable
-collection. `docs/http-api.md`'s "Object collection" section and `host/src/object_list.rs`'s
-`list_objects_op` show the actual query surface is `pageSize`/`pageToken`/`filter=key=value`
-(AIP-160 property-equality)/`read_mask=a,b` (AIP-161 projection) only — no `prefix=`. The richer
-ordered-query primitive the store already has (`Store::query`'s own `prefix` parameter,
-ADR-0053) is reachable only by composing a native query verb, not from the bare collection
-endpoint itself, and `list_objects_op` hardcodes that primitive's `prefix` argument to `""`.
-
-**Recommended:** add a `prefix=` query parameter to `GET /v1` itself (AIP-158/ADR-0028), threading
-straight through to the `query_objects`/`Store::query` primitive's own `prefix` argument that
-already exists one layer down — small, additive, and consistent with `filter=`/`read_mask=`'s own
-"expose a primitive the store already has" shape (ADR-0029).
-
-**Interim:** verbsmith's `list_objects` tool accepts a `prefix` argument and applies it BRIDGE-SIDE,
-over the page the host already returned (`tools::filter_objects_by_prefix`) — narrowing, never
-widening, what the host already decided the caller may read (no client-side ACL logic, purely a
-convenience filter over an already-ACL-filtered result). The known cost: with a small `pageSize`, a
-caller may need several `pageToken`-driven round-trips to exhaust one prefix's matches, since the
-filter only ever sees one host page at a time and can't ask the host to skip non-matching entries
-before they're even paginated.
+`GET /v1` had no `prefix=`, so `list_objects` narrowed bridge-side and a small `pageSize` could return empty pages
+while matches remained. The host now takes `prefix` (feature `object-listing-prefix`; ADR-0028 amendment, L10): on a
+host advertising it the bridge sends the prefix through its last `/` and matches only the remainder bridge-side; on
+any other host, or a prefix with no `/`, it keeps the fully bridge-side filter.
 
 ## (k) Verb-management routes ignore `If-Match`, and no token says so — SHIPPED (restact ADR-0108)
 

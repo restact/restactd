@@ -44,7 +44,11 @@
 #       restart over the same data dir re-creates the file (32 bytes, mode 600);
 #  (11) the `GET /v1` `nextPageToken` is sealed the same way: URL-safe, not an object
 #       path, a client-built `pageToken` is `400 invalid-input`, and alice's token is
-#       refused for bob (restact#380).
+#       refused for bob (restact#380);
+#  (12) `GET /v1?prefix=` (feature `object-listing-prefix`, restact#456): the listing narrows to
+#       the subtree (`lp/a/` is not `lp/ab/`), a prefix that is not empty-or-ending-in-`/` or
+#       that no object path can begin with is `400 invalid-input`, a page token is bound to
+#       its prefix, and under auth the prefix never widens what bob may read; both backends.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -232,6 +236,26 @@ sealed_cursor_leg() {
   code "[$p] an issued listing token is accepted" 200 "$B/v1?pageSize=2&pageToken=$tok"
   code "[$p] a client-built pageToken is refused"   400 "$B/v1?pageSize=2&pageToken=t/rows/0003"
   body "[$p] and named invalid-input"               'invalid-input' "$B/v1?pageSize=2&pageToken=t/rows/0003"
+
+  say "[$p] GET /v1?prefix= narrows the listing (restact#456)"
+  local lp
+  for lp in lp/a/1 lp/a/2 lp/ab/1 lp/b/1; do
+    code "[$p] seed $lp" 204 -X PUT -H 'Content-Type: application/json' --data '{"k":"v"}' "$B/v1/$lp"
+  done
+  body  "[$p] prefix=lp/a/ lists lp/a/1"               '"path":"lp/a/1"'  "$B/v1?prefix=lp/a/"
+  nbody "[$p] prefix=lp/a/ does not list lp/ab/1"      '"path":"lp/ab/1"' "$B/v1?prefix=lp/a/"
+  nbody "[$p] prefix=lp/a/ does not list lp/b/1"       '"path":"lp/b/1"'  "$B/v1?prefix=lp/a/"
+  code  "[$p] prefix=lp/a (no trailing slash) is refused" 400 "$B/v1?prefix=lp/a"
+  body  "[$p] and names invalid-input"                 'invalid-input'    "$B/v1?prefix=lp/a"
+  code  "[$p] prefix=/lp/ (leading slash) is refused"  400 "$B/v1?prefix=/lp/"
+  body  "[$p] and names invalid-input"                 'invalid-input'    "$B/v1?prefix=/lp/"
+  local ptok
+  ptok="$(curl -gs "$B/v1?prefix=lp/a/&pageSize=1" | pagetok_of)"
+  urlsafe "[$p] a prefixed listing token is url-safe"  "$ptok"
+  code  "[$p] the token continues under the same prefix" 200 "$B/v1?prefix=lp/a/&pageSize=1&pageToken=$ptok"
+  body  "[$p] and the next row is lp/a/2"              '"path":"lp/a/2"'  "$B/v1?prefix=lp/a/&pageSize=1&pageToken=$ptok"
+  code  "[$p] the token is refused under prefix=lp/"   400 "$B/v1?prefix=lp/&pageSize=1&pageToken=$ptok"
+  body  "[$p] and names invalid-input"                 'invalid-input'    "$B/v1?prefix=lp/&pageSize=1&pageToken=$ptok"
 }
 
 cap_leg() { # the per-call limit cap — seeded once, in the in-process leg only
@@ -261,6 +285,7 @@ body "discovery advertises verb-object-query" '"verb-object-query"' "$B/.well-kn
 # The HTTP-plane token (ADR-0038) is a DIFFERENT capability and stays advertised — the
 # two must never be conflated, which is why the verb tier got its own name.
 body "discovery still advertises object-query" '"object-query"'     "$B/.well-known/restact"
+body "discovery advertises object-listing-prefix" '"object-listing-prefix"' "$B/.well-known/restact"
 matrix "inproc"
 cap_leg
 
@@ -325,6 +350,12 @@ if command -v openssl >/dev/null 2>&1; then
   code "alice resumes her listing token" 200 "${A[@]}" "$B/v1?pageSize=1&pageToken=$LTOK"
   code "bob presenting alice's listing token" 400 "${BOB[@]}" "$B/v1?pageSize=1&pageToken=$LTOK"
   body "and it names invalid-input" 'invalid-input' "${BOB[@]}" "$B/v1?pageSize=1&pageToken=$LTOK"
+
+  # A prefix only narrows: bob's prefixed listing omits alice's owner-only rows (restact#456).
+  body  "bob's prefix=vault/ listing still shows the public row" '"path":"vault/3"' "${BOB[@]}" "$B/v1?prefix=vault/"
+  nbody "bob's prefix=vault/ listing omits vault/1"             '"path":"vault/1"' "${BOB[@]}" "$B/v1?prefix=vault/"
+  nbody "bob's prefix=vault/ listing omits vault/2"             '"path":"vault/2"' "${BOB[@]}" "$B/v1?prefix=vault/"
+  body  "alice's prefix=vault/ listing shows vault/1"           '"path":"vault/1"' "${A[@]}" "$B/v1?prefix=vault/"
 fi
 
 say "Under process isolation (the capability runs in the worker over the same store)"

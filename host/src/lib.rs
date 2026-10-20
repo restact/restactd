@@ -3211,7 +3211,8 @@ fn deny_anonymous_mutation(
 
 /// `GET /v1`: list the caller's readable objects (the noun collection; ADR-0028),
 /// paginated via `?pageSize`/`?pageToken` (AIP-158) and optionally refined with
-/// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0038.
+/// `?filter=key=value` (AIP-160) and `?read_mask=a,b` (AIP-161) — ADR-0038 — and
+/// `?prefix=<P/>` (empty or ending in `/`; feature `object-listing-prefix`, ADR-0028).
 /// Mirrors the data-plane arm of `handle_v1` — authenticate, then run the listing
 /// (which does synchronous FsStore I/O) off the async runtime thread.
 ///
@@ -3252,6 +3253,7 @@ async fn list_objects_handler_inner(
     }
     let page_size = params.get("pageSize").and_then(|s| s.parse::<usize>().ok());
     let page_token = params.get("pageToken").cloned();
+    let prefix = params.get("prefix").cloned();
     // AIP-160 `filter=` and AIP-161 `read_mask=` query refinement (ADR-0038).
     let filter = params.get("filter").cloned();
     let read_mask = params
@@ -3277,6 +3279,7 @@ async fn list_objects_handler_inner(
                 page_token.as_deref(),
                 filter.as_deref(),
                 read_mask.as_deref(),
+                prefix.as_deref(),
             )
         })
     })

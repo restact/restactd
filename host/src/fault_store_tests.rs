@@ -4,6 +4,9 @@
 //! connection error on one record (`pg/store.rs` `get_attrs` -> `to_io`) without
 //! corrupting anything on disk.
 //!
+//! [`FaultStore::fail_query`] additionally makes `Store::query` return `Err` (a failed
+//! page fetch inside the listing / `obj.query` loop), until `heal()`.
+//!
 //! `injected()` counts the errors actually returned, so a test asserts the fault
 //! FIRED (a later rename or reroute breaks it loudly instead of passing vacuously).
 
@@ -21,19 +24,25 @@ pub(crate) struct FaultStore {
     inner: Arc<dyn Store>,
     fail: Mutex<HashSet<String>>,
     injected: AtomicUsize,
+    fail_query: std::sync::atomic::AtomicBool,
 }
 
 impl FaultStore {
     pub(crate) fn new(inner: Arc<dyn Store>) -> Arc<Self> {
-        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0) })
+        Arc::new(Self { inner, fail: Mutex::new(HashSet::new()), injected: AtomicUsize::new(0), fail_query: std::sync::atomic::AtomicBool::new(false) })
     }
     /// Arm: `get_attrs(path)` now returns `Err`.
     pub(crate) fn fail_get_attrs(&self, path: &str) {
         self.fail.lock().unwrap().insert(path.to_string());
     }
-    /// Disarm every path.
+    /// Arm: `Store::query` now returns `Err`.
+    pub(crate) fn fail_query(&self) {
+        self.fail_query.store(true, Ordering::SeqCst);
+    }
+    /// Disarm every path and `query`.
     pub(crate) fn heal(&self) {
         self.fail.lock().unwrap().clear();
+        self.fail_query.store(false, Ordering::SeqCst);
     }
     /// How many `get_attrs` errors were actually injected.
     pub(crate) fn injected(&self) -> usize {
@@ -61,7 +70,13 @@ impl Store for FaultStore {
     fn delete_attrs(&self, p: &str) -> io::Result<()> { self.inner.delete_attrs(p) }
     fn list_objects(&self) -> io::Result<Vec<String>> { self.inner.list_objects() }
     fn note_foreign_write(&self) { self.inner.note_foreign_write() }
-    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> { self.inner.query(q) }
+    fn query(&self, q: &Query) -> io::Result<(Vec<QueryRow>, Option<Cursor>)> {
+        if self.fail_query.load(Ordering::SeqCst) {
+            self.injected.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("injected query failure"));
+        }
+        self.inner.query(q)
+    }
     fn put_registration(&self, r: &RegistrationRecord) -> io::Result<()> { self.inner.put_registration(r) }
     fn registrations(&self) -> io::Result<Vec<RegistrationRecord>> { self.inner.registrations() }
     fn delete_registration(&self, id: &str) -> io::Result<()> { self.inner.delete_registration(id) }

@@ -4,7 +4,7 @@ summary: >-
   `GET /v1` lists the caller's readable objects, `{objects:[{path, properties}]}`, behind feature
   `object-listing`. It runs on the ordered `Executor::query_objects` primitive with an ACL filter (so
   listing is a subset of what `GET /v1/<obj>` reveals) and keyset pagination (`pageSize` max 1000,
-  `pageToken`, `nextPageToken`).
+  sealed `pageToken`). Feature `object-listing-prefix` adds `?prefix=`, a prefix ending in `/` (restact#456).
 ---
 # ADR-0028 — Object collection listing (`GET /v1`)
 
@@ -48,9 +48,11 @@ Add an OPTIONAL, discovery-gated **object collection listing**: `GET /v1` return
   count a property, the caller couldn't read directly.
 - **Pagination.** Paginated per [AIP-158](https://google.aip.dev/158): `?pageSize` (default and hard
   max 1000, `MAX_PAGE_SIZE`) bounds per-request work — without a cap, an unauthenticated O(objects)
-  scan is an asymmetric-cost DoS. `?pageToken` resumes strictly after the path it names; the response
+  scan is an asymmetric-cost DoS. `?pageToken` is an opaque token the server sealed ([ADR-0071](0071-verb-object-query.md),
+  restact#291 amendment) and resumes after the position the previous page reached; the response
   carries `nextPageToken` **only** when a further readable object exists — never a silent
-  truncation. Further narrowing is ADR-0038.
+  truncation. Further narrowing is ADR-0038 (`filter`, `read_mask`) and this ADR's restact#456
+  amendment (`prefix`).
 - **Routing.** `GET /v1` (the API root = the object collection). It does not overlap `/v1/modules` or
   the `/v1/{*path}` catch-all (which requires at least one segment). `/v1/objects` was rejected: it
   would shadow an object literally named `objects`.
@@ -96,3 +98,303 @@ row in [`docs/configuration.md`](../../docs/configuration.md). `RESTACT_ACCESS_L
 because this line's volume is deployed behaviour. The line never logs object values and remains the
 unsampled record of record: ADR-0100's metric route labels fold into an overflow series past their
 cardinality limit, and this line does not.
+
+## Amendment (2026-10-19, restact#456): a `prefix` on the listing (feature `object-listing-prefix`)
+
+Driven by restact#456, which Chris approved on 2026-10-19 as option 1 of stackumi/stackumi#690. It
+builds on restact#291 (sealed page tokens, [ADR-0071](0071-verb-object-query.md)'s amendment of the
+same date) and takes in the PostgreSQL fix for restact#378 as a prerequisite. New feature token:
+`object-listing-prefix`. On 2026-10-19 Chris approved the standard changes (L11) and the PostgreSQL
+change to byte order (L7), and ruled that a prefix must end in `/` (L2).
+
+### Context
+
+`GET /v1` cannot be narrowed to a subtree, so a client walks the whole listing or seeks into it. The
+stackumi sidecar seeks: `queryTailPaged` (`agent/src/hostWriter.ts`) and several ledgers send
+`pageToken=<the prefix without its trailing slash>` and keep the entries that start with the prefix.
+restact#291 seals the token, so each of those seeks now answers `400 invalid-input`; the draft
+already forbade building one (§Collections).
+
+The shared core already takes a prefix. `ExecCtx::query_objects` has a `prefix` argument:
+`object.query` passes the verb's, and `list_objects_op` passes `""`. The sealed token's AAD already
+binds it (ADR-0071 amendment, A3). On the HTTP side this is a parameter, a validator and a feature
+token.
+
+Both MCP `list_objects` tools fake it today (verbsmith's `filter_objects_by_prefix`, the host
+facet's `filter_by_prefix`): they drop non-matching entries from the page the host returned, so a
+caller gets sparse or empty pages and still walks the whole store (`mcp/SPEC-GAPS.md` (j)).
+
+The cost showed on PostgreSQL. `PgStore::query` matched the prefix with `object_path LIKE $1` and
+ordered by `object_path` in the database collation. restact#378, from research memo A
+(`spec/decisions/board/research-memo-A.md`), measured that `LIKE $1` loses the
+`object_attrs_path_pattern` index under generic plans, which sqlx's cached statements reach after
+five executions, and that in `en_US` and ICU databases even custom plans walk the primary key: about
+200k rows read to return 51. Until now only a deployer whose verb holds the `object` grant could
+choose the prefix. This amendment gives the choice to every caller, anonymous ones included on a
+read-open host.
+
+### Decisions
+
+**L1. Token `object-listing-prefix`, advertised unconditionally.** It names one observable
+behaviour: `GET /v1` honours `prefix`. It is not folded into `object-query`, because hosts have
+advertised that token since ADR-0038 while ignoring `prefix`, and a client could not tell them apart
+(registry rules: one token per independently observable behaviour, and a token is never redefined).
+There is no runtime switch, as there is none for `object-query`: a prefixed listing is a subset of
+the unprefixed one under the same caps (L6), so turning it off would only send clients back to
+walking the whole store. The standard's off-switch is the absent token (L8).
+
+**L2. A string prefix that ends in `/`.** `GET /v1?prefix=P` lists the objects the unprefixed
+listing would list whose path begins with P. P is empty or ends in `/`; any other value is
+`400 invalid-input` (L4). An empty or absent `prefix` is the whole listing, and the two are the same
+request for token purposes (both bind `""`).
+- Decoding and comparison. P is the parameter's form-urlencoded value
+  (`application/x-www-form-urlencoded`, which is how axum's `Query` decodes it and how reqwest's
+  `.query()` encodes it), so `+` decodes to a space and `%2B` to a literal `+`. P is then compared
+  with each path code point by code point: case-sensitive, no Unicode normalisation, no further
+  decoding.
+- What it selects. `ws/7/` selects every path below `ws/7` at any depth, and not `ws/7` itself, which
+  a client reads with `GET /v1/ws/7`.
+- It is still a plain string prefix. On a P that ends in `/`, a string match and a whole-segment
+  match select the same rows, so `Store::query`, the token's `lp(prefix)` AAD field (ADR-0071 A3) and
+  `obj.query` keep one meaning, and no store needs segment logic. The `/` rule is a check in
+  `list_objects_op` only.
+- Why `/` is required: a timing channel. Each unreadable row in range costs the host a store read
+  and an ACL evaluation (`read_object_from_attrs`) before it is dropped, so the time an empty page
+  takes grows with the number of unreadable rows the prefix covers. With any string allowed, an
+  anonymous caller on a read-open host could send `vault/a`, `vault/b` and so on, extend whichever
+  came back slow, and spell out the names of paths it cannot read one character at a time, in about
+  (alphabet size × name length) requests per name. With `/` required, each probe tests one whole
+  guessed segment name: a dictionary attack, not extraction. Residual risk states what that still
+  reveals.
+- `obj.query` keeps accepting any prefix. Probing through it needs a verb that holds the `object`
+  grant and passes on a chosen prefix: a deployer's choice, not a surface every host exposes. Shipped
+  verbs that query part of a segment keep working. Under auth an anonymous caller cannot deploy
+  (M3); with no auth configured anyone can, which Residual risk covers.
+
+**L3. No path-scoped listing route.** `GET /v1/<prefix>/` would overload the data-plane path, where
+a trailing `/` is already `400 invalid-input` and accessor dispatch (ADR-0037) answers `GET` with a
+bound `:list` verb. `GET /v1/<parent>/children` would shadow an object of that name, as
+`/v1/objects` would have. A `:list` accessor stays app-defined and `obj.query` the verb-tier twin.
+
+**L4. Validation, in `list_objects_op`.** A non-empty prefix is refused with `400 invalid-input`
+when:
+- it does not end in `/` (`a`, `ws/7`): the L2 rule;
+- no listable path can begin with it, that is, `is_addressable_object_path` rejects it once its
+  trailing `/` is removed: it begins with `/` (`/` alone included), contains an empty segment
+  (`a//`, `a//b/`), or has a segment beginning with `@` (`@x/`, `a/@/`, `a/@x/`);
+- it contains U+0000, which PostgreSQL text cannot hold. Without that check the request would be a
+  store error on PostgreSQL and a normal page on Mem and Fs.
+
+The second refusal also keeps the scan cap honest, and must never be relaxed. The row loop in
+`ExecCtx::query_objects_capped` skips a non-addressable row before it counts toward
+`MAX_QUERY_SCAN` (the `is_addressable_object_path` check comes before `scanned += 1`). Every row a
+prefix like `@shared/` reaches is non-addressable, so such a request would read the whole range
+without the cap ever firing. `obj.query` has that gap today for a verb-chosen prefix
+(restact#458).
+
+Nothing else is checked:
+- No length cap. The host caps path length nowhere, `obj.query` takes any prefix, matching is linear
+  in the prefix, the token's size does not depend on it (the prefix is AAD, not plaintext), and the
+  URI limit bounds it. A cap would be a number with no store rule behind it.
+- Other control characters, `:` and spaces are accepted. `is_addressable_object_path` accepts them
+  in paths that a verb or the data plane can write and the listing returns, and the prefix is never
+  logged or echoed (L6).
+
+There are two fixed problem details, one for a missing trailing `/` and one for a prefix no path can
+begin with, and neither contains the value. Check order: authenticate, refuse a sub-token (`403`),
+parse `filter` (`400 invalid-filter`), check `prefix` (`400 invalid-input`), open the token (`400
+invalid-input`, ADR-0071 A5). The refusals make the likely client mistakes visible: a leading `/`
+copied from a URL would otherwise return an empty listing that reads as "no data".
+
+**L5. The token is bound to its prefix.** Nothing new is built. The AAD's `lp(prefix)` field (ADR-0071
+A3) carries the request's prefix instead of `""`. A `pageToken` issued under one prefix and presented
+with another, or with none, fails to open and gets the one `400 invalid-input`. `pageSize` and
+`read_mask` stay unbound and may change between pages. The token is new and no older host carries it,
+so the draft makes this refusal a MUST for a host that advertises it, and a client can rely on a
+token never re-scoping a walk.
+
+**L6. Authority and caps are unchanged, and the prefix is never logged.** The prefix only narrows the
+range handed to the existing loop in `ExecCtx::query_objects_capped`. Every row is still read through
+the presenting principal's ACL (`read_object_from_attrs`, the owner-empty rule, the filter on the
+readable map). `MAX_QUERY_SCAN` (10 000 candidates per request) and `MAX_PAGE_SIZE` (1000) apply as
+before, and a capped scan still returns an empty page with a token (ADR-0071 A6). A sub-token is
+still refused at `sub_tokens::deny_unscoped` before any parameter is read: ADR-0092 gives a v1
+sub-token a direct read of an in-scope object and nothing more, and listing its subtree would widen
+that. The access log keeps `path=/v1`, and the prefix gets no span attribute. The loop's two
+diagnostics that print the prefix today, `store_error` (a failed store read) and `scan_cap_hit` (a
+capped scan), stop printing it and name the plane (listing or query) instead. Both are reachable by
+callers, the second on demand by anyone who aims a prefix at 10 000 unreadable rows, and the prefix
+is caller-chosen text that says what the caller was looking for. The change covers `obj.query` too,
+whose prefix may carry its caller's input. A log-capture test over a fault-injecting store pins that
+a marker prefix reaches neither line.
+
+**L7. Stores and backends.** Both executor backends run the listing in the parent (the process
+backend delegates `query_objects` to `inner`), so they agree by construction. Mem and Fs already
+serve a prefix as a range over their sorted path index (`query_over_index`): start at the first path
+not less than P, stop at the first that does not start with P, O(range + page) attribute reads. Fs
+clones its in-memory index, as today. PostgreSQL gets the restact#378 fix first, as its own change in
+this program (`Closes #378`), landing before the parameter or with it:
+- The prefix becomes a byte range: `object_path ~>=~ $lo AND object_path ~<~ $hi`, where `$hi` is P
+  with its last character replaced by the next Unicode scalar value (trailing U+10FFFF characters are
+  dropped first, and with nothing left there is no upper bound). For a listing prefix that is P with
+  its final `/` replaced by `0`; `obj.query` needs the general rule. In UTF-8, code-point order is
+  byte order, so the range holds exactly the paths that start with P and needs no `LIKE` recheck.
+  Memo A measured that this form keeps an `Index Cond` on `object_attrs_path_pattern` under generic
+  plans on PostgreSQL 16, 17 and 18, in libc, ICU and C databases. An empty prefix adds no predicate.
+- Path order becomes byte order: `ORDER BY object_path USING ~<~` (`~>~` descending), with the
+  keyset `object_path ~>~ $c` (`~<~` descending). The `text_pattern_ops` index supplies that order,
+  so a page reads O(page) index entries.
+- Property order compares bytewise too: `ORDER BY coalesce(attrs->>$k, '') USING ~<~, object_path
+  USING ~<~`, keyset `(ov ~>~ $cv OR (ov = $cv AND object_path ~>~ $cp))`. Equality under a
+  deterministic collation is byte equality. Property order stays the O(prefix) case ADR-0071
+  documents.
+- `PgStore::list_objects` orders bytewise as well.
+- If the planner does not use the index for `ORDER BY … USING ~<~` (the EXPLAIN test decides), the
+  fallback is `COLLATE "C"` ordering and ranges over a new index
+  `object_attrs_path_c ON object_attrs (object_path COLLATE "C")` in migration `0008`. Memo A
+  measured that a `COLLATE "C"` range needs that index; the primary key does not serve it.
+
+PostgreSQL page order therefore changes from the database collation to byte order, for `GET /v1` and
+for `obj.query`, and matches Mem and Fs, the parity ADR-0053 and ADR-0071 already claim. There are no
+deployments to migrate, so there is no compatibility switch. A walk that straddles the upgrade may
+skip or repeat rows, as any change of order would.
+
+**L8. Discovery and the absent host.** A host that does not advertise `object-listing-prefix` may
+ignore `prefix`, as a host without `object-query` may ignore `filter`, so a client MUST NOT send it
+unless the token is advertised. That is the draft rule. A client that needs a subtree on such a host
+pages the whole listing and filters, which is what verbsmith does there (L10). The reference host
+advertises the token wherever it advertises `object-listing`.
+
+**L9. OpenAPI.** `openapi_doc.rs` needs no change: it generates operations only for deployed verbs,
+the data plane is documented only by an operator's base document (ADR-0055), and the token reaches
+`x-restact.features` through `service_config_json`. The worked base documents under
+`openapi/examples/` stay as they are; YAML golden fixtures in `host/tests` and `mcp/tests` pin them.
+
+**L10. MCP.** Both MCP `list_objects` tools keep the contract they document, a plain string prefix
+(`"library/book"` still means paths that start with `library/book`), and narrow server-side as far
+as L2 allows. The tool splits the prefix after its last `/`. The head, through that `/` and possibly
+empty, goes to the host as `prefix=`; a non-empty tail is matched by the tool over the page the host
+returns, as both tools match the whole prefix today. A prefix that ends in `/` therefore gets full
+pages, and only a tail can make a page sparse; the tool descriptions say to end the prefix with `/`.
+The tail match runs over rows the host has already ACL-filtered, so an unreadable row costs it
+nothing and it reopens no timing channel. A head the host refuses (`/a/`, `a//`) comes back as a
+tool error carrying the host's problem. A page token is bound to the head, so a caller continues a
+walk by repeating the same prefix.
+- The host facet passes the head into `list_objects_op` and keeps `filter_by_prefix` for the tail
+  only.
+- verbsmith also talks to other hosts. When the head is non-empty it discovers first. On a host
+  advertising `object-listing-prefix` it sends the head as `prefix=` (form-encoded by the query
+  builder, like `pageToken`) and filters bridge-side only by the tail. Elsewhere it sends no
+  `prefix=` and filters by the whole prefix, as today (`filter_objects_by_prefix`). The rows are the
+  same either way. verbsmith keeps its stricter `route::data_path` check on the argument, and
+  `mcp/SPEC-GAPS.md` (j) becomes shipped.
+
+**L11. Standard surfaces.** No `wit/` change. On restact-specs branch `feat/list-prefix`, the draft
+gains one paragraph in §Object collection listing and one item in Security Considerations, and the
+feature-tokens registry gains the `object-listing-prefix` row; its `object-listing` row loses "under
+a prefix", which was never true. The x-restact schema's `featureToken` enum gains
+`object-listing-prefix`: spike-smoke validates live discovery against it
+(`openapi/scripts/check_discovery.py`), so the host cannot advertise the token without it. Chris
+approved all three on 2026-10-19.
+
+### Alternatives considered
+
+- **Any string prefix**, with no `/` rule (`ws/1` matching `ws/1`, `ws/1/a` and `ws/10`). Lost to
+  the timing channel in L2: it lets an anonymous caller extract unreadable names one character at a
+  time. It would have kept the HTTP parameter identical to `obj.query`'s; the MCP tools keep that
+  contract by splitting the prefix (L10).
+- **Segment-aware matching of an unterminated prefix** (`ws/1` meaning the subtree of `ws/1`, root
+  included). Lost: it gives the AAD's prefix field a second meaning and puts segment logic in every
+  store, where the `/` rule gets the same subtree with a plain string compare. Segment boundaries
+  carry authority only where access is granted (a sub-token's scope, ADR-0092), and the listing
+  prefix grants none (L6).
+- **Hide the per-row cost instead** (pad every page to its worst-case time, or add a delay per
+  dropped row). Lost: it makes every caller pay the worst case, depends on store and load, and a
+  timing defence that holds across Mem, Fs and PostgreSQL could not be tested.
+- **Refuse an unterminated prefix in the MCP tools too.** Lost: both tools document a string prefix
+  (`"library/book"`) and agents use it. The head-and-tail split keeps that contract without
+  reopening the timing channel, because the tail is matched over readable rows only (L10).
+- **Fold into `object-query`.** Lost: hosts advertising it since ADR-0038 would silently ignore
+  `prefix` (L1).
+- **A path-scoped route** (`GET /v1/<prefix>/`, `/v1/<parent>/children`). Lost to routing collisions
+  (L3).
+- **Answer an unlistable prefix with an empty page**, as `obj.query` does. Lost on the HTTP plane:
+  the common mistake, a leading `/`, would look like an empty store. `obj.query` keeps its empty page:
+  a verb builds prefixes from data it holds (`obj.path() + "/"`), and turning that page into a trap
+  would change shipped verb behaviour for no safety gain.
+- **Refuse every control character.** Lost: paths can hold them, the data plane reads them, and the
+  prefix is neither logged nor echoed, so the refusal would close no injection surface and would only
+  make such paths unlistable by prefix. Only U+0000, which PostgreSQL cannot store, is refused.
+- **Leave PostgreSQL on `LIKE $1` and fix restact#378 later.** Lost: with the parameter public, a
+  prefix late in collation order makes each anonymous request walk the table. The scan cap does not
+  bound that, because it counts the candidates the ACL loop sees, not the rows the database discards.
+- **`COLLATE "C"` as the primary fix.** Kept as the fallback (L7). It needs a new index and a
+  migration, where the pattern operators reuse the index migration 0003 already builds.
+- **A seek parameter** (`startAt=<path>`) that keeps the old seek-and-read-on behaviour. Lost: it
+  brings back a client-chosen scan position, which restact#291 removed, and the consumers' own
+  `startsWith` filters show they want the subtree. Call sites that read past the subtree are reviewed
+  in stackumi#690.
+- **stackumi#690 options 2 and 3** (a sidecar-deployed `obj.query` verb; walk and filter
+  client-side). Not chosen: the first makes the sidecar deploy and version a verb to read a listing,
+  and the second is O(store) per call and truncates silently at the sidecar's page limit.
+- **Let a sub-token list inside its scope.** Lost: it widens ADR-0092's v1 sub-token authority, which
+  is a direct read only. That needs its own decision.
+- **A length cap** (L4) **or a runtime switch** (L1). Lost.
+
+### Consequences
+
+- `GET /v1?prefix=ws/7/` costs O(subtree) on every store, where a client used to page the whole
+  store. The stackumi sidecar can stop building tokens (stackumi#690). A client that wants `ws/7`
+  and its subtree lists `prefix=ws/7/` and reads `ws/7` directly.
+- PostgreSQL listing and `obj.query` pages come back in byte order, as on Mem and Fs. `like_prefix`
+  and the `LIKE` predicate go away.
+- The draft (a paragraph and a Security Considerations item), the feature-tokens registry and the
+  schema's `featureToken` enum change, all approved (L11).
+- The query loop's `store_error` and `scan_cap_hit` lines no longer carry the prefix, for the listing
+  and for `obj.query` (L6).
+- Conformance gains `OPT/OBJLIST-PREFIX-01` and `AUTHZ/OBJLIST-PREFIX`, both gated on
+  `object-listing-prefix`. Their page-token sub-checks run only when the host returns a
+  `nextPageToken`, because pagination itself is optional.
+- Both MCP `list_objects` tools narrow server-side where they can, and their descriptions stop
+  warning of sparse pages for a prefix that ends in `/`.
+
+### Channel reach (consumer ADR-0052)
+
+HTTP API: the new parameter and its two `400`s, and byte order on PostgreSQL. Host MCP facet:
+`list_objects` sends the prefix's head to the server, matches a tail locally, and returns the host's
+refusal as a tool error. verbsmith bridge: the same split where the token is advertised, the
+bridge-side filter elsewhere, the same rows either way. `plugins/` skills: the `restact-data-plane`
+listing cheat-sheet (`references/listing-and-sse.md`) and its `SKILL.md` gain the parameter, the
+trailing-`/` rule and the gating rule; `docs/http-api.md` is their canonical source, so
+`plugins/tools/sources.lock` is re-blessed. Verb tier: unchanged except PostgreSQL order (L7) and the
+diagnostics (L6). JS and Python runners: unchanged.
+
+### Residual risk
+
+- **Whole-segment probing.** The `/` rule narrows the timing channel to whole segments; it does not
+  close it. A caller who guesses a full segment path such as `vault/alice/` can time that request
+  against one it knows to be empty and learn whether unreadable rows sit below `vault/alice`, and
+  roughly how many. It learns nothing about a name it does not guess, and it cannot test a leaf:
+  `vault/alice/` never matches `vault/alice` itself, so an object with no children shows up only in
+  its parent's total. Common names (users, tenants, dates) stay open to a dictionary attack at one
+  request per guess, for anyone who can read the listing.
+- **The count residual holds per segment.** ADR-0071's A6 still applies under a prefix: an empty
+  page that carries a token says "at least 10 000 candidates you cannot read under this prefix", and
+  repeated paging counts them to within 10 000.
+- **Who could already do this.** Before this amendment both channels were open, at character
+  granularity, to anyone able to deploy a verb with the `object` grant, through `obj.query`, and they
+  still are. With no auth configured anyone may deploy (M3), so on such a host the `/` rule slows a
+  determined prober but does not stop one. This ADR's Consequences posture applies: a host that
+  exposes the listing to untrusted callers enables auth, non-public read ACLs and rate limiting.
+- With `filter`, a prefix narrows the probe further; the filter matches readable values only.
+- On Mem and Fs, a path that contains U+0000 cannot be reached by a prefix that includes the NUL,
+  only under a shorter prefix.
+- A token from an unprefixed walk is refused if the client adds `prefix` part-way through; the client
+  restarts the walk. verbsmith can hit this once, when a host gains the token between two calls.
+
+### References
+
+ADR-0023, ADR-0037, ADR-0038, ADR-0052, ADR-0053, ADR-0055, ADR-0071 (restact#291 amendment),
+ADR-0092; draft §Object collection listing, §Collections, Security Considerations; restact#291,
+restact#378, restact#380, restact#456, restact#458; stackumi#690; verbsmith `mcp/SPEC-GAPS.md` (j);
+research memo A (`spec/decisions/board/research-memo-A.md`).

@@ -12,6 +12,10 @@
 //! object's selected **readable** values into a `values` map. Both reuse the same
 //! `object_get` per-property read ACL the data plane enforces, so projection can
 //! never surface a value `GET /v1/<obj>` would withhold (ADR-0038).
+//!
+//! `prefix=<P>` (feature `object-listing-prefix`, ADR-0028 amendment) narrows the
+//! listing to paths that begin with P. P is empty or ends in `/`; anything else, or a P
+//! no listable path can begin with, is `400 invalid-input`. The page token is bound to P.
 
 use super::*;
 
@@ -46,7 +50,9 @@ impl EqFilter {
 /// `GET /v1` — list the objects that have stored data and are readable by
 /// `principal`, paginated (AIP-158). Response:
 /// `{ "objects": [ { "path": <str>, "properties": <n>, "values"?: {…} }, … ], "nextPageToken"?: <str> }`,
-/// sorted by path (`object_paths` is sorted).
+/// sorted by path (`object_paths` is sorted). An optional `prefix` (a string that is empty or
+/// ends in '/', matched code point by code point, bound into the page token) narrows the
+/// candidates to the objects under it (feature `object-listing-prefix`).
 ///
 /// An object is included only when `object_get` returns a **non-empty** readable
 /// map for this caller — the same per-property read ACL the data plane enforces —
@@ -66,6 +72,7 @@ pub(crate) fn list_objects_op(
     page_token: Option<&str>,
     filter: Option<&str>,
     read_mask: Option<&str>,
+    prefix: Option<&str>,
 ) -> Response {
     let limit = page_size.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE);
 
@@ -85,6 +92,30 @@ pub(crate) fn list_objects_op(
         },
         None => None,
     };
+    // The optional path prefix (ADR-0028 amendment, restact#456): empty, or a string ending
+    // in '/' that could begin some addressable object path. The refusal text never carries
+    // the value (attacker-controlled).
+    let prefix = prefix.unwrap_or("");
+    if !prefix.is_empty() {
+        if !prefix.ends_with('/') {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "prefix must be empty or end in '/'".into(),
+                "",
+            );
+        }
+        if prefix.contains('\0')
+            || !crate::wasm_exec::is_addressable_object_path(prefix.strip_suffix('/').unwrap_or(prefix))
+        {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "invalid-input",
+                "prefix cannot begin any object path (a leading '/', an empty segment, a segment starting with '@', or U+0000)".into(),
+                "",
+            );
+        }
+    }
     // The projection mask: a comma-separated set of property names (AIP-161).
     let mask: Option<Vec<String>> = read_mask.map(|m| {
         m.split(',')
@@ -99,7 +130,7 @@ pub(crate) fn list_objects_op(
     // `pageToken` is the first page (AIP-158).
     let token = page_token.filter(|t| !t.is_empty());
     let predicate = eq.as_ref().map(|f| (f.key.as_str(), f.value.as_str()));
-    let (rows, next) = match state.exec.query_objects("", None, false, predicate, limit, token, principal) {
+    let (rows, next) = match state.exec.query_objects(prefix, None, false, predicate, limit, token, principal) {
         Ok(r) => r,
         Err(crate::PageTokenError::Refused) => {
             return problem(

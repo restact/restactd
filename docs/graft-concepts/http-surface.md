@@ -41,7 +41,7 @@ request's principal ONCE, before the handler runs — ADR-0094 amendment A1), an
 - `management.rs` — `POST /v1/modules` upload and the `:verb/{code,policy,meta,props}` plane.
 - `data_plane.rs` — the bare-object noun `GET`/`PUT`/`PATCH`/`DELETE /v1/<obj>`, accessor-verb
   dispatch, lifecycle hooks under registrant authority.
-- `object_list.rs` — `GET /v1`, ACL-filtered (listing ⊆ readable), paginated.
+- `object_list.rs` — `GET /v1`, ACL-filtered (listing ⊆ readable), paginated, with an optional `prefix` ending in `/`.
 - `registrations.rs` — `/v1/schedules` and `/v1/subscriptions` plus their firing loops.
 - `egress.rs` — the mediated outbound call (`RouteContext::mediated_call`, ADR-0094), the only
   caller of `SecretsBackend::resolve()`.

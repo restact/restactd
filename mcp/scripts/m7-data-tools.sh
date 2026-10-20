@@ -127,6 +127,30 @@ run_data_tools_round() {
     bad "list_objects prefix=library/book ($BODY)"
   fi
 
+  # restact#456: a terminated prefix narrows server-side, so a one-row page is the first row
+  # UNDER the prefix (library/author/1 sorts first and must not empty the page).
+  mcp_req tools/call "$(jq -nc '{name:"list_objects", arguments:{prefix:"library/book/", pageSize:1}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError != true
+      and ([.result.structuredContent.objects[].path] == ["library/book/1"])
+    ' >/dev/null 2>&1; then
+    ok "list_objects prefix=library/book/ pageSize=1: exactly [library/book/1]"
+  else
+    bad "list_objects prefix=library/book/ pageSize=1 ($BODY)"
+  fi
+
+  # A prefix the host refuses surfaces as a tool error that does not echo the prefix.
+  for refused in "/x/" "a//"; do
+    mcp_req tools/call "$(jq -nc --arg p "$refused" '{name:"list_objects", arguments:{prefix:$p}}')"
+    if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e --arg p "$refused" '
+        .result.isError == true and ((.result | tojson | contains($p)) | not)
+      ' >/dev/null 2>&1; then
+      ok "list_objects prefix=$refused: refused as a tool error, prefix not echoed"
+    else
+      bad "list_objects prefix=$refused refusal ($BODY)"
+    fi
+  done
+
   # -- (d) delete_object removes it ----------------------------------------------------------------
 
   mcp_req tools/call "$(jq -nc '{name:"delete_object", arguments:{path:"library/book/1"}}')"

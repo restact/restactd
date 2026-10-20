@@ -42,8 +42,8 @@
 //! (the `[guest …]` line's route), `lib.rs:2527-2528` (`access` path and
 //! subject), `secrets.rs:699-700` (`secrets-audit` path and principal),
 //! `egress.rs:1530`/`llm.rs:757` (the audit lines, `escape_for_audit`), and
-//! `data.rs:839`/`:918` (`prefix={prefix:?}` -- Debug quoting turns a raw
-//! newline into `\n`, so no line can be forged; F-2 is about their `{e}`).
+//! `data.rs:839`/`:918` (they log `plane=listing|query`, never the prefix,
+//! ADR-0028 L6; F-2 is about their `{e}`).
 //!
 //! Host-only values (operator env, fixed text, counts, server ids -- no
 //! caller byte reaches them): `bootstrap.rs` (routes and `docs/{stem}` from
@@ -2656,7 +2656,7 @@ fn seeded_store(path: &str, content: &[u8]) -> tempfile::TempDir {
     dir
 }
 
-const STORE_ERROR_LISTING: &str = r#"restact.query store_error prefix="" err="#;
+const STORE_ERROR_LISTING: &str = r#"restact.query store_error plane=listing err="#;
 
 /// `data.rs:839` on the `GET /v1` listing: absent from stderr and from the
 /// HTTP body; the `store_error` line itself is the presence control.
@@ -2724,7 +2724,7 @@ fn verb_query_store_error(content: &[u8], sentinel: &str) {
     assert_absent_with_presence(
         &stderr,
         sentinel,
-        r#"restact.query store_error prefix="f2/" err="#,
+        r#"restact.query store_error plane=query err="#,
         false,
     );
 }

@@ -261,6 +261,7 @@ impl HostClient {
         page_token: Option<&str>,
         filter: Option<&str>,
         read_mask: Option<&str>,
+        prefix: Option<&str>,
         ctx: &CallCtx<'_>,
     ) -> anyhow::Result<Invocation> {
         let url = format!("{}/v1", self.base_url);
@@ -278,6 +279,10 @@ impl HostClient {
         }
         if let Some(mask) = read_mask {
             params.push(("read_mask", mask.to_string()));
+        }
+        // `object-listing-prefix` (ADR-0028 amendment L10): the head, form-encoded.
+        if let Some(prefix) = prefix {
+            params.push(("prefix", prefix.to_string()));
         }
         let request = self.client.get(&url).query(&params);
         self.execute(request, ctx).await
@@ -739,20 +744,22 @@ impl HostCall<'_> {
         page_size: Option<u32>,
         page_token: Option<&str>,
     ) -> anyhow::Result<Invocation> {
-        self.list_objects_query(page_size, page_token, None, None)
+        self.list_objects_query(page_size, page_token, None, None, None)
             .await
     }
 
-    /// `list_objects` with the M9 `filter`/`read_mask` query parameters.
+    /// `list_objects` with the M9 `filter`/`read_mask` query parameters and the
+    /// `object-listing-prefix` `prefix` (the head only; callers check the token).
     pub async fn list_objects_query(
         &self,
         page_size: Option<u32>,
         page_token: Option<&str>,
         filter: Option<&str>,
         read_mask: Option<&str>,
+        prefix: Option<&str>,
     ) -> anyhow::Result<Invocation> {
         self.host
-            .list_objects(page_size, page_token, filter, read_mask, &self.ctx())
+            .list_objects(page_size, page_token, filter, read_mask, prefix, &self.ctx())
             .await
     }
 
@@ -1416,6 +1423,24 @@ mod tests {
         let captured = handle.await.unwrap();
         assert_eq!(captured.method, "GET");
         assert_eq!(captured.path, "/v1");
+    }
+
+    #[tokio::test]
+    async fn list_objects_query_encodes_prefix() {
+        let body: &'static [u8] = br#"{"objects":[]}"#;
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        host.with_bearer(None)
+            .list_objects_query(None, None, None, None, Some("ws/a b&c/"))
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "GET");
+        assert!(
+            captured.path.contains("prefix=ws%2Fa+b%26c%2F"),
+            "path was {}",
+            captured.path
+        );
     }
 
     #[tokio::test]
