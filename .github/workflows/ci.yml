@@ -592,8 +592,7 @@ jobs:
       # the two database_url_bogus tests in host/tests/adr0100_b6_c6_lib_boot.rs.
       - name: DB-free unit tests that exist only under --features postgres
         # umask 022: the self-hosted runner image's ambient umask is 002, and the
-        # adr0100_b6_c6_lib_boot integration binary (and others) build secrets dirs with a
-        # bare tempdir() that lands at 0775, which secrets.rs refuses (restact#500).
+        # integration binaries' bare tempdir()s land at 0775, which the host refuses (restact#500).
         run: 'umask 022 && cargo test -p restactd --features postgres --lib --test adr0100_b6_c6_lib_boot -- pg:: publish_local_fans_out export_filter_admits_the_cluster_2_store_pg_target database_url_bogus'
       # ADR-0109 U1: the grants tests (host/src/grants_tests.rs) add a PostgreSQL leg when the
       # feature is on AND a database is named; without the URL that leg prints SKIP and passes,
@@ -684,7 +683,7 @@ jobs:
         run: bash scripts/build-js-runner.sh
       - name: host tests (--features otel, JS required)
         # umask 022: the runner image's ambient umask is 002 and the integration binaries
-        # build secrets dirs with a bare tempdir() (0775, refused by secrets.rs); restact#500.
+        # use bare tempdir()s (0775, refused by the host); restact#500.
         run: umask 022 && RESTACT_REQUIRE_JS=1 cargo test -p restactd --features otel --no-fail-fast
       - name: cpu throttling probe (end)
         if: always()

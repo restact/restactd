@@ -5895,7 +5895,7 @@ mod tests {
     /// `op=rotate` but carries `restamped=true` in its audit line.
     #[test]
     fn secret_mount_put_rule2_stamp_is_refused_for_a_non_owner_and_audited_restamped_for_the_owner() {
-        let lines = capture_audit_lines(2, || {
+        let lines = capture_audit_lines(|| {
             let (exec, backend) = exec_secrets();
             seed(&exec, MOUNT_PATH, "bob", &[]); // legacy slot planted by bob
             let err = exec
@@ -5929,7 +5929,7 @@ mod tests {
     /// Run `f` (which builds its OWN fresh executor) under a scoped capture and
     /// return every `secrets-audit:` line. `CaptureLayer::new()` keeps tracing's
     /// callsite registry in many-dispatcher mode, so no attempt is retried (restact#339).
-    fn capture_audit_lines(_expected: usize, f: impl Fn()) -> Vec<String> {
+    fn capture_audit_lines(f: impl Fn()) -> Vec<String> {
         use tracing_subscriber::layer::SubscriberExt;
         let layer = crate::telemetry::test_capture::CaptureLayer::new();
         let guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer.clone()));
@@ -5949,7 +5949,7 @@ mod tests {
     /// `op=create`.
     #[test]
     fn secret_mount_put_audit_op_is_create_for_birth_and_rotate_after() {
-        let lines = capture_audit_lines(2, || {
+        let lines = capture_audit_lines(|| {
             let (exec, _backend) = exec_secrets();
             exec.secret_mount_put(MOUNT_PATH, &alice(), Zeroizing::new(b"v1".to_vec()), BTreeMap::new())
                 .expect("create");
