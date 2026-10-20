@@ -5483,6 +5483,144 @@ mod m9_verb_admin_tests {
         }
     }
 
+    /// Discovery advertises `features`; `GET /v1` answers with `paths` as the page.
+    async fn listing_host(features: &'static [&'static str], paths: &'static [&'static str]) -> MockHost {
+        mock_router(move |req| {
+            let path = req.path.split('?').next().unwrap_or("");
+            match (req.method.as_str(), path) {
+                ("GET", p) if p == DISCOVERY => {
+                    json_reply(200, &json!({"service": {"features": features}, "verbs": []}))
+                }
+                ("GET", "/v1") => {
+                    let objects: Vec<Value> = paths
+                        .iter()
+                        .map(|p| json!({"path": p, "properties": 1}))
+                        .collect();
+                    json_reply(200, &json!({"objects": objects}))
+                }
+                _ => json_reply(200, &json!({})),
+            }
+        })
+        .await
+    }
+
+    fn listed_paths(result: &CallToolResult) -> Vec<String> {
+        sc(result)["objects"]
+            .as_array()
+            .expect("objects array")
+            .iter()
+            .map(|o| o["path"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn list_request(host: &MockHost) -> crate::host::mock::CapturedRequest {
+        let reqs: Vec<_> = host
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "GET" && r.path.split('?').next() == Some("/v1"))
+            .collect();
+        assert_eq!(reqs.len(), 1, "exactly one GET /v1: {:?}", sent(host));
+        reqs.into_iter().next().unwrap()
+    }
+
+    fn discovery_fetches(host: &MockHost) -> usize {
+        host.requests()
+            .iter()
+            .filter(|r| r.method == "GET" && r.path == DISCOVERY)
+            .count()
+    }
+
+    const LISTING_ADVERTISED: &[&str] = &["object-listing", "object-query", "object-listing-prefix"];
+    const LISTING_PLAIN: &[&str] = &["object-listing", "object-query"];
+
+    /// ADR-0028 amendment L10: on a host advertising `object-listing-prefix` the head of
+    /// the prefix (through its last `/`) is sent as `prefix=`; with no tail the bridge
+    /// does not filter a second time.
+    #[tokio::test]
+    async fn list_objects_prefix_is_sent_when_the_host_advertises_it() {
+        let host = listing_host(LISTING_ADVERTISED, &["ws/a", "zz/b"]).await;
+        let srv = server(&host.url, true, true);
+        let result = bounded(srv.call_builtin_data_tool_impl(
+            tools::LIST_OBJECTS_TOOL_NAME,
+            args(json!({"prefix": "ws/"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        let req = list_request(&host);
+        assert!(req.path.contains("prefix=ws%2F"), "path was {}", req.path);
+        assert_eq!(listed_paths(&result), vec!["ws/a", "zz/b"]);
+    }
+
+    #[tokio::test]
+    async fn list_objects_prefix_tail_is_matched_bridge_side() {
+        let host = listing_host(LISTING_ADVERTISED, &["ws/a1", "ws/b", "zz/c"]).await;
+        let srv = server(&host.url, true, true);
+        let result = bounded(srv.call_builtin_data_tool_impl(
+            tools::LIST_OBJECTS_TOOL_NAME,
+            args(json!({"prefix": "ws/a"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        let req = list_request(&host);
+        assert!(req.path.contains("prefix=ws%2F"), "path was {}", req.path);
+        assert_eq!(listed_paths(&result), vec!["ws/a1"]);
+    }
+
+    #[tokio::test]
+    async fn list_objects_unterminated_prefix_sends_no_prefix() {
+        let host = listing_host(LISTING_ADVERTISED, &["ws/a", "wsx/b", "zz/c"]).await;
+        let srv = server(&host.url, true, true);
+        let result = bounded(srv.call_builtin_data_tool_impl(
+            tools::LIST_OBJECTS_TOOL_NAME,
+            args(json!({"prefix": "ws"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(discovery_fetches(&host), 0, "{:?}", sent(&host));
+        let req = list_request(&host);
+        assert!(!req.path.contains("prefix="), "path was {}", req.path);
+        assert_eq!(listed_paths(&result), vec!["ws/a", "wsx/b"]);
+    }
+
+    #[tokio::test]
+    async fn list_objects_prefix_stays_bridge_side_without_the_token() {
+        let host = listing_host(LISTING_PLAIN, &["ws/a", "zz/b"]).await;
+        let srv = server(&host.url, true, true);
+        let result = bounded(srv.call_builtin_data_tool_impl(
+            tools::LIST_OBJECTS_TOOL_NAME,
+            args(json!({"prefix": "ws/"})),
+            None,
+        ))
+        .await
+        .unwrap();
+        let req = list_request(&host);
+        assert!(!req.path.contains("prefix="), "path was {}", req.path);
+        assert_eq!(listed_paths(&result), vec!["ws/a"]);
+    }
+
+    /// Pins today's behaviour (passes before the change): a plain listing costs no
+    /// discovery round trip, and stays that way.
+    #[tokio::test]
+    async fn list_objects_without_prefix_does_not_discover() {
+        let host = listing_host(LISTING_ADVERTISED, &["ws/a", "zz/b"]).await;
+        let srv = server(&host.url, true, true);
+        let result = bounded(srv.call_builtin_data_tool_impl(
+            tools::LIST_OBJECTS_TOOL_NAME,
+            args(json!({})),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(discovery_fetches(&host), 0, "{:?}", sent(&host));
+        let req = list_request(&host);
+        assert!(!req.path.contains("prefix="), "path was {}", req.path);
+        assert_eq!(listed_paths(&result), vec!["ws/a", "zz/b"]);
+    }
+
     /// The bridge offers no ownership transfer (the web UI has none either): an `owner` key
     /// in the policy body is a clear tool error and nothing is sent.
     #[tokio::test]

@@ -3198,6 +3198,88 @@ hook_pg_case!(hook_owner_replace_and_rollback_pg, hook_owner_may_replace_and_rol
 #[cfg(feature = "postgres")]
 hook_pg_case!(hook_control_plain_verb_unchanged_pg, plain_verb_write_grantee_unchanged);
 
+/// restact#378 / ADR-0028 amendment L7: PostgreSQL pages come back in BYTE order, as Mem and
+/// Fs do. The `postgres:16` image's `en_US.utf8` collation orders case- and
+/// punctuation-insensitively, so `ws-a` would land between `WS/a` and `ws/1`.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_lp_listing_is_byte_ordered() {
+    let Some(st) = pg_auth_state() else {
+        assert!(
+            std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+            "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+        );
+        eprintln!("SKIP pg_lp_listing_is_byte_ordered: RESTACT_DATABASE_URL unset");
+        return;
+    };
+    let tag = pg_tag();
+    let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
+    // (path as written in the URL, path as listed)
+    let rows: [(&str, String); 6] = [
+        ("WS/a", format!("{tag}/WS/a")),
+        ("ws-a", format!("{tag}/ws-a")),
+        ("ws/1", format!("{tag}/ws/1")),
+        ("ws/A", format!("{tag}/ws/A")),
+        ("ws/a", format!("{tag}/ws/a")),
+        ("ws/%C3%A9", format!("{tag}/ws/\u{e9}")),
+    ];
+    for (url_tail, _) in &rows {
+        let s = put_json_as(&st, &format!("/v1/{tag}/{url_tail}"), &alice, br#"{"k":"v"}"#).await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "seed {url_tail}");
+    }
+    let want: Vec<String> = rows.iter().map(|(_, p)| p.clone()).collect();
+    let mut sorted = want.clone();
+    sorted.sort();
+    assert_eq!(want, sorted, "fixture is in byte order");
+
+    // Collect first, delete always, assert after: the shared database must be left as found.
+    let mut results: Vec<(String, Vec<String>)> = Vec::new();
+    let (s, b) = get_as(&st, &format!("/v1?prefix={tag}/"), &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    results.push(("whole listing".into(), listing_paths(&b)));
+
+    let mut walked: Vec<String> = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..10 {
+        let uri = match &token {
+            None => format!("/v1?prefix={tag}/&pageSize=2"),
+            Some(t) => format!("/v1?prefix={tag}/&pageSize=2&pageToken={t}"),
+        };
+        let (s, b) = get_as(&st, &uri, &alice).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        walked.extend(listing_paths(&b));
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        match v["nextPageToken"].as_str() {
+            Some(t) => token = Some(t.to_string()),
+            None => break,
+        }
+    }
+    results.push(("pageSize=2 walk".into(), walked));
+
+    let (s, b) = get_as(&st, &format!("/v1?prefix={tag}/ws/"), &alice).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    results.push(("ws/ subtree".into(), listing_paths(&b)));
+
+    for (url_tail, _) in &rows {
+        let s = delete_as(&st, &format!("/v1/{tag}/{url_tail}"), &alice).await;
+        assert!(s.is_success(), "cleanup {url_tail}: {s}");
+    }
+
+    assert_eq!(results[0].1, want, "{}", results[0].0);
+    assert_eq!(results[1].1, want, "{}", results[1].0);
+    let ws_sub: Vec<String> = want.iter().filter(|p| p.contains("/ws/")).cloned().collect();
+    assert_eq!(
+        ws_sub,
+        [
+            format!("{tag}/ws/1"),
+            format!("{tag}/ws/A"),
+            format!("{tag}/ws/a"),
+            format!("{tag}/ws/\u{e9}")
+        ]
+    );
+    assert_eq!(results[2].1, ws_sub, "{} excludes ws-a", results[2].0);
+}
+
 /// D5 — a rollback on an invoker-granted verb is refused to a non-owner
 /// write-grantee, mirroring ADR-0084's D3 extension of the same rule.
 #[tokio::test]

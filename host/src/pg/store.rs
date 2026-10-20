@@ -1272,4 +1272,272 @@ mod tests {
             wrong.join("\n")
         );
     }
+
+    // ---- restact#378 / #456: byte-order range scan and keyset (ADR-0028 amendment L7) ----
+
+    use super::{build_query, prefix_upper_bound, BindValue};
+    use crate::store::{Cursor, Query};
+
+    #[test]
+    fn lp_upper_bound() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("ws/", Some("ws0")),
+            ("", None),
+            ("a", Some("b")),
+            ("a\u{10FFFF}", Some("b")),
+            ("\u{10FFFF}", None),
+            ("a\u{D7FF}", Some("a\u{E000}")),
+            ("é", Some("ê")),
+        ];
+        for (input, want) in cases {
+            assert_eq!(
+                prefix_upper_bound(input).as_deref(),
+                *want,
+                "prefix_upper_bound({input:?})"
+            );
+        }
+    }
+
+    /// The highest `$n` placeholder in `sql`.
+    fn highest_placeholder(sql: &str) -> usize {
+        let b = sql.as_bytes();
+        let mut max = 0usize;
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'$' {
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    max = max.max(sql[i + 1..j].parse().unwrap());
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        max
+    }
+
+    #[test]
+    fn lp_sql_is_bytewise() {
+        let path_order = Query {
+            prefix: "ws/".to_string(),
+            limit: 51,
+            cursor: Some(Cursor::new("ws/5", "ws/5")),
+            ..Default::default()
+        };
+        let prop_desc = Query {
+            prefix: "ws/".to_string(),
+            order_by: Some("k".to_string()),
+            descending: true,
+            predicate: Some(("p".to_string(), "v".to_string())),
+            limit: 51,
+            cursor: Some(Cursor::new("m", "ws/5")),
+        };
+        for (label, q) in [("path order", &path_order), ("property order desc", &prop_desc)] {
+            let built = build_query(q);
+            let sql = &built.sql;
+            assert!(!sql.to_uppercase().contains("LIKE"), "{label}: {sql}");
+            let range = sql.contains("~>=~") && sql.contains("~<~");
+            let c_range = sql.contains("COLLATE \"C\"");
+            assert!(range || c_range, "{label}: prefix must be a byte range: {sql}");
+            let dir = if q.descending { "USING ~>~" } else { "USING ~<~" };
+            assert!(
+                sql.contains(dir) || sql.contains("COLLATE \"C\""),
+                "{label}: bytewise order expected: {sql}"
+            );
+            assert!(
+                !sql.contains(") > (") && !sql.contains(") < ("),
+                "{label}: no row comparison (it uses the database collation): {sql}"
+            );
+            assert_eq!(
+                built.binds.len(),
+                highest_placeholder(sql),
+                "{label}: a placeholder per bind: {sql}"
+            );
+            assert!(
+                matches!(built.binds.last(), Some(BindValue::Int(51))),
+                "{label}: LIMIT is the last bind, never inlined: {:?} / {sql}",
+                built.binds
+            );
+        }
+        // An empty prefix has no prefix predicate at all.
+        let none = build_query(&Query { limit: 51, ..Default::default() });
+        assert!(!none.sql.to_uppercase().contains("LIKE"), "{}", none.sql);
+        assert!(!none.sql.contains("~>=~"), "{}", none.sql);
+        assert_eq!(none.binds.len(), highest_placeholder(&none.sql), "{}", none.sql);
+    }
+
+    /// Every node of a `FORMAT JSON` plan tree, depth first.
+    fn plan_nodes<'a>(node: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+        out.push(node);
+        if let Some(children) = node.get("Plans").and_then(|p| p.as_array()) {
+            for c in children {
+                plan_nodes(c, out);
+            }
+        }
+    }
+
+    fn sql_literal(b: &BindValue) -> String {
+        match b {
+            BindValue::Text(t) => format!("'{}'", t.replace('\'', "''")),
+            BindValue::Int(n) => n.to_string(),
+        }
+    }
+
+    fn sql_type(b: &BindValue) -> &'static str {
+        match b {
+            BindValue::Text(_) => "text",
+            BindValue::Int(_) => "int8",
+        }
+    }
+
+    /// Seed a throwaway table state inside the open transaction on `conn`, then PREPARE and
+    /// EXPLAIN each query under a forced generic plan. Returns the plans; the caller rolls back.
+    async fn lp_plans(
+        conn: &mut sqlx::PgConnection,
+        tag: &str,
+        queries: &[Query],
+    ) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+        use sqlx::Row;
+        sqlx::raw_sql("BEGIN").execute(&mut *conn).await?;
+        let seed = format!(
+            "INSERT INTO object_attrs (object_path, attrs) \
+               SELECT '{tag}/f/' || n, '{{}}'::jsonb FROM generate_series(1, 2000) n; \
+             INSERT INTO object_attrs (object_path, attrs) \
+               SELECT '{tag}/ws/' || n, '{{}}'::jsonb FROM generate_series(1, 5) n"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(seed)).execute(&mut *conn).await?;
+        sqlx::raw_sql("ANALYZE object_attrs").execute(&mut *conn).await?;
+        sqlx::raw_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::raw_sql("SET LOCAL enable_seqscan = off").execute(&mut *conn).await?;
+        let mut plans = Vec::new();
+        for (i, q) in queries.iter().enumerate() {
+            let built = build_query(q);
+            let name = format!("lp_{}_{i}", tag.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+            let types: Vec<&str> = built.binds.iter().map(sql_type).collect();
+            let lits: Vec<String> = built.binds.iter().map(sql_literal).collect();
+            let prepare = format!("PREPARE {name}({}) AS {}", types.join(", "), built.sql);
+            sqlx::raw_sql(sqlx::AssertSqlSafe(prepare)).execute(&mut *conn).await?;
+            let explain =
+                format!("EXPLAIN (FORMAT JSON) EXECUTE {name}({})", lits.join(", "));
+            let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(explain)).fetch_all(&mut *conn).await?;
+            let plan: serde_json::Value = rows[0].try_get(0)?;
+            plans.push(plan);
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DEALLOCATE {name}")))
+                .execute(&mut *conn)
+                .await?;
+        }
+        Ok(plans)
+    }
+
+    /// restact#378: under a GENERIC plan (what a prepared statement degrades to after five
+    /// executions) the prefix must still be an index range on `object_attrs`, and the index
+    /// must supply the path order. On the old `LIKE $1` SQL the generic plan walks the primary
+    /// key with a `Filter`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pg_lp_prefix_range_keeps_the_index_under_a_generic_plan() {
+        use sqlx::Connection;
+        let Some(url) = std::env::var("RESTACT_DATABASE_URL").ok().filter(|s| !s.is_empty())
+        else {
+            assert!(
+                std::env::var("RESTACT_TEST_REQUIRE_PG").is_err(),
+                "RESTACT_TEST_REQUIRE_PG is set but RESTACT_DATABASE_URL is not"
+            );
+            eprintln!(
+                "SKIP pg_lp_prefix_range_keeps_the_index_under_a_generic_plan: \
+                 RESTACT_DATABASE_URL unset"
+            );
+            return;
+        };
+        std::env::set_var("RESTACT_PG_ALLOW_PLAINTEXT", "1");
+        // Run the migrations once (creates the table and its indexes).
+        let _pg = crate::pg::connect(&url).expect("connect postgres");
+        let tag = format!(
+            "lp{}x{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let ws = format!("{tag}/ws/");
+        let qa = Query { prefix: ws.clone(), limit: 51, ..Default::default() };
+        let qb = Query {
+            prefix: ws.clone(),
+            limit: 51,
+            cursor: Some(Cursor::new(format!("{tag}/ws/1"), format!("{tag}/ws/1"))),
+            ..Default::default()
+        };
+        let qc = Query {
+            prefix: ws.clone(),
+            order_by: Some("k".to_string()),
+            limit: 51,
+            ..Default::default()
+        };
+        for (label, q) in [("a", &qa), ("b", &qb), ("c", &qc)] {
+            assert!(
+                matches!(build_query(q).binds.last(), Some(BindValue::Int(51))),
+                "({label}) LIMIT must be bound as $n, never inlined"
+            );
+        }
+        let mut conn = sqlx::PgConnection::connect(&url).await.expect("connect");
+        let result = lp_plans(&mut conn, &tag, &[qa, qb, qc]).await;
+        // Always roll back: the shared CI database must not keep these rows.
+        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut conn).await;
+        let plans = result.expect("seed + explain");
+
+        for (i, (label, plan)) in ["a", "b", "c"].iter().zip(&plans).enumerate() {
+            let root = plan
+                .get(0)
+                .and_then(|p| p.get("Plan"))
+                .unwrap_or_else(|| panic!("({label}) unexpected EXPLAIN shape: {plan}"));
+            let mut nodes = Vec::new();
+            plan_nodes(root, &mut nodes);
+            let rel: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.get("Relation Name").and_then(|r| r.as_str()) == Some("object_attrs"))
+                .collect();
+            assert_eq!(rel.len(), 1, "({label}) one object_attrs node: {plan}");
+            let node = rel[0];
+            let node_type = node["Node Type"].as_str().unwrap_or("");
+            // The index node: the scan itself, or (variant c only) the Bitmap Index Scan child
+            // of a Bitmap Heap Scan.
+            let index_node: &serde_json::Value = match node_type {
+                "Index Scan" | "Index Only Scan" => node,
+                "Bitmap Heap Scan" if i == 2 => nodes
+                    .iter()
+                    .find(|n| n["Node Type"] == "Bitmap Index Scan")
+                    .unwrap_or_else(|| panic!("({label}) bitmap heap without index: {plan}")),
+                other => panic!("({label}) object_attrs read as {other}, not an index scan: {plan}"),
+            };
+            let index = index_node["Index Name"].as_str().unwrap_or("");
+            assert!(
+                index == "object_attrs_path_pattern" || index == "object_attrs_path_c",
+                "({label}) index {index:?}: {plan}"
+            );
+            let cond = index_node["Index Cond"].as_str().unwrap_or("");
+            let pattern_range = cond.contains("~>=~") && cond.contains("~<~");
+            let c_range = cond.contains(">=") && cond.contains('<') && cond.contains("\"C\"");
+            assert!(pattern_range || c_range, "({label}) Index Cond lacks the range: {cond:?} / {plan}");
+            if i < 2 {
+                let filter = node.get("Filter").and_then(|f| f.as_str()).unwrap_or("");
+                assert!(
+                    !filter.contains("object_path"),
+                    "({label}) the prefix must not be a Filter: {filter:?} / {plan}"
+                );
+                assert!(
+                    nodes.iter().all(|n| {
+                        let t = n["Node Type"].as_str().unwrap_or("");
+                        t != "Sort" && t != "Incremental Sort"
+                    }),
+                    "({label}) the index must supply the order, no Sort: {plan}"
+                );
+            }
+        }
+    }
 }

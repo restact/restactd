@@ -1419,6 +1419,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_objects_query_encodes_prefix() {
+        let body: &'static [u8] = br#"{"objects":[]}"#;
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        host.with_bearer(None)
+            .list_objects_query(None, None, None, None, Some("ws/a b&c/"))
+            .await
+            .unwrap();
+        let captured = handle.await.unwrap();
+        assert_eq!(captured.method, "GET");
+        assert!(
+            captured.path.contains("prefix=ws%2Fa+b%26c%2F"),
+            "path was {}",
+            captured.path
+        );
+    }
+
+    #[tokio::test]
     async fn list_objects_encodes_page_size_and_token() {
         let body: &'static [u8] = br#"{"objects":[]}"#;
         let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;

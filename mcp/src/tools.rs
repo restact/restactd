@@ -2665,6 +2665,7 @@ mod tests {
                 page_token: Some("tok".to_string()),
                 ..Default::default()
             },
+            false,
         )
         .await
         .unwrap();
@@ -2695,9 +2696,40 @@ mod tests {
                 page_token: None,
                 ..Default::default()
             },
+            false,
         )
         .await
         .unwrap();
+        let structured = result.structured_content.unwrap();
+        let objects = structured.get("objects").and_then(Value::as_array).unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0]["path"], "library/book/1");
+    }
+
+    #[tokio::test]
+    async fn list_objects_impl_sends_the_head_and_filters_the_tail() {
+        let body: &'static [u8] = br#"{"objects":[
+            {"path":"library/author/1","properties":1},
+            {"path":"library/book/1","properties":1}
+        ]}"#;
+        let (url, handle) = mock_once(200, "content-type: application/json\r\n", body).await;
+        let host = HostClient::new(&url, None).unwrap();
+        let result = list_objects_impl(
+            &host.with_bearer(None),
+            ListObjectsArgs {
+                prefix: Some("library/b".to_string()),
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        let captured = handle.await.unwrap();
+        assert!(
+            captured.path.contains("prefix=library%2F"),
+            "path was {}",
+            captured.path
+        );
         let structured = result.structured_content.unwrap();
         let objects = structured.get("objects").and_then(Value::as_array).unwrap();
         assert_eq!(objects.len(), 1);
@@ -2710,7 +2742,7 @@ mod tests {
         let (url, _handle) =
             mock_once(403, "content-type: application/problem+json\r\n", body).await;
         let host = HostClient::new(&url, None).unwrap();
-        let result = list_objects_impl(&host.with_bearer(None), ListObjectsArgs::default())
+        let result = list_objects_impl(&host.with_bearer(None), ListObjectsArgs::default(), false)
             .await
             .unwrap();
         assert_eq!(result.is_error, Some(true));

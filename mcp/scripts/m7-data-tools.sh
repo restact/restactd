@@ -127,6 +127,18 @@ run_data_tools_round() {
     bad "list_objects prefix=library/book ($BODY)"
   fi
 
+  # restact#456: a terminated prefix narrows server-side, so a one-row page is the first row
+  # UNDER the prefix (library/author/1 sorts first and must not empty the page).
+  mcp_req tools/call "$(jq -nc '{name:"list_objects", arguments:{prefix:"library/book/", pageSize:1}}')"
+  if [ -z "$MCP_ERR" ] && printf '%s' "$BODY" | jq -e '
+      .result.isError != true
+      and ([.result.structuredContent.objects[].path] == ["library/book/1"])
+    ' >/dev/null 2>&1; then
+    ok "list_objects prefix=library/book/ pageSize=1: exactly [library/book/1]"
+  else
+    bad "list_objects prefix=library/book/ pageSize=1 ($BODY)"
+  fi
+
   # -- (d) delete_object removes it ----------------------------------------------------------------
 
   mcp_req tools/call "$(jq -nc '{name:"delete_object", arguments:{path:"library/book/1"}}')"
