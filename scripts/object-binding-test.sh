@@ -152,7 +152,7 @@ fresh_key_gate() {
   code "[$L] root owner deploys ws/{id}:pageView -> 201" 201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:pageView&kind=action&exec=public&$WALL"
   code "[$L] bob's wildcard on the same root -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}:evilView&kind=action&$WALL"
   code "[$L] bob's DEEP wildcard, same ancestor -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=ws/{id}/pages/{id}/blocks/{id}:evilCell&kind=action&$WALL"
-  code "[$L] LEADING wildcard owns nothing -> 409" 409 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:evil&kind=action&$WALL"
+  code "[$L] LEADING wildcard is root scope, operator-only -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:evil&kind=action&$WALL"
 
   # --- the mechanism stays usable ------------------------------------------
   code "[$L] bob creates his own workspace"      204 -H "$BH" -X PUT -H "$JA" -d '{"t":"b"}' "$B/v1/ws/bobws"
@@ -186,12 +186,12 @@ if command -v openssl >/dev/null 2>&1; then
   code "[default/auth] deploy on a missing object -> 409" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/none:do&kind=action&$WALL"
   grep -q 'RESTACT_OBJECT_BINDING' "$LOG" && bad "[default/auth] no binding warning expected" || ok "[default/auth] no binding warning"
   # ADR-0113 §2.4 matrix under the default (two principals): foreign 403, a
-  # leading-wildcard route 409 for everyone, DELETE cascade, and bob's declaration refused.
+  # leading-wildcard route 403 for a non-operator, DELETE cascade, and bob's declaration refused.
   BH="Authorization: Bearer $(mint bob)"
   code "[default/auth] alice creates+owns dflt/one"          204 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/dflt/one"
   code "[default/auth] bob deploys onto alice's object -> 403" 403 -H "$BH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/one:evil&kind=action&$WALL"
   code "[default/auth] alice (owner) deploys -> 201"          201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/one:ok&kind=action&$WALL"
-  code "[default/auth] leading-wildcard route -> 409 even for alice" 409 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:x&kind=action&$WALL"
+  code "[default/auth] leading-wildcard route -> 403 for a non-operator" 403 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb={id}:x&kind=action&$WALL"
   code "[default/auth] alice creates+owns dflt/two"          204 -H "$AH" -X PUT -H "$JA" -d '{"t":"a"}' "$B/v1/dflt/two"
   code "[default/auth] alice deploys dflt/two:v -> 201"      201 -H "$AH" -X POST --data-binary @"$DEMO" "$B/v1/modules?verb=dflt/two:v&kind=action&$WALL"
   code "[default/auth] bob's PUT props under alice's tree -> 403" 403 -H "$BH" -X PUT -H "$JA" -d '[{"name":"p"}]' "$B/v1/dflt/two:v/props"
