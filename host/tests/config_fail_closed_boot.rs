@@ -7,8 +7,11 @@
 //! Positive control: the full valid OIDC set (https JWKS URL; the JWKS is
 //! fetched lazily, so it need not be reachable) boots and binds.
 //!
-//! Run with `umask 022 && cargo test -p restactd --test config_fail_closed_boot`.
+//! Run with `cargo test -p restactd --test config_fail_closed_boot`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -79,7 +82,7 @@ fn text(log: &Log) -> String {
 
 /// Boot with `env`; assert it exits non-zero by itself and names `var` on stderr.
 fn assert_refuses_boot<V: AsRef<std::ffi::OsStr> + std::fmt::Debug>(env: &[(&str, V)], var: &str) {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), env);
     let (_stdout, r1) = drain(child.stdout.take().expect("piped stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("piped stderr"));
@@ -130,7 +133,7 @@ fn a_partial_oidc_set_refuses_boot() {
             all.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, kv)| *kv).collect();
         let missing = all.iter().enumerate().find(|(i, _)| mask & (1 << i) == 0).map(|(_, kv)| kv.0).unwrap();
         // The message must name the variable that is missing or the OIDC set.
-        let data = tempfile::tempdir().expect("data dir");
+        let data = private_tempdir::private_tempdir();
         let mut child = spawn(data.path(), &env);
         let (_o, r1) = drain(child.stdout.take().expect("stdout"));
         let (stderr, r2) = drain(child.stderr.take().expect("stderr"));
@@ -158,7 +161,7 @@ fn a_partial_oidc_set_refuses_boot() {
 
 #[test]
 fn the_full_valid_oidc_set_boots() {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), &[ISSUER, JWKS, AUD]);
     let (stdout, r1) = drain(child.stdout.take().expect("stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("stderr"));
@@ -233,7 +236,7 @@ fn a_trusted_sibling_header_without_the_identity_header_refuses_boot() {
 
 #[test]
 fn a_trusted_sibling_header_with_the_identity_header_boots() {
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let mut child = spawn(
         data.path(),
         &[
@@ -283,7 +286,7 @@ fn a_garbage_egress_loopback_switch_refuses_boot() {
 fn a_falsy_egress_loopback_switch_does_not_acknowledge() {
     use std::os::unix::fs::PermissionsExt as _;
     // The ADR-0094 D8 interlock needs a secrets mount before it reaches the loopback rule.
-    let dir = tempfile::tempdir().expect("secrets dir");
+    let dir = private_tempdir::private_tempdir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
     let file = dir.path().join("secrets.json");
     std::fs::write(&file, b"{}").expect("secrets file");
@@ -309,7 +312,7 @@ fn a_falsy_egress_loopback_switch_does_not_acknowledge() {
 #[test]
 fn a_loose_page_token_key_file_refuses_boot() {
     use std::os::unix::fs::PermissionsExt;
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let key = data.path().join("page-token.key");
     std::fs::write(&key, [0x42u8; 32]).expect("write key");
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("chmod");
@@ -348,7 +351,7 @@ fn a_loose_page_token_key_file_refuses_boot() {
 fn a_clean_boot_creates_the_page_token_key_and_never_logs_it() {
     use base64::Engine;
     use std::os::unix::fs::MetadataExt;
-    let data = tempfile::tempdir().expect("data dir");
+    let data = private_tempdir::private_tempdir();
     let mut child = spawn(data.path(), &[("RESTACT_LOG", "trace")]);
     let (stdout, r1) = drain(child.stdout.take().expect("stdout"));
     let (stderr, r2) = drain(child.stderr.take().expect("stderr"));

@@ -20,6 +20,9 @@ mod c7a_host;
 #[path = "support/otlp_stub.rs"]
 mod otlp_stub;
 
+#[path = "common/private_tempdir.rs"]
+mod private_tempdir;
+
 use std::time::Duration;
 
 use c7a_host::HostProc;
@@ -29,7 +32,7 @@ const NAME: &str = "followup-log-resource";
 
 fn run() -> Vec<LogRec> {
     let stub = OtlpStub::start();
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = private_tempdir::private_tempdir();
     let mut host = HostProc::start_in(
         data.path(),
         &[

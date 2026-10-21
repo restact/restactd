@@ -41,6 +41,7 @@
 //! never dials a port the child has bound but not yet started serving.
 #![allow(dead_code)]
 
+
 #[path = "bound_port.rs"]
 mod bound_port;
 
@@ -174,7 +175,7 @@ pub struct HostProc {
 impl HostProc {
     /// Start the host with a fresh data dir and wait for `/healthz`.
     pub fn start(extra_env: &[(&str, &str)]) -> Self {
-        let data = tempfile::tempdir().expect("tempdir");
+        let data = crate::private_tempdir::private_tempdir();
         let mut h = Self::start_in(data.path(), extra_env);
         h.data = Some(data);
         h
@@ -325,7 +326,7 @@ impl Drop for HostProc {
 /// opens) means no port is ever actually bound, so there is nothing for a
 /// second process to race for and no retry loop is needed.
 pub fn spawn_expect_exit(extra_env: &[(&str, &str)], timeout: Duration) -> (String, Option<ExitStatus>) {
-    let data = tempfile::tempdir().expect("tempdir");
+    let data = crate::private_tempdir::private_tempdir();
     let mut cmd = base_command(data.path(), 0);
     for (k, v) in extra_env {
         cmd.env(k, v);
