@@ -12238,6 +12238,7 @@ async fn object_binding_coupled_deploy_requires_object_ownership() {
         Default::default(),
         crate::policy::ObjectBinding::AutoCreate,
     );
+    let st = with_reset_policy(st, &["sub:ops"]);
     let alice = mint(r#"{"sub":"alice","exp":9999999999}"#);
     let bob = mint(r#"{"sub":"bob","exp":9999999999}"#);
     // Alice deploys a verb → auto-creates object `proj`, owned by Alice.
@@ -12253,10 +12254,13 @@ async fn object_binding_coupled_deploy_requires_object_ownership() {
     // Alice can add another verb to her own object.
     let (s, b) = upload_as(&st, "verb=proj:c&kind=action", &alice, &demo).await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    // An unbound (service-root) verb has no owning object, so ownership does not gate
-    // it; on an auth host it is operator-only instead.
+    // An unbound (service-root) verb has no owning object to own; on an auth host
+    // it is operator-only instead.
     let (s, b) = upload_as(&st, "verb=:bulk&kind=action", &bob, &demo).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "a root verb is operator-only: {b}");
+    let ops = mint(r#"{"sub":"ops","exp":9999999999}"#);
+    let (s, b) = upload_as(&st, "verb=:bulk&kind=action", &ops, &demo).await;
+    assert_eq!(s, StatusCode::CREATED, "the operator deploys the root verb: {b}");
 
     // The UPDATE paths are gated the same way — Bob cannot modify a verb on Alice's
     // object via the verb-property plane (the gate runs before the verb's own write
@@ -18973,6 +18977,20 @@ async fn anonymous_open_host_root_verb_delete_is_unchanged_pin() {
 
 const N1_WIDEN_PROPS: &str = r#"[{"name":"secret","acl":{"read":["public"],"write":["public"]}}]"#;
 
+/// The operator lets `carol` write the verb, so a later refusal is the root-scope rule
+/// and not the verb's own owner-only write policy.
+async fn n1_grant_write(st: &Arc<AppState>, ops: &str, route_uri: &str) {
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/v1/{route_uri}/policy"))
+        .header(header::AUTHORIZATION, format!("Bearer {ops}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"write":["owner","sub:carol"]}"#))
+        .unwrap();
+    let (s, _, b) = send(st, req).await;
+    assert!(s.is_success(), "grant write on {route_uri}: {s} {}", String::from_utf8_lossy(&b));
+}
+
 async fn n1_put_props(st: &Arc<AppState>, token: &str, route_uri: &str, body: &str) -> (StatusCode, String) {
     let req = Request::builder()
         .method("PUT")
@@ -19017,9 +19035,10 @@ async fn root_scope_property_declaration_is_refused_for_a_non_operator() {
             let ops = tok("ops");
             let (ds, db) = c1_deploy(&st, &ops, ":rootprops", "function", r#"function invoke(i){ return "x"; }"#).await;
             assert_eq!(ds, StatusCode::CREATED, "{ctx}: the operator deploys the root verb: {db}");
+            n1_grant_write(&st, &ops, ":rootprops").await;
             let (ps, pb) = n1_put_props(&st, &carol, ":rootprops", N1_WIDEN_PROPS).await;
-            if ps != StatusCode::FORBIDDEN {
-                fails.push(format!("{ctx}: non-operator PUT :rootprops/props at root: got {ps}, want 403 ({pb})"));
+            if ps != StatusCode::FORBIDDEN || !pb.contains("data properties may not be declared") {
+                fails.push(format!("{ctx}: non-operator PUT :rootprops/props at root: got {ps}, want 403 from the root rule ({pb})"));
             }
             for (uri, expect) in [("/v1/alicepriv", "alice-priv"), ("/v1/app/doc1", "doc-secret")] {
                 let w = put_json_as(&st, uri, &bob, br#"{"secret":"bob-wrote"}"#).await;
@@ -19045,8 +19064,10 @@ async fn leading_wildcard_property_declaration_is_refused_for_a_non_operator_und
         let (carol, ops) = (tok("carol"), tok("ops"));
         let (ds, db) = c1_deploy(&st, &ops, "{id}:wildprops", "function", r#"function invoke(i){ return "x"; }"#).await;
         assert_eq!(ds, StatusCode::CREATED, "{backend:?}: {db}");
+        n1_grant_write(&st, &ops, "%7Bid%7D:wildprops").await;
         let (ps, pb) = n1_put_props(&st, &carol, "%7Bid%7D:wildprops", N1_WIDEN_PROPS).await;
         assert_eq!(ps, StatusCode::FORBIDDEN, "{backend:?}: non-operator PUT {{id}}:wildprops/props: {pb}");
+        assert!(pb.contains("data properties may not be declared"), "{backend:?}: refused by the root rule: {pb}");
     }
 }
 
