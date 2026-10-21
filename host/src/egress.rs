@@ -3108,11 +3108,8 @@ pub(crate) fn send(
             // never did). A proxy would also bypass the pinned address below.
             .proxy(None)
             .timeout_connect(Some(connect_timeout(timeout)))
-            .timeout_recv_response(Some(timeout))
-            .timeout_send_request(Some(timeout))
-            .timeout_send_body(Some(timeout))
-            // The overall deadline: connect + TLS + full body (D6), so a slow-drip
-            // response cannot evade the per-operation timeouts.
+            // The overall deadline: connect + TLS + full body (D6). It bounds every
+            // read, so a slow-drip response cannot outlast it.
             .timeout_global(Some(timeout))
             .build(),
         ureq::unversioned::transport::DefaultConnector::new(),
@@ -3131,7 +3128,7 @@ pub(crate) fn send(
     #[cfg(not(test))]
     let plain_transport = loopback_ok;
     let scheme = if plain_transport { "http" } else { "https" };
-    let url = format!(
+    let target = format!(
         "{scheme}://{}:{}{}",
         dest.host, dest.port, spliced.path_and_query
     );
@@ -3144,6 +3141,10 @@ pub(crate) fn send(
             ),
         )
     };
+    // Dial the `url::Url` serialization: ureq 3 sends `http::Uri` bytes verbatim,
+    // and the two parsers differ on which path/query bytes they percent-encode
+    // (restact#502). The destination is not at stake (the resolver is pinned).
+    let url = url::Url::parse(&target).map_err(|_| upstream_bad_request("BadUrl"))?;
     let mut request = ureq::http::Request::builder()
         .method(spliced.method.as_str())
         .uri(url.as_str());

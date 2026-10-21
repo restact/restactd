@@ -57,6 +57,20 @@ impl OpenBaoSecretsBackend {
     /// the caller (matching the file backend's `open()`/`ping()` split).
     pub fn open(url: &str, token_file: &str) -> io::Result<Self> {
         let (base_url, mount) = parse_openbao_url(url)?;
+        // ureq 3 dials `http::Uri`'s host; the A1 plaintext WARN reads `url::Url`'s.
+        // Dial the `url::Url` origin so both name the same host (restact#502).
+        let base_url = url::Url::parse(&base_url)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "RESTACT_SECRETS_URL='{}' is not a valid URL",
+                        crate::telemetry::redact_secrets_url(url)
+                    ),
+                )
+            })?
+            .origin()
+            .ascii_serialization();
         let token = read_token_file(token_file)?;
         // Timeouts mirror `oidc.rs`'s `HttpJwksProvider` (the only other blocking
         // `ureq` client in this host): tight enough that a hung backend can't
@@ -80,21 +94,26 @@ impl OpenBaoSecretsBackend {
             // ureq 3 reads `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` by default; ureq 2 never did.
             .proxy(None)
             .timeout_connect(Some(Duration::from_secs(3)))
-            .timeout_recv_response(Some(Duration::from_secs(8)))
-            .timeout_send_request(Some(Duration::from_secs(3)))
-            .timeout_send_body(Some(Duration::from_secs(3)))
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
             .into();
         Ok(Self { base_url, mount, token, agent })
     }
 
-    fn data_url(&self, key: &str) -> String {
-        format!("{}/v1/{}/data/{}", self.base_url, self.mount, key)
+    fn data_url(&self, key: &str) -> io::Result<String> {
+        self.dial_url(format!("{}/v1/{}/data/{}", self.base_url, self.mount, key))
     }
 
-    fn metadata_url(&self, key: &str) -> String {
-        format!("{}/v1/{}/metadata/{}", self.base_url, self.mount, key)
+    fn metadata_url(&self, key: &str) -> io::Result<String> {
+        self.dial_url(format!("{}/v1/{}/metadata/{}", self.base_url, self.mount, key))
+    }
+
+    /// The `url::Url` serialization of a request URL: the string ureq 3 dials, so
+    /// path encoding matches what ureq 2 (which used `url::Url`) put on the wire.
+    fn dial_url(&self, raw: String) -> io::Result<String> {
+        url::Url::parse(&raw)
+            .map(String::from)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "openbao: the request URL is not valid"))
     }
 
     /// Read + size-cap a response body as a UTF-8 string (the `oidc.rs::fetch`
@@ -145,7 +164,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         value_b64.zeroize();
         let result = self
             .agent
-            .post(&self.data_url(key))
+            .post(&self.data_url(key)?)
             .header("X-Vault-Token", self.token.as_str())
             .header("Content-Type", "application/json")
             .send(&body_json[..])
@@ -167,7 +186,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
     fn meta(&self, key: &str) -> io::Result<Option<SecretMeta>> {
         let resp = match self
             .agent
-            .get(&self.metadata_url(key))
+            .get(&self.metadata_url(key)?)
             .header("X-Vault-Token", self.token.as_str())
             .call()
         {
@@ -212,7 +231,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         // the same way here defensively (a crashed half-delete completes on retry).
         let resp = match self
             .agent
-            .delete(&self.metadata_url(key))
+            .delete(&self.metadata_url(key)?)
             .header("X-Vault-Token", self.token.as_str())
             .call()
         {
@@ -226,7 +245,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
     fn resolve(&self, key: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         let resp = match self
             .agent
-            .get(&self.data_url(key))
+            .get(&self.data_url(key)?)
             .header("X-Vault-Token", self.token.as_str())
             .call()
         {
@@ -269,7 +288,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         // the configured mount.
         let resp = self
             .agent
-            .get(&format!("{}/v1/auth/token/lookup-self", self.base_url))
+            .get(&self.dial_url(format!("{}/v1/auth/token/lookup-self", self.base_url))?)
             .header("X-Vault-Token", self.token.as_str())
             .call()
             .map_err(|e| map_ureq_err(e, &self.base_url))?;

@@ -169,12 +169,26 @@ struct JwksCache {
     last_attempt: u64,
 }
 
+/// The operator-facing text of a failed JWKS request: the URL (the caller redacts
+/// its userinfo), then the reason. ureq 3's own messages omit the URL, which
+/// operators rely on to see which endpoint failed; the shapes below keep the
+/// text ureq 2 produced for a refused connection and a 4xx/5xx status.
+fn fetch_error_text(url: &str, e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(c) => format!("{url}: status code {c}"),
+        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+            format!("{url}: Connection Failed: Connect error: {io}")
+        }
+        other => format!("{url}: {other}"),
+    }
+}
+
 impl HttpJwksProvider {
     pub(crate) fn new(url: String, ttl: u64) -> Self {
         // Tight timeouts bound how long a hung/slow JWKS endpoint can occupy a
         // blocking-pool thread (the refetch throttle already caps it to one fetch
-        // per MIN_REFETCH_SECS). `.timeout` is an overall deadline so a slow-drip
-        // response can't evade the per-op read/write timeouts.
+        // per MIN_REFETCH_SECS). `timeout_global` is an overall deadline, applied to
+        // every read, so a slow-drip response cannot outlast it.
         //
         // F1 item 6: never follow a redirect. `jwks_url_is_secure` (`lib.rs`)
         // validates only the CONFIGURED url — the first hop — so a followed
@@ -188,9 +202,6 @@ impl HttpJwksProvider {
             // ureq 3 reads `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` by default; ureq 2 never did.
             .proxy(None)
             .timeout_connect(Some(Duration::from_secs(3)))
-            .timeout_recv_response(Some(Duration::from_secs(5)))
-            .timeout_send_request(Some(Duration::from_secs(3)))
-            .timeout_send_body(Some(Duration::from_secs(3)))
             .timeout_global(Some(Duration::from_secs(8)))
             .build()
             .into();
@@ -214,7 +225,8 @@ impl HttpJwksProvider {
         // reach `OidcError::Jwks`'s `Display` (stderr, JSON mode alike).
         let mut resp = self.agent.get(&self.url).call().map_err(|e| {
             JwksError(
-                crate::telemetry::redact_url_in(&format!("fetch: {e}"), &self.url).into_owned(),
+                crate::telemetry::redact_url_in(&format!("fetch: {}", fetch_error_text(&self.url, &e)), &self.url)
+                    .into_owned(),
             )
         })?;
         // R2-m1: with `.max_redirects(0)` above, ureq returns a 3xx as `Ok`, not
