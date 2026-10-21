@@ -1171,3 +1171,43 @@ fn a_group_or_other_writable_v1_or_fingerprint_dir_is_not_written_into() {
         assert_eq!(s.refused_writes, 1, "{label}: the refused write is counted once: {s:?}");
     }
 }
+
+// ------------------------------------------- restact#381: a reset re-registers runners warm
+
+#[test]
+fn reset_then_register_script_runtime_does_not_recompile_or_reload_the_runner() {
+    use crate::store::Store as _;
+    // Needs a component that fits the plugin world (so the pre-instantiation is cached): the
+    // real JS runner, as process_exec's tests do; skipped when it is not built.
+    let Ok(wasm) = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/js-runner/target/wasm32-wasip2/release/js_runner.wasm"),
+    ) else {
+        eprintln!("SKIP: js_runner.wasm not built");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = cfg_in(tmp.path());
+    let data = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(data.path()).unwrap());
+    let exec = WasmtimeExecutor::new_with_compile_cache(store.clone(), Some(cfg.clone())).unwrap();
+    let sha = exec.register_script_runtime("text/javascript", &wasm).expect("first register");
+    assert_eq!(exec.script_languages(), ["text/javascript"]);
+    let before = stats(&exec);
+    assert_eq!(before.hits + before.misses, 1, "the first registration loads the component once");
+
+    exec.reset().expect("reset");
+    // The reset guarantee: the wipe drops the registration and the blob (a fresh boot's state)...
+    assert!(exec.script_languages().is_empty(), "reset clears the runner registration");
+    assert!(store.get_blob(&sha).unwrap().is_none(), "reset wipes the stored runner blob");
+    let again = exec.register_script_runtime("text/javascript", &wasm).expect("register after reset");
+    assert_eq!(again, sha, "same runner hash");
+    // ...and the warm re-registration restores exactly what a fresh boot registers.
+    assert_eq!(exec.script_languages(), ["text/javascript"]);
+    assert_eq!(store.get_blob(&sha).unwrap().as_deref(), Some(&wasm[..]), "blob re-stored");
+    let after = stats(&exec);
+    assert_eq!(
+        (after.hits, after.misses, after.rejected),
+        (before.hits, before.misses, before.rejected),
+        "pre_cache already holds the runner (content-addressed, survives reset): no second load"
+    );
+}
