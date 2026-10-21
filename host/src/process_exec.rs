@@ -55,7 +55,7 @@ pub struct WireRequest {
     /// ADR-0119 D3: the cache key, base64. It travels on the worker's stdin and never enters
     /// its environment; the worker never reads the key file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compile_cache_key_b64: Option<String>,
+    pub compile_cache_key_b64: Option<zeroize::Zeroizing<String>>,
 }
 
 /// The wire twin of `restact.invoke.outcome`'s closed
@@ -359,10 +359,30 @@ impl ProcessExecutor {
             compile_cache_root: cache_wire.as_ref().map(|(r, _)| r.clone()),
             compile_cache_key_b64: cache_wire.map(|(_, k)| k),
         };
-        let req_json = match serde_json::to_vec(&req) {
-            Ok(j) => j,
-            Err(e) => {
-                return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed, None)
+        // The serialized request carries the cache key, so it is held wiped-on-drop. It is sized
+        // exactly first (a counting pass), so writing it never reallocates and leaves a stale,
+        // unwiped copy of the key behind in a freed buffer.
+        let req_json = {
+            struct Count(usize);
+            impl std::io::Write for Count {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    self.0 += b.len();
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut n = Count(0);
+            let sized = serde_json::to_writer(&mut n, &req).map(|_| {
+                let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(n.0));
+                (serde_json::to_writer(&mut *buf, &req), buf)
+            });
+            match sized {
+                Ok((Ok(()), buf)) => buf,
+                Ok((Err(e), _)) | Err(e) => {
+                    return (Err(host_err(e.to_string())), 0, WorkerExit::SpawnFailed, None)
+                }
             }
         };
         let mut cmd = self.worker_command();
@@ -1157,7 +1177,7 @@ mod tests {
     //
     // Compile-red until HE-2 lands. API named here (fixed for HE-2):
     //   * `WireRequest` gains `compile_cache_root: Option<String>` and
-    //     `compile_cache_key_b64: Option<String>` (both `#[serde(default)]`, so a payload without
+    //     `compile_cache_key_b64: Option<Zeroizing<String>>` (both `#[serde(default)]`, so a payload without
     //     them is "no cache"); the parent fills them from its resolved config, the worker builds
     //     its engine from the same `Config` and reads/writes the same root with that key.
     //   * `ProcessExecutor::worker_command(&self) -> std::process::Command` (`#[cfg(test)]` is
@@ -1221,6 +1241,24 @@ mod tests {
         let v = serde_json::to_value(&req).unwrap();
         assert!(v.get("compile_cache_root").is_none_or(|x| x.is_null()));
         assert!(v.get("compile_cache_key_b64").is_none_or(|x| x.is_null()));
+    }
+
+    /// restact#386: the base64 key the parent builds for each worker request is a secret copy of
+    /// the cache key, so it is held in `Zeroizing` and wiped when the request drops. Pinned on
+    /// the type: this stops compiling if the field goes back to a plain `String`.
+    #[test]
+    fn the_worker_wire_key_is_held_in_a_zeroizing_string() {
+        fn takes_zeroizing(_: &Option<zeroize::Zeroizing<String>>) {}
+        let json = r#"{"root":"o:v","input_b64":"","principal":null,"required":null,
+            "scopes":[],"roles":[],"claims":{},
+            "compile_cache_root":"/r","compile_cache_key_b64":"a2V5LWJ5dGVz"}"#;
+        let req: WireRequest = serde_json::from_str(json).unwrap();
+        takes_zeroizing(&req.compile_cache_key_b64);
+        assert_eq!(req.compile_cache_key_b64.as_ref().map(|k| k.as_str()), Some("a2V5LWJ5dGVz"));
+        // The parent-side producer hands the same wiped type over, not a bare String.
+        fn producer_is_zeroizing(_: Option<(String, zeroize::Zeroizing<String>)>) {}
+        let exec = crate::wasm_exec::WasmtimeExecutor::new(Arc::new(crate::store::MemStore::new())).unwrap();
+        producer_is_zeroizing(exec.compile_cache_for_worker());
     }
 
     #[test]
@@ -1384,7 +1422,7 @@ mod tests {
             use sha2::{Digest, Sha256};
             Sha256::digest(&demo).into()
         };
-        let planted = restact_cwasm::seal(&attacker, &fpr, &digest, &comp.serialize().unwrap());
+        let planted = restact_cwasm::seal(&attacker, &fpr, &digest, &comp).unwrap();
         std::fs::write(&path, &planted).unwrap();
         let out = pe
             .invoke("ccw:echo", Some(VerbKind::Action), &Principal::anonymous(), b"echo hi".to_vec())

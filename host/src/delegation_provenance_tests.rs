@@ -202,11 +202,7 @@ async fn prov_records_every_committed_mutation_kind() {
         };
         let n = b.name;
         let (alice, at, bob, bt) = pair();
-        let (carol, ct) = {
-            let c = uniq("carol");
-            let t = token(&c);
-            (c, t)
-        };
+        let carol = uniq("carol");
         let o = uniq("pv");
 
         // Control (passes today): the data-plane writes themselves succeed.
@@ -250,7 +246,11 @@ async fn prov_records_every_committed_mutation_kind() {
         // The transfer itself is refused and records nothing (ADR-0111 D1).
         let r = put(at.clone(), json!({"$owner": carol})).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "[{n}] owner transfer is refused: {}", r.text);
-        let _ = &ct;
+        assert_eq!(
+            prov(&w, &at, &o).await,
+            p,
+            "[{n}] the refused transfer recorded nothing: provenance is exactly as the owner write left it"
+        );
 
         // capability write, plain frame: bob invokes his own action that writes `cw`.
         let cw = uniq("cw");

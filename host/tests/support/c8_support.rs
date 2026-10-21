@@ -215,25 +215,34 @@ pub fn as_refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
     v.iter().map(|(k, val)| (k.as_str(), val.as_str())).collect()
 }
 
-/// Deploy a JS verb as `bearer` (a non-anonymous caller is required on an
-/// auth-configured host). Returns the status.
-pub fn deploy_js(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -> u16 {
-    let req = ureq::post(&format!("{base}/v1/modules"))
+/// POST a JS verb to `/v1/modules` as `bearer` with `extra` query pairs after the fixed
+/// `verb`/`kind`/`lang` ones, and assert the deploy succeeded. `what` names the deploy in
+/// the failure message. Returns the status.
+fn deploy_js_query(base: &str, bearer: &str, route: &str, kind: &str, what: &str, extra: &[(&str, &str)], src: &str) -> u16 {
+    let mut req = ureq::post(&format!("{base}/v1/modules"))
         .set("Authorization", &format!("Bearer {bearer}"))
         .set("Content-Type", "text/javascript")
         .query("verb", route)
         .query("kind", kind)
-        .query("lang", "text/javascript")
-        // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
-        .query("wall_ms", "30000");
+        .query("lang", "text/javascript");
+    for (k, v) in extra {
+        req = req.query(k, v);
+    }
     let r = into_resp(req.send_string(src));
     assert!(
         (200..300).contains(&r.status),
-        "harness: deploying {route} ({kind}) must succeed; got {} {}",
+        "harness: deploying {route} ({what}) must succeed; got {} {}",
         r.status,
         r.body
     );
     r.status
+}
+
+/// Deploy a JS verb as `bearer` (a non-anonymous caller is required on an
+/// auth-configured host). Returns the status.
+// restact#342: not a timing test; the 2 s default 408s on a loaded runner.
+pub fn deploy_js(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -> u16 {
+    deploy_js_query(base, bearer, route, kind, kind, &[("wall_ms", "30000")], src)
 }
 
 /// Like [`deploy_js`], but with an explicit `wall_ms` grant. An uploader who
@@ -246,47 +255,20 @@ pub fn deploy_js(base: &str, bearer: &str, route: &str, kind: &str, src: &str) -
 /// decomposition, 2026-09-29). The ceiling stays `DEFAULT_MAX_VERB_WALL_MS`
 /// (30 s) regardless of what is requested here.
 pub fn deploy_js_with_wall_ms(base: &str, bearer: &str, route: &str, kind: &str, wall_ms: u64, src: &str) -> u16 {
-    let req = ureq::post(&format!("{base}/v1/modules"))
-        .set("Authorization", &format!("Bearer {bearer}"))
-        .set("Content-Type", "text/javascript")
-        .query("verb", route)
-        .query("kind", kind)
-        .query("lang", "text/javascript")
-        .query("wall_ms", &wall_ms.to_string());
-    let r = into_resp(req.send_string(src));
-    assert!(
-        (200..300).contains(&r.status),
-        "harness: deploying {route} ({kind}, wall_ms={wall_ms}) must succeed; got {} {}",
-        r.status,
-        r.body
-    );
-    r.status
+    let w = wall_ms.to_string();
+    deploy_js_query(base, bearer, route, kind, &format!("{kind}, wall_ms={wall_ms}"), &[("wall_ms", &w)], src)
 }
 
-/// Like [`deploy_js`], but with an explicit `fuel` grant. A verb that busy-waits on a
-/// wall-clock deadline pays one host clock call per iteration, so how long the default 200 M
-/// fuel lasts depends on how fast the host runtime is (it ran out near 350 ms once the dev
-/// profile optimized wasmtime, long before a 1.5 s spin finished). Such a verb ends itself at
-/// its own `Date.now()` deadline (the wall budget only caps it), so grant fuel enough that
-/// the verb's own deadline, not fuel exhaustion, ends it.
+/// Like [`deploy_js`], but with an explicit `fuel` grant. Fuel counts only guest
+/// instructions, so a verb that busy-waits on a wall-clock deadline burns more of it the
+/// faster the host's clock call is: a quicker host runs more loop iterations per second, and
+/// the default 200 M fuel can run out well before a 1.5 s spin finishes (about 270 ms
+/// measured). Such a verb ends itself at its own `Date.now()` deadline (the wall budget only
+/// caps it), so grant fuel enough that the verb's own deadline, not fuel exhaustion, ends it.
 pub fn deploy_js_with_fuel(base: &str, bearer: &str, route: &str, kind: &str, fuel: u64, src: &str) -> u16 {
-    let req = ureq::post(&format!("{base}/v1/modules"))
-        .set("Authorization", &format!("Bearer {bearer}"))
-        .set("Content-Type", "text/javascript")
-        .query("verb", route)
-        .query("kind", kind)
-        .query("lang", "text/javascript")
-        .query("fuel", &fuel.to_string())
-        // restact#342: the 1.5 s spin must not race the 2 s default under load.
-        .query("wall_ms", "30000");
-    let r = into_resp(req.send_string(src));
-    assert!(
-        (200..300).contains(&r.status),
-        "harness: deploying {route} ({kind}, fuel={fuel}) must succeed; got {} {}",
-        r.status,
-        r.body
-    );
-    r.status
+    let f = fuel.to_string();
+    // restact#342: the 1.5 s spin must not race the 2 s default wall budget under load.
+    deploy_js_query(base, bearer, route, kind, &format!("{kind}, fuel={fuel}"), &[("fuel", &f), ("wall_ms", "30000")], src)
 }
 
 // ── OTLP/JSON span readers ───────────────────────────────────────────────

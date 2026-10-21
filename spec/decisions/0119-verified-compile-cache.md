@@ -125,7 +125,7 @@ Driven by restact#323. D7 amends ADR-0022's zero-`unsafe` invariant; Chris accep
 - The one `unsafe` call, `Component::deserialize`, goes in a new small workspace crate,
   `restact-cwasm` at `host/cwasm/`, not in the host crate. The host crate keeps
   `unsafe_code = "forbid"`.
-- The crate's public API is safe: seal an artifact, open an entry into a `Component`, compute the
+- The crate's public API is safe: seal a component, open an entry into a `Component`, compute the
   fingerprint. Open reaches the `unsafe` block only after the tag check passes. The crate does no file
   I/O; the host does all file handling.
 - The crate copies the workspace lints except `unsafe_code`, which it sets to `deny`, and carries

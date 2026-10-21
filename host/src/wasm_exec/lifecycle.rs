@@ -604,7 +604,7 @@ impl WasmtimeExecutor {
     }
 
     /// The cache root and key to hand a process-isolation worker over its stdin (ADR-0119 D3).
-    pub(crate) fn compile_cache_for_worker(&self) -> Option<(String, String)> {
+    pub(crate) fn compile_cache_for_worker(&self) -> Option<(String, zeroize::Zeroizing<String>)> {
         self.ctx.compile_cache.as_ref().map(|c| c.config().for_worker())
     }
 

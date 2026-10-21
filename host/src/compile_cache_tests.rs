@@ -323,9 +323,9 @@ fn an_entry_for_component_b_planted_at_component_as_path_never_runs_as_a() {
             std::fs::copy(&pb, &pa).unwrap();
         } else {
             let engine = executor(tempfile::tempdir().unwrap().path(), &cfg).compile(&b).unwrap().engine().clone();
-            let artifact = wasmtime::component::Component::from_binary(&engine, &b).unwrap().serialize().unwrap();
+            let comp_b = wasmtime::component::Component::from_binary(&engine, &b).unwrap();
             let fpr = restact_cwasm::Fingerprint::of(&engine);
-            let sealed = restact_cwasm::seal(cfg.key(), &fpr, &sha_raw(&b), &artifact);
+            let sealed = restact_cwasm::seal(cfg.key(), &fpr, &sha_raw(&b), &comp_b).unwrap();
             std::fs::write(&pa, sealed).unwrap();
         }
         let e2 = executor(data.path(), &cfg);
@@ -349,7 +349,7 @@ fn an_entry_sealed_under_another_key_is_rejected_and_recompiled() {
     let fpr = restact_cwasm::Fingerprint::of(&engine);
     let attacker: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(13).wrapping_add(1)).collect();
     let attacker = restact_cwasm::CacheKey::from_bytes(&attacker).unwrap();
-    let planted = restact_cwasm::seal(&attacker, &fpr, &sha_raw(&wasm), &comp.serialize().unwrap());
+    let planted = restact_cwasm::seal(&attacker, &fpr, &sha_raw(&wasm), &comp).unwrap();
     let path = entry_path(cfg.root(), &wasm);
     std::fs::write(&path, &planted).unwrap();
 
@@ -369,7 +369,29 @@ fn a_good_tag_over_an_artifact_wasmtime_refuses_is_rejected_not_fatal() {
     let d1 = tempfile::tempdir().unwrap();
     let comp = executor(d1.path(), &cfg).compile(&wasm).unwrap();
     let fpr = restact_cwasm::Fingerprint::of(comp.engine());
-    let sealed = restact_cwasm::seal(cfg.key(), &fpr, &sha_raw(&wasm), b"not a serialized component");
+    // `seal` only takes a Component now, so a good tag over garbage is built by hand, as a key
+    // holder writing the file directly would (inside the trust boundary, ADR-0119).
+    let sealed = {
+        use hmac::{Hmac, KeyInit, Mac};
+        let garbage = b"not a serialized component";
+        let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(cfg.key().as_bytes()).unwrap();
+        mac.update(b"restact-compile-cache-v1");
+        mac.update(fpr.as_bytes());
+        mac.update(&sha_raw(&wasm));
+        mac.update(garbage);
+        let mut v = b"RACWCC1\n".to_vec();
+        v.extend_from_slice(&mac.finalize().into_bytes());
+        v.extend_from_slice(garbage);
+        v
+    };
+    // Prove the forgery is what the test claims: the tag verifies and only the artifact is refused.
+    assert!(
+        matches!(
+            restact_cwasm::open(comp.engine(), cfg.key(), &fpr, &sha_raw(&wasm), &sealed),
+            Err(restact_cwasm::Error::Artifact(_))
+        ),
+        "the hand-forged entry must pass the tag check and fail in wasmtime"
+    );
     let path = entry_path(cfg.root(), &wasm);
     std::fs::write(&path, sealed).unwrap();
 
@@ -532,7 +554,8 @@ fn two_hosts_resolving_one_new_root_at_once_agree_on_one_key() {
     // Same key <=> identical HMAC over a fixed input.
     let engine = wasmtime::Engine::default();
     let fpr = restact_cwasm::Fingerprint::of(&engine);
-    let probe = |c: &CompileCacheConfig| restact_cwasm::seal(c.key(), &fpr, &[9u8; 32], b"probe");
+    let comp = wasmtime::component::Component::from_binary(&engine, &tiny("probe")).unwrap();
+    let probe = |c: &CompileCacheConfig| restact_cwasm::seal(c.key(), &fpr, &[9u8; 32], &comp).unwrap();
     let first = probe(&cfgs[0]);
     assert!(cfgs.iter().all(|c| probe(c) == first), "the loser reads the winner's key file");
     let mut names: Vec<String> = std::fs::read_dir(&root)

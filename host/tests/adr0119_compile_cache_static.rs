@@ -5,10 +5,13 @@
 //! - every compile goes through the one function in `compile_cache.rs`: `Component::from_binary(`
 //!   (and its siblings `Component::new(`, `Component::from_file(`) appear nowhere else;
 //! - the host crate never deserializes: `Component::deserialize*` and `unsafe` belong to
-//!   `host/cwasm` alone (the crate keeps `unsafe_code = "forbid"`).
+//!   `host/cwasm` alone (the crate keeps `unsafe_code = "forbid"`);
+//! - the root `Cargo.toml` keeps the Cranelift compile path optimized in dev builds, and every
+//!   crate it names still exists in `Cargo.lock` (a renamed crate would otherwise leave the
+//!   override matching nothing, with only a cargo warning).
 //!
-//! The scan is deliberately independent of the host crate's API, so it runs (and is red today,
-//! on the real wasmtime-cache call in `wasm_exec/lifecycle.rs`) rather than failing to compile.
+//! The scan is deliberately independent of the host crate's API, so it runs rather than failing
+//! to compile.
 //! Run with `cargo test -p restactd --test adr0119_compile_cache_static`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -338,9 +341,10 @@ fn wasmtimes_cache_crate_is_not_in_the_resolved_dependency_graph() {
     // unifies features across members) is caught. Any other failure is a broken probe, not a pass.
     // Not `--offline`: a CI job that built only some members has not fetched every member's
     // dependencies, so the probe must be able to fetch (restact#403). `--locked` keeps it read-only.
+    // `--target all` so a cache crate pulled in only for another platform is seen too.
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = std::process::Command::new(&cargo)
-        .args(["tree", "--locked", "-e", "normal,build", "--workspace", "-i", "wasmtime-internal-cache"])
+        .args(["tree", "--locked", "--target", "all", "-e", "normal,build", "--workspace", "-i", "wasmtime-internal-cache"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .expect("run cargo tree");
@@ -403,6 +407,28 @@ fn the_cranelift_compile_path_stays_optimized_in_dev_builds() {
             lvl.is_some_and(|l| l >= 2),
             "root Cargo.toml needs [profile.dev.package.{krate}] opt-level >= 2 (found {lvl:?}); \
              see adr0119_compile_cache_boot's cold-start test"
+        );
+    }
+}
+
+/// Every `[profile.dev.package.<crate>]` override in the root manifest names a crate that is in
+/// `Cargo.lock`. If a wasmtime bump renames one, cargo only warns that the spec matches no
+/// package, and the opt-level pin above would stay green over an override that does nothing.
+#[test]
+fn every_dev_profile_override_names_a_crate_in_cargo_lock() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    let crates: Vec<&str> = manifest
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix("[profile.dev.package.")?.strip_suffix(']'))
+        .collect();
+    assert!(crates.len() >= 3, "harness: found no [profile.dev.package.*] overrides to check: {crates:?}");
+    for krate in crates {
+        assert!(
+            lock.lines().any(|l| l.trim() == format!("name = \"{krate}\"")),
+            "root Cargo.toml overrides [profile.dev.package.{krate}], but Cargo.lock has no such package"
         );
     }
 }

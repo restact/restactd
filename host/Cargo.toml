@@ -225,7 +225,7 @@ url = "2.5.8"
 # the dependency tree transitively (RustCrypto's jsonwebtoken/hmac chain), added
 # here directly so `host/src/secrets.rs` can name `Zeroizing<Vec<u8>>` in its own
 # public trait signature rather than reaching through another crate's re-export.
-zeroize = "1"
+zeroize = { version = "1", features = ["serde"] }
 
 # Optional PostgreSQL backend (ADR-0050, `postgres` feature) — the async driver +
 # embedded migrations + connection pool. `tls-rustls` keeps the deployment free of
