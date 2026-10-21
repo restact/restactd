@@ -143,6 +143,11 @@ pub(crate) struct ExecCtx {
     page_token_key: Arc<PageTokenKey>,
     linker: Arc<Linker<HostState>>,
     pre_cache: Arc<Mutex<HashMap<String, VerbPre>>>,
+    /// Import ids of each registered script runner, by content hash (restact#381). Like
+    /// `pre_cache` it survives `reset`, so a reset re-registers a runner it already compiled
+    /// without a second load. Written only by `register_script_runtime` (boot), so it is
+    /// bounded by the number of runners, never by uploads.
+    runner_imports: Arc<Mutex<HashMap<String, Vec<String>>>>,
     registry: Arc<Registry>,
     /// The durable store — reached on the hot path for per-object attribute state.
     store: Arc<dyn VerbStore>,
@@ -3331,7 +3336,7 @@ impl WasmtimeExecutor {
     /// while the rest of the wipe proceeds; then the execution caches, the
     /// store, and the event rings. Two caches deliberately SURVIVE: `pre_cache`
     /// (keyed by content hash of immutable bytes — it can never serve wrong
-    /// code, and keeping it leaves the runners warm) and `locks` (an in-flight
+    /// code, and keeping it leaves the runners warm, as does `runner_imports`) and `locks` (an in-flight
     /// frame holds an `Arc<Mutex>` cloned out of that map; clearing it would
     /// mint a second mutex for the same key and break write serialization).
     pub fn reset(&self) -> std::result::Result<(), InvokeError> {
