@@ -9,14 +9,15 @@ const EXT = new Set(['.html', '.txt', '.xml', '.json', '.svg', '.md', '.mmd']);
 
 /**
  * denylist: array of regex sources, compiled with flags gi. Returns hits ordered by index.
- * allow: [{ file: regex on the dist-relative path, text: exact context }]; with `rel`, a hit is skipped
- * only when it lies inside an occurrence of an entry's text and rel matches that entry's file.
+ * allow: [{ file, text, max? }]; with `rel`, a hit is skipped only when it lies inside one of the first
+ * `max` (default all) occurrences of an entry's exact, case-sensitive text and rel matches ^(?:file)$.
  */
 export function scan(text, denylist, allow = [], rel = '') {
   const spans = [];
   for (const a of allow) {
-    if (!new RegExp(a.file).test(rel)) continue;
-    for (let i = text.indexOf(a.text); i >= 0; i = text.indexOf(a.text, i + 1)) spans.push([i, i + a.text.length]);
+    if (!a.text || !new RegExp('^(?:' + a.file + ')$').test(rel)) continue;
+    let n = 0;
+    for (let i = text.indexOf(a.text); i >= 0 && n < (a.max ?? Infinity); i = text.indexOf(a.text, i + 1), n++) spans.push([i, i + a.text.length]);
   }
   const hits = [];
   for (const src of denylist) {
@@ -27,6 +28,18 @@ export function scan(text, denylist, allow = [], rel = '') {
     }
   }
   return hits.sort((a, b) => a.index - b.index);
+}
+
+/** Returns an error message for a malformed allow list, else null. */
+export function checkAllow(allow) {
+  if (!Array.isArray(allow)) return 'allow must be an array';
+  for (const [i, a] of allow.entries()) {
+    if (!a || typeof a.file !== 'string' || a.file === '') return `allow[${i}].file must be a non-empty string`;
+    if (typeof a.text !== 'string' || a.text === '') return `allow[${i}].text must be a non-empty string`;
+    if (a.max !== undefined && !(Number.isInteger(a.max) && a.max > 0)) return `allow[${i}].max must be a positive integer`;
+    try { new RegExp(a.file); } catch { return `allow[${i}].file is not a valid regex`; }
+  }
+  return null;
 }
 
 function* walk(dir) {
@@ -49,6 +62,8 @@ function main(argv) {
   }
   const list = JSON.parse(fs.readFileSync(opt.denylist ?? path.join(HERE, 'embargo.json'), 'utf8'));
   const patterns = list.patterns, allow = list.allow ?? [];
+  const bad0 = checkAllow(allow);
+  if (bad0) { console.error(`check-public-leaks: ${bad0}`); return 2; }
   let bad = 0;
   for (const f of walk(opt.dir)) {
     const rel = path.relative(opt.dir, f).split(path.sep).join('/');

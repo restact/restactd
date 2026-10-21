@@ -79,41 +79,71 @@ test('embargo: the protocol word "discovery" is not banned', () => {
 });
 
 test('embargo: design-record ids are refused in every spelling', () => {
-  for (const t of ['ADR-0071', 'see ADR 0071.', 'ADR0071', 'adr-0071', 'Adr 118', 'ADR-71', '(ADR-0094 D8)', '[ADR-0071](/x)', 'href="#adr-0071-the-thing"', '{"t":"ADR-0117"}', 'ADR-0012', 'ADR 1200']) {
+  for (const t of ['ADR-0071', 'see ADR 0071.', 'ADR0071', 'adr-0071', 'Adr 118', 'ADR-71', 'ADR-7', 'ADR 7', 'ADR #94', 'ADRs 0094', 'ADR\u20100094', 'ADR\u20130094', 'ADR\u20140094', '(ADR-0094 D8)', '[ADR-0071](/x)', 'href="#adr-0071-the-thing"', '{"t":"ADR-0117"}', 'ADR-0012', 'ADR 1200']) {
     assert.ok(hits(t).length > 0, t);
   }
-  for (const t of ['ADR', 'ADRs', 'an ADR is a record', 'HADR-0071', 'ADR-01200', 'ADR-7', 'href="#adr-section"', 'color:#a3b0b8', 'v0.71.0', 'ADR-x']) assert.deepEqual(hits(t), [], t);
+  for (const t of ['ADR', 'ADRs', 'an ADR is a record', 'HADR-0071', 'ADR-01200', 'href="#adr-section"', 'color:#a3b0b8', 'v0.71.0', 'ADR-x']) assert.deepEqual(hits(t), [], t);
 });
 
 const SHIPPED_ALLOW = JSON.parse(fs.readFileSync(path.join(HERE, 'embargo.json'), 'utf8')).allow;
 const TROUBLE = 'operate/troubleshooting/index.html';
 const scanFile = (rel, text) => scan(text, EMBARGO, SHIPPED_ALLOW, rel);
 
+const MSGS = [
+  'is not a loopback address; set RESTACT_ALLOWED_HOSTS to the host names clients use (comma-separated), or * to accept any Host (ADR-0117)',
+  'a destination allowlist with nothing to splice is a misconfiguration (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset RESTACT_EGRESS_ALLOW.',
+  'Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)',
+];
+
 test('allow: the three quoted server messages pass on the troubleshooting page only', () => {
-  const quoted = [
-    'or * to accept any Host (ADR-0117)</span>',
-    'is a misconfiguration (ADR-0094 D8). Configure RESTACT_SECRETS_URL + RESTACT_SECRETS_MOUNT (ADR-0087 D3), or unset',
-    'set RESTACT_ALLOWED_HOSTS to the host names clients use (ADR-0117)&#x22;,',
-  ];
-  for (const q of quoted) {
-    assert.deepEqual(scanFile(TROUBLE, q), [], q);
+  for (const q of MSGS) {
+    assert.deepEqual(scanFile(TROUBLE, `<span>${q}</span>`), [], q);
+    assert.deepEqual(scanFile(TROUBLE, `${q} x ${q}`), [], 'twice');
     assert.ok(scanFile('operate/other/index.html', q).length > 0, q);
   }
-  assert.ok(SHIPPED_ALLOW.length <= 4 && SHIPPED_ALLOW.every((a) => /#425/.test(a.why)));
+  assert.equal(SHIPPED_ALLOW.length, 3);
+  assert.ok(SHIPPED_ALLOW.every((a) => /#425/.test(a.why) && a.max === 2));
+});
+
+test('allow: each shipped text holds only id hits, and none is an embargoed record', () => {
+  for (const a of SHIPPED_ALLOW) {
+    const raw = scan(a.text, EMBARGO);
+    assert.ok(raw.length > 0 && raw.every((h) => /^ADR/i.test(h.match)), a.text);
+    assert.deepEqual(scan(a.text, EMBARGO, [a], TROUBLE), [], a.text);
+    assert.doesNotMatch(a.text, /ADR[\s-]?0?12[01]/i);
+  }
 });
 
 test('allow: the same id in other text fails, even on the troubleshooting page', () => {
-  for (const t of ['<p>This is documented in (ADR-0117) as well.</p>', 'accept any Host (ADR-0118)', 'see ADR-0117', 'to accept any Host (ADR-0117) and ADR-0071', 'a misconfiguration (ADR-0071)']) {
+  for (const t of ['<p>This is documented in (ADR-0117) as well.</p>', 'accept any Host (ADR-0118)', 'see ADR-0117', 'a misconfiguration (ADR-0071)',
+    '<p>Set it to * to accept any Host (ADR-0117) in prose.</p>', 'Host is not allowed; set RESTACT_ALLOWED_HOSTS to the host names clients use (adr-0117)']) {
     assert.ok(scanFile(TROUBLE, t).length > 0, t);
   }
-  assert.equal(scanFile(TROUBLE, 'to accept any Host (ADR-0117) then see (ADR-0117)').length, 1);
-  assert.equal(scanFile('a/' + TROUBLE, 'to accept any Host (ADR-0117)').length, 1);
+  assert.equal(scanFile(TROUBLE, `${MSGS[2]} then see (ADR-0117)`).length, 1);
+  assert.equal(scanFile(TROUBLE, `${MSGS[2]} ${MSGS[2]} ${MSGS[2]}`).length, 1);
+  assert.equal(scanFile('a/' + TROUBLE, MSGS[2]).length, 1);
+  assert.deepEqual(scanFile(TROUBLE, `see ADR-0071 then ${MSGS[2]}`).map((h) => h.match), ['ADR-0071']);
+  assert.equal(scan('ab ADR-0071 cd', ['ADR-\\d+ cd'], [{ file: '^x$', text: 'ab ADR-0071' }], 'x').length, 1);
+  assert.equal(scan('ab ADR-0071 cd', ['ADR-\\d+ cd'], [{ file: '^x$', text: 'ADR-0071 cd' }], 'x').length, 0);
+  assert.equal(scan('ADR-0071', ['ADR-\\d+'], [{ file: 'x', text: 'ADR-0071' }], 'ax').length, 1, 'file is anchored');
+});
+
+test('CLI: a malformed allow entry exits 2', () => {
+  const d = dist({ 'a.html': 'ok' });
+  for (const allow of [[{ file: '', text: 'x' }], [{ text: 'x' }], [{ file: '^a$', text: '' }], [{ file: '^a$' }], 'nope']) {
+    const deny = path.join(d, 'deny.json');
+    fs.writeFileSync(deny, JSON.stringify({ patterns: ['banana'], allow }));
+    const r = cli('--dir', d, '--denylist', deny);
+    assert.equal(r.status, 2, JSON.stringify(allow));
+    assert.match(r.stderr, /allow/);
+  }
 });
 
 test('CLI: ids fail the gate; the troubleshooting contexts pass only at their own path', () => {
-  const ok = dist({ [TROUBLE]: '<p>or * to accept any Host (ADR-0117)</p>', 'index.html': '<p>ADRs and ADR</p>' });
+  const ok = dist({ [TROUBLE]: `<p>${MSGS[0]}</p>`, 'index.html': '<p>ADRs and ADR</p>' });
   assert.equal(cli('--dir', ok).status, 0);
-  const bad1 = dist({ [TROUBLE]: '<p>or * to accept any Host (ADR-0117)</p><p>see ADR-0117</p>' });
+  assert.equal(cli('--dir', dist({ [TROUBLE]: `<p>${MSGS[0]}</p>` })).status, 0);
+  const bad1 = dist({ [TROUBLE]: `<p>${MSGS[0]}</p><p>see ADR-0117</p>` });
   assert.equal(cli('--dir', bad1).status, 1);
   const bad2 = dist({ 'http-api/index.html': '<p>See ADR-0071.</p>', 'x/y.json': '{"a":"or * to accept any Host (ADR-0117)"}' });
   const r = cli('--dir', bad2);
