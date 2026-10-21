@@ -41,11 +41,11 @@ Layout (tests parse this with regexes, so keep it):
 - Externals `<id> = softwareSystem ...`: `idp` iff `host/src/oidc.rs` or `host/src/oidc/`; `postgres` iff
   `host/src/pg/`; `origins` iff `host/src/egress.rs`; `otel` iff `host/src/telemetry/`; `secrets` iff
   `docker-compose.openbao.yml`; `conformance` iff `conformance/Cargo.toml`.
-- `restact-mcp = softwareSystem` containing `bridge = container`, iff `mcp/Cargo.toml`; bridge components are
+- `mcp = softwareSystem "restact-mcp"` containing `bridge = container`, iff `mcp/Cargo.toml`; bridge components are
   the modules of `mcp/src` (same module rule as the host, no groups).
 - Relationships, after all declarations, fully qualified: `client|author -> restactd.host`,
   `restactd.host -> <ext>` for each present external, `restactd.host -> restactd.jsRunner|pyRunner`,
-  `conformance -> restactd.host`, `agent -> mcpBridge`, `mcpBridge -> restactd.host`.
+  `conformance -> restactd.host`, `agent -> mcp.bridge`, `mcp.bridge -> restactd.host`.
 - Host components: modules of `host/src`: each `*.rs` file (stem) or each subdirectory (collapsed to one
   module named after the dir). Excluded: `*_tests.rs`, directories `tests/` and `bin/`. Line form
   `<name> = component "<name>" "<desc>" "Rust module"` inside the `host` container, wrapped in
@@ -66,7 +66,7 @@ Layout (tests parse this with regexes, so keep it):
   other crates) and same-module edges are ignored. The weight is the count of `calls` edges (any confidence)
   for the same ordered pair; inferred calls alone never make an edge. Every label is plain `uses`; the weight only decides which edges are Minor. Host edge line: `r_<a>_<b> = restactd.host.<a> -> restactd.host.<b> "<label>"` (id collisions get
   `_2`...; lines sorted by id), plus ` "" "Minor"` when the weight is below `--min-calls` (default 8). Bridge
-  edges: `mcpBridge.<a> -> mcpBridge.<b> "<label>"`, Minor likewise.
+  edges: `mcp.bridge.<a> -> mcp.bridge.<b> "<label>"`, Minor likewise.
 - Views. Header on one line ending `"<Key>" {`, the Key being the LAST quoted string on the line (so
   `deployment restactd "Docker" "DockerDeployment" {` is fine). Every view body has `autoLayout`
   (`tb` for `SystemContext` and `Containers`, else `lr`). Keys: `SystemContext`, `Containers`,

@@ -82,7 +82,7 @@ test('context: persons and externals appear when their sources exist', () => {
   assert.match(dsl, /restactd\.host -> origins\b/);
   assert.match(dsl, /restactd\.host -> otel\b/);
   assert.match(dsl, /restactd\.host -> secrets\b/);
-  assert.match(dsl, /agent -> restact-mcp\.bridge\b/);
+  assert.match(dsl, /agent -> mcp\.bridge\b/);
 });
 
 test('context: externals and agent vanish when their source is absent', () => {
@@ -91,7 +91,7 @@ test('context: externals and agent vanish when their source is absent', () => {
     rm(r, 'host/src/telemetry'); rm(r, 'docker-compose.openbao.yml'); rm(r, 'mcp');
   });
   const dsl = gen(d);
-  for (const id of ['idp', 'postgres', 'origins', 'otel', 'secrets', 'agent', 'restact-mcp']) {
+  for (const id of ['idp', 'postgres', 'origins', 'otel', 'secrets', 'agent', 'mcp']) {
     assert.doesNotMatch(dsl, new RegExp(`^\\s*${id} = `, 'm'), id);
   }
   assert.doesNotMatch(dsl, /BridgeComponents/);
@@ -188,7 +188,7 @@ test('edges: --min-calls only decides which edges the overview HostComponents hi
   assert.match(viewBody(dsl, 'HostComponents'), /exclude "relationship\.tag==Minor"/);
   assert.doesNotMatch(viewBody(dsl, 'HostHttpSurface'), /Minor/);
   assert.match(viewBody(dsl, 'BridgeComponents'), /exclude "relationship\.tag==Minor"/);
-  assert.doesNotMatch(gen(FULL, 1), /restact-mcp\.bridge\.tools -> restact-mcp\.bridge\.client .*Minor/);
+  assert.doesNotMatch(gen(FULL, 1), /mcp\.bridge\.tools -> mcp\.bridge\.client .*Minor/);
 });
 
 const INTERNAL = [/\bADR-?\d/i, /#\d+/, /spec\/decisions/, /\bD\d+\b/, /\bM\d+\b/, /\bT\d+[a-z]?\.\d+/, /SEC-\w+/, /DESIGN\.md|CLAUDE\.md/, /\bPhase \d/, /[Mm]ilestone/, /amendment §/, /\bspike\b/i];
@@ -262,8 +262,8 @@ test('edges naming a module that is not on disk are ignored', () => {
 
 test('views: exact key set', () => {
   assert.deepEqual(viewKeys(gen(FULL)).sort(), [
-    'Containers', 'DockerDeployment', 'HostCapabilityConfinement', 'HostComponents', 'HostDiscovery',
-    'HostExecutionEngine', 'HostExecutorBackends', 'HostHttpSurface', 'HostSupport', 'SystemContext', 'BridgeComponents',
+    'BridgeComponents', 'Containers', 'DockerDeployment', 'HostCapabilityConfinement', 'HostComponents', 'HostDiscovery',
+    'HostExecutionEngine', 'HostExecutorBackends', 'HostHttpSurface', 'HostSupport', 'SystemContext',
   ]);
 });
 
@@ -315,8 +315,8 @@ test('restact-mcp components come from mcp/src', () => {
   const m = /^\s*bridge = container/m.exec(dsl);
   const names = comps(block(dsl, m.index)).map((c) => c.name).sort();
   assert.deepEqual(names, ['client', 'main', 'tools']);
-  assert.match(dsl, /restact-mcp\.bridge\.main -> restact-mcp\.bridge\.tools "uses"(?: "" "Minor")?$/m);
-  assert.match(dsl, /restact-mcp\.bridge\.tools -> restact-mcp\.bridge\.client "uses"(?: "" "Minor")?$/m);
+  assert.match(dsl, /mcp\.bridge\.main -> mcp\.bridge\.tools "uses"(?: "" "Minor")?$/m);
+  assert.match(dsl, /mcp\.bridge\.tools -> mcp\.bridge\.client "uses"(?: "" "Minor")?$/m);
 });
 
 test('deployment: compose services and Dockerfile become deployment nodes', () => {
