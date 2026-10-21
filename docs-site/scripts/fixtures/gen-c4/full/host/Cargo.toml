@@ -1,6 +1,10 @@
 [package]
-name = "restactd"
+name = "fixture-restactd"
 version = "1.2.3"
 
 [dependencies]
 wasmtime = { version = "49.0.3", default-features = false }
+
+# A fixture, not a workspace member: its own empty workspace keeps cargo from looking for the root one
+# (restactd#520). The name is prefixed so it never collides with a real crate.
+[workspace]
