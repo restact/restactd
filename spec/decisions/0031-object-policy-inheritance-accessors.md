@@ -171,7 +171,7 @@ root and capture every bare data-plane request, running as the caller.
 *Note (2026-10-20, restact#469): the operator-only rule covers every verb name at root scope, not only
 the reserved accessors and hooks. A root-scope verb of any name is reachable from every object, and
 the root is exempt from the ownership gate, so on an auth host deploy, `PUT :verb/code` and rollback
-there answer `403` to anyone but the operator, with one fixed refusal text. Where this section names
+there answer `403` to anyone but the operator, with a fixed refusal text per case. Where this section names
 only accessors and hooks, it describes the code before that amendment. The decision is made before
 the existence lookup, so a not-yet-deployed root verb is refused rather than `404`.*
 

@@ -42,7 +42,7 @@ A verb binds to a **pattern**, and resolution walks the object's ancestry choosi
 - **Entity** (`app/widget/{id}:view`) — applies to each concrete `app/widget/<id>`; `{id}` is the
   bound instance. A literal entity definition (`app/widget/1001:view`) overrides a same-depth
   `{id}` wildcard deterministically.
-- **Unbound** (`:tool` at the root) — a verb not tied to a specific object subtree.
+- **Unbound** (`:tool` at the root) — a verb not tied to a specific object subtree. On a host with auth configured, only the operator may deploy one.
 
 So one `app:view` deployment serves the whole tree; you override only where an object needs
 different behavior. This is the central idea — general behavior defined once, specialized by depth.

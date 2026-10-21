@@ -460,8 +460,8 @@ impl Drop for HookDepthGuard {
 /// Synchronous and fire-and-observe: a hook trap / quota / authorization failure
 /// is logged (stderr; worker-stdout is sacred) and swallowed, so it never fails
 /// the triggering write — conditional on `RESTACT_LOG`, which can silence these
-/// lines via an explicit `error` or `restact.guest=off`: all five hook lines
-/// (the depth, paused, read-gate and quota skips, and the hook-`{e}` line) ride
+/// lines via an explicit `error` or `restact.guest=off`: all six hook lines
+/// (the reown-paused, delegation-paused, read-gate, depth and quota skips, and the hook-`{e}` line) ride
 /// `TARGET_GUEST_WASM`, and `restact.guest.wasm=warn` keeps them.
 /// Bounded by [`MAX_HOOK_DEPTH`].
 pub(crate) fn fire_hook(

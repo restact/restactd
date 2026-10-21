@@ -159,16 +159,17 @@ pub(crate) enum GateDecision {
     AutoCreate(String),
 }
 
-/// restact#279: a reserved representation accessor (`get`/`list`/`create`/
-/// `update`/`set`/`delete`) or lifecycle hook (`onCreate`/`onChange`/`onDelete`)
-/// bound at ROOT SCOPE (the unbound service root, or a leading-wildcard route
-/// such as `{id}:get`) answers every bare data-plane request that has no more
+/// Whenever auth is configured, ANY verb deployed at ROOT SCOPE (the unbound
+/// service root, or a leading-wildcard route such as `{id}:get`) is operator-only;
+/// the reserved names below are the sharpest case. A reserved representation
+/// accessor (`get`/`list`/`create`/`update`/`set`/`delete`) or lifecycle hook
+/// (`onCreate`/`onChange`/`onDelete`) bound there answers every bare data-plane request that has no more
 /// specific accessor (running with the CALLER's authority), or observes every
 /// creation's path and creator. The root is exempt from the object-binding ownership gate
 /// (there is no object to own), so without this check any authenticated principal
 /// could plant one and capture every read and write on the host. Whenever auth is
 /// configured, in every binding mode, only the operator (the `RESTACT_ADMIN_RESET`
-/// matcher, never a path-scoped sub-token) may create or replace one; with no
+/// matcher, never a path-scoped sub-token) may create or replace a verb there; with no
 /// operator configured nobody may. An anonymous-open host (no auth) is unchanged:
 /// every caller is the same anonymous principal, so there is no one to protect.
 /// The detail names the reason without revealing the operator matcher.
