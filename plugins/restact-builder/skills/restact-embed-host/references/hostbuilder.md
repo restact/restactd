@@ -39,7 +39,9 @@ HostBuilder::new() -> Self                        // Default; cheap to Clone (ha
 - `register_route` `method` is one of `GET`/`POST`/`PUT`/`PATCH`/`DELETE`/`HEAD`/`OPTIONS`;
   an unparseable or unsupported method (e.g. `CONNECT`/`TRACE`) is **warned to stderr and
   skipped**, never silently downgraded. `path` is an axum route pattern
-  (`/.well-known/webfinger`, `/users/{id}`).
+  (`/.well-known/webfinger`, `/users/{id}`). A `path` at or under `/v1` is
+  likewise warned and skipped (it would shadow an object). A request carrying a credential that
+  fails verification gets `401` before the handler runs.
 - `with_builtin_site()` mounts the reference host's own demo static site (10 pages,
   `/uses/{name}`, 3 assets, 6 example sources) AND the `repo_doc` fallback that serves six
   top-level directories of the process's working directory read-only. Idempotent, no argument,

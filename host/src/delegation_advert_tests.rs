@@ -762,13 +762,12 @@ async fn n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off() 
                 "[{n}/{label}] a forged delegated token too: {body}"
             );
             let (s, body) = get(router, token(&alice)).await;
-            assert_eq!(
-                s,
-                StatusCode::OK,
-                "[{n}/{label}] control: an ordinary bearer reaches the handler: {body}"
-            );
+            // A router with no signing key cannot verify any bearer, so a presented
+            // one is a 401 there; elsewhere the ordinary bearer reaches the handler.
+            let want = if label == "stock no signing" { StatusCode::UNAUTHORIZED } else { StatusCode::OK };
+            assert_eq!(s, want, "[{n}/{label}] control: an ordinary bearer: {body}");
         }
-        assert_eq!(hits.load(Ordering::SeqCst), 3, "[{n}] the handler ran for the three ordinary-bearer controls only, never for a delegated token");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "[{n}] the handler ran for the verifiable ordinary-bearer controls only, never for a delegated token");
         // CONTROL (green today): a recognising router keeps M2's 403 for a revoked token.
         let live = crate::build_router_assembled(on_st.clone(), routes, false, true);
         assert_eq!(
@@ -787,7 +786,7 @@ async fn n1_a_delegated_token_on_a_custom_route_is_401_when_delegation_is_off() 
         assert_eq!(s, StatusCode::FORBIDDEN, "[{n}] control: on a recognising router a revoked delegated token is still refused 403 (D7): {body}");
         assert_eq!(
             hits.load(Ordering::SeqCst),
-            3,
+            2,
             "[{n}] and the handler did not run"
         );
     }

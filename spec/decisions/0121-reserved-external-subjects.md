@@ -143,14 +143,11 @@ facet, as a tool result with `isError: true` and `restact_code` `unauthorized`; 
 `actor_token` (`grants.rs` `classify_bearer`), as the constant `401 invalid_grant`, counted toward the
 exchange failure limit like any bad proof.
 
-Custom routes are, today, the one surface where a refusal does not answer `401`.
-`custom_route_handler` runs the handler as `Principal::anonymous()` for any credential that fails to
-verify (ADR-0094 A1); only a delegated-audience bearer is refused there. A reserved or ill-formed
-subject gets the same treatment, which keeps it indistinguishable from a forged token. This fails
-closed: a refused caller gets no more than one who sends no credential, and
-`RouteContext::mediated_call` refuses anonymous. Answering `401` for the reservation alone would be an
-oracle. restact#419 (Chris, 2026-10-18) removes the exception: custom routes will answer `401` for
-any credential that is sent but fails, a refused subject included, amending ADR-0094 A1.
+Custom routes answer the same way (amended 2026-10-21, restact#419): a request to a route
+registered with `register_route` that presents a credential which fails verification, a refused
+subject included, gets the `401` Problem Details body `/v1` gives, before the handler runs. A
+request with no credential runs the handler as anonymous. A delegated-audience bearer keeps its
+answer (`403` where delegation is live, `401` where it is not). This amends ADR-0094 A1.
 
 **D3 — Reserved prefixes.** Two sources, combined as a union:
 
@@ -413,7 +410,7 @@ unchanged: `sp276_*`, `scripts/conformance-test.sh` on both backends, `scripts/s
 ## Channel reach
 
 - **HTTP API:** every `/v1` route (data plane, management, invocation, sub-tokens, grants, the
-  exchange) answers `401`. A custom route runs a refused caller as anonymous until restact#419 (D2).
+  exchange) answers `401`. A custom route answers `401` too (D2).
   A handler that reads identity from `RouteContext.headers` itself is outside the check: no public API hands a handler the
   host-resolved principal (`RouteContext.principal` is `pub(crate)`, read only by `mediated_call`), so
   such a handler has to apply the same rules itself.

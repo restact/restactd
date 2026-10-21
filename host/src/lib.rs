@@ -723,7 +723,14 @@ impl HostBuilder {
             eprintln!("restact: register_route ignored — unsupported method {parsed} (use GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS)");
             return self;
         }
-        self.routes.push(RouteSpec { method: parsed, path: path.into(), handler });
+        let path = path.into();
+        // A route at or under `/v1` would shadow the object plane; refuse it the same
+        // way as an unsupported method. Siblings (`/v1beta`, `/v10`) are untouched.
+        if path == "/v1" || path.starts_with("/v1/") {
+            eprintln!("restact: register_route ignored — {path:?} is under /v1, which is the object plane");
+            return self;
+        }
+        self.routes.push(RouteSpec { method: parsed, path, handler });
         self
     }
 
@@ -2209,51 +2216,27 @@ fn custom_route_handler(
             let handler = handler.clone();
             async move {
                 let (parts, body) = req.into_parts();
-                // ADR-0092 v1 amendment (M6): a sub-token has NO authority on ANY
-                // embedder-registered custom route — refused BEFORE the embedder's
-                // own handler ever runs. `RouteContext` exposes the full
-                // `RouteExecutor` (read/write/query/invoke), and a handler resolves
-                // its own auth however it likes (a federation route verifies HTTP
-                // signatures, not bearers), so it cannot be trusted to individually
-                // re-derive sub-token confinement — the host enforces it centrally
-                // here instead. Deliberately does NOT propagate an authentication
-                // ERROR (invalid/expired token, wrong secret, no-such-scheme, ...) —
-                // only a request that actually, cryptographically VERIFIES as a
-                // sub-token is refused; anonymous, an ordinary bearer, or a token
-                // the embedder's own logic would reject differently all reach the
-                // handler exactly as before this fix (zero behavior change for
-                // every principal that isn't a genuine sub-token).
-                // ADR-0094 A1 (fix round 1): this ONE resolution is also the
-                // principal `RouteContext::mediated_call` spends. It reads the
-                // REQUEST's headers, here, before the handler can touch
-                // anything. An authentication ERROR (invalid/expired token,
-                // wrong secret, ...) still reaches the handler exactly as
-                // before — it just carries the anonymous principal, which the
-                // mediated call refuses.
+                // A sub-token has no authority on any custom route (refused below,
+                // before the handler runs), and a request that presents a credential
+                // which fails verification is refused here with the same `401` body
+                // `/v1` answers. A request with no credential runs as anonymous. This
+                // one resolution is also the principal `RouteContext::mediated_call`
+                // spends.
                 let (principal, deleg) = match authenticate_in_span(&state, &parts.headers).await {
                     Ok(x) => x,
                     Err(refusal) => {
-                        // A bearer that names the delegated audience is refused here,
-                        // whatever made authentication fail (revoked, lapsed, never
-                        // exchanged, a failing grant store): D7 refuses custom routes
-                        // under delegation, and the handler would otherwise run as
-                        // anonymous and still be handed the bearer. Refusal-only use
-                        // of the unverified `aud`, as in the trusted-header branch.
-                        if bearer_token(&parts.headers).is_some_and(auth::names_delegated_aud) {
-                            // A router that recognises delegation answers D7's 403.
-                            // One that does not (switched off, no signing; D12,
-                            // N1) answers the authentication refusal itself, `401`:
-                            // it knows no delegated tokens, and the handler must not
-                            // run as anonymous holding the bearer.
-                            if delegation_recognised() {
-                                return delegation::bound(
-                                    parts.uri.path(),
-                                    "a delegated token may not use this surface (ADR-0109 D7)",
-                                );
-                            }
-                            return refusal;
+                        // A bearer naming the delegated audience: a router that
+                        // recognises delegation answers the surface refusal (`403`);
+                        // one that does not answers the authentication refusal.
+                        if bearer_token(&parts.headers).is_some_and(auth::names_delegated_aud)
+                            && delegation_recognised()
+                        {
+                            return delegation::bound(
+                                parts.uri.path(),
+                                "a delegated token may not use this surface (ADR-0109 D7)",
+                            );
                         }
-                        (Principal::anonymous(), None)
+                        return refusal;
                     }
                 };
                 // ADR-0100 C.8 (D8 (iv)): this IS the authorizing resolution

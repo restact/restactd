@@ -1824,6 +1824,7 @@ fn b6c6_eprintln_allowlist_is_exactly_p_and_register_route() {
         "fatal: telemetry initialization failed: {e}",
         "restact: register_route ignored — invalid HTTP method {method:?}",
         "restact: register_route ignored — unsupported method {parsed}",
+        "restact: register_route ignored — {path:?} is under /v1",
     ];
     let unexpected: Vec<&String> = offenders
         .iter()
@@ -1866,8 +1867,8 @@ fn b6c6_eprintln_allowlist_is_exactly_p_and_register_route() {
     }
     assert_eq!(
         offenders.len(),
-        3,
-        "expected EXACTLY three surviving `eprintln!` lines (P + the two register_route \
+        4,
+        "expected EXACTLY four surviving `eprintln!` lines (P + the three register_route \
          findings) once this cluster's other 16 sites are converted; found {}:\n{offenders:#?}",
         offenders.len()
     );
