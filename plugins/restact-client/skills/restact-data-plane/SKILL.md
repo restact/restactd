@@ -6,18 +6,18 @@ description: 'Read and write object data on a REST:ACT (restact) server — the 
 # REST:ACT object data (the noun)
 
 > **Prefer the bundled MCP tools when available.** This plugin ships the
-> `restact` MCP server (the verbsmith bridge, launched via `.mcp.json`) — its
+> `restact` MCP server (the restact-mcp bridge, launched via `.mcp.json`) — its
 > `resources/list`/`resources/read` (or the built-in `list_objects`/
 > `get_object` tools) map onto `GET /v1`/`GET /v1/<obj>` directly, and the
 > built-in `put_object`/`delete_object` tools cover `PUT`/`DELETE` too (unless
-> the operator disabled them via `VERBSMITH_ALLOW_DATA_WRITES=0`), so reading
+> the operator disabled them via `RESTACT_MCP_ALLOW_DATA_WRITES=0`), so reading
 > AND writing object data through `mcp__restact__*` needs no curl at all. The
 > HTTP workflow below is the fallback for Codex/Cursor, other MCP-less
 > environments, or a bridge with data writes disabled. The object tools refuse
 > a path with `?`, `#` or `:` (a verb facet or `?meta=policy`); use
 > `get_policy` for an object's policy, `get_provenance` for who last changed it
 > and when (needs `object-provenance`), and `get_verb`/`invoke_verb` for verbs.
-> Binary values: `put_blob`/`get_blob` (only when `VERBSMITH_FILE_ROOT` is set; see
+> Binary values: `put_blob`/`get_blob` (only when `RESTACT_MCP_FILE_ROOT` is set; see
 > `references/objects.md`).
 
 > **Iron rule: discover first.** `GET <base>/.well-known/restact` — the data

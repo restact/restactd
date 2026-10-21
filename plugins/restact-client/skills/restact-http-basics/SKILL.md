@@ -6,7 +6,7 @@ description: Interact with any live REST:ACT (restact) server over HTTP. Use whe
 # REST:ACT over HTTP — the basics
 
 > **Prefer the bundled MCP tools when available.** This plugin ships the
-> `restact` MCP server (the verbsmith bridge, launched via `.mcp.json`) —
+> `restact` MCP server (the restact-mcp bridge, launched via `.mcp.json`) —
 > if `mcp__restact__*` tools are present, call them directly instead of curl
 > (`tools/call` maps to `GET`/`POST /v1/<obj>:<verb>`, with schemas enriched
 > from the server's `GET /openapi.json`); its built-in `list_objects`/

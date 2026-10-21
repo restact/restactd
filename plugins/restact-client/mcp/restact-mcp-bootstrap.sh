@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# verbsmith-bootstrap.sh — the restact-client plugin's MCP `command` (see
-# ../.mcp.json). Resolves a `verbsmith` binary and execs it as the MCP server:
+# restact-mcp-bootstrap.sh — the restact-client plugin's MCP `command` (see
+# ../.mcp.json). Resolves a `restact-mcp` binary and execs it as the MCP server:
 #
-#   1. VERBSMITH_BOOTSTRAP_BIN env override, if set — exec it directly (used
+#   1. RESTACT_MCP_BOOTSTRAP_BIN env override, if set — exec it directly (used
 #      by scripts/plugins-e2e.sh and dev checkouts that already have a build).
-#   2. Otherwise read the pinned release (mcp/verbsmith-pins.env, sibling of
+#   2. Otherwise read the pinned release (mcp/restact-mcp-pins.env, sibling of
 #      this script): detect the platform's Rust target triple, download
-#      `verbsmith-<tag>-<target>.tar.gz` from the matching GitHub Release,
+#      `restact-mcp-<tag>-<target>.tar.gz` from the matching GitHub Release,
 #      verify it against the pinned sha256, unpack, exec. A cache hit skips
 #      the download entirely. The repo is private, so the download is
 #      authenticated: `gh release download` when `gh` is on PATH (and works),
@@ -23,9 +23,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="stackumi/restactd"
-CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/restact/verbsmith"
+CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/restact/restact-mcp"
 
-log() { printf 'verbsmith-bootstrap: %s\n' "$*" >&2; }
+log() { printf 'restact-mcp-bootstrap: %s\n' "$*" >&2; }
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -36,7 +36,7 @@ sha256_of() {
 }
 
 # sha_var_name <target-triple> — the same deterministic mapping used by
-# update-mcp-pins.sh / verbsmith-pins.env's own contract comment: uppercase,
+# update-mcp-pins.sh / restact-mcp-pins.env's own contract comment: uppercase,
 # `-` -> `_` (e.g. `x86_64-unknown-linux-gnu` -> `SHA256_X86_64_UNKNOWN_LINUX_GNU`).
 sha_var_name() {
   printf 'SHA256_%s' "$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')"
@@ -66,20 +66,20 @@ detect_target() {
   esac
 }
 
-# cargo_fallback <reason> — logs why, then builds+execs verbsmith via
-# `cargo install --git`, pinned to VERBSMITH_RELEASE_TAG when non-empty (else
+# cargo_fallback <reason> — logs why, then builds+execs restact-mcp via
+# `cargo install --git`, pinned to RESTACT_MCP_RELEASE_TAG when non-empty (else
 # plain HEAD of the default branch). Never returns; exits nonzero if cargo
 # itself is unavailable or the install fails.
 cargo_fallback() {
   local reason="$1"
   log "$reason"
   if ! command -v cargo >/dev/null 2>&1; then
-    log "cargo not found — install Rust (https://rustup.rs) to build verbsmith, or wait for a released binary and retry"
+    log "cargo not found — install Rust (https://rustup.rs) to build restact-mcp, or wait for a released binary and retry"
     exit 1
   fi
 
   local root="$CACHE_ROOT/cargo-install"
-  local bin="$root/bin/verbsmith"
+  local bin="$root/bin/restact-mcp"
   if [ -x "$bin" ]; then
     log "reusing previously cargo-installed binary at $bin"
     exec "$bin"
@@ -90,13 +90,13 @@ cargo_fallback() {
   # helper (gh auth setup-git, keychain, ...) can authenticate the fetch.
   export CARGO_NET_GIT_FETCH_WITH_CLI=true
   local args=(install --git "https://github.com/$REPO" --root "$root")
-  if [ -n "${VERBSMITH_RELEASE_TAG:-}" ]; then
-    args+=(--tag "$VERBSMITH_RELEASE_TAG")
-    log "cargo install --git (tag $VERBSMITH_RELEASE_TAG) — this can take ~30s on a cold build"
+  if [ -n "${RESTACT_MCP_RELEASE_TAG:-}" ]; then
+    args+=(--tag "$RESTACT_MCP_RELEASE_TAG")
+    log "cargo install --git (tag $RESTACT_MCP_RELEASE_TAG) — this can take ~30s on a cold build"
   else
     log "cargo install --git (HEAD, no release tag yet) — this can take ~30s on a cold build"
   fi
-  args+=(verbsmith)
+  args+=(restact-mcp)
 
   if ! cargo "${args[@]}" >&2; then
     log "cargo install failed"
@@ -109,44 +109,44 @@ cargo_fallback() {
   exec "$bin"
 }
 
-# --- 1. VERBSMITH_BOOTSTRAP_BIN short-circuit ---------------------------------
-if [ -n "${VERBSMITH_BOOTSTRAP_BIN:-}" ]; then
-  if [ ! -x "$VERBSMITH_BOOTSTRAP_BIN" ]; then
-    log "VERBSMITH_BOOTSTRAP_BIN=$VERBSMITH_BOOTSTRAP_BIN is not an executable file"
-    log "hint: the override must be an absolute path to a built verbsmith binary"
-    log "hint: ('cargo build -p verbsmith' in the restact checkout, then export"
-    log "hint: VERBSMITH_BOOTSTRAP_BIN=<checkout>/target/debug/verbsmith), or unset"
+# --- 1. RESTACT_MCP_BOOTSTRAP_BIN short-circuit ---------------------------------
+if [ -n "${RESTACT_MCP_BOOTSTRAP_BIN:-}" ]; then
+  if [ ! -x "$RESTACT_MCP_BOOTSTRAP_BIN" ]; then
+    log "RESTACT_MCP_BOOTSTRAP_BIN=$RESTACT_MCP_BOOTSTRAP_BIN is not an executable file"
+    log "hint: the override must be an absolute path to a built restact-mcp binary"
+    log "hint: ('cargo build -p restact-mcp' in the restact checkout, then export"
+    log "hint: RESTACT_MCP_BOOTSTRAP_BIN=<checkout>/target/debug/restact-mcp), or unset"
     log "hint: it to use the pinned-release download / cargo fallback instead."
     exit 1
   fi
-  log "VERBSMITH_BOOTSTRAP_BIN override -> $VERBSMITH_BOOTSTRAP_BIN"
-  exec "$VERBSMITH_BOOTSTRAP_BIN"
+  log "RESTACT_MCP_BOOTSTRAP_BIN override -> $RESTACT_MCP_BOOTSTRAP_BIN"
+  exec "$RESTACT_MCP_BOOTSTRAP_BIN"
 fi
 
 # --- 2. pinned release download ------------------------------------------------
-PINS_FILE="$SCRIPT_DIR/verbsmith-pins.env"
+PINS_FILE="$SCRIPT_DIR/restact-mcp-pins.env"
 if [ ! -f "$PINS_FILE" ]; then
   log "missing pins file at $PINS_FILE"
   exit 1
 fi
-# shellcheck source=SCRIPTDIR/verbsmith-pins.env disable=SC1091
+# shellcheck source=SCRIPTDIR/restact-mcp-pins.env disable=SC1091
 . "$PINS_FILE"
 
-if [ -z "${VERBSMITH_RELEASE_TAG:-}" ]; then
-  cargo_fallback "no verbsmith release published yet (VERBSMITH_RELEASE_TAG is empty)"
+if [ -z "${RESTACT_MCP_RELEASE_TAG:-}" ]; then
+  cargo_fallback "no restact-mcp release published yet (RESTACT_MCP_RELEASE_TAG is empty)"
 fi
 
-TARGET="$(detect_target)" || cargo_fallback "unsupported platform ($(uname -s) $(uname -m)) — no prebuilt verbsmith release for it"
+TARGET="$(detect_target)" || cargo_fallback "unsupported platform ($(uname -s) $(uname -m)) — no prebuilt restact-mcp release for it"
 
 SHA_VAR="$(sha_var_name "$TARGET")"
 EXPECTED_SHA="${!SHA_VAR:-}"
 if [ -z "$EXPECTED_SHA" ]; then
-  cargo_fallback "no pinned sha256 for target $TARGET in verbsmith-pins.env"
+  cargo_fallback "no pinned sha256 for target $TARGET in restact-mcp-pins.env"
 fi
 
-TAG_DIR="$CACHE_ROOT/$VERBSMITH_RELEASE_TAG"
-ASSET="verbsmith-$VERBSMITH_RELEASE_TAG-$TARGET.tar.gz"
-BIN="$TAG_DIR/verbsmith-$VERBSMITH_RELEASE_TAG-$TARGET/verbsmith"
+TAG_DIR="$CACHE_ROOT/$RESTACT_MCP_RELEASE_TAG"
+ASSET="restact-mcp-$RESTACT_MCP_RELEASE_TAG-$TARGET.tar.gz"
+BIN="$TAG_DIR/restact-mcp-$RESTACT_MCP_RELEASE_TAG-$TARGET/restact-mcp"
 
 if [ -x "$BIN" ]; then
   log "cache hit -> $BIN"
@@ -198,7 +198,7 @@ download_asset() {
     "https://api.github.com/repos/$REPO/releases/assets/$asset_id" -o "$dest"
 }
 
-if ! download_asset "$VERBSMITH_RELEASE_TAG" "$ASSET" "$TARBALL"; then
+if ! download_asset "$RESTACT_MCP_RELEASE_TAG" "$ASSET" "$TARBALL"; then
   rm -f "$TARBALL"
   cargo_fallback "download of $ASSET failed"
 fi

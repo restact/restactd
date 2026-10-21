@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# update-mcp-pins.sh — refresh plugins/restact-client/mcp/verbsmith-pins.env
-# from a published verbsmith GitHub Release (see .github/workflows/release.yml
+# update-mcp-pins.sh — refresh plugins/restact-client/mcp/restact-mcp-pins.env
+# from a published restact-mcp GitHub Release (see .github/workflows/release.yml
 # and the "Release ritual" section of plugins/README.md).
 #
 #   update-mcp-pins.sh <tag> [options]        # fetch + rewrite the pins file
@@ -14,7 +14,7 @@
 #     --repo <owner/repo>      override the GitHub repo slug (default: parsed
 #                               from `git remote get-url origin`)
 #     --pins-file <path>       override the pins file to read/write (default:
-#                               plugins/restact-client/mcp/verbsmith-pins.env)
+#                               plugins/restact-client/mcp/restact-mcp-pins.env)
 #
 # Fetch order (unless --checksums-file is given): `gh release download <tag>
 # --pattern checksums.txt`, falling back to a plain curl of the release's
@@ -31,7 +31,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 # Deterministic function of the Rust target triple -> pin variable name (see
-# the contract documented at the top of verbsmith-pins.env): uppercase, `-` -> `_`.
+# the contract documented at the top of restact-mcp-pins.env): uppercase, `-` -> `_`.
 KNOWN_TARGETS=(
   x86_64-unknown-linux-gnu
   aarch64-unknown-linux-gnu
@@ -67,23 +67,23 @@ default_repo() {
 render_pins() {
   local tag="$1" target var
   cat <<HEADER
-# Pinned verbsmith release for the restact-client plugin's MCP bootstrap.
+# Pinned restact-mcp release for the restact-client plugin's MCP bootstrap.
 #
-# Contract (consumed by verbsmith-bootstrap.sh, this file's sibling, and by
+# Contract (consumed by restact-mcp-bootstrap.sh, this file's sibling, and by
 # plugins/tools/update-mcp-pins.sh which writes this file — do not hand-edit
 # the values below):
 #
-#   - VERBSMITH_RELEASE_TAG empty ⇒ no release published yet ⇒ the bootstrap
+#   - RESTACT_MCP_RELEASE_TAG empty ⇒ no release published yet ⇒ the bootstrap
 #     MUST fall back to \`cargo install --git https://github.com/<owner>/<repo>
-#     verbsmith\` (HEAD of the default branch — there is no tag to pin to yet).
+#     restact-mcp\` (HEAD of the default branch — there is no tag to pin to yet).
 #     A non-empty tag but a download/verify failure at runtime falls back the
-#     same way, except pinned via \`--tag <VERBSMITH_RELEASE_TAG>\`.
+#     same way, except pinned via \`--tag <RESTACT_MCP_RELEASE_TAG>\`.
 #   - Each SHA256_<TARGET> variable name is a deterministic function of the
 #     Rust target triple: uppercase the triple and replace every \`-\` with \`_\`
 #     (e.g. \`x86_64-unknown-linux-gnu\` -> \`SHA256_X86_64_UNKNOWN_LINUX_GNU\`).
 #   - A non-empty tag pairs with a non-empty sha256 for the caller's target;
 #     the release asset for that (tag, target) pair is downloaded from:
-#       https://github.com/<owner>/<repo>/releases/download/<tag>/verbsmith-<tag>-<target>.tar.gz
+#       https://github.com/<owner>/<repo>/releases/download/<tag>/restact-mcp-<tag>-<target>.tar.gz
 #     (built + uploaded by .github/workflows/release.yml) and verified against
 #     the pinned hex digest before use.
 #
@@ -91,7 +91,7 @@ render_pins() {
 # (then review the diff and commit — see "Release ritual" in plugins/README.md)
 
 HEADER
-  printf 'VERBSMITH_RELEASE_TAG="%s"\n' "$tag"
+  printf 'RESTACT_MCP_RELEASE_TAG="%s"\n' "$tag"
   for target in "${KNOWN_TARGETS[@]}"; do
     var="$(sha_var_name "$target")"
     printf '%s="%s"\n' "$var" "${TARGET_SHA[$target]}"
@@ -116,7 +116,7 @@ parse_checksums() {
   done <"$file"
 
   for target in "${KNOWN_TARGETS[@]}"; do
-    want_name="verbsmith-${tag}-${target}.tar.gz"
+    want_name="restact-mcp-${tag}-${target}.tar.gz"
     sha=""
     lineno=0
     while IFS= read -r line || [ -n "$line" ]; do
@@ -162,7 +162,7 @@ main() {
   local tag="$1"; shift
   case "$tag" in --check|-h|--help) usage ;; esac
 
-  local check_mode="" checksums_file="" repo="" pins_file="$REPO_ROOT/plugins/restact-client/mcp/verbsmith-pins.env"
+  local check_mode="" checksums_file="" repo="" pins_file="$REPO_ROOT/plugins/restact-client/mcp/restact-mcp-pins.env"
   while [ $# -gt 0 ]; do
     case "$1" in
       --check) check_mode=1 ;;

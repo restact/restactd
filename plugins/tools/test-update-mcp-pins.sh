@@ -14,7 +14,7 @@ TAG="v9.9.9-fixture"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-PINS="$TMP/verbsmith-pins.env"
+PINS="$TMP/restact-mcp-pins.env"
 
 FAILURES=0
 fail() {
@@ -28,10 +28,10 @@ pass() {
 # --- 1. write mode: rewrites the pins file from the fixture -----------------
 "$UPDATER" "$TAG" --checksums-file "$FIXTURE" --pins-file "$PINS" >/dev/null
 
-if grep -qF 'VERBSMITH_RELEASE_TAG="v9.9.9-fixture"' "$PINS"; then
-  pass "write mode: VERBSMITH_RELEASE_TAG set"
+if grep -qF 'RESTACT_MCP_RELEASE_TAG="v9.9.9-fixture"' "$PINS"; then
+  pass "write mode: RESTACT_MCP_RELEASE_TAG set"
 else
-  fail "write mode: VERBSMITH_RELEASE_TAG missing/wrong in $PINS"
+  fail "write mode: RESTACT_MCP_RELEASE_TAG missing/wrong in $PINS"
 fi
 
 declare -A EXPECT=(
@@ -80,7 +80,7 @@ else
 fi
 
 # --- 5. fails loudly on a malformed checksums line --------------------------
-printf 'not-a-sha  verbsmith-%s-x86_64-unknown-linux-gnu.tar.gz\n' "$TAG" >"$TMP/malformed.txt"
+printf 'not-a-sha  restact-mcp-%s-x86_64-unknown-linux-gnu.tar.gz\n' "$TAG" >"$TMP/malformed.txt"
 if "$UPDATER" "$TAG" --checksums-file "$TMP/malformed.txt" --pins-file "$TMP/malformed.env" \
   >/dev/null 2>"$TMP/malformed.err"; then
   fail "write mode: expected nonzero exit on a malformed checksums.txt line"
@@ -96,7 +96,7 @@ fi
 # IS `dest` for every real caller — the old code's unconditional `mv` of a
 # file onto itself failed and, under `set -e`, killed the whole script after
 # a successful download.) Faked via a PATH shim (following
-# test-verbsmith-bootstrap.sh's stub pattern): a fake `gh` executable ahead of
+# test-restact-mcp-bootstrap.sh's stub pattern): a fake `gh` executable ahead of
 # the real PATH that "downloads" by copying the fixture checksums.txt into
 # whatever `--dir` it's told, so no network call happens and `command -v gh`
 # still resolves to something.
@@ -120,7 +120,7 @@ chmod +x "$GHBIN/gh"
 
 GH_PINS="$TMP/gh-pins.env"
 if out="$(PATH="$GHBIN:$PATH" "$UPDATER" "$TAG" --repo example/example --pins-file "$GH_PINS" 2>"$TMP/gh.err")"; then
-  if grep -qF "VERBSMITH_RELEASE_TAG=\"$TAG\"" "$GH_PINS" \
+  if grep -qF "RESTACT_MCP_RELEASE_TAG=\"$TAG\"" "$GH_PINS" \
     && grep -qF 'SHA256_X86_64_UNKNOWN_LINUX_GNU="8c7fcb6cd12fc4f6556b2dfe710a5009185908199818b03775a55fb7d2fe9ba8"' "$GH_PINS"; then
     pass "gh PATH-shim: happy path fetches via gh and writes the pins file"
   else
