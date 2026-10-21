@@ -139,7 +139,7 @@ pub(crate) fn bootstrap_js_runner(state: &AppState, path: &str) {
         if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register; JavaScript tier withdrawn from new deploys and discovery"
+                "warning: JS runner at {path} sha256 is {actual} but RESTACT_JS_RUNNER_SHA pins {expected}; refusing to register (JavaScript tier disabled)"
             );
             state.exec.withdraw_script_runtime(MEDIA_JS);
             return;
@@ -180,7 +180,7 @@ pub(crate) fn bootstrap_py_runner(state: &AppState, path: &str) {
         if !expected.is_empty() && !expected.eq_ignore_ascii_case(&actual) {
             tracing::warn!(
                 target: crate::telemetry::facade::TARGET_BOOT,
-                "warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register; Python tier withdrawn from new deploys and discovery"
+                "warning: Python runner at {path} sha256 is {actual} but RESTACT_PY_RUNNER_SHA pins {expected}; refusing to register (Python tier disabled)"
             );
             state.exec.withdraw_script_runtime(MEDIA_PY);
             return;
