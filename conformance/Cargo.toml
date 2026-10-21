@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 # Minimal blocking HTTP client + JSON for the discovery document.
-ureq = { version = "2", default-features = false }
+ureq = { version = "3", default-features = false }
 serde_json = "1"
 
 [[bin]]

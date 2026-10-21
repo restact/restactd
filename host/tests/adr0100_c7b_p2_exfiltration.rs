@@ -334,9 +334,9 @@ fn c7b_pin2_log_attributes_are_route_and_subject_only() {
     let path = "/v1/c7bauth/obj";
     let put = status_of(
         ureq::put(&format!("{}{path}", host.base))
-            .set("Content-Type", "application/json")
-            .set(HEADER, SUBJECT)
-            .send_string(r#"{"k":"v"}"#),
+            .header("Content-Type", "application/json")
+            .header(HEADER, SUBJECT)
+            .send(r#"{"k":"v"}"#),
     );
     assert!((200..300).contains(&put), "authenticated PUT {path}: {put}");
 

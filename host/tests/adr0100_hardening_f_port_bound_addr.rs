@@ -42,7 +42,7 @@ fn f_port_bind_zero_reports_the_real_nonzero_port_and_it_answers_healthz() {
     );
     let resp = ureq::get(&format!("http://127.0.0.1:{port}/healthz")).call();
     assert!(
-        matches!(&resp, Ok(r) if r.status() == 200),
+        matches!(&resp, Ok(r) if r.status().as_u16() == 200),
         "the port named on the boot line ({port}) must itself answer /healthz 200; got {resp:?}; \
          boot line was {:?}; stderr:\n{}",
         host.boot_line,

@@ -38,6 +38,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;
@@ -179,7 +185,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -217,16 +223,12 @@ impl HostProc {
 
     fn put_json(&self, path: &str, token: &str, body: &serde_json::Value) -> u16 {
         let url = format!("{}/v1/{path}", self.base);
-        let r = ureq::put(&url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string());
+        let r = http().put(&url)
+            .header("Authorization", &format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .send(&body.to_string());
         match r {
-            Ok(resp) => resp.status(),
-            Err(ureq::Error::Status(code, resp)) => {
-                let detail = resp.into_string().unwrap_or_default();
-                panic!("PUT {path} refused ({code}): {detail}");
-            }
+            Ok(resp) => resp.status().as_u16(),
             Err(e) => panic!("PUT {path} failed to even get a status: {e}"),
         }
     }
@@ -240,13 +242,12 @@ impl HostProc {
             connector.replace('/', "%2F"),
             target.replace('/', "%2F"),
         );
-        let r = ureq::post(&url).set("Authorization", &format!("Bearer {token}")).call();
+        let r = http().post(&url).header("Authorization", &format!("Bearer {token}")).send_empty();
         match r {
             Ok(resp) => {
-                let status = resp.status();
-                (status, resp.into_string().unwrap_or_default())
+                let status = resp.status().as_u16();
+                (status, resp.into_body().read_to_string().unwrap_or_default())
             }
-            Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
             Err(e) => panic!("POST /demo/egress failed to even get a status: {e}"),
         }
     }

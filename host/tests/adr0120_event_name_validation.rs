@@ -8,6 +8,12 @@
 //! Run: `RESTACT_REQUIRE_JS=1 cargo test -p restactd --test adr0120_event_name_validation`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 #[path = "support/c7a_host.rs"]
 mod c7a_host;
 
@@ -27,25 +33,21 @@ fn start(isolation: bool) -> Option<HostProc> {
         env.push(("RESTACT_ISOLATION", "process"));
     }
     let host = HostProc::start(&env);
-    assert_eq!(c7a_host::status_of(ureq::put(&format!("{}/v1/{TOPIC}", host.base)).send_string(r#"{"k":"v"}"#)), 204);
+    assert_eq!(c7a_host::status_of(http().put(&format!("{}/v1/{TOPIC}", host.base)).send(r#"{"k":"v"}"#)), 204);
     assert_eq!(host.deploy_js("evt408:pub", "action", VERB), 201);
     Some(host)
 }
 
 fn publish(host: &HostProc, name: &str) -> u16 {
     c7a_host::status_of(
-        ureq::post(&format!("{}/v1/evt408:pub", host.base)).send_string(&serde_json::to_string(name).unwrap()),
+        http().post(&format!("{}/v1/evt408:pub", host.base)).send(&serde_json::to_string(name).unwrap()),
     )
 }
 
 /// Status and the problem body's `restact_code` for a publish attempt.
 fn publish_body(host: &HostProc, name: &str) -> (u16, String) {
-    match ureq::post(&format!("{}/v1/evt408:pub", host.base)).send_string(&serde_json::to_string(name).unwrap()) {
-        Ok(r) => (r.status(), String::new()),
-        Err(ureq::Error::Status(code, r)) => {
-            let v: serde_json::Value = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or_default();
-            (code, v["restact_code"].as_str().unwrap_or("").to_string())
-        }
+    match http().post(&format!("{}/v1/evt408:pub", host.base)).send(&serde_json::to_string(name).unwrap()) {
+        Ok(r) => (r.status().as_u16(), String::new()),
         Err(e) => panic!("request failed: {e}"),
     }
 }
@@ -87,13 +89,13 @@ fn stream_survives(isolation: bool) {
     let Some(host) = start(isolation) else { return };
     let url = format!("{}/v1/{TOPIC}", host.base);
     let open = || {
-        let r = ureq::get(&url)
-            .set("Accept", "text/event-stream")
+        let r = http().get(&url)
+            .header("Accept", "text/event-stream")
             .call()
             .unwrap_or_else(|e| panic!("subscribe: {e}\nhost stderr:\n{}", host.stderr_text()));
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
-            for line in BufReader::new(r.into_reader()).lines() {
+            for line in BufReader::new(r.into_body().into_reader()).lines() {
                 match line {
                     Ok(l) => {
                         if tx.send(l).is_err() {

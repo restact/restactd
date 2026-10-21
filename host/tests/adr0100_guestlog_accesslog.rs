@@ -68,6 +68,12 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// `log(i)` — the plain escaping/byte-cap fixture: whatever the caller sends
 /// as the action body becomes the guest-log message, unmodified.
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 const LOG_PASSTHROUGH: &str = r#"function invoke(i){ log(i); return "ok"; }"#;
 
 /// `log("line"+k)` for k in 0..n, where n is the (decimal) action body —
@@ -214,7 +220,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -265,8 +271,8 @@ impl HostProc {
         bearer: Option<&str>,
     ) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let mut req = ureq::post(&url)
-            .set("Content-Type", "text/javascript")
+        let mut req = http().post(&url)
+            .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
@@ -276,34 +282,34 @@ impl HostProc {
             req = req.query(k, v);
         }
         if let Some(b) = bearer {
-            req = req.set("Authorization", &format!("Bearer {b}"));
+            req = req.header("Authorization", &format!("Bearer {b}"));
         }
-        status_of(req.send_string(src))
+        status_of(req.send(src))
     }
 
     fn put_policy(&self, route: &str, json_body: &str, bearer: Option<&str>) -> u16 {
         let url = format!("{}/v1/{route}/policy", self.base);
-        let mut req = ureq::put(&url).set("Content-Type", "application/json");
+        let mut req = http().put(&url).header("Content-Type", "application/json");
         if let Some(b) = bearer {
-            req = req.set("Authorization", &format!("Bearer {b}"));
+            req = req.header("Authorization", &format!("Bearer {b}"));
         }
-        status_of(req.send_string(json_body))
+        status_of(req.send(json_body))
     }
 
     fn post_route(&self, route: &str, body: &str, bearer: Option<&str>) -> u16 {
         let url = format!("{}/v1/{route}", self.base);
-        let mut req = ureq::post(&url);
+        let mut req = http().post(&url);
         if let Some(b) = bearer {
-            req = req.set("Authorization", &format!("Bearer {b}"));
+            req = req.header("Authorization", &format!("Bearer {b}"));
         }
-        status_of(req.send_string(body))
+        status_of(req.send(body))
     }
 
     fn get_url(&self, path_and_query: &str, bearer: Option<&str>) -> u16 {
         let url = format!("{}{path_and_query}", self.base);
-        let mut req = ureq::get(&url);
+        let mut req = http().get(&url);
         if let Some(b) = bearer {
-            req = req.set("Authorization", &format!("Bearer {b}"));
+            req = req.header("Authorization", &format!("Bearer {b}"));
         }
         status_of(req.call())
     }
@@ -319,21 +325,20 @@ impl HostProc {
         bearer: Option<&str>,
     ) -> u16 {
         let url = format!("{}/v1/{route}", self.base);
-        let mut req = ureq::post(&url);
+        let mut req = http().post(&url);
         for (k, v) in extra_headers {
-            req = req.set(k, v);
+            req = req.header(*k, *v);
         }
         if let Some(b) = bearer {
-            req = req.set("Authorization", &format!("Bearer {b}"));
+            req = req.header("Authorization", &format!("Bearer {b}"));
         }
-        status_of(req.send_string(body))
+        status_of(req.send(body))
     }
 }
 
-fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+fn status_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> u16 {
     match r {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+        Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }
@@ -799,10 +804,10 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     let put_status = {
         let url = format!("{}/v1/sitepin/obj", host.base);
         status_of(
-            ureq::put(&url)
-                .set("Content-Type", "application/json")
-                .set("Authorization", &format!("Bearer {alice}"))
-                .send_string(r#"{"v":"1"}"#),
+            http().put(&url)
+                .header("Content-Type", "application/json")
+                .header("Authorization", &format!("Bearer {alice}"))
+                .send(r#"{"v":"1"}"#),
         )
     };
     // This host has RESTACT_JWT_SECRET set (needed below for the schedule +
@@ -867,10 +872,10 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     let sched_status = {
         let url = format!("{}/v1/schedules", host.base);
         status_of(
-            ureq::post(&url)
-                .set("Content-Type", "application/json")
-                .set("Authorization", &format!("Bearer {alice}"))
-                .send_string(sched_body),
+            http().post(&url)
+                .header("Content-Type", "application/json")
+                .header("Authorization", &format!("Bearer {alice}"))
+                .send(sched_body),
         )
     };
     assert_eq!(sched_status, 201, "creating a schedule with a valid target should succeed");
@@ -885,11 +890,11 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     // Extract the created id for the delete site below.
     let sched_id = {
         let list_url = format!("{}/v1/schedules", host.base);
-        let body = ureq::get(&list_url)
-            .set("Authorization", &format!("Bearer {alice}"))
+        let body = http().get(&list_url)
+            .header("Authorization", &format!("Bearer {alice}"))
             .call()
             .expect("list schedules")
-            .into_string()
+            .into_body().read_to_string()
             .expect("utf8 body");
         let v: serde_json::Value = serde_json::from_str(&body).expect("json");
         v.get("items")
@@ -906,8 +911,8 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
         let before5 = host.stderr_len();
         let del_url = format!("{}/v1/schedules/{sched_id}", host.base);
         let del_status = status_of(
-            ureq::delete(&del_url)
-                .set("Authorization", &format!("Bearer {alice}"))
+            http().delete(&del_url)
+                .header("Authorization", &format!("Bearer {alice}"))
                 .call(),
         );
         assert_eq!(del_status, 204, "alice deleting her own schedule should succeed");
@@ -927,10 +932,10 @@ fn adr0100_d10_eight_sites_still_emit_exactly_one_line_each() {
     let before6 = host.stderr_len();
     let sub_url = format!("{}/tokens/sub", host.base);
     let sub_status = status_of(
-        ureq::post(&sub_url)
-            .set("Content-Type", "application/json")
-            .set("Authorization", &format!("Bearer {alice}"))
-            .send_string(r#"{"prefix":"sitepin","ttlSeconds":60}"#),
+        http().post(&sub_url)
+            .header("Content-Type", "application/json")
+            .header("Authorization", &format!("Bearer {alice}"))
+            .send(r#"{"prefix":"sitepin","ttlSeconds":60}"#),
     );
     host.settle();
     let after6 = host.stderr_text();

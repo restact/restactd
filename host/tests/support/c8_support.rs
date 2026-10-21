@@ -46,6 +46,12 @@ pub const EXPORT_WAIT: Duration = Duration::from_secs(20);
 
 // ── bearer tokens ────────────────────────────────────────────────────────
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+pub fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
@@ -166,36 +172,30 @@ impl Resp {
     }
 }
 
-fn into_resp(r: Result<ureq::Response, ureq::Error>) -> Resp {
+fn into_resp(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Resp {
     let resp = match r {
         Ok(resp) => resp,
-        Err(ureq::Error::Status(_, resp)) => resp,
         Err(e) => panic!("request failed to even get a status: {e}"),
     };
-    let status = resp.status();
+    let status = resp.status().as_u16();
     let headers = resp
-        .headers_names()
-        .into_iter()
-        .flat_map(|n| {
-            let vals: Vec<String> = resp.all(&n).into_iter().map(str::to_string).collect();
-            vals.into_iter().map(move |v| (n.to_ascii_lowercase(), v))
-        })
+        .headers()
+        .iter()
+        .filter_map(|(n, v)| v.to_str().ok().map(|v| (n.as_str().to_ascii_lowercase(), v.to_string())))
         .collect();
-    let body = resp.into_string().unwrap_or_default();
+    let body = resp.into_body().read_to_string().unwrap_or_default();
     Resp { status, headers, body }
 }
 
 /// Send `method url` with `headers` (and `body` when `Some`), returning the
 /// full response whatever its status.
 pub fn send(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>) -> Resp {
-    let mut req = ureq::request(method, url);
+    let mut req = ureq::http::Request::builder().method(method).uri(url);
     for (k, v) in headers {
-        req = req.set(k, v);
+        req = req.header(*k, *v);
     }
-    into_resp(match body {
-        Some(b) => req.send_string(b),
-        None => req.call(),
-    })
+    let req = req.body(body.unwrap_or("").to_string()).expect("a well-formed test request");
+    into_resp(http().run(req))
 }
 
 /// `Authorization: Bearer <tok>` + `traceparent` header pairs, as owned
@@ -219,16 +219,16 @@ pub fn as_refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
 /// `verb`/`kind`/`lang` ones, and assert the deploy succeeded. `what` names the deploy in
 /// the failure message. Returns the status.
 fn deploy_js_query(base: &str, bearer: &str, route: &str, kind: &str, what: &str, extra: &[(&str, &str)], src: &str) -> u16 {
-    let mut req = ureq::post(&format!("{base}/v1/modules"))
-        .set("Authorization", &format!("Bearer {bearer}"))
-        .set("Content-Type", "text/javascript")
+    let mut req = http().post(&format!("{base}/v1/modules"))
+        .header("Authorization", &format!("Bearer {bearer}"))
+        .header("Content-Type", "text/javascript")
         .query("verb", route)
         .query("kind", kind)
         .query("lang", "text/javascript");
     for (k, v) in extra {
         req = req.query(k, v);
     }
-    let r = into_resp(req.send_string(src));
+    let r = into_resp(req.send(src));
     assert!(
         (200..300).contains(&r.status),
         "harness: deploying {route} ({what}) must succeed; got {} {}",

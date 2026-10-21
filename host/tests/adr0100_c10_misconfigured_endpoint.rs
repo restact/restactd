@@ -64,7 +64,7 @@ fn c10_d3iv_misconfigured_endpoint_boots_healthy_and_shuts_down_bounded() {
         healthz_ok = ureq::get(&format!("{}/healthz", host.base))
             .call()
             .ok()
-            .and_then(|r| r.into_string().ok())
+            .and_then(|r| r.into_body().read_to_string().ok())
             .as_deref()
             == Some("ok\n");
         readyz_status = c7a_host::status_of(ureq::get(&format!("{}/readyz", host.base)).call());

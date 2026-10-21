@@ -42,6 +42,12 @@ use std::time::{Duration, Instant};
 /// `log(i)` — whatever the caller sends as the action body becomes the
 /// guest-log message, unmodified. Identical to the sibling suite's
 /// `LOG_PASSTHROUGH`.
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 const LOG_PASSTHROUGH: &str = r#"function invoke(i){ log(i); return "ok"; }"#;
 
 fn js_runner_path() -> Option<PathBuf> {
@@ -171,7 +177,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if Instant::now() > deadline {
@@ -211,31 +217,31 @@ impl HostProc {
 
     fn deploy_js(&self, route: &str, kind: &str, src: &str) -> u16 {
         let url = format!("{}/v1/modules", self.base);
-        let req = ureq::post(&url)
-            .set("Content-Type", "text/javascript")
+        let req = http().post(&url)
+            .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", kind)
             .query("lang", "text/javascript")
             // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
             .query("wall_ms", "30000");
-        status_of(req.send_string(src))
+        status_of(req.send(src))
     }
 
     fn post_route(&self, route: &str, body: &str) -> u16 {
         let url = format!("{}/v1/{route}", self.base);
-        status_of(ureq::post(&url).send_string(body))
+        status_of(http().post(&url).send(body))
     }
 
     fn get_url(&self, path_and_query: &str) -> u16 {
         let url = format!("{}{path_and_query}", self.base);
-        status_of(ureq::get(&url).call())
+        status_of(http().get(&url).call())
     }
 
     /// R-B4-8 (review M6): seed a bare object so the SSE subscribe below has
     /// something in-scope to GET.
     fn put_url(&self, path_and_query: &str, body: &str) -> u16 {
         let url = format!("{}{path_and_query}", self.base);
-        status_of(ureq::put(&url).set("Content-Type", "application/json").send_string(body))
+        status_of(http().put(&url).header("Content-Type", "application/json").send(body))
     }
 
     /// A GET with `Accept: text/event-stream` — negotiates the SSE
@@ -244,14 +250,13 @@ impl HostProc {
     /// blocks on the connection staying open.
     fn get_sse_url(&self, path_and_query: &str) -> u16 {
         let url = format!("{}{path_and_query}", self.base);
-        status_of(ureq::get(&url).set("Accept", "text/event-stream").call())
+        status_of(http().get(&url).header("Accept", "text/event-stream").call())
     }
 }
 
-fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+fn status_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> u16 {
     match r {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+        Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }
@@ -1060,11 +1065,11 @@ fn mcp_initialize(host: &HostProc) -> u16 {
             "clientInfo": {"name": "adr0100-d3-test", "version": "0.0.0"}
         }
     });
-    let resp = ureq::post(&url)
-        .set("Content-Type", "application/json")
-        .set("Accept", "application/json, text/event-stream")
-        .set("mcp-protocol-version", "2025-11-25")
-        .send_string(&body.to_string());
+    let resp = http().post(&url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-11-25")
+        .send(&body.to_string());
     status_of(resp)
 }
 

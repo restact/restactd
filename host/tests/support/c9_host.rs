@@ -11,43 +11,61 @@ use super::otlp_stub::{latest_metric_points, metrics_requests, MetricPoint, Otlp
 
 pub const HEADER: &str = "X-C9-Subject";
 
-fn with_subject(req: ureq::Request, subject: Option<&str>) -> ureq::Request {
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+pub fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
+fn with_subject<B>(req: ureq::RequestBuilder<B>, subject: Option<&str>) -> ureq::RequestBuilder<B> {
     match subject {
-        Some(s) => req.set(HEADER, s),
+        Some(s) => req.header(HEADER, s),
         None => req,
     }
 }
 
-pub fn call(host: &HostProc, method: &str, path: &str, subject: Option<&str>, ct: Option<&str>, body: &str) -> u16 {
-    let mut req = with_subject(ureq::request(method, &format!("{}{path}", host.base)), subject);
-    if let Some(ct) = ct {
-        req = req.set("Content-Type", ct);
+fn run(
+    host: &HostProc,
+    method: &str,
+    path: &str,
+    subject: Option<&str>,
+    ct: Option<&str>,
+    body: &str,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let mut req = ureq::http::Request::builder().method(method).uri(format!("{}{path}", host.base));
+    if let Some(s) = subject {
+        req = req.header(HEADER, s);
     }
-    status_of(if body.is_empty() && method == "GET" { req.call() } else { req.send_string(body) })
+    if let Some(ct) = ct {
+        req = req.header("Content-Type", ct);
+    }
+    http().run(req.body(body.to_string()).expect("a well-formed test request"))
+}
+
+pub fn call(host: &HostProc, method: &str, path: &str, subject: Option<&str>, ct: Option<&str>, body: &str) -> u16 {
+    status_of(run(host, method, path, subject, ct, body))
 }
 
 pub fn call_body(host: &HostProc, method: &str, path: &str, subject: Option<&str>) -> (u16, String) {
-    let req = with_subject(ureq::request(method, &format!("{}{path}", host.base)), subject);
-    match req.call() {
+    match run(host, method, path, subject, None, "") {
         Ok(r) => {
-            let st = r.status();
-            (st, r.into_string().unwrap_or_default())
+            let st = r.status().as_u16();
+            (st, r.into_body().read_to_string().unwrap_or_default())
         }
-        Err(ureq::Error::Status(st, r)) => (st, r.into_string().unwrap_or_default()),
         Err(e) => panic!("{method} {path}: transport error {e}"),
     }
 }
 
 /// `POST /v1/modules?verb=..&kind=..&lang=text/javascript` as `subject`.
 pub fn deploy_js(host: &HostProc, subject: Option<&str>, route: &str, kind: &str, src: &str) -> u16 {
-    let req = with_subject(ureq::post(&format!("{}/v1/modules", host.base)), subject)
-        .set("Content-Type", "text/javascript")
+    let req = with_subject(http().post(&format!("{}/v1/modules", host.base)), subject)
+        .header("Content-Type", "text/javascript")
         .query("verb", route)
         .query("kind", kind)
         .query("lang", "text/javascript")
         // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
         .query("wall_ms", "30000");
-    status_of(req.send_string(src))
+    status_of(req.send(src))
 }
 
 /// SIGTERM the host (the bounded shutdown flushes the final cumulative

@@ -30,7 +30,7 @@ fn discovery_mode(host: &HostProc) -> String {
     let body = ureq::get(&format!("{}/.well-known/restact", host.base))
         .call()
         .expect("discovery")
-        .into_string()
+        .into_body().read_to_string()
         .expect("discovery body");
     let v: serde_json::Value = serde_json::from_str(&body).expect("discovery json");
     find_key(&v, "objectBinding").expect("objectBinding advertised in discovery")
@@ -189,19 +189,19 @@ fn the_implicit_warning_is_not_repeated_by_worker_processes() {
     mac.update(format!("{h}.{p}").as_bytes());
     let token = format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()));
     let dep = ureq::post(&format!("{}/v1/modules", host.base))
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Content-Type", "text/javascript")
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Content-Type", "text/javascript")
         .query("verb", "wk:echo")
         .query("kind", "action")
         .query("lang", "text/javascript")
         // restact#342: not a timing test; the 2 s default 408s on a loaded runner.
         .query("wall_ms", "30000")
-        .send_string(r#"function invoke(i){ return "hi"; }"#);
+        .send(r#"function invoke(i){ return "hi"; }"#);
     assert_eq!(c7a_host::status_of(dep), 201);
     for _ in 0..2 {
         let r = ureq::post(&format!("{}/v1/wk:echo", host.base))
-            .set("Authorization", &format!("Bearer {token}"))
-            .send_string("x");
+            .header("Authorization", &format!("Bearer {token}"))
+            .send("x");
         assert_eq!(c7a_host::status_of(r), 200);
     }
     let stderr = host.stderr_text();

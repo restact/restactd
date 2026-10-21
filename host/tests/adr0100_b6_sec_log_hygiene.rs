@@ -139,6 +139,12 @@ use std::time::{Duration, Instant};
 
 /// The bound on every condition wait. Generous for a loaded gate box; a
 /// condition that never holds turns the pin RED after this, never hangs it.
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 const WAIT: Duration = Duration::from_secs(30);
 
 #[path = "support/bound_port.rs"]
@@ -271,7 +277,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -311,8 +317,8 @@ impl HostProc {
         extra_query: &[(&str, &str)],
         header: Option<(&str, &str)>,
     ) -> u16 {
-        let mut req = ureq::post(&format!("{}/v1/modules", self.base))
-            .set("Content-Type", "text/javascript")
+        let mut req = http().post(&format!("{}/v1/modules", self.base))
+            .header("Content-Type", "text/javascript")
             .query("verb", route)
             .query("kind", "action")
             .query("lang", "text/javascript")
@@ -321,9 +327,9 @@ impl HostProc {
             req = req.query(k, v);
         }
         if let Some((h, v)) = header {
-            req = req.set(h, v);
+            req = req.header(h, v);
         }
-        status_of(req.send_string(src))
+        status_of(req.send(src))
     }
 
     fn deploy_js(&self, route: &str, src: &str) -> u16 {
@@ -333,33 +339,33 @@ impl HostProc {
     /// `POST /v1/{raw_route}` -- `raw_route` is sent AS WRITTEN, so a `%0A`
     /// in it reaches the host percent-encoded.
     fn post(&self, raw_route: &str, body: &str) -> (u16, String) {
-        body_of(ureq::post(&format!("{}/v1/{raw_route}", self.base)).send_string(body))
+        body_of(http().post(&format!("{}/v1/{raw_route}", self.base)).send(body))
     }
 
     /// Like `post`, but with one extra request header -- needed for B-2's
     /// two-principal governed-tree scenario (`sec_b2_*`), the `hook_over_
     /// quota` precedent's `put_with_header` shape, ported to POST.
     fn post_with(&self, raw_route: &str, body: &str, header: Option<(&str, &str)>) -> (u16, String) {
-        let mut req = ureq::post(&format!("{}/v1/{raw_route}", self.base));
+        let mut req = http().post(&format!("{}/v1/{raw_route}", self.base));
         if let Some((h, v)) = header {
-            req = req.set(h, v);
+            req = req.header(h, v);
         }
-        body_of(req.send_string(body))
+        body_of(req.send(body))
     }
 
     fn put_json(&self, raw_path: &str, body: &str, header: Option<(&str, &str)>) -> u16 {
-        let mut req = ureq::put(&format!("{}/v1/{raw_path}", self.base))
-            .set("Content-Type", "application/json");
+        let mut req = http().put(&format!("{}/v1/{raw_path}", self.base))
+            .header("Content-Type", "application/json");
         if let Some((h, v)) = header {
-            req = req.set(h, v);
+            req = req.header(h, v);
         }
-        status_of(req.send_string(body))
+        status_of(req.send(body))
     }
 
     fn get_with(&self, path_and_query: &str, header: Option<(&str, &str)>) -> (u16, String) {
-        let mut req = ureq::get(&format!("{}{path_and_query}", self.base));
+        let mut req = http().get(&format!("{}{path_and_query}", self.base));
         if let Some((h, v)) = header {
-            req = req.set(h, v);
+            req = req.header(h, v);
         }
         body_of(req.call())
     }
@@ -371,23 +377,15 @@ impl HostProc {
     /// `HostProc::post_json`, ported here for the guest-error-through-a-
     /// schedule pin.
     fn post_schedule(&self, body: &str) -> (u16, Option<String>) {
-        match ureq::post(&format!("{}/v1/schedules", self.base))
-            .set("Content-Type", "application/json")
-            .send_string(body)
+        match http().post(&format!("{}/v1/schedules", self.base))
+            .header("Content-Type", "application/json")
+            .send(body)
         {
             Ok(resp) => {
                 let loc = resp
-                    .header("Location")
-                    .and_then(|l| l.rsplit('/').next())
+                    .headers().get("Location").and_then(|v| v.to_str().ok()).and_then(|l| l.rsplit('/').next())
                     .map(str::to_string);
-                (resp.status(), loc)
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                let loc = resp
-                    .header("Location")
-                    .and_then(|l| l.rsplit('/').next())
-                    .map(str::to_string);
-                (code, loc)
+                (resp.status().as_u16(), loc)
             }
             Err(e) => panic!("POST /v1/schedules failed to even get a status: {e}"),
         }
@@ -401,21 +399,19 @@ impl Drop for HostProc {
     }
 }
 
-fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+fn status_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> u16 {
     match r {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+        Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }
 
-fn body_of(r: Result<ureq::Response, ureq::Error>) -> (u16, String) {
+fn body_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, String) {
     match r {
         Ok(resp) => {
-            let status = resp.status();
-            (status, resp.into_string().unwrap_or_default())
+            let status = resp.status().as_u16();
+            (status, resp.into_body().read_to_string().unwrap_or_default())
         }
-        Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }
@@ -2626,9 +2622,9 @@ mod openbao {
         let stub = healthy_then(403, r#"{"errors":["SENTINEL-BODY permission denied"]}"#);
         let (host, _t) = boot_healthy(&format!("http://127.0.0.1:{}/secret", stub.port));
         let (status, body) = body_of(
-            ureq::put(&format!("{}/v1/ws/w1/secrets/k1", host.base))
-                .set("Content-Type", "application/json")
-                .send_string(r#"{"value":"v"}"#),
+            http().put(&format!("{}/v1/ws/w1/secrets/k1", host.base))
+                .header("Content-Type", "application/json")
+                .send(r#"{"value":"v"}"#),
         );
         assert!(
             status >= 400,

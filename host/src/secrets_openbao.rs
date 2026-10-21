@@ -75,13 +75,17 @@ impl OpenBaoSecretsBackend {
         // fail-closed, never a silently-followed second hop that leaks the
         // token, and never a redirect response merely accepted because
         // nothing checked its status.
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(3))
-            .timeout_read(Duration::from_secs(8))
-            .timeout_write(Duration::from_secs(3))
-            .timeout(Duration::from_secs(15))
-            .build();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            // ureq 3 reads `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` by default; ureq 2 never did.
+            .proxy(None)
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_recv_response(Some(Duration::from_secs(8)))
+            .timeout_send_request(Some(Duration::from_secs(3)))
+            .timeout_send_body(Some(Duration::from_secs(3)))
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
+            .into();
         Ok(Self { base_url, mount, token, agent })
     }
 
@@ -97,9 +101,10 @@ impl OpenBaoSecretsBackend {
     /// pattern) — avoids depending on `ureq`'s optional `json` Cargo feature for
     /// `Response::into_json`, keeping the feature surface this crate compiles
     /// exactly what `Cargo.toml` already declares.
-    fn read_body(resp: ureq::Response) -> io::Result<String> {
+    fn read_body(resp: ureq::http::Response<ureq::Body>) -> io::Result<String> {
         let mut body = String::new();
-        resp.into_reader()
+        resp.into_body()
+            .into_reader()
             .take(MAX_RESPONSE_BYTES)
             .read_to_string(&mut body)
             .map_err(io::Error::other)?;
@@ -117,8 +122,8 @@ impl OpenBaoSecretsBackend {
 /// OpenBao's normal write/purge-success shape, so a blanket `!= 200` would
 /// wrongly refuse a legitimate 204. Never echoes the response body, the
 /// token, or the URL's userinfo — only the numeric status and the allowlist.
-fn require_status(resp: &ureq::Response, allowed: &[u16], action: &str) -> io::Result<()> {
-    if allowed.contains(&resp.status()) {
+fn require_status(resp: &ureq::http::Response<ureq::Body>, allowed: &[u16], action: &str) -> io::Result<()> {
+    if allowed.contains(&resp.status().as_u16()) {
         return Ok(());
     }
     let wanted = allowed.iter().map(u16::to_string).collect::<Vec<_>>().join(" or ");
@@ -126,7 +131,7 @@ fn require_status(resp: &ureq::Response, allowed: &[u16], action: &str) -> io::R
         "openbao: unexpected status {} {action} (expected {wanted}; redirects are not \
          followed, so a 3xx here means the configured RESTACT_SECRETS_URL is not the final \
          address)",
-        resp.status()
+        resp.status().as_u16()
     )))
 }
 
@@ -141,9 +146,9 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         let result = self
             .agent
             .post(&self.data_url(key))
-            .set("X-Vault-Token", self.token.as_str())
-            .set("Content-Type", "application/json")
-            .send_bytes(&body_json)
+            .header("X-Vault-Token", self.token.as_str())
+            .header("Content-Type", "application/json")
+            .send(&body_json[..])
             .map_err(|e| map_ureq_err(e, &self.base_url));
         body_json.zeroize();
         let resp = result?;
@@ -163,11 +168,11 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         let resp = match self
             .agent
             .get(&self.metadata_url(key))
-            .set("X-Vault-Token", self.token.as_str())
+            .header("X-Vault-Token", self.token.as_str())
             .call()
         {
             Ok(r) => r,
-            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            Err(ureq::Error::StatusCode(404)) => return Ok(None),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
         require_status(&resp, &[200], "reading a secret's metadata")?;
@@ -208,11 +213,11 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         let resp = match self
             .agent
             .delete(&self.metadata_url(key))
-            .set("X-Vault-Token", self.token.as_str())
+            .header("X-Vault-Token", self.token.as_str())
             .call()
         {
             Ok(r) => r,
-            Err(ureq::Error::Status(404, _)) => return Ok(()),
+            Err(ureq::Error::StatusCode(404)) => return Ok(()),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
         require_status(&resp, &[200, 204], "deleting a secret")
@@ -222,11 +227,11 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         let resp = match self
             .agent
             .get(&self.data_url(key))
-            .set("X-Vault-Token", self.token.as_str())
+            .header("X-Vault-Token", self.token.as_str())
             .call()
         {
             Ok(r) => r,
-            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            Err(ureq::Error::StatusCode(404)) => return Ok(None),
             Err(e) => return Err(map_ureq_err(e, &self.base_url)),
         };
         require_status(&resp, &[200], "reading a secret")?;
@@ -265,7 +270,7 @@ impl SecretsBackend for OpenBaoSecretsBackend {
         let resp = self
             .agent
             .get(&format!("{}/v1/auth/token/lookup-self", self.base_url))
-            .set("X-Vault-Token", self.token.as_str())
+            .header("X-Vault-Token", self.token.as_str())
             .call()
             .map_err(|e| map_ureq_err(e, &self.base_url))?;
         require_status(&resp, &[200], "the boot ping")
@@ -380,13 +385,13 @@ fn read_token_file(path: &str) -> io::Result<Zeroizing<String>> {
 /// `detail` alike.
 fn map_ureq_err(e: ureq::Error, base_url: &str) -> io::Error {
     match e {
-        ureq::Error::Status(code, _resp) => io::Error::other(format!(
+        ureq::Error::StatusCode(code) => io::Error::other(format!(
             "openbao: status={code} ({})",
             openbao_status_class(code)
         )),
-        ureq::Error::Transport(t) => io::Error::other(format!(
+        other => io::Error::other(format!(
             "openbao: {}",
-            crate::telemetry::redact_secrets_url_in(&t.to_string(), base_url)
+            crate::telemetry::redact_secrets_url_in(&other.to_string(), base_url)
         )),
     }
 }
@@ -527,7 +532,7 @@ mod tests {
         };
         let base_url = format!("http://u:SENTINELPW@127.0.0.1:{closed}");
         let dial_url = format!("{base_url}/secret?tok=SENTINELQ#SENTINELF");
-        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(2)).build();
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(2))).build().into();
         let err = agent.get(&dial_url).call().expect_err("a closed port must fail to connect");
         let io_err = map_ureq_err(err, &base_url);
         let msg = io_err.to_string();

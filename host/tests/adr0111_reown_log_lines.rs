@@ -32,6 +32,12 @@ use sha2::Sha256;
 
 /// The bound on every condition wait. A condition that never holds turns the pin RED after
 /// this, never hangs it.
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 const WAIT: Duration = Duration::from_secs(30);
 
 #[path = "support/bound_port.rs"]
@@ -160,7 +166,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -187,15 +193,15 @@ impl HostProc {
     /// `POST /v1/modules` of a JS action as `tok`; returns the status.
     fn deploy_js(&self, tok: &str, route: &str, src: &str) -> u16 {
         status_of(
-            ureq::post(&format!("{}/v1/modules", self.base))
-                .set("Authorization", &format!("Bearer {tok}"))
-                .set("Content-Type", "text/javascript")
+            http().post(&format!("{}/v1/modules", self.base))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("Content-Type", "text/javascript")
                 .query("verb", route)
                 .query("kind", "action")
                 .query("lang", "text/javascript")
                 .query("object", "allow")
                 .query("wall_ms", "20000")
-                .send_string(src),
+                .send(src),
         )
     }
 
@@ -203,20 +209,20 @@ impl HostProc {
     /// percent-encoded).
     fn put_json(&self, tok: &str, raw_path: &str, body: &str) -> u16 {
         status_of(
-            ureq::put(&format!("{}/v1/{raw_path}", self.base))
-                .set("Authorization", &format!("Bearer {tok}"))
-                .set("Content-Type", "application/json")
-                .send_string(body),
+            http().put(&format!("{}/v1/{raw_path}", self.base))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("Content-Type", "application/json")
+                .send(body),
         )
     }
 
     /// `POST /admin/reown` as `tok`; returns `(status, body)`.
     fn reown(&self, tok: &str, body: &serde_json::Value) -> (u16, String) {
         body_of(
-            ureq::post(&format!("{}/admin/reown", self.base))
-                .set("Authorization", &format!("Bearer {tok}"))
-                .set("Content-Type", "application/json")
-                .send_string(&body.to_string()),
+            http().post(&format!("{}/admin/reown", self.base))
+                .header("Authorization", &format!("Bearer {tok}"))
+                .header("Content-Type", "application/json")
+                .send(&body.to_string()),
         )
     }
 }
@@ -228,21 +234,19 @@ impl Drop for HostProc {
     }
 }
 
-fn status_of(r: Result<ureq::Response, ureq::Error>) -> u16 {
+fn status_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> u16 {
     match r {
-        Ok(resp) => resp.status(),
-        Err(ureq::Error::Status(code, _)) => code,
+        Ok(resp) => resp.status().as_u16(),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }
 
-fn body_of(r: Result<ureq::Response, ureq::Error>) -> (u16, String) {
+fn body_of(r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> (u16, String) {
     match r {
         Ok(resp) => {
-            let status = resp.status();
-            (status, resp.into_string().unwrap_or_default())
+            let status = resp.status().as_u16();
+            (status, resp.into_body().read_to_string().unwrap_or_default())
         }
-        Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
         Err(e) => panic!("request failed to even get a status: {e}"),
     }
 }

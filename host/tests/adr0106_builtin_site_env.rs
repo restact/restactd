@@ -34,6 +34,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The test client: 4xx/5xx come back as ordinary responses (ureq 3 would otherwise turn them
+/// into an `Err` that drops the body), and no proxy variable is honoured.
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().http_status_as_error(false).proxy(None).build().into()
+}
+
 #[path = "support/bound_port.rs"]
 mod bound_port;
 use bound_port::wait_for_bound_port;
@@ -89,7 +95,7 @@ impl HostProc {
         let base = format!("http://127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
-            if ureq::get(&format!("{base}/healthz")).call().is_ok() {
+            if http().get(&format!("{base}/healthz")).call().is_ok() {
                 break;
             }
             if let Ok(Some(st)) = child.try_wait() {
@@ -106,12 +112,11 @@ impl HostProc {
     }
 
     fn get(&self, path: &str) -> (u16, String) {
-        match ureq::get(&format!("{}{path}", self.base)).call() {
+        match http().get(&format!("{}{path}", self.base)).call() {
             Ok(resp) => {
-                let status = resp.status();
-                (status, resp.into_string().unwrap_or_default())
+                let status = resp.status().as_u16();
+                (status, resp.into_body().read_to_string().unwrap_or_default())
             }
-            Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
             Err(e) => panic!("GET {path} failed to even get a status: {e}; host stderr:\n{}", self.stderr_text()),
         }
     }

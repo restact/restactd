@@ -108,7 +108,7 @@ fn c10_pin2_restact_log_debug_does_not_widen_export() {
         ("RESTACT_LOG", "debug"),
     ]);
     let url = format!("{}/v1/@host/checkpoint", host.base);
-    let resp = ureq::get(&url).set("Accept", "text/event-stream").call();
+    let resp = ureq::get(&url).header("Accept", "text/event-stream").call();
     assert!(resp.is_ok(), "SSE subscribe request failed: {resp:?}");
     drop(resp);
 
