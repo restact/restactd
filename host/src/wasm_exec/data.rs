@@ -1176,7 +1176,7 @@ impl ExecCtx {
         object_path: &str,
         decl: &PropertyDef,
         principal: &Principal,
-    ) -> Option<String> {
+    ) -> Option<(String, String)> {
         for ancestor in ancestor_paths(object_path) {
             match self.store.get_attrs(&ancestor) {
                 Ok(attrs) => {
@@ -1205,7 +1205,7 @@ impl ExecCtx {
                     if !self.member_read_permitted(&ancestor, &attrs, &h_owner, &decl.name, principal) {
                         continue;
                     }
-                    return Some(v.clone());
+                    return Some((ancestor, v.clone()));
                 }
                 // restact#205: an unreadable ancestor contributes no value (it never
                 // discloses one); logged content-free.
@@ -1291,7 +1291,7 @@ impl ExecCtx {
             if !p.inherit || p.scope == PropScope::Shared || attrs.contains_key(&p.name) {
                 continue;
             }
-            if let Some(v) = self.inherited_holder_value(object_path, &p, principal) {
+            if let Some((_holder, v)) = self.inherited_holder_value(object_path, &p, principal) {
                 readable.insert(p.name.clone(), v);
             } else if let Some(d) = &p.default {
                 if p.acl.allows_read_ctx(principal, &acl_owner, Some(attrs)) {
@@ -1932,6 +1932,11 @@ impl ExecCtx {
                     // here. The inherited branch is NOT gated by the child's ACL alone.
                     None if p.inherit && !attrs.is_empty() => self
                         .inherited_holder_value(path, &p, principal)
+                        .map(|(holder, v)| {
+                            // restact#449: the read depends on the holder.
+                            observe_read(&holder);
+                            v
+                        })
                         .or_else(|| {
                             p.default
                                 .clone()
@@ -1966,7 +1971,7 @@ impl ExecCtx {
         object_path: &str,
         instance_attrs: &BTreeMap<String, String>,
         shared_attrs: &BTreeMap<String, String>,
-        inherited: &BTreeMap<String, String>,
+        inherited: &BTreeMap<String, (String, String)>,
         def_path: &str,
         principal: &Principal,
         name: &str,
@@ -2016,9 +2021,17 @@ impl ExecCtx {
                 // instance scope, the declaring owner for `shared`, as resolved above).
                 // An `inherit` property the object does not store: the holder-gated
                 // value already admitted for this principal (ADR-0112 A3), if any.
+                // restact#451: a member only ANOTHER verb declares `inherit` is not in the
+                // snapshot; resolve it here with the same holder gate, so the capability
+                // inherits what the data plane inherits. restact#449: record the holder.
                 if p.scope != PropScope::Shared && p.inherit && !instance_attrs.contains_key(name) {
-                    if let Some(v) = inherited.get(name) {
-                        return Some(v.clone());
+                    let held = match inherited.get(name) {
+                        Some((h, v)) => Some((h.clone(), v.clone())),
+                        None => self.inherited_holder_value(object_path, &p, principal),
+                    };
+                    if let Some((holder, v)) = held {
+                        observe_read(&holder);
+                        return Some(v);
                     }
                 }
                 let single = std::iter::once((name.to_string(), p)).collect();
@@ -2070,7 +2083,8 @@ impl ExecCtx {
         // the authorization gates (an unauthorized writer never learns the prefix),
         // at the call so the guest sees the refusal. Shared state writes no object.
         if !shared {
-            let creating = !instance_attrs.contains_key("$owner");
+            // A birth is an absent object, as on the data plane (restact#418).
+            let creating = pending_create || instance_attrs.is_empty();
             // Creation admission first (governed-tree anchor / governed-creation gate),
             // so a creator the anchor denies gets that refusal and never learns the
             // connector prefix from the birth refusal (mirrors the atomic `set-at` order).
@@ -7017,6 +7031,7 @@ mod tests {
             )
         };
         let foreign = |attrs: &[(&str, &str)]| super::ForeignBuf {
+            stored: BTreeMap::new(),
             attrs: attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             wrote: attrs.iter().map(|(k, _)| k.to_string()).collect(),
             pending_create: true,

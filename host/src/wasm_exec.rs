@@ -812,6 +812,10 @@ struct ObjData {
     /// the object's reserved `$owner`/`$policy` keys too, so the buffered read/write
     /// decision applies the SAME whole-object `$policy` gate as the data plane.
     instance_attrs: BTreeMap<String, String>,
+    /// The instance attrs exactly as the snapshot loaded them, never overlaid. The
+    /// call-time write decision (`prop:` matchers, `$policy`, the birth rule) is made
+    /// against this, as the commit and the data plane decide against stored state.
+    stored_instance: BTreeMap<String, String>,
     /// `shared`-scoped snapshot, overlaid with this invocation's writes.
     shared_attrs: BTreeMap<String, String>,
     /// Names written this invocation (per scope), merged back on success.
@@ -831,14 +835,17 @@ struct ObjData {
     pending_create: bool,
     /// Holder-admitted inherited values for this frame's principal (ADR-0112
     /// Amendment A1/A3). Never persisted, never a `prop:` source, never counted for
-    /// size, never `final`-present: only `get` reads it.
-    inherited: BTreeMap<String, String>,
+    /// size, never `final`-present: only `get` reads it. Each entry is (holder path, value).
+    inherited: BTreeMap<String, (String, String)>,
 }
 
 /// One foreign object's buffered state (ADR-0046).
 struct ForeignBuf {
     /// Snapshot + this invocation's writes (read-your-writes for `get-at`).
     attrs: BTreeMap<String, String>,
+    /// The snapshot as loaded, never overlaid: the write decision's view (see
+    /// `ObjData::stored_instance`).
+    stored: BTreeMap<String, String>,
     /// Names this invocation wrote (the only keys merged at commit).
     wrote: HashSet<String>,
     /// The foreign object did not exist at snapshot time: the writer is its pending
@@ -1779,6 +1786,7 @@ impl HostState {
                 path.clone(),
                 ForeignBuf {
                     pending_create: attrs.is_empty(),
+                    stored: attrs.clone(),
                     attrs,
                     wrote: HashSet::new(),
                 },
@@ -1792,7 +1800,7 @@ impl HostState {
         // secrets-mount object; refused here, at the call (the commit-time recheck
         // is the race backstop), so the guest sees the error rather than silently
         // losing the invocation's write set.
-        if ctx.is_secret_mount_path(&path) && !buf.attrs.contains_key("$owner") {
+        if ctx.is_secret_mount_path(&path) && !buf.stored.contains_key("$owner") {
             return Err(ie(
                 "forbidden",
                 format!("'{path}' is on the secrets mount and is born only through the mediated PUT (ADR-0087)"),
@@ -1808,16 +1816,16 @@ impl HostState {
         // refuses. Re-checked authoritatively under the object lock at commit;
         // this is the early buffer-time rejection.
         {
-            let effective = ctx.effective_object_policy(&path, &buf.attrs);
+            let effective = ctx.effective_object_policy(&path, &buf.stored);
             let checked = ctx
-                .check_creation_gate(&path, &buf.attrs, &self.principal, incoming.contains_key("$policy"))
+                .check_creation_gate(&path, &buf.stored, &self.principal, incoming.contains_key("$policy"))
                 .and_then(|()| effective.require_resolved())
                 .and_then(|()| {
                     data::check_object_write(
                         &ctx.registry,
                         &path,
                         &self.principal,
-                        &buf.attrs,
+                        &buf.stored,
                         &incoming,
                         &effective,
                         data::WriteFlags { policy_write_authorized: false, pending_create: buf.pending_create },
@@ -1828,7 +1836,7 @@ impl HostState {
                 // so the guest sees `connector-birth-ungoverned` instead of losing
                 // the write silently; the commit-time recheck is the race backstop.
                 .and_then(|()| {
-                    ctx.connector_birth_check(&path, !buf.attrs.contains_key("$owner"))
+                    ctx.connector_birth_check(&path, buf.stored.is_empty())
                 });
             if let Err(e) = checked {
                 return Err(invoke_error_to_ie(e));
@@ -1936,7 +1944,7 @@ impl rest_act::plugin::object::Host for HostState {
             };
             self.ctx.buffered_prop_write_check(
                 &d.object_path,
-                &d.instance_attrs,
+                &d.stored_instance,
                 &d.shared_attrs,
                 &d.def_path,
                 &self.principal,
@@ -3058,8 +3066,8 @@ fn load_object_snapshot(
         }
         if let Some((resolved, _owner, _def)) = ctx.registry.resolve_property(&instance_key, &p.name) {
             if resolved.inherit && resolved.scope != PropScope::Shared {
-                if let Some(v) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
-                    inherited.insert(p.name.clone(), v);
+                if let Some(hv) = ctx.inherited_holder_value(&instance_key, &resolved, principal) {
+                    inherited.insert(p.name.clone(), hv);
                 }
             }
         }
@@ -3068,6 +3076,7 @@ fn load_object_snapshot(
     ObjData {
         object_path: instance_key,
         def_path: def_path.to_string(),
+        stored_instance: instance_attrs.clone(),
         instance_attrs,
         shared_attrs,
         wrote_instance: HashSet::new(),

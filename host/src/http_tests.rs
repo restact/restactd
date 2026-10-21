@@ -21894,7 +21894,7 @@ async fn n2_448_bound(atomic: bool) {
         &alice,
         "dd/{id}:solo",
         r#"function invoke(i){ try { obj.set("doc","by-alice"); return "doc:ok"; } catch(e){ return "doc:refused"; } }"#,
-        N2_448_PROPS,
+        "[]",
     )
     .await;
     assert_eq!(
